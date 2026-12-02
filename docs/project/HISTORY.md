@@ -1,3 +1,12 @@
+# 0.4.0
+
+The contracts, renderer SDK and shared-library shim advance together to
+`0.4.0`. The tag `v0.4.0` identifies the source release.
+
+This release promotes `0.4.0-alpha.4` with the same runtime code, NCIDL
+schemas and COM/IDL `0.4.0` dependencies. Upgrade all three Platform
+packages together.
+
 # 0.4.0-alpha.4
 
 The contracts, renderer SDK and shared-library shim advance together. The tag
