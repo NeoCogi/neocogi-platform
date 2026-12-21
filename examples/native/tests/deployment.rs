@@ -34,16 +34,13 @@ impl Deployment {
         for source in binaries {
             fs::copy(source, before.join(Path::new(source).file_name().unwrap())).unwrap();
         }
-        let profile = std::env::var_os("NEOCOGI_NATIVE_OUTPUT_DIR")
-            .or_else(|| std::env::var_os("NEOCOGI_CARGO_PROFILE_DIR"))
-            .map(PathBuf::from)
-            .unwrap_or_else(|| Path::new(binaries[0]).parent().unwrap().to_path_buf());
+        let profile = Path::new(env!("NEOCOGI_PLUGIN_STAGE_DIR"));
         let requested = std::env::var("NEOCOGI_TEST_BACKEND").ok();
         let backend = neocogi_example_plugins::Backend::parse(requested.as_deref().unwrap_or("glow")).expect("known test backend");
         for filename in [
             neocogi_example_plugins::library_filename(),
-            neocogi_example_plugins::serialization_filename(),
-            neocogi_platform_examples::gltf_filename(),
+            &neocogi_platform_examples::serialization_filename(),
+            &neocogi_platform_examples::gltf_filename(),
             &neocogi_platform_examples::viewer_filename(),
             &neocogi_platform_examples::ncb_filename(),
         ] {
@@ -171,10 +168,14 @@ fn relocated_platform_owns_compilation_and_missing_library_reports_setup() {
     let held = app.root.join(filename);
     fs::rename(&source, &held).unwrap();
     app.expect_library_admission_error(&source);
-    fs::rename(held, source).unwrap();
-    for binary in ["gltf_damaged_helmet", "gltf_brainstem"] {
-        assert!(app.run(binary, &["--help"], false).status.success(), "help needs no GPU or artwork");
+    for binary in ["triangle", "deployment_probe", "gltf_damaged_helmet", "gltf_brainstem", "gltf_to_ncb"] {
+        assert!(app.run(binary, &["--help"], false).status.success(), "help needs no provider or artwork");
     }
+    // A real scene provider at the Platform path must fail identity checking.
+    fs::copy(app.root.join("lib").join(neocogi_platform_examples::gltf_filename()), &source).unwrap();
+    let failure = app.run("deployment_probe", &[], false);
+    assert_eq!(failure.status.code(), Some(24));
+    assert!(String::from_utf8_lossy(&failure.stderr).contains("unrecognized backend descriptor"));
 }
 
 /// Both codecs run across the native ABI. Removing the serialization library must
@@ -185,7 +186,7 @@ fn relocated_serialization_requires_its_own_dynamic_provider() {
     let output = app.run("deployment_probe", &["--serialization"], false);
     assert!(output.status.success(), "{}", String::from_utf8_lossy(&output.stderr));
     assert!(String::from_utf8_lossy(&output.stdout).contains("Dynamic NCB and JSON round trips passed"));
-    let source = app.root.join("lib").join(neocogi_example_plugins::serialization_filename());
+    let source = app.root.join("lib").join(neocogi_platform_examples::serialization_filename());
     fs::remove_file(&source).unwrap();
     app.expect_library_admission_error(&source);
 
@@ -258,7 +259,10 @@ fn relocated_unreadable_library_returns_owned_error() {
 /// The SDK still terminates the subprocess when a readable file is an invalid native library.
 #[test]
 fn relocated_readable_corrupt_library_fails_in_sdk_validation() {
-    for filename in [neocogi_example_plugins::library_filename(), neocogi_example_plugins::serialization_filename()] {
+    for filename in [
+        neocogi_example_plugins::library_filename(),
+        &neocogi_platform_examples::serialization_filename(),
+    ] {
         let app = Deployment::new(false);
         let source = app.root.join("lib").join(filename);
         fs::write(&source, b"invalid library").unwrap();

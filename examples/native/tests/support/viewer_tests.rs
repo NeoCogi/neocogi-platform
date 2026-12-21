@@ -1059,7 +1059,9 @@ fn headless_conversion_is_self_contained_and_rejects_corruption() {
     let output = tempfile::tempdir().unwrap();
     let path = output.path().join("converted asset.ncb");
     fs::write(&path, &bytes).unwrap();
-    let scene = launch::load_scene(launch::Source::Ncb, &path).unwrap();
+    use neocogi_platform_examples::{Files, Source};
+    let loader = crate::assembly::staged().files(Files::Load(Source::Ncb)).unwrap();
+    let scene = launch::load_scene(&loader, &path).unwrap();
     let snapshot = Scene::snapshot(scene.as_com_ref()).unwrap();
     assert_eq!(snapshot.images[0].pixels, [42, 77, 101, 33]);
     assert_eq!(snapshot.primitives[0].indices, [0, 1, 2]);
@@ -1069,6 +1071,11 @@ fn headless_conversion_is_self_contained_and_rejects_corruption() {
     trailing.push(0);
     for invalid in [wrong_schema, trailing, bytes[..bytes.len() - 1].to_vec(), b"not NCB".to_vec()] {
         fs::write(&path, invalid).unwrap();
-        assert!(launch::load_scene(launch::Source::Ncb, &path).is_err());
+        assert!(launch::load_scene(&loader, &path).is_err());
     }
+    // A failed document must leave a second independent decode usable in the same launch.
+    fs::write(&path, &bytes).unwrap();
+    let second = launch::load_scene(&loader, &path).unwrap();
+    let second = Scene::snapshot(second.as_com_ref()).unwrap();
+    assert_eq!(second.images[0].pixels, snapshot.images[0].pixels);
 }

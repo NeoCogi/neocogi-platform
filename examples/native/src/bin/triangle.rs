@@ -22,7 +22,8 @@ fn main() -> Result<(), neocogi_platform_examples::sdk::render::abi::RenderError
         .transpose()
         .map_err(|_| neocogi_com_sdk::NC_E_INVALID_ARG)?
         .unwrap_or(3);
-    let platform = neocogi_platform_examples::acquire_platform(launch.backend.as_deref())?;
+    let mut assembly = neocogi_platform_examples::Assembly::installed()?;
+    let platform = assembly.platform(launch.backend.as_deref(), neocogi_platform_examples::Application::Standalone)?;
     let window = platform.create_window(NcCopyFromBufferOffset::new(0, b"NeoCogi Platform triangle"), triangle::INITIAL_SIZE)?;
     triangle::render_frames(window, frames)?;
     println!("Rendered {frames} platform frames.");

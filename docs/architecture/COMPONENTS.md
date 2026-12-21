@@ -77,9 +77,9 @@ The application selects providers and parses the command line. The published pac
 
 `cargo tools stage-platform --backend glow` builds the normal Platform library
 and installs the exact output reported by Cargo under the profile's `lib/`.
-Dynamic examples compile with
-only `dynamic`. Their private loader checks the
-serialization factory before acquiring the Platform root. The Platform descriptor
+Dynamic examples compile with only `dynamic`. The private loader checks both
+files before assembly registers serialization. The same assembly binds its
+factory once and asks the loader to acquire Platform. The Platform descriptor
 identifies the backend. Optional `--backend` verifies it. Application Cargo backend features select
 static implementations only.
 No build script invokes Cargo. The contracts crate's `build::layout` owns output

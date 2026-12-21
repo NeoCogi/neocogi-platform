@@ -1,6 +1,9 @@
 //! Exercise the actual staged scene plugin without a native display.
 #![cfg(not(target_arch = "wasm32"))]
 #![allow(dead_code)]
+#[path = "support/assembly.rs"]
+mod assembly;
+use neocogi_platform_examples::{Source, Application, Files};
 #[path = "../src/launch.rs"]
 mod launch;
 #[path = "../../viewer/implementation/src/scene.rs"]
@@ -15,11 +18,9 @@ use std::path::Path;
 /// Invalid wire arguments never reach filesystem import.
 #[test]
 fn staged_loader_rejects_malformed_paths() {
-    let loader = launch::acquire_scene_loader().unwrap();
-    let info = neocogi_com_host::initialize_runtime()
-        .plugin_info(guid_from_qualified_name("neocogi.examples.gltf"))
-        .unwrap()
-        .unwrap();
+    let mut host = assembly::staged();
+    let loader = host.files(Files::Load(Source::Gltf)).unwrap();
+    let info = host.runtime().plugin_info(guid_from_qualified_name("neocogi.examples.gltf")).unwrap().unwrap();
     let path = Path::new(env!("NEOCOGI_PLUGIN_STAGE_DIR"))
         .join("lib")
         .join(neocogi_platform_examples::gltf_filename());
@@ -36,7 +37,8 @@ fn staged_loader_rejects_malformed_paths() {
 #[test]
 fn rejected_imports_preserve_per_load_diagnostics() {
     let dir = tempfile::tempdir().unwrap();
-    let loader = launch::acquire_scene_loader().unwrap();
+    let mut host = assembly::staged();
+    let loader = host.files(Files::Load(Source::Gltf)).unwrap();
     let reports = ["first.glb", "second.glb"].map(|file| {
         let path = dir.path().join(file);
         let result = loader
@@ -79,21 +81,17 @@ fn animated_palettes_survive_scene_release() {
 #[test]
 #[ignore = "requires fetched BrainStem and a prepared Platform"]
 fn viewer_session_outlives_source_and_reports_a_single_run() {
-    use neocogi_viewer_contracts::abi::{IViewerAbi, Playback, ViewerOptions};
-    #[cfg(feature = "static")]
-    let platform = neocogi_platform_examples::acquire_platform(None).unwrap();
-    #[cfg(feature = "dynamic")]
-    let platform = {
-        // Test executables live in Cargo's hashed build directory. Use the same
-        // staging root as the scene and viewer fixtures for the Platform borrow.
-        let backend = std::env::var("NEOCOGI_TEST_BACKEND").unwrap_or_else(|_| "glow".into());
-        let identity = neocogi_example_plugins::Backend::parse(&backend).unwrap().plugin_name();
-        launch::acquire::<neocogi_platform_contracts::render::platform::PlatformAbi>(neocogi_example_plugins::library_filename(), identity).unwrap()
-    };
-    let viewer = launch::acquire::<IViewerAbi>(&neocogi_platform_examples::viewer_filename(), "neocogi.examples.viewer").unwrap();
+    use neocogi_viewer_contracts::abi::{Playback, ViewerOptions};
+    let mut host = assembly::staged();
+    let platform = host.platform(assembly::backend().as_deref(), Application::Viewer(Source::Gltf)).unwrap();
+    let viewer = host.viewer().unwrap();
     let dir = tempfile::tempdir().unwrap();
     let missing = dir.path().join("missing.hdr");
-    let source = launch::load_scene(launch::Source::Gltf, &Path::new(env!("CARGO_MANIFEST_DIR")).join("gltf/assets/BrainStem.glb")).unwrap();
+    let source = launch::load_scene(
+        &host.loader(Source::Gltf).unwrap(),
+        &Path::new(env!("CARGO_MANIFEST_DIR")).join("gltf/assets/BrainStem.glb"),
+    )
+    .unwrap();
     let mut session = viewer.prepare(source.as_com_ref()).into_result().unwrap();
     drop(source);
     drop(viewer);
@@ -125,6 +123,7 @@ fn viewer_session_outlives_source_and_reports_a_single_run() {
 #[ignore = "requires both pinned model downloads"]
 fn ncb_preserves_original_models_and_sampled_animation() {
     let temp = tempfile::tempdir().unwrap();
+    let loader = assembly::staged().files(Files::Load(Source::Ncb)).unwrap();
     for model in ["BrainStem", "DamagedHelmet"] {
         let file = Path::new(env!("CARGO_MANIFEST_DIR")).join(format!("gltf/assets/{model}.glb"));
         let output = temp.path().join(format!("{model}.ncb"));
@@ -138,7 +137,7 @@ fn ncb_preserves_original_models_and_sampled_animation() {
             assert_original_jpegs(&file, &output);
         }
         let original = scene::Scene::load(&file).unwrap();
-        let loaded = launch::load_scene(launch::Source::Ncb, &output).unwrap();
+        let loaded = launch::load_scene(&loader, &output).unwrap();
         let converted = scene::Scene::snapshot(loaded.as_com_ref()).unwrap();
         drop(loaded);
         assert_eq!(original.bounds(), converted.bounds());

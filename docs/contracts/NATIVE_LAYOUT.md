@@ -17,17 +17,24 @@ The native examples also declare three private target artifacts in both
 Platform modes. These are `nc_gltf`, `nc_scene_ncb` and `nc_viewer`. All libraries use the
 target's prefix and extension. No build script invokes Cargo.
 
-Build dynamic applications with only `dynamic`. Static implementations select
-their backend with Cargo features. At startup the executable initializes its
-linked COM host. Dynamic assembly checks serialization and Platform for
-readability before loading either library. The host
-loads serialization first and then Platform through `nc_get_plugin_descriptor`,
-checking the `NCBA` marker and ABI version 4. The loader validates the
-`nc.serialization` identity and typed factory for NCB and JSON. It reads
-the backend from the Platform descriptor. Optional `--backend NAME` verifies
-that choice before native initialization or asset work. Neither library has
-a fallback. The compiler lives in Platform and emits the selected backend's
-required format.
+Build dynamic applications with only `dynamic`. After command-line parsing,
+each launch uses one runtime handle from the linked COM host and resolves one
+trusted `lib/` directory beside the executable. Integration tests supply Cargo's
+explicit staging root. The host pins loaded code for the process lifetime.
+
+For dynamic applications the loader checks both serialization and Platform
+for readability before loading either library. Assembly loads serialization
+first, checks its `nc.serialization` identity and binds the typed factory once.
+The loader then checks the Platform descriptor against any `--backend NAME`
+assertion before acquiring its root. Plugin loading uses
+`nc_get_plugin_descriptor` and validates the `NCBA` marker and ABI version 4.
+The shader compiler lives in Platform and emits the selected backend's format.
+
+Static applications check the compiled backend before registering the linked
+Platform. A static NCB viewer registers serialization before Platform. Static
+triangle and glTF playback skip serialization. The headless converter and
+loader-only tests prepare just the requested file provider, with serialization
+for NCB reads and writes. Each document acquires its own codec format.
 
 After Platform acquisition the example host loads the executable-relative
 viewer and importer. It checks their identities and acquires typed roots.

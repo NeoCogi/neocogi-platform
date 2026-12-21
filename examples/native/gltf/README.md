@@ -123,6 +123,11 @@ defines the CPU data, interface lifetimes and typed output ranges. The
 use the [scene runtime](../../scene-runtime/) for image decoding, validation,
 animation and skin palettes.
 
+The application registers the serialization factory once when required.
+Conversion uses the same host and glTF importer without acquiring a viewer
+or Platform. Each document read or write acquires its own codec format.
+A failed document leaves the importer ready for another load.
+
 `ISceneLoader` accepts a local UTF-8 path. Each load owns its diagnostic or a
 shared `IScene`. Meshes, materials and images borrow from that scene. The
 [viewer contract](../../viewer/contracts/schemas/neocogi/viewer/viewer.ncidl)

@@ -1,7 +1,4 @@
 //! Headless converter using only the linked COM host and dynamic file providers.
-#[cfg(not(target_arch = "wasm32"))]
-#[path = "../files.rs"]
-mod files;
 
 /// Keep the command usable with paths that contain spaces. The optional output
 /// defaults to the source basename with a new extension in the same directory.
@@ -25,8 +22,8 @@ fn convert() -> Result<(), String> {
         _ => return Err(usage.into()),
     };
     let destination = output.to_str().ok_or("output path must be UTF-8")?;
-    files::require_codec().map_err(|e| e.to_string())?;
-    let loader = files::acquire_scene_loader().map_err(|e| e.to_string())?;
+    let mut assembly = neocogi_platform_examples::Assembly::installed().map_err(|e| e.to_string())?;
+    let loader = assembly.files(neocogi_platform_examples::Files::Convert).map_err(|e| e.to_string())?;
     let converter = loader.query::<ISceneConverterAbi>().map_err(|e| e.to_string())?;
     let error: Option<ComArc<INcStringAbi>> = converter
         .convert(

@@ -1,15 +1,24 @@
 //! Test-only executable exercising both plugins without constructing a GPU.
+/// Report ordinary startup failures distinctly from SDK validation failures.
+#[cfg(not(target_arch = "wasm32"))]
+fn startup<T>(result: Result<T, neocogi_platform_examples::sdk::render::abi::RenderError>) -> T {
+    result.unwrap_or_else(|error| {
+        eprintln!("{error}");
+        std::process::exit(24);
+    })
+}
+
 /// Acquires the selected Platform with its built-in shader compiler.
 #[cfg(not(target_arch = "wasm32"))]
 fn main() {
-    let launch = neocogi_platform_examples::LaunchArguments::parse(std::env::args().skip(1)).unwrap_or_else(|error| {
-        eprintln!("{error}");
-        std::process::exit(24);
-    });
-    let platform = neocogi_platform_examples::acquire_platform(launch.backend.as_deref()).unwrap_or_else(|error| {
-        eprintln!("{error}");
-        std::process::exit(24);
-    });
+    use neocogi_platform_examples::{Application, Assembly, LaunchArguments};
+    let launch = startup(LaunchArguments::parse(std::env::args().skip(1)));
+    if launch.arguments == ["--help"] {
+        println!("deployment_probe [--backend NAME] [--audio|--serialization]");
+        return;
+    }
+    let mut assembly = startup(Assembly::installed());
+    let platform = startup(assembly.platform(launch.backend.as_deref(), Application::Standalone));
     // The compiler is a COM capability of this same platform root and requires no second library.
     {
         use neocogi_example_plugins::sdk::render::abi::*;
@@ -70,7 +79,7 @@ fn main() {
         capture.close().into_result().unwrap();
         println!("Dynamic audio playback and capture acquired without a window.");
     }
-    let runtime = neocogi_com_host::initialize_runtime();
+    let runtime = assembly.runtime();
     let loaded: Vec<_> = neocogi_example_plugins::Backend::ALL
         .into_iter()
         .filter(|backend| {
@@ -82,10 +91,10 @@ fn main() {
         .collect();
     assert_eq!(loaded.len(), 1, "exactly one requested backend is activated");
     let name = loaded[0].plugin_name();
-    let directory = std::env::current_exe().unwrap().parent().unwrap().join("lib");
+    let directory = assembly.directory();
     for (plugin, filename) in [
         (name, neocogi_example_plugins::library_filename()),
-        ("nc.serialization", neocogi_example_plugins::serialization_filename()),
+        ("nc.serialization", &neocogi_platform_examples::serialization_filename()),
     ] {
         let info = runtime.plugin_info(neocogi_com_sdk::guid_from_qualified_name(plugin)).unwrap().unwrap();
         assert_eq!(info.origin, neocogi_com_sdk::PluginOrigin::Dynamic { path: directory.join(filename) });

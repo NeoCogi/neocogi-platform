@@ -1,11 +1,13 @@
 # Native example assembly
 
 The native applications are triangle, gltf_damaged_helmet and gltf_brainstem.
-They share an example-owned typed platform bootstrap and the same graphics COM
-render loop in both assembly modes. Native platform-root/session behavior is
-unchanged. Each application acquires and retains one Platform root. The two viewers
-load `nc_viewer` and the scene importer in both assembly modes. Triangle
-shares the Cargo package and stages these artifacts but never loads them.
+After parsing the command line, each launch uses one linked COM runtime and
+one trusted `lib/` directory beside the executable. Dynamic applications check
+both Platform and serialization before loading either library. They register
+serialization and check its root signature once before acquiring Platform.
+Static applications check the compiled backend first and need serialization
+only for NCB playback. The viewers then load `nc_viewer` and the chosen scene
+importer. Triangle loads neither. All three retain one Platform root.
 
 Use `gltf_to_ncb INPUT.glb [OUTPUT.ncb]` to prepare a binary scene without a
 window. The tool requires only the serializer and glTF plugin. Pass `--ncb`

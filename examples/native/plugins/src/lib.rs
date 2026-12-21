@@ -18,14 +18,9 @@ pub fn library_filename() -> &'static str {
     artifacts::library_filename(artifacts::System::from_os(std::env::consts::OS))
 }
 
-/// Cargo's target-specific serialization cdylib basename, also used by relocation tests.
-pub fn serialization_filename() -> &'static str {
-    artifacts::serialization_filename(artifacts::System::from_os(std::env::consts::OS))
-}
-
 /// Both required files are checked before the host pins either implementation.
 #[derive(Debug, PartialEq)]
-struct Deployment {
+pub struct Deployment {
     /// Published nc.serialization implementation, independent of renderer choice.
     serialization: PathBuf,
     /// One prebuilt renderer, compiler and audio implementation.
@@ -35,7 +30,7 @@ struct Deployment {
 }
 
 /// Invalid backend requests reject before filesystem work. The SDK opens each path again to load it.
-fn preflight(requested: Option<&str>, directory: &Path) -> Result<Deployment, RenderError> {
+pub fn preflight(requested: Option<&str>, directory: &Path, serialization: PathBuf) -> Result<Deployment, RenderError> {
     let expected = requested
         .map(|name| {
             Backend::parse(name).ok_or_else(|| {
@@ -47,7 +42,6 @@ fn preflight(requested: Option<&str>, directory: &Path) -> Result<Deployment, Re
         })
         .transpose()?;
     let platform = directory.join(library_filename());
-    let serialization = directory.join(serialization_filename());
     require_library(&platform, || preparation_command(expected.unwrap_or(Backend::Glow)))?;
     require_library(&serialization, || {
         let profile = env!("NEOCOGI_PLUGIN_BUILD_PROFILE");
@@ -72,46 +66,43 @@ fn require_library(path: &Path, prepare: impl FnOnce() -> String) -> Result<(), 
     ))
 }
 
-/// Register the serialization provider, then load Platform and acquire its typed root.
-/// Its descriptor identifies the build-selected backend; an explicit request must agree.
-/// File admission returns an owned startup error. The SDK handles native validation.
-pub fn acquire(
-    runtime: neocogi_com_sdk::RuntimeHandle,
-    requested: Option<&str>,
-) -> Result<neocogi_com_sdk::ComArc<sdk::render::platform::PlatformAbi>, RenderError> {
-    let executable = std::env::current_exe().map_err(|_| neocogi_com_sdk::NC_E_INVALID_ARG)?;
-    let directory = executable.parent().ok_or(neocogi_com_sdk::NC_E_INVALID_ARG)?.join("lib");
-    let Deployment { platform, serialization, expected } = preflight(requested, &directory)?;
-    // SAFETY: The application ships the trusted target cdylib from the locked
-    // nc-serialization package. The linked host pins it for the process lifetime.
-    let codec = unsafe { runtime.load_plugin_library(serialization) };
-    if codec.plugin_id() != neocogi_com_sdk::guid_from_qualified_name("nc.serialization") {
-        return Err(RenderError::new(neocogi_com_sdk::NC_E_INVALID_ARG, "Expected the nc.serialization plugin"));
+impl Deployment {
+    /// The serializer admitted alongside the selected provider, ready for host registration.
+    pub fn serialization(&self) -> &Path {
+        &self.serialization
     }
-    // Validate the factory interface signature now. Callers acquire formats only when needed.
-    codec.bind_root::<neocogi_com_sdk::serialization::ISerializationPluginAbi>()?;
-    // SAFETY: The second trusted Cargo artifact is the deployment's selected
-    // Platform. The same host validates and pins its code and metadata.
-    let plugin = unsafe { runtime.load_plugin_library(platform) };
-    let backend = Backend::ALL
-        .into_iter()
-        .find(|backend| plugin.plugin_id() == neocogi_com_sdk::guid_from_qualified_name(backend.plugin_name()))
-        .ok_or_else(|| RenderError::new(neocogi_com_sdk::NC_E_INVALID_ARG, "Platform library has an unrecognized backend descriptor"))?;
-    if let Some(expected) = expected
-        && backend != expected
-    {
-        return Err(RenderError::new(
-            neocogi_com_sdk::NC_E_INVALID_ARG,
-            format!(
-                "Platform library {} uses {}; it does not identify the requested {} backend. Select it with {}.",
-                library_filename(),
-                backend.name(),
-                expected.name(),
-                preparation_command(expected)
-            ),
-        ));
+
+    /// Load the selected Platform after the application has registered serialization.
+    /// The descriptor must identify a supported backend and match any CLI assertion.
+    ///
+    /// # Safety
+    /// The caller must trust the native library in the preflight directory and
+    /// ensure it remains trusted until the host has pinned the implementation.
+    pub unsafe fn acquire(self, runtime: neocogi_com_sdk::RuntimeHandle) -> Result<neocogi_com_sdk::ComArc<sdk::render::platform::PlatformAbi>, RenderError> {
+        let Self { platform, expected, .. } = self;
+        // SAFETY: The second trusted Cargo artifact is the deployment's selected
+        // Platform. The same host validates and pins its code and metadata.
+        let plugin = unsafe { runtime.load_plugin_library(platform) };
+        let backend = Backend::ALL
+            .into_iter()
+            .find(|backend| plugin.plugin_id() == neocogi_com_sdk::guid_from_qualified_name(backend.plugin_name()))
+            .ok_or_else(|| RenderError::new(neocogi_com_sdk::NC_E_INVALID_ARG, "Platform library has an unrecognized backend descriptor"))?;
+        if let Some(expected) = expected
+            && backend != expected
+        {
+            return Err(RenderError::new(
+                neocogi_com_sdk::NC_E_INVALID_ARG,
+                format!(
+                    "Platform library {} uses {}; it does not identify the requested {} backend. Select it with {}.",
+                    library_filename(),
+                    backend.name(),
+                    expected.name(),
+                    preparation_command(expected)
+                ),
+            ));
+        }
+        plugin.acquire_root().map_err(Into::into)
     }
-    plugin.acquire_root().map_err(Into::into)
 }
 
 /// Select and deploy the library with the same profile as this application.
@@ -137,38 +128,39 @@ mod tests {
     #[test]
     fn preflight_checks_both_libraries_and_rejects_invalid_requests() {
         let root = tempfile::tempdir().unwrap();
+        let serialization = root.path().join("serialization");
+        let check = |requested| preflight(requested, root.path(), serialization.clone());
         for backend in Backend::ALL {
-            let error = preflight(Some(backend.name()), root.path()).unwrap_err();
+            let error = check(Some(backend.name())).unwrap_err();
             assert_eq!(error.status, neocogi_com_sdk::NC_E_LOAD_FAILED);
             assert!(error.message.contains(library_filename()));
             assert!(error.message.contains(&preparation_command(backend)));
             assert!(!error.message.contains("--examples"));
         }
-        assert_eq!(preflight(None, root.path()).unwrap_err().status, neocogi_com_sdk::NC_E_LOAD_FAILED);
+        assert_eq!(check(None).unwrap_err().status, neocogi_com_sdk::NC_E_LOAD_FAILED);
         let path = root.path().join(library_filename());
         std::fs::create_dir(&path).unwrap();
-        let error = preflight(None, root.path()).unwrap_err();
+        let error = check(None).unwrap_err();
         assert_eq!(error.status, neocogi_com_sdk::NC_E_LOAD_FAILED);
         assert!(error.message.contains(&path.display().to_string()));
         std::fs::remove_dir(&path).unwrap();
         std::fs::write(&path, []).unwrap();
-        let serialization = root.path().join(serialization_filename());
-        let error = preflight(None, root.path()).unwrap_err();
+        let error = check(None).unwrap_err();
         assert!(error.message.contains(&serialization.display().to_string()));
         assert!(error.message.contains("--features dynamic"));
         std::fs::write(&serialization, []).unwrap();
         let mut deployment = Deployment {
             platform: path,
-            serialization,
+            serialization: serialization.clone(),
             expected: None,
         };
-        assert_eq!(preflight(None, root.path()).unwrap(), deployment);
+        assert_eq!(check(None).unwrap(), deployment);
         for backend in Backend::ALL {
             deployment.expected = Some(backend);
-            assert_eq!(preflight(Some(backend.name()), root.path()).unwrap(), deployment);
+            assert_eq!(check(Some(backend.name())).unwrap(), deployment);
         }
         for unknown in ["", "GLow", "metal", "../vulkan"] {
-            assert_eq!(preflight(Some(unknown), root.path()).unwrap_err().status, neocogi_com_sdk::NC_E_INVALID_ARG);
+            assert_eq!(check(Some(unknown)).unwrap_err().status, neocogi_com_sdk::NC_E_INVALID_ARG);
         }
     }
 }

@@ -1,38 +1,17 @@
 //! Native sample host. Choose providers and transfer a typed scene into a viewer session.
-#[path = "files.rs"]
-mod files;
-pub(crate) use files::{acquire, acquire_scene_loader};
 use neocogi_com_sdk::{ComArc, ComStringExt, NcCopyFromBufferOffset};
-use neocogi_platform_examples::{viewer_filename, ncb_filename};
+use neocogi_platform_examples::{Application, Assembly, Source};
 use neocogi_scene_contracts::abi::{ISceneAbi, ISceneLoaderAbi};
-use neocogi_viewer_contracts::abi::{IViewerAbi, Playback, ViewerOptions};
+use neocogi_viewer_contracts::abi::{Playback, ViewerOptions};
 use std::path::{Path, PathBuf};
 
-/// Select one input provider before importing, without probing other formats.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub(crate) enum Source {
-    /// Original interchange file, including external buffers and images.
-    Gltf,
-    /// Converted self-contained binary scene with embedded source images.
-    Ncb,
-}
-
-/// Preserve the file diagnostic from this load even after releasing the loader.
-pub(crate) fn load_scene(source: Source, path: &Path) -> Result<ComArc<ISceneAbi>, String> {
-    let loader = match source {
-        Source::Gltf => acquire_scene_loader(),
-        Source::Ncb => {
-            files::require_codec().map_err(|error| error.to_string())?;
-            acquire::<ISceneLoaderAbi>(&ncb_filename(), "neocogi.examples.scene_ncb")
-        }
-    }
-    .map_err(|error| error.to_string())?;
+/// Preserve the file diagnostic from this load, independent of the loader's lifetime.
+pub(crate) fn load_scene(loader: &ComArc<ISceneLoaderAbi>, path: &Path) -> Result<ComArc<ISceneAbi>, String> {
     let path = path.to_str().ok_or("scene paths must be UTF-8")?;
     let report = loader
         .load(NcCopyFromBufferOffset::new(0, path.as_bytes()))
         .into_result()
         .map_err(|e| e.to_string())?;
-    drop(loader);
     let scene: Option<ComArc<ISceneAbi>> = report.scene().into_result().map_err(|e| e.to_string())?.into();
     scene.ok_or_else(|| {
         report
@@ -139,9 +118,12 @@ pub fn run(model: &str) -> Result<(), String> {
     let Some(options) = Options::parse(model, std::env::args().skip(1))? else {
         return Ok(());
     };
-    let platform = neocogi_platform_examples::acquire_platform(options.backend.as_deref()).map_err(|error| format!("graphics setup: {error}"))?;
-    let viewer = acquire::<IViewerAbi>(&viewer_filename(), "neocogi.examples.viewer").map_err(|e| e.to_string())?;
-    let scene = load_scene(options.source, &options.asset)?;
+    let mut assembly = Assembly::installed().map_err(|e| e.to_string())?;
+    let platform = assembly
+        .platform(options.backend.as_deref(), Application::Viewer(options.source))
+        .map_err(|error| format!("graphics setup: {error}"))?;
+    let viewer = assembly.viewer().map_err(|e| e.to_string())?;
+    let scene = load_scene(&assembly.loader(options.source).map_err(|e| e.to_string())?, &options.asset)?;
     let mut session = viewer
         .prepare(scene.as_com_ref())
         .into_result()

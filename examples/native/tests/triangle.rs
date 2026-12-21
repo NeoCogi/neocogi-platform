@@ -11,22 +11,8 @@ use std::{
     rc::Rc,
 };
 
-/// Cargo puts integration-test executables below the profile, while application loading is executable-relative.
-/// Copy the composition's exact staged filenames beside this executable before acquisition; the SDK pins
-/// loaded code for process lifetime, so these test-owned copies retire with Cargo's target cleanup.
-#[cfg(feature = "dynamic")]
-fn stage_test_plugins() -> neocogi_example_plugins::Backend {
-    let executable = std::env::current_exe().unwrap();
-    let profile = executable.ancestors().find(|path| path.join(".cargo-lock").is_file()).unwrap().to_path_buf();
-    let directory = executable.parent().unwrap().join("lib");
-    std::fs::create_dir_all(&directory).unwrap();
-    let requested = std::env::var("NEOCOGI_TEST_BACKEND").ok();
-    let backend = neocogi_example_plugins::Backend::parse(requested.as_deref().unwrap_or("glow")).expect("known test backend");
-    for filename in [neocogi_example_plugins::library_filename(), neocogi_example_plugins::serialization_filename()] {
-        std::fs::copy(profile.join("lib").join(filename), directory.join(filename)).unwrap();
-    }
-    backend
-}
+#[path = "support/assembly.rs"]
+mod assembly;
 
 #[com_object(persist = false, interfaces(IPlatformWindow, IRenderer, IRenderResourceGroupFactory, IRenderSurfaceFactory))]
 /// Counts application size queries and successful submissions while forwarding real native capabilities.
@@ -214,11 +200,9 @@ impl IRenderer for ObservedWindow {
 #[test]
 #[ignore = "requires a native display/adapter; Glow also permits SDL_VIDEODRIVER=offscreen"]
 fn triangle_uses_current_drawable_pixels_and_suspended_iterations_do_not_consume_frames() {
-    #[cfg(feature = "dynamic")]
-    let requested = Some(stage_test_plugins().name());
-    #[cfg(feature = "static")]
-    let requested = None;
-    let platform = neocogi_platform_examples::acquire_platform(requested).unwrap();
+    let platform = assembly::staged()
+        .platform(assembly::backend().as_deref(), neocogi_platform_examples::Application::Standalone)
+        .unwrap();
     for suspended in [false, true] {
         let window = platform
             .create_window(
