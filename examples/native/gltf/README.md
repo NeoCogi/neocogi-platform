@@ -59,7 +59,10 @@ input. Keep the original asset licenses with converted files.
 The reader accepts at most 128 MiB of encoded data, 64 MiB of decoded RGBA8
 per image and 128 MiB of decoded images per scene. It rejects invalid indices,
 node orders, animation keys, unsupported versions and trailing data before
-publishing a scene. Both loaders share the same pose evaluation code.
+publishing a scene. Both loaders share the same pose evaluation code. Each
+loader validates the imported scene once and reports file errors, including
+invalid transforms, through an owned load diagnostic. Invalid path arguments
+fail the call directly. Conversion validates before creating the destination.
 
 Both cameras initially fit the model's world-space bounds. Resize updates the
 projection without resetting orientation or pan. Focus loss and resize end

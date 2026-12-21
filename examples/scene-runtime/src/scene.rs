@@ -117,6 +117,23 @@ pub struct Scene {
     pub rig: Rig,
 }
 
+/// An imported scene whose relationships and numeric data passed validation.
+/// Publication and encoding consume it without exposing a mutable intermediate.
+pub struct ValidatedScene(Scene);
+
+impl ValidatedScene {
+    /// Keep the precise file rejection while the loader can still report it.
+    pub fn new(scene: Scene) -> Result<Self, String> {
+        scene.validate().map_err(str::to_owned)?;
+        Ok(Self(scene))
+    }
+
+    /// Transfer the checked buffers to their final COM or archive owners.
+    pub(crate) fn into_inner(self) -> Scene {
+        self.0
+    }
+}
+
 /// Parent ordering, authored transforms and animation channels for all instances.
 #[derive(ComSerialize, ComDeserialize)]
 pub struct Rig {
@@ -241,7 +258,7 @@ impl Scene {
     /// Validate every relationship before computing bounds or sampling an untrusted
     /// document. In particular, an order of the right length can still contain
     /// duplicates, cycles, or references to a parent that has not been evaluated.
-    pub fn validate(&self) -> Result<(), &'static str> {
+    fn validate(&self) -> Result<(), &'static str> {
         let rig = &self.rig;
         let nodes = rig.nodes.len();
         if self.primitives.is_empty() || rig.order.len() != nodes {

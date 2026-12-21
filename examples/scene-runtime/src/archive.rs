@@ -1,6 +1,6 @@
 //! One bounded NCB document per scene. The dynamic format plugin controls the
 //! encoding. The scene schema stores actual components and complete animation.
-use super::scene::{Image, Primitive, Rig, Scene, MAX_IMAGE_BYTES};
+use super::scene::{Image, Primitive, Rig, Scene, ValidatedScene, MAX_IMAGE_BYTES};
 use neocogi_scene_contracts::abi::Material;
 use neocogi_com_sdk::{
     ComSerialize, ComDeserialize, RuntimeHandle, guid_from_qualified_name,
@@ -75,7 +75,7 @@ pub fn decode_images(sources: &[Vec<u8>]) -> Result<Vec<Image>, String> {
 impl Document {
     /// Decode sources once for a renderable scene. Reject unsupported versions
     /// before opening decoders or sampling any animation.
-    fn unpack(self) -> Result<Scene, String> {
+    fn unpack(self) -> Result<ValidatedScene, String> {
         if self.schema != SCHEMA {
             return Err("unsupported NCB scene version".into());
         }
@@ -85,8 +85,7 @@ impl Document {
             images: decode_images(&self.images)?,
             rig: self.rig,
         };
-        scene.validate()?;
-        Ok(scene)
+        ValidatedScene::new(scene)
     }
 }
 
@@ -103,7 +102,7 @@ fn format(runtime: RuntimeHandle) -> Result<Format, String> {
 /// Serialize before creating the destination. Refuse to overwrite a source or
 /// an existing conversion and remove only a partial file created in this call.
 pub fn save(runtime: RuntimeHandle, scene: Scene, images: Vec<Vec<u8>>, path: &Path) -> Result<(), String> {
-    scene.validate()?;
+    let scene = ValidatedScene::new(scene)?.into_inner();
     if images.len() != scene.images.len() {
         return Err("source image table changed during conversion".into());
     }
@@ -129,7 +128,7 @@ pub fn save(runtime: RuntimeHandle, scene: Scene, images: Vec<Vec<u8>>, path: &P
 
 /// Limit actual reads even if the file changes after opening. The SDK rejects
 /// trailing input and incomplete documents. Validate relationships before use.
-pub fn load(runtime: RuntimeHandle, path: &Path) -> Result<Scene, String> {
+pub fn load(runtime: RuntimeHandle, path: &Path) -> Result<ValidatedScene, String> {
     let mut bytes = Vec::new();
     File::open(path)
         .and_then(|file| file.take(LIMITS.bytes as u64 + 1).read_to_end(&mut bytes))
@@ -141,4 +140,37 @@ pub fn load(runtime: RuntimeHandle, path: &Path) -> Result<Scene, String> {
         .deserialize::<Document>(&bytes)
         .map_err(|e| format!("{}: invalid NCB scene ({e})", path.display()))?;
     doc.unpack()
+}
+
+/// A well-formed document can contain invalid relationships even when every
+/// field decoded successfully. Reject it before any pose sampling or publication.
+#[test]
+fn unpack_rejects_an_unknown_node() {
+    let doc = Document {
+        schema: SCHEMA,
+        primitives: vec![Primitive {
+            binding: crate::scene::Binding { node: 0, skin: None },
+            material: 0,
+            vertices: vec![],
+            indices: vec![],
+        }],
+        materials: vec![],
+        images: vec![],
+        rig: Rig {
+            nodes: vec![crate::scene::Node {
+                parent: None,
+                rest: crate::scene::Transform {
+                    translation: [0.; 3],
+                    rotation: [0., 0., 0., 1.],
+                    scale: [1.; 3],
+                },
+                matrix: None,
+            }],
+            order: vec![1],
+            skins: vec![],
+            channels: vec![],
+            duration: 0.,
+        },
+    };
+    assert_eq!(doc.unpack().err().as_deref(), Some("unknown node"));
 }

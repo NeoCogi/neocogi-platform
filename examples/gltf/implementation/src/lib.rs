@@ -3,7 +3,7 @@
 mod scene;
 use neocogi_com_sdk::{ComArc, ComBox, ComOption, ComResult, INcStringAbi, NcCopyFromBufferOffset, NcStatus, NcString, RuntimeHandle, com_object};
 use neocogi_scene_contracts::abi::*;
-use neocogi_scene_runtime::{archive, local_path, outcome};
+use neocogi_scene_runtime::{archive, local_path, outcome, scene::ValidatedScene};
 
 /// Bind the host runtime used to locate the optional NCB codec during conversion.
 #[neocogi_com_sdk::plugin(name = "neocogi.examples.gltf")]
@@ -17,7 +17,7 @@ struct Loader(RuntimeHandle);
 
 impl ISceneLoader for Loader {
     fn load(&self, path: NcCopyFromBufferOffset<'_, u8>) -> ComResult<ComBox<ISceneLoadAbi>, NcStatus> {
-        outcome(path, scene::load)
+        outcome(path, |file| scene::load(file).and_then(ValidatedScene::new))
     }
 }
 

@@ -17,6 +17,8 @@ mod scene;
 mod shaders;
 #[path = "support/snapshot.rs"]
 mod snapshot;
+#[path = "support/triangle_asset.rs"]
+mod triangle_asset;
 include!("../../viewer/implementation/src/presentation.rs");
 #[path = "support/viewer_tests.rs"]
 mod tests;

@@ -288,7 +288,7 @@ fn pinned_assets_import_and_brainstem_deforms() {
 #[test]
 fn borrowed_mesh_streams_validate_ranges_and_indices() {
     use neocogi_com_sdk::{NcOutputBuffer, NC_E_OUT_OF_RANGE};
-    let scene = neocogi_scene_runtime::publish(fixture(|_, _| {}).unwrap()).unwrap();
+    let scene = neocogi_scene_runtime::publish(ValidatedScene::new(fixture(|_, _| {}).unwrap()).unwrap()).unwrap();
     let info = scene.info().into_result().unwrap();
     assert_eq!(info.meshes, 1);
     assert_eq!(scene.mesh(info.meshes).into_result().err(), Some(NC_E_OUT_OF_RANGE));
@@ -313,7 +313,7 @@ fn borrowed_mesh_streams_validate_ranges_and_indices() {
 #[test]
 fn sampled_poses_outlive_all_scene_owners() {
     use neocogi_com_sdk::{NcOutputBuffer, NC_E_OUT_OF_RANGE};
-    let scene = neocogi_scene_runtime::publish(fixture(|_, _| {}).unwrap()).unwrap();
+    let scene = neocogi_scene_runtime::publish(ValidatedScene::new(fixture(|_, _| {}).unwrap()).unwrap()).unwrap();
     let animation = scene.animation().into_result().unwrap();
     drop(scene);
     assert_eq!(animation.duration().into_result().unwrap(), 2.);
@@ -340,10 +340,8 @@ fn sampled_poses_outlive_all_scene_owners() {
 fn invalid_scene_relationships_reject_before_sampling() {
     let reject = |mutate: fn(&mut Scene)| {
         let mut scene = fixture(|_, _| {}).unwrap();
-        scene.validate().unwrap();
         mutate(&mut scene);
-        assert!(scene.validate().is_err());
-        assert!(neocogi_scene_runtime::publish(scene).is_err());
+        assert!(ValidatedScene::new(scene).is_err());
     };
     reject(|s| s.rig.order[0] = usize::MAX);
     reject(|s| s.rig.order[1] = s.rig.order[0]);

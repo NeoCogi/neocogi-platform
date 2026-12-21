@@ -10,6 +10,8 @@ mod launch;
 mod scene;
 #[path = "support/snapshot.rs"]
 mod snapshot;
+#[path = "support/triangle_asset.rs"]
+mod triangle_asset;
 
 use neocogi_com_sdk::{ComStringExt, NC_E_INVALID_ARG, NcCopyFromBufferOffset, PluginOrigin, guid_from_qualified_name};
 use std::path::Path;
@@ -181,5 +183,75 @@ fn assert_original_jpegs(file: &Path, output: &Path) {
         let count = view["byteLength"].as_u64().unwrap() as usize;
         let jpeg = &binary[offset..offset + count];
         assert_eq!(ncb.windows(count).filter(|w| *w == jpeg).count(), 1);
+    }
+}
+
+/// The same invalid TRS rotation must preserve its diagnostic through both
+/// file loaders and the converter, including after subsequent successful work.
+#[test]
+fn invalid_node_transforms_are_owned_file_errors() {
+    use neocogi_com_sdk::{ComArc, INcStringAbi};
+    use neocogi_scene_contracts::abi::{ISceneAbi, ISceneConverterAbi};
+    let dir = tempfile::tempdir().unwrap();
+    let root = dir.path();
+    let rotation = [0.5f32, -0.5, 0.5, -0.5];
+    let write = |q: [f32; 4]| {
+        triangle_asset::write_triangle(root, None, None, |_, json, _| {
+            json["nodes"][0]["rotation"] = serde_json::json!(q);
+        })
+    };
+    let bad = root.join("invalid.gltf");
+    std::fs::rename(write([0.; 4]), &bad).unwrap();
+    let good = write(rotation);
+    let destination = root.join("scene.ncb");
+    let mut host = assembly::staged();
+    let gltf = host.files(Files::Convert).unwrap();
+    let converter = gltf.query::<ISceneConverterAbi>().unwrap();
+    let convert = |source: &Path| -> Option<ComArc<INcStringAbi>> {
+        converter
+            .convert(
+                NcCopyFromBufferOffset::new(0, source.to_str().unwrap().as_bytes()),
+                NcCopyFromBufferOffset::new(0, destination.to_str().unwrap().as_bytes()),
+            )
+            .into_result()
+            .unwrap()
+            .into()
+    };
+    let error = convert(&bad).unwrap();
+    assert!(!destination.exists());
+    assert!(convert(&good).is_none());
+    drop(converter);
+    assert_eq!(error.to_string().unwrap(), "invalid node transform");
+
+    // Locate the one known XYZW payload in this exact private document.
+    // Its shape and schema must still decode after changing the four scalars.
+    let mut bytes = std::fs::read(&destination).unwrap();
+    let needle: Vec<_> = rotation.into_iter().flat_map(f32::to_le_bytes).collect();
+    let mut matches = bytes.windows(needle.len()).enumerate().filter(|(_, value)| *value == needle);
+    let (start, _) = matches.next().expect("encoded rotation");
+    assert!(matches.next().is_none());
+    bytes[start..start + needle.len()].fill(0);
+    let invalid = root.join("invalid.ncb");
+    std::fs::write(&invalid, bytes).unwrap();
+    // Conversion has already registered the serializer for this assembly.
+    let ncb = host.loader(Source::Ncb).unwrap();
+    for (loader, rejected, valid) in [(gltf, bad, good), (ncb, invalid, destination)] {
+        let load = |file: &Path| {
+            loader
+                .load(NcCopyFromBufferOffset::new(0, file.to_str().unwrap().as_bytes()))
+                .into_result()
+                .unwrap()
+        };
+        let failure = load(&rejected);
+        let success = load(&valid);
+        drop(loader);
+        let scene: Option<ComArc<ISceneAbi>> = failure.scene().into_result().unwrap().into();
+        assert!(scene.is_none());
+        let reason = failure.diagnostic().into_result().unwrap();
+        drop(failure);
+        assert_eq!(reason.to_string().unwrap(), "invalid node transform");
+        let scene: Option<ComArc<ISceneAbi>> = success.scene().into_result().unwrap().into();
+        assert!(scene.is_some());
+        assert!(success.diagnostic().into_result().unwrap().to_string().unwrap().is_empty());
     }
 }

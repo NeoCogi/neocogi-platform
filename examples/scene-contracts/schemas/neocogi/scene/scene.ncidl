@@ -144,7 +144,9 @@ interface ISceneLoad {
 
 /// Scene importer root. No GPU, window or renderer access is required.
 interface ISceneLoader {
-    /// Read a local UTF-8 path at offset zero. Relative references resolve beside the file.
+    /// Read a nonempty local UTF-8 path at offset zero without embedded NULs.
+    /// Malformed path arguments fail the call. File and scene validation failures
+    /// return a load report with an owned reason. Resolve references beside the file.
     fn load(&self, path: &[u8]) -> ComResult<ComBox<ISceneLoad>, Status>;
 }
 

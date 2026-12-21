@@ -7,7 +7,7 @@ use neocogi_com_sdk::{
     NcStatus, NcString, com_object,
 };
 use neocogi_scene_contracts::abi::*;
-use scene::{Binding, Rig, Scene};
+use scene::{Binding, Rig, ValidatedScene};
 use std::{path::Path, rc::Rc};
 
 /// A path is one complete local UTF-8 string, never a partial buffer.
@@ -18,8 +18,9 @@ pub fn local_path<'a>(path: &'a NcCopyFromBufferOffset<'_, u8>) -> Result<&'a Pa
     std::str::from_utf8(path.as_slice()).map(Path::new).map_err(|_| NC_E_INVALID_ARG)
 }
 
-/// Both providers use the same success, failure and diagnostic ownership.
-pub fn outcome(path: NcCopyFromBufferOffset<'_, u8>, load: impl FnOnce(&Path) -> Result<Scene, String>) -> ComResult<ComBox<ISceneLoadAbi>, NcStatus> {
+/// Invalid path arguments and COM allocation errors are outer failures. File
+/// and relationship errors belong to the independently owned load report.
+pub fn outcome(path: NcCopyFromBufferOffset<'_, u8>, load: impl FnOnce(&Path) -> Result<ValidatedScene, String>) -> ComResult<ComBox<ISceneLoadAbi>, NcStatus> {
     ComResult::from_fn(|| {
         let result = match load(local_path(&path)?) {
             Ok(scene) => Ok(publish(scene)?),
@@ -188,10 +189,10 @@ struct LoadedScene {
     animation: ComArc<IAnimationAbi>,
 }
 
-/// Move imported buffers into their final owners. Drop all intermediate
+/// Move validated buffers into their final owners. Drop all intermediate
 /// owners if any object fails construction before the scene is published.
-pub fn publish(scene: Scene) -> Result<ComArc<ISceneAbi>, NcStatus> {
-    scene.validate().map_err(|_| NC_E_INVALID_ARG)?;
+pub fn publish(scene: ValidatedScene) -> Result<ComArc<ISceneAbi>, NcStatus> {
+    let scene = scene.into_inner();
     let (center, radius) = scene.bounds();
     let info = SceneInfo {
         meshes: count(scene.primitives.len())?,
