@@ -1,0 +1,326 @@
+//! Viewer preparation uses only selected mesh dependencies. File conversion preserves every source slot.
+use super::*;
+use neocogi_platform_examples::Source;
+use neocogi_scene_contracts::abi::{
+    ISceneAbi, IScene, ISceneVtblFor, SceneInfo, IMeshAbi, IMaterialAbi, IImage, IImageAbi, IImageVtblFor, ImageSize, IAnimationAbi,
+};
+use neocogi_com_sdk::{ComRef, NcOutputWriter, NC_E_INVALID_ARG, NC_E_OUT_OF_RANGE};
+
+/// Compare the complete indexed inventory before projecting either scene into viewer slots.
+fn compare_conversion(file: &std::path::Path) -> [ComArc<ISceneAbi>; 2] {
+    let output = file.with_extension("ncb");
+    let result = std::process::Command::new(env!("CARGO_BIN_EXE_gltf_to_ncb"))
+        .arg(file)
+        .arg(&output)
+        .output()
+        .unwrap();
+    assert!(result.status.success(), "{}", String::from_utf8_lossy(&result.stderr));
+    let original = snapshot::load(Source::Gltf, file).unwrap();
+    let converted = snapshot::load(Source::Ncb, &output).unwrap();
+    snapshot::assert_inventory(&original, &converted);
+    [original, converted]
+}
+
+/// Write one triangle using the fallback material beyond any unused source slots.
+#[cfg(all(feature = "test-support", feature = "glow"))]
+fn fallback_triangle(root: &std::path::Path, unused: usize) -> std::path::PathBuf {
+    write_triangle(root, None, None, |_, document, _| {
+        document["meshes"][0]["primitives"][0].as_object_mut().unwrap().remove("material");
+        document["materials"] = serde_json::Value::Array(vec![serde_json::json!({}); unused]);
+    })
+}
+
+/// The real converter and loaders must keep fallback index 1,024 while the viewer draws one atlas.
+#[cfg(all(feature = "test-support", feature = "glow"))]
+#[test]
+#[ignore = "requires a native SDL GL driver, SDL_VIDEODRIVER=offscreen is sufficient"]
+fn unused_materials_do_not_change_visible_resources_or_pixels() {
+    let _native = NATIVE_SESSION.lock().unwrap();
+    let _runtime = neocogi_com_host::initialize_runtime();
+    let control = tempfile::tempdir().unwrap();
+    let plain = snapshot::load(Source::Gltf, &fallback_triangle(control.path(), 0)).unwrap();
+    let dir = tempfile::tempdir().unwrap();
+    let file = fallback_triangle(dir.path(), 1024);
+    let [original, converted] = compare_conversion(&file);
+    for source in [&original, &converted] {
+        assert_eq!(source.info().into_result().unwrap().materials, 1025);
+        assert_eq!(source.mesh(0).into_result().unwrap().info().into_result().unwrap().material, 1024);
+    }
+
+    let lighting = camera_lighting(Background::Hidden);
+    let native = neocogi_platform_examples::sdk::platform::testing::window("viewer atlas inventory", Size { width: 64, height: 64 }).unwrap();
+    let target = Target::new(native.window).unwrap();
+    let size = target.window.size().into_result().unwrap();
+    let draw = |source: ComArc<ISceneAbi>, invocation| {
+        let scene = Scene::snapshot(source.as_com_ref()).unwrap();
+        drop(source);
+        let (center, radius) = scene.bounds();
+        let mut graphics = Graphics::new(&scene, prepare_materials(&scene).unwrap(), &lighting.environment, &target.resources).unwrap();
+        assert_eq!(scene.materials.len(), 1);
+        assert_eq!(scene.primitives[0].material, 0);
+        assert_eq!(graphics.materials.len(), 1);
+        drop(scene);
+        target
+            .render(&mut graphics, &Camera::new(center, radius, size), 0., &lighting, invocation)
+            .unwrap();
+        let pixels = native.probe.pixels().unwrap();
+        let offset = ((size.height / 2 * size.width + size.width / 2) * 4) as usize;
+        assert_ne!(&pixels[offset..offset + 4], &pixels[..4], "the triangle must be visible");
+        pixels
+    };
+    let expected = draw(plain, 1);
+    assert!(draw(original, 2) == expected, "adding unused materials changed the glTF pixels");
+    assert!(draw(converted, 3) == expected, "conversion changed the NCB pixels");
+}
+
+/// Four rigid instances visit source materials in order 2, 2, 0, 1. The first
+/// emissive texture and the AO-only material share image 2. Image 1 is unused.
+fn shared_scene(root: &std::path::Path) -> std::path::PathBuf {
+    use serde_json::json;
+    write_triangle(root, None, None, |root, document, _| {
+        for i in 0..3 {
+            image::RgbaImage::from_pixel(1, 1, image::Rgba([10 + i, 20, 30, 255]))
+                .save(root.join(format!("{i}.png")))
+                .unwrap();
+        }
+        document["images"] = json!([{"uri":"0.png"}, {"uri":"1.png"}, {"uri":"2.png"}]);
+        document["textures"] = json!([{"source":0}, {"source":2}]);
+        document["materials"] = json!([
+            {"occlusionTexture":{"index":1}},
+            {"pbrMetallicRoughness":{"baseColorTexture":{"index":0}}},
+            {"emissiveTexture":{"index":1}}
+        ]);
+        let mut meshes = vec![document["meshes"][0].clone(); 3];
+        for (index, mesh) in meshes.iter_mut().enumerate() {
+            mesh["primitives"][0]["material"] = json!(index);
+        }
+        document["meshes"] = json!(meshes);
+        document["nodes"] = json!([
+            {"mesh":2,"translation":[1.,0.,0.]}, {"mesh":2,"translation":[2.,0.,0.]},
+            {"mesh":0,"translation":[3.,0.,0.]}, {"mesh":1,"translation":[4.,0.,0.]}
+        ]);
+        // The importer visits the selected roots by popping its traversal stack.
+        document["scenes"][0]["nodes"] = json!([3, 2, 1, 0]);
+    })
+}
+
+/// One changed response per generated COM scene. Others forward to a real loader.
+enum Reply {
+    /// The provider can report more objects than the viewer needs to fetch.
+    LargeInventory,
+    /// The first mesh's original material is outside the reported inventory.
+    BadMaterial,
+    /// The first material's original image is outside the reported inventory.
+    BadImage,
+    /// Declare an invalid extent or return three bytes for a complete RGBA8 texel.
+    IncompleteImage(ComBox<IImageAbi>),
+}
+
+/// Shared COM getters need to record their original indices for inspection after release.
+#[derive(Default)]
+struct Requests {
+    /// Ordered source material IDs, including duplicate requests if any.
+    materials: RefCell<Vec<u32>>,
+    /// Ordered source image IDs across all materials and channels.
+    images: RefCell<Vec<u32>>,
+}
+
+#[com_object(persist = false, interfaces(IScene))]
+/// Own the backing scene for all borrowed item responses.
+struct ProbeScene {
+    /// Real geometry, material and animation owners.
+    inner: ComArc<ISceneAbi>,
+    /// Selected response variation.
+    reply: Reply,
+    /// Observations survive the provider.
+    calls: Rc<Requests>,
+}
+
+impl IScene for ProbeScene {
+    /// Modify only the declared inventory. Original geometry and bounds remain unchanged.
+    fn info(&self) -> ComResult<SceneInfo, NcStatus> {
+        ComResult::from_fn(|| {
+            let mut info = self.inner.info().into_result()?;
+            match self.reply {
+                Reply::LargeInventory => {
+                    info.materials = u32::MAX;
+                    info.images = u32::MAX;
+                }
+                Reply::BadMaterial => info.materials = 2,
+                Reply::BadImage => info.images = 2,
+                Reply::IncompleteImage(_) => {}
+            }
+            Ok(info)
+        })
+    }
+    /// Preserve original mesh order and material IDs.
+    fn mesh(&self, index: u32) -> ComResult<ComRef<'_, IMeshAbi>, NcStatus> {
+        self.inner.mesh(index)
+    }
+    /// Observe one selected material lookup outside any foreign call.
+    fn material(&self, index: u32) -> ComResult<ComRef<'_, IMaterialAbi>, NcStatus> {
+        self.calls.materials.borrow_mut().push(index);
+        self.inner.material(index)
+    }
+    /// Only an incomplete image case replaces a valid shared image.
+    fn image(&self, index: u32) -> ComResult<ComRef<'_, IImageAbi>, NcStatus> {
+        self.calls.images.borrow_mut().push(index);
+        if let Reply::IncompleteImage(image) = &self.reply {
+            ComResult::Ok(image.as_com_ref())
+        } else {
+            self.inner.image(index)
+        }
+    }
+    /// A real independent pose tests mesh ordinals after the source owner drops.
+    fn animation(&self) -> ComResult<ComArc<IAnimationAbi>, NcStatus> {
+        self.inner.animation()
+    }
+}
+
+#[com_object(persist = false, interfaces(IImage), ownership = exclusive)]
+/// An image with three initialized bytes of backing storage.
+struct ShortImage {
+    /// The viewer must validate this extent before requesting any pixels.
+    size: ImageSize,
+}
+impl IImage for ShortImage {
+    /// Return the controlled dimensions through the generated wire record.
+    fn size(&self) -> ComResult<ImageSize, NcStatus> {
+        ComResult::Ok(self.size)
+    }
+    /// A successful transport with an incomplete range still rejects the snapshot.
+    fn pixels(&self, mut output: NcOutputWriter<'_, u8>) -> ComResult<(), NcStatus> {
+        output.extend_from_slice(&[1, 2, 3]).into()
+    }
+}
+
+/// A viewer fetches each selected original object once, preserving all pose indices.
+/// The unselected image is still present and byte-identical in the converted file.
+#[test]
+fn dense_slots_preserve_shared_images_and_original_pose_order() {
+    use scene::ImageSlot::{Empty, Image};
+    let dir = tempfile::tempdir().unwrap();
+    let file = shared_scene(dir.path());
+    for inner in compare_conversion(&file) {
+        let calls = Rc::new(Requests::default());
+        let source: ComArc<ISceneAbi> = ComArc::new(ProbeScene {
+            inner,
+            reply: Reply::LargeInventory,
+            calls: calls.clone(),
+        });
+        let scene = Scene::snapshot(source.as_com_ref()).unwrap();
+        drop(source);
+        assert_eq!(*calls.materials.borrow(), [2, 0, 1]);
+        assert_eq!(*calls.images.borrow(), [2, 0]);
+        assert_eq!(scene.primitives.iter().map(|mesh| mesh.material).collect::<Vec<_>>(), [0, 0, 1, 2]);
+        assert_eq!(scene.materials.len(), 3);
+        assert_eq!(scene.materials[0].images, [Empty, Empty, Empty, Image(0)]);
+        assert_eq!(scene.materials[1].images, [Empty; 4]);
+        assert_eq!(scene.materials[1].occlusion, Image(0));
+        assert_eq!(scene.materials[2].images[0], Image(1));
+        assert_eq!(scene.images.len(), 2);
+        assert_eq!(scene.images[0].pixels[0], 12);
+        assert_eq!(scene.images[1].pixels[0], 10);
+        let mut pose = scene.sampler().unwrap();
+        drop(scene);
+        pose.sample(0.).unwrap();
+        for mesh in 0..4 {
+            let world = pose.palette(mesh, 0).unwrap().next().unwrap();
+            assert_eq!(world.col[3].x, (mesh + 1) as f32);
+        }
+    }
+}
+
+/// A selected invalid reference or incomplete pixel read never produces a partial scene.
+#[test]
+fn malformed_selected_dependencies_fail_before_publication() {
+    let dir = tempfile::tempdir().unwrap();
+    let inner = snapshot::load(Source::Gltf, &shared_scene(dir.path())).unwrap();
+    let short = |width, height| Reply::IncompleteImage(ComBox::new(ShortImage { size: ImageSize { width, height } }));
+    for (reply, expected) in [
+        (Reply::BadMaterial, NC_E_INVALID_ARG),
+        (Reply::BadImage, NC_E_OUT_OF_RANGE),
+        (short(1, 1), NC_E_INVALID_ARG),
+        (short(0, 1), NC_E_OUT_OF_RANGE),
+        (short(4097, 4096), NC_E_OUT_OF_RANGE),
+        (short(u32::MAX, u32::MAX), NC_E_OUT_OF_RANGE),
+    ] {
+        let bad_material = matches!(reply, Reply::BadMaterial);
+        let bad_reference = matches!(reply, Reply::BadMaterial | Reply::BadImage);
+        let calls = Rc::new(Requests::default());
+        let source: ComArc<ISceneAbi> = ComArc::new(ProbeScene {
+            inner: inner.clone(),
+            reply,
+            calls: calls.clone(),
+        });
+        assert_eq!(Scene::snapshot(source.as_com_ref()).err(), Some(expected));
+        if bad_material {
+            assert!(calls.materials.borrow().is_empty());
+        }
+        if bad_reference {
+            assert!(calls.images.borrow().is_empty());
+        }
+    }
+}
+
+/// A one-texture group admits the first layout and rejects the second. The same
+/// factory must then admit a fresh upload and report zero retained bytes after drop.
+#[cfg(feature = "test-support")]
+#[test]
+#[ignore = "requires a native SDL display, Glow also permits SDL_VIDEODRIVER=offscreen"]
+fn late_atlas_upload_failure_refunds_every_completed_owner() {
+    let _native = NATIVE_SESSION.lock().unwrap();
+    let _runtime = neocogi_com_host::initialize_runtime();
+    let dir = tempfile::tempdir().unwrap();
+    let scene = Scene::load(&shared_scene(dir.path())).unwrap();
+    let native = neocogi_platform_examples::sdk::platform::testing::window("bounded atlas upload", Size { width: 64, height: 64 }).unwrap();
+    let device = native.probe.logical().unwrap();
+    let groups = native.window.query::<IRenderResourceGroupFactoryAbi>().unwrap();
+    let surface = native
+        .window
+        .query::<IRenderSurfaceFactoryAbi>()
+        .unwrap()
+        .create_surface(RenderSurfaceDesc::Framebuffer)
+        .into_result()
+        .unwrap();
+    let domain = groups
+        .create_group(
+            RenderGroupLimits { resources: 1, ..Default::default() },
+            surface.as_com_ref(),
+            RenderGroupPermissions::default(),
+        )
+        .into_result()
+        .unwrap();
+    let resources = domain.resources().into_result().unwrap();
+    assert_eq!(upload_materials(prepare_materials(&scene).unwrap(), &resources).err(), Some(NC_E_OUT_OF_RANGE));
+    assert_eq!(device.live_bytes(resources.as_com_ref()).unwrap(), 0);
+    let mut first = prepare_materials(&scene).unwrap();
+    first.truncate(1);
+    let retry = upload_materials(first, &resources).unwrap();
+    assert!(device.live_bytes(resources.as_com_ref()).unwrap() > 0);
+    drop(retry);
+    assert_eq!(device.live_bytes(resources.as_com_ref()).unwrap(), 0);
+}
+
+/// Each selected mesh still needs two geometry buffers even if every instance shares one material.
+#[cfg(feature = "test-support")]
+#[test]
+#[ignore = "requires a native SDL display, Glow also permits SDL_VIDEODRIVER=offscreen"]
+fn visible_geometry_still_obeys_the_normal_resource_limit() {
+    let _native = NATIVE_SESSION.lock().unwrap();
+    let _runtime = neocogi_com_host::initialize_runtime();
+    let count = RenderGroupLimits::default().resources / 2 + 1;
+    let scene = triangle_scene(None, None, |_, document, _| {
+        document["nodes"] = serde_json::Value::Array(vec![serde_json::json!({"mesh":0}); count as usize]);
+        document["scenes"][0]["nodes"] = serde_json::json!((0..count).collect::<Vec<_>>());
+    });
+    assert_eq!(scene.primitives.len(), count as usize);
+    assert_eq!(scene.materials.len(), 1);
+    let native = neocogi_platform_examples::sdk::platform::testing::window("bounded viewer geometry", Size { width: 64, height: 64 }).unwrap();
+    let device = native.probe.logical().unwrap();
+    let target = Target::new(native.window).unwrap();
+    let lighting = camera_lighting(Background::Hidden);
+    let result = Graphics::new(&scene, prepare_materials(&scene).unwrap(), &lighting.environment, &target.resources);
+    assert_eq!(result.err().unwrap().status, NC_E_OUT_OF_RANGE);
+    assert_eq!(device.live_bytes(target.resources.as_com_ref()).unwrap(), 0);
+}

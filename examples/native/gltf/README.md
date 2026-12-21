@@ -135,12 +135,22 @@ A failed document leaves the importer ready for another load.
 shared `IScene`. Meshes, materials and images borrow from that scene. The
 [viewer contract](../../viewer/contracts/schemas/neocogi/viewer/viewer.ncidl)
 accepts a borrowed scene. The [viewer plugin](../../viewer/implementation/)
-copies typed data in bounded chunks and validates references. The host drops
-its scene before running the prepared session with a borrowed Platform. A
-session accepts one run and retains its diagnostic on failure. Each exclusive `IScenePose` retains only the animation rig
-and mesh bindings. The viewer releases its CPU snapshot after GPU upload and
-samples the pose into reusable palette storage each frame. Camera controls,
-lighting, GPU layout and rendering stay in the viewer.
+copies geometry in mesh order for pose sampling. It fetches each selected
+material and each referenced image once, validates the references and assigns
+local slots in first-use order. The viewer never requests unreferenced material
+or image payloads from a provider. The file loaders still decode and validate
+the full inventory, and NCB conversion preserves the original indices and data.
+
+The host drops its scene before running the prepared session with a borrowed
+Platform. The viewer checks all selected atlas layouts before loading the
+environment or opening a window. It packs and uploads one atlas at a time,
+then releases the CPU snapshot. Visible meshes and textures still count toward
+the ordinary renderer limits. If setup fails, the viewer releases every completed
+upload without submitting a frame. A session accepts one run and retains its
+diagnostic on failure. Each exclusive `IScenePose` retains only the animation
+rig and mesh bindings. The viewer samples the pose into reusable palette
+storage each frame. Camera controls, lighting, GPU layout and rendering stay
+in the viewer.
 
 The default scene, or the first scene if none is selected, supplies indexed
 triangle primitives with positions and normals. An absent `TEXCOORD_0` gives

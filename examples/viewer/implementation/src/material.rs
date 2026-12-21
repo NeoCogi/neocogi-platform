@@ -2,6 +2,7 @@
 //! Four full-resolution tiles share one atlas; AO occupies the unused metallic/roughness red
 //! channel. Shader-side bilinear sampling repeats within each tile, preventing cross-tile bleed.
 use super::scene::{Image, ImageSlot, Material};
+use neocogi_com_sdk::{NcStatus, NC_E_OUT_OF_MEMORY};
 
 /// Four explicit material rectangles follow the four existing material parameter vec4 values.
 pub const UNIFORM_BYTES: u32 = 128;
@@ -21,6 +22,8 @@ pub struct Tile {
 
 /// One immutable material upload; no map is rescaled to make room for environment lighting.
 pub struct MaterialAtlas {
+    /// Factors and map-presence flags paired with these exact texels.
+    pub description: Material,
     /// Positive complete width in pixels.
     pub width: u32,
     /// Positive complete height in pixels.
@@ -31,11 +34,27 @@ pub struct MaterialAtlas {
     pub tiles: [Tile; 4],
 }
 
-impl MaterialAtlas {
-    /// Resolves image references and constructs all regions before GPU publication.
-    /// Missing emissive images use white so the shader can apply the authored factor unchanged.
-    /// Factors remain separate uniforms; invalid references, extents and atlas sizes reject before upload.
-    pub fn prepare(material: &Material, images: &[Image]) -> Result<Self, String> {
+/// Validated, borrowed inputs for one upload. Preflight retains no packed pixel buffer.
+pub struct AtlasLayout<'a> {
+    /// Both factors and texture references come from this material.
+    material: &'a Material,
+    /// Base, metallic/roughness, normal and emissive maps in shader order.
+    maps: [Option<&'a Image>; 4],
+    /// Red channel blended into the metallic/roughness tile.
+    occlusion: Option<&'a Image>,
+    /// Full width after placing both columns.
+    width: u32,
+    /// Full height after placing both rows.
+    height: u32,
+    /// Checked allocation size within the portable RGBA8 limit.
+    byte_len: usize,
+    /// Rectangles in the same order as the maps.
+    tiles: [Tile; 4],
+}
+
+impl<'a> AtlasLayout<'a> {
+    /// Resolve all references, extents and tile sizes before creating a window or GPU resources.
+    pub fn prepare(material: &'a Material, images: &'a [Image]) -> Result<Self, String> {
         let lookup = |index: ImageSlot| match index {
             ImageSlot::Image(index) => images.get(index as usize).map(Some).ok_or("material image index is out of range"),
             ImageSlot::Empty => Ok(None),
@@ -70,35 +89,52 @@ impl MaterialAtlas {
             width: shapes[index].0,
             height: shapes[index].1,
         });
-        let mut atlas = Self {
+        Ok(Self {
+            material,
+            maps,
+            occlusion,
             width,
             height,
-            pixels: vec![0; byte_len as usize],
+            byte_len: byte_len as usize,
             tiles,
-        };
+        })
+    }
+
+    /// Consume the layout only when its texture is ready for upload. Each fresh
+    /// allocation is initialized before writing the tiles, including any padding.
+    pub fn pack(self) -> Result<MaterialAtlas, NcStatus> {
+        let mut pixels = Vec::new();
+        pixels.try_reserve_exact(self.byte_len).map_err(|_| NC_E_OUT_OF_MEMORY)?;
+        pixels.resize(self.byte_len, 0);
         // A missing color map contributes the multiplicative identity. In particular, white
         // preserves an authored emissive factor; glTF's default factor of zero still emits nothing.
         let defaults = [[255; 4], [255; 4], [128, 128, 255, 255], [255; 4]];
-        for (index, tile) in tiles.into_iter().enumerate() {
+        for (index, tile) in self.tiles.into_iter().enumerate() {
             for y in 0..tile.height {
                 for x in 0..tile.width {
-                    let mut pixel = maps[index].map_or(defaults[index], |image| texel(image, x, y));
+                    let mut pixel = self.maps[index].map_or(defaults[index], |image| texel(image, x, y));
                     if index == 1 {
-                        let ao = occlusion.map_or(1., |image| {
+                        let ao = self.occlusion.map_or(1., |image| {
                             if image.width == tile.width && image.height == tile.height {
                                 f32::from(texel(image, x, y)[0]) / 255.
                             } else {
                                 sample_red(image, (x as f32 + 0.5) / tile.width as f32, (y as f32 + 0.5) / tile.height as f32)
                             }
                         });
-                        pixel[0] = ((1. + material.occlusion_strength * (ao - 1.)) * 255.).round() as u8;
+                        pixel[0] = ((1. + self.material.occlusion_strength * (ao - 1.)) * 255.).round() as u8;
                     }
-                    let offset = (((tile.y + y) * width + tile.x + x) * 4) as usize;
-                    atlas.pixels[offset..offset + 4].copy_from_slice(&pixel);
+                    let offset = (((tile.y + y) * self.width + tile.x + x) * 4) as usize;
+                    pixels[offset..offset + 4].copy_from_slice(&pixel);
                 }
             }
         }
-        Ok(atlas)
+        Ok(MaterialAtlas {
+            description: *self.material,
+            width: self.width,
+            height: self.height,
+            pixels,
+            tiles: self.tiles,
+        })
     }
 }
 
@@ -107,7 +143,7 @@ fn rgba_len(width: u32, height: u32) -> Option<u64> {
     u64::from(width)
         .checked_mul(u64::from(height))?
         .checked_mul(4)
-        .filter(|bytes| *bytes <= 64 * 1024 * 1024)
+        .filter(|bytes| *bytes <= neocogi_platform_contracts::render::abi::MAX_IMAGE_BYTES as u64)
 }
 
 /// Reads a validated tightly packed image; callers supply coordinates inside the image.
@@ -174,7 +210,8 @@ mod tests {
         material.images = [ImageSlot::Image(0), ImageSlot::Image(1), ImageSlot::Image(2), ImageSlot::Image(3)];
         material.occlusion = ImageSlot::Image(4);
         material.occlusion_strength = 0.5;
-        let atlas = MaterialAtlas::prepare(&material, &images).unwrap();
+        let atlas = AtlasLayout::prepare(&material, &images).unwrap().pack().unwrap();
+        assert_eq!(atlas.description, material);
         assert_eq!((atlas.width, atlas.height), (2, 2));
         assert_eq!(atlas.pixels, [10, 20, 30, 255, 128, 90, 100, 255, 128, 128, 255, 255, 5, 6, 7, 255]);
         for tile in atlas.tiles {
@@ -186,14 +223,14 @@ mod tests {
     fn defaults_and_validation_are_explicit() {
         let mut material = material();
         assert_eq!(
-            MaterialAtlas::prepare(&material, &[]).unwrap().pixels,
+            AtlasLayout::prepare(&material, &[]).unwrap().pack().unwrap().pixels,
             [255, 255, 255, 255, 255, 255, 255, 255, 128, 128, 255, 255, 255, 255, 255, 255]
         );
         material.images[0] = ImageSlot::Image(1);
-        assert!(MaterialAtlas::prepare(&material, &[]).is_err());
+        assert!(AtlasLayout::prepare(&material, &[]).is_err());
         material.images[0] = ImageSlot::Image(0);
         let broken = Image { width: 2, height: 2, pixels: vec![0; 4] };
-        assert!(MaterialAtlas::prepare(&material, &[broken]).is_err());
+        assert!(AtlasLayout::prepare(&material, &[broken]).is_err());
     }
     /// AO-only materials keep their resolution, and mixed resolutions use linear AO resampling.
     #[test]
@@ -208,10 +245,10 @@ mod tests {
         ];
         let mut material = material();
         material.occlusion = ImageSlot::Image(1);
-        let atlas = MaterialAtlas::prepare(&material, &images).unwrap();
+        let atlas = AtlasLayout::prepare(&material, &images).unwrap().pack().unwrap();
         assert_eq!(atlas.tiles[1].width, 2);
         material.images[1] = ImageSlot::Image(0);
-        let atlas = MaterialAtlas::prepare(&material, &images).unwrap();
+        let atlas = AtlasLayout::prepare(&material, &images).unwrap().pack().unwrap();
         let tile = atlas.tiles[1];
         assert_eq!(atlas.pixels[((tile.y * atlas.width + tile.x) * 4) as usize], 128);
     }

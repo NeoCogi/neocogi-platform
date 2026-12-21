@@ -6,6 +6,7 @@ pub use neocogi_scene_contracts::{
 };
 use neocogi_scene_contracts::abi::{IAnimationAbi, ISceneAbi, IScenePoseAbi, Matrix, SceneInfo};
 use rs_math3d::{Mat4f, Vec4f};
+use std::collections::{HashMap, hash_map::Entry};
 
 /// Viewer errors retain the plugin's per-operation diagnostic.
 pub type Result<T> = std::result::Result<T, String>;
@@ -72,14 +73,59 @@ fn read_bulk<T: ComInlineValue + Copy>(
     Ok(values)
 }
 
+/// Copy one reachable image in bounded chunks after checking the full RGBA8 extent.
+fn read_image(scene: ComRef<'_, ISceneAbi>, index: u32) -> std::result::Result<Image, NcStatus> {
+    let image = scene.image(index).into_result()?;
+    let size = image.size().into_result()?;
+    let bytes = (size.width as usize)
+        .checked_mul(size.height as usize)
+        .and_then(|pixels| pixels.checked_mul(4))
+        .filter(|&bytes| bytes > 0 && bytes <= neocogi_platform_contracts::render::abi::MAX_IMAGE_BYTES)
+        .ok_or(NC_E_OUT_OF_RANGE)?;
+    Ok(Image {
+        width: size.width,
+        height: size.height,
+        pixels: read_bulk(bytes, |out| image.pixels(out))?,
+    })
+}
+
+/// Copy one active material, replacing each authored image index with its first-use
+/// slot. Every channel, including occlusion, shares the same per-snapshot image table.
+fn read_material(
+    scene: ComRef<'_, ISceneAbi>,
+    index: u32,
+    image_count: u32,
+    slots: &mut HashMap<u32, u32>,
+    images: &mut Vec<Image>,
+) -> std::result::Result<Material, NcStatus> {
+    let mut material = scene.material(index).into_result()?.description().into_result()?;
+    for slot in material.images.iter_mut().chain([&mut material.occlusion]) {
+        let ImageSlot::Image(source) = slot else {
+            continue;
+        };
+        if *source >= image_count {
+            return Err(NC_E_OUT_OF_RANGE);
+        }
+        *source = match slots.entry(*source) {
+            Entry::Occupied(entry) => *entry.get(),
+            Entry::Vacant(entry) => {
+                let dense = u32::try_from(images.len()).map_err(|_| NC_E_OUT_OF_RANGE)?;
+                images.push(read_image(scene, *source)?);
+                *entry.insert(dense)
+            }
+        };
+    }
+    Ok(material)
+}
+
 /// CPU staging data. The scene COM owner drops after import, and the independent
 /// animation creates a pose that can outlive this entire snapshot.
 pub struct Scene {
-    /// Camera fit and original inventory.
+    /// Camera fit and original provider counts. Dense tables have their own lengths.
     info: SceneInfo,
     /// Draw order matches the plugin's pose palette order.
     pub primitives: Vec<Primitive>,
-    /// Opaque PBR factors and image references.
+    /// Materials in first-use order with references into the dense image table.
     pub materials: Vec<Material>,
     /// Decoded texels needed only during atlas construction.
     pub images: Vec<Image>,
@@ -88,13 +134,18 @@ pub struct Scene {
 }
 
 impl Scene {
-    /// Check every index used by CPU code and the GPU before publishing the snapshot.
+    /// Preserve the original mesh order for poses. Fetch and validate only dependencies
+    /// of those meshes, without reserving space for an arbitrary provider inventory.
     pub(crate) fn snapshot(scene: ComRef<'_, ISceneAbi>) -> std::result::Result<Self, NcStatus> {
         let info = scene.info().into_result()?;
         if info.meshes == 0 || info.materials == 0 {
             return Err(NC_E_INVALID_ARG);
         }
         let mut primitives = Vec::new();
+        let mut materials = Vec::new();
+        let mut images = Vec::new();
+        let mut material_slots = HashMap::new();
+        let mut image_slots = HashMap::new();
         for index in 0..info.meshes {
             let mesh = scene.mesh(index).into_result()?;
             let desc = mesh.info().into_result()?;
@@ -111,39 +162,19 @@ impl Scene {
             if indices.iter().any(|&i| i >= desc.vertices) || vertices.iter().any(|v| v.joints.iter().any(|&j| j >= desc.joints.max(1))) {
                 return Err(NC_E_OUT_OF_RANGE);
             }
+            let material = match material_slots.entry(desc.material) {
+                Entry::Occupied(entry) => *entry.get(),
+                Entry::Vacant(entry) => {
+                    let dense = materials.len();
+                    materials.push(read_material(scene, desc.material, info.images, &mut image_slots, &mut images)?);
+                    *entry.insert(dense)
+                }
+            };
             primitives.push(Primitive {
                 vertices,
                 indices,
-                material: desc.material as usize,
+                material,
                 joints: desc.joints as usize,
-            });
-        }
-        let mut materials = Vec::new();
-        for index in 0..info.materials {
-            let material = scene.material(index).into_result()?.description().into_result()?;
-            if material
-                .images
-                .into_iter()
-                .chain([material.occlusion])
-                .any(|slot| matches!(slot, ImageSlot::Image(i) if i >= info.images))
-            {
-                return Err(NC_E_OUT_OF_RANGE);
-            }
-            materials.push(material);
-        }
-        let mut images = Vec::new();
-        for index in 0..info.images {
-            let image = scene.image(index).into_result()?;
-            let size = image.size().into_result()?;
-            let bytes = (size.width as usize)
-                .checked_mul(size.height as usize)
-                .and_then(|pixels| pixels.checked_mul(4))
-                .filter(|&bytes| bytes > 0 && bytes <= neocogi_platform_contracts::render::abi::MAX_IMAGE_BYTES)
-                .ok_or(NC_E_OUT_OF_RANGE)?;
-            images.push(Image {
-                width: size.width,
-                height: size.height,
-                pixels: read_bulk(bytes, |out| image.pixels(out))?,
             });
         }
         Ok(Self {

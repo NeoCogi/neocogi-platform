@@ -140,8 +140,11 @@ fn ncb_preserves_original_models_and_sampled_animation() {
         if model == "DamagedHelmet" {
             assert_original_jpegs(&file, &output);
         }
-        let original = scene::Scene::load(&file).unwrap();
+        let source = snapshot::load(Source::Gltf, &file).unwrap();
         let loaded = launch::load_scene(&loader, &output).unwrap();
+        snapshot::assert_inventory(&source, &loaded);
+        let original = scene::Scene::snapshot(source.as_com_ref()).unwrap();
+        drop(source);
         let converted = scene::Scene::snapshot(loaded.as_com_ref()).unwrap();
         drop(loaded);
         assert_eq!(original.bounds(), converted.bounds());

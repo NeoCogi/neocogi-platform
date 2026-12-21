@@ -2,7 +2,7 @@
 use neocogi_viewer_contracts::abi::{Playback, ViewerOptions};
 use camera::{Camera, FrameCamera};
 use environment::Environment;
-use material::{MaterialAtlas, Tile};
+use material::{AtlasLayout, Tile};
 use neocogi_com_sdk::{ComResult, ComBox, ComArc, NcCopyFromBufferOffset, NcStatus, com_object};
 use neocogi_platform_contracts::render::{abi::*, platform::*};
 use neocogi_platform_contracts::render::source::{Bytes, PipelineDesc};
@@ -109,7 +109,7 @@ struct Graphics {
     sky_pipeline: ComBox<IGpuPipelineAbi>,
     /// Immutable buffers in the same order as Scene::primitives.
     meshes: Vec<Mesh>,
-    /// One exclusive atlas per imported material, including the default material.
+    /// One exclusive atlas per material used by a mesh, in dense slot order.
     materials: Vec<GpuMaterial>,
     /// RGBE radiance tiles and the linear BRDF lookup share a single sampled image.
     environment: ComBox<IGpuBufferAbi>,
@@ -127,14 +127,34 @@ struct Graphics {
     parameters: Vec<TypedGpuBuffer<u8>>,
 }
 
-/// Resolves all scene material references before entering native resource creation.
-fn prepare_materials(scene: &Scene) -> scene::Result<Vec<MaterialAtlas>> {
-    scene.materials.iter().map(|material| MaterialAtlas::prepare(material, &scene.images)).collect()
+/// Validate all selected materials without allocating packed pixels or opening the window.
+fn prepare_materials(scene: &Scene) -> scene::Result<Vec<AtlasLayout<'_>>> {
+    scene.materials.iter().map(|material| AtlasLayout::prepare(material, &scene.images)).collect()
+}
+
+/// Pack and upload one atlas at a time. On failure the partial vector drops
+/// all previously created texture owners before the caller closes the group.
+fn upload_materials(layouts: Vec<AtlasLayout<'_>>, resources: &ComArc<IRenderResourcesAbi>) -> Result<Vec<GpuMaterial>, NcStatus> {
+    let mut materials = Vec::new();
+    materials.try_reserve_exact(layouts.len()).map_err(|_| neocogi_com_sdk::NC_E_OUT_OF_MEMORY)?;
+    for layout in layouts {
+        let atlas = layout.pack()?;
+        let size = Size {
+            width: atlas.width as i32,
+            height: atlas.height as i32,
+        };
+        materials.push(GpuMaterial {
+            description: atlas.description,
+            texture: texture(resources, size, atlas.pixels)?,
+            tiles: atlas.tiles,
+        });
+    }
+    Ok(materials)
 }
 
 impl Graphics {
     /// Uploads all immutable scene data once and validates the shader's exact byte contract.
-    fn new(scene: &Scene, materials: Vec<MaterialAtlas>, environment: &Environment, resources: &ComArc<IRenderResourcesAbi>) -> Result<Self, RenderError> {
+    fn new(scene: &Scene, materials: Vec<AtlasLayout<'_>>, environment: &Environment, resources: &ComArc<IRenderResourcesAbi>) -> Result<Self, RenderError> {
         if materials.len() != scene.materials.len() {
             return Err(neocogi_com_sdk::NC_E_INVALID_ARG.into());
         }
@@ -222,21 +242,7 @@ impl Graphics {
                 count: primitive.indices.len().try_into().map_err(|_| neocogi_com_sdk::NC_E_OUT_OF_RANGE)?,
             });
         }
-        let mut gpu_materials = Vec::with_capacity(materials.len());
-        for (atlas, &description) in materials.into_iter().zip(&scene.materials) {
-            gpu_materials.push(GpuMaterial {
-                description,
-                texture: texture(
-                    resources,
-                    Size {
-                        width: atlas.width as i32,
-                        height: atlas.height as i32,
-                    },
-                    atlas.pixels,
-                )?,
-                tiles: atlas.tiles,
-            });
-        }
+        let gpu_materials = upload_materials(materials, resources)?;
         let environment_texture = texture(
             resources,
             Size {
@@ -521,14 +527,20 @@ fn present(
         background: if options.skybox { Background::Environment } else { Background::Hidden },
     };
 
-    let result = (|| -> Result<u64, RenderError> {
+    // Keep the scene alive through layout consumption. Only the independent pose,
+    // GPU owners, material factors and bounds are needed for the render loop.
+    let (target, mut graphics) = (|| -> Result<_, RenderError> {
         let window = platform.create_window(NcCopyFromBufferOffset::new(0, title.as_bytes()), SIZE)?;
         let target = Target::new(window)?;
+        let graphics = Graphics::new(&scene, materials, &lighting.environment, &target.resources)?;
+        Ok((target, graphics))
+    })()
+    .map_err(|error| error.to_string())?;
+    let (center, radius) = scene.bounds();
+    drop(scene);
+
+    let result = (|| -> Result<u64, RenderError> {
         let window = &target.window;
-        let mut graphics = Graphics::new(&scene, materials, &lighting.environment, &target.resources)?;
-        let (center, radius) = scene.bounds();
-        // Rendering retains only GPU resources, material factors and a live pose.
-        drop(scene);
         let mut camera = Camera::new(center, radius, window.size().into_result()?);
         let events = Rc::new(RefCell::new(Vec::new()));
         let sink: ComArc<IInputSinkAbi> = ComArc::try_new(InputSink { events: events.clone() })?;

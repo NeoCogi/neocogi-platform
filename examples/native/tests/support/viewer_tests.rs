@@ -1,6 +1,8 @@
 //! Viewer command-line and optional real software-GPU qualification.
 use super::*;
 use crate::triangle_asset::write_triangle;
+#[path = "viewer_inventory.rs"]
+mod inventory;
 #[cfg(all(feature = "test-support", feature = "glow"))]
 use std::path::PathBuf;
 #[cfg(feature = "test-support")]
@@ -398,7 +400,7 @@ fn emissive_factors_and_optional_images_survive_loading_and_atlas_preparation() 
         let scene = emissive_scene(factor, pixel);
         let material = &scene.materials[scene.primitives[0].material];
         assert_eq!(material.emissive, factor.unwrap_or([0.; 3]));
-        let atlas = MaterialAtlas::prepare(material, &scene.images).unwrap();
+        let atlas = AtlasLayout::prepare(material, &scene.images).unwrap().pack().unwrap();
         let tile = atlas.tiles[3];
         let offset = ((tile.y * atlas.width + tile.x) * 4) as usize;
         assert_eq!(&atlas.pixels[offset..offset + 4], &pixel.unwrap_or([255; 4]));
