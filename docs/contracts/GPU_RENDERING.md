@@ -283,7 +283,9 @@ COM boundary before native mapping or pipeline publication.
 
 Binding groups are 0 for vertex sampled pairs, 1 for vertex uniforms, 2 for
 fragment sampled pairs and 3 for fragment uniforms. There are four slots per
-stage/class. A sampled slot uses texture binding `2*slot` and sampler binding
+stage/class. Vertex and fragment modules may be compiled independently. Both
+may use uniform slot zero in the same pipeline. GLSL block names and their
+global member names include the stage and slot. A sampled slot uses texture binding `2*slot` and sampler binding
 `2*slot+1`. Uniform binding equals slot. Only GL reflection supplies generated native block and sampler names; non-GL
 items expose their portable slot/layout metadata without native names.
 

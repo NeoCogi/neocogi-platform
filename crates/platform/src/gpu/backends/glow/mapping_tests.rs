@@ -109,10 +109,7 @@ fn uploaded_resource_slots_keep_native_names_across_uploads() {
 #[test]
 #[ignore = "requires native GL ES3; run with SDL_VIDEODRIVER=offscreen"]
 fn logical_uniform_spans_use_private_native_extents() {
-    use crate::render::{
-        FrameInfo, RendererBackend, RendererFrame,
-        prelude::{Dimensioni, color},
-    };
+    use crate::render::RendererBackend;
     let _session = super::super::tests::NATIVE_SESSION.lock().unwrap_or_else(|error| error.into_inner());
     let sdl = sdl2::init().unwrap();
     let video = sdl.video().unwrap();
@@ -133,6 +130,8 @@ fn logical_uniform_spans_use_private_native_extents() {
         )
         .unwrap();
     let resources = domain.resources().into_result().unwrap();
+    use crate::gpu::testing::uniforms;
+    uniforms::verify_separate_stages(&gpu, &resources, |owner| uniforms::center_pixel(&gpu, &mut renderer, owner.as_com_ref()));
     for usage in [GpuBufferUsage::Static, GpuBufferUsage::Dynamic, GpuBufferUsage::Streamed] {
         for members in 1..=8 {
             for offset in [0, 256] {
@@ -152,19 +151,9 @@ fn logical_uniform_spans_use_private_native_extents() {
                     assert!(bytes[logical_len..].iter().all(|value| *value == 0));
                     gl.unmap_buffer(glow::UNIFORM_BUFFER);
                 }
-                let block = gpu.block_snapshot(fixture.block.as_com_ref()).unwrap();
-                let prepared = renderer.prepare_block(&block, false).unwrap();
-                let mut frame = renderer.frame(FrameInfo::try_new(Dimensioni::new(8, 8), color(0, 0, 0, 255)).unwrap()).unwrap();
-                frame.execute_block(&prepared);
-                let mut pixel = [0; 4];
-                // SAFETY: the live frame selects the complete 8x8 target; pixel is writable initialized RGBA.
-                unsafe {
-                    gl.read_pixels(4, 4, 1, 1, glow::RGBA, glow::UNSIGNED_BYTE, glow::PixelPackData::Slice(Some(&mut pixel)));
-                    assert_eq!(gl.get_error(), glow::NO_ERROR);
-                }
+                let pixel = uniforms::center_pixel(&gpu, &mut renderer, fixture.block.as_com_ref());
                 assert_eq!(pixel, [255, 0, 0, 255], "members={members}, offset={offset}, usage={usage:?}");
-                frame.finish().unwrap();
-                drop((prepared, block, backing, source, fixture));
+                drop((backing, source, fixture));
                 // SAFETY: complete this context's issued work before retiring the fixture.
                 unsafe { gl.finish() };
                 renderer.maintain().unwrap();

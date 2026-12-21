@@ -125,6 +125,18 @@ pub(crate) fn emit(m: &Module, index: usize, gl: bool, limit: usize) -> Result<S
 }
 #[cfg(any(test, feature = "wgpu", feature = "test-support", feature = "glow", feature = "webgl"))]
 impl Writer<'_> {
+    /// Anonymous GLSL block members occupy a single program namespace across
+    /// independently compiled stages. WGSL bindings stay module-local.
+    fn resource_name(&self, i: usize) -> String {
+        let r = &self.m.resources[i];
+        if !self.gl {
+            format!("nc_r{i}")
+        } else if r.ty == Ty::Texture {
+            texture_name(r)
+        } else {
+            format!("nc_u_{}_{}", r.stage.raw(), r.slot)
+        }
+    }
     /// Scalar names use Display-based numeric formatting exclusively, including min-size builds.
     fn scalar(&self, s: Scalar) -> &'static str {
         match (self.gl, s) {
@@ -311,21 +323,22 @@ impl Writer<'_> {
         let f = &self.m.functions[index];
         for &i in &f.resources {
             let r = &self.m.resources[i];
+            let name = self.resource_name(i);
             let group = if r.stage == GpuShaderStage::Vertex { 0 } else { 2 };
             if r.ty == Ty::Texture {
                 if self.gl {
-                    self.line(format!("uniform sampler2D {};", texture_name(r)));
+                    self.line(format!("uniform sampler2D {name};"));
                 } else {
                     self.line(format!(
-                        "@group({group}) @binding({}) var nc_r{i}: texture_2d<f32>;\n@group({group}) @binding({}) var nc_sampler{i}: sampler;",
+                        "@group({group}) @binding({}) var {name}: texture_2d<f32>;\n@group({group}) @binding({}) var nc_sampler{i}: sampler;",
                         r.slot * 2,
                         r.slot * 2 + 1
                     ));
                 }
             } else if self.gl {
-                self.line(format!("layout(std140) uniform {} {{ {} nc_r{i}; }};", block_name(r), self.ty(&r.ty)));
+                self.line(format!("layout(std140) uniform {} {{ {} {name}; }};", block_name(r), self.ty(&r.ty)));
             } else {
-                self.line(format!("@group({}) @binding({}) var<uniform> nc_r{i}: {};", group + 1, r.slot, self.ty(&r.ty)));
+                self.line(format!("@group({}) @binding({}) var<uniform> {name}: {};", group + 1, r.slot, self.ty(&r.ty)));
             }
         }
         if self.gl {
@@ -543,7 +556,7 @@ impl Writer<'_> {
             ),
             access::Root::Uniform(i) => (
                 ReadPath {
-                    value: format!("nc_r{i}"),
+                    value: self.resource_name(i),
                     bounds: Bounds::Always,
                     stable: true,
                 },
@@ -612,13 +625,7 @@ impl Writer<'_> {
                 Literal::Bool(v) => v.to_string(),
             },
             ExprKind::Local(i) => format!("v{i}"),
-            ExprKind::Resource(i) => {
-                if self.gl && e.ty == Ty::Texture {
-                    texture_name(&self.m.resources[*i])
-                } else {
-                    format!("nc_r{i}")
-                }
-            }
+            ExprKind::Resource(i) => self.resource_name(*i),
             ExprKind::Field(base, i) => format!("({}).m{i}", self.expr(base)),
             ExprKind::Swizzle(base, lanes) => format!("({}).{}", self.expr(base), Self::swizzle(lanes)),
             ExprKind::Index(base, index, count) => {

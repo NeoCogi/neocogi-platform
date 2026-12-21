@@ -29,6 +29,35 @@ const TEXTURED: &str = r#"(module
 mod compilation;
 use compilation::{compile, targets, validate};
 
+/// Stage-local bindings share one GLSL global namespace only when the program is linked.
+#[test]
+fn separately_compiled_uniform_blocks_link() {
+    let target = ShaderTarget::GlslEs300;
+    if !targets().contains(&target) {
+        return;
+    }
+    let directory = tempfile::tempdir().unwrap();
+    let vert = directory.path().join("shader.vert");
+    let frag = directory.path().join("shader.frag");
+    let vertex = "(module (struct U (p vec4)) (uniform u U vertex 0)
+      (vertex vs () (returns vec4 (builtin position)) (return (. u p))))";
+    let fragment = "(module (struct U (c vec4)) (uniform u U fragment 0)
+      (fragment fs () (returns vec4 (location 0)) (return (. u c))))";
+    let indexed = "(module (struct U (c (array vec4 2))) (uniform u U fragment 3)
+      (fragment fs () (returns vec4 (location 0)) (return (index (. u c) 1))))";
+    for (vs, fs) in [(vertex, fragment), (vertex, indexed), (TEXTURED, TEXTURED)] {
+        for (source, stage, entry, path) in [(vs, GpuShaderStage::Vertex, "vs", &vert), (fs, GpuShaderStage::Fragment, "fs", &frag)] {
+            let shader = compile_report(target, stage, entry, source);
+            std::fs::write(path, shader.code.glsl().unwrap()).unwrap();
+        }
+        match std::process::Command::new("glslangValidator").arg("-l").arg(&vert).arg(&frag).output() {
+            Ok(result) => assert!(result.status.success(), "{}", String::from_utf8_lossy(&result.stdout)),
+            Err(e) if std::env::var_os("NEOCOGI_SHADER_VALIDATORS").is_none() && e.kind() == std::io::ErrorKind::NotFound => return,
+            Err(e) => panic!("glslangValidator: {e}"),
+        }
+    }
+}
+
 #[test]
 fn native_artifacts_and_reflection() {
     for target in targets() {
@@ -221,7 +250,7 @@ fn image_resource_survives_operand_expansion() {
     if let Ok(index) = std::env::var(CHILD) {
         let target = targets()[index.parse::<usize>().unwrap()];
         for source in image_sources() {
-            let shader = compile_fragment_report(target, &source);
+            let shader = compile_report(target, GpuShaderStage::Fragment, "fs", &source);
             assert_eq!(shader.textures.len(), 1);
             assert_eq!(shader.textures[0].slot, 0);
             validate(&shader);
@@ -264,9 +293,8 @@ def fs() -> location[vec4, 0]:
 }
 
 /// Compiles and imports a real generated report before handing the output to an independent validator.
-fn compile_fragment_report(target: ShaderTarget, source: &str) -> Shader {
+fn compile_report(target: ShaderTarget, stage: GpuShaderStage, entry: &str, source: &str) -> Shader {
     let compiler: ComArc<ShaderCompilerAbi> = ComArc::new(CompilerObject::new(target).unwrap());
-    let stage = GpuShaderStage::Fragment;
     let report = compiler
         .compile_result(
             ShaderCompileRequest {
@@ -274,7 +302,7 @@ fn compile_fragment_report(target: ShaderTarget, source: &str) -> Shader {
                 max_output_bytes: MAX_SHADER_ARTIFACT_BYTES as u64,
             },
             NcCopyFromBufferOffset::new(0, source.as_bytes()),
-            NcCopyFromBufferOffset::new(0, b"fs"),
+            NcCopyFromBufferOffset::new(0, entry.as_bytes()),
         )
         .into_result()
         .unwrap();
@@ -284,7 +312,7 @@ fn compile_fragment_report(target: ShaderTarget, source: &str) -> Shader {
         "{}",
         report.diagnostic().into_result().unwrap().to_string().unwrap()
     );
-    PreparedShader::new(report, stage, target, b"fs", MAX_SHADER_ARTIFACT_BYTES)
+    PreparedShader::new(report, stage, target, entry.as_bytes(), MAX_SHADER_ARTIFACT_BYTES)
         .unwrap()
         .copy()
         .unwrap()
@@ -294,7 +322,7 @@ fn compile_fragment_report(target: ShaderTarget, source: &str) -> Shader {
 fn concrete_literals_validate_through_generated_com() {
     for source in literal_sources() {
         for target in targets() {
-            let shader = compile_fragment_report(target, source);
+            let shader = compile_report(target, GpuShaderStage::Fragment, "fs", source);
             validate(&shader);
             if let Some(text) = shader.code.wgsl() {
                 assert!(text.contains("mix(0.1f, 0.9f, 0.5f)"), "{text}");
@@ -324,7 +352,7 @@ fn generated_wgsl_passes_native_module_validation() {
         assert!(error.is_none(), "invalid WGSL for {source}:\n{text}\n{error:?}");
     };
     for source in literal_sources() {
-        let shader = compile_fragment_report(ShaderTarget::Wgsl, source);
+        let shader = compile_report(ShaderTarget::Wgsl, GpuShaderStage::Fragment, "fs", source);
         validate(source, shader.code.wgsl().unwrap());
     }
     let mut programs = operator_sources().into_iter().map(|s| (s, GpuShaderStage::Fragment, "fs")).collect::<Vec<_>>();

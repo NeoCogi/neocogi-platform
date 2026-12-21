@@ -113,3 +113,101 @@ pub fn fixture<B: NativeResources>(gpu: &GpuDevice<B>, resources: &ComArc<IRende
     frame.finish().into_result().unwrap();
     Fixture { block, buffer }
 }
+
+/// Link two independently compiled modules with the first uniform in slot zero in
+/// each. A fresh command must respond to each binding without aliasing the other.
+pub fn verify_separate_stages<B: NativeResources>(
+    gpu: &GpuDevice<B>,
+    resources: &ComArc<IRenderResourcesAbi>,
+    mut pixel: impl FnMut(ComBox<IRenderViewBlockAbi>) -> [u8; 4],
+) {
+    let vertex = Bytes::source(
+        br#"(module
+      (struct U (delta vec4)) (uniform shift U vertex 0)
+      (vertex vs ((i u32 (builtin vertex_index))) (returns vec4 (builtin position))
+        (let p ((array vec2 3) (vec2 -1.0 -1.0) (vec2 3.0 -1.0) (vec2 -1.0 3.0)))
+        (return (+ (vec4 (index p i) 0.5 1.0) (. shift delta)))))"#
+            .to_vec(),
+    );
+    let fragment = Bytes::source(
+        br#"(module
+      (struct U (color vec4)) (uniform tint U fragment 0)
+      (fragment fs () (returns vec4 (location 0)) (return (. tint color))))"#
+            .to_vec(),
+    );
+    let vs = resources
+        .create_shader(GpuShaderStage::Vertex, vertex.as_com_ref(), NcCopyFromBufferOffset::new(0, b"vs"))
+        .unwrap();
+    let fs = resources
+        .create_shader(GpuShaderStage::Fragment, fragment.as_com_ref(), NcCopyFromBufferOffset::new(0, b"fs"))
+        .unwrap();
+    let stages = [GpuShaderStage::Vertex, GpuShaderStage::Fragment];
+    let descriptor = PipelineDesc {
+        bindings: stages
+            .map(|stage| GpuShaderBinding {
+                stage,
+                slot: 0,
+                kind: GpuBindingKind::Uniform(16),
+            })
+            .to_vec(),
+        ..Default::default()
+    }
+    .source()
+    .unwrap();
+    let pipeline = resources
+        .create_pipeline(descriptor.as_com_ref(), vs.as_com_ref(), fs.as_com_ref())
+        .into_result()
+        .unwrap();
+    let root = Rect { x: 0, y: 0, width: 8, height: 8 };
+    for (x, color, expected) in [
+        (0., [1., 0., 0., 1.], [255, 0, 0, 255]),
+        (4., [1., 0., 0., 1.], [0, 0, 0, 255]),
+        (0., [0., 1., 0., 1.], [0, 255, 0, 255]),
+    ] {
+        let mut frame = gpu.broker().begin_frame().into_result().unwrap();
+        let mut session = frame
+            .begin_view(RenderViewRoot { local: root, target: root }, resources.as_com_ref())
+            .into_result()
+            .unwrap();
+        let mut view = session.view().into_result().unwrap();
+        view.bind_pipeline(pipeline.as_com_ref()).into_result().unwrap();
+        let bytes = |v: [f32; 4]| v.into_iter().flat_map(f32::to_le_bytes).collect::<Vec<_>>();
+        let _shift = super::bind_uniform(resources.as_com_ref(), &mut view, stages[0], 0, &bytes([x, 0., 0., 0.])).unwrap();
+        let _tint = super::bind_uniform(resources.as_com_ref(), &mut view, stages[1], 0, &bytes(color)).unwrap();
+        view.draw(3, 1, 0).into_result().unwrap();
+        view.finish().into_result().unwrap();
+        let block = session.take_block().into_result().unwrap();
+        frame.finish().into_result().unwrap();
+        assert_eq!(pixel(block), expected);
+    }
+}
+
+/// Execute one uniform fixture in the same 8x8 window target on native GL and WebGL.
+#[cfg(any(feature = "glow", feature = "webgl"))]
+pub fn center_pixel(
+    gpu: &GpuDevice<crate::gpu::backends::glow::Backend>,
+    #[cfg(feature = "glow")] renderer: &mut crate::gpu::backends::glow::GLRenderer,
+    #[cfg(not(feature = "glow"))] renderer: &mut crate::gpu::backends::webgl::WebGlCanvasRenderer,
+    owner: neocogi_com_sdk::ComRef<'_, IRenderViewBlockAbi>,
+) -> [u8; 4] {
+    use crate::render::{
+        FrameInfo, RendererBackend, RendererFrame,
+        prelude::{Dimensioni, color},
+    };
+    use glow::HasContext;
+    let core = renderer.core();
+    let gl = core.dispatch();
+    let block = gpu.block_snapshot(owner).unwrap();
+    let prepared = renderer.prepare_block(&block, false).unwrap();
+    let mut frame = renderer.frame(FrameInfo::try_new(Dimensioni::new(8, 8), color(0, 0, 0, 255)).unwrap()).unwrap();
+    frame.execute_block(&prepared);
+    let mut pixel = [0; 4];
+    // SAFETY: This frame owns the current 8x8 target and the output holds one RGBA pixel.
+    unsafe {
+        gl.bind_framebuffer(glow::READ_FRAMEBUFFER, None);
+        gl.read_pixels(4, 4, 1, 1, glow::RGBA, glow::UNSIGNED_BYTE, glow::PixelPackData::Slice(Some(&mut pixel)));
+        assert_eq!(gl.get_error(), glow::NO_ERROR);
+    }
+    frame.finish().unwrap();
+    pixel
+}
