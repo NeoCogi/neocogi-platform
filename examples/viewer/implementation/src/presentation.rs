@@ -575,7 +575,11 @@ fn present(
                                     Background::Environment => Background::Hidden,
                                 }
                             }
-                            KeyCode::Character(scalar) if scalar == u32::from('r') || scalar == u32::from('R') => camera.reset(),
+                            KeyCode::Character(scalar) if scalar == u32::from('r') || scalar == u32::from('R') => {
+                                // Polling may have changed the drawable since the start of the frame.
+                                camera.resize(window.size().into_result()?);
+                                camera.reset();
+                            }
                             _ => {}
                         }
                     }

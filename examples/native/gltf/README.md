@@ -64,9 +64,18 @@ loader validates the imported scene once and reports file errors, including
 invalid transforms, through an owned load diagnostic. Invalid path arguments
 fail the call directly. Conversion validates before creating the destination.
 
-Both cameras initially fit the model's world-space bounds. Resize updates the
-projection without resetting orientation or pan. Focus loss and resize end
-active drags. A zero-size drawable suspends rendering while input remains active.
+Both cameras initially fit the model's world-space bounds. **R** resets
+orientation and pan and fits the model to the current drawable. A narrow
+viewport may need a greater distance than the usual 100 scene radii. In that
+case zooming out can return to the fitted distance, and both clipping planes
+move with the camera. Horizontal scrolling leaves zoom unchanged.
+
+Resize updates the projection and preserves orientation, pan, distance and
+zoom limits. Focus loss and resize end active drags. A zero-size drawable
+suspends rendering. If the viewer starts or resets while suspended, it fits
+once on the first positive drawable and ignores drag and wheel gestures until
+then. Escape, pause, background toggle and reset still work during suspension.
+
 Each drawable frame computes its projection, world-space eye and sky basis
 together, using wide intermediates for fitting, movement and projection.
 Before graphics maintenance or recording, the viewer checks that every value

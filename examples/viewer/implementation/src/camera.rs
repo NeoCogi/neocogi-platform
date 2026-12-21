@@ -9,6 +9,17 @@ use rs_math3d::{CrossProduct, Mat4d, Mat4f, Quatd, RealVector, Vec3d, Vec4f, Vec
 /// Vertical field of view; horizontal fitting accounts for portrait windows as well.
 const FOV: f64 = std::f64::consts::FRAC_PI_4;
 
+/// A reset needs a positive drawable before it can establish the wheel range.
+enum Fit {
+    /// Orientation and pan are reset. Gestures wait for the first usable viewport.
+    Pending,
+    /// Ordinary resizes preserve the fitted distance limit until the next reset.
+    Ready {
+        /// Maximum distance from the pivot, in units of the scene radius.
+        max_radii: f64,
+    },
+}
+
 /// Active gesture. Focus loss, resize and matching button release terminate the gesture.
 enum Drag {
     /// Pointer motion has no effect.
@@ -33,6 +44,8 @@ pub struct Camera {
     pan: [f64; 2],
     /// Positive distance from the pivot; bounded relative to the initial sphere.
     distance: f64,
+    /// The last successful fit controls zoom independently of later projection resizes.
+    fit: Fit,
     /// Current exclusive pointer gesture.
     drag: Drag,
 }
@@ -82,31 +95,54 @@ impl Camera {
             rotation: Quatd::identity(),
             pan: [0.; 2],
             distance: f64::from(radius),
+            fit: Fit::Pending,
             drag: Drag::Idle,
         };
-        camera.reset();
+        camera.fit_if_pending();
         camera
     }
 
-    /// Resets orientation, pan and distance, retaining the current window aspect ratio.
+    /// Reset the controls immediately. A suspended drawable defers fitting until restoration.
     pub fn reset(&mut self) {
-        let half_angle = ((FOV * 0.5).tan() * self.aspect().min(1.0)).atan();
-        self.distance = self.radius / half_angle.sin() * 1.15;
         self.rotation = Quatd::identity();
         self.pan = [0.; 2];
         self.drag = Drag::Idle;
+        self.distance = self.radius;
+        self.fit = Fit::Pending;
+        self.fit_if_pending();
     }
 
-    /// Updates projection and cancels an active gesture when its coordinate system changes.
+    /// Fitting, wheel scaling and clipping all require the same nondegenerate sphere.
+    fn valid_radius(&self) -> bool {
+        self.radius.is_finite() && self.radius > 0.
+    }
+
+    /// Fit once to the narrower field of view. A valid fitted distance must also
+    /// be reachable by the wheel after zooming in or widening the window.
+    fn fit_if_pending(&mut self) {
+        if matches!(self.fit, Fit::Pending) && self.size.width > 0 && self.size.height > 0 && self.valid_radius() {
+            let half_angle = ((FOV * 0.5).tan() * self.aspect().min(1.0)).atan();
+            let fit_radii = 1.15 / half_angle.sin();
+            self.distance = self.radius * fit_radii;
+            self.fit = Fit::Ready { max_radii: fit_radii.max(100.) };
+        }
+    }
+
+    /// Update projection and cancel an active gesture. Preserve an established fit.
     pub fn resize(&mut self, size: Size) {
         if self.size != size {
             self.size = size;
             self.drag = Drag::Idle;
+            self.fit_if_pending();
         }
     }
 
-    /// Applies one normalized platform event: left rotate, right/middle pan, wheel zoom.
+    /// Apply left-button rotation, right/middle pan and vertical wheel zoom.
+    /// Pending resets always have an idle gesture. Only ready fits have a valid radius.
     pub fn input(&mut self, event: UiInput) {
+        let Fit::Ready { max_radii } = self.fit else {
+            return;
+        };
         match event {
             UiInput::Down { position, buttons } => {
                 self.drag = if buttons & 1 != 0 {
@@ -145,16 +181,16 @@ impl Camera {
                 Drag::Pan(_) if buttons & 6 != 0 => self.drag = Drag::Idle,
                 _ => {}
             },
-            UiInput::Scroll(delta) => {
+            UiInput::Scroll(delta) if delta.y != 0 => {
                 let factor = (f64::from(delta.y) * 0.002).clamp(-20., 20.).exp();
-                self.distance = (self.distance / self.radius * factor).clamp(0.05, 100.) * self.radius;
+                self.distance = (self.distance / self.radius * factor).clamp(0.05, max_radii) * self.radius;
             }
             UiInput::Cancel => self.drag = Drag::Idle,
             _ => {}
         }
     }
 
-    /// Keeps input and reset well defined while the zero-size drawable is suspended.
+    /// Keep provisional frames finite while drawing is suspended. Fitting requires positive dimensions.
     fn aspect(&self) -> f64 {
         f64::from(self.size.width.max(1)) / f64::from(self.size.height.max(1))
     }
@@ -174,7 +210,7 @@ impl Camera {
 
     /// Prepares the complete upload before the caller opens any frame or writes any uniform.
     pub(super) fn frame(&self) -> Result<FrameCamera, RenderError> {
-        if !self.radius.is_finite() || self.radius <= 0. {
+        if !self.valid_radius() {
             return Err(RenderError::new(NC_E_OUT_OF_RANGE, "glTF camera requires a finite positive scene radius"));
         }
         let aspect = self.aspect();
@@ -186,8 +222,11 @@ impl Camera {
 
         // Clip planes and intermediate transforms can exceed the f32 range
         // while the final view-projection matrix remains representable.
-        let near = self.radius * 0.001;
-        let far = self.radius * 250.;
+        // Beyond the ordinary zoom range, move both planes to preserve depth
+        // precision and leave room for the entire fitted sphere before depth 1.
+        let extra = (self.distance - 100. * self.radius).max(0.);
+        let near = self.radius * 0.001 + 0.25 * extra;
+        let far = self.radius * 250. + 2. * extra;
         let mut projection = perspective(FOV, aspect, near, far);
         // rs-math3d projects to OpenGL depth [-1,1]. The platform contract uses [0,1]:
         // z' = (z + w) / 2 changes only these two coefficients of this perspective matrix.
@@ -240,6 +279,122 @@ mod tests {
         let [x, y, z] = point.map(|axis| axis as f32);
         let p = camera.frame().unwrap().view_projection() * Vec4f::new(x, y, z, 1.);
         [p.x / p.w, p.y / p.w, p.z / p.w]
+    }
+
+    /// Check the actual f32 upload at the center, axial extrema and projected silhouette.
+    /// A point at the depth clear value fails the viewer's strict Less comparison.
+    fn assert_fitted(c: &Camera) {
+        let projection = c.frame().unwrap().view_projection();
+        let tangent_z = c.radius / c.distance;
+        let tangent_xy = (1. - tangent_z * tangent_z).sqrt();
+        for [x, y, z] in [
+            [0., 0., 0.],
+            [0., 0., -1.],
+            [0., 0., 1.],
+            [1., 0., 0.],
+            [-1., 0., 0.],
+            [0., 1., 0.],
+            [0., -1., 0.],
+            [tangent_xy, 0., tangent_z],
+            [-tangent_xy, 0., tangent_z],
+            [0., tangent_xy, tangent_z],
+            [0., -tangent_xy, tangent_z],
+        ] {
+            let point = c.center + Vec3d::new(x, y, z) * c.radius;
+            let [x, y, z] = point.to_array().map(|value| value as f32);
+            let clip = projection * Vec4f::new(x, y, z, 1.);
+            assert!(
+                clip.w > 0. && clip.x.abs() <= clip.w && clip.y.abs() <= clip.w,
+                "viewport {:?}, clip {clip:?}",
+                c.size
+            );
+            let depth = clip.z / clip.w;
+            assert!((0.0..1.0).contains(&depth), "viewport {:?}, depth {depth}", c.size);
+        }
+    }
+
+    /// Both creation and a fresh reset fit the scene in portrait, square and landscape windows.
+    #[test]
+    fn fitted_spheres_stay_visible_across_aspects_and_scales() {
+        for size in [
+            Size { width: 8, height: 1024 },
+            Size { width: 16, height: 1024 },
+            Size { width: 300, height: 800 },
+            Size { width: 800, height: 800 },
+            Size { width: 960, height: 720 },
+        ] {
+            for radius in [1e-6, 1., 1e30] {
+                let mut c = Camera::new([0.; 3], radius, size);
+                assert_fitted(&c);
+                c.input(UiInput::Scroll(Point { x: 0, y: 120 }));
+                assert_fitted(&c);
+                c.resize(Size { width: 640, height: 480 });
+                c.reset();
+                c.resize(size);
+                c.reset();
+                assert_fitted(&c);
+            }
+        }
+    }
+
+    /// Reset during suspension discards old gestures and fits exactly once on restoration.
+    #[test]
+    fn suspended_fit_waits_for_the_first_positive_drawable() {
+        let restored = Size { width: 960, height: 720 };
+        let fresh = Camera::new([1., 2., 3.], 2., restored).frame().unwrap();
+        for size in [Size { width: 0, height: 1024 }, Size { width: 8, height: 0 }, Size { width: 0, height: 0 }] {
+            let mut reset = camera();
+            reset.input(UiInput::Down {
+                position: Point { x: 400, y: 300 },
+                buttons: 1,
+            });
+            reset.input(UiInput::Pointer(Point { x: 550, y: 350 }));
+            reset.resize(size);
+            reset.reset();
+            for mut c in [reset, Camera::new([1., 2., 3.], 2., size)] {
+                let provisional = c.frame().unwrap().eye();
+                c.input(UiInput::Scroll(Point { x: 0, y: 120 }));
+                for buttons in [1, 2] {
+                    c.input(UiInput::Down { position: Point { x: 0, y: 0 }, buttons });
+                    c.input(UiInput::Pointer(Point { x: 10, y: 10 }));
+                    c.input(UiInput::Cancel);
+                }
+                assert_eq!(c.frame().unwrap().eye(), provisional);
+                c.resize(restored);
+                let frame = c.frame().unwrap();
+                assert_eq!(frame.eye(), fresh.eye());
+                assert_eq!(frame.view_projection().to_cols_array(), fresh.view_projection().to_cols_array());
+                assert_fitted(&c);
+                c.resize(Size { width: 8, height: 1024 });
+                assert_eq!(c.frame().unwrap().eye(), fresh.eye());
+            }
+        }
+    }
+
+    /// A fitted narrow camera keeps its wheel range through wider resizes until the next reset.
+    #[test]
+    fn wheel_clamps_follow_the_last_fit_without_a_horizontal_jump() {
+        for width in [8, 16] {
+            let mut c = Camera::new([0.; 3], 2., Size { width, height: 1024 });
+            let fitted = c.distance;
+            assert!(fitted > 100. * c.radius);
+            c.input(UiInput::Scroll(Point { x: 1, y: 0 }));
+            assert_eq!(c.distance, fitted);
+            assert_fitted(&c);
+            c.resize(Size { width: 960, height: 720 });
+            c.input(UiInput::Scroll(Point { x: 0, y: -1 }));
+            assert!(c.distance < fitted && c.distance > fitted * 0.99);
+            assert_fitted(&c);
+            c.input(UiInput::Scroll(Point { x: 0, y: i32::MIN }));
+            assert_eq!(c.distance, 0.05 * c.radius);
+            c.input(UiInput::Scroll(Point { x: 0, y: i32::MAX }));
+            assert_eq!(c.distance, fitted);
+            assert_fitted(&c);
+            c.reset();
+            c.input(UiInput::Scroll(Point { x: 0, y: i32::MAX }));
+            assert_eq!(c.distance, 100. * c.radius);
+            assert_fitted(&c);
+        }
     }
 
     /// Library perspective retains canonical near/far depth and both screen edges across aspect ratios.
@@ -311,6 +466,29 @@ mod tests {
             assert_eq!(c.pan, [0., 0.]);
         }
     }
+    /// Ordinary resize cancels the drag and keeps the established orbit, pan and zoom.
+    #[test]
+    fn resize_preserves_existing_controls_through_suspension() {
+        let mut c = camera();
+        for buttons in [1, 2] {
+            c.input(UiInput::Down {
+                position: Point { x: 400, y: 300 },
+                buttons,
+            });
+            c.input(UiInput::Pointer(Point { x: 510, y: 360 }));
+        }
+        c.input(UiInput::Scroll(Point { x: 0, y: -120 }));
+        let initial = c.frame().unwrap();
+        c.resize(Size { width: 0, height: 600 });
+        c.input(UiInput::Pointer(Point { x: 600, y: 400 }));
+        c.resize(Size { width: 300, height: 800 });
+        let resized = c.frame().unwrap();
+        assert_eq!(resized.eye(), initial.eye());
+        assert_ne!(resized.view_projection().to_cols_array(), initial.view_projection().to_cols_array());
+        c.resize(initial.drawable_size());
+        assert_eq!(c.frame().unwrap().view_projection().to_cols_array(), initial.view_projection().to_cols_array());
+    }
+
     /// Focus loss and resize cancel gestures; portrait and zero extents remain well defined.
     #[test]
     fn cancel_resize_and_sphere_edges() {
