@@ -174,7 +174,11 @@ impl Rewrite<'_> {
         let last_prefix = lowered.iter().rposition(|(prefix, _)| !prefix.is_empty());
         for (i, (prefix, mut value)) in lowered.into_iter().enumerate() {
             before.extend(prefix);
-            if last_prefix.is_some_and(|last| i < last) && !matches!(value.kind, ExprKind::Literal(_)) {
+            // An image operand identifies a declaration, even across inserted statements.
+            // It has no first-class value a local could capture. Uniform reads still do.
+            let capture = last_prefix.is_some_and(|last| i < last)
+                && !matches!((&value.ty, &value.kind), (_, ExprKind::Literal(_)) | (Ty::Texture, ExprKind::Resource(_)));
+            if capture {
                 let id = self.new_local(value.ty.clone(), false);
                 before.push(if aggregate(self.module, &value.ty) {
                     Stmt::Borrow(id, value.clone())
@@ -438,4 +442,19 @@ impl Rewrite<'_> {
         }
         output
     }
+}
+
+/// Expanding the coordinate must actually take place without materializing the texture.
+#[test]
+fn expanded_sample_keeps_opaque_resource_out_of_locals() {
+    let source = "(module (texture image fragment 0)
+        (fn uv ((m mat2)) (returns vec2) (return (index m 0)))
+        (fragment fs () (returns vec4 (location 0))
+          (return (sample image (uv (mat2 (vec2 0.5) (vec2 0.0)))))))";
+    let mut module = Module::validate(&super::syntax::parse(source).unwrap()).unwrap();
+    let original = module.functions[1].locals.len();
+    run(&mut module);
+    let entry = &module.functions[1];
+    assert!(entry.calls.is_empty() && entry.locals.len() > original);
+    assert!(entry.locals.iter().all(|local| local.ty != Ty::Texture));
 }

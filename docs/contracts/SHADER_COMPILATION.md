@@ -147,7 +147,9 @@ in both frontends, including scalar broadcasts and eager selections.
 `(sample IMAGE UV)` and `(sample-level IMAGE UV 0.0)` use the declaration's paired
 sampler. `(load IMAGE INTEGER_VEC2)` and `(dimensions IMAGE)` operate at mip zero;
 other levels and count queries reject. Every used image must also be sampled by
-that entry's reachable functions. Binding groups follow the renderer contract:
+that entry's reachable functions. Helper expansion preserves the declared image
+identity when computing coordinates. Operand temporaries hold values only.
+Binding groups follow the renderer contract:
 vertex texture/sampler pairs use group 0, vertex uniforms 1, fragment pairs 2,
 fragment uniforms 3. Pair bindings are `2*slot` and `2*slot+1`; slots are below four.
 Stage-crossing resource use rejects.

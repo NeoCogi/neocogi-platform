@@ -71,6 +71,7 @@ fn record_fragment<B: neocogi_platform::gpu::native::NativeResources>(
 ) -> ComBox<IRenderViewBlockAbi> {
     let source = r#"(module
   (texture image fragment 0)
+  (fn origin ((m mat2)) (returns ivec2) (return (ivec2 (index m 0))))
   (struct V (p vec4 (builtin position)) (uv vec2 (location 0)))
   (vertex vs ((i u32 (builtin vertex_index))) (returns V)
     (let p ((array vec2 3) (vec2 (- 1.0) (- 1.0)) (vec2 3.0 (- 1.0)) (vec2 (- 1.0) 3.0)))
@@ -129,6 +130,7 @@ pub struct LoadCase {
 pub fn load_cases() -> Vec<LoadCase> {
     [
         ("signed origin", "(ivec2 0)", false),
+        ("expanded origin", "(origin (mat2 (vec2 0.0) (vec2 1.0)))", false),
         ("unsigned origin", "(uvec2 0u)", false),
         ("negative x", "(ivec2 (- 1) 0)", true),
         ("negative y", "(ivec2 0 (- 1))", true),

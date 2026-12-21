@@ -119,6 +119,7 @@ fn invalid_programs_reject_for_every_target() {
         "(module (fn f () (returns f32) (if true (then (return 1.0)))))",
         "(module (fn f () (returns f32) (return (+ 1.0 1u))))",
         "(module (texture t fragment 0) (fragment fs () (returns vec4 (location 0)) (return (load t (ivec2 0)))))",
+        "(module (texture t fragment 0) (fragment fs () (returns vec4 (location 0)) (return (sample-level t (vec2 0.5) (+ 0.0 0.0)))))",
         "(module (texture t vertex 0) (fragment fs () (returns vec4 (location 0)) (return (sample t (vec2 0.5)))))",
         "(module (fn f () (returns void) (break)))",
         "(module (fn f ((p f32 (location 0))) (returns f32) (return p)))",
@@ -193,6 +194,56 @@ fn operators_and_intrinsics_emit_valid_native_code() {
     }
 }
 
+/// Matrix arguments cause helper expansion to insert statements after the image operand.
+fn image_sources() -> impl Iterator<Item = String> {
+    [
+        "(sample image (uv (mat2 (vec2 0.5) (vec2 0.0))))",
+        "(sample-level image (uv (mat2 (vec2 0.5) (vec2 0.0))) 0.0)",
+        "(+ (sample image (vec2 0.5)) (load image (coord (mat2 (vec2 0.0) (vec2 0.0)))))",
+        "(+ (sample image (vec2 0.5)) (vec4 (f32 (index (dimensions image) 0))))",
+    ]
+    .into_iter()
+    .map(|expression| {
+        format!(
+            "(module (texture image fragment 0)
+      (fn uv ((m mat2)) (returns vec2) (return (index m 0)))
+      (fn coord ((m mat2)) (returns ivec2) (return (ivec2 (index m 0))))
+      (fragment fs () (returns vec4 (location 0)) (return {expression})))"
+        )
+    })
+}
+
+/// A panic inside the generated COM method aborts its process. Isolate each writer and
+/// require an explicit completion marker so a misnamed child test cannot silently pass.
+#[test]
+fn image_resource_survives_operand_expansion() {
+    const CHILD: &str = "NEOCOGI_IMAGE_EXPANSION_TARGET";
+    if let Ok(index) = std::env::var(CHILD) {
+        let target = targets()[index.parse::<usize>().unwrap()];
+        for source in image_sources() {
+            let shader = compile_fragment_report(target, &source);
+            assert_eq!(shader.textures.len(), 1);
+            assert_eq!(shader.textures[0].slot, 0);
+            validate(&shader);
+        }
+        println!("image expansion passed");
+        return;
+    }
+    for (index, target) in targets().into_iter().enumerate() {
+        let output = std::process::Command::new(std::env::current_exe().unwrap())
+            .args(["--exact", "image_resource_survives_operand_expansion", "--nocapture"])
+            .env(CHILD, index.to_string())
+            .output()
+            .unwrap();
+        let log = String::from_utf8_lossy(&output.stdout);
+        assert!(
+            output.status.success() && log.contains("image expansion passed"),
+            "{target:?}: {log}{}",
+            String::from_utf8_lossy(&output.stderr)
+        );
+    }
+}
+
 /// Both frontends pass literal overloads, concrete signed wrapping and floating endpoints to the same writer.
 fn literal_sources() -> impl Iterator<Item = &'static str> {
     let sexp = r#"(module (fragment fs () (returns vec4 (location 0))
@@ -213,7 +264,7 @@ def fs() -> location[vec4, 0]:
 }
 
 /// Compiles and imports a real generated report before handing the output to an independent validator.
-fn compile_literal_report(target: ShaderTarget, source: &str) -> Shader {
+fn compile_fragment_report(target: ShaderTarget, source: &str) -> Shader {
     let compiler: ComArc<ShaderCompilerAbi> = ComArc::new(CompilerObject::new(target).unwrap());
     let stage = GpuShaderStage::Fragment;
     let report = compiler
@@ -243,7 +294,7 @@ fn compile_literal_report(target: ShaderTarget, source: &str) -> Shader {
 fn concrete_literals_validate_through_generated_com() {
     for source in literal_sources() {
         for target in targets() {
-            let shader = compile_literal_report(target, source);
+            let shader = compile_fragment_report(target, source);
             validate(&shader);
             if let Some(text) = shader.code.wgsl() {
                 assert!(text.contains("mix(0.1f, 0.9f, 0.5f)"), "{text}");
@@ -273,7 +324,7 @@ fn generated_wgsl_passes_native_module_validation() {
         assert!(error.is_none(), "invalid WGSL for {source}:\n{text}\n{error:?}");
     };
     for source in literal_sources() {
-        let shader = compile_literal_report(ShaderTarget::Wgsl, source);
+        let shader = compile_fragment_report(ShaderTarget::Wgsl, source);
         validate(source, shader.code.wgsl().unwrap());
     }
     let mut programs = operator_sources().into_iter().map(|s| (s, GpuShaderStage::Fragment, "fs")).collect::<Vec<_>>();
@@ -281,6 +332,7 @@ fn generated_wgsl_passes_native_module_validation() {
         programs.push((source.into(), GpuShaderStage::Vertex, "vs"));
         programs.push((source.into(), GpuShaderStage::Fragment, "fs"));
     }
+    programs.extend(image_sources().map(|source| (source, GpuShaderStage::Fragment, "fs")));
     for (source, stage, entry) in programs {
         let shader = compile(ShaderTarget::Wgsl, stage, &source, entry);
         validate(&source, shader.code.wgsl().unwrap());
