@@ -15,6 +15,8 @@ the shared completion only for asynchronous delivery.
 Native dynamic examples link the COM host as an `rlib` and load two plugins
 from the executable's `lib/` directory. Ship `nc_serialization` for NCB and
 JSON alongside `nc_platform` for rendering, shader compilation and audio.
+Cargo now builds the serializer for the viewer's target and profile, including
+the full `min-size` optimizations. Cross-builds no longer need a COM checkout.
 
 SDL playback and capture now close the device before releasing the last
 audio subsystem guard. This also applies when an untaken request is cancelled

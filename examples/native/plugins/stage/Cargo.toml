@@ -1,0 +1,14 @@
+[package]
+name = "neocogi-example-stage"
+version.workspace = true
+publish = false
+edition.workspace = true
+license.workspace = true
+repository.workspace = true
+description = "Stage Cargo's target serialization artifact for the native example loader"
+
+[lib]
+proc-macro = true
+
+[dependencies]
+neocogi-platform-contracts = { workspace = true, features = ["build-support"] }

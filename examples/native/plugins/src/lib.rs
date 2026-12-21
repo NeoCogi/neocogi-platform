@@ -4,6 +4,10 @@
 /// Canonical schema contracts; this loader has no renderer SDK dependency.
 pub use neocogi_platform_contracts as sdk;
 mod artifacts;
+
+// Only the target compilation has access to Cargo's optimized cdylib artifact.
+neocogi_example_stage::stage_serialization!();
+
 /// Recognized platform identities; runtime requests verify the library's compiled backend.
 pub use artifacts::Backend;
 use sdk::render::abi::RenderError;
@@ -51,10 +55,7 @@ fn preflight(requested: Option<&str>, directory: &Path) -> Result<Deployment, Re
     require_library(&serialization, || {
         let profile = env!("NEOCOGI_PLUGIN_BUILD_PROFILE");
         let profile = if profile.is_empty() { "dev" } else { profile };
-        format!(
-            "cargo build --profile {profile} -p neocogi-platform-examples --no-default-features --features dynamic \
-             (cross builds need the COM workspace's nc-serialization library in the target profile directory)"
-        )
+        format!("cargo build --profile {profile} -p neocogi-platform-examples --no-default-features --features dynamic")
     })?;
     Ok(Deployment { platform, serialization, expected })
 }

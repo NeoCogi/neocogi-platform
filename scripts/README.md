@@ -62,8 +62,8 @@ private final and intermediate directories for the corpus, provider and three
 explicitly named applications. The workspace receipts must match the selected
 package, manifest, target kind and features and point to files in that run's
 final directory. The locked `nc-serialization` dependency supplies one cdylib
-receipt in the private intermediate directory. The native build scripts
-stage both plugins and artwork. Qualification copies the three executable receipts
+receipt in the private intermediate directory. The example build stages both
+target plugins and artwork. Qualification copies the three executable receipts
 into the same private draft and checks the SHA-256 of each staged file against
 its source before publishing `candidate/`.
 

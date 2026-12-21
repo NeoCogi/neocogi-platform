@@ -105,8 +105,8 @@ cargo run --locked -p neocogi-platform-examples --bin gltf_brainstem --no-defaul
 ~~~
 
 The application build stages both libraries in `target/debug/lib/` on Linux.
-Cargo builds the published `nc-serialization` shared library as a build
-dependency. The viewer opens `libnc_serialization.so` and `libnc_platform.so`
+Cargo builds the published `nc-serialization` shared library with the viewer's
+target and profile. The viewer opens `libnc_serialization.so` and `libnc_platform.so`
 at startup and supplies both with the same COM service tables. See [native assembly and relocation](examples/native/README.md).
 
 Left-drag rotates, right/middle-drag pans, and the wheel zooms. Press R to reset,

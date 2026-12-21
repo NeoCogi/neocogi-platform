@@ -2,9 +2,9 @@
 #![cfg(not(target_arch = "wasm32"))]
 use std::{collections::HashSet, fs, path::Path, process::Command};
 
-/// Published shim artifacts come from one normal cdylib target, without library-example targets.
+/// Platform is a normal cdylib target. Serialization is a target artifact with no rlib dependency.
 #[test]
-fn cargo_declares_one_normal_platform_library() {
+fn cargo_declares_both_providers_as_shared_libraries() {
     let output = Command::new(env!("CARGO"))
         .current_dir(env!("CARGO_MANIFEST_DIR"))
         .args(["metadata", "--no-deps", "--offline", "--locked", "--format-version=1"])
@@ -12,17 +12,60 @@ fn cargo_declares_one_normal_platform_library() {
         .unwrap();
     assert!(output.status.success(), "{}", String::from_utf8_lossy(&output.stderr));
     let metadata: serde_json::Value = serde_json::from_slice(&output.stdout).unwrap();
-    let shim = metadata["packages"]
-        .as_array()
-        .unwrap()
-        .iter()
-        .find(|package| package["name"] == "neocogi-platform-dylib")
-        .unwrap();
+    let packages = metadata["packages"].as_array().unwrap();
+    let shim = packages.iter().find(|package| package["name"] == "neocogi-platform-dylib").unwrap();
     let targets = shim["targets"].as_array().unwrap();
     assert_eq!(targets.len(), 1);
     assert_eq!(targets[0]["name"], "nc_platform");
     assert_eq!(targets[0]["kind"], serde_json::json!(["cdylib"]));
     assert_eq!(targets[0]["crate_types"], serde_json::json!(["cdylib"]));
+
+    let loader = packages.iter().find(|package| package["name"] == "neocogi-example-plugins").unwrap();
+    let serializer = loader["dependencies"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|dep| dep["name"] == "nc-serialization")
+        .unwrap();
+    assert!(serializer["kind"].is_null(), "serialization must use the target profile");
+    assert_eq!(serializer["artifact"]["kinds"], serde_json::json!(["cdylib"]));
+    assert_eq!(serializer["artifact"]["lib"], false, "no Rust link edge into the viewer");
+}
+
+/// Cargo's build dependencies default to opt-level 0 and unwinding even in min-size.
+/// Inspect the planned compiler settings for the final plugin and its codec implementation.
+#[test]
+fn serialization_uses_the_viewers_min_size_profile() {
+    let output = Command::new(env!("CARGO"))
+        .current_dir(env!("CARGO_MANIFEST_DIR"))
+        .args([
+            "build",
+            "--offline",
+            "--locked",
+            "--profile",
+            "min-size",
+            "--no-default-features",
+            "--features",
+            "dynamic",
+            "--bin",
+            "gltf_brainstem",
+            "-Zunstable-options",
+            "--unit-graph",
+        ])
+        .output()
+        .unwrap();
+    assert!(output.status.success(), "{}", String::from_utf8_lossy(&output.stderr));
+    let graph: serde_json::Value = serde_json::from_slice(&output.stdout).unwrap();
+    let units = graph["units"].as_array().unwrap();
+    let viewer = &units[graph["roots"][0].as_u64().unwrap() as usize];
+    assert_eq!(viewer["profile"]["opt_level"], "z");
+    for name in ["nc_serialization", "neocogi_com_serialization"] {
+        let mut matches = units.iter().filter(|unit| unit["target"]["name"] == name);
+        let plugin = matches.next().expect("serialization unit");
+        assert!(matches.next().is_none(), "unexpected second {name} build");
+        assert_eq!(plugin["platform"], viewer["platform"], "{name}");
+        assert_eq!(plugin["profile"], viewer["profile"], "{name}");
+    }
 }
 
 /// Neither Platform provider embeds the application host or the separate codecs.
@@ -64,18 +107,23 @@ fn graph(features: &[&str], edges: &str) -> HashSet<String> {
     fs::write(directory.path().join("src/lib.rs"), "").unwrap();
     let package = Path::new(env!("CARGO_MANIFEST_DIR"));
     let path = serde_json::to_string(package.to_str().unwrap()).unwrap();
-    let features = serde_json::to_string(features).unwrap();
+    let selected = serde_json::to_string(features).unwrap();
     let manifest = format!(
-        "[workspace]\n[package]\nname='example-graph'\nversion='0.0.0'\nedition='2024'\n[dependencies]\nneocogi-platform-examples={{path={path},default-features=false,features={features}}}\n"
+        "[workspace]\n[package]\nname='example-graph'\nversion='0.0.0'\nedition='2024'\n[dependencies]\nneocogi-platform-examples={{path={path},default-features=false,features={selected}}}\n"
     );
     fs::write(directory.path().join("Cargo.toml"), manifest).unwrap();
     fs::copy(package.join("../../Cargo.lock"), directory.path().join("Cargo.lock")).unwrap();
-    let output = Command::new(env!("CARGO"))
+    let mut command = Command::new(env!("CARGO"));
+    // This isolated caller lives outside the checkout's nightly Cargo configuration.
+    command
         .current_dir(directory.path())
-        // This isolated caller lives outside the checkout's nightly Cargo configuration.
-        .args(["tree", "-Zbindeps", "--offline", "--edges", edges, "--prefix", "none", "--format", "{p}"])
-        .output()
-        .unwrap();
+        .args(["tree", "-Zbindeps", "--offline", "--edges", edges, "--prefix", "none", "--format", "{p}"]);
+    if edges == "normal" && features.contains(&"dynamic") {
+        // Cargo tree includes artifact edges. Exclude only the verified cdylib
+        // subtree so an independent Rust dependency on the codecs still fails.
+        command.args(["--prune", "nc-serialization"]);
+    }
+    let output = command.output().unwrap();
     assert!(output.status.success(), "{}", String::from_utf8_lossy(&output.stderr));
     String::from_utf8(output.stdout)
         .unwrap()

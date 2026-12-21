@@ -1220,8 +1220,16 @@ version = "0.5.0-wip"
 dependencies = [
  "nc-serialization",
  "neocogi-com-sdk",
+ "neocogi-example-stage",
  "neocogi-platform-contracts",
  "tempfile",
+]
+
+[[package]]
+name = "neocogi-example-stage"
+version = "0.5.0-wip"
+dependencies = [
+ "neocogi-platform-contracts",
 ]
 
 [[package]]

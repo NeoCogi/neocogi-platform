@@ -5,9 +5,10 @@ its built-in S-expression COM shader compiler. Build the selected library
 with `cargo build -p neocogi-platform-dylib --no-default-features --features glow`
 (or vulkan/wgpu). Cargo features select the backend inside the `nc_platform` library.
 The application build script stages that normal library from the same Cargo
-profile's output directory. Native builds also stage the `nc-serialization`
-cdylib that Cargo builds as an artifact dependency of the private example
-loader. Neither implementation is a normal Rust dependency of the viewer.
+profile's output directory. The private loader declares `nc-serialization`
+as a target artifact dependency with `artifact = "cdylib"`. Cargo builds the
+plugin with the application's profile and supplies only the file to the loader.
+The viewer links neither implementation as a Rust library.
 No build script invokes Cargo. On Linux the two files are `libnc_platform.so`
 and `libnc_serialization.so`. Both use the target's prefix and extension.
 
@@ -28,24 +29,30 @@ available through the contracts crate's `build-support` feature on a build depen
 `StagedResources { inputs, outputs }`. Build scripts must emit
 `cargo::rerun-if-changed` for both sets and track relevant environment overrides
 with `cargo::rerun-if-env-changed`. SDK consumers generate normal Rust code.
-Only the unpublished example loader requires nightly Cargo artifact dependencies.
+
+The unpublished examples use nightly Cargo artifact dependencies. Cargo gives
+the target artifact path to rustc while compiling the loader. The private
+`neocogi-example-stage` procedural macro copies that exact file through
+`stage_library` and tracks both source and destination. The macro emits no
+code or paths into the executable. Published Platform packages remain independent
+of this staging helper.
+
+Keep the serializer in target dependencies. Cargo's build dependencies use host
+settings, including `opt-level = 0` by default even under `min-size`. The target
+artifact inherits `opt-level = "z"` and uses the same rebuilt standard library
+and panic strategy as the viewer.
 
 ## Cross-builds
 
-Cargo supplies host artifacts for build dependencies. When `HOST` and `TARGET`
-differ, the loader ignores the host cdylib and stages both target libraries from
-the final target profile directory. Build `nc-serialization` from a matching
-COM `0.5.0-alpha.1` checkout. For example, with `COM_ROOT` set to the checkout
-and `TARGET` to the target triple, run the following from the Platform workspace.
+With `TARGET` set to the target triple, use matching profiles on both commands.
+Cargo links the target serialization plugin automatically. The target linker
+and native libraries must be available even when checking a dynamic example
+with `cargo check`, because the artifact is a complete shared library.
 
 ~~~sh
-cargo build --locked --manifest-path "$COM_ROOT/Cargo.toml" -p nc-serialization --target "$TARGET" --target-dir "$PWD/target"
 cargo build --locked -p neocogi-platform-dylib --no-default-features --features glow --target "$TARGET"
 cargo build --locked -p neocogi-platform-examples --no-default-features --features dynamic --target "$TARGET"
 ~~~
-
-Use matching profiles on all three commands. The application build mirrors both
-prebuilt files into the target's `lib/` directory.
 
 ## Output selection
 
@@ -128,8 +135,8 @@ The build-script hint records only a known Cargo profile name, without embedding
 private build paths. `debug` maps to Cargo's `dev` profile. For min-size Vulkan, run
 `cargo build --profile min-size -p neocogi-platform-dylib --no-default-features --features vulkan` before the
 matching `cargo run --profile min-size ... --features dynamic` invocation.
-Both commands default to dev and must select the same profile/target. The build
-script tracks library inputs and staged outputs. Rebuilding a shim refreshes
+Both commands default to dev and must select the same profile/target. The loader
+tracks library inputs and staged outputs. Rebuilding a shim refreshes
 its deployed copy, and deleting a staged output causes restoration on the next
 application build. The Cargo development profile mirrors a missing shim by
 retiring its exact, unchanged staged copy. A receipt identifies the file

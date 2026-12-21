@@ -52,15 +52,11 @@ cargo run --profile min-size -p neocogi-platform-examples --bin gltf_brainstem -
 ~~~
 
 Both commands must use the same profile and target. The first builds
-`nc_platform`. For native builds the second gets the `nc-serialization`
-cdylib from Cargo and stages both shared libraries under `lib/` beside the
-executable. The loader uses Cargo's nightly artifact dependency support.
-The published Platform crates remain usable with stable Rust.
-
-Cross-builds need the target's `nc-serialization` cdylib beside the prebuilt
-`nc_platform` in the target profile directory. Build it from the COM
-`0.5.0-alpha.1` workspace with the same `--target`, `--profile` and
-absolute `--target-dir` before building the application. See
+`nc_platform`. The second builds the published `nc-serialization` cdylib for
+the application target and stages both plugins under `lib/` beside the viewer.
+The `min-size` profile applies `opt-level = "z"`, fat LTO and immediate abort
+to the viewer and the serializer. Cross-builds require the target linker
+for the cdylib, even during `cargo check`. See
 [cross-build staging](../../docs/contracts/NATIVE_LAYOUT.md#cross-builds).
 
 Optional `-- --backend vulkan` verifies the Platform descriptor. To change
@@ -96,7 +92,8 @@ QueryInterface; the renderer owns its built-in fixed-format compiler.
 Dynamic assembly loads the `nc.serialization` plugin, checks its typed
 `ISerializationPluginAbi` factory and then acquires the selected Platform root.
 The serializer provides both NCB and JSON. Only the final shared libraries export
-discovery. The executable's normal dependencies exclude both implementations.
+discovery. `cargo tree` includes the serialization artifact and its dependencies.
+The viewer links neither implementation into the executable.
 
 Both modes link `neocogi-com-host` as an `rlib`. The executable initializes
 one runtime and supplies its service tables to the plugins. Both sides use

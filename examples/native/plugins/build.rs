@@ -1,11 +1,11 @@
-//! Stages the target serialization artifact and the separately built Platform library.
+//! Resolve the deployment root for both target libraries and stage the prebuilt Platform.
 use std::path::{Path, PathBuf};
 #[path = "src/artifacts.rs"]
 pub mod artifacts;
 
 /// Track exact named inputs and deployed outputs, so a later shim build invalidates cached staging.
 fn main() {
-    use neocogi_platform_contracts::build::layout::{cargo_layout, stage_library};
+    use neocogi_platform_contracts::build::layout::cargo_layout;
     if std::env::var("CARGO_CFG_TARGET_ARCH").as_deref() == Ok("wasm32") {
         return;
     }
@@ -20,6 +20,7 @@ fn main() {
     .expect("resolve native layout");
     let Some(profile_root) = layout.profile else {
         println!("cargo::rustc-env=NEOCOGI_PLUGIN_BUILD_PROFILE=");
+        println!("cargo::rustc-env=NEOCOGI_PLUGIN_STAGE_DIR=");
         println!("cargo::warning=Native shim staging needs NEOCOGI_CARGO_PROFILE_DIR set to the absolute Cargo final profile directory");
         return;
     };
@@ -28,19 +29,7 @@ fn main() {
     println!("cargo::rustc-env=NEOCOGI_PLUGIN_BUILD_PROFILE={profile}");
     let output = layout.destination.expect("a known profile supplies the default deployment destination");
     let system = artifacts::System::from_os(&std::env::var("CARGO_CFG_TARGET_OS").expect("Cargo target OS"));
-    let serialization = artifacts::serialization_filename(system);
-    if std::env::var("HOST").unwrap() == std::env::var("TARGET").unwrap() {
-        // A build dependency produces a host binary. Cargo gives us its exact
-        // path, even when the intermediate and final output roots differ.
-        let codec = PathBuf::from(std::env::var_os("CARGO_CDYLIB_FILE_NC_SERIALIZATION_nc_serialization").expect("Cargo serialization cdylib"));
-        println!("cargo::rerun-if-changed={}", codec.display());
-        println!("cargo::rerun-if-changed={}", output.join("lib").join(serialization).display());
-        assert_eq!(stage_library(&codec, &output).expect("stage serialization plugin"), serialization);
-    } else {
-        // Cross builds prepare both target cdylibs with the same --target.
-        // Never copy a host plugin, even if both systems use the same suffix.
-        stage_prebuilt(&profile_root, &output, serialization);
-    }
+    println!("cargo::rustc-env=NEOCOGI_PLUGIN_STAGE_DIR={}", output.display());
     stage_prebuilt(&profile_root, &output, artifacts::library_filename(system));
 }
 

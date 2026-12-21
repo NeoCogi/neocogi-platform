@@ -73,8 +73,9 @@ serialization factory before acquiring the Platform root. The Platform descripto
 identifies the backend. Optional `--backend` verifies it. Application Cargo backend features select
 static implementations only.
 No build script invokes Cargo. The contracts crate's `build::layout` owns output
-policy and resource snapshots; ordinary build scripts replace the former nightly
-staging proc macros. See
+policy and resource snapshots. Build scripts stage Platform and artwork. The
+unpublished example loader uses a private procedural macro to stage Cargo's
+target serialization artifact at compile time. See
 [native staging](../contracts/NATIVE_LAYOUT.md).
 
 NeoCogi UI remains a separate consumer owning retained trees, widgets, themes,
