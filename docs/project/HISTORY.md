@@ -12,6 +12,10 @@ render streams lend sealed blocks and typed buffers lend the original driver
 resource. Uploads require exclusive access. Browser clipboard requests retain
 the shared completion only for asynchronous delivery.
 
+SDL playback and capture now close the device before releasing the last
+audio subsystem guard. This also applies when an untaken request is cancelled
+or the final stream owner is dropped.
+
 # 0.4.0
 
 The contracts, renderer SDK and shared-library shim advance together to

@@ -70,7 +70,7 @@ impl AudioCallback for Input {
 
 /// A typed native device owns both its callback and SDL audio-subsystem guard.
 struct Native<C: AudioCallback> {
-    /// None after close; dropping AudioDevice waits for its callback before releasing storage.
+    /// Taken exactly once by explicit close, cancellation, or final owner destruction.
     device: Option<AudioDevice<C>>,
     /// Stable PCM request, retained for metadata after close.
     config: AudioConfig,
@@ -78,6 +78,23 @@ struct Native<C: AudioCallback> {
     state: AudioState,
     /// Final counters retained after native device destruction.
     counters: (u64, u64),
+}
+
+impl<C: AudioCallback> Native<C> {
+    /// Close the device while its SDL audio subsystem guard is still live.
+    /// In sdl2 0.38 ordinary field destruction drops the guard first, which can
+    /// shut down the last device before its ID is closed. The consuming API
+    /// closes the ID first and returns the callback after the audio thread stops.
+    fn close_device(&mut self) -> Option<C> {
+        self.device.take().map(AudioDevice::close_and_get_callback)
+    }
+}
+
+impl<C: AudioCallback> Drop for Native<C> {
+    /// Untaken requests and unclosed streams have the same shutdown ordering.
+    fn drop(&mut self) {
+        drop(self.close_device());
+    }
 }
 
 /// Playback owner is distinct from capture at both Rust and COM boundaries.
@@ -194,13 +211,8 @@ macro_rules! native_controls {
                 Ok(())
             }
             fn close(&mut self) {
-                if let Some(mut device) = self.0.device.take() {
-                    device.pause();
-                    {
-                        let callback = device.lock();
-                        self.0.counters = (callback.0.dropped, callback.0.silent);
-                    }
-                    drop(device);
+                if let Some(callback) = self.0.close_device() {
+                    self.0.counters = (callback.0.dropped, callback.0.silent);
                 }
                 self.0.state = AudioState::Closed;
             }

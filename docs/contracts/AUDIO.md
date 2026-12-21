@@ -74,6 +74,9 @@ or device release.
 
 Streams retain SDL/browser lifetime independently of the platform root/windows.
 Cancellation/drop closes untaken devices and invalidates pending completion.
+On SDL, explicit close, cancellation and final owner release close the device
+before releasing its audio subsystem guard. Explicit close reads the final
+counters from the stopped callback. Repeated close preserves those counters.
 Tracks from late permission are stopped without publication. Close is idempotent;
 final release also stops tracks, disconnects nodes and unregisters callbacks before
 releasing their Rust closures. Partial construction owns cleanup across every await.

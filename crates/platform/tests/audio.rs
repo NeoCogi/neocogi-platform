@@ -41,6 +41,26 @@ fn playback(config: AudioConfig) -> ComBox<IAudioPlaybackAbi> {
     stream
 }
 
+/// SDL's dummy driver reports a stale device ID if the last audio subsystem
+/// guard shuts down before the device closes. Keep only the root initialized
+/// so that a later SDL_Quit cannot erase the diagnostic before inspection.
+fn check_device_teardown(config: AudioConfig) {
+    let _sdl = sdl2::init().unwrap();
+    let mut stream = playback(config);
+    sdl2::clear_error();
+    stream.close().into_result().unwrap();
+    assert_eq!(sdl2::get_error(), "", "explicit playback close");
+    let stream = playback(config);
+    sdl2::clear_error();
+    drop(stream);
+    assert_eq!(sdl2::get_error(), "", "last playback owner dropped");
+    let mut request = open(AudioDirection::Capture, config).unwrap();
+    assert_eq!(request.poll().into_result().unwrap(), AudioOpenState::Ready);
+    sdl2::clear_error();
+    request.cancel().into_result().unwrap();
+    assert_eq!(sdl2::get_error(), "", "untaken capture cancelled");
+}
+
 /// One isolated process owns SDL initialization and tests real producer/consumer callbacks through COM.
 #[test]
 fn native_playback_capture_and_owned_failures() {
@@ -66,6 +86,7 @@ fn native_playback_capture_and_owned_failures() {
         capacity_frames: 128,
         ..AudioConfig::stereo()
     };
+    check_device_teardown(config);
     let capabilities = neocogi_platform::audio::capabilities().unwrap();
     let info = capabilities.info().into_result().unwrap();
     assert_eq!(info.backend, AudioBackend::Sdl);
