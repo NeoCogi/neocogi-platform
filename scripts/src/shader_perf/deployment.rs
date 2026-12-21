@@ -2,9 +2,10 @@
 use super::{APPLICATIONS, Backend, Options};
 use crate::{
     artwork::{CONVERSIONS, DOWNLOADS, LICENSES, STAGED_DIR},
-    assets::{digest, gltf_download_directory, require_gltf_downloads},
-    cargo_artifacts::{ArtifactReceipt, CargoDirectories, owned_artifact, receipts},
-    workspace::{Member, Workspace},
+    assets::{gltf_download_directory, require_gltf_downloads},
+    cargo_artifacts::{CargoDirectories, owned_artifact, receipts},
+    native::{FileCheck, Kind, ProducedArtifact, SHIM, select, verify_staged},
+    workspace::Workspace,
 };
 use anyhow::{Context, Result, ensure};
 use serde::Serialize;
@@ -15,27 +16,10 @@ use std::{
     process::{Command, Stdio},
 };
 
-/// The normal library provider is a separate package from the measured applications.
-const SHIM: &str = "neocogi-platform-dylib";
 /// The application package declares more bins than the three qualification workloads.
 const EXAMPLES: &str = "neocogi-platform-examples";
 /// All producing native artifacts use this repository profile.
 pub(super) const PROFILE: &str = "min-size";
-
-/// One input's verified bytes and relative path in the published candidate tree.
-#[derive(Debug, Serialize)]
-pub(super) struct FileCheck {
-    /// Original authored or Cargo-reported path at the time of staging.
-    source: PathBuf,
-    /// Destination relative to the candidate root.
-    staged: PathBuf,
-    /// SHA-256 of the source file immediately before candidate publication.
-    source_sha256: String,
-    /// Independently calculated SHA-256 of the staged file.
-    staged_sha256: String,
-    /// Length of the verified staged file.
-    pub(super) bytes: u64,
-}
 
 /// Checked staging provenance for one requested Cargo target.
 #[derive(Debug, Serialize)]
@@ -57,7 +41,7 @@ pub(super) struct BuiltArtifact {
 /// Provenance of all authored and produced inputs admitted to the candidate.
 #[derive(Serialize)]
 pub(super) struct Deployment {
-    /// Run-owned normal provider, verified against the library staged by the application build.
+    /// Run-owned normal provider, explicitly staged from the selected Cargo receipt.
     pub(super) provider: BuiltArtifact,
     /// Locked serialization cdylib staged alongside the platform by the application build.
     serialization: BuiltArtifact,
@@ -83,15 +67,6 @@ pub(super) struct Prepared {
     pub(super) deployment: Deployment,
 }
 
-/// One admitted receipt and the exact native file selected from it.
-#[derive(Debug)]
-struct ProducedArtifact {
-    /// Cargo's package, target and feature evidence.
-    receipt: ArtifactReceipt,
-    /// The verified native file in this run's Cargo directories.
-    path: PathBuf,
-}
-
 impl ProducedArtifact {
     /// Match the staged bytes with this run's receipt and bind them to its provenance.
     fn verify(self, draft: &Path, destination: &Path) -> Result<BuiltArtifact> {
@@ -106,85 +81,6 @@ impl ProducedArtifact {
             file,
         })
     }
-}
-
-/// Distinguish native final outputs from similarly named targets and intermediates.
-#[derive(Clone, Copy)]
-enum Kind {
-    /// A provider exposing its discovery entry point as a cdylib.
-    Provider,
-    /// A named workload's normal executable target.
-    Application,
-}
-
-impl Kind {
-    /// Select the exact target kind declared by the native workspace.
-    fn cargo_name(self) -> &'static str {
-        match self {
-            Self::Provider => "cdylib",
-            Self::Application => "bin",
-        }
-    }
-
-    /// Require a single normal final file, with path layout independent of Cargo profile placement.
-    fn output(self, receipt: &ArtifactReceipt) -> Result<PathBuf> {
-        let name = &receipt.target.name;
-        let expected = match self {
-            Self::Provider => format!("{}{name}{}", std::env::consts::DLL_PREFIX, std::env::consts::DLL_SUFFIX),
-            Self::Application => format!("{name}{}", std::env::consts::EXE_SUFFIX),
-        };
-        let mut files = receipt
-            .filenames
-            .iter()
-            .filter(|file| file.file_name().is_some_and(|name| name == expected.as_str()));
-        let file = files.next().with_context(|| format!("Cargo did not report the final file {expected}"))?;
-        ensure!(files.next().is_none(), "Cargo reported multiple final files named {expected}");
-        if matches!(self, Self::Application) {
-            ensure!(
-                receipt.executable.as_ref() == Some(file),
-                "Cargo did not report {expected} as a final executable"
-            );
-        }
-        Ok(file.clone())
-    }
-}
-
-/// Select exactly one valid receipt per requested target, ignoring unrelated Cargo outputs.
-fn select<'a>(
-    bytes: &[u8],
-    member: &Member,
-    requested_features: &str,
-    kind: Kind,
-    names: &[&'a str],
-    target: &Path,
-) -> Result<BTreeMap<&'a str, ProducedArtifact>> {
-    let manifest = member.manifest_path.canonicalize()?;
-    let features: BTreeSet<_> = requested_features.split(',').filter(|name| !name.is_empty()).collect();
-    let mut selected = BTreeMap::new();
-    for receipt in receipts(bytes)? {
-        let Some(&name) = names.iter().find(|&&name| name == receipt.target.name) else {
-            continue;
-        };
-        if receipt.target.kind != [kind.cargo_name()] {
-            continue;
-        }
-        receipt.require_source(&member.id, &manifest)?;
-        let actual: BTreeSet<_> = receipt.features.iter().map(String::as_str).collect();
-        ensure!(actual == features, "unexpected {name} artifact features: {actual:?}, expected {features:?}");
-        let path = owned_artifact(&kind.output(&receipt)?, target)?;
-        ensure!(
-            selected.insert(name, ProducedArtifact { receipt, path }).is_none(),
-            "multiple matching Cargo receipts for {name}"
-        );
-    }
-    for name in names {
-        ensure!(
-            selected.contains_key(name),
-            "Cargo did not report a matching {} receipt for {name}",
-            kind.cargo_name()
-        );
-    }
-    Ok(selected)
 }
 
 /// The serialization dependency has no workspace member. Use the locked build's
@@ -202,28 +98,6 @@ fn serialization_artifact(bytes: &[u8], build: &Path) -> Result<ProducedArtifact
     );
     let path = owned_artifact(&Kind::Provider.output(&receipt)?, build)?;
     Ok(ProducedArtifact { receipt, path })
-}
-
-/// Check the staged bytes against the exact source before exposing the deployment.
-fn verify_staged(source: &Path, draft: &Path, relative: &Path) -> Result<FileCheck> {
-    let staged = draft.join(relative);
-    let staged_metadata = fs::symlink_metadata(&staged).with_context(|| format!("inspect staged file {}", staged.display()))?;
-    ensure!(staged_metadata.is_file(), "staged file is not a regular file: {}", staged.display());
-    let source_sha256 = digest(fs::File::open(source).with_context(|| format!("open source file {}", source.display()))?)?;
-    let staged_sha256 = digest(fs::File::open(&staged)?)?;
-    ensure!(
-        source_sha256 == staged_sha256,
-        "staged bytes differ from {} at {}",
-        source.display(),
-        staged.display()
-    );
-    Ok(FileCheck {
-        source: source.to_path_buf(),
-        staged: relative.to_path_buf(),
-        source_sha256,
-        staged_sha256,
-        bytes: staged_metadata.len(),
-    })
 }
 
 /// Preserve both streams through build failures and retain the raw output used for receipt admission.
@@ -272,7 +146,7 @@ pub(super) fn prepare(workspace: &Workspace, options: &Options, output: &Path, l
         .tempdir_in(output)
         .context("create private draft deployment")?;
     let cargo = |subcommand| directories.command(workspace.cargo_workspace(subcommand));
-    let backend_features = format!("{}{}", options.backend.name(), if options.shader_python { ",shader-python" } else { "" });
+    let backend_features = options.backend.features(options.shader_python);
     let application_features = if options.shader_python { "dynamic,shader-python" } else { "dynamic" };
     let rustc = compiler_version(
         cargo("rustc").args([
@@ -323,6 +197,9 @@ pub(super) fn prepare(workspace: &Workspace, options: &Options, output: &Path, l
     let library = select(&fs::read(library_output)?, shim, &backend_features, Kind::Provider, &["nc_platform"], &target)?
         .remove("nc_platform")
         .expect("validated platform receipt");
+    // The application build stages its own artifact dependencies only. Keep
+    // Platform inside this private deployment and verify it again before publishing.
+    neocogi_platform_contracts::build::layout::stage_library(&library.path, draft.path())?;
     let mut build = cargo("build");
     build
         .args([
@@ -413,6 +290,7 @@ pub(super) fn prepare(workspace: &Workspace, options: &Options, output: &Path, l
 
 #[cfg(test)]
 mod tests {
+    use crate::workspace::Member;
     use super::*;
     use serde_json::{Value, json};
 
@@ -505,27 +383,5 @@ mod tests {
         all[0] = backup.clone();
         all.push(backup);
         assert!(select(&all).unwrap_err().to_string().contains("multiple matching Cargo receipts"));
-    }
-
-    /// Existing files with equal lengths cannot pass deployment verification if their bytes differ.
-    #[test]
-    fn checks_staged_bytes_before_candidate_publication() {
-        let directory = tempfile::tempdir().unwrap();
-        let source = directory.path().join("source");
-        let relative = Path::new("staged");
-        let staged = directory.path().join(relative);
-        fs::write(&source, b"library bytes").unwrap();
-        assert!(verify_staged(&source, directory.path(), relative).is_err());
-        fs::write(&staged, b"another bytes").unwrap();
-        assert!(
-            verify_staged(&source, directory.path(), relative)
-                .unwrap_err()
-                .to_string()
-                .contains("staged bytes differ")
-        );
-        fs::copy(&source, &staged).unwrap();
-        let check = verify_staged(&source, directory.path(), relative).unwrap();
-        assert_eq!(check.bytes, 13);
-        assert_eq!(check.source_sha256, check.staged_sha256);
     }
 }

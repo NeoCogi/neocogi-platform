@@ -1,11 +1,15 @@
 # Native application staging
 
 `neocogi-platform-dylib` supplies one normal platform shared-library target, including
-its built-in S-expression COM shader compiler. Build the selected library
-with `cargo build -p neocogi-platform-dylib --no-default-features --features glow`
-(or vulkan/wgpu). Cargo features select the backend inside the `nc_platform` library.
-The application build script stages that normal library from the same Cargo
-profile's output directory. The native examples declare `nc-serialization`
+its built-in S-expression COM shader compiler. Select the backend with
+`cargo tools stage-platform --backend glow` (or `vulkan` or `wgpu`). This builds
+the normal library and installs the exact Cargo output under the profile's
+`lib/`, including when the build is fresh. The tool verifies the package,
+features, shared library path and deployed bytes. Run it again to switch
+backends or restore a missing deployment. Independent builds of the raw shim
+remain available for library consumers and leave deployments unchanged.
+
+The native examples declare `nc-serialization`
 as a target artifact dependency with `artifact = "cdylib"`. Cargo builds the
 plugin with the application's profile and supplies only the file to the loader.
 On Linux these libraries are `libnc_platform.so` and `libnc_serialization.so`.
@@ -61,7 +65,7 @@ Even `cargo check` of the native examples package needs the target
 linker and native libraries to produce the requested shared libraries.
 
 ~~~sh
-cargo build --locked -p neocogi-platform-dylib --no-default-features --features glow --target "$TARGET"
+cargo tools stage-platform --backend glow --target "$TARGET"
 cargo build --locked -p neocogi-platform-examples --no-default-features --features dynamic --target "$TARGET"
 ~~~
 
@@ -145,31 +149,34 @@ Unknown backend names reject before loading, and a mismatched requested backend
 reports the actual descriptor and required rebuild.
 The build-script hint records only a known Cargo profile name, without embedding
 private build paths. `debug` maps to Cargo's `dev` profile. For min-size Vulkan, run
-`cargo build --profile min-size -p neocogi-platform-dylib --no-default-features --features vulkan` before the
+`cargo tools stage-platform --profile min-size --backend vulkan` before the
 matching `cargo run --profile min-size ... --features dynamic` invocation.
-Both commands default to dev and must select the same profile/target. The loader
-tracks library inputs and staged outputs. Rebuilding a shim refreshes
-its deployed copy, and deleting a staged output causes restoration on the next
-application build. The Cargo development profile mirrors a missing shim by
-retiring its exact, unchanged staged copy. A receipt identifies the file
-published by this profile. If the source is missing, an unowned or edited
-destination is preserved. A present or rebuilt source refreshes the staged copy.
-Missing inputs allow compilation and help, and an absent deployed library
-returns the preparation error at acquisition.
+Both commands default to dev and must select the same profile and target.
+Use `--shader-python` to enable that frontend in the selected provider.
+Use `--offline` to require cached dependencies for its build. The tool serializes
+selections sharing one target root from the provider build through byte
+verification. Avoid independent builds or cleans that could replace the
+source during selection. A build failure preserves the previous installation.
 
-When Cargo stores intermediate files separately, set `NEOCOGI_CARGO_PROFILE_DIR`
-to the existing absolute final profile directory that contains both the ordinary
-shim artifact and Cargo's application output. Include the target directory for
-explicit cross-target or host-target builds. If a final profile cannot be found,
-the build warns and skips provider staging. Help remains usable, and acquisition
-reports how to supply the profile. Artwork stages to the same destination as the
-libraries by default. An explicit destination alone suffices for artwork and
-target artifact export. Prebuilt Platform still requires a known profile.
+Application builds never install Platform. For a deployment in its own Cargo
+profile, the loader build script observes the source. If a clean removes the
+source, the next build retires only an unchanged mirror identified by the
+profile's ownership receipt. Manual and edited libraries survive this check.
+When the source is absent the script watches an empty marker. Installation
+invalidates the marker, even when the selected bytes are unchanged. The
+marker grants no ownership. Missing libraries allow compilation and help.
 
-A distinct absolute `NEOCOGI_NATIVE_OUTPUT_DIR` stages a detached export. The
-export retains a prebuilt library if its Cargo input disappears. Cargo still writes
-the executable into the profile directory. Copy the executable to the export
-root to run with its adjacent staged `lib` directory.
+For separate Cargo build and target directories, set `NEOCOGI_CARGO_PROFILE_DIR`
+to the existing absolute final profile directory containing the executables.
+Include the target component for explicit targets. The staging command takes
+the profile from Cargo's receipt and checks any override against it. The
+application build needs the override when it cannot infer that profile.
+
+Use an absolute `NEOCOGI_NATIVE_OUTPUT_DIR` on both commands for a detached
+export. Select the same destination for Platform, private plugins and artwork,
+then copy the executable to the export root beside `lib/`. Exports outside the
+profile persist after source cleanup. Aliases of the profile are mirrors.
+
 The SDK separately opens and validates the admitted path, so admission and
 loading are distinct filesystem operations. A readable corrupt or incompatible
 library still terminates startup through the SDK's fatal validation policy.

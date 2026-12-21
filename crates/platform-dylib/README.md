@@ -141,12 +141,13 @@ verifies that choice.
 
 ## Run the repository examples dynamically
 
-These commands run from a checkout. Build the library first; the application's
-build script stages it into `target/<profile>/lib/` and stages its assets:
+From a checkout, install the selected library into `target/<profile>/lib/`
+with `cargo tools stage-platform`. Run it again to switch backends or restore
+a missing library. The application build stages the assets and private plugins.
 
 ```sh
 cargo tools fetch-gltf-examples
-cargo build --locked --profile min-size -p neocogi-platform-dylib --no-default-features --features vulkan
+cargo tools stage-platform --profile min-size --backend vulkan
 cargo run --locked --profile min-size -p neocogi-platform-examples --bin triangle --no-default-features --features dynamic -- --backend vulkan 3
 cargo run --locked --profile min-size -p neocogi-platform-examples --bin gltf_damaged_helmet --no-default-features --features dynamic -- --backend vulkan
 cargo run --locked --profile min-size -p neocogi-platform-examples --bin gltf_brainstem --no-default-features --features dynamic -- --backend vulkan

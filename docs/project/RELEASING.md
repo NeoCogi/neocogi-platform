@@ -107,10 +107,10 @@ Rust and have no proc-macro tracking or Cargo artifact-dependency requirement.
 
 ## Deployment and publication
 
-Before dynamic acceptance, run `cargo build -p neocogi-platform-dylib --no-default-features --features glow`
+Before dynamic acceptance, run `cargo tools stage-platform --backend glow`
 (or vulkan/wgpu), then build/run applications with the same target/profile and
-dynamic assembly. The shim's Cargo features choose its backend; optional runtime
---backend verifies that choice. Qualify automatic descriptor identification and
+dynamic assembly. Repeat the staging command for each backend switch, including
+a return to a cached build. Optional runtime `--backend` verifies that choice. Qualify automatic descriptor identification and
 mismatched requests before asset/HDR work. Copy the executable with its `lib` and optional assets
 folders. Verify the linked host loads both `nc_serialization` and the selected
 `nc_platform`, then exercise the NCB and JSON round trips. Exercise `nc_viewer`

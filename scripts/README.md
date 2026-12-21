@@ -16,6 +16,7 @@ work outside a workspace without Cargo discovery.
 
 | Command | Behavior |
 | --- | --- |
+| `cargo tools stage-platform --backend glow [--profile dev] [--target TRIPLE] [--shader-python] [--offline]` | Build and install the selected Glow, Vulkan or WGPU Platform from Cargo's reported shared library. Use the application's profile and target. Repeat to switch backends or restore a missing library. See [deployment and output selection](../docs/contracts/NATIVE_LAYOUT.md). |
 | `cargo tools profile-shaders --backend vulkan --output DIR [--reference DIR] [--perf] [--intel-stats]` | Validate every production shader and aggregate workload, build the normal min-size library and applications, then measure repeated fixed-frame native runs. Retains artifacts, raw logs and a JSON report outside Cargo's build directories. |
 | `cargo tools fetch-gltf-examples [--output DIR]` | Download the pinned models/HDR over Rust HTTPS, verify SHA-256, then atomically install each file. Verified cached files need no network. |
 | `cargo tools check-packages [--offline] [--allow-dirty] [--stable-toolchain stable]` | Construct and inspect the three release archives, extract outside the checkout, and test them with two independent generated COM consumers and a normally built and dynamically loaded platform library. Never publishes. |
@@ -64,8 +65,8 @@ explicitly named applications. The workspace receipts must match the selected
 package, manifest, target kind and features and point to files in that run's
 final directory for applications and Platform. The serializer, viewer and both
 scene providers each supply a cdylib receipt in the private intermediate
-directory. The example build stages all five plugins
-and artwork. Qualification copies the three executable receipts
+directory. Qualification stages Platform from its verified receipt.
+The example build stages the other four plugins and artwork. Qualification copies the three executable receipts
 into the same private draft and checks the SHA-256 of each staged file against
 its source before publishing `candidate/`.
 

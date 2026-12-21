@@ -26,7 +26,7 @@ For dynamic Python-like Triangle, enable the feature on both the library and the
 application's source selection. The shader compiler stays in the Platform library.
 
 ```sh
-cargo build --profile min-size -p neocogi-platform-dylib --no-default-features --features vulkan,shader-python
+cargo tools stage-platform --profile min-size --backend vulkan --shader-python
 cargo run --profile min-size -p neocogi-platform-examples --bin triangle --no-default-features --features dynamic,shader-python -- --backend vulkan 3
 ```
 
@@ -43,31 +43,33 @@ Static builds select one assembly and backend feature. Dynamic examples need onl
 `--features dynamic`; the library's build selects its backend. To load shared objects:
 
 ~~~sh
-cargo build --locked -p neocogi-platform-dylib --no-default-features --features glow
+cargo tools stage-platform --backend glow
 cargo run --locked -p neocogi-platform-examples --bin triangle --no-default-features --features dynamic -- 3
-cargo build --locked -p neocogi-platform-dylib --no-default-features --features vulkan
+cargo tools stage-platform --backend vulkan
 cargo run --locked -p neocogi-platform-examples --bin gltf_damaged_helmet --no-default-features --features dynamic -- --backend vulkan --frames 3
-cargo build --locked -p neocogi-platform-dylib --no-default-features --features wgpu
+cargo tools stage-platform --backend wgpu
 cargo run --locked -p neocogi-platform-examples --bin gltf_brainstem --no-default-features --features dynamic -- --backend wgpu --frames 3 --time 1
 ~~~
 
 For a min-size dynamic build, prepare the same profile before running:
 
 ~~~sh
-cargo build --profile min-size -p neocogi-platform-dylib --no-default-features --features vulkan
+cargo tools stage-platform --profile min-size --backend vulkan
 cargo run --profile min-size -p neocogi-platform-examples --bin gltf_brainstem --no-default-features --features dynamic
 ~~~
 
-Both commands must use the same profile and target. The first builds
-`nc_platform`. The second builds the serializer, both scene providers and
-`nc_viewer`, then stages all five libraries under `lib/` beside the application.
+Both commands must use the same profile and target. The first builds and
+stages `nc_platform` under `lib/` beside the application. The second builds
+and stages the serializer, both scene providers and `nc_viewer` there.
 The `min-size` profile applies `opt-level = "z"`, fat LTO and immediate abort
 to the viewer and its plugin artifacts. Cross-builds require the target linker
 for these cdylibs, even during `cargo check`. See
 [cross-build staging](../../docs/contracts/NATIVE_LAYOUT.md#cross-builds).
 
 Optional `-- --backend vulkan` verifies the Platform descriptor. To change
-backends, rebuild the shim and application staging with the same profile.
+backends or restore a deleted Platform, repeat `cargo tools stage-platform`
+with the desired backend and profile. Raw library builds leave the deployment
+unchanged. A plain application build never installs a Platform library.
 
 For repeatable shader performance checks, use `cargo tools profile-shaders
 --backend vulkan --output /tmp/shaders-current` after fetching the assets. It

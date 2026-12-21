@@ -1,11 +1,11 @@
-//! Resolve the deployment root and stage the prebuilt Platform library.
-use std::path::{Path, PathBuf};
+//! Track removal of a development library. Only cargo tools stage-platform installs it.
+use std::path::PathBuf;
 #[path = "src/artifacts.rs"]
 pub mod artifacts;
 
-/// Track exact named inputs and deployed outputs, so a later shim build invalidates cached staging.
+/// Watch one existing path, keeping the missing-provider help workflow cacheable.
 fn main() {
-    use neocogi_platform_contracts::build::layout::cargo_layout;
+    use neocogi_platform_contracts::build::layout::{cargo_layout, observe_library};
     if std::env::var("CARGO_CFG_TARGET_ARCH").as_deref() == Ok("wasm32") {
         return;
     }
@@ -20,32 +20,25 @@ fn main() {
     .expect("resolve native layout");
     let Some(profile_root) = layout.profile else {
         println!("cargo::rustc-env=NEOCOGI_PLUGIN_BUILD_PROFILE=");
-        println!("cargo::warning=Native shim staging needs NEOCOGI_CARGO_PROFILE_DIR set to the absolute Cargo final profile directory");
+        if layout.destination.is_none() {
+            println!("cargo::warning=Set NEOCOGI_CARGO_PROFILE_DIR to the absolute Cargo final profile directory for development library tracking");
+        }
         return;
     };
     let directory = profile_root.file_name().and_then(|value| value.to_str()).expect("Cargo profile name");
     let profile = if directory == "debug" { "dev" } else { directory };
     println!("cargo::rustc-env=NEOCOGI_PLUGIN_BUILD_PROFILE={profile}");
     let output = layout.destination.expect("a known profile supplies the default deployment destination");
-    let system = artifacts::System::from_os(&std::env::var("CARGO_CFG_TARGET_OS").expect("Cargo target OS"));
-    stage_prebuilt(&profile_root, &output, artifacts::library_filename(system));
-}
-
-/// Track both sides so rebuilding a provider or removing its deployed copy restages it.
-/// Missing profile inputs leave help usable and produce a preparation error on startup.
-fn stage_prebuilt(profile_root: &Path, output: &Path, filename: &str) {
-    use neocogi_platform_contracts::build::layout::{mirror_library, stage_library};
-    let source = profile_root.join(filename);
-    let staged = output.join("lib").join(filename);
-    println!("cargo::rerun-if-changed={}", source.display());
-    println!("cargo::rerun-if-changed={}", staged.display());
-    if output == profile_root
-        || output
-            .canonicalize()
-            .is_ok_and(|path| path == profile_root.canonicalize().expect("Cargo profile output"))
-    {
-        mirror_library(profile_root, filename).expect("mirror Cargo plugin in its development profile");
-    } else if source.is_file() {
-        stage_library(&source, output).expect("stage prebuilt Cargo plugin");
+    // Preserve the logical Cargo profile name in hints, even for an alias.
+    let profile_root = profile_root.canonicalize().expect("Cargo profile output");
+    let destination = match output.canonicalize() {
+        Ok(path) => path,
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => return,
+        Err(error) => panic!("resolve deployment root {}: {error}", output.display()),
+    };
+    if destination == profile_root {
+        let system = artifacts::System::from_os(&std::env::var("CARGO_CFG_TARGET_OS").expect("Cargo target OS"));
+        let input = observe_library(&profile_root, artifacts::library_filename(system)).expect("observe development Platform library");
+        println!("cargo::rerun-if-changed={}", input.display());
     }
 }

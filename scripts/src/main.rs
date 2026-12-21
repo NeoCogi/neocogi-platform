@@ -9,6 +9,7 @@ mod assets;
 mod browser;
 mod cargo_artifacts;
 mod local_sources;
+mod native;
 mod packages;
 mod process;
 mod shader_perf;
@@ -35,11 +36,13 @@ struct Arguments {
 /// Each operation owns its own files and external tool requirements.
 #[derive(Subcommand)]
 enum Operation {
+    /// Build one backend and deploy the exact Platform shared library reported by Cargo.
+    StagePlatform(native::StagePlatform),
     /// Qualify every example shader and compare min-size native workloads with perf and driver costs.
     ProfileShaders {
         /// Backend compiled into the one platform library.
         #[arg(long, value_enum, default_value = "vulkan")]
-        backend: shader_perf::Backend,
+        backend: native::Backend,
         /// Explicitly include the optional Python frontend and select Python-like Triangle source.
         #[arg(long)]
         shader_python: bool,
@@ -115,6 +118,7 @@ fn main() -> Result<()> {
     let arguments = Arguments::parse();
     let workspace = || Workspace::discover(arguments.workspace.as_deref());
     match arguments.command {
+        Operation::StagePlatform(options) => options.run(&workspace()?),
         Operation::ProfileShaders {
             backend,
             shader_python,

@@ -72,7 +72,7 @@ and ownership types.
 | `dynamic` | Loaded from `nc_platform` | Loaded from `nc_serialization` | `nc_gltf` or `nc_scene_ncb` |
 
 Use `--no-default-features` when changing modes or backends. For a shared
-Platform, select the backend when building `neocogi-platform-dylib` and pass
+Platform, select and install the backend with `cargo tools stage-platform`. Pass
 the same Cargo profile to both commands. The optional `-- --backend vulkan`
 checks that the deployed library uses Vulkan.
 
@@ -100,11 +100,12 @@ Run these two commands separately for BrainStem with a linked COM host
 and dynamically loaded serialization, Glow Platform, glTF and viewer plugins.
 
 ~~~sh
-cargo build --locked -p neocogi-platform-dylib --no-default-features --features glow
+cargo tools stage-platform --backend glow
 cargo run --locked -p neocogi-platform-examples --bin gltf_brainstem --no-default-features --features dynamic
 ~~~
 
-The dynamic build stages five libraries under `target/debug/lib/` on Linux.
+The two commands stage five libraries under `target/debug/lib/` on Linux.
+Repeat `stage-platform` to change backend or restore a deleted Platform.
 The host loads one scene provider and passes the scene to [the viewer plugin](examples/viewer/).
 All crates under `examples/` are unpublished. See [native assembly and relocation](examples/native/README.md).
 

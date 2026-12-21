@@ -7,6 +7,7 @@ publish = false
 description = "Repository development and qualification tools, run with cargo tools"
 
 [dependencies]
+neocogi-platform-contracts = { workspace = true, features = ["build-support"] }
 anyhow = "1"
 clap = { version = "4", features = ["derive"] }
 flate2 = "1"

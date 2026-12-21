@@ -66,6 +66,15 @@ jobs:
           NEOCOGI_PLATFORM_DYLIB="$PWD/target/min-size/libnc_platform.so" NEOCOGI_TEST_BACKEND=vulkan NEOCOGI_PLATFORM_SIZE_LIMIT=524288 cargo test --locked -p neocogi-platform --no-default-features --features vulkan,test-support --test compiler_plugin -- --ignored --exact dynamic_platform_plugin_exposes_its_builtin_compiler
           cargo build --locked -p neocogi-platform-dylib --no-default-features --features vulkan,shader-python --profile min-size
           NEOCOGI_PLATFORM_DYLIB="$PWD/target/min-size/libnc_platform.so" NEOCOGI_TEST_BACKEND=vulkan NEOCOGI_TEST_SHADER_PYTHON=1 NEOCOGI_PLATFORM_SIZE_LIMIT=524288 cargo test --locked -p neocogi-platform --no-default-features --features vulkan,test-support --test compiler_plugin -- --ignored --exact dynamic_platform_plugin_exposes_its_builtin_compiler
+  native-platform-selection:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v6
+      - name: Warm-cache selection across Glow and Vulkan in merged and split Cargo layouts
+        run: |
+          sudo apt-get update -qq && sudo apt-get install -y libsdl2-dev libvulkan-dev
+          cargo fetch --locked
+          cargo test --locked -p neocogi-platform-tools --test platform_selection -- --ignored --nocapture
   native:
     runs-on: ubuntu-latest
     strategy:
@@ -123,7 +132,7 @@ jobs:
       - name: Dynamic example graphs and relocated shared objects
         run: |
           cargo test --locked -p neocogi-platform-dylib --no-default-features --features ${{ matrix.backend }}
-          cargo build --locked -p neocogi-platform-dylib --no-default-features --features ${{ matrix.backend }}
+          cargo tools stage-platform --backend ${{ matrix.backend }}
           NEOCOGI_TEST_BACKEND=${{ matrix.backend }} xvfb-run -a cargo test --locked -p neocogi-platform-examples --no-default-features --features dynamic --test graphs --test deployment --test gltf_scene --test gltf_viewer --test triangle -- --include-ignored --test-threads=1
       - name: Backend warnings
         run: |

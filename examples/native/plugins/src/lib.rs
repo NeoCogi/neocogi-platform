@@ -103,29 +103,29 @@ pub fn acquire(
         return Err(RenderError::new(
             neocogi_com_sdk::NC_E_INVALID_ARG,
             format!(
-                "Platform library {} uses {}; it does not identify the requested {} backend. Rebuild it with --features {}.",
+                "Platform library {} uses {}; it does not identify the requested {} backend. Select it with {}.",
                 library_filename(),
                 backend.name(),
                 expected.name(),
-                expected.name()
+                preparation_command(expected)
             ),
         ));
     }
     plugin.acquire_root().map_err(Into::into)
 }
 
-/// Standard Cargo command for the normal library, preserving this application's profile.
+/// Select and deploy the library with the same profile as this application.
 /// Cross-target deployments add the same --target used for the application.
 pub fn preparation_command(backend: Backend) -> String {
     let profile = env!("NEOCOGI_PLUGIN_BUILD_PROFILE");
     let backend = backend.name();
     if profile.is_empty() {
         format!(
-            "cargo build -p neocogi-platform-dylib --no-default-features --features {backend} \
+            "cargo tools stage-platform --backend {backend} \
              (use the same Cargo profile and target, then set NEOCOGI_CARGO_PROFILE_DIR to the absolute final profile directory)"
         )
     } else {
-        format!("cargo build --profile {profile} -p neocogi-platform-dylib --no-default-features --features {backend}")
+        format!("cargo tools stage-platform --backend {backend} --profile {profile}")
     }
 }
 

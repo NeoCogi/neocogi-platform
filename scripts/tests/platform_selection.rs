@@ -1,0 +1,140 @@
+//! Warm-cache acceptance for the actual dynamic example, provider and tools binary.
+//! Each layout owns its private Cargo directories through the final child exit.
+#![cfg(target_os = "linux")]
+
+use std::{fs, path::Path, process::Command};
+
+/// Retain enough Cargo context to diagnose a rejected build without dumping all JSON.
+fn run(command: &mut Command) -> Vec<u8> {
+    let output = command.output().unwrap();
+    assert!(output.status.success(), "{command:?}: {}", String::from_utf8_lossy(&output.stderr));
+    output.stdout
+}
+
+/// Run identical cached switches with merged or split build and target directories.
+/// The optional explicit target also exercises Cargo's extra target directory level.
+fn switches(split: bool) {
+    let workspace = Path::new(env!("CARGO_MANIFEST_DIR")).parent().unwrap();
+    let directory = tempfile::tempdir().unwrap();
+    let target = directory.path().join("target");
+    let build = if split { directory.path().join("intermediates") } else { target.clone() };
+    let rustc = run(Command::new("rustc").arg("-vV"));
+    let triple = std::str::from_utf8(&rustc)
+        .unwrap()
+        .lines()
+        .find_map(|line| line.strip_prefix("host: "))
+        .unwrap();
+    let profile = if split { target.join(triple) } else { target.clone() }.join("debug");
+    fs::create_dir_all(&profile).unwrap();
+    let provider = "libnc_platform.so";
+    let source = profile.join(provider);
+    let staged = profile.join("lib").join(provider);
+    let command = |program: &str| {
+        let mut command = Command::new(program);
+        command
+            .current_dir(workspace)
+            .env("CARGO_TARGET_DIR", &target)
+            .env("CARGO_BUILD_BUILD_DIR", &build)
+            .env_remove("NEOCOGI_NATIVE_OUTPUT_DIR")
+            .env_remove("NEOCOGI_CARGO_PROFILE_DIR");
+        if split {
+            command.env("NEOCOGI_CARGO_PROFILE_DIR", &profile);
+        }
+        command
+    };
+    let for_target = |mut command: Command| {
+        if split {
+            command.arg("--target").arg(triple);
+        }
+        command
+    };
+    let stage = |backend: &str| {
+        let mut tools = command(env!("CARGO_BIN_EXE_neocogi-platform-tools"));
+        tools.args(["stage-platform", "--offline", "--backend", backend]);
+        run(&mut for_target(tools));
+        assert!(fs::read(&source).unwrap() == fs::read(&staged).unwrap(), "wrong deployment for {backend}");
+    };
+    let app = || {
+        let mut cargo = command(env!("CARGO"));
+        cargo.args([
+            "build",
+            "--locked",
+            "--offline",
+            "-p",
+            "neocogi-platform-examples",
+            "--no-default-features",
+            "--features",
+            "dynamic",
+            "--bin",
+            "deployment_probe",
+            "--message-format=json-render-diagnostics",
+        ]);
+        let output = run(&mut for_target(cargo));
+        let record = output
+            .split(|byte| *byte == b'\n')
+            .filter(|line| !line.is_empty())
+            .map(|line| serde_json::from_slice::<serde_json::Value>(line).unwrap())
+            .find(|record| record["reason"] == "compiler-artifact" && record["target"]["name"] == "neocogi_example_plugins")
+            .expect("loader receipt");
+        record["fresh"].as_bool().unwrap()
+    };
+    let clean = || {
+        let mut cargo = command(env!("CARGO"));
+        cargo.args(["clean", "--locked", "--offline", "-p", "neocogi-platform-dylib"]);
+        run(&mut for_target(cargo));
+        assert!(!source.exists());
+    };
+    // If an app only saw absence it must still observe the clean that followed
+    // its first installation, even with no intervening application build.
+    app();
+    app();
+    assert!(app(), "observing absence must settle");
+    stage("glow");
+    clean();
+    app();
+    assert!(!staged.exists());
+    stage("glow");
+    stage("vulkan");
+    for (index, backend) in ["glow", "glow", "vulkan", "vulkan", "glow"].into_iter().enumerate() {
+        let before = staged.metadata().unwrap().modified().unwrap();
+        stage(backend);
+        if index == 1 || index == 3 {
+            assert_eq!(staged.metadata().unwrap().modified().unwrap(), before);
+        }
+        app();
+        assert!(app(), "the unchanged loader must be fresh");
+        assert!(fs::read(&source).unwrap() == fs::read(&staged).unwrap());
+        let other = if backend == "glow" { "vulkan" } else { "glow" };
+        for expected in [None, Some(backend), Some(other)] {
+            let mut probe = Command::new(profile.join("deployment_probe"));
+            probe.current_dir(directory.path()).env("SDL_AUDIODRIVER", "dummy").arg("--audio");
+            if let Some(name) = expected {
+                probe.args(["--backend", name]);
+            }
+            let output = probe.output().unwrap();
+            let error = String::from_utf8_lossy(&output.stderr);
+            if expected == Some(other) {
+                assert_eq!(output.status.code(), Some(24), "{error}");
+                assert!(error.contains("does not identify the requested"), "{error}");
+            } else {
+                assert!(output.status.success(), "{error}");
+                assert!(String::from_utf8_lossy(&output.stdout).contains(&format!("neocogi.platform.{backend}")));
+            }
+        }
+    }
+    fs::remove_file(&staged).unwrap();
+    app();
+    assert!(!staged.exists(), "a bare app build cannot choose or install a backend");
+    stage("glow");
+    clean();
+    app();
+    assert!(!staged.exists());
+}
+
+/// Requires the native Linux CI dependencies for both renderer implementations.
+#[test]
+#[ignore = "builds Glow, Vulkan and the dynamic application in two isolated Cargo layouts"]
+fn cached_backend_selection_and_missing_source_retirement() {
+    switches(false);
+    switches(true);
+}

@@ -1350,6 +1350,7 @@ dependencies = [
  "flate2",
  "glob",
  "libc",
+ "neocogi-platform-contracts",
  "scraper",
  "serde",
  "serde_json",

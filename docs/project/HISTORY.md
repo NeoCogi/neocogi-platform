@@ -19,6 +19,10 @@ the shared completion only for asynchronous delivery.
 Native dynamic examples link the COM host as an `rlib` and load plugins
 from the executable's `lib/` directory. Ship `nc_serialization` for NCB and
 JSON alongside `nc_platform` for rendering, shader compilation and audio.
+Use `cargo tools stage-platform --backend glow` (or `vulkan` or `wgpu`)
+to install the selected Platform from Cargo's exact output. Repeat to switch
+backends, including when reusing a cached build. The application build
+observes source removal and retires only unchanged, owned development copies.
 Cargo now builds the serializer for the viewer's target and profile, including
 the full `min-size` optimizations. Cross-builds no longer need a COM checkout.
 
@@ -26,8 +30,8 @@ Both model hosts load `nc_viewer` with either `nc_gltf` or `nc_scene_ncb`.
 `gltf_to_ncb` converts assets into typed NCB documents with the original JPEG
 or PNG bytes and animation keys. Select the converted model with `--ncb`.
 A viewer session borrows the scene during preparation and retains a pose after
-GPU upload. All new crates are private examples. Cargo stages the libraries
-automatically. Cross-checking native examples requires a target linker.
+GPU upload. All new crates are private examples. Cargo stages the scene and
+viewer libraries automatically. Cross-checking native examples requires a target linker.
 
 SDL playback and capture now close the device before releasing the last
 audio subsystem guard. This also applies when an untaken request is cancelled
@@ -256,7 +260,8 @@ The shim now exposes only its normal `nc_platform` cdylib. Backend features sele
 the implementation inside `libnc_platform.so` (target-specific suffix/prefix on
 macOS/Windows). The backend-named library-example targets are removed; ordinary
 `cargo build -p neocogi-platform-dylib` builds the deployable library. Dynamic
-examples stage that one output and identify its backend through the descriptor.
+examples use `cargo tools stage-platform` to stage that one output and identify
+its backend through the descriptor.
 Optional `--backend` verifies the compiled backend rather than choosing another
 file. Package qualification builds and loads the shim as a consumer's registry-style
 dependency outside the repository workspace on nightly and stable.
@@ -308,8 +313,8 @@ regenerate bindings; NCIDL declarations remain version 1 during alpha.
   have one contracts owner. The implementation SDK and final library shims use
   those exact types. Dynamic callers no longer compile renderer/Naga code.
 - Shader compilation belongs to the renderer and returns only its backend's
-  selected shader artifact. Dynamic examples select prebuilt platform libraries
-  at runtime; native builds use ordinary Cargo commands.
+  selected shader artifact. Dynamic examples load one explicitly staged Platform
+  at runtime and can verify its backend through the descriptor.
 - PCM playback, microphone capture and capability queries support native SDL
   and browser Web Audio. Audio owns the sibling `neocogi.audio` namespace.
   Audio, input and rendering contracts use Rust enum payloads for typed values.
@@ -465,6 +470,9 @@ NCIDL namespaces, interface identities and alpha version 1 declarations remain
 unchanged. Older entries retain their historical package names.
 
 # Runtime backend selection for dynamic examples
+
+The single-library workflow in Unreleased supersedes the multiple deployed
+variants described here.
 
 Native dynamic examples now compile with only --features dynamic. The application
 loads the sole deployed platform library or accepts --backend glow/vulkan/wgpu

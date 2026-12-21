@@ -7,7 +7,7 @@
 
 mod mirror;
 mod resources;
-pub use mirror::mirror_library;
+pub use mirror::{mirror_library, observe_library};
 pub use resources::{Resource, StagedResources, stage_resources};
 
 use std::{

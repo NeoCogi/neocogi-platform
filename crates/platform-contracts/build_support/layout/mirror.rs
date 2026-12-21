@@ -8,7 +8,7 @@ use sha2::{Digest, Sha256};
 use std::{
     fs, io,
     io::Read,
-    path::{Component, Path},
+    path::{Path, PathBuf},
     time::SystemTime,
 };
 
@@ -101,56 +101,121 @@ impl Receipt {
     }
 }
 
-/// Mirrors a normal Cargo library into its own profile's `lib` directory.
-/// A present source refreshes an ordinary staged file when the contents differ.
-/// A definitely missing source retires only an unchanged file this helper published.
-/// Writers using these layout helpers share the output lock. Source files must
-/// be stable while copied.
-pub fn mirror_library(profile: &Path, filename: &str) -> io::Result<()> {
-    let mut components = Path::new(filename).components();
-    if !matches!(components.next(), Some(Component::Normal(_))) || components.next().is_some() {
-        return Err(io::Error::other("Cargo library filename must be one ordinary path component"));
-    }
-    let root = profile.canonicalize()?;
-    let source = root.join(filename);
-    let directory = root.join("lib");
-    let destination = directory.join(filename);
-    let marker = root.join(format!(".neocogi-library-{filename}.json"));
-    let owner = Sha256::digest(source.as_os_str().as_encoded_bytes()).into();
-    let _lock = lock_output(&root)?;
-    let receipt = Receipt::read(&marker, owner)?;
-    match fs::symlink_metadata(&source) {
-        Ok(metadata) if metadata.is_file() => {}
-        Ok(_) => return Err(io::Error::other("Cargo library input must be a regular file")),
-        Err(error) if error.kind() == io::ErrorKind::NotFound => {
-            if let Some(receipt) = receipt {
-                // Inspect the directory itself first. An application-installed symlink
-                // under the profile never grants this helper authority over another root.
-                let ordinary_directory = match fs::symlink_metadata(&directory) {
-                    Ok(metadata) => metadata.is_dir(),
-                    Err(error) if error.kind() == io::ErrorKind::NotFound => false,
-                    Err(error) => return Err(error),
-                };
-                if ordinary_directory && Stamp::read(&destination)?.is_some_and(|stamp| receipt.owns(&stamp)) {
-                    fs::remove_file(destination)?;
-                }
-                fs::remove_file(marker)?;
-            }
-            return Ok(());
+/// Paths for one physical profile, guarded for the entire observation or publication.
+struct Mirror {
+    /// Trusted physical profile containing the ordinary Cargo output.
+    root: PathBuf,
+    /// Cargo-owned selected library.
+    source: PathBuf,
+    /// Executable-relative deployed copy.
+    destination: PathBuf,
+    /// The only file that can authorize retirement of this copy.
+    receipt: PathBuf,
+    /// Empty build dependency used only while the source is missing.
+    absent: PathBuf,
+    /// Serializes with other layout writers, never held across a Cargo invocation.
+    _lock: fs::File,
+}
+
+impl Mirror {
+    /// Validate a basename before deriving any path or creating the profile lock.
+    fn open(profile: &Path, filename: &str) -> io::Result<Self> {
+        if filename.starts_with(".neocogi-") || Path::new(filename).file_name().is_none_or(|name| name != filename) {
+            return Err(io::Error::other("Cargo library filename must be one ordinary path component"));
         }
-        Err(error) => return Err(error),
+        let root = profile.canonicalize()?;
+        Ok(Self {
+            source: root.join(filename),
+            destination: root.join("lib").join(filename),
+            receipt: root.join(format!(".neocogi-library-{filename}.json")),
+            absent: root.join(format!(".neocogi-absent-{filename}")),
+            _lock: lock_output(&root)?,
+            root,
+        })
     }
-    check_destination(&root, &destination)?;
-    check_destination(&root, &marker)?;
+
+    /// The fingerprint is stable across profile aliases.
+    fn owner(&self) -> [u8; 32] {
+        Sha256::digest(self.source.as_os_str().as_encoded_bytes()).into()
+    }
+
+    /// An invalid source or inaccessible path cannot prove absence.
+    fn source_present(&self) -> io::Result<bool> {
+        match fs::symlink_metadata(&self.source) {
+            Ok(metadata) if metadata.is_file() => Ok(true),
+            Ok(_) => Err(io::Error::other("Cargo library input must be a regular file")),
+            Err(error) if error.kind() == io::ErrorKind::NotFound => Ok(false),
+            Err(error) => Err(error),
+        }
+    }
+
+    /// Only the reserved empty regular file participates in Cargo invalidation.
+    fn has_absence_marker(&self) -> io::Result<bool> {
+        match fs::symlink_metadata(&self.absent) {
+            Ok(metadata) if metadata.is_file() && metadata.len() == 0 => Ok(true),
+            Ok(_) => Err(io::Error::other("unexpected library absence marker")),
+            Err(error) if error.kind() == io::ErrorKind::NotFound => Ok(false),
+            Err(error) => Err(error),
+        }
+    }
+}
+
+/// Return the single path for a build script to watch. A missing Cargo input
+/// retires only the exact, unchanged development copy. Never install any bytes.
+/// An empty marker avoids perpetual rebuilds and is removed by the next install.
+pub fn observe_library(profile: &Path, filename: &str) -> io::Result<PathBuf> {
+    let mirror = Mirror::open(profile, filename)?;
+    if mirror.source_present()? {
+        return Ok(mirror.source);
+    }
+    if !mirror.has_absence_marker()? {
+        fs::File::create_new(&mirror.absent)?;
+    }
+    if let Some(receipt) = Receipt::read(&mirror.receipt, mirror.owner())? {
+        // A substituted directory link grants no authority over its target.
+        let directory = mirror.root.join("lib");
+        let ordinary_directory = match fs::symlink_metadata(directory) {
+            Ok(metadata) => metadata.is_dir(),
+            Err(error) if error.kind() == io::ErrorKind::NotFound => false,
+            Err(error) => return Err(error),
+        };
+        if ordinary_directory && Stamp::read(&mirror.destination)?.is_some_and(|stamp| receipt.owns(&stamp)) {
+            fs::remove_file(mirror.destination)?;
+        }
+        fs::remove_file(mirror.receipt)?;
+    }
+    Ok(mirror.absent)
+}
+
+/// Publish the selected Cargo library into its profile's `lib` directory.
+/// The source must remain present and stable. Missing input is an error here.
+/// Use [`observe_library`] for build-script tracking and retirement.
+pub fn mirror_library(profile: &Path, filename: &str) -> io::Result<()> {
+    let mirror = Mirror::open(profile, filename)?;
+    if !mirror.source_present()? {
+        return Err(io::Error::new(io::ErrorKind::NotFound, "selected Cargo library is missing"));
+    }
+    let source = &mirror.source;
+    let destination = &mirror.destination;
+    let marker = &mirror.receipt;
+    let owner = mirror.owner();
+    check_destination(&mirror.root, destination)?;
+    check_destination(&mirror.root, marker)?;
+    let receipt = Receipt::read(marker, owner)?;
+    // Invalidate even on an equal-byte install. A later clean must be visible
+    // to a build that still watches the old marker after a cached selection.
+    if mirror.has_absence_marker()? {
+        fs::remove_file(&mirror.absent)?;
+    }
     // Leaving a byte-identical manual deployment alone cannot grant deletion authority.
-    if files_equal(&source, &destination)? {
+    if files_equal(source, destination)? {
         return Ok(());
     }
     let previous = match receipt {
-        Some(receipt) => Stamp::read(&destination)?.filter(|stamp| receipt.owns(stamp)),
+        Some(receipt) => Stamp::read(destination)?.filter(|stamp| receipt.owns(stamp)),
         None => None,
     };
-    let candidate = copy_candidate(&source, &destination)?;
+    let candidate = copy_candidate(source, destination)?;
     let staged = Stamp::read(candidate.path())?.ok_or_else(|| io::Error::other("library candidate is not a regular file"))?;
     let mut receipt = Receipt {
         version: RECEIPT_VERSION,
@@ -160,10 +225,10 @@ pub fn mirror_library(profile: &Path, filename: &str) -> io::Result<()> {
     };
     // Record both possible outcomes before the rename. If either publication is
     // interrupted, the surviving exact owned file still has a valid receipt.
-    receipt.write(&marker)?;
+    receipt.write(marker)?;
     candidate.persist(destination).map_err(|error| error.error)?;
     if receipt.previous.take().is_some() {
-        receipt.write(&marker)?;
+        receipt.write(marker)?;
     }
     Ok(())
 }
@@ -171,6 +236,67 @@ pub fn mirror_library(profile: &Path, filename: &str) -> io::Result<()> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// Either source disappearance or marker removal invalidates the previous observation,
+    /// even if an older cached artifact is installed and cleaned between app builds.
+    #[test]
+    fn observing_never_selects_a_provider_and_install_always_invalidates_absence() {
+        let profile = tempfile::tempdir().unwrap();
+        let root = profile.path().canonicalize().unwrap();
+        let source = root.join("native.so");
+        let deployed = root.join("lib/native.so");
+        let observe = || observe_library(&root, "native.so").unwrap();
+        let marker = observe();
+        let modified = marker.metadata().unwrap().modified().unwrap();
+        assert_eq!(observe(), marker);
+        assert_eq!(marker.metadata().unwrap().modified().unwrap(), modified);
+        fs::write(&source, b"A").unwrap();
+        assert_eq!(observe(), source);
+        assert!(!deployed.exists());
+        mirror_library(&root, "native.so").unwrap();
+        assert!(!marker.exists());
+        fs::write(&source, b"B").unwrap();
+        assert_eq!(observe(), source);
+        assert_eq!(fs::read(&deployed).unwrap(), b"A");
+        fs::remove_file(&source).unwrap();
+        assert_eq!(mirror_library(&root, "native.so").unwrap_err().kind(), io::ErrorKind::NotFound);
+        assert!(deployed.is_file());
+        assert_eq!(observe(), marker);
+        assert!(!deployed.exists());
+
+        fs::write(&deployed, b"manual").unwrap();
+        fs::write(&source, b"manual").unwrap();
+        mirror_library(&root, "native.so").unwrap();
+        assert!(!marker.exists());
+        fs::remove_file(&source).unwrap();
+        assert_eq!(observe(), marker);
+        assert_eq!(fs::read(deployed).unwrap(), b"manual");
+    }
+
+    /// Malformed markers and names cannot replace a watched file or grant cleanup authority.
+    #[test]
+    fn rejects_unexpected_absence_markers_and_non_basenames() {
+        let profile = tempfile::tempdir().unwrap();
+        let root = profile.path();
+        for bad in ["", ".", "..", "dir/native.so", "native.so/", "./native.so", ".neocogi-internal"] {
+            assert!(observe_library(root, bad).is_err());
+            assert!(mirror_library(root, bad).is_err());
+        }
+        let marker = observe_library(root, "native.so").unwrap();
+        fs::write(&marker, b"unrelated").unwrap();
+        assert!(observe_library(root, "native.so").is_err());
+        fs::write(root.join("native.so"), b"A").unwrap();
+        assert!(mirror_library(root, "native.so").is_err());
+        assert_eq!(fs::read(&marker).unwrap(), b"unrelated");
+        assert!(!root.join("lib/native.so").exists());
+        #[cfg(unix)]
+        {
+            fs::remove_file(&marker).unwrap();
+            std::os::unix::fs::symlink(root.join("missing"), &marker).unwrap();
+            assert!(mirror_library(root, "native.so").is_err());
+            assert!(marker.is_symlink());
+        }
+    }
 
     /// Only the exact unchanged output of the development mirror is retired.
     #[test]
@@ -189,9 +315,9 @@ mod tests {
         mirror_library(root, "native.so").unwrap();
         assert_eq!(fs::read(&deployed).unwrap(), b"replacement provider");
         fs::remove_file(&source).unwrap();
-        mirror_library(root, "native.so").unwrap();
+        observe_library(root, "native.so").unwrap();
         assert!(!deployed.exists());
-        mirror_library(root, "native.so").unwrap();
+        observe_library(root, "native.so").unwrap();
     }
 
     /// Manual copies and later changes cannot inherit deletion authority, and
@@ -208,7 +334,7 @@ mod tests {
         fs::copy(&source, &deployed).unwrap();
         mirror_library(root, "native.so").unwrap();
         fs::remove_file(&source).unwrap();
-        mirror_library(root, "native.so").unwrap();
+        observe_library(root, "native.so").unwrap();
         assert_eq!(fs::read(&deployed).unwrap(), b"provider");
 
         fs::write(&source, b"rebuilt provider").unwrap();
@@ -216,7 +342,7 @@ mod tests {
         mirror_library(root, "native.so").unwrap();
         fs::write(&deployed, b"manual change").unwrap();
         fs::remove_file(&source).unwrap();
-        mirror_library(root, "native.so").unwrap();
+        observe_library(root, "native.so").unwrap();
         assert_eq!(fs::read(&deployed).unwrap(), b"manual change");
         assert_eq!(fs::read(export.path().join("lib/native.so")).unwrap(), b"rebuilt provider");
     }
@@ -247,7 +373,7 @@ mod tests {
                 candidate.persist(&deployed).unwrap();
             }
             fs::remove_file(source).unwrap();
-            mirror_library(&root, "native.so").unwrap();
+            observe_library(&root, "native.so").unwrap();
             assert!(!deployed.exists());
             assert!(!marker.exists());
         }
@@ -273,7 +399,7 @@ mod tests {
             }
             fs::write(marker, serde_json::to_vec(&data).unwrap()).unwrap();
             fs::remove_file(source).unwrap();
-            mirror_library(root, "native.so").unwrap();
+            observe_library(root, "native.so").unwrap();
             assert_eq!(fs::read(deployed).unwrap(), b"provider");
         }
     }
@@ -297,7 +423,7 @@ mod tests {
         fs::remove_file(&source).unwrap();
         fs::rename(&directory, export.path().join("actual-lib")).unwrap();
         symlink(export.path().join("actual-lib"), &directory).unwrap();
-        mirror_library(root, "native.so").unwrap();
+        observe_library(root, "native.so").unwrap();
         assert!(directory.join("native.so").is_file());
     }
 }

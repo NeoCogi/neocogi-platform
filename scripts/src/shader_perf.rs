@@ -1,5 +1,6 @@
 //! Reproducible native shader qualification, outside product startup and build scripts.
 mod deployment;
+use crate::native::Backend;
 
 use crate::artwork::STAGED_DIR;
 use crate::workspace::Workspace;
@@ -13,26 +14,6 @@ use std::{
     time::{Duration, Instant},
 };
 
-/// Exactly the build-selected native platform implementations.
-#[derive(Clone, Copy, clap::ValueEnum)]
-pub(crate) enum Backend {
-    /// GLSL ES 3.00 through GLES3.
-    Glow,
-    /// Direct SPIR-V through Vulkan.
-    Vulkan,
-    /// WGSL through WGPU's checked native translation.
-    Wgpu,
-}
-impl Backend {
-    /// Shared Cargo feature and optional runtime descriptor assertion.
-    fn name(self) -> &'static str {
-        match self {
-            Self::Glow => "glow",
-            Self::Vulkan => "vulkan",
-            Self::Wgpu => "wgpu",
-        }
-    }
-}
 /// One explicitly invoked qualification owns all generated reports and snapshots.
 pub(crate) struct Options {
     /// Backend whose one normal cdylib is built.

@@ -75,15 +75,15 @@ provider. The [viewer plugin](../../examples/viewer/) owns lighting, GPU resourc
 creation and rendering. Its separate contract imports Platform and scene types.
 The application selects providers and parses the command line. The published packages have no scene dependency.
 
-`cargo build -p neocogi-platform-dylib --no-default-features --features glow`
-builds the normal platform library. The application build script stages it from
-the profile's output directory beside applications. Dynamic examples compile with
+`cargo tools stage-platform --backend glow` builds the normal Platform library
+and installs the exact output reported by Cargo under the profile's `lib/`.
+Dynamic examples compile with
 only `dynamic`. Their private loader checks the
 serialization factory before acquiring the Platform root. The Platform descriptor
 identifies the backend. Optional `--backend` verifies it. Application Cargo backend features select
 static implementations only.
 No build script invokes Cargo. The contracts crate's `build::layout` owns output
-policy and resource snapshots. Build scripts stage Platform and artwork. The
+policy and resource snapshots. Build scripts observe provider removal and stage artwork. The
 unpublished examples use a private procedural macro to stage Cargo's target
 serialization, viewer and scene artifacts at compile time. See
 [native staging](../contracts/NATIVE_LAYOUT.md).
