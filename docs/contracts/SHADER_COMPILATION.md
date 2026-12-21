@@ -396,8 +396,10 @@ The CPU `shader_compile` example accepts
 
 ## Admission and transfer lifetime
 
-Source is at most one MiB; entry is at most 128 UTF-8 bytes. Retained code payload
-is `entry bytes + selected code bytes`, at most four MiB and the caller cap.
+The source limit (`MAX_SHADER_SOURCE_BYTES`) is one MiB. The entry name is at
+most 128 UTF-8 bytes. Generated text, including WGSL, may exceed one MiB.
+For every target, `entry bytes + selected code bytes` must fit both the caller
+cap and the four MiB artifact limit (`MAX_SHADER_ARTIFACT_BYTES`).
 SPIR-V code bytes are exactly four times its word count. Inputs and temporary
 intermediate representations are not retained code and do not inflate this charge. The bounded GLSL writer checks growth before allocating. This is
 not a total compiler scratch/RSS, shader-time or native-device fault guarantee.

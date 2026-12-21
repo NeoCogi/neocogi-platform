@@ -969,3 +969,107 @@ fn typed_binding_payloads_match_reflection_and_fail_without_leaking_quota() {
     );
     assert_eq!(device.live_bytes(factory.as_com_ref()).unwrap(), baseline);
 }
+
+/// Generated WGSL can exceed the source ceiling. First measure the actual payload
+/// through COM, then make only the receiver's second reservation fail.
+#[test]
+fn generated_wgsl_uses_the_artifact_budget_through_publication() {
+    use crate::render::{
+        compiler::CompilerObject,
+        shader::{MAX_SHADER_ARTIFACT_BYTES, PreparedShader},
+    };
+    use neocogi_com_sdk::{ComBytesExt, ComStringExt, NC_OK};
+    let target = ShaderTarget::Wgsl;
+    let stage = GpuShaderStage::Fragment;
+    let compiler: ComArc<ShaderCompilerAbi> = ComArc::new(CompilerObject::new(target).unwrap());
+    let device = new_device(compiler.clone());
+    for count in [1000, 3000] {
+        let input = format!(
+            "(module (fragment fs () (returns vec4 (location 0)) (var n i32 7) {}(return (vec4 (f32 n)))))",
+            "(set n (% n 3)) ".repeat(count)
+        );
+        let compile = |cap: usize| {
+            compiler
+                .compile_result(
+                    ShaderCompileRequest { stage, max_output_bytes: cap as u64 },
+                    NcCopyFromBufferOffset::new(0, input.as_bytes()),
+                    NcCopyFromBufferOffset::new(0, b"fs"),
+                )
+                .into_result()
+                .unwrap()
+        };
+        let report = compile(MAX_SHADER_ARTIFACT_BYTES);
+        assert_eq!(report.status().into_result().unwrap(), NC_OK.code());
+        let len = report.code().into_result().unwrap().len().unwrap();
+        assert_eq!(len > 1024 * 1024, count == 3000);
+        let payload = (len + report.entry_point().into_result().unwrap().byte_len().unwrap()) as usize;
+        assert!(input.len() < payload);
+        assert!(matches!(PreparedShader::new(report, stage, target, b"fs", payload - 1), Err(NC_E_OUT_OF_RANGE)));
+        assert_eq!(compile(payload - 1).status().into_result().unwrap(), NC_E_OUT_OF_RANGE.code());
+        let prepared = PreparedShader::new(compile(payload), stage, target, b"fs", payload).unwrap();
+        assert_eq!(prepared.copy().unwrap().byte_len(), payload);
+        drop(prepared);
+
+        let code = crate::render::source::Bytes::source(input.into_bytes());
+        for enough in [false, true] {
+            let limit = (2 * payload) as u64 - u64::from(!enough);
+            let (_controller, factory) = resource_group(&device, RenderGroupLimits { live_bytes: limit, ..Default::default() });
+            let result = factory.create_shader(stage, code.as_com_ref(), NcCopyFromBufferOffset::new(0, b"fs"));
+            if enough {
+                let owner = result.unwrap();
+                assert_eq!(device.live_bytes(factory.as_com_ref()).unwrap(), payload as u64);
+                drop(owner);
+            } else {
+                assert_eq!(result.unwrap_err().status, NC_E_OUT_OF_RANGE);
+            }
+            assert_eq!(device.live_bytes(factory.as_com_ref()).unwrap(), 0);
+            drop(shader(&factory, stage, b"fs"));
+            assert_eq!(device.live_bytes(factory.as_com_ref()).unwrap(), 0);
+        }
+    }
+}
+
+/// Whitespace leaves the program valid. Only the input size should cause rejection,
+/// and the GPU must reject an oversized source before calling its bulk reader.
+#[test]
+fn source_limit_is_independent_of_artifact_headroom() {
+    use crate::render::compiler::CompilerObject;
+    use neocogi_com_sdk::NC_OK;
+    let compiler: ComArc<ShaderCompilerAbi> = ComArc::new(CompilerObject::new(ShaderTarget::Wgsl).unwrap());
+    let device = new_device(compiler.clone());
+    let stage = GpuShaderStage::Fragment;
+    let (_controller, factory) = resource_group(
+        &device,
+        RenderGroupLimits {
+            live_bytes: 8 * 1024 * 1024,
+            ..Default::default()
+        },
+    );
+    for excess in [0, 1] {
+        let mut input = b"(module (fragment fs () (returns vec4 (location 0)) (return (vec4 1.0))))".to_vec();
+        input.resize(1024 * 1024 + excess, b' ');
+        let report = compiler
+            .compile_result(
+                ShaderCompileRequest {
+                    stage,
+                    max_output_bytes: shader::MAX_SHADER_ARTIFACT_BYTES as u64,
+                },
+                NcCopyFromBufferOffset::new(0, &input),
+                NcCopyFromBufferOffset::new(0, b"fs"),
+            )
+            .into_result()
+            .unwrap();
+        let expected = if excess == 0 { NC_OK } else { NC_E_INVALID_ARG };
+        assert_eq!(report.status().into_result().unwrap(), expected.code());
+        let (code, reads, _) = source(input, ReadMode::Exact);
+        let result = factory.create_shader(stage, code.as_com_ref(), NcCopyFromBufferOffset::new(0, b"fs"));
+        if excess == 0 {
+            drop(result.unwrap());
+            assert!(reads.get() > 0);
+        } else {
+            assert_eq!(result.unwrap_err().status, NC_E_OUT_OF_RANGE);
+            assert_eq!(reads.get(), 0);
+        }
+        assert_eq!(device.live_bytes(factory.as_com_ref()).unwrap(), 0);
+    }
+}

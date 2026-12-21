@@ -9,8 +9,8 @@ pub(crate) use buffer::BufferObject;
 use crate::gpu::{
     abi::*,
     budget::{Account, ByteCharge, ResourceCharge},
-    shader::Shader,
 };
+use crate::render::shader::{self, Shader};
 use neocogi_com_sdk::{
     ComResult, com_object, ComBox, ComInterface, ComArc, ComRef, NcCopyFromBufferOffset, NcOutputBuffer, NcStatus, ComWeak, NC_E_DROPPED, NC_E_INVALID_ARG,
     NC_E_OUT_OF_MEMORY, NC_E_OUT_OF_RANGE,
@@ -840,7 +840,7 @@ impl<B: crate::gpu::native::NativeResources> IRenderResources for Factory<B> {
                 expected[..entry.len()].copy_from_slice(entry);
                 let len = usize::try_from(source.byte_count().into_result()?).map_err(|_| NC_E_OUT_OF_RANGE)?;
                 self.domain.open()?;
-                if len == 0 || len > crate::gpu::shader::MAX_SHADER_BYTES {
+                if len == 0 || len > shader::MAX_SHADER_SOURCE_BYTES {
                     return Err(NC_E_OUT_OF_RANGE.into());
                 }
                 let owner = self.domain.account.resource()?;
@@ -848,7 +848,7 @@ impl<B: crate::gpu::native::NativeResources> IRenderResources for Factory<B> {
                 let mut bytes = zeroed(len)?;
                 read_bytes(source, len, |offset, chunk| bytes[offset..offset + chunk.len()].copy_from_slice(chunk))?;
                 self.domain.open()?;
-                let cap = (self.domain.account.remaining_bytes().min(crate::gpu::shader::MAX_SHADER_ARTIFACT_BYTES as u64)) as usize;
+                let cap = (self.domain.account.remaining_bytes().min(shader::MAX_SHADER_ARTIFACT_BYTES as u64)) as usize;
                 let mut provider_charge = self.domain.account.bytes(cap)?;
                 let target = B::shader_target(&self.domain.device.inner.core);
                 let result = self.domain.device.inner.compiler.compile_result(
@@ -859,8 +859,8 @@ impl<B: crate::gpu::native::NativeResources> IRenderResources for Factory<B> {
                 drop(bytes);
                 drop(input_charge);
                 let report = result.into_result()?;
-                neocogi_platform::render::shader::check_compilation(&report)?;
-                let prepared = neocogi_platform::render::shader::PreparedShader::new(report, stage, target, &expected[..entry.len()], cap)?;
+                shader::check_compilation(&report)?;
+                let prepared = shader::PreparedShader::new(report, stage, target, &expected[..entry.len()], cap)?;
                 provider_charge.shrink(prepared.byte_len())?;
                 let charge = self.domain.account.bytes(prepared.byte_len())?;
                 let artifact = prepared.copy()?;

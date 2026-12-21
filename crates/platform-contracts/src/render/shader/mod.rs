@@ -6,7 +6,7 @@ pub use abi::{ShaderScalar, ShaderInterpolation, ShaderSampling, ShaderTarget};
 // only Rust snapshots, reflection and bounded readers of those same ABI definitions.
 use crate::render::abi;
 /// Maximum source bytes admitted before parsing.
-pub const MAX_SHADER_BYTES: usize = 1024 * 1024;
+pub const MAX_SHADER_SOURCE_BYTES: usize = 1024 * 1024;
 /// Selected code plus entry-point payload limit; input and reflection have separate bounds.
 pub const MAX_SHADER_ARTIFACT_BYTES: usize = 4 * 1024 * 1024;
 /// Maximum diagnostic UTF-8 bytes, truncated at a character boundary.

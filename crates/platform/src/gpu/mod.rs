@@ -21,7 +21,6 @@ pub mod resource;
 #[cfg(any(test, feature = "glow", feature = "webgl", feature = "vulkan"))]
 mod resource_guard;
 pub mod scope;
-pub mod shader;
 pub mod target;
 /// Opt-in concrete probe family for CPU ownership tests; never selected by production activation.
 #[cfg(any(test, feature = "test-support"))]

@@ -23,7 +23,7 @@ pub use objects::Factory;
 
 use neocogi_platform_contracts::render::{
     abi::GpuShaderStage,
-    shader::{Shader, ShaderTarget, Uniform, SampledTexture, MAX_SHADER_BYTES, MAX_SHADER_ARTIFACT_BYTES},
+    shader::{Shader, ShaderTarget, Uniform, SampledTexture, MAX_SHADER_SOURCE_BYTES, MAX_SHADER_ARTIFACT_BYTES},
 };
 
 #[cfg(any(test, feature = "wgpu", feature = "test-support", feature = "glow", feature = "webgl", feature = "vulkan"))]
@@ -108,7 +108,7 @@ impl Compiler {
     pub fn compile(&self, stage: GpuShaderStage, source: &str, entry: &str, budget: usize) -> Result<Shader, CompileError> {
         if !matches!(stage, GpuShaderStage::Vertex | GpuShaderStage::Fragment)
             || source.is_empty()
-            || source.len() > MAX_SHADER_BYTES
+            || source.len() > MAX_SHADER_SOURCE_BYTES
             || entry.is_empty()
             || entry.len() > 128
         {

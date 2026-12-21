@@ -93,7 +93,6 @@ impl PreparedShader {
             || info.target != target
             || entry_len != entry.len() as u64
             || code_len == 0
-            || (target == ShaderTarget::Wgsl && code_len > MAX_SHADER_BYTES as u64)
             || (target == ShaderTarget::SpirV && (code_len < 20 || code_len % 4 != 0))
             || info.entry_point_byte_count != entry_len
             || info.code_byte_count != code_len
