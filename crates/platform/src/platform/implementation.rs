@@ -5,21 +5,21 @@ use neocogi_platform_contracts::audio::{AudioConfig, AudioDirection, IAudioCapab
 use neocogi_platform::render::abi::*;
 use neocogi_platform::gpu::target::SubmissionTarget;
 use neocogi_platform::platform::prepared::{PreparedFrame, Resources};
-use neocogi_com_sdk::{ComInterface, ComPtr, ComRef, IUnknown, NcCopyFromBufferOffset, NcStatus, RuntimeHandle, NC_E_INVALID_ARG, com_object};
+use neocogi_com_sdk::{ComResult, ComInterface, ComArc, ComRef, NcCopyFromBufferOffset, NcStatus, RuntimeHandle, NC_E_INVALID_ARG, com_object};
 use std::{
     cell::{Cell, RefCell},
     collections::HashMap,
     rc::{Rc, Weak},
 };
 mod clipboard;
-mod prepared;
-mod wheel;
 mod gpu;
-mod input_backlog;
 #[cfg(not(target_arch = "wasm32"))]
 mod input;
+mod input_backlog;
 #[cfg(not(target_arch = "wasm32"))]
 mod native;
+mod prepared;
+mod wheel;
 #[cfg(not(target_arch = "wasm32"))]
 use native::NativeHost;
 #[cfg(target_arch = "wasm32")]
@@ -34,7 +34,10 @@ use resources::TextureRecord;
 /// Prepared resources are concrete native records, never erased objects or callbacks.
 type Prepared = PreparedFrame<gpu::Backend>;
 
-#[com_object(interfaces(neocogi_platform::render::platform::Platform, neocogi_platform::render::abi::ShaderCompilerFactory))]
+#[com_object(
+    persist = false,
+    interfaces(neocogi_platform::render::platform::Platform, neocogi_platform::render::abi::ShaderCompilerFactory)
+)]
 /// Native bootstrap; initialization is fallible and no native subsystem crosses the COM boundary.
 pub struct PlatformObject {
     /// One SDL event pump shared by this platform's windows.
@@ -54,36 +57,42 @@ impl PlatformObject {
 
 impl Default for PlatformObject {
     /// Same native-free construction as `new`.
-    fn default() -> Self { Self::new() }
+    fn default() -> Self {
+        Self::new()
+    }
 }
 
 /// Shader compilation is a native-free COM service on the existing platform plugin root.
 /// Each returned compiler owns its fixed target and independently owned result graphs.
 impl ShaderCompilerFactory for PlatformObject {
-    fn create(&self, target: ShaderTarget) -> Result<ComPtr<ShaderCompilerAbi>, NcStatus> {
+    fn create(&self, target: ShaderTarget) -> ComResult<ComArc<ShaderCompilerAbi>, NcStatus> {
         ShaderCompilerFactory::create(&crate::render::compiler::Factory, target)
     }
 }
 
 impl Platform for PlatformObject {
     /// Query native/backend observations without constructing a window or requesting capture permission.
-    fn audio_capabilities(&self) -> Result<ComPtr<IAudioCapabilitiesAbi>, NcStatus> { crate::audio::capabilities() }
+    fn audio_capabilities(&self) -> ComResult<ComArc<IAudioCapabilitiesAbi>, NcStatus> {
+        crate::audio::capabilities().into()
+    }
     /// Audio initializes independently of the window host and never constructs a graphics device.
-    fn open_audio(&self, direction: AudioDirection, config: AudioConfig) -> Result<neocogi_com_sdk::ComBox<IAudioOpenRequestAbi>, NcStatus> {
-        crate::audio::open(direction, config)
+    fn open_audio(&self, direction: AudioDirection, config: AudioConfig) -> ComResult<neocogi_com_sdk::ComBox<IAudioOpenRequestAbi>, NcStatus> {
+        crate::audio::open(direction, config).into()
     }
     /// Validates input and publishes one complete native object only after the selected backend exists.
-    fn create_window_result(&self, title: NcCopyFromBufferOffset<'_, u8>, size: Size) -> Result<neocogi_com_sdk::ComBox<IWindowCreationResultAbi>, NcStatus> {
+    fn create_window_result(
+        &self,
+        title: NcCopyFromBufferOffset<'_, u8>,
+        size: Size,
+    ) -> ComResult<neocogi_com_sdk::ComBox<IWindowCreationResultAbi>, NcStatus> {
         let result = (|| -> Result<_, RenderError> {
             if title.offset() != 0 || size.width <= 0 || size.height <= 0 {
                 return Err(NC_E_INVALID_ARG.into());
             }
             let title = std::str::from_utf8(title.as_slice()).map_err(|_| NC_E_INVALID_ARG)?;
-            Ok(WindowObject::from_value(self.window(title, size)?)
-                .query()
-                .expect("native window declares IPlatformWindow"))
+            Ok(ComArc::new(self.window(title, size)?))
         })();
-        Ok(window_creation_result(result.map_err(|error| error.context("create window"))))
+        ComResult::Ok(window_creation_result(result.map_err(|error| error.context("create window"))))
     }
 }
 
@@ -100,14 +109,14 @@ struct Device {
     /// None throughout preparation and submission; reentrant GPU operations receive RENDER_E_BUSY.
     render: RefCell<Option<RenderState>>,
     /// Immutable device-free success report reused by successful frame and maintenance calls.
-    success: ComPtr<IRenderOutcomeAbi>,
+    success: ComArc<IRenderOutcomeAbi>,
     /// Generic resource provenance and CPU recording shared with this native device.
     logical: neocogi_platform::gpu::GpuDevice<gpu::Backend>,
     /// Canonical COM identity maps contain weak native records and never own their COM objects.
     textures: Rc<RefCell<HashMap<usize, Weak<TextureRecord>>>>,
     /// Weak construction records authenticate surface parameters without querying caller metadata.
     /// COM uses shared receivers, so registration/retirement use short interior borrows; no registry
-    /// borrow spans foreign QI/AddRef/Release, and a public surface removes its entry before address reuse.
+    /// borrow spans foreign calls. Public surfaces remove their entry before address reuse.
     surfaces: RefCell<HashMap<usize, Weak<surface::SurfaceRecord>>>,
     /// Polling can access a live SDL owner even while renderer state is detached.
     window: gpu::Window,
@@ -169,7 +178,7 @@ impl Device {
         RenderError::new(RENDER_E_BACKEND, error.to_string())
     }
     /// Reuses only immutable success; each failure has an independent owned report.
-    fn complete(&self, result: Result<(), RenderError>, operation: &str) -> ComPtr<IRenderOutcomeAbi> {
+    fn complete(&self, result: Result<(), RenderError>, operation: &str) -> ComArc<IRenderOutcomeAbi> {
         match result {
             Ok(()) => self.success.clone(),
             Err(error) => operation_result(Err(error.context(operation))),
@@ -213,7 +222,10 @@ impl Drop for RenderAccess<'_> {
         let _ = self.retire();
     }
 }
-#[com_object(interfaces(IPlatformWindow, IRenderer, IRenderResourceGroupFactory, ITextureFactory, IRenderSurfaceFactory))]
+#[com_object(
+    persist = false,
+    interfaces(IPlatformWindow, IRenderer, IRenderResourceGroupFactory, ITextureFactory, IRenderSurfaceFactory)
+)]
 /// One COM identity exposes OS polling, rendering and concrete resource factories.
 struct WindowObject {
     /// Resources retain this same native owner after the public window interface is released.
@@ -241,7 +253,7 @@ impl Drop for Polling<'_> {
 
 impl Device {
     /// Resolve the selected surface before constructing its independently controlled resource group.
-    /// Device access spans foreign AddRef/QI/Release so callbacks cannot acquire a nested native frame.
+    /// The live surface borrow identifies the registration without acquiring an owner.
     /// Only locally registered surfaces are accepted; the logical device then validates permissions/limits.
     fn create_group(
         &self,
@@ -250,7 +262,7 @@ impl Device {
         permissions: RenderGroupPermissions,
     ) -> Result<neocogi_com_sdk::ComBox<IRenderResourceGroupAbi>, NcStatus> {
         let _access = self.access()?;
-        let record = self.surface(surface.try_add_ref()?)?;
+        let record = self.surface(surface)?;
         self.logical.create_group(limits, record.target.clone(), permissions)
     }
 }
@@ -261,8 +273,8 @@ impl IRenderResourceGroupFactory for WindowObject {
         limits: RenderGroupLimits,
         surface: ComRef<'_, IRenderSurfaceAbi>,
         permissions: RenderGroupPermissions,
-    ) -> Result<neocogi_com_sdk::ComBox<IRenderResourceGroupAbi>, NcStatus> {
-        self.device.create_group(limits, surface, permissions)
+    ) -> ComResult<neocogi_com_sdk::ComBox<IRenderResourceGroupAbi>, NcStatus> {
+        self.device.create_group(limits, surface, permissions).into()
     }
 }
 impl IRenderResourceGroupFactory for GraphicsHost {
@@ -272,11 +284,11 @@ impl IRenderResourceGroupFactory for GraphicsHost {
         limits: RenderGroupLimits,
         surface: ComRef<'_, IRenderSurfaceAbi>,
         permissions: RenderGroupPermissions,
-    ) -> Result<neocogi_com_sdk::ComBox<IRenderResourceGroupAbi>, NcStatus> {
-        self.device.create_group(limits, surface, permissions)
+    ) -> ComResult<neocogi_com_sdk::ComBox<IRenderResourceGroupAbi>, NcStatus> {
+        self.device.create_group(limits, surface, permissions).into()
     }
 }
-#[com_object(interfaces(IRenderHost, IRenderResourceGroupFactory, IRenderSurfaceFactory))]
+#[com_object(persist = false, interfaces(IRenderHost, IRenderResourceGroupFactory, IRenderSurfaceFactory))]
 /// Trusted graphics assembly retains no window COM object, input registration or UI runtime.
 /// Its surface/group factory projections select targets and permissions; they cannot recover the window
 /// renderer. An independently created image surface exposes only that image's renderer.
@@ -286,53 +298,50 @@ struct GraphicsHost {
 }
 impl GraphicsHost {
     /// Publish a separate allocation so QI cannot turn retained assembly access into a window.
-    fn for_device(device: Rc<Device>) -> Result<ComPtr<IRenderHostAbi>, NcStatus> {
-        Self::from_value(Self { device }).query()
+    fn for_device(device: Rc<Device>) -> Result<ComArc<IRenderHostAbi>, NcStatus> {
+        ComArc::try_new(Self { device })
     }
 }
 impl IRenderHost for GraphicsHost {
     /// Reclamation is reachable before GFX lowers and allocates the next frame's resources.
-    fn maintain_result(&self) -> Result<ComPtr<IRenderOutcomeAbi>, NcStatus> {
-        Ok(self.device.complete(self.device.execute(|_| Ok(())), "maintain renderer"))
+    fn maintain_result(&self) -> ComResult<ComArc<IRenderOutcomeAbi>, NcStatus> {
+        ComResult::Ok(self.device.complete(self.device.execute(|_| Ok(())), "maintain renderer"))
     }
     /// Resolves image provenance while detached; the result exclusively owns the imported texture.
     fn import_texture_result(
         &self,
         resources: ComRef<'_, IRenderResourcesAbi>,
         image: ComRef<'_, ITextureAbi>,
-    ) -> Result<neocogi_com_sdk::ComBox<ITextureImportResultAbi>, NcStatus> {
+    ) -> ComResult<neocogi_com_sdk::ComBox<ITextureImportResultAbi>, NcStatus> {
         let result = self.device.execute(|_| {
-            // Canonical QI and receiver-owned foreign Release finish before final admission.
-            let record = {
-                let image = image.try_add_ref()?;
-                self.device.texture(image)?
-            };
+            // Resolve the live allocation before capturing its independent native image.
+            let record = self.device.texture(image)?;
             self.device.logical.import_texture_with_error(resources, record.image.clone())
         });
-        Ok(texture_import_result(result.map_err(|error| error.context("import texture"))))
+        ComResult::Ok(texture_import_result(result.map_err(|error| error.context("import texture"))))
     }
     /// Prepares the owned version without acquiring a target and returns its exact native failure.
     fn prepare_texture_result(
         &self,
         resources: ComRef<'_, IRenderResourcesAbi>,
         texture: ComRef<'_, IGpuBufferAbi>,
-    ) -> Result<ComPtr<IRenderOutcomeAbi>, NcStatus> {
+    ) -> ComResult<ComArc<IRenderOutcomeAbi>, NcStatus> {
         let result = self.device.execute(|state| {
             let version = self.device.logical.imported_texture_snapshot(resources, texture)?;
             state.gpu.prepare_texture(version).map_err(|error| self.device.failure(error))
         });
-        Ok(self.device.complete(result, "prepare texture"))
+        ComResult::Ok(self.device.complete(result, "prepare texture"))
     }
 
     /// Separate broker identity prevents indirect QueryInterface access to the window.
-    fn recording_broker(&self) -> Result<ComPtr<IRenderViewBrokerAbi>, NcStatus> {
-        Ok(self.device.logical.broker())
+    fn recording_broker(&self) -> ComResult<ComArc<IRenderViewBrokerAbi>, NcStatus> {
+        ComResult::Ok(self.device.logical.broker())
     }
 }
 
 impl IRenderer for WindowObject {
     /// Prepares the complete frame without borrowing native state, then executes and explicitly finishes it.
-    fn render_result(&self, info: RenderInfo, stream: ComRef<'_, IRenderStreamAbi>) -> Result<ComPtr<IRenderOutcomeAbi>, NcStatus> {
+    fn render_result(&self, info: RenderInfo, stream: ComRef<'_, IRenderStreamAbi>) -> ComResult<ComArc<IRenderOutcomeAbi>, NcStatus> {
         let result = (|| -> Result<(), RenderError> {
             if info.size != self.device.synchronized_drawable_size()? {
                 return Err(RenderError::new(NC_E_INVALID_ARG, "submitted frame size differs from the window drawable size"));
@@ -348,39 +357,38 @@ impl IRenderer for WindowObject {
                 state.gpu.render(info, &state.prepared)
             })
         })();
-        Ok(self.device.complete(result, "render window"))
+        ComResult::Ok(self.device.complete(result, "render window"))
     }
 }
 
-/// Queries canonical identity before borrowing any native registry; foreign QueryInterface may reenter.
-fn identity<I: ComInterface>(interface: &ComPtr<I>) -> Result<usize, NcStatus> {
-    let identity: ComPtr<IUnknown> = interface.query()?;
-    Ok(identity.as_raw().object as usize)
+/// ABI v4 keeps one allocation address across interface projections.
+fn identity<I: ComInterface>(interface: &ComArc<I>) -> usize {
+    interface.as_raw().object as usize
 }
 
 #[cfg(feature = "glow")]
 /// Acquires one owned root; object construction remains on its typed methods.
 #[neocogi_com_sdk::plugin(name = "neocogi.platform.glow")]
-fn acquire_root(_runtime: RuntimeHandle) -> Result<ComPtr<PlatformAbi>, NcStatus> {
-    PlatformObject::from_value(PlatformObject::new()).query()
+fn acquire_root(_runtime: RuntimeHandle) -> Result<ComArc<PlatformAbi>, NcStatus> {
+    ComArc::try_new(PlatformObject::new())
 }
 #[cfg(feature = "vulkan")]
 /// Acquires one owned root; object construction remains on its typed methods.
 #[neocogi_com_sdk::plugin(name = "neocogi.platform.vulkan")]
-fn acquire_root(_runtime: RuntimeHandle) -> Result<ComPtr<PlatformAbi>, NcStatus> {
-    PlatformObject::from_value(PlatformObject::new()).query()
+fn acquire_root(_runtime: RuntimeHandle) -> Result<ComArc<PlatformAbi>, NcStatus> {
+    ComArc::try_new(PlatformObject::new())
 }
 #[cfg(feature = "wgpu")]
 /// Acquires one owned root; object construction remains on its typed methods.
 #[neocogi_com_sdk::plugin(name = "neocogi.platform.wgpu")]
-fn acquire_root(_runtime: RuntimeHandle) -> Result<ComPtr<PlatformAbi>, NcStatus> {
-    PlatformObject::from_value(PlatformObject::new()).query()
+fn acquire_root(_runtime: RuntimeHandle) -> Result<ComArc<PlatformAbi>, NcStatus> {
+    ComArc::try_new(PlatformObject::new())
 }
 #[cfg(feature = "webgl")]
 /// Acquires one owned root; object construction remains on its typed methods.
 #[neocogi_com_sdk::plugin(name = "neocogi.platform.webgl")]
-fn acquire_root(_runtime: RuntimeHandle) -> Result<ComPtr<PlatformAbi>, NcStatus> {
-    PlatformObject::from_value(PlatformObject::new()).query()
+fn acquire_root(_runtime: RuntimeHandle) -> Result<ComArc<PlatformAbi>, NcStatus> {
+    ComArc::try_new(PlatformObject::new())
 }
 // Only the native assembly owns the dynamic entrypoint; browser assembly uses static descriptors.
 
@@ -388,14 +396,14 @@ fn acquire_root(_runtime: RuntimeHandle) -> Result<ComPtr<PlatformAbi>, NcStatus
 mod tests;
 
 impl IRenderDriverBound for WindowObject {
-    fn driver_identity(&self) -> Result<ComPtr<IRenderDriverIdentityAbi>, NcStatus> {
-        Ok(self.device.logical.driver_identity())
+    fn driver_identity(&self) -> ComResult<ComArc<IRenderDriverIdentityAbi>, NcStatus> {
+        ComResult::Ok(self.device.logical.driver_identity())
     }
 }
 
 impl IRenderDriverBound for GraphicsHost {
-    fn driver_identity(&self) -> Result<ComPtr<IRenderDriverIdentityAbi>, NcStatus> {
-        Ok(self.device.logical.driver_identity())
+    fn driver_identity(&self) -> ComResult<ComArc<IRenderDriverIdentityAbi>, NcStatus> {
+        ComResult::Ok(self.device.logical.driver_identity())
     }
 }
 

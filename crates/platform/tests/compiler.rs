@@ -1,5 +1,5 @@
 //! Schema-generated COM calls verify format selection, ownership and exact quotas.
-use neocogi_com_sdk::{ComPtr, ComBytesExt, ComStringExt, NcCopyFromBufferOffset, NC_OK, NC_E_INVALID_ARG, NC_E_NOINTERFACE, NC_E_OUT_OF_RANGE};
+use neocogi_com_sdk::{ComArc, ComBytesExt, ComStringExt, NcCopyFromBufferOffset, NC_OK, NC_E_INVALID_ARG, NC_E_NOINTERFACE, NC_E_OUT_OF_RANGE};
 use neocogi_platform::{
     render::compiler::CompilerObject,
     render::abi::GpuShaderStage,
@@ -28,13 +28,14 @@ fn targets() -> Vec<ShaderTarget> {
 }
 
 /// Uses the contracts crate's generated caller against the separate renderer implementation.
-fn compile(stage: GpuShaderStage, target: ShaderTarget, source: &str, entry: &str, cap: u64) -> ComPtr<gpu_contracts::IShaderCompilationAbi> {
-    let root: ComPtr<gpu_contracts::ShaderCompilerAbi> = CompilerObject::from_value(CompilerObject::new(target).unwrap()).query().unwrap();
+fn compile(stage: GpuShaderStage, target: ShaderTarget, source: &str, entry: &str, cap: u64) -> ComArc<gpu_contracts::IShaderCompilationAbi> {
+    let root: ComArc<gpu_contracts::ShaderCompilerAbi> = ComArc::new(CompilerObject::new(target).unwrap());
     root.compile_result(
         gpu_contracts::ShaderCompileRequest { stage, max_output_bytes: cap },
         NcCopyFromBufferOffset::new(0, source.as_bytes()),
         NcCopyFromBufferOffset::new(0, entry.as_bytes()),
     )
+    .into_result()
     .unwrap()
 }
 
@@ -43,36 +44,36 @@ fn compile(stage: GpuShaderStage, target: ShaderTarget, source: &str, entry: &st
 fn exactly_one_owned_format_and_target_specific_names() {
     for target in targets() {
         let report = compile(GpuShaderStage::Vertex, target, SOURCE, "vs", 4194304);
-        assert_eq!(report.status().unwrap(), NC_OK.code());
-        assert_eq!(report.target().unwrap().raw(), target.raw());
-        let info = report.info().unwrap();
-        assert_eq!(info.target, report.target().unwrap());
-        let inputs = report.inputs().unwrap();
-        assert_eq!(inputs.len().unwrap(), 1);
-        assert_eq!(inputs.get(1).unwrap_err(), NC_E_OUT_OF_RANGE);
-        let location = inputs.get(0).unwrap();
-        let uniforms = report.uniforms().unwrap();
-        let uniform = uniforms.get(0).unwrap();
-        assert_eq!(uniform.info().unwrap().byte_len, 16);
-        assert_eq!(info.uniform_count, uniforms.len().unwrap());
+        assert_eq!(report.status().into_result().unwrap(), NC_OK.code());
+        assert_eq!(report.target().into_result().unwrap().raw(), target.raw());
+        let info = report.info().into_result().unwrap();
+        assert_eq!(info.target, report.target().into_result().unwrap());
+        let inputs = report.inputs().into_result().unwrap();
+        assert_eq!(inputs.len().into_result().unwrap(), 1);
+        assert_eq!(inputs.get(1).into_result().unwrap_err(), NC_E_OUT_OF_RANGE);
+        let location = inputs.get(0).into_result().unwrap();
+        let uniforms = report.uniforms().into_result().unwrap();
+        let uniform = uniforms.get(0).into_result().unwrap();
+        assert_eq!(uniform.info().into_result().unwrap().byte_len, 16);
+        assert_eq!(info.uniform_count, uniforms.len().into_result().unwrap());
         match target {
             ShaderTarget::Wgsl => {
-                assert_eq!(uniform.glsl_block_name().unwrap_err(), NC_E_NOINTERFACE);
-                let code = report.code().unwrap();
+                assert_eq!(uniform.glsl_block_name().into_result().unwrap_err(), NC_E_NOINTERFACE);
+                let code = report.code().into_result().unwrap();
                 assert_eq!(info.code_byte_count, code.len().unwrap());
                 drop(report);
                 assert!(String::from_utf8(code.to_vec().unwrap()).unwrap().contains("@vertex"));
             }
             ShaderTarget::SpirV => {
-                assert_eq!(uniform.glsl_block_name().unwrap_err(), NC_E_NOINTERFACE);
-                let code = report.code().unwrap();
+                assert_eq!(uniform.glsl_block_name().into_result().unwrap_err(), NC_E_NOINTERFACE);
+                let code = report.code().into_result().unwrap();
                 assert_eq!(info.code_byte_count, code.len().unwrap());
                 drop(report);
                 assert_eq!(&code.to_vec().unwrap()[..4], &0x07230203u32.to_le_bytes());
             }
             ShaderTarget::GlslEs300 => {
-                let name = uniform.glsl_block_name().unwrap();
-                let code = report.code().unwrap();
+                let name = uniform.glsl_block_name().into_result().unwrap();
+                let code = report.code().into_result().unwrap();
                 assert_eq!(info.code_byte_count, code.len().unwrap());
                 drop(report);
                 let text = String::from_utf8(code.to_vec().unwrap()).unwrap();
@@ -82,8 +83,8 @@ fn exactly_one_owned_format_and_target_specific_names() {
             _ => unreachable!(),
         }
         drop((inputs, uniforms));
-        assert_eq!(location.info().unwrap().location, 0);
-        assert_eq!(uniform.info().unwrap().byte_len, 16);
+        assert_eq!(location.info().into_result().unwrap().location, 0);
+        assert_eq!(uniform.info().into_result().unwrap().byte_len, 16);
     }
 }
 
@@ -94,15 +95,25 @@ fn complete_module_profile_admission_precedes_selected_exports() {
         for case in shader::testing::cases() {
             for (stage, entry) in [(GpuShaderStage::Vertex, "selected"), (case.stage, "outside")] {
                 let report = compile(stage, target, &case.source, entry, 4194304);
-                assert_eq!(report.status().unwrap(), NC_E_INVALID_ARG.code(), "{} / {entry} / {target:?}", case.name);
-                assert_eq!(report.code().unwrap_err(), NC_E_INVALID_ARG);
+                assert_eq!(
+                    report.status().into_result().unwrap(),
+                    NC_E_INVALID_ARG.code(),
+                    "{} / {entry} / {target:?}",
+                    case.name
+                );
+                assert_eq!(report.code().into_result().unwrap_err(), NC_E_INVALID_ARG);
             }
         }
         let source = shader::testing::valid_mixed_module();
         for (stage, entry, count) in [(GpuShaderStage::Vertex, "selected", 0), (GpuShaderStage::Fragment, "outside", 1)] {
             let report = compile(stage, target, &source, entry, 4194304);
-            assert_eq!(report.status().unwrap(), NC_OK.code(), "{}", report.diagnostic().unwrap().to_string().unwrap());
-            assert_eq!(report.sampled_textures().unwrap().len().unwrap(), count);
+            assert_eq!(
+                report.status().into_result().unwrap(),
+                NC_OK.code(),
+                "{}",
+                report.diagnostic().into_result().unwrap().to_string().unwrap()
+            );
+            assert_eq!(report.sampled_textures().into_result().unwrap().len().into_result().unwrap(), count);
         }
     }
 }
@@ -112,7 +123,7 @@ fn complete_module_profile_admission_precedes_selected_exports() {
 fn exact_selected_payload_limit_and_bounded_snapshot() {
     for target in targets() {
         let report = compile(GpuShaderStage::Vertex, target, SOURCE, "vs", 4194304);
-        let info = report.info().unwrap();
+        let info = report.info().into_result().unwrap();
         let report = report.query::<neocogi_platform::render::abi::IShaderCompilationAbi>().unwrap();
         let other = if target == ShaderTarget::Wgsl {
             ShaderTarget::SpirV
@@ -130,11 +141,17 @@ fn exact_selected_payload_limit_and_bounded_snapshot() {
         assert_eq!(artifact.byte_len(), size);
         assert_eq!(artifact.code.target(), target);
         assert_eq!(
-            compile(GpuShaderStage::Vertex, target, SOURCE, "vs", size as u64).status().unwrap(),
+            compile(GpuShaderStage::Vertex, target, SOURCE, "vs", size as u64)
+                .status()
+                .into_result()
+                .unwrap(),
             NC_OK.code()
         );
         assert_eq!(
-            compile(GpuShaderStage::Vertex, target, SOURCE, "vs", size as u64 - 1).status().unwrap(),
+            compile(GpuShaderStage::Vertex, target, SOURCE, "vs", size as u64 - 1)
+                .status()
+                .into_result()
+                .unwrap(),
             NC_E_OUT_OF_RANGE.code()
         );
     }
@@ -149,7 +166,7 @@ fn unavailable_configurations_and_unknown_wire_stages_reject() {
         }
     }
     assert!(matches!(CompilerObject::new(ShaderTarget::from_raw(255)), Err(NC_E_INVALID_ARG)));
-    let root: ComPtr<gpu_contracts::ShaderCompilerAbi> = CompilerObject::from_value(CompilerObject::new(ShaderTarget::Wgsl).unwrap()).query().unwrap();
+    let root: ComArc<gpu_contracts::ShaderCompilerAbi> = ComArc::new(CompilerObject::new(ShaderTarget::Wgsl).unwrap());
     let result = root.compile_result(
         gpu_contracts::ShaderCompileRequest {
             stage: gpu_contracts::GpuShaderStage::from_raw(255),
@@ -158,7 +175,7 @@ fn unavailable_configurations_and_unknown_wire_stages_reject() {
         NcCopyFromBufferOffset::new(0, SOURCE.as_bytes()),
         NcCopyFromBufferOffset::new(0, b"vs"),
     );
-    assert!(matches!(result, Err(neocogi_com_sdk::NC_E_INVALID_TAG)));
+    assert!(matches!(result, neocogi_com_sdk::ComResult::Err(neocogi_com_sdk::NC_E_INVALID_TAG)));
 }
 
 /// Owned failures remain independent of later calls and compiler lifetime for every target.
@@ -171,13 +188,13 @@ fn rejection_is_complete_and_diagnostics_are_per_call() {
             (SOURCE, "vs", 1, NC_E_OUT_OF_RANGE),
         ] {
             let report = compile(GpuShaderStage::Vertex, target, source, entry, cap);
-            assert_eq!(report.status().unwrap(), expected.code());
-            assert_eq!(report.code().unwrap_err(), expected);
-            let diagnostic = report.diagnostic().unwrap();
+            assert_eq!(report.status().into_result().unwrap(), expected.code());
+            assert_eq!(report.code().into_result().unwrap_err(), expected);
+            let diagnostic = report.diagnostic().into_result().unwrap();
             drop(report);
             assert!(!diagnostic.to_string_bounded(4096).unwrap().is_empty());
         }
-        let root: ComPtr<neocogi_platform::render::abi::ShaderCompilerAbi> = CompilerObject::from_value(CompilerObject::new(target).unwrap()).query().unwrap();
+        let root: ComArc<neocogi_platform::render::abi::ShaderCompilerAbi> = ComArc::new(CompilerObject::new(target).unwrap());
         let request = neocogi_platform::render::abi::ShaderCompileRequest {
             stage: GpuShaderStage::Vertex,
             max_output_bytes: 4194304,

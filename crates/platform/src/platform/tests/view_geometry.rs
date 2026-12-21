@@ -1,7 +1,8 @@
 //! Wide rectangles cross the real importer and generic renderer without overflow or skipping.
+use neocogi_com_sdk::ComResult;
 use super::*;
 
-#[com_object(interfaces(IRenderStream))]
+#[com_object(persist = false, interfaces(IRenderStream))]
 /// One authenticated view, with no texture or atlas vertices to obscure the graphics result.
 pub(super) struct ViewStream {
     /// Canonical immutable root and generic commands survive the generated stream calls.
@@ -9,8 +10,8 @@ pub(super) struct ViewStream {
 }
 impl IRenderStream for ViewStream {
     /// Borrows the only sealed contribution through the exclusive weak protocol.
-    fn view(&self, _: u64, index: u32) -> Result<neocogi_com_sdk::WeakComBox<IRenderViewBlockAbi>, NcStatus> {
-        self.blocks.get(index as usize).map(ComBox::downgrade).ok_or(NC_E_INVALID_ARG)
+    fn view(&self, _: u64, index: u32) -> ComResult<neocogi_com_sdk::ComRef<'_, IRenderViewBlockAbi>, NcStatus> {
+        self.blocks.get(index as usize).map(ComBox::as_com_ref).ok_or(NC_E_INVALID_ARG).into()
     }
 }
 
@@ -21,21 +22,21 @@ impl IRenderStream for ViewStream {
 fn wide_view_edges_draw_and_recover_through_generated_com() {
     let _session = native_session();
     let size = Size { width: 32, height: 32 };
-    let native = PlatformObject::new()
-    .window("wide graphics arithmetic", size)
-    .unwrap();
+    let native = PlatformObject::new().window("wide graphics arithmetic", size).unwrap();
     let device = Rc::downgrade(&native.device);
-    let window = WindowObject::from_value(native);
-    let renderer: ComPtr<IRendererAbi> = window.query().unwrap();
-    let groups: ComPtr<IRenderResourceGroupFactoryAbi> = window.query().unwrap();
+    let window = ComArc::<neocogi_com_sdk::IUnknown>::new(native);
+    let renderer: ComArc<IRendererAbi> = window.query().unwrap();
+    let groups: ComArc<IRenderResourceGroupFactoryAbi> = window.query().unwrap();
     let controller = framebuffer_group(&groups, RenderGroupLimits::default(), RenderGroupPermissions::default());
-    let resources = controller.resources().unwrap();
+    let resources = controller.resources().into_result().unwrap();
     let broker = window
         .query::<IPlatformWindowAbi>()
         .unwrap()
         .graphics_host()
+        .into_result()
         .unwrap()
         .recording_broker()
+        .into_result()
         .unwrap();
     let bounds = Rect { x: 0, y: 0, width: 32, height: 32 };
     let info = RenderInfo {
@@ -53,7 +54,7 @@ fn wide_view_edges_draw_and_recover_through_generated_com() {
             height: clip.height,
         };
         let block = graphics(&resources, &broker, RenderViewRoot { local, target: clip });
-        let stream: ComPtr<IRenderStreamAbi> = ViewStream::from_value(ViewStream { blocks: vec![block] }).query().unwrap();
+        let stream: ComArc<IRenderStreamAbi> = ComArc::new(ViewStream { blocks: vec![block] });
         renderer.render(info, stream.as_com_ref()).map_err(|error| error.status).unwrap();
         let owner = device.upgrade().unwrap();
         let mut access = owner.access().unwrap();

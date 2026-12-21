@@ -1,4 +1,5 @@
 //! DOM construction and input implement the same platform contracts as the native SDL assembly.
+use neocogi_com_sdk::ComResult;
 use super::*;
 use wasm_bindgen::JsCast;
 use web_sys::{CssStyleDeclaration, HtmlCanvasElement};
@@ -71,35 +72,39 @@ impl Drop for WindowObject {
 
 impl IPlatformWindow for WindowObject {
     /// Retaining graphics assembly does not retain this canvas object's DOM registrations.
-    fn graphics_host(&self) -> Result<ComPtr<IRenderHostAbi>, NcStatus> {
-        GraphicsHost::for_device(self.device.clone())
+    fn graphics_host(&self) -> ComResult<ComArc<IRenderHostAbi>, NcStatus> {
+        GraphicsHost::for_device(self.device.clone()).into()
     }
 
     /// Returns only the separate delegable clipboard identity.
-    fn clipboard(&self) -> Result<ComPtr<ITextClipboardAbi>, NcStatus> {
-        clipboard::Clipboard::browser()
+    fn clipboard(&self) -> ComResult<ComArc<ITextClipboardAbi>, NcStatus> {
+        clipboard::Clipboard::browser().into()
     }
 
     /// Synchronizes CSS/device scaling before returning the physical drawable allocation.
-    fn size(&self) -> Result<Size, NcStatus> {
-        self.device.synchronized_drawable_size().map_err(|_| PLATFORM_E_BACKEND)
+    fn size(&self) -> ComResult<Size, NcStatus> {
+        self.device.synchronized_drawable_size().map_err(|_| PLATFORM_E_BACKEND).into()
     }
     /// Borrows one destination during delivery and rejects callback-driven recursive polling.
-    fn poll(&self, destination: ComRef<'_, IInputSinkAbi>) -> Result<PollStatus, NcStatus> {
-        if self.polling.replace(true) {
-            return Err(PLATFORM_E_BUSY);
-        }
-        let _polling = Polling { active: &self.polling };
-        Ok(if self.input.poll(destination)? { PollStatus::Event } else { PollStatus::Idle })
+    fn poll(&self, destination: ComRef<'_, IInputSinkAbi>) -> ComResult<PollStatus, NcStatus> {
+        ComResult::from_fn(|| {
+            if self.polling.replace(true) {
+                return Err(PLATFORM_E_BUSY);
+            }
+            let _polling = Polling { active: &self.polling };
+            Ok(if self.input.poll(destination)? { PollStatus::Event } else { PollStatus::Idle })
+        })
     }
     /// Keeps DOM composition active at committed editable focus without stealing external page focus.
-    fn text_input(&self, area: TextInputArea) -> Result<(), NcStatus> {
-        let area = match area {
-            TextInputArea::None => None,
-            TextInputArea::Area(area) if area.width >= 0 && area.height >= 0 => Some(area),
-            _ => return Err(NC_E_INVALID_ARG),
-        };
-        self.input.synchronize(&self.device.window, area)
+    fn text_input(&self, area: TextInputArea) -> ComResult<(), NcStatus> {
+        ComResult::from_fn(|| {
+            let area = match area {
+                TextInputArea::None => None,
+                TextInputArea::Area(area) if area.width >= 0 && area.height >= 0 => Some(area),
+                _ => return Err(NC_E_INVALID_ARG),
+            };
+            self.input.synchronize(&self.device.window, area)
+        })
     }
 }
 

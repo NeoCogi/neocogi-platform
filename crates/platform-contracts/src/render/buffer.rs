@@ -172,6 +172,11 @@ impl<T: GpuElement> TypedGpuBuffer<T> {
     pub fn as_gpu_buffer(&self) -> ComRef<'_, IGpuBufferAbi> {
         self.inner.as_com_ref()
     }
+    /// Lends exclusive access for forwarding raw byte transfers through a typed
+    /// implementation. All earlier views must end before the upload can begin.
+    pub fn as_gpu_buffer_mut(&mut self) -> neocogi_com_sdk::ComMut<'_, IGpuBufferAbi> {
+        self.inner.as_com_mut()
+    }
     /// Transfers the same sole driver owner, discarding only local typed metadata.
     pub fn into_gpu_buffer(self) -> ComBox<IGpuBufferAbi> {
         self.inner

@@ -1,7 +1,7 @@
 //! Real native/WebGL COM submissions mutate the drawable in the last stream callback.
 use super::*;
 use glow::HasContext;
-use neocogi_com_sdk::{ComBox, WeakComBox};
+use neocogi_com_sdk::{ComResult, ComBox, ComRef};
 
 /// Shared-receiver COM callbacks record observations without retaining a borrow across reentry.
 struct Observed {
@@ -11,13 +11,13 @@ struct Observed {
     size: Cell<Size>,
 }
 
-#[com_object(interfaces(IRenderStream))]
+#[com_object(persist = false, interfaces(IRenderStream))]
 /// Owns real sealed blocks and resizes the same physical window before returning the final one.
 struct ResizingStream {
     /// Sealed production contributions remain owned throughout synchronous submission.
     blocks: Vec<ComBox<IRenderViewBlockAbi>>,
     /// Public metadata query is deliberately allowed while native render state is detached.
-    window: ComPtr<IPlatformWindowAbi>,
+    window: ComArc<IPlatformWindowAbi>,
     /// Test-only native mutation requires &mut Window, but the COM stream receiver is shared.
     /// This short borrow ends before the public window query or any other foreign call.
     #[cfg(not(target_arch = "wasm32"))]
@@ -34,48 +34,51 @@ struct ResizingStream {
 }
 impl IRenderStream for ResizingStream {
     /// The second callback changes the drawable after the first valid block was already retained.
-    fn view(&self, _: u64, index: u32) -> Result<WeakComBox<IRenderViewBlockAbi>, NcStatus> {
-        let block = self.blocks.get(index as usize).ok_or(NC_E_INVALID_ARG)?;
-        self.observed.calls.set(self.observed.calls.get() + 1);
-        if index == 1 {
-            #[cfg(not(target_arch = "wasm32"))]
-            self.native
-                .borrow_mut()
-                .set_size(self.requested.width as u32, self.requested.height as u32)
-                .unwrap();
-            #[cfg(target_arch = "wasm32")]
-            self.canvas
-                .style()
-                .set_css_text(&format!("width:{}px;height:{}px", self.requested.width, self.requested.height));
-            self.observed.size.set(self.window.size()?);
-            self.core.current().unwrap();
-            let gl = self.core.dispatch();
-            // SAFETY: The same live window owns this current GL context. This application
-            // clear initializes its entire new backing; no foreign memory is passed to GL.
-            unsafe {
-                gl.disable(glow::SCISSOR_TEST);
-                gl.color_mask(true, true, true, true);
-                gl.clear_color(0., 1., 0., 1.);
-                gl.clear(glow::COLOR_BUFFER_BIT);
-                assert_eq!(gl.get_error(), glow::NO_ERROR);
+    fn view(&self, _: u64, index: u32) -> ComResult<ComRef<'_, IRenderViewBlockAbi>, NcStatus> {
+        ComResult::from_fn(|| {
+            let block = self.blocks.get(index as usize).ok_or(NC_E_INVALID_ARG)?;
+            self.observed.calls.set(self.observed.calls.get() + 1);
+            if index == 1 {
+                #[cfg(not(target_arch = "wasm32"))]
+                self.native
+                    .borrow_mut()
+                    .set_size(self.requested.width as u32, self.requested.height as u32)
+                    .unwrap();
+                #[cfg(target_arch = "wasm32")]
+                self.canvas
+                    .style()
+                    .set_css_text(&format!("width:{}px;height:{}px", self.requested.width, self.requested.height));
+                self.observed.size.set(self.window.size().into_result()?);
+                self.core.current().unwrap();
+                let gl = self.core.dispatch();
+                // SAFETY: The same live window owns this current GL context. This application
+                // clear initializes its entire new backing; no foreign memory is passed to GL.
+                unsafe {
+                    gl.disable(glow::SCISSOR_TEST);
+                    gl.color_mask(true, true, true, true);
+                    gl.clear_color(0., 1., 0., 1.);
+                    gl.clear(glow::COLOR_BUFFER_BIT);
+                    assert_eq!(gl.get_error(), glow::NO_ERROR);
+                }
             }
-        }
-        Ok(block.downgrade())
+            Ok(block.as_com_ref())
+        })
     }
 }
 
 /// Records a small regional red clear through the real generated COM broker and resources.
-fn clear_block(host: &ComPtr<IRenderHostAbi>, resources: &ComPtr<IRenderResourcesAbi>) -> ComBox<IRenderViewBlockAbi> {
+fn clear_block(host: &ComArc<IRenderHostAbi>, resources: &ComArc<IRenderResourcesAbi>) -> ComBox<IRenderViewBlockAbi> {
     let bounds = Rect { x: 0, y: 0, width: 4, height: 4 };
-    let mut frame = host.recording_broker().unwrap().begin_frame().unwrap();
+    let mut frame = host.recording_broker().into_result().unwrap().begin_frame().into_result().unwrap();
     let mut session = frame
         .begin_view(RenderViewRoot { local: bounds, target: bounds }, resources.as_com_ref())
+        .into_result()
         .unwrap();
-    let mut view = session.view().unwrap();
-    view.clear_color(0xff0000ff).unwrap();
-    view.finish().unwrap();
-    let block = session.take_block().unwrap();
-    frame.finish().unwrap();
+    let mut view = session.view().into_result().unwrap();
+    view.clear_color(0xff0000ff).into_result().unwrap();
+    view.finish().into_result().unwrap();
+    let block = session.take_block().into_result().unwrap();
+    frame.finish().into_result().unwrap();
     block
 }
 
@@ -136,12 +139,12 @@ pub(super) fn run() {
         native.style().set_css_text(&format!("width:{}px;height:{}px", from.0, from.1));
         let core = object.device.access().unwrap().state().gpu.core();
         let gl = core.dispatch().clone();
-        let window: ComPtr<IPlatformWindowAbi> = WindowObject::from_value(object).query().unwrap();
-        let before = window.size().unwrap();
-        let host = window.graphics_host().unwrap();
-        let surfaces: ComPtr<IRenderSurfaceFactoryAbi> = host.query().unwrap();
-        let surface = surfaces.create_surface(RenderSurfaceDesc::Framebuffer).unwrap();
-        let groups: ComPtr<IRenderResourceGroupFactoryAbi> = host.query().unwrap();
+        let window: ComArc<IPlatformWindowAbi> = ComArc::new(object);
+        let before = window.size().into_result().unwrap();
+        let host = window.graphics_host().into_result().unwrap();
+        let surfaces: ComArc<IRenderSurfaceFactoryAbi> = host.query().unwrap();
+        let surface = surfaces.create_surface(RenderSurfaceDesc::Framebuffer).into_result().unwrap();
+        let groups: ComArc<IRenderResourceGroupFactoryAbi> = host.query().unwrap();
         let group = groups
             .create_group(
                 Default::default(),
@@ -151,13 +154,14 @@ pub(super) fn run() {
                     ..RenderGroupPermissions::none()
                 },
             )
+            .into_result()
             .unwrap();
-        let resources = group.resources().unwrap();
+        let resources = group.resources().into_result().unwrap();
         let observed = Rc::new(Observed {
             calls: Cell::new(0),
             size: Cell::new(before),
         });
-        let stream: ComPtr<IRenderStreamAbi> = ResizingStream::from_value(ResizingStream {
+        let stream: ComArc<IRenderStreamAbi> = ComArc::new(ResizingStream {
             blocks: vec![clear_block(&host, &resources), clear_block(&host, &resources)],
             window: window.clone(),
             #[cfg(not(target_arch = "wasm32"))]
@@ -167,10 +171,8 @@ pub(super) fn run() {
             requested,
             core,
             observed: observed.clone(),
-        })
-        .query()
-        .unwrap();
-        let renderer: ComPtr<IRendererAbi> = window.query().unwrap();
+        });
+        let renderer: ComArc<IRendererAbi> = window.query().unwrap();
         let info = RenderInfo {
             size: before,
             clear: 0xffff0000,
@@ -179,9 +181,9 @@ pub(super) fn run() {
         };
         let result = renderer.render(info, stream.as_com_ref());
         assert_eq!(observed.calls.get(), 2);
-        let after = window.size().unwrap();
+        let after = window.size().into_result().unwrap();
         assert_eq!(observed.size.get(), after);
-        assert_eq!(surface.size().unwrap(), after);
+        assert_eq!(surface.size().into_result().unwrap(), after);
         // SDL's offscreen driver can expose a larger requested extent before its fixed
         // pbuffer grows. Check its common old/new rectangle; WebGL checks the entire new backing.
         let preserved = if cfg!(target_arch = "wasm32") {
@@ -247,7 +249,7 @@ fn callback_drawable_changes_reject_before_native_clear_and_recover() {
     run();
 }
 
-#[com_object(interfaces(IRenderStream))]
+#[com_object(persist = false, interfaces(IRenderStream))]
 /// Real contributions from independent groups sharing one window depth attachment.
 struct DepthBlocks {
     /// Keeps each sealed production block live through synchronous submission.
@@ -256,13 +258,13 @@ struct DepthBlocks {
 
 impl IRenderStream for DepthBlocks {
     /// Supplies the immutable block at its original painter position.
-    fn view(&self, _: u64, index: u32) -> Result<WeakComBox<IRenderViewBlockAbi>, NcStatus> {
-        self.blocks.get(index as usize).map(ComBox::downgrade).ok_or(NC_E_INVALID_ARG)
+    fn view(&self, _: u64, index: u32) -> ComResult<ComRef<'_, IRenderViewBlockAbi>, NcStatus> {
+        self.blocks.get(index as usize).map(ComBox::as_com_ref).ok_or(NC_E_INVALID_ARG).into()
     }
 }
 
 /// Generates real GLES/WebGL shaders and seals a draw with no group depth clear.
-fn depth_block(host: &ComPtr<IRenderHostAbi>, resources: &ComPtr<IRenderResourcesAbi>, size: Size, near: bool) -> ComBox<IRenderViewBlockAbi> {
+fn depth_block(host: &ComArc<IRenderHostAbi>, resources: &ComArc<IRenderResourcesAbi>, size: Size, near: bool) -> ComBox<IRenderViewBlockAbi> {
     use neocogi_platform::render::source::{Bytes, PipelineDesc};
     let (depth, color, compare) = if near {
         ("0.25", "1.0 0.0 0.0 1.0", GpuCompare::Always)
@@ -295,8 +297,11 @@ fn depth_block(host: &ComPtr<IRenderHostAbi>, resources: &ComPtr<IRenderResource
     }
     .source()
     .unwrap();
-    let pipeline = resources.create_pipeline(desc.as_com_ref(), vs.as_com_ref(), fs.as_com_ref()).unwrap();
-    let mut recording = host.recording_broker().unwrap().begin_frame().unwrap();
+    let pipeline = resources
+        .create_pipeline(desc.as_com_ref(), vs.as_com_ref(), fs.as_com_ref())
+        .into_result()
+        .unwrap();
+    let mut recording = host.recording_broker().into_result().unwrap().begin_frame().into_result().unwrap();
     let bounds = Rect {
         x: 0,
         y: 0,
@@ -305,13 +310,14 @@ fn depth_block(host: &ComPtr<IRenderHostAbi>, resources: &ComPtr<IRenderResource
     };
     let mut session = recording
         .begin_view(RenderViewRoot { local: bounds, target: bounds }, resources.as_com_ref())
+        .into_result()
         .unwrap();
-    let mut view = session.view().unwrap();
-    view.bind_pipeline(pipeline.as_com_ref()).unwrap();
-    view.draw(3, 1, 0).unwrap();
-    view.finish().unwrap();
-    let block = session.take_block().unwrap();
-    recording.finish().unwrap();
+    let mut view = session.view().into_result().unwrap();
+    view.bind_pipeline(pipeline.as_com_ref()).into_result().unwrap();
+    view.draw(3, 1, 0).into_result().unwrap();
+    view.finish().into_result().unwrap();
+    let block = session.take_block().into_result().unwrap();
+    recording.finish().into_result().unwrap();
     block
 }
 
@@ -324,14 +330,15 @@ pub(super) fn run_window_depth() {
     #[cfg(target_arch = "wasm32")]
     object.device.window.style().set_css_text("width:8px;height:8px");
     let device = Rc::downgrade(&object.device);
-    let window: ComPtr<IPlatformWindowAbi> = WindowObject::from_value(object).query().unwrap();
-    let size = window.size().unwrap();
-    let renderer: ComPtr<IRendererAbi> = window.query().unwrap();
-    let host = window.graphics_host().unwrap();
+    let window: ComArc<IPlatformWindowAbi> = ComArc::new(object);
+    let size = window.size().into_result().unwrap();
+    let renderer: ComArc<IRendererAbi> = window.query().unwrap();
+    let host = window.graphics_host().into_result().unwrap();
     let surface = host
         .query::<IRenderSurfaceFactoryAbi>()
         .unwrap()
         .create_surface(RenderSurfaceDesc::Framebuffer)
+        .into_result()
         .unwrap();
     let groups = host.query::<IRenderResourceGroupFactoryAbi>().unwrap();
     let group = |near| {
@@ -346,12 +353,13 @@ pub(super) fn run_window_depth() {
                     ..RenderGroupPermissions::none()
                 },
             )
+            .into_result()
             .unwrap()
     };
     let near_domain = group(true);
     let far_domain = group(false);
-    let near = depth_block(&host, &near_domain.resources().unwrap(), size, true);
-    let far_resources = far_domain.resources().unwrap();
+    let near = depth_block(&host, &near_domain.resources().into_result().unwrap(), size, true);
+    let far_resources = far_domain.resources().into_result().unwrap();
     let farther = || depth_block(&host, &far_resources, size, false);
     let submit = |blocks: Vec<ComBox<IRenderViewBlockAbi>>, invocation| {
         let info = RenderInfo {
@@ -360,7 +368,7 @@ pub(super) fn run_window_depth() {
             invocation,
             block_count: blocks.len() as u32,
         };
-        let stream = DepthBlocks::from_value(DepthBlocks { blocks }).query::<IRenderStreamAbi>().unwrap();
+        let stream = ComArc::<IRenderStreamAbi>::new(DepthBlocks { blocks });
         renderer.render(info, stream.as_com_ref()).unwrap();
         let pixels = rendered_pixels(&device);
         pixels[(size.height as usize / 2) * size.width as usize + size.width as usize / 2]

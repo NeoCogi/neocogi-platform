@@ -1,5 +1,5 @@
 //! Shared native-test input: a procedural sampled triangle using the public graphics vocabulary.
-use neocogi_com_sdk::{ComBox, ComPtr, ComRef, NcCopyFromBufferOffset};
+use neocogi_com_sdk::{ComBox, ComArc, ComRef, NcCopyFromBufferOffset};
 use neocogi_platform::gpu::{
     GpuDevice,
     abi::*,
@@ -9,7 +9,7 @@ use neocogi_platform::gpu::{
 /// Record one full-root sampled contribution. The caller keeps its domain controller alive.
 pub fn block<B: neocogi_platform::gpu::native::NativeResources>(
     gpu: &GpuDevice<B>,
-    resources: &ComPtr<IRenderResourcesAbi>,
+    resources: &ComArc<IRenderResourcesAbi>,
     root: Rect,
     size: Size,
     pixels: &[u8],
@@ -20,7 +20,7 @@ pub fn block<B: neocogi_platform::gpu::native::NativeResources>(
 /// Records the same real public shader/image path with explicitly optional initial contents.
 pub fn block_initial<B: neocogi_platform::gpu::native::NativeResources>(
     gpu: &GpuDevice<B>,
-    resources: &ComPtr<IRenderResourcesAbi>,
+    resources: &ComArc<IRenderResourcesAbi>,
     root: Rect,
     size: Size,
     pixels: Option<&[u8]>,
@@ -31,7 +31,7 @@ pub fn block_initial<B: neocogi_platform::gpu::native::NativeResources>(
 /// Builds the same real resource path with an explicit fragment result.
 fn block_fragment<B: neocogi_platform::gpu::native::NativeResources>(
     gpu: &GpuDevice<B>,
-    resources: &ComPtr<IRenderResourcesAbi>,
+    resources: &ComArc<IRenderResourcesAbi>,
     root: Rect,
     size: Size,
     pixels: Option<&[u8]>,
@@ -46,6 +46,7 @@ fn block_fragment<B: neocogi_platform::gpu::native::NativeResources>(
             },
             Bytes::source(pixels.map_or_else(|| vec![0; (size.width * size.height * 4) as usize], |pixels| pixels.to_vec())).as_com_ref(),
         )
+        .into_result()
         .unwrap();
     record_fragment(gpu, resources, root, texture.as_com_ref(), expression)
 }
@@ -53,7 +54,7 @@ fn block_fragment<B: neocogi_platform::gpu::native::NativeResources>(
 /// Sample an existing typed texture buffer through actual shader/pipeline and COM recording calls.
 pub fn buffer_block<B: neocogi_platform::gpu::native::NativeResources>(
     gpu: &GpuDevice<B>,
-    resources: &ComPtr<IRenderResourcesAbi>,
+    resources: &ComArc<IRenderResourcesAbi>,
     root: Rect,
     texture: ComRef<'_, IGpuBufferAbi>,
 ) -> ComBox<IRenderViewBlockAbi> {
@@ -63,7 +64,7 @@ pub fn buffer_block<B: neocogi_platform::gpu::native::NativeResources>(
 /// Recording owns immutable snapshots independently of how the caller created its texture.
 fn record_fragment<B: neocogi_platform::gpu::native::NativeResources>(
     gpu: &GpuDevice<B>,
-    resources: &ComPtr<IRenderResourcesAbi>,
+    resources: &ComArc<IRenderResourcesAbi>,
     root: Rect,
     texture: ComRef<'_, IGpuBufferAbi>,
     expression: &str,
@@ -93,17 +94,25 @@ fn record_fragment<B: neocogi_platform::gpu::native::NativeResources>(
     }
     .source()
     .unwrap();
-    let pipeline = resources.create_pipeline(desc.as_com_ref(), vs.as_com_ref(), fs.as_com_ref()).unwrap();
-    let sampler = resources.create_sampler(GpuSamplerDesc::default()).unwrap();
-    let mut frame = gpu.broker().begin_frame().unwrap();
-    let mut session = frame.begin_view(RenderViewRoot { local: root, target: root }, resources.as_com_ref()).unwrap();
-    let mut view = session.view().unwrap();
-    view.bind_pipeline(pipeline.as_com_ref()).unwrap();
-    view.bind_texture(GpuShaderStage::Fragment, 0, texture, sampler.as_com_ref()).unwrap();
-    view.draw(3, 1, 0).unwrap();
-    view.finish().unwrap();
-    let block = session.take_block().unwrap();
-    frame.finish().unwrap();
+    let pipeline = resources
+        .create_pipeline(desc.as_com_ref(), vs.as_com_ref(), fs.as_com_ref())
+        .into_result()
+        .unwrap();
+    let sampler = resources.create_sampler(GpuSamplerDesc::default()).into_result().unwrap();
+    let mut frame = gpu.broker().begin_frame().into_result().unwrap();
+    let mut session = frame
+        .begin_view(RenderViewRoot { local: root, target: root }, resources.as_com_ref())
+        .into_result()
+        .unwrap();
+    let mut view = session.view().into_result().unwrap();
+    view.bind_pipeline(pipeline.as_com_ref()).into_result().unwrap();
+    view.bind_texture(GpuShaderStage::Fragment, 0, texture, sampler.as_com_ref())
+        .into_result()
+        .unwrap();
+    view.draw(3, 1, 0).into_result().unwrap();
+    view.finish().into_result().unwrap();
+    let block = session.take_block().into_result().unwrap();
+    frame.finish().into_result().unwrap();
     block
 }
 
@@ -135,7 +144,7 @@ pub fn load_cases() -> Vec<LoadCase> {
 /// Keeps an actual sampled pair in the same entry; its tiny contribution cannot change RGBA8.
 pub fn load_block<B: neocogi_platform::gpu::native::NativeResources>(
     gpu: &GpuDevice<B>,
-    resources: &ComPtr<IRenderResourcesAbi>,
+    resources: &ComArc<IRenderResourcesAbi>,
     case: &LoadCase,
 ) -> ComBox<IRenderViewBlockAbi> {
     block_fragment(
@@ -153,7 +162,7 @@ pub fn load_block<B: neocogi_platform::gpu::native::NativeResources>(
 /// consumes the updated red vertices and [0,1,2] indices. Earlier captures must remain unchanged.
 pub fn zero_storage_block<B: neocogi_platform::gpu::native::NativeResources>(
     gpu: &GpuDevice<B>,
-    resources: &ComPtr<IRenderResourcesAbi>,
+    resources: &ComArc<IRenderResourcesAbi>,
 ) -> ComBox<IRenderViewBlockAbi> {
     let source = Bytes::source(
         br#"(module
@@ -186,31 +195,37 @@ pub fn zero_storage_block<B: neocogi_platform::gpu::native::NativeResources>(
     }
     .source()
     .unwrap();
-    let pipeline = resources.create_pipeline(desc.as_com_ref(), vs.as_com_ref(), fs.as_com_ref()).unwrap();
-    let vertices = resources.create_streamed_buffer(GpuBufferDesc::Vertex { byte_len: 48 }).unwrap();
-    let indices = resources.create_streamed_buffer(GpuBufferDesc::Index { byte_len: 6 }).unwrap();
+    let pipeline = resources
+        .create_pipeline(desc.as_com_ref(), vs.as_com_ref(), fs.as_com_ref())
+        .into_result()
+        .unwrap();
+    let mut vertices = resources.create_streamed_buffer(GpuBufferDesc::Vertex { byte_len: 48 }).into_result().unwrap();
+    let mut indices = resources.create_streamed_buffer(GpuBufferDesc::Index { byte_len: 6 }).into_result().unwrap();
     let root = Rect { x: 0, y: 0, width: 8, height: 8 };
-    let mut frame = gpu.broker().begin_frame().unwrap();
-    let mut session = frame.begin_view(RenderViewRoot { local: root, target: root }, resources.as_com_ref()).unwrap();
-    let mut view = session.view().unwrap();
-    view.bind_pipeline(pipeline.as_com_ref()).unwrap();
-    view.bind_vertex_buffer(0, vertices.as_com_ref(), 0).unwrap();
-    view.bind_index_buffer(indices.as_com_ref(), GpuIndexFormat::U16, 0).unwrap();
-    view.push_view(Rect { x: 0, y: 0, width: 2, height: 8 }).unwrap();
-    view.draw(3, 1, 0).unwrap();
-    view.pop().unwrap();
-    view.push_view(Rect { x: 2, y: 0, width: 2, height: 8 }).unwrap();
-    view.draw_indexed(3, 1, 0).unwrap();
-    view.pop().unwrap();
+    let mut frame = gpu.broker().begin_frame().into_result().unwrap();
+    let mut session = frame
+        .begin_view(RenderViewRoot { local: root, target: root }, resources.as_com_ref())
+        .into_result()
+        .unwrap();
+    let mut view = session.view().into_result().unwrap();
+    view.bind_pipeline(pipeline.as_com_ref()).into_result().unwrap();
+    view.bind_vertex_buffer(0, vertices.as_com_ref(), 0).into_result().unwrap();
+    view.bind_index_buffer(indices.as_com_ref(), GpuIndexFormat::U16, 0).into_result().unwrap();
+    view.push_view(Rect { x: 0, y: 0, width: 2, height: 8 }).into_result().unwrap();
+    view.draw(3, 1, 0).into_result().unwrap();
+    view.pop().into_result().unwrap();
+    view.push_view(Rect { x: 2, y: 0, width: 2, height: 8 }).into_result().unwrap();
+    view.draw_indexed(3, 1, 0).into_result().unwrap();
+    view.pop().into_result().unwrap();
     let red: Vec<_> = [1f32, 0., 0., 1.].into_iter().cycle().take(12).flat_map(f32::to_le_bytes).collect();
-    crate::gpu::testing::write_buffer(vertices.as_com_ref(), 0, &red).unwrap();
-    crate::gpu::testing::write_buffer(indices.as_com_ref(), 0, &[0, 0, 1, 0, 2, 0]).unwrap();
-    view.push_view(Rect { x: 4, y: 0, width: 4, height: 8 }).unwrap();
-    view.draw_indexed(3, 1, 0).unwrap();
-    view.pop().unwrap();
-    view.finish().unwrap();
-    let block = session.take_block().unwrap();
-    frame.finish().unwrap();
+    crate::gpu::testing::write_buffer(vertices.as_com_mut(), 0, &red).unwrap();
+    crate::gpu::testing::write_buffer(indices.as_com_mut(), 0, &[0, 0, 1, 0, 2, 0]).unwrap();
+    view.push_view(Rect { x: 4, y: 0, width: 4, height: 8 }).into_result().unwrap();
+    view.draw_indexed(3, 1, 0).into_result().unwrap();
+    view.pop().into_result().unwrap();
+    view.finish().into_result().unwrap();
+    let block = session.take_block().into_result().unwrap();
+    frame.finish().into_result().unwrap();
     block
 }
 

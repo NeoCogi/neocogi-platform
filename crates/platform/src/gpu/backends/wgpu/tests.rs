@@ -162,7 +162,7 @@ fn independent_texture_frames_preserve_pixels_and_native_surface_configuration()
             },
         )
         .unwrap();
-    let resources = domain.resources().unwrap();
+    let resources = domain.resources().into_result().unwrap();
     let root = crate::gpu::abi::Rect { x: 0, y: 0, width: 2, height: 2 };
     let block = sampled::block(&gpu, &resources, root, crate::gpu::abi::Size { width: 2, height: 2 }, &source);
     let prepared = renderer.prepare_block(&gpu.block_snapshot(block.as_com_ref()).unwrap(), true).unwrap();

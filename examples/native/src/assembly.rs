@@ -1,6 +1,6 @@
 //! Example-owned command-line bootstrap shared by all native binaries.
 use crate::sdk::render::{abi::RenderError, platform::PlatformAbi};
-use neocogi_com_sdk::ComPtr;
+use neocogi_com_sdk::ComArc;
 
 /// Runtime backend request separated from each application's remaining arguments.
 pub struct LaunchArguments {
@@ -34,7 +34,7 @@ impl LaunchArguments {
 
 /// Acquire one process-lived platform root using linked static code or the deployed platform library.
 /// Requests verify the compiled backend; dynamic requests never enable SDK features.
-pub fn acquire_platform(requested: Option<&str>) -> Result<ComPtr<PlatformAbi>, RenderError> {
+pub fn acquire_platform(requested: Option<&str>) -> Result<ComArc<PlatformAbi>, RenderError> {
     #[cfg(feature = "static")]
     if let Some(requested) = requested {
         let compiled = if cfg!(feature = "vulkan") {
@@ -55,12 +55,8 @@ pub fn acquire_platform(requested: Option<&str>) -> Result<ComPtr<PlatformAbi>, 
     #[cfg(feature = "static")]
     {
         // SAFETY: The complete descriptor graph and implementation stay linked for process lifetime.
-        unsafe {
-            runtime.register_plugin_descriptor(crate::sdk::platform::plugin_descriptor())?;
-        }
-        runtime
-            .acquire_plugin_root(crate::sdk::platform::plugin_descriptor().plugin_id)
-            .map_err(Into::into)
+        let plugin = unsafe { runtime.register_plugin_descriptor(crate::sdk::platform::plugin_descriptor()) }?;
+        plugin.acquire_root().map_err(Into::into)
     }
     #[cfg(feature = "dynamic")]
     neocogi_example_plugins::acquire(runtime, requested)

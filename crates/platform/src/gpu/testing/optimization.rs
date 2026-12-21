@@ -7,7 +7,7 @@ use crate::gpu::{
     native::NativeResources,
     source::{Bytes, PipelineDesc},
 };
-use neocogi_com_sdk::{ComBox, ComPtr, NcCopyFromBufferOffset};
+use neocogi_com_sdk::{ComBox, ComArc, NcCopyFromBufferOffset};
 
 /// Uniform layout: 64 matrices, four colors, then four matrix/color records.
 pub const UNIFORM_BYTES: u32 = 64 * 64 + 4 * 16 + 4 * 80;
@@ -313,7 +313,7 @@ pub fn uniform_bytes() -> Vec<u8> {
 }
 
 /// Production COM compilation, binding and recording; no native test shader bypasses the compiler.
-pub fn block<B: NativeResources>(gpu: &GpuDevice<B>, resources: &ComPtr<IRenderResourcesAbi>, case: &Case) -> ComBox<IRenderViewBlockAbi> {
+pub fn block<B: NativeResources>(gpu: &GpuDevice<B>, resources: &ComArc<IRenderResourcesAbi>, case: &Case) -> ComBox<IRenderViewBlockAbi> {
     let source = Bytes::source(case.source.as_bytes().to_vec());
     let vertex = resources
         .create_shader(GpuShaderStage::Vertex, source.as_com_ref(), NcCopyFromBufferOffset::new(0, b"vs"))
@@ -337,21 +337,25 @@ pub fn block<B: NativeResources>(gpu: &GpuDevice<B>, resources: &ComPtr<IRenderR
     .unwrap();
     let pipeline = resources
         .create_pipeline(desc.as_com_ref(), vertex.as_com_ref(), fragment.as_com_ref())
+        .into_result()
         .unwrap();
     let root = Rect { x: 0, y: 0, width: 8, height: 8 };
-    let mut frame = gpu.broker().begin_frame().unwrap();
-    let mut session = frame.begin_view(RenderViewRoot { local: root, target: root }, resources.as_com_ref()).unwrap();
-    let mut view = session.view().unwrap();
-    view.bind_pipeline(pipeline.as_com_ref()).unwrap();
+    let mut frame = gpu.broker().begin_frame().into_result().unwrap();
+    let mut session = frame
+        .begin_view(RenderViewRoot { local: root, target: root }, resources.as_com_ref())
+        .into_result()
+        .unwrap();
+    let mut view = session.view().into_result().unwrap();
+    view.bind_pipeline(pipeline.as_com_ref()).into_result().unwrap();
     let _uniform = if case.uniform {
         Some(super::bind_uniform(resources.as_com_ref(), &mut view, GpuShaderStage::Fragment, 0, &uniform_bytes()).unwrap())
     } else {
         None
     };
-    view.draw(3, 1, 0).unwrap();
-    view.finish().unwrap();
-    let block = session.take_block().unwrap();
-    frame.finish().unwrap();
+    view.draw(3, 1, 0).into_result().unwrap();
+    view.finish().into_result().unwrap();
+    let block = session.take_block().into_result().unwrap();
+    frame.finish().into_result().unwrap();
     block
 }
 

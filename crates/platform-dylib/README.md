@@ -2,7 +2,7 @@
 
 One normal Cargo `cdylib` named `nc_platform`, containing the selected renderer,
 its built-in COM shader compiler and audio services. The sole discovery export is
-`nc_get_plugin_descriptor_v3`. The executable owns the COM host; this library uses
+`nc_get_plugin_descriptor`. The executable owns the COM host; this library uses
 its supplied services. Static Rust applications use `neocogi-platform` instead. The SDK also includes
 audio/window hosting unconditionally and defaults to Glow; neither service has a
 separate feature flag.
@@ -65,14 +65,13 @@ All four are below 512 KiB. Source-archive screenshots do not enter the native l
 
 ## Build as a dependency
 
-Declare the Platform `0.4.0` deployment artifact, which uses COM
-`0.4.0`. Use a separate build package when the application's graph should
-contain only contracts. For a source build, use the matching Platform
-checkout as a path dependency at `crates/platform-dylib`.
+Build the Platform `0.5.0-wip` deployment artifact from the same checkout as
+the application's contracts. Use a separate build package when the application
+should depend only on contracts and the host. Adjust the checkout path as needed.
 
 ```toml
 [dependencies]
-neocogi-platform-dylib = "=0.4.0"
+neocogi-platform-dylib = { path = "../neocogi-platform/crates/platform-dylib", version = "=0.5.0-wip" }
 ```
 
 Then build the dependency's normal library and deploy it:
@@ -89,19 +88,17 @@ with `-p` as above and choose the target and profile for your deployment.
 ## Load it from an application
 
 The dynamic host needs the shared contracts and COM host, with no renderer SDK
-dependency. The default Glow library built above uses the registry dependencies
-below. For a source build, use a path dependency at `crates/platform-contracts`
-from the same checkout.
+dependency. For the default Glow library built above use these dependencies.
 
 ```toml
 [dependencies]
-neocogi-platform-contracts = { version = "=0.4.0", default-features = false }
-neocogi-com-sdk = { version = "=0.4.0", default-features = false, features = ["std", "runtime"] }
-neocogi-com-host = { version = "=0.4.0", default-features = false }
+neocogi-platform-contracts = { path = "../neocogi-platform/crates/platform-contracts", version = "=0.5.0-wip", default-features = false }
+neocogi-com-sdk = { version = "=0.5.0-alpha.1", default-features = false, features = ["std", "runtime"] }
+neocogi-com-host = { version = "=0.5.0-alpha.1", default-features = false }
 ```
 
 ```rust
-use neocogi_com_sdk::{ComBytesExt, ComPtr, NcCopyFromBufferOffset};
+use neocogi_com_sdk::{ComBytesExt, ComArc, NcCopyFromBufferOffset};
 use neocogi_platform_contracts::render::{
     abi::{GpuShaderStage, ShaderCompileRequest, ShaderCompilerFactoryAbi, ShaderTarget},
     platform::PlatformAbi,
@@ -112,10 +109,10 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
     let library = std::env::args_os().nth(1).expect("pass the trusted platform library path");
     // SAFETY: The application deliberately loads its trusted, matching platform deployment.
     // The host validates the descriptor and pins provider code for process lifetime.
-    let id = unsafe { runtime.load_plugin_library(std::path::PathBuf::from(library)) };
-    let platform: ComPtr<PlatformAbi> = runtime.acquire_plugin_root(id)?;
+    let plugin = unsafe { runtime.load_plugin_library(std::path::PathBuf::from(library)) };
+    let platform: ComArc<PlatformAbi> = plugin.acquire_root()?;
     let factory = platform.query::<ShaderCompilerFactoryAbi>()?;
-    let compiler = factory.create(ShaderTarget::GlslEs300)?;
+    let compiler = factory.create(ShaderTarget::GlslEs300).into_result()?;
     let source = b"(module (vertex vs () (returns vec4 (builtin position)) (return (vec4 0.0 0.0 0.5 1.0))))";
     let result = compiler.compile(
         ShaderCompileRequest {
@@ -125,7 +122,7 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
         NcCopyFromBufferOffset::new(0, source),
         NcCopyFromBufferOffset::new(0, b"vs"),
     )?;
-    println!("Compiled {} GLSL ES3 bytes", result.code()?.to_vec()?.len());
+    println!("Compiled {} GLSL ES3 bytes", result.code().into_result()?.to_vec()?.len());
     Ok(())
 }
 ```
@@ -138,7 +135,7 @@ compiler; requests contain only stage and output budget. S-expression and
 optional Python-like input share validation and the optimized backend writers.
 
 Rebuild the host, generated consumers and providers together for COM
-`0.4.0`, which uses provisional ABI v3, core generation 21.
+`0.5.0-alpha.1` and ABI v4.
 The loaded library selects the backend. An application's `--backend` option
 verifies that choice.
 

@@ -58,18 +58,18 @@ pub(super) fn canvas_content_coordinates_through_com() {
         .unwrap();
     let canvas = object.device.window.clone();
     let text = object.input.text.clone();
-    let window: ComPtr<IPlatformWindowAbi> = WindowObject::from_value(object).query().unwrap();
+    let window: ComArc<IPlatformWindowAbi> = ComArc::new(object);
     let received = Rc::new(RefCell::new(Vec::new()));
-    let sink: ComPtr<IInputSinkAbi> = ShortcutSink::from_value(ShortcutSink { received: received.clone() }).query().unwrap();
+    let sink: ComArc<IInputSinkAbi> = ComArc::new(ShortcutSink { received: received.clone() });
     let poll = || {
-        while window.poll(sink.as_com_ref()).unwrap() == PollStatus::Event {}
+        while window.poll(sink.as_com_ref()).into_result().unwrap() == PollStatus::Event {}
         std::mem::take(&mut *received.borrow_mut())
     };
 
     canvas
         .style()
         .set_css_text("position:fixed;left:100px;top:100px;box-sizing:content-box;width:100px;height:80px;padding:20px;border:10px solid black");
-    assert_eq!(window.size().unwrap(), Size { width: 200, height: 160 });
+    assert_eq!(window.size().into_result().unwrap(), Size { width: 200, height: 160 });
     assert_eq!((canvas.width(), canvas.height()), (200, 160));
     drop(poll());
     geometry_pointer(&canvas, "pointermove", 130.0, 130.0, 0);
@@ -109,10 +109,10 @@ pub(super) fn canvas_content_coordinates_through_com() {
     );
 
     let area = |x, y| TextInputArea::Area(Rect { x, y, width: 1, height: 8 });
-    window.text_input(area(0, 0)).unwrap();
+    window.text_input(area(0, 0)).into_result().unwrap();
     assert_anchor(&text, [130.0, 130.0, 4.0]);
     exercise(text.unchecked_ref(), "compose-start");
-    window.text_input(area(20, 16)).unwrap();
+    window.text_input(area(20, 16)).into_result().unwrap();
     assert_anchor(&text, [140.0, 138.0, 4.0]);
     assert!(poll().is_empty());
     exercise(text.unchecked_ref(), "compose-end");
@@ -122,7 +122,7 @@ pub(super) fn canvas_content_coordinates_through_com() {
     // using the existing physical backing. Width zero still leaves visible border and padding.
     canvas.style().set_property("width", "0px").unwrap();
     geometry_pointer(&canvas, "pointermove", 130.0, 130.0, 0);
-    window.text_input(area(0, 0)).unwrap();
+    window.text_input(area(0, 0)).into_result().unwrap();
     assert!(poll().is_empty());
     assert_anchor(&text, [140.0, 138.0, 4.0]);
     assert_eq!((canvas.width(), canvas.height()), (200, 160));
@@ -149,11 +149,11 @@ pub(super) fn canvas_content_coordinates_through_com() {
 
     // Insets yield 75.5 × 59.5 layout pixels, displayed at 151 × 29.75. The viewport
     // content starts at (179.5, 184.75) after offset, scroll, translation, and scaled insets.
-    assert_eq!(window.size().unwrap(), Size { width: 302, height: 60 });
+    assert_eq!(window.size().into_result().unwrap(), Size { width: 302, height: 60 });
     assert_eq!((canvas.width(), canvas.height()), (302, 60));
     geometry_pointer(&canvas, "pointermove", 189.5, 195.25, 0);
     assert_eq!(poll(), [(UiInput::Pointer(Point { x: 20, y: 21 }), String::new())]);
-    window.text_input(area(20, 20)).unwrap();
+    window.text_input(area(20, 20)).into_result().unwrap();
     assert_anchor(&text, [189.5, 184.75 + 20.0 * 29.75 / 60.0, 8.0 * 29.75 / 60.0]);
     scroller.remove();
 }

@@ -4,14 +4,10 @@ use crate::gpu::testing::{self, Backend, Preparation};
 use neocogi_platform::render::buffer::{GpuElement, TypedGpuBufferDesc, TypedGpuBufferFactory};
 
 /// Creates one explicitly selected virtual family and ordinary resource group.
-fn setup() -> (GpuDevice<Backend>, ComBox<IRenderResourceGroupAbi>, ComPtr<IRenderResourcesAbi>) {
-    let gpu = testing::device(
-        neocogi_platform::render::compiler::CompilerObject::from_value(
-            neocogi_platform::render::compiler::CompilerObject::new(neocogi_platform::render::shader::ShaderTarget::Wgsl).unwrap(),
-        )
-        .query()
-        .unwrap(),
-    );
+fn setup() -> (GpuDevice<Backend>, ComBox<IRenderResourceGroupAbi>, ComArc<IRenderResourcesAbi>) {
+    let gpu = testing::device(ComArc::new(
+        neocogi_platform::render::compiler::CompilerObject::new(neocogi_platform::render::shader::ShaderTarget::Wgsl).unwrap(),
+    ));
     let domain = gpu
         .create_group(
             Default::default(),
@@ -19,7 +15,7 @@ fn setup() -> (GpuDevice<Backend>, ComBox<IRenderResourceGroupAbi>, ComPtr<IRend
             Default::default(),
         )
         .unwrap();
-    let resources = domain.resources().unwrap();
+    let resources = domain.resources().into_result().unwrap();
     (gpu, domain, resources)
 }
 
@@ -27,23 +23,26 @@ fn setup() -> (GpuDevice<Backend>, ComBox<IRenderResourceGroupAbi>, ComPtr<IRend
 #[test]
 fn copied_transfers_preserve_dynamic_bytes_and_publish_exact_read_prefixes() {
     let (_gpu, _domain, resources) = setup();
-    let mut buffer = resources.create_dynamic_buffer(GpuBufferDesc::Vertex { byte_len: 8 }).unwrap();
+    let mut buffer = resources.create_dynamic_buffer(GpuBufferDesc::Vertex { byte_len: 8 }).into_result().unwrap();
     let mut source = [1, 2, 3, 4];
-    buffer.upload(NcCopyFromBufferOffset::new(2, &source)).unwrap();
+    buffer.upload(NcCopyFromBufferOffset::new(2, &source)).into_result().unwrap();
     source.fill(99); // The call retained no caller memory.
     let mut output = NcOutputBuffer::new();
-    buffer.read(output.output(0, 8)).unwrap();
+    buffer.read(output.output(0, 8)).into_result().unwrap();
     assert_eq!(output.as_slice(), &[0, 0, 1, 2, 3, 4, 0, 0]);
-    buffer.read(output.output(3, 2)).unwrap();
+    buffer.read(output.output(3, 2)).into_result().unwrap();
     assert_eq!(output.as_slice(), &[2, 3]);
     for (offset, len) in [(7, 2), (u64::MAX, 1), (9, 0)] {
-        assert_eq!(buffer.read(output.output(offset, len)), Err(NC_E_OUT_OF_RANGE));
+        assert_eq!(buffer.read(output.output(offset, len)), neocogi_com_sdk::ComResult::Err(NC_E_OUT_OF_RANGE));
         assert!(output.is_empty(), "failed outputs publish no readable prefix");
-        assert_eq!(buffer.upload(NcCopyFromBufferOffset::new(offset, &vec![7; len])), Err(NC_E_OUT_OF_RANGE));
+        assert_eq!(
+            buffer.upload(NcCopyFromBufferOffset::new(offset, &vec![7; len])),
+            neocogi_com_sdk::ComResult::Err(NC_E_OUT_OF_RANGE)
+        );
     }
-    buffer.read(output.output(8, 0)).unwrap();
-    buffer.upload(NcCopyFromBufferOffset::new(8, &[])).unwrap();
-    buffer.read(output.output(0, 8)).unwrap();
+    buffer.read(output.output(8, 0)).into_result().unwrap();
+    buffer.upload(NcCopyFromBufferOffset::new(8, &[])).into_result().unwrap();
+    buffer.read(output.output(0, 8)).into_result().unwrap();
     assert_eq!(output.as_slice(), &[0, 0, 1, 2, 3, 4, 0, 0]);
 }
 
@@ -53,10 +52,10 @@ fn copied_output_survives_owner_domain_and_driver_drop_without_retaining_storage
     let (gpu, domain, resources) = setup();
     let account = gpu.domain(resources.as_com_ref()).unwrap().account.clone();
     let authority = Rc::downgrade(&gpu.inner);
-    let mut buffer = resources.create_dynamic_buffer(GpuBufferDesc::Vertex { byte_len: 8 }).unwrap();
-    buffer.upload(NcCopyFromBufferOffset::new(0, &[17; 8])).unwrap();
+    let mut buffer = resources.create_dynamic_buffer(GpuBufferDesc::Vertex { byte_len: 8 }).into_result().unwrap();
+    buffer.upload(NcCopyFromBufferOffset::new(0, &[17; 8])).into_result().unwrap();
     let mut output = NcOutputBuffer::new();
-    buffer.read(output.output(0, 8)).unwrap();
+    buffer.read(output.output(0, 8)).into_result().unwrap();
     drop((buffer, resources, domain, gpu));
     assert!(authority.upgrade().is_none());
     assert_eq!(account.live_bytes(), 0);
@@ -66,21 +65,24 @@ fn copied_output_survives_owner_domain_and_driver_drop_without_retaining_storage
 #[test]
 fn streamed_exhaustion_is_busy_and_refunds_no_occupied_capacity() {
     let (gpu, _domain, resources) = setup();
-    let mut buffer = resources.create_streamed_buffer(GpuBufferDesc::Vertex { byte_len: 4 }).unwrap();
+    let mut buffer = resources.create_streamed_buffer(GpuBufferDesc::Vertex { byte_len: 4 }).into_result().unwrap();
     let mut captures = Vec::new();
     for value in 1..=STREAM_SLOTS {
-        testing::write_buffer(buffer.as_com_ref(), 0, &[value as u8; 4]).unwrap();
+        testing::write_buffer(buffer.as_com_mut(), 0, &[value as u8; 4]).unwrap();
         captures.push(gpu.buffer_snapshot(resources.as_com_ref(), buffer.as_com_ref()).unwrap());
     }
     let charge = gpu.live_bytes(resources.as_com_ref()).unwrap();
     assert_eq!(charge, (STREAM_SLOTS * 4) as u64);
-    assert_eq!(buffer.upload(NcCopyFromBufferOffset::new(0, &[9; 4])), Err(RENDER_E_BUSY));
+    assert_eq!(
+        buffer.upload(NcCopyFromBufferOffset::new(0, &[9; 4])),
+        neocogi_com_sdk::ComResult::Err(RENDER_E_BUSY)
+    );
     assert_eq!(gpu.live_bytes(resources.as_com_ref()).unwrap(), charge);
     for (index, capture) in captures.iter().enumerate() {
         assert_eq!(capture.bytes().as_slice(), &[index as u8 + 1; 4]);
     }
     drop(captures.remove(0));
-    buffer.upload(NcCopyFromBufferOffset::new(0, &[9; 4])).unwrap();
+    buffer.upload(NcCopyFromBufferOffset::new(0, &[9; 4])).into_result().unwrap();
     for (index, capture) in captures.iter().enumerate() {
         assert_eq!(capture.bytes().as_slice(), &[index as u8 + 2; 4]);
     }
@@ -91,14 +93,17 @@ fn streamed_exhaustion_is_busy_and_refunds_no_occupied_capacity() {
 fn native_owners_block_rewrite_and_completed_writes_reuse_the_same_allocation() {
     let (gpu, _domain, resources) = setup();
     let core = gpu.inner.core.clone();
-    let mut buffer = resources.create_dynamic_buffer(GpuBufferDesc::Uniform { byte_len: 16 }).unwrap();
+    let mut buffer = resources.create_dynamic_buffer(GpuBufferDesc::Uniform { byte_len: 16 }).into_result().unwrap();
     let capture = gpu.buffer_snapshot(resources.as_com_ref(), buffer.as_com_ref()).unwrap();
     let native = capture.native(&mut Preparation::new(&core)).unwrap();
     let handle = Rc::as_ptr(&native);
     drop(capture);
-    assert_eq!(buffer.upload(NcCopyFromBufferOffset::new(4, &[0xA5; 4])), Err(RENDER_E_BUSY));
+    assert_eq!(
+        buffer.upload(NcCopyFromBufferOffset::new(4, &[0xA5; 4])),
+        neocogi_com_sdk::ComResult::Err(RENDER_E_BUSY)
+    );
     drop(native);
-    buffer.upload(NcCopyFromBufferOffset::new(4, &[0xA5; 4])).unwrap();
+    buffer.upload(NcCopyFromBufferOffset::new(4, &[0xA5; 4])).into_result().unwrap();
     for _ in 0..5 {
         let capture = gpu.buffer_snapshot(resources.as_com_ref(), buffer.as_com_ref()).unwrap();
         let native = capture.native(&mut Preparation::new(&core)).unwrap();
@@ -106,34 +111,37 @@ fn native_owners_block_rewrite_and_completed_writes_reuse_the_same_allocation() 
         assert_eq!(core.created(), 1);
         assert_eq!(&capture.bytes().as_slice()[4..8], &[0xA5; 4]);
         drop((capture, native));
-        testing::write_buffer(buffer.as_com_ref(), 4, &[0xA5; 4]).unwrap();
+        testing::write_buffer(buffer.as_com_mut(), 4, &[0xA5; 4]).unwrap();
     }
 }
 
 #[test]
 fn busy_upload_keeps_old_contents_readable_and_capturable() {
     let (gpu, _domain, resources) = setup();
-    let mut buffer = resources.create_dynamic_buffer(GpuBufferDesc::Index { byte_len: 4 }).unwrap();
+    let mut buffer = resources.create_dynamic_buffer(GpuBufferDesc::Index { byte_len: 4 }).into_result().unwrap();
     let capture = gpu.buffer_snapshot(resources.as_com_ref(), buffer.as_com_ref()).unwrap();
-    assert_eq!(buffer.upload(NcCopyFromBufferOffset::new(0, &[9; 4])), Err(RENDER_E_BUSY));
+    assert_eq!(
+        buffer.upload(NcCopyFromBufferOffset::new(0, &[9; 4])),
+        neocogi_com_sdk::ComResult::Err(RENDER_E_BUSY)
+    );
     let second = gpu.buffer_snapshot(resources.as_com_ref(), buffer.as_com_ref()).unwrap();
     assert!(Rc::ptr_eq(&capture, &second));
     let mut output = NcOutputBuffer::new();
-    buffer.read(output.output(0, 4)).unwrap();
+    buffer.read(output.output(0, 4)).into_result().unwrap();
     assert_eq!(output.as_slice(), &[0; 4]);
     // Empty transfers perform no write and therefore need no idle slot.
-    buffer.upload(NcCopyFromBufferOffset::new(4, &[])).unwrap();
+    buffer.upload(NcCopyFromBufferOffset::new(4, &[])).into_result().unwrap();
     drop((capture, second));
-    buffer.upload(NcCopyFromBufferOffset::new(0, &[9; 4])).unwrap();
+    buffer.upload(NcCopyFromBufferOffset::new(0, &[9; 4])).into_result().unwrap();
 }
 
 #[test]
 fn streamed_replacement_clears_shorter_tails_without_mutating_older_captures() {
     let (gpu, _domain, resources) = setup();
-    let buffer = resources.create_streamed_buffer(GpuBufferDesc::Vertex { byte_len: 16 }).unwrap();
-    testing::write_buffer(buffer.as_com_ref(), 0, &[0xA5; 16]).unwrap();
+    let mut buffer = resources.create_streamed_buffer(GpuBufferDesc::Vertex { byte_len: 16 }).into_result().unwrap();
+    testing::write_buffer(buffer.as_com_mut(), 0, &[0xA5; 16]).unwrap();
     let old = gpu.buffer_snapshot(resources.as_com_ref(), buffer.as_com_ref()).unwrap();
-    testing::write_buffer(buffer.as_com_ref(), 4, &[0xB6; 4]).unwrap();
+    testing::write_buffer(buffer.as_com_mut(), 4, &[0xB6; 4]).unwrap();
     let new = gpu.buffer_snapshot(resources.as_com_ref(), buffer.as_com_ref()).unwrap();
     assert_eq!(old.bytes().as_slice(), &[0xA5; 16]);
     assert_eq!(&new.bytes().as_slice()[..4], &[0; 4]);
@@ -150,11 +158,12 @@ fn texture_transfers_use_flat_row_major_bytes_without_native_padding() {
             format: GpuTextureFormat::Rgba8Unorm,
             mip_count: 1,
         })
+        .into_result()
         .unwrap();
-    texture.upload(NcCopyFromBufferOffset::new(4, &[1, 2, 3, 4])).unwrap();
-    texture.upload(NcCopyFromBufferOffset::new(16, &[5, 6, 7, 8])).unwrap();
+    texture.upload(NcCopyFromBufferOffset::new(4, &[1, 2, 3, 4])).into_result().unwrap();
+    texture.upload(NcCopyFromBufferOffset::new(16, &[5, 6, 7, 8])).into_result().unwrap();
     let mut output = NcOutputBuffer::new();
-    texture.read(output.output(16, 4)).unwrap();
+    texture.read(output.output(16, 4)).into_result().unwrap();
     assert_eq!(output.as_slice(), &[5, 6, 7, 8]);
     let capture = gpu.texture_snapshot(resources.as_com_ref(), texture.as_com_ref()).unwrap();
     assert_eq!(
@@ -219,9 +228,12 @@ fn typed_pixel_transfers_use_element_offsets_and_validate_before_allocation() {
 #[test]
 fn observed_native_loss_rejects_transfers() {
     let (gpu, _domain, resources) = setup();
-    let mut buffer = resources.create_dynamic_buffer(GpuBufferDesc::Vertex { byte_len: 4 }).unwrap();
+    let mut buffer = resources.create_dynamic_buffer(GpuBufferDesc::Vertex { byte_len: 4 }).into_result().unwrap();
     gpu.inner.core.lose();
-    assert_eq!(buffer.upload(NcCopyFromBufferOffset::new(0, &[1; 4])), Err(RENDER_E_BACKEND));
+    assert_eq!(
+        buffer.upload(NcCopyFromBufferOffset::new(0, &[1; 4])),
+        neocogi_com_sdk::ComResult::Err(RENDER_E_BACKEND)
+    );
 }
 
 /// Texture capacity is charged exactly once per slot, with no extra mapping scratch.
@@ -233,7 +245,7 @@ fn texture_capacity_is_fixed_and_failed_creation_refunds_every_slot() {
         format: GpuTextureFormat::Rgba8Unorm,
         mip_count: 1,
     };
-    let texture = resources.create_dynamic_buffer(desc).unwrap();
+    let texture = resources.create_dynamic_buffer(desc).into_result().unwrap();
     let account = gpu.domain(resources.as_com_ref()).unwrap().account.clone();
     assert_eq!(account.live_bytes(), 16);
     drop(texture);
@@ -245,8 +257,11 @@ fn texture_capacity_is_fixed_and_failed_creation_refunds_every_slot() {
             Default::default(),
         )
         .unwrap();
-    let resources = limited.resources().unwrap();
-    assert!(matches!(resources.create_streamed_buffer(desc), Err(NC_E_OUT_OF_RANGE)));
+    let resources = limited.resources().into_result().unwrap();
+    assert!(matches!(
+        resources.create_streamed_buffer(desc),
+        neocogi_com_sdk::ComResult::Err(NC_E_OUT_OF_RANGE)
+    ));
     assert_eq!(gpu.live_bytes(resources.as_com_ref()).unwrap(), 0);
 }
 
@@ -257,20 +272,33 @@ fn static_reads_and_reentrant_or_closed_transfers_obey_existing_authority() {
     let source = neocogi_platform::render::source::Bytes::source(vec![4, 5, 6, 7]);
     let mut buffer = resources
         .create_static_buffer(GpuBufferDesc::Vertex { byte_len: 4 }, source.as_com_ref())
+        .into_result()
         .unwrap();
     let mut output = NcOutputBuffer::new();
-    buffer.read(output.output(1, 2)).unwrap();
+    buffer.read(output.output(1, 2)).into_result().unwrap();
     assert_eq!(output.as_slice(), &[5, 6]);
-    assert_eq!(buffer.upload(NcCopyFromBufferOffset::new(0, &[9])), Err(RENDER_E_PERMISSION));
-    assert_eq!(buffer.upload(NcCopyFromBufferOffset::new(4, &[])), Err(RENDER_E_PERMISSION));
-    let mut mutable = resources.create_dynamic_buffer(GpuBufferDesc::Vertex { byte_len: 4 }).unwrap();
+    assert_eq!(
+        buffer.upload(NcCopyFromBufferOffset::new(0, &[9])),
+        neocogi_com_sdk::ComResult::Err(RENDER_E_PERMISSION)
+    );
+    assert_eq!(
+        buffer.upload(NcCopyFromBufferOffset::new(4, &[])),
+        neocogi_com_sdk::ComResult::Err(RENDER_E_PERMISSION)
+    );
+    let mut mutable = resources.create_dynamic_buffer(GpuBufferDesc::Vertex { byte_len: 4 }).into_result().unwrap();
     let operation = gpu.operation().unwrap();
-    assert_eq!(mutable.upload(NcCopyFromBufferOffset::new(0, &[9])), Err(RENDER_E_BUSY));
-    assert_eq!(buffer.read(output.output(0, 1)), Err(RENDER_E_BUSY));
+    assert_eq!(
+        mutable.upload(NcCopyFromBufferOffset::new(0, &[9])),
+        neocogi_com_sdk::ComResult::Err(RENDER_E_BUSY)
+    );
+    assert_eq!(buffer.read(output.output(0, 1)), neocogi_com_sdk::ComResult::Err(RENDER_E_BUSY));
     assert!(output.is_empty());
     drop(operation);
     drop(domain);
-    assert_eq!(mutable.upload(NcCopyFromBufferOffset::new(0, &[9])), Err(NC_E_DROPPED));
-    assert_eq!(buffer.read(output.output(0, 1)), Err(NC_E_DROPPED));
+    assert_eq!(
+        mutable.upload(NcCopyFromBufferOffset::new(0, &[9])),
+        neocogi_com_sdk::ComResult::Err(NC_E_DROPPED)
+    );
+    assert_eq!(buffer.read(output.output(0, 1)), neocogi_com_sdk::ComResult::Err(NC_E_DROPPED));
     assert!(output.is_empty());
 }

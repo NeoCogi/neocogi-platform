@@ -98,7 +98,7 @@ fn extreme_vector_keys_keep_representable_clamped_and_interior_poses() {
                     .as_array_mut()
                     .unwrap()
                     .push(json!({"buffer":0,"byteOffset":bytes.len(),"byteLength":8}));
-                floats(bytes, [0., 4.].into_iter());
+                floats(bytes, [0., 4.]);
                 doc["buffers"][0]["byteLength"] = json!(bytes.len());
                 doc["accessors"]
                     .as_array_mut()
@@ -114,7 +114,7 @@ fn extreme_vector_keys_keep_representable_clamped_and_interior_poses() {
                     .push(json!({"input":clip_times,"output":4}));
                 let offset = doc["bufferViews"][4]["byteOffset"].as_u64().unwrap() as usize;
                 let keys = [-amplitude, 1., 1., amplitude, 1., 1.];
-                for (destination, value) in bytes[offset..].chunks_exact_mut(4).zip(keys) {
+                for (destination, value) in bytes[offset..].as_chunks_mut::<4>().0.iter_mut().zip(keys) {
                     destination.copy_from_slice(&value.to_le_bytes());
                 }
             })

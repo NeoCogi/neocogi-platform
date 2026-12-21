@@ -24,15 +24,14 @@ Images, credits and license notices are included in this crate archive.
 ## Static Rust integration
 
 Audio, window hosting and shader compilation are built in. **Glow is the default
-renderer**. The registry setup below uses Platform `0.4.0` with COM
-`0.4.0`. For a source build, use the matching Platform checkout as a path
-dependency at `crates/platform`.
+renderer**. This example uses a Platform `0.5.0-wip` checkout with published
+COM `0.5.0-alpha.1`. Adjust the checkout path as needed.
 
 ```toml
 [dependencies]
-neocogi-platform = "=0.4.0"
-neocogi-com-sdk = { version = "=0.4.0", default-features = false, features = ["std", "runtime"] }
-neocogi-com-host = { version = "=0.4.0", default-features = false }
+neocogi-platform = { path = "../neocogi-platform/crates/platform", version = "=0.5.0-wip" }
+neocogi-com-sdk = { version = "=0.5.0-alpha.1", default-features = false, features = ["std", "runtime"] }
+neocogi-com-host = { version = "=0.5.0-alpha.1", default-features = false }
 ```
 
 The application owns one COM host, registers the linked platform descriptor, and
@@ -40,7 +39,7 @@ acquires its typed root. This complete example compiles a vertex shader through
 the built-in COM service without opening a window:
 
 ```rust
-use neocogi_com_sdk::{ComBytesExt, ComPtr, NcCopyFromBufferOffset};
+use neocogi_com_sdk::{ComBytesExt, ComArc, NcCopyFromBufferOffset};
 use neocogi_platform::render::{
     abi::{GpuShaderStage, ShaderCompileRequest, ShaderCompilerFactoryAbi, ShaderTarget},
     platform::PlatformAbi,
@@ -50,10 +49,10 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
     let runtime = neocogi_com_host::initialize_runtime();
     let descriptor = neocogi_platform::platform::plugin_descriptor();
     // SAFETY: The complete descriptor and implementation stay linked for process lifetime.
-    unsafe { runtime.register_plugin_descriptor(descriptor) }?;
-    let platform: ComPtr<PlatformAbi> = runtime.acquire_plugin_root(descriptor.plugin_id)?;
+    let plugin = unsafe { runtime.register_plugin_descriptor(descriptor) }?;
+    let platform: ComArc<PlatformAbi> = plugin.acquire_root()?;
     let factory = platform.query::<ShaderCompilerFactoryAbi>()?;
-    let compiler = factory.create(ShaderTarget::GlslEs300)?;
+    let compiler = factory.create(ShaderTarget::GlslEs300).into_result()?;
     let source = b"(module (vertex vs () (returns vec4 (builtin position)) (return (vec4 0.0 0.0 0.5 1.0))))";
     let result = compiler.compile(
         ShaderCompileRequest {
@@ -63,7 +62,7 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
         NcCopyFromBufferOffset::new(0, source),
         NcCopyFromBufferOffset::new(0, b"vs"),
     )?;
-    println!("Compiled {} GLSL ES3 bytes", result.code()?.to_vec()?.len());
+    println!("Compiled {} GLSL ES3 bytes", result.code().into_result()?.to_vec()?.len());
     Ok(())
 }
 ```
@@ -71,7 +70,7 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
 For Vulkan or WGPU, replace the SDK dependency with an explicit renderer selection:
 
 ```toml
-neocogi-platform = { version = "=0.4.0", default-features = false, features = ["vulkan"] }
+neocogi-platform = { path = "../neocogi-platform/crates/platform", version = "=0.5.0-wip", default-features = false, features = ["vulkan"] }
 ```
 
 Use `ShaderTarget::SpirV` for Vulkan and `ShaderTarget::Wgsl` for WGPU.
@@ -137,8 +136,8 @@ glTF run at a fixed animation pose. Add `shader-python` to use Python-like Trian
 `neocogi-platform-contracts` owns the canonical schemas, generated ABI and shared
 validation; `render` reexports those exact types. Build scripts depend on that
 crate with `build-support` for schema generation and native resource staging.
-This source uses COM/IDL `0.4.0`. Rebuild the linked host, providers and
-generated consumers together for provisional ABI v3, core generation 21.
+This source uses COM/IDL `0.5.0-alpha.1`. Regenerate bindings and rebuild
+the linked host, providers and consumers together for ABI v4.
 Exact derived interface identities and signatures still govern individual calls.
 
 Measured complete platform libraries with COM/IDL `0.2.0-alpha.4`, nightly,

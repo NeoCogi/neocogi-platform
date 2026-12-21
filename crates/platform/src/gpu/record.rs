@@ -10,7 +10,7 @@ use crate::gpu::{
     resource::{self, *},
     scope::ViewStack,
 };
-use neocogi_com_sdk::{com_object, ComBox, ComPtr, ComRef, NcStatus, WeakLocalBox, NC_E_INVALID_ARG, NC_E_OUT_OF_MEMORY, NC_E_OUT_OF_RANGE};
+use neocogi_com_sdk::{ComResult, com_object, ComBox, ComArc, ComRef, NcStatus, NC_E_INVALID_ARG, NC_E_OUT_OF_MEMORY, NC_E_OUT_OF_RANGE};
 use std::{
     cell::{Cell, RefCell},
     collections::HashMap,
@@ -73,32 +73,36 @@ impl<B: crate::gpu::native::NativeResources> Block<B> {
     }
 }
 
-#[com_object(interfaces(IRenderViewBlock), ownership = exclusive)]
-/// Canonical marker whose checked local projection recovers one immutable block.
+#[com_object(persist = false, interfaces(IRenderViewBlock), ownership = exclusive)]
+/// Sealed contribution owned by the stream. Its registration expires with the box.
+struct BlockOwner<B: crate::gpu::native::NativeResources> {
+    /// Keeps the registration alive independently of any prepared snapshot.
+    _state: Rc<BlockObject<B>>,
+}
+
+/// A distinct registration prevents a retained snapshot from authenticating a recycled address.
 pub(crate) struct BlockObject<B: crate::gpu::native::NativeResources> {
     /// Sealed data can outlive public ownership during detached preparation.
     block: Rc<Block<B>>,
 }
-impl<B: crate::gpu::native::NativeResources> IRenderViewBlock for BlockObject<B> {}
+impl<B: crate::gpu::native::NativeResources> IRenderViewBlock for BlockOwner<B> {}
 
 impl<B: crate::gpu::native::NativeResources> GpuDevice<B> {
     /// Creates a narrow trusted broker; it exposes no renderer/device/controller getter.
-    pub fn broker(&self) -> ComPtr<IRenderViewBrokerAbi> {
-        Broker::from_value(Broker {
+    pub fn broker(&self) -> ComArc<IRenderViewBrokerAbi> {
+        ComArc::new(Broker {
             device: self.clone(),
             active: Rc::new(Cell::new(false)),
         })
-        .query()
-        .expect("broker declares its exact interface")
     }
 
     /// Authenticates canonical block identity and snapshots it before native execution.
     pub fn block_snapshot(&self, block: ComRef<'_, IRenderViewBlockAbi>) -> Result<Rc<Block<B>>, NcStatus> {
-        let observer = resource::observe(&self.inner.blocks, block.as_raw().object as usize)?;
+        let observer = resource::observe(&self.inner.blocks, block)?;
         observer.with(|block| {
             block.block.admit()?;
             Ok(block.block.clone())
-        })?
+        })
     }
 
     /// Returns live copied payload bytes and retained public view values for host diagnostics.
@@ -171,7 +175,7 @@ impl<B: crate::gpu::native::NativeResources> Frame<B> {
     }
 }
 
-#[com_object(interfaces(IRenderViewBroker))]
+#[com_object(persist = false, interfaces(IRenderViewBroker))]
 /// Shareable trusted entry; drawing code receives neither this object nor the frame owner.
 struct Broker<B: crate::gpu::native::NativeResources> {
     /// Shared logical renderer, without retaining a window or application traversal owner.
@@ -181,22 +185,24 @@ struct Broker<B: crate::gpu::native::NativeResources> {
 }
 impl<B: crate::gpu::native::NativeResources> IRenderViewBroker for Broker<B> {
     /// Starts fresh cumulative counters without resetting live-byte or retained-shell charges.
-    fn begin_frame(&self) -> Result<ComBox<IRenderRecordingFrameAbi>, NcStatus> {
-        if self.device.inner.busy.get() || self.active.replace(true) {
-            return Err(RENDER_E_BUSY);
-        }
-        let frame = Rc::new(Frame {
-            device: self.device.clone(),
-            alive: Cell::new(true),
-            broker_active: self.active.clone(),
-            work: RefCell::new(HashMap::new()),
-            sessions: RefCell::new(Vec::new()),
-        });
-        FrameOwner::into_box(FrameOwner { frame }).query().map_err(|(status, _)| status)
+    fn begin_frame(&self) -> ComResult<ComBox<IRenderRecordingFrameAbi>, NcStatus> {
+        ComResult::from_fn(|| {
+            if self.device.inner.busy.get() || self.active.replace(true) {
+                return Err(RENDER_E_BUSY);
+            }
+            let frame = Rc::new(Frame {
+                device: self.device.clone(),
+                alive: Cell::new(true),
+                broker_active: self.active.clone(),
+                work: RefCell::new(HashMap::new()),
+                sessions: RefCell::new(Vec::new()),
+            });
+            ComBox::try_new(FrameOwner { frame })
+        })
     }
 }
 
-#[com_object(interfaces(IRenderRecordingFrame), ownership = exclusive)]
+#[com_object(persist = false, interfaces(IRenderRecordingFrame), ownership = exclusive)]
 /// Trusted owner of one CPU recording traversal; Drop aborts without submitting GPU commands.
 struct FrameOwner<B: crate::gpu::native::NativeResources> {
     /// Sessions refer to this frame weakly and cannot extend its active lifetime.
@@ -204,59 +210,63 @@ struct FrameOwner<B: crate::gpu::native::NativeResources> {
 }
 impl<B: crate::gpu::native::NativeResources> IRenderRecordingFrame for FrameOwner<B> {
     /// Authenticates factory/root and allocates one renderer-owned pending slot.
-    fn begin_view(&mut self, root: RenderViewRoot, factory: ComRef<'_, IRenderResourcesAbi>) -> Result<ComBox<IRenderViewSessionAbi>, NcStatus> {
-        if !self.frame.alive.get() {
-            return Err(RENDER_E_EXPIRED);
-        }
-        if self.frame.device.inner.busy.get() {
-            return Err(RENDER_E_BUSY);
-        }
-        let domain = self.frame.device.domain(factory)?;
-        // Only an explicitly requested regional depth clear consumes draw/work quota here.
-        if domain.permissions.initialize_depth {
-            self.frame.charge(&domain.account, 3)?;
-        }
-        let recorder = Recorder::new(root, &domain)?;
-        let core = Rc::new(SessionCore {
-            domain: domain.clone(),
-            frame: Rc::downgrade(&self.frame),
-            root,
-            state: RefCell::new(State::Recording(recorder)),
-            issued: Cell::new(false),
-        });
-        {
-            let mut sessions = self.frame.sessions.borrow_mut();
-            sessions.retain(|session| session.strong_count() > 0);
-            sessions.try_reserve(1).map_err(|_| NC_E_OUT_OF_MEMORY)?;
-            sessions.push(Rc::downgrade(&core));
-        }
-        {
-            let mut sessions = domain.sessions.borrow_mut();
-            sessions.retain(|session| session.strong_count() > 0);
-            sessions.try_reserve(1).map_err(|_| NC_E_OUT_OF_MEMORY)?;
-            sessions.push(Rc::downgrade(&core));
-        }
-        SessionOwner::into_box(SessionOwner { core }).query().map_err(|(status, _)| status)
+    fn begin_view(&mut self, root: RenderViewRoot, factory: ComRef<'_, IRenderResourcesAbi>) -> ComResult<ComBox<IRenderViewSessionAbi>, NcStatus> {
+        ComResult::from_fn(|| {
+            if !self.frame.alive.get() {
+                return Err(RENDER_E_EXPIRED);
+            }
+            if self.frame.device.inner.busy.get() {
+                return Err(RENDER_E_BUSY);
+            }
+            let domain = self.frame.device.domain(factory)?;
+            // Only an explicitly requested regional depth clear consumes draw/work quota here.
+            if domain.permissions.initialize_depth {
+                self.frame.charge(&domain.account, 3)?;
+            }
+            let recorder = Recorder::new(root, &domain)?;
+            let core = Rc::new(SessionCore {
+                domain: domain.clone(),
+                frame: Rc::downgrade(&self.frame),
+                root,
+                state: RefCell::new(State::Recording(recorder)),
+                issued: Cell::new(false),
+            });
+            {
+                let mut sessions = self.frame.sessions.borrow_mut();
+                sessions.retain(|session| session.strong_count() > 0);
+                sessions.try_reserve(1).map_err(|_| NC_E_OUT_OF_MEMORY)?;
+                sessions.push(Rc::downgrade(&core));
+            }
+            {
+                let mut sessions = domain.sessions.borrow_mut();
+                sessions.retain(|session| session.strong_count() > 0);
+                sessions.try_reserve(1).map_err(|_| NC_E_OUT_OF_MEMORY)?;
+                sessions.push(Rc::downgrade(&core));
+            }
+            ComBox::try_new(SessionOwner { core })
+        })
     }
 
     /// Only harvested/cancelled sessions may finish; already transferred blocks remain valid.
-    fn finish(&mut self) -> Result<(), NcStatus> {
-        if !self.frame.alive.get() {
-            return Err(RENDER_E_EXPIRED);
-        }
-        let sessions: Vec<_> = self.frame.sessions.borrow().iter().filter_map(Weak::upgrade).collect();
-        for session in sessions {
-            if !matches!(*session.state.borrow(), State::Cancelled | State::Expired) {
-                return Err(RENDER_E_STATE);
+    fn finish(&mut self) -> ComResult<(), NcStatus> {
+        ComResult::from_fn(|| {
+            if !self.frame.alive.get() {
+                return Err(RENDER_E_EXPIRED);
             }
-        }
-        self.frame.stop();
-        Ok(())
+            let sessions: Vec<_> = self.frame.sessions.borrow().iter().filter_map(Weak::upgrade).collect();
+            for session in sessions {
+                if !matches!(*session.state.borrow(), State::Cancelled | State::Expired) {
+                    return Err(RENDER_E_STATE);
+                }
+            }
+            self.frame.stop();
+            Ok(())
+        })
     }
     /// Error cleanup remains legal after finish; it cannot affect a newer frame.
-    fn abort(&mut self) -> Result<(), NcStatus> {
+    fn abort(&mut self) -> ComResult<(), NcStatus> {
         self.frame.stop();
-        Ok(())
+        ComResult::Ok(())
     }
 }
 impl<B: crate::gpu::native::NativeResources> Drop for FrameOwner<B> {
@@ -327,7 +337,7 @@ impl<B: crate::gpu::native::NativeResources> SessionCore<B> {
     }
 }
 
-#[com_object(interfaces(IRenderViewSession), ownership = exclusive)]
+#[com_object(persist = false, interfaces(IRenderViewSession), ownership = exclusive)]
 /// Host control is a different allocation from its issued view handle.
 struct SessionOwner<B: crate::gpu::native::NativeResources> {
     /// Single pending payload slot.
@@ -335,47 +345,55 @@ struct SessionOwner<B: crate::gpu::native::NativeResources> {
 }
 impl<B: crate::gpu::native::NativeResources> IRenderViewSession for SessionOwner<B> {
     /// Transfers an exclusive facade with a device-free shell receipt and weak payload link.
-    fn view(&mut self) -> Result<ComBox<IRenderViewAbi>, NcStatus> {
-        self.core.check()?;
-        if self.core.issued.get() || !matches!(*self.core.state.borrow(), State::Recording(_)) {
-            return Err(RENDER_E_STATE);
-        }
-        let charge = self.core.domain.account.view()?;
-        self.core.issued.set(true);
-        View::into_box(View {
-            core: Rc::downgrade(&self.core),
-            _shell: charge,
+    fn view(&mut self) -> ComResult<ComBox<IRenderViewAbi>, NcStatus> {
+        ComResult::from_fn(|| {
+            self.core.check()?;
+            if self.core.issued.get() || !matches!(*self.core.state.borrow(), State::Recording(_)) {
+                return Err(RENDER_E_STATE);
+            }
+            let charge = self.core.domain.account.view()?;
+            let view = ComBox::try_new(View {
+                core: Rc::downgrade(&self.core),
+                _shell: charge,
+            })?;
+            // Only a successfully allocated view consumes the one issuance.
+            self.core.issued.set(true);
+            Ok(view)
         })
-        .query()
-        .map_err(|(status, _)| status)
     }
     /// Host inspection never revives an expired payload or queries a foreign object.
-    fn state(&self) -> Result<RenderViewState, NcStatus> {
-        Ok(match &*self.core.state.try_borrow().map_err(|_| RENDER_E_BUSY)? {
-            State::Recording(_) => RenderViewState::Recording,
-            State::Mutating => return Err(RENDER_E_BUSY),
-            State::Rejected(_) => RenderViewState::Rejected,
-            State::Committed(_) => RenderViewState::Committed,
-            State::Cancelled => RenderViewState::Cancelled,
-            State::Expired => RenderViewState::Expired,
+    fn state(&self) -> ComResult<RenderViewState, NcStatus> {
+        ComResult::from_fn(|| {
+            Ok(match &*self.core.state.try_borrow().map_err(|_| RENDER_E_BUSY)? {
+                State::Recording(_) => RenderViewState::Recording,
+                State::Mutating => return Err(RENDER_E_BUSY),
+                State::Rejected(_) => RenderViewState::Rejected,
+                State::Committed(_) => RenderViewState::Committed,
+                State::Cancelled => RenderViewState::Cancelled,
+                State::Expired => RenderViewState::Expired,
+            })
         })
     }
     /// Removes the committed contribution once; public view methods remain permanently expired.
-    fn take_block(&mut self) -> Result<ComBox<IRenderViewBlockAbi>, NcStatus> {
-        self.core.check()?;
-        let previous = std::mem::replace(&mut *self.core.state.borrow_mut(), State::Expired);
-        match previous {
-            State::Committed(block) => resource::publish(&self.core.domain.device.inner.blocks, BlockObject::into_local_box(BlockObject { block })),
-            other => {
-                *self.core.state.borrow_mut() = other;
-                Err(RENDER_E_STATE)
+    fn take_block(&mut self) -> ComResult<ComBox<IRenderViewBlockAbi>, NcStatus> {
+        ComResult::from_fn(|| {
+            self.core.check()?;
+            let previous = std::mem::replace(&mut *self.core.state.borrow_mut(), State::Expired);
+            match previous {
+                State::Committed(block) => resource::publish(&self.core.domain.device.inner.blocks, BlockObject { block }, |state| {
+                    ComBox::try_new(BlockOwner { _state: state })
+                }),
+                other => {
+                    *self.core.state.borrow_mut() = other;
+                    Err(RENDER_E_STATE)
+                }
             }
-        }
+        })
     }
     /// Legal on any state; releases unmoved payload/capacity outside the state guard.
-    fn expire(&mut self) -> Result<(), NcStatus> {
+    fn expire(&mut self) -> ComResult<(), NcStatus> {
         self.core.expire();
-        Ok(())
+        ComResult::Ok(())
     }
 }
 impl<B: crate::gpu::native::NativeResources> Drop for SessionOwner<B> {
@@ -390,14 +408,14 @@ struct BoundVertex<B: crate::gpu::native::NativeResources> {
     /// Stage-independent vertex stream slot.
     slot: u32,
     /// Checked weak construction proof.
-    object: WeakLocalBox<BufferObject<B>>,
+    object: Binding<RefCell<BufferObject<B>>>,
     /// Byte base for subsequent draw-time versions.
     offset: u64,
 }
 /// One weakly observed index binding with an explicit element interpretation.
 struct BoundIndex<B: crate::gpu::native::NativeResources> {
     /// Checked weak construction proof.
-    object: WeakLocalBox<BufferObject<B>>,
+    object: Binding<RefCell<BufferObject<B>>>,
     /// Unsigned element width.
     format: GpuIndexFormat,
     /// Byte base for subsequent draw-time versions.
@@ -410,9 +428,9 @@ struct BoundTexture<B: crate::gpu::native::NativeResources> {
     /// Stage-local sampled pair slot.
     slot: u32,
     /// Checked weak sampled texture construction proof.
-    texture: WeakLocalBox<BufferObject<B>>,
+    texture: Binding<RefCell<BufferObject<B>>>,
     /// Checked weak sampler construction proof.
-    sampler: WeakLocalBox<SamplerObject<B>>,
+    sampler: Binding<SamplerObject<B>>,
 }
 
 /// Uniform buffer observation does not retain its public owner before a draw.
@@ -422,7 +440,7 @@ struct BoundUniform<B: crate::gpu::native::NativeResources> {
     /// Validated stage-local uniform index.
     slot: u32,
     /// Actual registered buffer; wrappers pass their underlying driver resource.
-    object: WeakLocalBox<BufferObject<B>>,
+    object: Binding<RefCell<BufferObject<B>>>,
     /// Aligned fixed-allocation byte base.
     offset: usize,
     /// Exact reflected shader byte extent.
@@ -434,7 +452,7 @@ struct Recorder<B: crate::gpu::native::NativeResources> {
     /// Checked single viewport/clip stack.
     stack: ViewStack,
     /// Pipeline binding is observed weakly until each draw captures it.
-    pipeline: Option<WeakLocalBox<PipelineObject<B>>>,
+    pipeline: Option<Binding<PipelineObject<B>>>,
     /// At most eight explicitly bound streams.
     vertices: Vec<BoundVertex<B>>,
     /// Optional index stream; non-indexed draws ignore it.
@@ -512,16 +530,16 @@ impl<B: crate::gpu::native::NativeResources> Recorder<B> {
         let pipeline = self.pipeline.as_ref().ok_or(RENDER_E_STATE)?.with(|pipeline| {
             same_domain(&core.domain, &pipeline.domain)?;
             Ok::<_, NcStatus>(pipeline.current.clone())
-        })??;
+        })?;
         let mut index = None;
         let elements = match range {
             DrawRange::Vertices { first, count, .. } => u64::from(first.checked_add(count).filter(|end| *end <= i32::MAX as u32).ok_or(NC_E_OUT_OF_RANGE)?),
             DrawRange::Indices { first, count, .. } => {
                 let bound = self.index.as_ref().ok_or(RENDER_E_STATE)?;
-                let buffer = bound.object.with(|buffer| {
+                let buffer = bound.object.read(|buffer| {
                     same_domain(&core.domain, &buffer.domain)?;
                     buffer.linear().cloned()
-                })??;
+                })?;
                 if buffer.desc.role() != GpuBufferRole::Index {
                     return Err(NC_E_INVALID_ARG);
                 }
@@ -568,10 +586,10 @@ impl<B: crate::gpu::native::NativeResources> Recorder<B> {
         uniforms.try_reserve_exact(pipeline.bindings.len()).map_err(|_| NC_E_OUT_OF_MEMORY)?;
         for layout in &pipeline.vertex_buffers {
             let bound = self.vertices.iter().find(|bound| bound.slot == layout.slot).ok_or(RENDER_E_STATE)?;
-            let buffer = bound.object.with(|buffer| {
+            let buffer = bound.object.read(|buffer| {
                 same_domain(&core.domain, &buffer.domain)?;
                 buffer.linear().cloned()
-            })??;
+            })?;
             if buffer.desc.role() != GpuBufferRole::Vertex || bound.offset % 4 != 0 {
                 return Err(NC_E_INVALID_ARG);
             }
@@ -617,10 +635,10 @@ impl<B: crate::gpu::native::NativeResources> Recorder<B> {
                     if bound.len != byte_len as usize {
                         return Err(NC_E_INVALID_ARG);
                     }
-                    let buffer = bound.object.with(|buffer| {
+                    let buffer = bound.object.read(|buffer| {
                         same_domain(&core.domain, &buffer.domain)?;
                         buffer.linear().cloned()
-                    })??;
+                    })?;
                     uniforms.push(UniformBinding {
                         stage: bound.stage,
                         slot: bound.slot,
@@ -637,14 +655,14 @@ impl<B: crate::gpu::native::NativeResources> Recorder<B> {
                         .iter()
                         .find(|bound| bound.stage == binding.stage && bound.slot == binding.slot)
                         .ok_or(RENDER_E_STATE)?;
-                    let texture = bound.texture.with(|texture| {
+                    let texture = bound.texture.read(|texture| {
                         same_domain(&core.domain, &texture.domain)?;
                         texture.texture().cloned()
-                    })??;
+                    })?;
                     let sampler = bound.sampler.with(|sampler| {
                         same_domain(&core.domain, &sampler.domain)?;
                         Ok::<_, NcStatus>(sampler.current.clone())
-                    })??;
+                    })?;
                     textures.push(SampledBinding {
                         stage: bound.stage,
                         slot: bound.slot,
@@ -674,7 +692,7 @@ impl<B: crate::gpu::native::NativeResources> Recorder<B> {
     }
 }
 
-#[com_object(interfaces(IRenderView), ownership = exclusive)]
+#[com_object(persist = false, interfaces(IRenderView), ownership = exclusive)]
 /// Client facade cannot keep a session, domain, native renderer or command buffer alive.
 /// Its destruction refunds only the shell; the host session owns and judges unfinished work.
 struct View<B: crate::gpu::native::NativeResources> {
@@ -734,81 +752,85 @@ impl<B: crate::gpu::native::NativeResources> View<B> {
 }
 impl<B: crate::gpu::native::NativeResources> IRenderView for View<B> {
     /// Information is meaningful only for this still-live invocation.
-    fn info(&self) -> Result<RenderViewInfo, NcStatus> {
-        let core = self.core.upgrade().ok_or(RENDER_E_EXPIRED)?;
-        core.check()?;
-        match &*core.state.try_borrow().map_err(|_| RENDER_E_BUSY)? {
-            State::Recording(recorder) => Ok(recorder.stack.info()),
-            State::Committed(_) => Ok(RenderViewInfo {
-                root: core.root.local,
-                viewport: Rect {
-                    x: 0,
-                    y: 0,
-                    width: core.root.local.width,
-                    height: core.root.local.height,
-                },
-                clip: Rect {
-                    x: 0,
-                    y: 0,
-                    width: core.root.local.width,
-                    height: core.root.local.height,
-                },
-                bounds: Rect {
-                    x: 0,
-                    y: 0,
-                    width: core.root.local.width,
-                    height: core.root.local.height,
-                },
-            }),
-            State::Rejected(status) => Err(*status),
-            State::Mutating => Err(RENDER_E_BUSY),
-            State::Cancelled => Err(RENDER_E_STATE),
-            State::Expired => Err(RENDER_E_EXPIRED),
-        }
+    fn info(&self) -> ComResult<RenderViewInfo, NcStatus> {
+        ComResult::from_fn(|| {
+            let core = self.core.upgrade().ok_or(RENDER_E_EXPIRED)?;
+            core.check()?;
+            match &*core.state.try_borrow().map_err(|_| RENDER_E_BUSY)? {
+                State::Recording(recorder) => Ok(recorder.stack.info()),
+                State::Committed(_) => Ok(RenderViewInfo {
+                    root: core.root.local,
+                    viewport: Rect {
+                        x: 0,
+                        y: 0,
+                        width: core.root.local.width,
+                        height: core.root.local.height,
+                    },
+                    clip: Rect {
+                        x: 0,
+                        y: 0,
+                        width: core.root.local.width,
+                        height: core.root.local.height,
+                    },
+                    bounds: Rect {
+                        x: 0,
+                        y: 0,
+                        width: core.root.local.width,
+                        height: core.root.local.height,
+                    },
+                }),
+                State::Rejected(status) => Err(*status),
+                State::Mutating => Err(RENDER_E_BUSY),
+                State::Cancelled => Err(RENDER_E_STATE),
+                State::Expired => Err(RENDER_E_EXPIRED),
+            }
+        })
     }
     /// View mapping is constrained independently from clipped visibility.
-    fn push_view(&mut self, local: Rect) -> Result<RenderViewInfo, NcStatus> {
-        self.mutate(|_, recorder| recorder.stack.push_view(local))
+    fn push_view(&mut self, local: Rect) -> ComResult<RenderViewInfo, NcStatus> {
+        self.mutate(|_, recorder| recorder.stack.push_view(local)).into()
     }
     /// Broad/negative-origin clips intersect host authority using checked wide edges.
-    fn push_clip(&mut self, local: Rect) -> Result<(), NcStatus> {
-        self.mutate(|_, recorder| recorder.stack.push_clip(local))
+    fn push_clip(&mut self, local: Rect) -> ComResult<(), NcStatus> {
+        self.mutate(|_, recorder| recorder.stack.push_clip(local)).into()
     }
     /// Root underflow rejects the view before any native operation.
-    fn pop(&mut self) -> Result<(), NcStatus> {
-        self.mutate(|_, recorder| recorder.stack.pop())
+    fn pop(&mut self) -> ComResult<(), NcStatus> {
+        self.mutate(|_, recorder| recorder.stack.pop()).into()
     }
     /// Retains bindings, commands, attachment depth and all attempted-work charges.
-    fn reset(&mut self) -> Result<(), NcStatus> {
+    fn reset(&mut self) -> ComResult<(), NcStatus> {
         self.mutate(|_, recorder| {
             recorder.stack.reset();
             Ok(())
         })
+        .into()
     }
     /// Binding checks liveness/domain now and observes it again at each consuming draw.
-    fn bind_pipeline(&mut self, pipeline: ComRef<'_, IGpuPipelineAbi>) -> Result<(), NcStatus> {
+    fn bind_pipeline(&mut self, pipeline: ComRef<'_, IGpuPipelineAbi>) -> ComResult<(), NcStatus> {
         self.mutate(|core, recorder| {
-            let observer = resource::observe(&core.domain.device.inner.pipelines, pipeline.as_raw().object as usize)?;
-            observer.with(|pipeline| same_domain(&core.domain, &pipeline.domain))??;
+            let observer = resource::observe(&core.domain.device.inner.pipelines, pipeline)?;
+            observer.with(|pipeline| same_domain(&core.domain, &pipeline.domain))?;
             recorder.pipeline = Some(observer);
             Ok(())
         })
+        .into()
     }
     /// Unused bindings do not become retained owners or implicit shader inputs.
-    fn bind_vertex_buffer(&mut self, slot: u32, buffer: ComRef<'_, IGpuBufferAbi>, offset: u64) -> Result<(), NcStatus> {
+    fn bind_vertex_buffer(&mut self, slot: u32, buffer: ComRef<'_, IGpuBufferAbi>, offset: u64) -> ComResult<(), NcStatus> {
         self.mutate(|core, recorder| {
             if slot >= 8 || !offset.is_multiple_of(4) {
                 return Err(NC_E_INVALID_ARG);
             }
-            let object = resource::observe(&core.domain.device.inner.buffers, buffer.as_raw().object as usize)?;
-            object.with(|buffer| {
+            let object = resource::observe(&core.domain.device.inner.buffers, buffer)?;
+            object.read(|buffer| {
                 same_domain(&core.domain, &buffer.domain)?;
                 let current = buffer.linear()?;
                 if current.desc.role() != GpuBufferRole::Vertex || offset > current.bytes.len() as u64 {
                     return Err(NC_E_INVALID_ARG);
                 }
                 Ok(())
-            })??;
+            })?;
             let next = BoundVertex { slot, object, offset };
             if let Some(bound) = recorder.vertices.iter_mut().find(|bound| bound.slot == slot) {
                 *bound = next;
@@ -817,25 +839,27 @@ impl<B: crate::gpu::native::NativeResources> IRenderView for View<B> {
             }
             Ok(())
         })
+        .into()
     }
     /// Native index role and element alignment are fixed before any draw can inspect data.
-    fn bind_index_buffer(&mut self, buffer: ComRef<'_, IGpuBufferAbi>, format: GpuIndexFormat, offset: u64) -> Result<(), NcStatus> {
+    fn bind_index_buffer(&mut self, buffer: ComRef<'_, IGpuBufferAbi>, format: GpuIndexFormat, offset: u64) -> ComResult<(), NcStatus> {
         self.mutate(|core, recorder| {
             if !offset.is_multiple_of(index_size(format)?) {
                 return Err(NC_E_INVALID_ARG);
             }
-            let object = resource::observe(&core.domain.device.inner.buffers, buffer.as_raw().object as usize)?;
-            object.with(|buffer| {
+            let object = resource::observe(&core.domain.device.inner.buffers, buffer)?;
+            object.read(|buffer| {
                 same_domain(&core.domain, &buffer.domain)?;
                 let current = buffer.linear()?;
                 if current.desc.role() != GpuBufferRole::Index || offset > current.bytes.len() as u64 {
                     return Err(NC_E_INVALID_ARG);
                 }
                 Ok(())
-            })??;
+            })?;
             recorder.index = Some(BoundIndex { object, format, offset });
             Ok(())
         })
+        .into()
     }
     /// Sampling observes two distinct same-domain resources without retaining their public owners.
     fn bind_texture(
@@ -844,16 +868,16 @@ impl<B: crate::gpu::native::NativeResources> IRenderView for View<B> {
         slot: u32,
         texture: ComRef<'_, IGpuBufferAbi>,
         sampler: ComRef<'_, IGpuSamplerAbi>,
-    ) -> Result<(), NcStatus> {
+    ) -> ComResult<(), NcStatus> {
         self.mutate(|core, recorder| {
             stage_slot(stage, slot)?;
-            let texture = resource::observe(&core.domain.device.inner.buffers, texture.as_raw().object as usize)?;
-            let sampler = resource::observe(&core.domain.device.inner.samplers, sampler.as_raw().object as usize)?;
-            texture.with(|texture| {
+            let texture = resource::observe(&core.domain.device.inner.buffers, texture)?;
+            let sampler = resource::observe(&core.domain.device.inner.samplers, sampler)?;
+            texture.read(|texture| {
                 same_domain(&core.domain, &texture.domain)?;
                 texture.texture().map(|_| ())
-            })??;
-            sampler.with(|sampler| same_domain(&core.domain, &sampler.domain))??;
+            })?;
+            sampler.with(|sampler| same_domain(&core.domain, &sampler.domain))?;
             let next = BoundTexture { stage, slot, texture, sampler };
             if let Some(bound) = recorder.textures.iter_mut().find(|bound| bound.stage == stage && bound.slot == slot) {
                 *bound = next;
@@ -862,23 +886,31 @@ impl<B: crate::gpu::native::NativeResources> IRenderView for View<B> {
             }
             Ok(())
         })
+        .into()
     }
     /// Weak uniform binding is resolved at each draw; mapped resources cannot be captured.
-    fn bind_uniform_buffer(&mut self, stage: GpuShaderStage, slot: u32, buffer: ComRef<'_, IGpuBufferAbi>, offset: u64, byte_len: u64) -> Result<(), NcStatus> {
+    fn bind_uniform_buffer(
+        &mut self,
+        stage: GpuShaderStage,
+        slot: u32,
+        buffer: ComRef<'_, IGpuBufferAbi>,
+        offset: u64,
+        byte_len: u64,
+    ) -> ComResult<(), NcStatus> {
         self.mutate(|core, recorder| {
             stage_slot(stage, slot)?;
             if byte_len == 0 || byte_len > 16 * 1024 || !offset.is_multiple_of(256) {
                 return Err(NC_E_INVALID_ARG);
             }
-            let object = resource::observe(&core.domain.device.inner.buffers, buffer.as_raw().object as usize)?;
-            object.with(|buffer| {
+            let object = resource::observe(&core.domain.device.inner.buffers, buffer)?;
+            object.read(|buffer| {
                 same_domain(&core.domain, &buffer.domain)?;
                 let current = buffer.linear()?;
                 if current.desc.role() != GpuBufferRole::Uniform || offset.checked_add(byte_len).filter(|end| *end <= current.bytes.len() as u64).is_none() {
                     return Err(NC_E_INVALID_ARG);
                 }
                 Ok(())
-            })??;
+            })?;
             let next = BoundUniform {
                 stage,
                 slot,
@@ -893,9 +925,10 @@ impl<B: crate::gpu::native::NativeResources> IRenderView for View<B> {
             }
             Ok(())
         })
+        .into()
     }
     /// Captures versions at this ordered call, rather than later whole-frame preparation.
-    fn draw(&mut self, vertices: u32, instances: u32, first_vertex: u32) -> Result<(), NcStatus> {
+    fn draw(&mut self, vertices: u32, instances: u32, first_vertex: u32) -> ComResult<(), NcStatus> {
         self.mutate(|core, recorder| {
             recorder.draw(
                 core,
@@ -906,9 +939,10 @@ impl<B: crate::gpu::native::NativeResources> IRenderView for View<B> {
                 },
             )
         })
+        .into()
     }
     /// Validates selected index values against every independently bound attribute stream.
-    fn draw_indexed(&mut self, indices: u32, instances: u32, first_index: u32) -> Result<(), NcStatus> {
+    fn draw_indexed(&mut self, indices: u32, instances: u32, first_index: u32) -> ComResult<(), NcStatus> {
         self.mutate(|core, recorder| {
             recorder.draw(
                 core,
@@ -919,10 +953,11 @@ impl<B: crate::gpu::native::NativeResources> IRenderView for View<B> {
                 },
             )
         })
+        .into()
     }
     /// Checks explicit color-clear permission independently of the pipeline's blend/write masks.
     /// Attempted work remains charged on denial, which rejects the session without appending a command.
-    fn clear_color(&mut self, rgba: u32) -> Result<(), NcStatus> {
+    fn clear_color(&mut self, rgba: u32) -> ComResult<(), NcStatus> {
         self.mutate(|core, recorder| {
             core.check()?.charge(&core.domain.account, 3)?;
             if !core.domain.permissions.clear_color {
@@ -939,11 +974,12 @@ impl<B: crate::gpu::native::NativeResources> IRenderView for View<B> {
             });
             Ok(())
         })
+        .into()
     }
     /// Explicit normalized values are preserved; only automatic initialization is constant one.
     /// Clear permission is separate from depth testing/writing. Denial rejects the session, while
     /// allowed calls still validate finite `[0, 1]` values and remain within the effective view clip.
-    fn clear_depth(&mut self, depth: f32) -> Result<(), NcStatus> {
+    fn clear_depth(&mut self, depth: f32) -> ComResult<(), NcStatus> {
         self.mutate(|core, recorder| {
             core.check()?.charge(&core.domain.account, 3)?;
             if !core.domain.permissions.clear_depth {
@@ -963,9 +999,10 @@ impl<B: crate::gpu::native::NativeResources> IRenderView for View<B> {
             });
             Ok(())
         })
+        .into()
     }
     /// Sealing does not submit, present, rebind attachments or change the host's reserved submission order.
-    fn finish(&mut self) -> Result<(), NcStatus> {
+    fn finish(&mut self) -> ComResult<(), NcStatus> {
         self.mutate(|_, recorder| {
             if recorder.stack.depth() != 1 {
                 return Err(RENDER_E_STATE);
@@ -973,13 +1010,14 @@ impl<B: crate::gpu::native::NativeResources> IRenderView for View<B> {
             recorder.sealed = true;
             Ok(())
         })
+        .into()
     }
     /// Cancels healthy pending work; an earlier rejection or commit is preserved.
-    fn cancel(&mut self) -> Result<(), NcStatus> {
+    fn cancel(&mut self) -> ComResult<(), NcStatus> {
         if let Some(core) = self.core.upgrade() {
             core.cancel();
         }
-        Ok(())
+        ComResult::Ok(())
     }
 }
 /// Exact admitted unsigned element width; unknown open enum values never reach a driver.

@@ -10,18 +10,16 @@ fn failed_opening_retains_bounded_owned_diagnostics_through_real_com() {
         storage.push_str(&"é".repeat(MAX_AUDIO_ERROR_BYTES));
         let error = AudioError::new(AUDIO_E_BACKEND, storage);
         assert!(error.message.capacity() <= MAX_AUDIO_ERROR_BYTES);
-        let mut request: ComBox<IAudioOpenRequestAbi> = OpenRequest::into_local_box(OpenRequest { state: RequestState::Failed(error) })
-            .into_interface()
-            .unwrap_or_else(|(status, _)| panic!("request interface: {status}"));
-        assert_eq!(request.poll().unwrap(), AudioOpenState::Failed(AUDIO_E_BACKEND.code()));
-        let text = request.message().unwrap();
-        assert_eq!(request.take_playback().err(), Some(AUDIO_E_BACKEND));
-        assert_eq!(request.take_capture().err(), Some(AUDIO_E_BACKEND));
-        assert_eq!(request.poll().unwrap(), AudioOpenState::Failed(AUDIO_E_BACKEND.code()));
+        let mut request: ComBox<IAudioOpenRequestAbi> = ComBox::new(OpenRequest { state: RequestState::Failed(error) });
+        assert_eq!(request.poll().into_result().unwrap(), AudioOpenState::Failed(AUDIO_E_BACKEND.code()));
+        let text = request.message().into_result().unwrap();
+        assert_eq!(request.take_playback().into_result().err(), Some(AUDIO_E_BACKEND));
+        assert_eq!(request.take_capture().into_result().err(), Some(AUDIO_E_BACKEND));
+        assert_eq!(request.poll().into_result().unwrap(), AudioOpenState::Failed(AUDIO_E_BACKEND.code()));
         if cancel {
-            request.cancel().unwrap();
-            assert_eq!(request.poll().unwrap(), AudioOpenState::Cancelled);
-            assert_eq!(request.message().unwrap().to_string_bounded(MAX_AUDIO_ERROR_BYTES).unwrap(), "");
+            request.cancel().into_result().unwrap();
+            assert_eq!(request.poll().into_result().unwrap(), AudioOpenState::Cancelled);
+            assert_eq!(request.message().into_result().unwrap().to_string_bounded(MAX_AUDIO_ERROR_BYTES).unwrap(), "");
         }
         drop(request);
         let retained = text.to_string_bounded(MAX_AUDIO_ERROR_BYTES).unwrap();

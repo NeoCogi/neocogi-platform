@@ -5,6 +5,7 @@
 //! registry borrows authenticate public target identities. Neither borrow spans
 //! foreign calls; execution mutates owned state through ordinary mutable references.
 
+use neocogi_com_sdk::ComResult;
 use super::*;
 use super::resources::{publish_texture, retain_texture};
 
@@ -13,10 +14,10 @@ struct SurfaceState {
     /// Requested drawable size; zero dimensions suspend rendering.
     size: Size,
     /// Last published immutable frame, retained through failed frames and resize.
-    completed: Option<ComPtr<ITextureAbi>>,
+    completed: Option<ComArc<ITextureAbi>>,
 }
 
-#[com_object(interfaces(IRenderSurface, IRenderer))]
+#[com_object(persist = false, interfaces(IRenderSurface, IRenderer))]
 /// One independently submitted image target; completed images are immutable snapshots.
 struct ImageSurface {
     /// Shared typed device keeps the native context alive through final texture retirement.
@@ -88,7 +89,7 @@ impl Drop for SurfaceRecord {
     }
 }
 
-#[com_object(interfaces(IRenderSurface))]
+#[com_object(persist = false, interfaces(IRenderSurface))]
 /// View of the window framebuffer. Recording joins the enclosing frame; no renderer/presenter is exposed.
 /// It owns no pixels, size setting or completed-image slot. Independent groups retain the same target
 /// metadata, while only the outer window renderer may acquire, clear and present the whole frame.
@@ -98,33 +99,33 @@ struct FramebufferSurface {
 }
 impl IRenderSurface for FramebufferSurface {
     /// Returns the construction-selected kind without consulting caller metadata.
-    fn kind(&self) -> Result<RenderSurfaceKind, NcStatus> {
-        Ok(RenderSurfaceKind::Framebuffer)
+    fn kind(&self) -> ComResult<RenderSurfaceKind, NcStatus> {
+        ComResult::Ok(RenderSurfaceKind::Framebuffer)
     }
     /// Observes current physical pixels; the view owns no independently resizable attachment.
-    fn size(&self) -> Result<Size, NcStatus> {
-        self.record.device.drawable_size_status()
+    fn size(&self) -> ComResult<Size, NcStatus> {
+        self.record.device.drawable_size_status().into()
     }
     /// Only the owning window may resize the framebuffer.
-    fn resize(&self, _: Size) -> Result<(), NcStatus> {
-        Err(NC_E_INVALID_ARG)
+    fn resize(&self, _: Size) -> ComResult<(), NcStatus> {
+        ComResult::Err(NC_E_INVALID_ARG)
     }
     /// A framebuffer view publishes no immutable output; only image surfaces do.
-    fn completed_image(&self) -> Result<ComPtr<ITextureAbi>, NcStatus> {
-        Err(neocogi_com_sdk::NC_E_NOT_FOUND)
+    fn completed_image(&self) -> ComResult<ComArc<ITextureAbi>, NcStatus> {
+        ComResult::Err(neocogi_com_sdk::NC_E_NOT_FOUND)
     }
 }
 impl IRenderDriverBound for FramebufferSurface {
     /// Shares device identity without granting access to its window or renderer.
-    fn driver_identity(&self) -> Result<ComPtr<IRenderDriverIdentityAbi>, NcStatus> {
-        Ok(self.record.device.logical.driver_identity())
+    fn driver_identity(&self) -> ComResult<ComArc<IRenderDriverIdentityAbi>, NcStatus> {
+        ComResult::Ok(self.record.device.logical.driver_identity())
     }
 }
 
 /// Publishes either concrete capability after all descriptor validation and registry reservation.
 /// Only images carry extents; they may suspend but must remain bounded.
 /// The local canonical identity is registered before return and never inferred from public metadata.
-pub(super) fn create(device: &Rc<Device>, desc: RenderSurfaceDesc) -> Result<ComPtr<IRenderSurfaceAbi>, NcStatus> {
+pub(super) fn create(device: &Rc<Device>, desc: RenderSurfaceDesc) -> Result<ComArc<IRenderSurfaceAbi>, NcStatus> {
     let kind = match desc {
         RenderSurfaceDesc::Framebuffer => RenderSurfaceKind::Framebuffer,
         RenderSurfaceDesc::Image(size) => {
@@ -140,15 +141,14 @@ pub(super) fn create(device: &Rc<Device>, desc: RenderSurfaceDesc) -> Result<Com
         target,
         key: Cell::new(0),
     });
-    let surface: ComPtr<IRenderSurfaceAbi> = match desc {
-        RenderSurfaceDesc::Framebuffer => FramebufferSurface::from_value(FramebufferSurface { record: record.clone() }).query()?,
-        RenderSurfaceDesc::Image(size) => ImageSurface::from_value(ImageSurface {
+    let surface: ComArc<IRenderSurfaceAbi> = match desc {
+        RenderSurfaceDesc::Framebuffer => ComArc::try_new(FramebufferSurface { record: record.clone() })?,
+        RenderSurfaceDesc::Image(size) => ComArc::try_new(ImageSurface {
             record: record.clone(),
             state: RefCell::new(Some(SurfaceState { size, completed: None })),
-        })
-        .query()?,
+        })?,
     };
-    let key = identity(&surface)?;
+    let key = identity(&surface);
     record.key.set(key);
     device.surfaces.borrow_mut().insert(key, Rc::downgrade(&record));
     Ok(surface)
@@ -156,23 +156,23 @@ pub(super) fn create(device: &Rc<Device>, desc: RenderSurfaceDesc) -> Result<Com
 
 impl IRenderSurfaceFactory for WindowObject {
     /// Publishes target metadata on this window's device, without acquiring a frame.
-    fn create_surface(&self, desc: RenderSurfaceDesc) -> Result<ComPtr<IRenderSurfaceAbi>, NcStatus> {
-        create(&self.device, desc)
+    fn create_surface(&self, desc: RenderSurfaceDesc) -> ComResult<ComArc<IRenderSurfaceAbi>, NcStatus> {
+        create(&self.device, desc).into()
     }
 }
 impl IRenderSurfaceFactory for GraphicsHost {
     /// Trusted graphics assembly can select targets without receiving OS/window interfaces.
-    fn create_surface(&self, desc: RenderSurfaceDesc) -> Result<ComPtr<IRenderSurfaceAbi>, NcStatus> {
-        create(&self.device, desc)
+    fn create_surface(&self, desc: RenderSurfaceDesc) -> ComResult<ComArc<IRenderSurfaceAbi>, NcStatus> {
+        create(&self.device, desc).into()
     }
 }
 
 impl Device {
     /// Authenticates canonical surface identity, without calling its kind/size/driver metadata methods.
-    /// The caller holds device access across this owned parameter's foreign QI and final Release.
+    /// The receiver borrow keeps the allocation live throughout registration lookup.
     /// A foreign or expired registration returns `RENDER_E_OWNER`, even if public metadata would match.
-    pub(super) fn surface(&self, surface: ComPtr<IRenderSurfaceAbi>) -> Result<Rc<SurfaceRecord>, NcStatus> {
-        let key = identity(&surface)?;
+    pub(super) fn surface(&self, surface: ComRef<'_, IRenderSurfaceAbi>) -> Result<Rc<SurfaceRecord>, NcStatus> {
+        let key = surface.as_raw().object as usize;
         let record = self.surfaces.try_borrow().map_err(|_| RENDER_E_BUSY)?.get(&key).and_then(Weak::upgrade);
         record.ok_or(RENDER_E_OWNER)
     }
@@ -180,38 +180,42 @@ impl Device {
 
 impl IRenderSurface for ImageSurface {
     /// Image target identity is immutable, even while dimensions and completed output change.
-    fn kind(&self) -> Result<RenderSurfaceKind, NcStatus> {
-        Ok(RenderSurfaceKind::Image)
+    fn kind(&self) -> ComResult<RenderSurfaceKind, NcStatus> {
+        ComResult::Ok(RenderSurfaceKind::Image)
     }
     /// Reads committed geometry without exposing pending session state.
-    fn size(&self) -> Result<Size, NcStatus> {
-        Ok(self.state.try_borrow().map_err(|_| RENDER_E_BUSY)?.as_ref().ok_or(RENDER_E_BUSY)?.size)
+    fn size(&self) -> ComResult<Size, NcStatus> {
+        ComResult::from_fn(|| Ok(self.state.try_borrow().map_err(|_| RENDER_E_BUSY)?.as_ref().ok_or(RENDER_E_BUSY)?.size))
     }
 
     /// Changes future frame geometry while retaining every completed image unchanged.
-    fn resize(&self, size: Size) -> Result<(), NcStatus> {
-        validate_size(size)?;
-        let _device = self.record.device.access()?;
-        self.access()?.state().size = size;
-        Ok(())
+    fn resize(&self, size: Size) -> ComResult<(), NcStatus> {
+        ComResult::from_fn(|| {
+            validate_size(size)?;
+            let _device = self.record.device.access()?;
+            self.access()?.state().size = size;
+            Ok(())
+        })
     }
 
     /// Retains an immutable completed result; initial absence is an explicit status.
-    fn completed_image(&self) -> Result<ComPtr<ITextureAbi>, NcStatus> {
-        self.state
-            .try_borrow()
-            .map_err(|_| RENDER_E_BUSY)?
-            .as_ref()
-            .ok_or(RENDER_E_BUSY)?
-            .completed
-            .clone()
-            .ok_or(neocogi_com_sdk::NC_E_NOT_FOUND)
+    fn completed_image(&self) -> ComResult<ComArc<ITextureAbi>, NcStatus> {
+        ComResult::from_fn(|| {
+            self.state
+                .try_borrow()
+                .map_err(|_| RENDER_E_BUSY)?
+                .as_ref()
+                .ok_or(RENDER_E_BUSY)?
+                .completed
+                .clone()
+                .ok_or(neocogi_com_sdk::NC_E_NOT_FOUND)
+        })
     }
 }
 
 impl IRenderer for ImageSurface {
     /// Validates all commands, renders to fresh private storage, and then publishes atomically.
-    fn render_result(&self, info: RenderInfo, stream: ComRef<'_, IRenderStreamAbi>) -> Result<ComPtr<IRenderOutcomeAbi>, NcStatus> {
+    fn render_result(&self, info: RenderInfo, stream: ComRef<'_, IRenderStreamAbi>) -> ComResult<ComArc<IRenderOutcomeAbi>, NcStatus> {
         let result = (|| -> Result<(), RenderError> {
             let mut session = self.access()?;
             let session = session.state();
@@ -228,13 +232,13 @@ impl IRenderer for ImageSurface {
             session.completed = Some(publish_texture(retain_texture(&self.record.device, image)));
             Ok(())
         })();
-        Ok(self.record.device.complete(result, "render image"))
+        ComResult::Ok(self.record.device.complete(result, "render image"))
     }
 }
 
 impl IRenderDriverBound for ImageSurface {
     /// Authenticates imports and groups against the same physical device as the output.
-    fn driver_identity(&self) -> Result<ComPtr<IRenderDriverIdentityAbi>, NcStatus> {
-        Ok(self.record.device.logical.driver_identity())
+    fn driver_identity(&self) -> ComResult<ComArc<IRenderDriverIdentityAbi>, NcStatus> {
+        ComResult::Ok(self.record.device.logical.driver_identity())
     }
 }

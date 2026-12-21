@@ -1,6 +1,6 @@
 //! Complete generic-frame validation before native target acquisition.
 use neocogi_platform::render::abi::*;
-use neocogi_com_sdk::{ComRef, NcStatus, WeakComBox, NC_E_INVALID_ARG, NC_E_OUT_OF_MEMORY};
+use neocogi_com_sdk::{ComRef, NcStatus, NC_E_INVALID_ARG, NC_E_OUT_OF_MEMORY};
 use neocogi_platform::gpu::{record::Block, native::NativeResources, target::SubmissionTarget};
 use std::rc::Rc;
 
@@ -9,7 +9,7 @@ pub trait Resources {
     /// Concrete binary-local resource family authenticated by this provider.
     type Backend: NativeResources;
     /// Resolve one weak exclusive observer to immutable data, retaining its domain admission gate.
-    fn view(&self, view: WeakComBox<IRenderViewBlockAbi>) -> Result<Rc<Block<Self::Backend>>, NcStatus>;
+    fn view(&self, view: ComRef<'_, IRenderViewBlockAbi>) -> Result<Rc<Block<Self::Backend>>, NcStatus>;
 }
 
 /// Reusable ordered block storage. Foreign callbacks finish before any native frame is acquired.
@@ -83,7 +83,7 @@ impl<B: NativeResources> PreparedFrame<B> {
             height: info.size.height,
         };
         for index in 0..info.block_count {
-            let block = resources.view(stream.view(info.invocation, index)?)?;
+            let block = resources.view(stream.view(info.invocation, index).into_result()?)?;
             if !neocogi_platform::gpu::scope::contains(bounds, block.root().target) {
                 return Err(NC_E_INVALID_ARG);
             }

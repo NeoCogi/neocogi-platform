@@ -17,9 +17,9 @@ fn main() {
         let mut supported = 0;
         for target in [ShaderTarget::Wgsl, ShaderTarget::GlslEs300, ShaderTarget::SpirV] {
             let compiler = match factory.create(target) {
-                Ok(compiler) => compiler,
-                Err(status) if status == neocogi_example_plugins::sdk::render::shader::SHADER_E_TARGET_UNAVAILABLE => continue,
-                Err(status) => panic!("compiler creation failed: {status}"),
+                neocogi_com_sdk::ComResult::Ok(compiler) => compiler,
+                neocogi_com_sdk::ComResult::Err(status) if status == neocogi_example_plugins::sdk::render::shader::SHADER_E_TARGET_UNAVAILABLE => continue,
+                neocogi_com_sdk::ComResult::Err(status) => panic!("compiler creation failed: {status}"),
             };
             let report = compiler
                 .compile(
@@ -34,7 +34,7 @@ fn main() {
                     neocogi_com_sdk::NcCopyFromBufferOffset::new(0, b"vs"),
                 )
                 .unwrap();
-            assert_eq!(report.target().unwrap(), target);
+            assert_eq!(report.target().into_result().unwrap(), target);
             supported += 1;
         }
         assert!(supported >= 1);
@@ -42,30 +42,30 @@ fn main() {
     if launch.arguments == ["--audio"] {
         use neocogi_example_plugins::sdk::audio::{AudioConfig, AudioDirection, AudioOpenState};
         use neocogi_com_sdk::{NcCopyFromBufferOffset, NcOutputBuffer};
-        let capabilities = platform.audio_capabilities().unwrap();
+        let capabilities = platform.audio_capabilities().into_result().unwrap();
         let config = AudioConfig {
             capacity_frames: 128,
             ..AudioConfig::stereo()
         };
         assert!(capabilities.supports_config(config).unwrap());
-        let mut request = platform.open_audio(AudioDirection::Playback, config).unwrap();
-        assert_eq!(request.poll().unwrap(), AudioOpenState::Ready);
-        let mut playback = request.take_playback().unwrap();
+        let mut request = platform.open_audio(AudioDirection::Playback, config).into_result().unwrap();
+        assert_eq!(request.poll().into_result().unwrap(), AudioOpenState::Ready);
+        let mut playback = request.take_playback().into_result().unwrap();
         drop(request);
-        playback.write(NcCopyFromBufferOffset::new(0, &[0; 16])).unwrap();
-        assert_eq!(playback.info().unwrap().queued_frames(), 2);
-        playback.start().unwrap();
-        playback.pause().unwrap();
-        playback.close().unwrap();
-        let mut request = platform.open_audio(AudioDirection::Capture, config).unwrap();
-        let mut capture = request.take_capture().unwrap();
+        playback.write(NcCopyFromBufferOffset::new(0, &[0; 16])).into_result().unwrap();
+        assert_eq!(playback.info().into_result().unwrap().queued_frames(), 2);
+        playback.start().into_result().unwrap();
+        playback.pause().into_result().unwrap();
+        playback.close().into_result().unwrap();
+        let mut request = platform.open_audio(AudioDirection::Capture, config).into_result().unwrap();
+        let mut capture = request.take_capture().into_result().unwrap();
         drop(request);
         drop(platform);
         let mut output = NcOutputBuffer::<u8>::new();
-        assert_eq!(capture.read(output.output(0, 16)).unwrap(), 0);
-        capture.start().unwrap();
-        capture.pause().unwrap();
-        capture.close().unwrap();
+        assert_eq!(capture.read(output.output(0, 16)).into_result().unwrap(), 0);
+        capture.start().into_result().unwrap();
+        capture.pause().into_result().unwrap();
+        capture.close().into_result().unwrap();
         println!("Dynamic audio playback and capture acquired without a window or external plugin.");
     }
     let runtime = neocogi_com_host::initialize_runtime();

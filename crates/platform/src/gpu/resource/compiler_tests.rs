@@ -2,12 +2,13 @@
 //! than the unrelated counted GPU input-source protocol.
 use super::*;
 /// Binary transfer probes use a SPIR-V backend family without adding a native GPU.
-fn new_device(compiler: ComPtr<ShaderCompilerAbi>) -> GpuDevice {
+fn new_device(compiler: ComArc<ShaderCompilerAbi>) -> GpuDevice {
     crate::gpu::testing::device_with_target(compiler, ShaderTarget::SpirV)
 }
 type GpuDevice = crate::gpu::GpuDevice<crate::gpu::testing::Backend>;
 use neocogi_platform::render::abi::*;
-use neocogi_com_sdk::{INcStringAbi, INcBytesAbi, NcBytes};
+use neocogi_com_sdk::{ComResult, INcStringAbi, INcBytesAbi, NcBytes, ComObject, NcObjectUnknownVTable, IUnknownVTable, __ComSharedInner};
+use std::{ffi::c_void, ptr::NonNull};
 /// Valid source with a small deterministic artifact.
 const SOURCE: &str = "(module\n(vertex vs () (returns vec4 (builtin position)) (return (vec4 0.0 0.0 0.0 1.0)))\n)";
 
@@ -17,7 +18,7 @@ use neocogi_platform::render::shader::testing as admission;
 #[test]
 fn foreign_fixed_format_is_rejected_without_publishing_or_leaking_quota() {
     use crate::render::compiler::CompilerObject;
-    let compiler = CompilerObject::from_value(CompilerObject::new(ShaderTarget::Wgsl).unwrap()).query().unwrap();
+    let compiler = ComArc::new(CompilerObject::new(ShaderTarget::Wgsl).unwrap());
     let gpu = new_device(compiler);
     let controller = gpu
         .create_group(
@@ -26,7 +27,7 @@ fn foreign_fixed_format_is_rejected_without_publishing_or_leaking_quota() {
             Default::default(),
         )
         .unwrap();
-    let factory = controller.resources().unwrap();
+    let factory = controller.resources().into_result().unwrap();
     let source = crate::render::source::Bytes::source(SOURCE.as_bytes().to_vec());
     for _ in 0..2 {
         let error = factory
@@ -38,7 +39,10 @@ fn foreign_fixed_format_is_rejected_without_publishing_or_leaking_quota() {
     }
     // Rejection restores the operation gate and all input/provider reservations.
     let bytes = crate::render::source::Bytes::source(vec![0; 4]);
-    let buffer = factory.create_static_buffer(GpuBufferDesc::Vertex { byte_len: 4 }, bytes.as_com_ref()).unwrap();
+    let buffer = factory
+        .create_static_buffer(GpuBufferDesc::Vertex { byte_len: 4 }, bytes.as_com_ref())
+        .into_result()
+        .unwrap();
     drop(buffer);
     assert_eq!(gpu.live_bytes(factory.as_com_ref()).unwrap(), 0);
 }
@@ -59,7 +63,7 @@ fn device_owned_compilers_follow_their_immutable_backend_format() {
                 Default::default(),
             )
             .unwrap();
-        let factory = controller.resources().unwrap();
+        let factory = controller.resources().into_result().unwrap();
         let source = crate::render::source::Bytes::source(SOURCE.as_bytes().to_vec());
         let shader = factory
             .create_shader(GpuShaderStage::Vertex, source.as_com_ref(), NcCopyFromBufferOffset::new(0, b"vs"))
@@ -75,11 +79,7 @@ fn device_owned_compilers_follow_their_immutable_backend_format() {
 /// A rejected module publishes no GPU resource and leaves quota and operation admission usable.
 #[test]
 fn inactive_profile_violations_reject_through_the_resource_factory() {
-    let compiler = neocogi_platform::render::compiler::CompilerObject::from_value(
-        neocogi_platform::render::compiler::CompilerObject::new(neocogi_platform::render::shader::ShaderTarget::SpirV).unwrap(),
-    )
-    .query()
-    .unwrap();
+    let compiler = ComArc::new(neocogi_platform::render::compiler::CompilerObject::new(neocogi_platform::render::shader::ShaderTarget::SpirV).unwrap());
     let gpu = new_device(compiler);
     let controller = gpu
         .create_group(
@@ -88,7 +88,7 @@ fn inactive_profile_violations_reject_through_the_resource_factory() {
             neocogi_platform::render::abi::RenderGroupPermissions::default(),
         )
         .unwrap();
-    let factory = controller.resources().unwrap();
+    let factory = controller.resources().into_result().unwrap();
     for case in admission::cases() {
         let source = crate::gpu::source::Bytes::source(case.source.into_bytes());
         for (stage, entry) in [(GpuShaderStage::Vertex, "selected"), (case.stage, "outside")] {
@@ -163,7 +163,7 @@ struct Probe {
     /// Chosen fault, immutable for a test.
     fault: Fault,
     /// Real COM factory reached through a weak capability, avoiding a strong cycle.
-    factory: RefCell<Option<neocogi_com_sdk::WeakComPtr<IRenderResourcesAbi>>>,
+    factory: RefCell<Option<neocogi_com_sdk::ComWeak<IRenderResourcesAbi>>>,
     /// Every provider/report boundary sees Busy.
     calls: Cell<u32>,
     /// Live charge at report destruction.
@@ -177,7 +177,10 @@ impl Probe {
             if let Some(factory) = self.factory.borrow().as_ref().and_then(|weak| weak.upgrade().unwrap()) {
                 let bytes = crate::gpu::source::Bytes::source(vec![0; 4]);
                 assert_eq!(
-                    factory.create_static_buffer(GpuBufferDesc::Vertex { byte_len: 4 }, bytes.as_com_ref()).err(),
+                    factory
+                        .create_static_buffer(GpuBufferDesc::Vertex { byte_len: 4 }, bytes.as_com_ref())
+                        .into_result()
+                        .err(),
                     Some(RENDER_E_BUSY)
                 );
             }
@@ -186,10 +189,10 @@ impl Probe {
     }
 }
 /// Proxy compiler still invokes the real validator/emitter through COM.
-#[com_object(interfaces(neocogi_platform::render::abi::ShaderCompiler))]
+#[com_object(persist = false, interfaces(neocogi_platform::render::abi::ShaderCompiler))]
 struct CompilerProxy {
     /// Real compiler fixed to the backend format.
-    inner: ComPtr<ShaderCompilerAbi>,
+    inner: ComArc<ShaderCompilerAbi>,
     /// Shared observations only.
     probe: Rc<Probe>,
 }
@@ -199,17 +202,19 @@ impl ShaderCompiler for CompilerProxy {
         request: ShaderCompileRequest,
         source: NcCopyFromBufferOffset<'_, u8>,
         entry: NcCopyFromBufferOffset<'_, u8>,
-    ) -> Result<ComPtr<IShaderCompilationAbi>, NcStatus> {
-        self.probe.call();
-        let inner = self.inner.compile_result(request, source, entry)?;
-        ReportProxy::from_value(ReportProxy { inner, probe: self.probe.clone() }).query()
+    ) -> ComResult<ComArc<IShaderCompilationAbi>, NcStatus> {
+        ComResult::from_fn(|| {
+            self.probe.call();
+            let inner = self.inner.compile_result(request, source, entry).into_result()?;
+            ComArc::try_new(ReportProxy { inner, probe: self.probe.clone() })
+        })
     }
 }
 /// Complete report forwarding keeps each fault isolated to an observable valid ABI call.
-#[com_object(interfaces(neocogi_platform::render::abi::IShaderCompilation))]
+#[com_object(persist = false, interfaces(neocogi_platform::render::abi::IShaderCompilation))]
 struct ReportProxy {
     /// Real immutable report.
-    inner: ComPtr<IShaderCompilationAbi>,
+    inner: ComArc<IShaderCompilationAbi>,
     /// Weak reentry target and chosen intervention.
     probe: Rc<Probe>,
 }
@@ -225,87 +230,91 @@ impl Drop for ReportProxy {
     }
 }
 impl IShaderCompilation for ReportProxy {
-    fn status(&self) -> Result<i32, NcStatus> {
+    fn status(&self) -> ComResult<i32, NcStatus> {
         self.probe.call();
         self.inner.status()
     }
-    fn diagnostic(&self) -> Result<ComPtr<INcStringAbi>, NcStatus> {
+    fn diagnostic(&self) -> ComResult<ComArc<INcStringAbi>, NcStatus> {
         match self.probe.fault {
-            Fault::Diagnostic => Err(RENDER_E_BUSY),
-            Fault::LongDiagnostic => Ok(neocogi_com_sdk::NcString::from_utf8_str(&"x".repeat(4097))),
+            Fault::Diagnostic => ComResult::Err(RENDER_E_BUSY),
+            Fault::LongDiagnostic => ComResult::Ok(neocogi_com_sdk::NcString::from_utf8_str(&"x".repeat(4097))),
             _ => self.inner.diagnostic(),
         }
     }
-    fn info(&self) -> Result<ShaderInfo, NcStatus> {
-        self.probe.call();
-        let mut v = self.inner.info()?;
-        if matches!(self.probe.fault, Fault::CodeCount) {
-            v.code_byte_count += 4;
-        }
-        if matches!(self.probe.fault, Fault::Stage) {
-            v.stage = GpuShaderStage::Fragment;
-        }
-        if matches!(self.probe.fault, Fault::Count) {
-            v.input_count += 1;
-        }
-        Ok(v)
+    fn info(&self) -> ComResult<ShaderInfo, NcStatus> {
+        ComResult::from_fn(|| {
+            self.probe.call();
+            let mut v = self.inner.info().into_result()?;
+            if matches!(self.probe.fault, Fault::CodeCount) {
+                v.code_byte_count += 4;
+            }
+            if matches!(self.probe.fault, Fault::Stage) {
+                v.stage = GpuShaderStage::Fragment;
+            }
+            if matches!(self.probe.fault, Fault::Count) {
+                v.input_count += 1;
+            }
+            Ok(v)
+        })
     }
-    fn entry_point(&self) -> Result<ComPtr<INcStringAbi>, NcStatus> {
+    fn entry_point(&self) -> ComResult<ComArc<INcStringAbi>, NcStatus> {
         self.inner.entry_point()
     }
-    fn target(&self) -> Result<ShaderTarget, NcStatus> {
+    fn target(&self) -> ComResult<ShaderTarget, NcStatus> {
         if matches!(self.probe.fault, Fault::Target) {
-            Ok(ShaderTarget::Wgsl)
+            ComResult::Ok(ShaderTarget::Wgsl)
         } else {
             self.inner.target()
         }
     }
-    fn code(&self) -> Result<ComPtr<INcBytesAbi>, NcStatus> {
-        self.probe.call();
-        if matches!(self.probe.fault, Fault::MissingCode) {
-            return Err(NC_E_INVALID_ARG);
-        }
-        if matches!(self.probe.fault, Fault::CloseGetter)
-            && let Some(domain) = self.probe.domain.borrow().upgrade()
-        {
-            domain.close();
-        }
-        if matches!(self.probe.fault, Fault::Binary) {
-            use neocogi_com_sdk::ComBytesExt;
-            let size = self.inner.code()?.len()?;
-            return Ok(NcBytes::from_vec(vec![0; size as usize]));
-        }
-        let bytes = self.inner.code()?;
-        if matches!(
-            self.probe.fault,
-            Fault::CloseExport | Fault::HugeLength | Fault::ChangingLength | Fault::CopyError
-        ) {
-            Ok(ExportProbe::create(bytes, self.probe.clone()))
-        } else {
-            Ok(bytes)
-        }
+    fn code(&self) -> ComResult<ComArc<INcBytesAbi>, NcStatus> {
+        ComResult::from_fn(|| {
+            self.probe.call();
+            if matches!(self.probe.fault, Fault::MissingCode) {
+                return Err(NC_E_INVALID_ARG);
+            }
+            if matches!(self.probe.fault, Fault::CloseGetter)
+                && let Some(domain) = self.probe.domain.borrow().upgrade()
+            {
+                domain.close();
+            }
+            if matches!(self.probe.fault, Fault::Binary) {
+                use neocogi_com_sdk::ComBytesExt;
+                let size = self.inner.code().into_result()?.len()?;
+                return Ok(NcBytes::from_vec(vec![0; size as usize]));
+            }
+            let bytes = self.inner.code().into_result()?;
+            if matches!(
+                self.probe.fault,
+                Fault::CloseExport | Fault::HugeLength | Fault::ChangingLength | Fault::CopyError
+            ) {
+                Ok(ExportProbe::create(bytes, self.probe.clone()))
+            } else {
+                Ok(bytes)
+            }
+        })
     }
-    fn inputs(&self) -> Result<ComPtr<IShaderLocationsAbi>, NcStatus> {
+    fn inputs(&self) -> ComResult<ComArc<IShaderLocationsAbi>, NcStatus> {
         if matches!(
             self.probe.fault,
             Fault::LocationCount | Fault::LocationEnum | Fault::DuplicateLocation | Fault::LocationDirection
         ) {
-            return LocationsProbe::from_value(LocationsProbe { fault: self.probe.fault }).query();
+            return ComArc::try_new(LocationsProbe { fault: self.probe.fault }).into();
         }
         self.inner.inputs()
     }
-    fn outputs(&self) -> Result<ComPtr<IShaderLocationsAbi>, NcStatus> {
+    fn outputs(&self) -> ComResult<ComArc<IShaderLocationsAbi>, NcStatus> {
         self.inner.outputs()
     }
-    fn uniforms(&self) -> Result<ComPtr<IShaderUniformsAbi>, NcStatus> {
+    fn uniforms(&self) -> ComResult<ComArc<IShaderUniformsAbi>, NcStatus> {
         self.inner.uniforms()
     }
-    fn sampled_textures(&self) -> Result<ComPtr<IShaderSampledTexturesAbi>, NcStatus> {
+    fn sampled_textures(&self) -> ComResult<ComArc<IShaderSampledTexturesAbi>, NcStatus> {
         self.inner.sampled_textures()
     }
 }
 /// Publishes the fixture's weak domain only after construction has finished.
-fn fixture(fault: Fault, limit: u64) -> (GpuDevice, ComBox<IRenderResourceGroupAbi>, ComPtr<IRenderResourcesAbi>, Rc<Probe>) {
+fn fixture(fault: Fault, limit: u64) -> (GpuDevice, ComBox<IRenderResourceGroupAbi>, ComArc<IRenderResourcesAbi>, Rc<Probe>) {
     let probe = Rc::new(Probe {
         domain: RefCell::new(Weak::new()),
         fault,
@@ -313,12 +322,8 @@ fn fixture(fault: Fault, limit: u64) -> (GpuDevice, ComBox<IRenderResourceGroupA
         calls: Cell::new(0),
         release_bytes: Cell::new(0),
     });
-    let inner = neocogi_platform::render::compiler::CompilerObject::from_value(
-        neocogi_platform::render::compiler::CompilerObject::new(neocogi_platform::render::shader::ShaderTarget::SpirV).unwrap(),
-    )
-    .query()
-    .unwrap();
-    let root = CompilerProxy::from_value(CompilerProxy { inner, probe: probe.clone() }).query().unwrap();
+    let inner = ComArc::new(neocogi_platform::render::compiler::CompilerObject::new(neocogi_platform::render::shader::ShaderTarget::SpirV).unwrap());
+    let root = ComArc::new(CompilerProxy { inner, probe: probe.clone() });
     let device = new_device(root);
     let domain = device
         .create_group(
@@ -327,8 +332,8 @@ fn fixture(fault: Fault, limit: u64) -> (GpuDevice, ComBox<IRenderResourceGroupA
             neocogi_platform::render::abi::RenderGroupPermissions::default(),
         )
         .unwrap();
-    let factory = domain.resources().unwrap();
-    *probe.factory.borrow_mut() = Some(factory.downgrade().unwrap());
+    let factory = domain.resources().into_result().unwrap();
+    *probe.factory.borrow_mut() = Some(factory.downgrade());
     *probe.domain.borrow_mut() = device.inner.factories.borrow().get(&(factory.as_raw().object as usize)).unwrap().domain.clone();
     (device, domain, factory, probe)
 }
@@ -436,32 +441,31 @@ fn failed_diagnostic_exports_preserve_compilation_status() {
 /// Raw SDK byte projection with valid initialized storage and observable final Release.
 /// It models a foreign implementation without violating exact-write success semantics.
 struct ExportProbe {
-    /// Single-thread COM strong count; no weak projection is offered.
-    refs: Cell<u32>,
     /// Real independently owned immutable bytes.
-    inner: ComPtr<INcBytesAbi>,
+    inner: ComArc<INcBytesAbi>,
     /// Destructor/reentry observations; contains only weak domain/factory links.
     probe: Rc<Probe>,
     /// Length becomes inconsistent only after an otherwise complete copy.
     copied: Cell<bool>,
 }
+// SAFETY: Both local tables use the SDK shared allocation for this exact
+// payload. Each byte method borrows it through the same live shared header.
+unsafe impl ComObject for ExportProbe {
+    const UNKNOWN_VTABLE: &'static NcObjectUnknownVTable = &NcObjectUnknownVTable::ordinary(concat!(module_path!(), "::ExportProbe"));
+    const VTABLES: &'static [*const IUnknownVTable] = &[Self::UNKNOWN_VTABLE.as_unknown_ptr(), (&raw const EXPORT_TABLE).cast()];
+
+    unsafe fn borrow_abi_ref<'a>(object: NonNull<c_void>) -> Result<&'a Self, NcStatus> {
+        // SAFETY: The matched allocation and live receiver cover the requested borrow.
+        Ok(unsafe { __ComSharedInner::<Self>::borrow_ref(object) })
+    }
+}
+
 impl ExportProbe {
-    /// Pairs a fresh one-reference allocation with its static exact ABI table.
-    fn create(inner: ComPtr<INcBytesAbi>, probe: Rc<Probe>) -> ComPtr<INcBytesAbi> {
-        let object = Box::into_raw(Box::new(Self {
-            refs: Cell::new(1),
-            inner,
-            probe,
-            copied: Cell::new(false),
-        }));
-        // SAFETY: allocation and table agree, are initialized and transfer one owned reference.
-        unsafe {
-            ComPtr::from_raw_owned(neocogi_com_sdk::ComRaw {
-                object: object.cast(),
-                vtable: &EXPORT_TABLE,
-            })
-        }
-        .unwrap()
+    /// The intrinsic byte interface uses a handwritten table. The SDK owns
+    /// allocation, interface selection, weak promotion and final destruction.
+    fn create(inner: ComArc<INcBytesAbi>, probe: Rc<Probe>) -> ComArc<INcBytesAbi> {
+        // SAFETY: EXPORT_TABLE is registered for this exact shared storage.
+        unsafe { __ComSharedInner::into_shared(Self { inner, probe, copied: Cell::new(false) }) }
     }
 }
 impl Drop for ExportProbe {
@@ -477,69 +481,16 @@ impl Drop for ExportProbe {
 }
 /// Exact INcBytes table. All pointers supplied by these tests have matching live storage.
 static EXPORT_TABLE: neocogi_com_sdk::INcBytesVTable = neocogi_com_sdk::INcBytesVTable {
-    unknown: neocogi_com_sdk::IUnknownVTable {
-        interface_id: &INcBytesAbi::INTERFACE_ID,
-        query_interface: export_query,
-        add_ref: export_add,
-        release: export_release,
-        downgrade: None,
-    },
+    unknown: neocogi_com_sdk::IUnknownVTable { interface_id: &INcBytesAbi::INTERFACE_ID },
     len: export_len,
     byte_at: export_at,
     copy_to: export_copy,
 };
-/// Proper IUnknown projection preserves canonical identity and refcount.
-static EXPORT_UNKNOWN: neocogi_com_sdk::IUnknownVTable = neocogi_com_sdk::IUnknownVTable {
-    interface_id: &IUnknown::INTERFACE_ID,
-    query_interface: export_query,
-    add_ref: export_add,
-    release: export_release,
-    downgrade: None,
-};
-/// Query only the two projections this fixture implements.
-/// SAFETY: matching object, readable identity and writable distinct raw output are supplied by COM.
-unsafe extern "C" fn export_query(
-    this: *mut core::ffi::c_void,
-    id: *const neocogi_com_sdk::NcInterfaceId,
-    out: *mut neocogi_com_sdk::ComRaw<IUnknown>,
-) -> NcStatus {
-    unsafe {
-        out.write(neocogi_com_sdk::ComRaw::null());
-        let vtable = if *id == INcBytesAbi::INTERFACE_ID {
-            (&EXPORT_TABLE as *const neocogi_com_sdk::INcBytesVTable).cast()
-        } else if *id == IUnknown::INTERFACE_ID {
-            &EXPORT_UNKNOWN
-        } else {
-            return neocogi_com_sdk::NC_E_NOINTERFACE;
-        };
-        export_add(this);
-        out.write(neocogi_com_sdk::ComRaw { object: this, vtable });
-    }
-    neocogi_com_sdk::NC_OK
-}
-/// SAFETY: paired live allocation remains borrowed for this retain operation.
-unsafe extern "C" fn export_add(this: *mut core::ffi::c_void) -> u32 {
-    let value = unsafe { &*this.cast::<ExportProbe>() };
-    let next = value.refs.get().checked_add(1).unwrap();
-    value.refs.set(next);
-    next
-}
-/// SAFETY: consumes exactly one owned reference; final release reconstructs the original Box.
-unsafe extern "C" fn export_release(this: *mut core::ffi::c_void) -> u32 {
-    let value = unsafe { &*this.cast::<ExportProbe>() };
-    let next = value.refs.get() - 1;
-    value.refs.set(next);
-    if next == 0 {
-        unsafe {
-            drop(Box::from_raw(this.cast::<ExportProbe>()));
-        }
-    }
-    next
-}
 /// SAFETY: caller supplies a matching live object and one writable u64 output.
 unsafe extern "C" fn export_len(this: *mut core::ffi::c_void, out: *mut u64) -> NcStatus {
     use neocogi_com_sdk::ComBytesExt;
-    let value = unsafe { &*this.cast::<ExportProbe>() };
+    // SAFETY: EXPORT_TABLE is paired with a borrowed shared ExportProbe allocation.
+    let value = unsafe { __ComSharedInner::<ExportProbe>::borrow_ref(NonNull::new_unchecked(this)) };
     value.probe.call();
     match value.inner.len() {
         Ok(len) => {
@@ -559,54 +510,60 @@ unsafe extern "C" fn export_len(this: *mut core::ffi::c_void, out: *mut u64) -> 
 }
 /// SAFETY: valid COM output and matched live object are provided; the inner exact ABI validates index.
 unsafe extern "C" fn export_at(this: *mut core::ffi::c_void, index: u64, out: *mut u8) -> NcStatus {
-    let value = unsafe { &*this.cast::<ExportProbe>() };
+    // SAFETY: EXPORT_TABLE is paired with a borrowed shared ExportProbe allocation.
+    let value = unsafe { __ComSharedInner::<ExportProbe>::borrow_ref(NonNull::new_unchecked(this)) };
     let raw = value.inner.as_raw();
+    // SAFETY: The retained byte owner and output satisfy the forwarded byte_at contract.
     unsafe { ((*raw.vtable).byte_at)(raw.object, index, out) }
 }
 /// SAFETY: caller provides a valid nonoverlapping output of len bytes. Successful
 /// forwarding initializes all bytes; an injected error returns before touching output.
 unsafe extern "C" fn export_copy(this: *mut core::ffi::c_void, offset: u64, len: u64, out: *mut u8) -> NcStatus {
-    let value = unsafe { &*this.cast::<ExportProbe>() };
+    // SAFETY: EXPORT_TABLE is paired with a borrowed shared ExportProbe allocation.
+    let value = unsafe { __ComSharedInner::<ExportProbe>::borrow_ref(NonNull::new_unchecked(this)) };
     value.probe.call();
     if matches!(value.probe.fault, Fault::CopyError) {
         return NC_E_INVALID_ARG;
     }
     let raw = value.inner.as_raw();
+    // SAFETY: The caller grants a disjoint destination for the complete forwarded request.
     let status = unsafe { ((*raw.vtable).copy_to)(raw.object, offset, len, out) };
     value.copied.set(true);
     status
 }
 
 /// Malformed metadata remains initialized and ABI-valid, exercising value validation.
-#[com_object(interfaces(neocogi_platform::render::abi::IShaderLocations))]
+#[com_object(persist = false, interfaces(neocogi_platform::render::abi::IShaderLocations))]
 struct LocationsProbe {
     /// Chosen bounded or oversized value case.
     fault: Fault,
 }
 impl IShaderLocations for LocationsProbe {
-    fn len(&self) -> Result<u32, NcStatus> {
-        Ok(match self.fault {
+    fn len(&self) -> ComResult<u32, NcStatus> {
+        ComResult::Ok(match self.fault {
             Fault::LocationCount => 17,
             Fault::DuplicateLocation => 2,
             _ => 1,
         })
     }
-    fn get(&self, index: u32) -> Result<ComPtr<IShaderLocationAbi>, NcStatus> {
-        if index >= self.len()? {
-            return Err(NC_E_OUT_OF_RANGE);
-        }
-        LocationProbe::from_value(LocationProbe { fault: self.fault }).query()
+    fn get(&self, index: u32) -> ComResult<ComArc<IShaderLocationAbi>, NcStatus> {
+        ComResult::from_fn(|| {
+            if index >= self.len().into_result()? {
+                return Err(NC_E_OUT_OF_RANGE);
+            }
+            ComArc::try_new(LocationProbe { fault: self.fault })
+        })
     }
 }
 /// Independent item owns only numeric wire values, including open-enum unknown tags.
-#[com_object(interfaces(neocogi_platform::render::abi::IShaderLocation))]
+#[com_object(persist = false, interfaces(neocogi_platform::render::abi::IShaderLocation))]
 struct LocationProbe {
     /// One finite metadata intervention.
     fault: Fault,
 }
 impl IShaderLocation for LocationProbe {
-    fn info(&self) -> Result<ShaderLocationInfo, NcStatus> {
-        Ok(ShaderLocationInfo {
+    fn info(&self) -> ComResult<ShaderLocationInfo, NcStatus> {
+        ComResult::Ok(ShaderLocationInfo {
             stage: GpuShaderStage::Vertex,
             direction: if matches!(self.fault, Fault::LocationDirection) {
                 ShaderDirection::Output

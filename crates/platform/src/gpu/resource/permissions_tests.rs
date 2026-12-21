@@ -6,13 +6,9 @@ type Device = GpuDevice<testing::Backend>;
 
 /// Each fixture has its own native identity and the actual portable compiler provider.
 fn device() -> Device {
-    testing::device(
-        neocogi_platform::render::compiler::CompilerObject::from_value(
-            neocogi_platform::render::compiler::CompilerObject::new(neocogi_platform::render::shader::ShaderTarget::Wgsl).unwrap(),
-        )
-        .query()
-        .unwrap(),
-    )
+    testing::device(ComArc::new(
+        neocogi_platform::render::compiler::CompilerObject::new(neocogi_platform::render::shader::ShaderTarget::Wgsl).unwrap(),
+    ))
 }
 
 /// Bounded full view, expressed in the same coordinates for the test's input and output.
@@ -26,9 +22,9 @@ fn group(
     device: &Device,
     target: Rc<SurfaceTarget<testing::Backend>>,
     permissions: RenderGroupPermissions,
-) -> (ComBox<IRenderResourceGroupAbi>, ComPtr<IRenderResourcesAbi>) {
+) -> (ComBox<IRenderResourceGroupAbi>, ComArc<IRenderResourcesAbi>) {
     let owner = device.create_group(RenderGroupLimits::default(), target, permissions).unwrap();
-    let resources = owner.resources().unwrap();
+    let resources = owner.resources().into_result().unwrap();
     (owner, resources)
 }
 
@@ -49,22 +45,22 @@ fn clear_permissions_are_independent_and_enforced_through_recording_calls() {
                 },
             );
             for test_depth in [false, true] {
-                let mut frame = device.broker().begin_frame().unwrap();
-                let mut session = frame.begin_view(root(), resources.as_com_ref()).unwrap();
-                let mut view = session.view().unwrap();
+                let mut frame = device.broker().begin_frame().into_result().unwrap();
+                let mut session = frame.begin_view(root(), resources.as_com_ref()).into_result().unwrap();
+                let mut view = session.view().into_result().unwrap();
                 let result = if test_depth { view.clear_depth(0.5) } else { view.clear_color(0xff123456) };
                 let allowed = if test_depth { depth } else { color };
-                assert_eq!(result, if allowed { Ok(()) } else { Err(RENDER_E_PERMISSION) });
+                assert_eq!(result.into_result(), if allowed { Ok(()) } else { Err(RENDER_E_PERMISSION) });
                 if allowed {
-                    view.finish().unwrap();
-                    let owner = session.take_block().unwrap();
+                    view.finish().into_result().unwrap();
+                    let owner = session.take_block().into_result().unwrap();
                     let block = device.block_snapshot(owner.as_com_ref()).unwrap();
                     assert_eq!(block.commands.len(), 1, "no implicit role-based clear is inserted");
-                    frame.finish().unwrap();
+                    frame.finish().into_result().unwrap();
                 } else {
-                    assert_eq!(session.state().unwrap(), RenderViewState::Rejected);
-                    session.expire().unwrap();
-                    frame.finish().unwrap();
+                    assert_eq!(session.state().into_result().unwrap(), RenderViewState::Rejected);
+                    session.expire().into_result().unwrap();
+                    frame.finish().into_result().unwrap();
                 }
             }
         }
@@ -88,13 +84,13 @@ fn depth_initialization_requires_clear_permission_and_a_depth_attachment() {
     let initialize = RenderGroupPermissions { clear_depth: true, ..initialize };
     assert!(matches!(device.create_group(Default::default(), image, initialize), Err(NC_E_INVALID_ARG)));
     let (_owner, resources) = group(&device, framebuffer, initialize);
-    let mut frame = device.broker().begin_frame().unwrap();
-    let mut session = frame.begin_view(root(), resources.as_com_ref()).unwrap();
-    session.view().unwrap().finish().unwrap();
-    let owner = session.take_block().unwrap();
+    let mut frame = device.broker().begin_frame().into_result().unwrap();
+    let mut session = frame.begin_view(root(), resources.as_com_ref()).into_result().unwrap();
+    session.view().into_result().unwrap().finish().into_result().unwrap();
+    let owner = session.take_block().into_result().unwrap();
     let block = device.block_snapshot(owner.as_com_ref()).unwrap();
     assert!(matches!(block.commands.as_slice(), [Command::ClearDepth { depth: 1.0, clip, .. }] if *clip == root().target));
-    frame.finish().unwrap();
+    frame.finish().into_result().unwrap();
 }
 
 /// Disabling updates still allows initialized creation; a denied update publishes no new version.
@@ -116,23 +112,25 @@ fn uploads_obey_permission_independently_of_creation_and_drawing() {
                 GpuBufferDesc::Vertex { byte_len: 4 },
                 crate::gpu::source::Bytes::source(vec![1, 2, 3, 4]).as_com_ref(),
             )
+            .into_result()
             .unwrap();
         assert_eq!(
             immutable.upload(neocogi_com_sdk::NcCopyFromBufferOffset::new(0, &[0; 4])),
-            Err(RENDER_E_PERMISSION)
+            neocogi_com_sdk::ComResult::Err(RENDER_E_PERMISSION)
         );
-        let linear = resources.create_dynamic_buffer(GpuBufferDesc::Vertex { byte_len: 4 }).unwrap();
-        let texture = resources
+        let mut linear = resources.create_dynamic_buffer(GpuBufferDesc::Vertex { byte_len: 4 }).into_result().unwrap();
+        let mut texture = resources
             .create_dynamic_buffer(GpuBufferDesc::Texture {
                 size: Size { width: 1, height: 1 },
                 format: GpuTextureFormat::Rgba8Unorm,
                 mip_count: 1,
             })
+            .into_result()
             .unwrap();
         let expected = if writable { Ok(()) } else { Err(RENDER_E_PERMISSION) };
-        assert_eq!(crate::gpu::testing::write_buffer(linear.as_com_ref(), 0, &[9; 4]), expected);
+        assert_eq!(crate::gpu::testing::write_buffer(linear.as_com_mut(), 0, &[9; 4]), expected);
         assert_eq!(
-            crate::gpu::testing::write_pixels(texture.as_com_ref(), Rect { x: 0, y: 0, width: 1, height: 1 }, &[9; 4]),
+            crate::gpu::testing::write_pixels(texture.as_com_mut(), Rect { x: 0, y: 0, width: 1, height: 1 }, &[9; 4]),
             expected
         );
         let bytes = device.buffer_snapshot(resources.as_com_ref(), linear.as_com_ref()).unwrap();
@@ -189,9 +187,12 @@ fn pipeline_color_write_depth_write_and_depth_read_permissions_are_separate() {
             .unwrap();
             let pipeline = resources.create_pipeline(description.as_com_ref(), vertex.as_com_ref(), fragment.as_com_ref());
             if requested & !permission == 0 {
-                assert!(pipeline.is_ok(), "permissions={permission}, requested={requested}");
+                assert!(pipeline.into_result().is_ok(), "permissions={permission}, requested={requested}");
             } else {
-                assert!(matches!(pipeline, Err(RENDER_E_PERMISSION)), "permissions={permission}, requested={requested}");
+                assert!(
+                    matches!(pipeline, neocogi_com_sdk::ComResult::Err(RENDER_E_PERMISSION)),
+                    "permissions={permission}, requested={requested}"
+                );
             }
         }
     }
@@ -205,27 +206,23 @@ fn target_identity_group_ownership_and_closure_are_independent() {
     let other_image = device.surface_target(RenderSurfaceKind::Image).unwrap();
     let (mut owner, resources) = group(&device, image.clone(), RenderGroupPermissions::none());
     let (_second, _resources) = group(&device, image.clone(), RenderGroupPermissions::none());
-    let mut frame = device.broker().begin_frame().unwrap();
-    let mut session = frame.begin_view(root(), resources.as_com_ref()).unwrap();
-    session.view().unwrap().finish().unwrap();
-    let owner_block = session.take_block().unwrap();
+    let mut frame = device.broker().begin_frame().into_result().unwrap();
+    let mut session = frame.begin_view(root(), resources.as_com_ref()).into_result().unwrap();
+    session.view().into_result().unwrap().finish().into_result().unwrap();
+    let owner_block = session.take_block().into_result().unwrap();
     let block = device.block_snapshot(owner_block.as_com_ref()).unwrap();
-    frame.finish().unwrap();
+    frame.finish().into_result().unwrap();
     assert_eq!(block.admit_target(&image), Ok(()));
     assert_eq!(block.admit_target(&other_image), Err(RENDER_E_OWNER));
     assert_eq!(block.admit_framebuffer(), Err(RENDER_E_OWNER));
-    let foreign = testing::device(
-        neocogi_platform::render::compiler::CompilerObject::from_value(
-            neocogi_platform::render::compiler::CompilerObject::new(neocogi_platform::render::shader::ShaderTarget::Wgsl).unwrap(),
-        )
-        .query()
-        .unwrap(),
-    );
+    let foreign = testing::device(ComArc::new(
+        neocogi_platform::render::compiler::CompilerObject::new(neocogi_platform::render::shader::ShaderTarget::Wgsl).unwrap(),
+    ));
     assert!(matches!(
         foreign.create_group(Default::default(), image.clone(), RenderGroupPermissions::none()),
         Err(RENDER_E_OWNER)
     ));
-    owner.close().unwrap();
+    owner.close().into_result().unwrap();
     assert_eq!(block.admit_target(&image), Err(neocogi_com_sdk::NC_E_DROPPED));
 }
 
@@ -262,22 +259,23 @@ fn denied_upload_preserves_initialized_storage_and_logical_capacity() {
     let device = device();
     let target = device.surface_target(RenderSurfaceKind::Framebuffer).unwrap();
     let (_owner, resources) = group(&device, target, RenderGroupPermissions::none());
-    let mut linear = resources.create_dynamic_buffer(GpuBufferDesc::Vertex { byte_len: 4 }).unwrap();
+    let mut linear = resources.create_dynamic_buffer(GpuBufferDesc::Vertex { byte_len: 4 }).into_result().unwrap();
     let mut texture = resources
         .create_dynamic_buffer(GpuBufferDesc::Texture {
             size: Size { width: 1, height: 1 },
             format: GpuTextureFormat::Rgba8Unorm,
             mip_count: 1,
         })
+        .into_result()
         .unwrap();
     let before = device.live_bytes(resources.as_com_ref()).unwrap();
     assert_eq!(
         linear.upload(neocogi_com_sdk::NcCopyFromBufferOffset::new(0, &[0; 4])),
-        Err(RENDER_E_PERMISSION)
+        neocogi_com_sdk::ComResult::Err(RENDER_E_PERMISSION)
     );
     assert_eq!(
         texture.upload(neocogi_com_sdk::NcCopyFromBufferOffset::new(0, &[0; 4])),
-        Err(RENDER_E_PERMISSION)
+        neocogi_com_sdk::ComResult::Err(RENDER_E_PERMISSION)
     );
     assert_eq!(device.live_bytes(resources.as_com_ref()).unwrap(), before);
     assert_eq!(

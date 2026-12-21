@@ -162,7 +162,7 @@ fn canonical_signed_derivatives_match_window_and_texture_pixels() {
             },
         )
         .unwrap();
-    let resources = domain.resources().unwrap();
+    let resources = domain.resources().into_result().unwrap();
     for case in derivatives::cases() {
         let owner = derivatives::block(&gpu, &resources, &case.source);
         let snapshot = gpu.block_snapshot(owner.as_com_ref()).unwrap();
@@ -269,7 +269,7 @@ fn ui_draws_clears_and_uploads_survive_application_gl_state() {
             },
         )
         .unwrap();
-    let resources = domain.resources().unwrap();
+    let resources = domain.resources().into_result().unwrap();
     let root = crate::gpu::abi::Rect { x: 1, y: 1, width: 6, height: 6 };
     let block = sampled::block(&gpu, &resources, root, crate::gpu::abi::Size { width: 1, height: 1 }, &[255, 0, 0, 255]);
     foreign.bind();
@@ -348,7 +348,7 @@ fn native_completion_owns_resource_and_command_charges() {
                 neocogi_platform::render::abi::RenderGroupPermissions::default(),
             )
             .unwrap();
-        let resources = controller.resources().unwrap();
+        let resources = controller.resources().into_result().unwrap();
         let source = Bytes::source(
             br#"(module
   (struct Values (shift vec4))
@@ -375,20 +375,24 @@ fn native_completion_owns_resource_and_command_charges() {
         }
         .source()
         .unwrap();
-        let pipeline = resources.create_pipeline(desc.as_com_ref(), vs.as_com_ref(), fs.as_com_ref()).unwrap();
-        let mut recording = device.broker().begin_frame().unwrap();
+        let pipeline = resources
+            .create_pipeline(desc.as_com_ref(), vs.as_com_ref(), fs.as_com_ref())
+            .into_result()
+            .unwrap();
+        let mut recording = device.broker().begin_frame().into_result().unwrap();
         let rect = Rect { x: 1, y: 1, width: 6, height: 6 };
         let mut session = recording
             .begin_view(RenderViewRoot { local: rect, target: rect }, resources.as_com_ref())
+            .into_result()
             .unwrap();
-        let mut view = session.view().unwrap();
-        view.bind_pipeline(pipeline.as_com_ref()).unwrap();
+        let mut view = session.view().into_result().unwrap();
+        view.bind_pipeline(pipeline.as_com_ref()).into_result().unwrap();
         let _uniform = crate::gpu::testing::bind_uniform(resources.as_com_ref(), &mut view, GpuShaderStage::Vertex, 0, &[0; 16]).unwrap();
-        view.draw(3, 1, 0).unwrap();
+        view.draw(3, 1, 0).into_result().unwrap();
         drop(_uniform);
-        view.finish().unwrap();
-        let owner = session.take_block().unwrap();
-        recording.finish().unwrap();
+        view.finish().into_result().unwrap();
+        let owner = session.take_block().into_result().unwrap();
+        recording.finish().into_result().unwrap();
         let block = device.block_snapshot(owner.as_com_ref()).unwrap();
         let prepared = renderer.prepare_block(&block, false).unwrap();
         drop((view, session, recording, owner, block, pipeline, vs, fs));
@@ -473,7 +477,7 @@ fn dynamic_shader_indices_cannot_escape_uniform_or_private_storage() {
             neocogi_platform::render::abi::RenderGroupPermissions::default(),
         )
         .unwrap();
-    let resources = controller.resources().unwrap();
+    let resources = controller.resources().into_result().unwrap();
     let source = Bytes::source(
         br#"(module
   (vertex vs ((i u32 (builtin vertex_index))) (returns vec4 (builtin position))
@@ -503,24 +507,28 @@ fn dynamic_shader_indices_cannot_escape_uniform_or_private_storage() {
     }
     .source()
     .unwrap();
-    let pipeline = resources.create_pipeline(desc.as_com_ref(), vs.as_com_ref(), fs.as_com_ref()).unwrap();
-    let mut recording = gpu.broker().begin_frame().unwrap();
+    let pipeline = resources
+        .create_pipeline(desc.as_com_ref(), vs.as_com_ref(), fs.as_com_ref())
+        .into_result()
+        .unwrap();
+    let mut recording = gpu.broker().begin_frame().into_result().unwrap();
     let root = Rect { x: 0, y: 0, width: 8, height: 8 };
     let mut session = recording
         .begin_view(RenderViewRoot { local: root, target: root }, resources.as_com_ref())
+        .into_result()
         .unwrap();
-    let mut view = session.view().unwrap();
-    view.bind_pipeline(pipeline.as_com_ref()).unwrap();
+    let mut view = session.view().into_result().unwrap();
+    view.bind_pipeline(pipeline.as_com_ref()).into_result().unwrap();
     let mut bytes = vec![0; 32];
     for index in [2u32, 999, 0, 0] {
         bytes.extend_from_slice(&index.to_le_bytes());
     }
     let _uniform = crate::gpu::testing::bind_uniform(resources.as_com_ref(), &mut view, GpuShaderStage::Fragment, 0, &bytes).unwrap();
-    view.draw(3, 1, 0).unwrap();
+    view.draw(3, 1, 0).into_result().unwrap();
     drop(_uniform);
-    view.finish().unwrap();
-    let owner = session.take_block().unwrap();
-    recording.finish().unwrap();
+    view.finish().into_result().unwrap();
+    let owner = session.take_block().into_result().unwrap();
+    recording.finish().into_result().unwrap();
     let prepared = renderer.prepare_block(&gpu.block_snapshot(owner.as_com_ref()).unwrap(), false).unwrap();
     let info = FrameInfo::try_new(Dimensioni::new(8, 8), color(0, 0, 0, 255)).unwrap();
     let mut frame = renderer.frame(info).unwrap();
@@ -564,7 +572,7 @@ fn fragment_identifiers_containing_builtin_names_compile_and_render() {
             neocogi_platform::render::abi::RenderGroupPermissions::default(),
         )
         .unwrap();
-    let resources = controller.resources().unwrap();
+    let resources = controller.resources().into_result().unwrap();
     let source = Bytes::source(
         br#"(module
   (fn my_gl_FragCoord_color ((v vec4)) (returns vec4) (return v))
@@ -581,18 +589,22 @@ fn fragment_identifiers_containing_builtin_names_compile_and_render() {
         .create_shader(GpuShaderStage::Fragment, source.as_com_ref(), NcCopyFromBufferOffset::new(0, b"fs"))
         .unwrap();
     let desc = PipelineDesc::default().source().unwrap();
-    let pipeline = resources.create_pipeline(desc.as_com_ref(), vs.as_com_ref(), fs.as_com_ref()).unwrap();
-    let mut recording = gpu.broker().begin_frame().unwrap();
+    let pipeline = resources
+        .create_pipeline(desc.as_com_ref(), vs.as_com_ref(), fs.as_com_ref())
+        .into_result()
+        .unwrap();
+    let mut recording = gpu.broker().begin_frame().into_result().unwrap();
     let root = Rect { x: 0, y: 0, width: 8, height: 8 };
     let mut session = recording
         .begin_view(RenderViewRoot { local: root, target: root }, resources.as_com_ref())
+        .into_result()
         .unwrap();
-    let mut view = session.view().unwrap();
-    view.bind_pipeline(pipeline.as_com_ref()).unwrap();
-    view.draw(3, 1, 0).unwrap();
-    view.finish().unwrap();
-    let owner = session.take_block().unwrap();
-    recording.finish().unwrap();
+    let mut view = session.view().into_result().unwrap();
+    view.bind_pipeline(pipeline.as_com_ref()).into_result().unwrap();
+    view.draw(3, 1, 0).into_result().unwrap();
+    view.finish().into_result().unwrap();
+    let owner = session.take_block().into_result().unwrap();
+    recording.finish().into_result().unwrap();
     let prepared = renderer.prepare_block(&gpu.block_snapshot(owner.as_com_ref()).unwrap(), false).unwrap();
     let info = FrameInfo::try_new(Dimensioni::new(8, 8), color(0, 0, 0, 255)).unwrap();
     let mut frame = renderer.frame(info).unwrap();
@@ -681,7 +693,7 @@ fn independent_logical_devices_keep_distinct_native_resources() {
                 neocogi_platform::render::abi::RenderGroupPermissions::default(),
             )
             .unwrap();
-        let resources = domain.resources().unwrap();
+        let resources = domain.resources().into_result().unwrap();
         let owner = sampled::block(&gpu, &resources, root, crate::gpu::abi::Size { width: 1, height: 1 }, &rgba);
         snapshots.push(gpu.block_snapshot(owner.as_com_ref()).unwrap());
         owners.push((gpu, domain, resources, owner));
@@ -876,7 +888,7 @@ fn absent_initial_images_are_native_zero_without_a_cpu_zero_payload() {
             neocogi_platform::render::abi::RenderGroupPermissions::default(),
         )
         .unwrap();
-    let resources = owner.resources().unwrap();
+    let resources = owner.resources().into_result().unwrap();
     let block = sampled::block_initial(
         &device,
         &resources,
@@ -936,7 +948,7 @@ fn late_native_owners_preserve_their_context_and_next_driver_reselects_its_own()
             neocogi_platform::render::abi::RenderGroupPermissions::default(),
         )
         .unwrap();
-    let resources_a = domain_a.resources().unwrap();
+    let resources_a = domain_a.resources().into_result().unwrap();
     let root = crate::gpu::abi::Rect { x: 0, y: 0, width: 4, height: 4 };
     let size = crate::gpu::abi::Size { width: 1, height: 1 };
     let block_a = sampled::block(&gpu_a, &resources_a, root, size, &[255, 0, 0, 255]);
@@ -961,7 +973,7 @@ fn late_native_owners_preserve_their_context_and_next_driver_reselects_its_own()
             neocogi_platform::render::abi::RenderGroupPermissions::default(),
         )
         .unwrap();
-    let resources_b = domain_b.resources().unwrap();
+    let resources_b = domain_b.resources().into_result().unwrap();
     let block_b = sampled::block(&gpu_b, &resources_b, root, size, &[0, 255, 0, 255]);
     let snapshot_b = gpu_b.block_snapshot(block_b.as_com_ref()).unwrap();
     let prepared_b = renderer_b.prepare_block(&snapshot_b, false).unwrap();
@@ -1013,7 +1025,7 @@ fn unsubmitted_target_variants_release_the_source_and_all_charges() {
             },
         )
         .unwrap();
-    let resources = domain.resources().unwrap();
+    let resources = domain.resources().into_result().unwrap();
     let shader = &derivatives::cases()[0].source;
     for _ in 0..8 {
         let owner = derivatives::block(&gpu, &resources, shader);
@@ -1084,7 +1096,7 @@ fn exact_texel_reads_keep_coordinate_bounds_on_both_targets() {
             },
         )
         .unwrap();
-    let resources = domain.resources().unwrap();
+    let resources = domain.resources().into_result().unwrap();
     for case in sampled::load_cases() {
         let owner = sampled::load_block(&gpu, &resources, &case);
         let snapshot = gpu.block_snapshot(owner.as_com_ref()).unwrap();

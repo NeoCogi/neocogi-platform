@@ -19,7 +19,7 @@ pub(crate) fn create<B: crate::gpu::native::NativeResources>(
 ) -> Result<ComBox<IGpuPipelineAbi>, NcStatus> {
     let _operation = domain.device.operation()?;
     domain.open()?;
-    let info = source.info()?;
+    let info = source.info().into_result()?;
     validate_state(info)?;
     // Validate syntax first, then authorization. A zero color mask and Always/no-write depth state
     // need no attachment permissions; this permits color-only composition and independent depth work.
@@ -39,24 +39,24 @@ pub(crate) fn create<B: crate::gpu::native::NativeResources>(
     let mut layouts = NcOutputBuffer::new();
     let mut attributes = NcOutputBuffer::new();
     let mut bindings = NcOutputBuffer::new();
-    source.vertex_buffers(layouts.output(0, info.vertex_buffer_count as usize))?;
-    source.attributes(attributes.output(0, info.attribute_count as usize))?;
-    source.bindings(bindings.output(0, info.binding_count as usize))?;
+    source.vertex_buffers(layouts.output(0, info.vertex_buffer_count as usize)).into_result()?;
+    source.attributes(attributes.output(0, info.attribute_count as usize)).into_result()?;
+    source.bindings(bindings.output(0, info.binding_count as usize)).into_result()?;
     if layouts.len() != info.vertex_buffer_count as usize || attributes.len() != info.attribute_count as usize || bindings.len() != info.binding_count as usize
     {
         return Err(NC_E_INVALID_ARG);
     }
     domain.open()?;
-    let vertex_observer = resource::observe(&domain.device.inner.shaders, vertex.as_raw().object as usize)?;
-    let fragment_observer = resource::observe(&domain.device.inner.shaders, fragment.as_raw().object as usize)?;
+    let vertex_observer = resource::observe(&domain.device.inner.shaders, vertex)?;
+    let fragment_observer = resource::observe(&domain.device.inner.shaders, fragment)?;
     let vertex = vertex_observer.with(|shader| {
         resource::same_domain(domain, &shader.domain)?;
         Ok::<_, NcStatus>(shader.current.clone())
-    })??;
+    })?;
     let fragment = fragment_observer.with(|shader| {
         resource::same_domain(domain, &shader.domain)?;
         Ok::<_, NcStatus>(shader.current.clone())
-    })??;
+    })?;
     if vertex.artifact.stage != GpuShaderStage::Vertex || fragment.artifact.stage != GpuShaderStage::Fragment {
         return Err(NC_E_INVALID_ARG);
     }

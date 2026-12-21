@@ -1,3 +1,17 @@
+# 0.5.0-wip (unreleased)
+
+All Platform packages use COM and NCIDL `0.5.0-alpha.1`. Regenerate bindings and
+rebuild hosts and providers together for ABI v4. Native plugins export
+`nc_get_plugin_descriptor`. Registration and loading return a plugin handle
+whose `acquire_root` method selects a typed root.
+
+Generated methods return `ComResult`. Use `.into_result()?` to propagate a
+transport error from Rust. Shared owners use `ComArc`, exclusive owners use
+`ComBox`, and borrowed results expire with the receiver borrow. In particular,
+render streams lend sealed blocks and typed buffers lend the original driver
+resource. Uploads require exclusive access. Browser clipboard requests retain
+the shared completion only for asynchronous delivery.
+
 # 0.4.0
 
 The contracts, renderer SDK and shared-library shim advance together to

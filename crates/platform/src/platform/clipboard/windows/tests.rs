@@ -1,13 +1,14 @@
 //! Native clipboard qualification through generated COM and an independent Win32 process.
 
+use neocogi_com_sdk::ComResult;
 use super::*;
 use crate::platform::{
     IClipboardCompletion, IClipboardCompletionAbi, IClipboardCompletionVtblFor, IPlatformWindowAbi, ITextClipboardAbi, NcCopyFromBufferOffset, PlatformObject,
-    Size, WindowObject,
+    Size,
     clipboard::{Backend, Clipboard},
     com_object,
 };
-use neocogi_com_sdk::ComPtr;
+use neocogi_com_sdk::ComArc;
 use std::{
     cell::{Cell, RefCell},
     fs,
@@ -240,7 +241,7 @@ fn independent_win32_peer() {
     }
 }
 
-#[com_object(interfaces(IClipboardCompletion))]
+#[com_object(persist = false, interfaces(IClipboardCompletion))]
 /// Copied COM receipts and an editor-style source that retires only on successful cut.
 struct Receipt {
     /// Appended once per requested native transfer, after native ownership ends.
@@ -250,7 +251,7 @@ struct Receipt {
 }
 
 impl IClipboardCompletion for Receipt {
-    fn complete(&self, result: i32, text: NcCopyFromBufferOffset<'_, u8>) -> Result<(), NcStatus> {
+    fn complete(&self, result: i32, text: NcCopyFromBufferOffset<'_, u8>) -> ComResult<(), NcStatus> {
         assert_eq!(text.offset(), 0);
         self.outcomes.borrow_mut().push((result, str::from_utf8(text.as_slice()).unwrap().to_owned()));
         if result == 0
@@ -258,29 +259,29 @@ impl IClipboardCompletion for Receipt {
         {
             source.set(None);
         }
-        Ok(())
+        ComResult::Ok(())
     }
 }
 
-#[com_object(interfaces(IClipboardCompletion))]
+#[com_object(persist = false, interfaces(IClipboardCompletion))]
 /// Observes a native publication and then reenters the same COM clipboard.
 struct Reenter {
     /// A successful completion must let a new native process acquire the clipboard immediately.
     expected: &'static str,
     /// Reenters the same service without borrowing the public window.
-    clipboard: ComPtr<ITextClipboardAbi>,
+    clipboard: ComArc<ITextClipboardAbi>,
     /// Records the nested read's separately owned receipt.
-    nested: ComPtr<IClipboardCompletionAbi>,
+    nested: ComArc<IClipboardCompletionAbi>,
     /// Counts the outer callback exactly once.
     calls: Rc<Cell<u32>>,
 }
 
 impl IClipboardCompletion for Reenter {
-    fn complete(&self, status: i32, text: NcCopyFromBufferOffset<'_, u8>) -> Result<(), NcStatus> {
+    fn complete(&self, status: i32, text: NcCopyFromBufferOffset<'_, u8>) -> ComResult<(), NcStatus> {
         assert_eq!((status, text.as_slice()), (0, &[][..]));
         self.calls.set(self.calls.get() + 1);
         assert_eq!(Peer::read().as_deref(), Some(self.expected));
-        self.clipboard.read(self.nested.as_com_ref())
+        self.clipboard.read(neocogi_com_sdk::SharedBorrow::from_arc(&self.nested))
     }
 }
 
@@ -294,9 +295,9 @@ fn windows_clipboard_native_receipts() {
     let host = Rc::downgrade(&native.device.host);
     let public_id = native.device.window.id();
     assert_eq!(native.device.host.video.current_video_driver(), "windows");
-    let window = WindowObject::from_value(native).query::<IPlatformWindowAbi>().unwrap();
-    let clipboard = window.clipboard().unwrap();
-    let second = window.clipboard().unwrap();
+    let window = ComArc::<IPlatformWindowAbi>::new(native);
+    let clipboard = window.clipboard().into_result().unwrap();
+    let second = window.clipboard().into_result().unwrap();
     let (private_id, private_hwnd, _video) = {
         let host = host.upgrade().unwrap();
         let owner = host.clipboard_window().unwrap();
@@ -316,44 +317,47 @@ fn windows_clipboard_native_receipts() {
     }
 
     let outcomes = Rc::new(RefCell::new(Vec::new()));
-    let receipt = Receipt::from_value(Receipt { outcomes: outcomes.clone(), source: None })
-        .query::<IClipboardCompletionAbi>()
-        .unwrap();
+    let receipt = ComArc::<IClipboardCompletionAbi>::new(Receipt { outcomes: outcomes.clone(), source: None });
     for (role, external) in [("missing", None), ("empty", Some(""))] {
         Peer::spawn(role).wait();
         assert_eq!(Peer::read().as_deref(), external);
-        clipboard.read(receipt.as_com_ref()).unwrap();
+        clipboard.read(neocogi_com_sdk::SharedBorrow::from_arc(&receipt)).into_result().unwrap();
     }
     let mut holder = Peer::spawn("hold");
     holder.ready();
-    clipboard.read(receipt.as_com_ref()).unwrap();
+    clipboard.read(neocogi_com_sdk::SharedBorrow::from_arc(&receipt)).into_result().unwrap();
 
     let source = Rc::new(Cell::new(Some(CUT)));
-    let cut = Receipt::from_value(Receipt {
+    let cut = ComArc::<IClipboardCompletionAbi>::new(Receipt {
         outcomes: outcomes.clone(),
         source: Some(source.clone()),
-    })
-    .query::<IClipboardCompletionAbi>()
-    .unwrap();
-    clipboard.write(NcCopyFromBufferOffset::new(0, CUT.as_bytes()), cut.as_com_ref()).unwrap();
+    });
+    clipboard
+        .write(NcCopyFromBufferOffset::new(0, CUT.as_bytes()), neocogi_com_sdk::SharedBorrow::from_arc(&cut))
+        .into_result()
+        .unwrap();
     assert_eq!(source.get(), Some(CUT));
     let failed = PLATFORM_E_BACKEND.code();
     assert_eq!(outcomes.take(), [(0, "".into()), (0, "".into()), (failed, "".into()), (failed, "".into())]);
     holder.release();
     assert_eq!(Peer::read().as_deref(), Some(HELD));
-    clipboard.read(receipt.as_com_ref()).unwrap();
+    clipboard.read(neocogi_com_sdk::SharedBorrow::from_arc(&receipt)).into_result().unwrap();
     assert_eq!(outcomes.take(), [(0, HELD.into())]);
 
     let calls = Rc::new(Cell::new(0));
-    let reenter = Reenter::from_value(Reenter {
+    let reenter = ComArc::<IClipboardCompletionAbi>::new(Reenter {
         expected: PUBLISHED,
         clipboard: clipboard.clone(),
         nested: receipt,
         calls: calls.clone(),
-    })
-    .query::<IClipboardCompletionAbi>()
-    .unwrap();
-    clipboard.write(NcCopyFromBufferOffset::new(0, CUT.as_bytes()), reenter.as_com_ref()).unwrap();
+    });
+    clipboard
+        .write(
+            NcCopyFromBufferOffset::new(0, CUT.as_bytes()),
+            neocogi_com_sdk::SharedBorrow::from_arc(&reenter),
+        )
+        .into_result()
+        .unwrap();
     assert_eq!(calls.get(), 1);
     assert_eq!(outcomes.take(), [(0, PUBLISHED.into())]);
     // SAFETY: The live private owner supplied the HWND to OpenClipboard.
@@ -463,8 +467,8 @@ fn windows_clipboard_native_write_failures() {
     let window = platform.window("Win32 clipboard write ownership", Size { width: 64, height: 64 }).unwrap();
     assert_eq!(window.device.host.video.current_video_driver(), "windows");
     let owner = window.device.host.clipboard_window().unwrap();
-    let window = WindowObject::from_value(window).query::<IPlatformWindowAbi>().unwrap();
-    let normal = window.clipboard().unwrap();
+    let window = ComArc::<IPlatformWindowAbi>::new(window);
+    let normal = window.clipboard().into_result().unwrap();
     let tracked = WriteCalls {
         allocate: alloc,
         lock,
@@ -514,25 +518,30 @@ fn windows_clipboard_native_write_failures() {
     ];
     let outcomes = Rc::new(RefCell::new(Vec::new()));
     let source = Rc::new(Cell::new(None));
-    let receipt = Receipt::from_value(Receipt {
+    let receipt = ComArc::<IClipboardCompletionAbi>::new(Receipt {
         outcomes: outcomes.clone(),
         source: Some(source.clone()),
-    })
-    .query::<IClipboardCompletionAbi>()
-    .unwrap();
+    });
     for (calls, expected_calls, expected_text, success) in cases {
-        normal.write(NcCopyFromBufferOffset::new(0, b"prior"), receipt.as_com_ref()).unwrap();
+        normal
+            .write(NcCopyFromBufferOffset::new(0, b"prior"), neocogi_com_sdk::SharedBorrow::from_arc(&receipt))
+            .into_result()
+            .unwrap();
         assert_eq!(outcomes.take(), [(0, String::new())]);
         let backend = Win32Clipboard {
             write_calls: calls,
             ..Win32Clipboard::new(owner.clone()).unwrap()
         };
-        let clipboard = Clipboard::from_value(Clipboard { backend: Backend::Win32(backend) })
-            .query::<ITextClipboardAbi>()
-            .unwrap();
+        let clipboard = ComArc::<ITextClipboardAbi>::new(Clipboard { backend: Backend::Win32(backend) });
         CALLS.set(empty);
         source.set(Some(CUT));
-        clipboard.write(NcCopyFromBufferOffset::new(0, CUT.as_bytes()), receipt.as_com_ref()).unwrap();
+        clipboard
+            .write(
+                NcCopyFromBufferOffset::new(0, CUT.as_bytes()),
+                neocogi_com_sdk::SharedBorrow::from_arc(&receipt),
+            )
+            .into_result()
+            .unwrap();
         assert_eq!(outcomes.take(), [(if success { 0 } else { PLATFORM_E_BACKEND.code() }, String::new())]);
         assert_eq!(source.get(), if success { None } else { Some(CUT) });
         assert_eq!(CALLS.get(), expected_calls);

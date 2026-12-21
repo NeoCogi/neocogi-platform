@@ -3,7 +3,7 @@
 #[path = "../triangle.rs"]
 mod triangle;
 
-use neocogi_com_sdk::{com_object, ComBox, ComPtr, ComRef, NcCopyFromBufferOffset, NcStatus};
+use neocogi_com_sdk::{ComResult, com_object, ComBox, ComArc, ComRef, NcCopyFromBufferOffset, NcStatus};
 use neocogi_platform_examples::sdk::render::abi::*;
 use neocogi_platform_examples::sdk::render::platform::*;
 use std::{
@@ -27,12 +27,12 @@ fn stage_test_plugins() -> neocogi_example_plugins::Backend {
     backend
 }
 
-#[com_object(interfaces(IPlatformWindow, IRenderer, IRenderResourceGroupFactory, IRenderSurfaceFactory))]
+#[com_object(persist = false, interfaces(IPlatformWindow, IRenderer, IRenderResourceGroupFactory, IRenderSurfaceFactory))]
 /// Counts application size queries and successful submissions while forwarding real native capabilities.
 /// It never fabricates resource/target identities or bypasses the provider's frame-size validation.
 struct ObservedWindow {
     /// Keeps the actual provider window and every forwarded interface alive throughout the loop.
-    window: ComPtr<IPlatformWindowAbi>,
+    window: ComArc<IPlatformWindowAbi>,
     /// Shared COM methods need an interior counter; no callback or resource owner is stored in it.
     size_calls: Rc<Cell<u32>>,
     /// Counts only frames successfully accepted by the real renderer.
@@ -44,60 +44,63 @@ struct ObservedWindow {
 }
 impl IRenderDriverBound for ObservedWindow {
     /// Retains the actual driver token so all forwarded factory projections remain compatible.
-    fn driver_identity(&self) -> Result<ComPtr<IRenderDriverIdentityAbi>, NcStatus> {
-        self.window.query::<IRendererAbi>()?.driver_identity()
+    fn driver_identity(&self) -> ComResult<ComArc<IRenderDriverIdentityAbi>, NcStatus> {
+        ComResult::from_fn(|| self.window.query::<IRendererAbi>()?.driver_identity().into_result())
     }
 }
 impl IPlatformWindow for ObservedWindow {
     /// The real host creates and authenticates the recorder's resource and target identities.
-    fn graphics_host(&self) -> Result<ComPtr<IRenderHostAbi>, NcStatus> {
-        ObservedHost::from_value(ObservedHost {
-            host: self.window.graphics_host()?,
-            roots: self.roots.clone(),
+    fn graphics_host(&self) -> ComResult<ComArc<IRenderHostAbi>, NcStatus> {
+        ComResult::from_fn(|| {
+            ComArc::try_new(ObservedHost {
+                host: self.window.graphics_host().into_result()?,
+                roots: self.roots.clone(),
+            })
         })
-        .query()
     }
     /// Clipboard authority is unchanged by this test's observation of drawing geometry.
-    fn clipboard(&self) -> Result<ComPtr<ITextClipboardAbi>, NcStatus> {
+    fn clipboard(&self) -> ComResult<ComArc<ITextClipboardAbi>, NcStatus> {
         self.window.clipboard()
     }
     /// Only the optional first zero result is simulated; every submitted frame uses real native pixels.
-    fn size(&self) -> Result<Size, NcStatus> {
-        let previous = self.size_calls.get();
-        self.size_calls.set(previous + 1);
-        if self.initially_suspended && previous == 0 {
-            Ok(Size::default())
-        } else {
-            self.window.size()
-        }
+    fn size(&self) -> ComResult<Size, NcStatus> {
+        ComResult::from_fn(|| {
+            let previous = self.size_calls.get();
+            self.size_calls.set(previous + 1);
+            if self.initially_suspended && previous == 0 {
+                Ok(Size::default())
+            } else {
+                self.window.size().into_result()
+            }
+        })
     }
     /// Preserve ordinary event delivery if the example chooses to poll while suspended.
-    fn poll(&self, destination: ComRef<'_, IInputSinkAbi>) -> Result<PollStatus, NcStatus> {
+    fn poll(&self, destination: ComRef<'_, IInputSinkAbi>) -> ComResult<PollStatus, NcStatus> {
         self.window.poll(destination)
     }
     /// Preserve native IME behavior without retaining or rewriting the supplied rectangle.
-    fn text_input(&self, area: TextInputArea) -> Result<(), NcStatus> {
+    fn text_input(&self, area: TextInputArea) -> ComResult<(), NcStatus> {
         self.window.text_input(area)
     }
 }
 
-#[com_object(interfaces(IRenderHost))]
+#[com_object(persist = false, interfaces(IRenderHost))]
 /// Observes recording geometry while leaving maintenance/import preparation with the real host.
 struct ObservedHost {
     /// Real native graphics authority; no resource or target identity is recreated by the fixture.
-    host: ComPtr<IRenderHostAbi>,
+    host: ComArc<IRenderHostAbi>,
     /// COM's shared host/broker methods publish these small test observations through short local borrows.
     roots: Rc<RefCell<Vec<RenderViewRoot>>>,
 }
 impl IRenderDriverBound for ObservedHost {
     /// This forwarding host remains bound to the actual selected provider's driver.
-    fn driver_identity(&self) -> Result<ComPtr<IRenderDriverIdentityAbi>, NcStatus> {
+    fn driver_identity(&self) -> ComResult<ComArc<IRenderDriverIdentityAbi>, NcStatus> {
         self.host.driver_identity()
     }
 }
 impl IRenderHost for ObservedHost {
     /// Keep real completion/retirement behavior before view geometry creation.
-    fn maintain_result(&self) -> Result<ComPtr<IRenderOutcomeAbi>, NcStatus> {
+    fn maintain_result(&self) -> ComResult<ComArc<IRenderOutcomeAbi>, NcStatus> {
         self.host.maintain_result()
     }
     /// Ordinary image imports still pass through the native host's permission/identity checks.
@@ -105,7 +108,7 @@ impl IRenderHost for ObservedHost {
         &self,
         resources: ComRef<'_, IRenderResourcesAbi>,
         image: ComRef<'_, ITextureAbi>,
-    ) -> Result<ComBox<ITextureImportResultAbi>, NcStatus> {
+    ) -> ComResult<ComBox<ITextureImportResultAbi>, NcStatus> {
         self.host.import_texture_result(resources, image)
     }
     /// Native preparation errors remain visible rather than being replaced by fixture success.
@@ -113,40 +116,41 @@ impl IRenderHost for ObservedHost {
         &self,
         resources: ComRef<'_, IRenderResourcesAbi>,
         texture: ComRef<'_, IGpuBufferAbi>,
-    ) -> Result<ComPtr<IRenderOutcomeAbi>, NcStatus> {
+    ) -> ComResult<ComArc<IRenderOutcomeAbi>, NcStatus> {
         self.host.prepare_texture_result(resources, texture)
     }
     /// Add observation around the real broker without changing any session or sealed-block identity.
-    fn recording_broker(&self) -> Result<ComPtr<IRenderViewBrokerAbi>, NcStatus> {
-        ObservedBroker::from_value(ObservedBroker {
-            broker: self.host.recording_broker()?,
-            roots: self.roots.clone(),
+    fn recording_broker(&self) -> ComResult<ComArc<IRenderViewBrokerAbi>, NcStatus> {
+        ComResult::from_fn(|| {
+            ComArc::try_new(ObservedBroker {
+                broker: self.host.recording_broker().into_result()?,
+                roots: self.roots.clone(),
+            })
         })
-        .query()
     }
 }
 
-#[com_object(interfaces(IRenderViewBroker))]
+#[com_object(persist = false, interfaces(IRenderViewBroker))]
 /// Returns a bounded recording owner around the actual provider's frame.
 struct ObservedBroker {
     /// Canonical broker remains responsible for operation gates and group accounting.
-    broker: ComPtr<IRenderViewBrokerAbi>,
+    broker: ComArc<IRenderViewBrokerAbi>,
     /// The test retains observations after the recording owner has dropped.
     roots: Rc<RefCell<Vec<RenderViewRoot>>>,
 }
 impl IRenderViewBroker for ObservedBroker {
     /// Preserve the real broker's admission and cleanup while capturing its view arguments.
-    fn begin_frame(&self) -> Result<ComBox<IRenderRecordingFrameAbi>, NcStatus> {
-        ObservedFrame::into_box(ObservedFrame {
-            frame: self.broker.begin_frame()?,
-            roots: self.roots.clone(),
+    fn begin_frame(&self) -> ComResult<ComBox<IRenderRecordingFrameAbi>, NcStatus> {
+        ComResult::from_fn(|| {
+            ComBox::try_new(ObservedFrame {
+                frame: self.broker.begin_frame().into_result()?,
+                roots: self.roots.clone(),
+            })
         })
-        .query()
-        .map_err(|(status, _)| status)
     }
 }
 
-#[com_object(interfaces(IRenderRecordingFrame), ownership=exclusive)]
+#[com_object(persist = false, interfaces(IRenderRecordingFrame), ownership=exclusive)]
 /// Owns the real exclusive frame; returned sessions and sealed blocks remain entirely native-provider objects.
 struct ObservedFrame {
     /// Drop/finish/abort retain their normal revocation and immutable-block ownership semantics.
@@ -156,16 +160,16 @@ struct ObservedFrame {
 }
 impl IRenderRecordingFrame for ObservedFrame {
     /// End the short observation borrow before invoking the foreign provider's recording method.
-    fn begin_view(&mut self, root: RenderViewRoot, resources: ComRef<'_, IRenderResourcesAbi>) -> Result<ComBox<IRenderViewSessionAbi>, NcStatus> {
+    fn begin_view(&mut self, root: RenderViewRoot, resources: ComRef<'_, IRenderResourcesAbi>) -> ComResult<ComBox<IRenderViewSessionAbi>, NcStatus> {
         self.roots.borrow_mut().push(root);
         self.frame.begin_view(root, resources)
     }
     /// A complete native frame still checks that every session was harvested or cancelled.
-    fn finish(&mut self) -> Result<(), NcStatus> {
+    fn finish(&mut self) -> ComResult<(), NcStatus> {
         self.frame.finish()
     }
     /// Abandonment delegates real payload revocation and releases the same frame's quota charges.
-    fn abort(&mut self) -> Result<(), NcStatus> {
+    fn abort(&mut self) -> ComResult<(), NcStatus> {
         self.frame.abort()
     }
 }
@@ -176,26 +180,31 @@ impl IRenderResourceGroupFactory for ObservedWindow {
         limits: RenderGroupLimits,
         surface: ComRef<'_, IRenderSurfaceAbi>,
         permissions: RenderGroupPermissions,
-    ) -> Result<ComBox<IRenderResourceGroupAbi>, NcStatus> {
-        self.window
-            .query::<IRenderResourceGroupFactoryAbi>()?
-            .create_group(limits, surface, permissions)
+    ) -> ComResult<ComBox<IRenderResourceGroupAbi>, NcStatus> {
+        ComResult::from_fn(|| {
+            self.window
+                .query::<IRenderResourceGroupFactoryAbi>()?
+                .create_group(limits, surface, permissions)
+                .into_result()
+        })
     }
 }
 impl IRenderSurfaceFactory for ObservedWindow {
     /// Returned targets belong to the real device; the test introduces no alternate surface implementation.
-    fn create_surface(&self, desc: RenderSurfaceDesc) -> Result<ComPtr<IRenderSurfaceAbi>, NcStatus> {
-        self.window.query::<IRenderSurfaceFactoryAbi>()?.create_surface(desc)
+    fn create_surface(&self, desc: RenderSurfaceDesc) -> ComResult<ComArc<IRenderSurfaceAbi>, NcStatus> {
+        ComResult::from_fn(|| self.window.query::<IRenderSurfaceFactoryAbi>()?.create_surface(desc).into_result())
     }
 }
 impl IRenderer for ObservedWindow {
     /// Native submission enforces actual pixel dimensions and validates every recorded view's bounds.
-    fn render_result(&self, info: RenderInfo, stream: ComRef<'_, IRenderStreamAbi>) -> Result<ComPtr<IRenderOutcomeAbi>, NcStatus> {
-        let report = self.window.query::<IRendererAbi>()?.render_result(info, stream)?;
-        if neocogi_com_sdk::NcStatus::from_code(report.status()?).is_ok() {
-            self.submissions.set(self.submissions.get() + 1);
-        }
-        Ok(report)
+    fn render_result(&self, info: RenderInfo, stream: ComRef<'_, IRenderStreamAbi>) -> ComResult<ComArc<IRenderOutcomeAbi>, NcStatus> {
+        ComResult::from_fn(|| {
+            let report = self.window.query::<IRendererAbi>()?.render_result(info, stream).into_result()?;
+            if neocogi_com_sdk::NcStatus::from_code(report.status().into_result()?).is_ok() {
+                self.submissions.set(self.submissions.get() + 1);
+            }
+            Ok(report)
+        })
     }
 }
 
@@ -216,20 +225,18 @@ fn triangle_uses_current_drawable_pixels_and_suspended_iterations_do_not_consume
                 Size { width: 640, height: 480 },
             )
             .unwrap();
-        let actual = window.size().unwrap();
+        let actual = window.size().into_result().unwrap();
         assert_ne!(actual, triangle::INITIAL_SIZE, "this regression must exercise a real extent mismatch");
         let size_calls = Rc::new(Cell::new(0));
         let submissions = Rc::new(Cell::new(0));
         let roots = Rc::new(RefCell::new(Vec::new()));
-        let observed: ComPtr<IPlatformWindowAbi> = ObservedWindow::from_value(ObservedWindow {
+        let observed: ComArc<IPlatformWindowAbi> = ComArc::new(ObservedWindow {
             window,
             size_calls: size_calls.clone(),
             submissions: submissions.clone(),
             initially_suspended: suspended,
             roots: roots.clone(),
-        })
-        .query()
-        .unwrap();
+        });
         triangle::render_frames(observed, 3).unwrap();
         assert_eq!(submissions.get(), 3);
         let bounds = Rect {

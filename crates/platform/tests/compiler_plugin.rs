@@ -1,5 +1,5 @@
 //! Real COM calls through the built-in factory and a loaded platform plugin.
-use neocogi_com_sdk::{ComPtr, NcCopyFromBufferOffset, ComStringExt, ComBytesExt, NC_E_INVALID_ARG, NC_E_OUT_OF_RANGE};
+use neocogi_com_sdk::{ComArc, NcCopyFromBufferOffset, ComStringExt, ComBytesExt, NC_E_INVALID_ARG, NC_E_OUT_OF_RANGE};
 use neocogi_platform_contracts::render::{
     abi::*,
     shader::{ShaderTarget, PreparedShader},
@@ -8,9 +8,7 @@ use neocogi_platform_contracts::render::{
 #[test]
 fn static_com_factory_and_owned_reports() {
     let _runtime = neocogi_com_host::initialize_runtime();
-    let factory: ComPtr<ShaderCompilerFactoryAbi> = neocogi_platform::render::compiler::Factory::from_value(neocogi_platform::render::compiler::Factory)
-        .query()
-        .unwrap();
+    let factory: ComArc<ShaderCompilerFactoryAbi> = ComArc::new(neocogi_platform::render::compiler::Factory);
     let source = b"(module (vertex vs () (returns vec4 (builtin position)) (return (vec4 0.0 0.0 0.5 1.0))))";
     for (target, enabled) in [
         (ShaderTarget::Wgsl, cfg!(any(feature = "wgpu", feature = "test-support"))),
@@ -20,30 +18,31 @@ fn static_com_factory_and_owned_reports() {
         if !enabled {
             assert!(matches!(
                 factory.create(target),
-                Err(neocogi_platform_contracts::render::shader::SHADER_E_TARGET_UNAVAILABLE)
+                neocogi_com_sdk::ComResult::Err(neocogi_platform_contracts::render::shader::SHADER_E_TARGET_UNAVAILABLE)
             ));
             continue;
         }
-        let compiler = factory.create(target).unwrap();
+        let compiler = factory.create(target).into_result().unwrap();
         let request = ShaderCompileRequest {
             stage: GpuShaderStage::Vertex,
             max_output_bytes: 4194304,
         };
         let bad = compiler
             .compile_result(request, NcCopyFromBufferOffset::new(0, b"(module"), NcCopyFromBufferOffset::new(0, b"vs"))
+            .into_result()
             .unwrap();
-        assert_eq!(bad.status().unwrap(), NC_E_INVALID_ARG.code());
-        assert_eq!(bad.code().unwrap_err(), NC_E_INVALID_ARG);
-        let diagnostic = bad.diagnostic().unwrap();
+        assert_eq!(bad.status().into_result().unwrap(), NC_E_INVALID_ARG.code());
+        assert_eq!(bad.code().into_result().unwrap_err(), NC_E_INVALID_ARG);
+        let diagnostic = bad.diagnostic().into_result().unwrap();
         drop(bad);
         let result = compiler
             .compile(request, NcCopyFromBufferOffset::new(0, source), NcCopyFromBufferOffset::new(0, b"vs"))
             .unwrap();
         let prepared = PreparedShader::new(result.clone(), GpuShaderStage::Vertex, target, b"vs", 4194304).unwrap();
         assert_eq!(prepared.copy().unwrap().entry, "vs");
-        let code = result.code().unwrap();
-        let inputs = result.inputs().unwrap();
-        assert_eq!(inputs.get(0).unwrap_err(), NC_E_OUT_OF_RANGE);
+        let code = result.code().into_result().unwrap();
+        let inputs = result.inputs().into_result().unwrap();
+        assert_eq!(inputs.get(0).into_result().unwrap_err(), NC_E_OUT_OF_RANGE);
         drop((result, prepared, compiler));
         assert!(!code.to_vec().unwrap().is_empty());
         assert!(diagnostic.to_string().unwrap().contains("unclosed parenthesis"));
@@ -78,7 +77,7 @@ fn dynamic_platform_plugin_exposes_its_builtin_compiler() {
     }
     let runtime = neocogi_com_host::initialize_runtime();
     // SAFETY: Qualification explicitly selects the trusted Cargo-built shim; the host pins it.
-    let id = unsafe { runtime.load_plugin_library(std::path::PathBuf::from(path)) };
+    let plugin = unsafe { runtime.load_plugin_library(std::path::PathBuf::from(path)) };
     let backend = std::env::var("NEOCOGI_TEST_BACKEND").unwrap_or_else(|_| "vulkan".into());
     let target = match backend.as_str() {
         "glow" => ShaderTarget::GlslEs300,
@@ -86,12 +85,15 @@ fn dynamic_platform_plugin_exposes_its_builtin_compiler() {
         "wgpu" => ShaderTarget::Wgsl,
         _ => panic!("unknown test backend"),
     };
-    assert_eq!(id, neocogi_com_sdk::guid_from_qualified_name(&format!("neocogi.platform.{backend}")));
-    let platform: ComPtr<neocogi_platform_contracts::render::platform::PlatformAbi> = runtime.acquire_plugin_root(id).unwrap();
+    assert_eq!(
+        plugin.plugin_id(),
+        neocogi_com_sdk::guid_from_qualified_name(&format!("neocogi.platform.{backend}"))
+    );
+    let platform: ComArc<neocogi_platform_contracts::render::platform::PlatformAbi> = plugin.acquire_root().unwrap();
     let factory = platform.query::<ShaderCompilerFactoryAbi>().unwrap();
     drop(platform);
     {
-        let compiler = factory.create(target).unwrap();
+        let compiler = factory.create(target).into_result().unwrap();
         drop(factory);
         // The loaded library's features are independent of this test executable's.
         let python_enabled = std::env::var("NEOCOGI_TEST_SHADER_PYTHON").is_ok_and(|value| value == "1");
@@ -145,9 +147,7 @@ fn dynamic_platform_plugin_exposes_its_builtin_compiler() {
 #[cfg(feature = "shader-python")]
 fn both_frontends_export_owned_source_diagnostics_through_com() {
     let _runtime = neocogi_com_host::initialize_runtime();
-    let factory: ComPtr<ShaderCompilerFactoryAbi> = neocogi_platform::render::compiler::Factory::from_value(neocogi_platform::render::compiler::Factory)
-        .query()
-        .unwrap();
+    let factory: ComArc<ShaderCompilerFactoryAbi> = ComArc::new(neocogi_platform::render::compiler::Factory);
     let mut diagnostics = Vec::new();
     for (target, enabled) in [
         (ShaderTarget::Wgsl, cfg!(any(feature = "wgpu", feature = "test-support"))),
@@ -157,7 +157,7 @@ fn both_frontends_export_owned_source_diagnostics_through_com() {
         if !enabled {
             continue;
         }
-        let compiler = factory.create(target).unwrap();
+        let compiler = factory.create(target).into_result().unwrap();
         for (source, prefix, detail) in [
             (
                 "(module\n  (fragment fs () (returns vec4 (location 0))\n    (return missing)))",
@@ -181,10 +181,11 @@ fn both_frontends_export_owned_source_diagnostics_through_com() {
                     NcCopyFromBufferOffset::new(0, source.as_bytes()),
                     NcCopyFromBufferOffset::new(0, b"fs"),
                 )
+                .into_result()
                 .unwrap();
-            assert_eq!(result.status().unwrap(), NC_E_INVALID_ARG.code());
-            assert_eq!(result.code().unwrap_err(), NC_E_INVALID_ARG);
-            diagnostics.push((result.diagnostic().unwrap(), prefix, detail));
+            assert_eq!(result.status().into_result().unwrap(), NC_E_INVALID_ARG.code());
+            assert_eq!(result.code().into_result().unwrap_err(), NC_E_INVALID_ARG);
+            diagnostics.push((result.diagnostic().into_result().unwrap(), prefix, detail));
         }
     }
     drop(factory);

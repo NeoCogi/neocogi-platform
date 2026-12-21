@@ -1,5 +1,5 @@
 //! Structural cost regressions complement native pixels; no GPU-specific instruction count is assumed.
-use neocogi_com_sdk::{ComPtr, ComStringExt, NcCopyFromBufferOffset, NC_E_INVALID_ARG, NC_OK};
+use neocogi_com_sdk::{ComArc, ComStringExt, NcCopyFromBufferOffset, NC_E_INVALID_ARG, NC_OK};
 use neocogi_platform::gpu::testing::optimization;
 use neocogi_platform::render::compiler::{CompileError, Compiler, Factory};
 use neocogi_platform_contracts::render::{
@@ -196,10 +196,11 @@ const STORE_CASES: [(StoreValue, StoreTarget); 8] = [
 ];
 
 /// Exercises the generated application boundary and preserves the COM result on source failure.
-fn compile_store(target: ShaderTarget, source: &str) -> ComPtr<IShaderCompilationAbi> {
-    let factory: ComPtr<ShaderCompilerFactoryAbi> = Factory::from_value(Factory).query().unwrap();
+fn compile_store(target: ShaderTarget, source: &str) -> ComArc<IShaderCompilationAbi> {
+    let factory: ComArc<ShaderCompilerFactoryAbi> = ComArc::new(Factory);
     factory
         .create(target)
+        .into_result()
         .unwrap()
         .compile_result(
             ShaderCompileRequest {
@@ -209,13 +210,19 @@ fn compile_store(target: ShaderTarget, source: &str) -> ComPtr<IShaderCompilatio
             NcCopyFromBufferOffset::new(0, source.as_bytes()),
             NcCopyFromBufferOffset::new(0, b"fs"),
         )
+        .into_result()
         .unwrap()
 }
 
 /// Copies one successful fragment artifact through the generated COM result getters.
 fn store_artifact(target: ShaderTarget, source: &str) -> Shader {
     let report = compile_store(target, source);
-    assert_eq!(report.status().unwrap(), NC_OK.code(), "{}", report.diagnostic().unwrap().to_string().unwrap());
+    assert_eq!(
+        report.status().into_result().unwrap(),
+        NC_OK.code(),
+        "{}",
+        report.diagnostic().into_result().unwrap().to_string().unwrap()
+    );
     PreparedShader::new(report, GpuShaderStage::Fragment, target, b"fs", MAX_SHADER_ARTIFACT_BYTES)
         .unwrap()
         .copy()
@@ -279,8 +286,16 @@ fn indexed_stores_prepare_all_operands_in_source_order() {
                 ShaderCode::SpirV(_) => unreachable!(),
             }
             let rejected = compile_store(target, &store_source(value, path, true));
-            assert_eq!(rejected.status().unwrap(), NC_E_INVALID_ARG.code());
-            assert!(rejected.diagnostic().unwrap().to_string().unwrap().contains("unconditional control flow"));
+            assert_eq!(rejected.status().into_result().unwrap(), NC_E_INVALID_ARG.code());
+            assert!(
+                rejected
+                    .diagnostic()
+                    .into_result()
+                    .unwrap()
+                    .to_string()
+                    .unwrap()
+                    .contains("unconditional control flow")
+            );
         }
     }
 }

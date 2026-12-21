@@ -1,5 +1,5 @@
 //! Runs independently generated COM calls against packaged platform and renderer providers.
-use neocogi_com_sdk::{ComInterface, ComPtr, ComBytesExt, ComStringExt, NcCopyFromBufferOffset, RuntimeHandle, NC_OK};
+use neocogi_com_sdk::{ComInterface, ComArc, ComBytesExt, ComStringExt, NcCopyFromBufferOffset, RuntimeHandle, NC_OK};
 use neocogi_platform_contracts::audio as audio_contracts;
 
 extern crate self as package_projection;
@@ -19,7 +19,7 @@ mod platform_contracts {
 /// A separately generated caller reads nested enums and typed arrays from a canonical producer.
 fn typed_pipeline_contract() {
     use neocogi_platform::render::{abi, source::PipelineDesc};
-    let source: ComPtr<gpu_contracts::IGpuPipelineSourceAbi> = PipelineDesc {
+    let source: ComArc<gpu_contracts::IGpuPipelineSourceAbi> = PipelineDesc {
         state: abi::GpuPipelineInfo {
             blend: abi::GpuBlendState::Blend {
                 color: abi::GpuBlendEquation::Subtract {
@@ -49,7 +49,7 @@ fn typed_pipeline_contract() {
     .query()
     .unwrap();
     assert_eq!(
-        source.info().unwrap().blend,
+        source.info().into_result().unwrap().blend,
         gpu_contracts::GpuBlendState::Blend {
             color: gpu_contracts::GpuBlendEquation::Subtract {
                 src: gpu_contracts::GpuBlendFactor::SrcAlpha,
@@ -59,7 +59,7 @@ fn typed_pipeline_contract() {
         }
     );
     let mut bindings = neocogi_com_sdk::NcOutputBuffer::<gpu_contracts::GpuShaderBinding>::new();
-    source.bindings(bindings.output(0, 2)).unwrap();
+    source.bindings(bindings.output(0, 2)).into_result().unwrap();
     assert_eq!(
         bindings.as_slice(),
         [
@@ -83,8 +83,7 @@ fn dynamic_platform_contract(runtime: RuntimeHandle, path: std::path::PathBuf) {
     // SAFETY: Qualification supplies the trusted library built from the extracted shim archive.
     let inspection = unsafe { neocogi_com_host::inspect_plugin_library(&path) }.unwrap();
     let expected_root = platform_contracts::PlatformAbi::INTERFACE_ID;
-    assert_eq!(inspection.description_abi_version, 3);
-    assert_eq!(inspection.core_abi_version, 21);
+    assert_eq!(inspection.abi_version, neocogi_com_sdk::NC_COM_ABI_VERSION);
     assert_eq!(inspection.plugin_id, expected_id);
     assert_eq!(inspection.factory.root_factory_id, expected_root.iid);
     // SAFETY: The generated interface identity borrows an immutable static digest.
@@ -95,17 +94,19 @@ fn dynamic_platform_contract(runtime: RuntimeHandle, path: std::path::PathBuf) {
     assert!(runtime.plugin_info(expected_id).unwrap().is_none());
     // SAFETY: The qualification command supplies the trusted library built from the extracted shim archive.
     // The linked host validates its descriptor and pins the provider code for process lifetime.
-    let id = unsafe { runtime.load_plugin_library(path) };
-    assert_eq!(id, expected_id);
+    let plugin = unsafe { runtime.load_plugin_library(path) };
+    assert_eq!(plugin.plugin_id(), expected_id);
     // A fresh handle must see the registration performed through the original handle.
     let platform = neocogi_com_host::initialize_runtime()
-        .acquire_plugin_root::<platform_contracts::PlatformAbi>(id)
+        .find_plugin(expected_id)
+        .unwrap()
+        .acquire_root::<platform_contracts::PlatformAbi>()
         .unwrap();
-    let audio: ComPtr<audio_contracts::IAudioCapabilitiesAbi> = platform.audio_capabilities().unwrap();
-    assert_eq!(audio.info().unwrap().backend, audio_contracts::AudioBackend::Sdl);
+    let audio: ComArc<audio_contracts::IAudioCapabilitiesAbi> = platform.audio_capabilities().into_result().unwrap();
+    assert_eq!(audio.info().into_result().unwrap().backend, audio_contracts::AudioBackend::Sdl);
     let factory = platform.query::<gpu_contracts::ShaderCompilerFactoryAbi>().unwrap();
     drop(platform);
-    let compiler = factory.create(gpu_contracts::ShaderTarget::GlslEs300).unwrap();
+    let compiler = factory.create(gpu_contracts::ShaderTarget::GlslEs300).into_result().unwrap();
     drop(factory);
     let request = gpu_contracts::ShaderCompileRequest {
         stage: gpu_contracts::GpuShaderStage::Vertex,
@@ -114,16 +115,18 @@ fn dynamic_platform_contract(runtime: RuntimeHandle, path: std::path::PathBuf) {
     let source = b"(module (vertex vs () (returns vec4 (builtin position)) (return (vec4 0.25 0.5 0.75 1.0))))";
     let report = compiler
         .compile_result(request, NcCopyFromBufferOffset::new(0, source), NcCopyFromBufferOffset::new(0, b"vs"))
+        .into_result()
         .unwrap();
-    assert_eq!(report.status().unwrap(), NC_OK.code());
-    assert_eq!(report.target().unwrap(), gpu_contracts::ShaderTarget::GlslEs300);
-    let code = report.code().unwrap();
+    assert_eq!(report.status().into_result().unwrap(), NC_OK.code());
+    assert_eq!(report.target().into_result().unwrap(), gpu_contracts::ShaderTarget::GlslEs300);
+    let code = report.code().into_result().unwrap();
     drop(report);
     let error = compiler
         .compile_result(request, NcCopyFromBufferOffset::new(0, b"(module"), NcCopyFromBufferOffset::new(0, b"vs"))
+        .into_result()
         .unwrap();
-    assert_eq!(error.status().unwrap(), neocogi_com_sdk::NC_E_INVALID_ARG.code());
-    let diagnostic = error.diagnostic().unwrap();
+    assert_eq!(error.status().into_result().unwrap(), neocogi_com_sdk::NC_E_INVALID_ARG.code());
+    let diagnostic = error.diagnostic().into_result().unwrap();
     drop((error, compiler));
     let emitted = code.to_vec().unwrap();
     let emitted = std::str::from_utf8(&emitted).unwrap();
@@ -140,17 +143,17 @@ fn main() {
     dynamic_platform_contract(runtime, path.into());
     typed_pipeline_contract();
     let audio = neocogi_platform::audio::capabilities().unwrap();
-    assert_eq!(audio.info().unwrap().backend, audio_contracts::AudioBackend::Sdl);
+    assert_eq!(audio.info().into_result().unwrap().backend, audio_contracts::AudioBackend::Sdl);
     let mut supported = neocogi_com_sdk::NcOutputBuffer::<audio_contracts::PcmType>::new();
-    audio.pcm_types(supported.output(0, audio.pcm_type_count().unwrap() as usize)).unwrap();
+    audio
+        .pcm_types(supported.output(0, audio.pcm_type_count().into_result().unwrap() as usize))
+        .into_result()
+        .unwrap();
     drop(audio);
     assert!(supported.as_slice().contains(&audio_contracts::PcmType::FixedPoint(32, 16)));
     assert!(supported.as_slice().contains(&audio_contracts::PcmType::UnsignedInteger(8)));
-    let factory: ComPtr<gpu_contracts::ShaderCompilerFactoryAbi> =
-        neocogi_platform::render::compiler::Factory::from_value(neocogi_platform::render::compiler::Factory)
-            .query()
-            .unwrap();
-    let root = factory.create(gpu_contracts::ShaderTarget::GlslEs300).unwrap();
+    let factory: ComArc<gpu_contracts::ShaderCompilerFactoryAbi> = ComArc::new(neocogi_platform::render::compiler::Factory);
+    let root = factory.create(gpu_contracts::ShaderTarget::GlslEs300).into_result().unwrap();
     let source = b"(module (vertex vs () (returns vec4 (builtin position)) (return (vec4 0.0 0.0 0.0 1.0))))";
     let report = root
         .compile_result(
@@ -161,10 +164,11 @@ fn main() {
             NcCopyFromBufferOffset::new(0, source),
             NcCopyFromBufferOffset::new(0, b"vs"),
         )
+        .into_result()
         .unwrap();
-    assert_eq!(report.status().unwrap(), NC_OK.code());
-    assert_eq!(report.target().unwrap(), gpu_contracts::ShaderTarget::GlslEs300);
-    assert_eq!(report.info().unwrap().target, gpu_contracts::ShaderTarget::GlslEs300);
+    assert_eq!(report.status().into_result().unwrap(), NC_OK.code());
+    assert_eq!(report.target().into_result().unwrap(), gpu_contracts::ShaderTarget::GlslEs300);
+    assert_eq!(report.info().into_result().unwrap().target, gpu_contracts::ShaderTarget::GlslEs300);
     // A consumer generated from the merged renderer schema interoperates with
     // ordinary SDK readers by typed QI, including backend format validation.
     use neocogi_platform::render::{
@@ -179,7 +183,7 @@ fn main() {
     let prepared = PreparedShader::new(canonical, abi::GpuShaderStage::Vertex, ShaderTarget::GlslEs300, b"vs", 4 * 1024 * 1024).unwrap();
     assert_eq!(prepared.copy().unwrap().code.target(), ShaderTarget::GlslEs300);
     drop(prepared);
-    let code = report.code().unwrap();
+    let code = report.code().into_result().unwrap();
     let emitted = code.to_vec().unwrap();
     assert!(std::str::from_utf8(&emitted).unwrap().contains("#version 300 es"));
     drop(report);

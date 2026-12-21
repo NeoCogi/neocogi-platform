@@ -49,16 +49,16 @@ fn preflight(requested: Option<&str>, directory: &Path) -> Result<(PathBuf, Opti
 pub fn acquire(
     runtime: neocogi_com_sdk::RuntimeHandle,
     requested: Option<&str>,
-) -> Result<neocogi_com_sdk::ComPtr<sdk::render::platform::PlatformAbi>, RenderError> {
+) -> Result<neocogi_com_sdk::ComArc<sdk::render::platform::PlatformAbi>, RenderError> {
     let executable = std::env::current_exe().map_err(|_| neocogi_com_sdk::NC_E_INVALID_ARG)?;
     let directory = executable.parent().ok_or(neocogi_com_sdk::NC_E_INVALID_ARG)?.join("lib");
     let (path, expected) = preflight(requested, &directory)?;
     // SAFETY: This executable deliberately ships the trusted Cargo-built final root.
     // The SDK validates its metadata and pins implementation code for process lifetime.
-    let id = unsafe { runtime.load_plugin_library(path) };
+    let plugin = unsafe { runtime.load_plugin_library(path) };
     let backend = Backend::ALL
         .into_iter()
-        .find(|backend| id == neocogi_com_sdk::guid_from_qualified_name(backend.plugin_name()))
+        .find(|backend| plugin.plugin_id() == neocogi_com_sdk::guid_from_qualified_name(backend.plugin_name()))
         .ok_or_else(|| RenderError::new(neocogi_com_sdk::NC_E_INVALID_ARG, "Platform library has an unrecognized backend descriptor"))?;
     if let Some(expected) = expected
         && backend != expected
@@ -74,7 +74,7 @@ pub fn acquire(
             ),
         ));
     }
-    runtime.acquire_plugin_root(id).map_err(Into::into)
+    plugin.acquire_root().map_err(Into::into)
 }
 
 /// Standard Cargo command for the normal library, preserving this application's profile.

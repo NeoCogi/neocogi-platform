@@ -1,5 +1,5 @@
 //! Shared canonical derivative pixels, exercised through real compiler/resource COM calls.
-use neocogi_com_sdk::{ComBox, ComPtr, NcCopyFromBufferOffset};
+use neocogi_com_sdk::{ComBox, ComArc, NcCopyFromBufferOffset};
 use neocogi_platform::gpu::{
     GpuDevice,
     abi::*,
@@ -64,7 +64,7 @@ pub fn cases() -> Vec<Case> {
 /// Records a real sealed block without a mesh, test renderer or native callback.
 pub fn block<B: neocogi_platform::gpu::native::NativeResources>(
     gpu: &GpuDevice<B>,
-    resources: &ComPtr<IRenderResourcesAbi>,
+    resources: &ComArc<IRenderResourcesAbi>,
     source: &str,
 ) -> ComBox<IRenderViewBlockAbi> {
     let source = Bytes::source(source.as_bytes().to_vec());
@@ -75,17 +75,21 @@ pub fn block<B: neocogi_platform::gpu::native::NativeResources>(
         .create_shader(GpuShaderStage::Fragment, source.as_com_ref(), NcCopyFromBufferOffset::new(0, b"fs"))
         .unwrap();
     let descriptor = PipelineDesc::default().source().unwrap();
-    let pipeline = resources.create_pipeline(descriptor.as_com_ref(), vs.as_com_ref(), fs.as_com_ref()).unwrap();
-    let mut recording = gpu.broker().begin_frame().unwrap();
+    let pipeline = resources
+        .create_pipeline(descriptor.as_com_ref(), vs.as_com_ref(), fs.as_com_ref())
+        .into_result()
+        .unwrap();
+    let mut recording = gpu.broker().begin_frame().into_result().unwrap();
     let root = Rect { x: 0, y: 0, width: 8, height: 8 };
     let mut session = recording
         .begin_view(RenderViewRoot { local: root, target: root }, resources.as_com_ref())
+        .into_result()
         .unwrap();
-    let mut view = session.view().unwrap();
-    view.bind_pipeline(pipeline.as_com_ref()).unwrap();
-    view.draw(3, 1, 0).unwrap();
-    view.finish().unwrap();
-    let block = session.take_block().unwrap();
-    recording.finish().unwrap();
+    let mut view = session.view().into_result().unwrap();
+    view.bind_pipeline(pipeline.as_com_ref()).into_result().unwrap();
+    view.draw(3, 1, 0).into_result().unwrap();
+    view.finish().into_result().unwrap();
+    let block = session.take_block().into_result().unwrap();
+    recording.finish().into_result().unwrap();
     block
 }

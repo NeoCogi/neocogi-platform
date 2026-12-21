@@ -1,4 +1,5 @@
 //! Generated COM receipts against independently connected clients on a private Wayland server.
+use neocogi_com_sdk::ComResult;
 use super::*;
 use std::{
     fs,
@@ -59,7 +60,7 @@ impl Drop for Peer {
 }
 
 /// Records exact receipt copies and models removal of cut text only upon accepted writes.
-#[com_object(interfaces(IClipboardCompletion))]
+#[com_object(persist = false, interfaces(IClipboardCompletion))]
 struct Receipt {
     /// Native queue ownership is observable without retaining the host.
     host: Weak<NativeHost>,
@@ -70,7 +71,7 @@ struct Receipt {
 }
 impl IClipboardCompletion for Receipt {
     /// Copied data and cut decisions occur with no route borrow from the clipboard service.
-    fn complete(&self, status: i32, text: NcCopyFromBufferOffset<'_, u8>) -> Result<(), NcStatus> {
+    fn complete(&self, status: i32, text: NcCopyFromBufferOffset<'_, u8>) -> ComResult<(), NcStatus> {
         if let Some(host) = self.host.upgrade() {
             assert!(host.queues.try_borrow_mut().is_ok(), "host route borrow crossed the COM callback");
         }
@@ -80,35 +81,35 @@ impl IClipboardCompletion for Receipt {
             self.cut.borrow_mut().take();
         }
         self.received.borrow_mut().push((status, text));
-        Ok(())
+        ComResult::Ok(())
     }
 }
 
 /// Reenters the same public clipboard using a separate completion.
-#[com_object(interfaces(IClipboardCompletion))]
+#[com_object(persist = false, interfaces(IClipboardCompletion))]
 struct ReenterRead {
     /// The focused route remains available throughout both reads.
-    clipboard: ComPtr<ITextClipboardAbi>,
+    clipboard: ComArc<ITextClipboardAbi>,
     /// Observes the nested detached result independently.
-    nested: ComPtr<IClipboardCompletionAbi>,
+    nested: ComArc<IClipboardCompletionAbi>,
 }
 impl IClipboardCompletion for ReenterRead {
     /// Validates the original result before synchronously repeating the native operation.
-    fn complete(&self, status: i32, text: NcCopyFromBufferOffset<'_, u8>) -> Result<(), NcStatus> {
+    fn complete(&self, status: i32, text: NcCopyFromBufferOffset<'_, u8>) -> ComResult<(), NcStatus> {
         assert_eq!((status, text.offset(), text.as_slice()), (0, 0, SELECTION.as_bytes()));
-        self.clipboard.read(self.nested.as_com_ref())
+        self.clipboard.read(neocogi_com_sdk::SharedBorrow::from_arc(&self.nested))
     }
 }
 
 /// Observes a real compositor key through the public input route.
-#[com_object(interfaces(IInputSink))]
+#[com_object(persist = false, interfaces(IInputSink))]
 struct InputProbe {
     /// Shared observation of the real key delivered after write rejection.
     pressed: Rc<Cell<bool>>,
 }
 impl IInputSink for InputProbe {
     /// F9 is sent by the private compositor harness after the write has rejected.
-    fn input(&self, input: UiInput, _: NcCopyFromBufferOffset<'_, u8>) -> Result<(), NcStatus> {
+    fn input(&self, input: UiInput, _: NcCopyFromBufferOffset<'_, u8>) -> ComResult<(), NcStatus> {
         if matches!(
             input,
             UiInput::Key(KeyStroke {
@@ -119,23 +120,23 @@ impl IInputSink for InputProbe {
         ) {
             self.pressed.set(true);
         }
-        Ok(())
+        ComResult::Ok(())
     }
 }
 
 /// Pumps the public route until SDL has dispatched all currently available input.
-fn poll(window: &ComPtr<IPlatformWindowAbi>, sink: &ComPtr<IInputSinkAbi>) {
-    while window.poll(sink.as_com_ref()).unwrap() == PollStatus::Event {}
+fn poll(window: &ComArc<IPlatformWindowAbi>, sink: &ComArc<IInputSinkAbi>) {
+    while window.poll(sink.as_com_ref()).into_result().unwrap() == PollStatus::Event {}
 }
 
 /// Maps the native toplevel by presenting its first buffer so it can receive keyboard focus.
-fn map_window(window: &ComPtr<IPlatformWindowAbi>) {
+fn map_window(window: &ComArc<IPlatformWindowAbi>) {
     let renderer = window.query::<IRendererAbi>().unwrap();
-    let empty = Empty::from_value(Empty).query::<IRenderStreamAbi>().unwrap();
+    let empty = ComArc::<IRenderStreamAbi>::new(Empty);
     renderer
         .render(
             RenderInfo {
-                size: window.size().unwrap(),
+                size: window.size().into_result().unwrap(),
                 block_count: 0,
                 ..info()
             },
@@ -250,25 +251,21 @@ fn exercise_empty_route() {
     let id = native.device.window.id();
     let keyboard = native.device.host.video.sdl().keyboard();
     let received = Rc::new(RefCell::new(Vec::new()));
-    let receipt = Receipt::from_value(Receipt {
+    let receipt = ComArc::<IClipboardCompletionAbi>::new(Receipt {
         host: Rc::downgrade(&native.device.host),
         cut: Rc::new(RefCell::new(None)),
         received: received.clone(),
-    })
-    .query::<IClipboardCompletionAbi>()
-    .unwrap();
-    let window = WindowObject::from_value(native).query::<IPlatformWindowAbi>().unwrap();
-    let clipboard = window.clipboard().unwrap();
-    let sink = InputProbe::from_value(InputProbe { pressed: Rc::new(Cell::new(false)) })
-        .query::<IInputSinkAbi>()
-        .unwrap();
+    });
+    let window = ComArc::<IPlatformWindowAbi>::new(native);
+    let clipboard = window.clipboard().into_result().unwrap();
+    let sink = ComArc::<IInputSinkAbi>::new(InputProbe { pressed: Rc::new(Cell::new(false)) });
     map_window(&window);
     wait_for("focus with no existing selection", || {
         poll(&window, &sink);
         keyboard.focused_window_id() == Some(id)
     });
     sdl2::set_error("unrelated earlier SDL error").unwrap();
-    clipboard.read(receipt.as_com_ref()).unwrap();
+    clipboard.read(neocogi_com_sdk::SharedBorrow::from_arc(&receipt)).into_result().unwrap();
     assert_eq!(received.borrow().as_slice(), [(0, String::new())]);
 }
 
@@ -281,21 +278,19 @@ fn exercise_platform(directory: &Path) {
     let id = native.device.window.id();
     let keyboard = native.device.host.video.sdl().keyboard();
     assert_eq!(native.device.host.video.current_video_driver(), "wayland");
-    let window = WindowObject::from_value(native).query::<IPlatformWindowAbi>().unwrap();
-    let clipboard = window.clipboard().unwrap();
-    let graphics = window.graphics_host().unwrap();
+    let window = ComArc::<IPlatformWindowAbi>::new(native);
+    let clipboard = window.clipboard().into_result().unwrap();
+    let graphics = window.graphics_host().into_result().unwrap();
     map_window(&window);
     let key = Rc::new(Cell::new(false));
-    let sink = InputProbe::from_value(InputProbe { pressed: key.clone() }).query::<IInputSinkAbi>().unwrap();
+    let sink = ComArc::<IInputSinkAbi>::new(InputProbe { pressed: key.clone() });
     let cut = Rc::new(RefCell::new(None));
     let received = Rc::new(RefCell::new(Vec::new()));
-    let receipt = Receipt::from_value(Receipt {
+    let receipt = ComArc::<IClipboardCompletionAbi>::new(Receipt {
         host: host.clone(),
         cut: cut.clone(),
         received: received.clone(),
-    })
-    .query::<IClipboardCompletionAbi>()
-    .unwrap();
+    });
 
     let wait_for_selection = || {
         wait_for("focused routed read of external Unicode", || {
@@ -303,25 +298,23 @@ fn exercise_platform(directory: &Path) {
             if keyboard.focused_window_id() != Some(id) {
                 return false;
             }
-            clipboard.read(receipt.as_com_ref()).unwrap();
+            clipboard.read(neocogi_com_sdk::SharedBorrow::from_arc(&receipt)).into_result().unwrap();
             let mut results = received.borrow_mut();
             assert_eq!(results.len(), 1);
             results.pop().unwrap() == (0, SELECTION.into())
         })
     };
     wait_for_selection();
-    let reenter = ReenterRead::from_value(ReenterRead {
+    let reenter = ComArc::<IClipboardCompletionAbi>::new(ReenterRead {
         clipboard: clipboard.clone(),
         nested: receipt.clone(),
-    })
-    .query::<IClipboardCompletionAbi>()
-    .unwrap();
-    clipboard.read(reenter.as_com_ref()).unwrap();
+    });
+    clipboard.read(neocogi_com_sdk::SharedBorrow::from_arc(&reenter)).into_result().unwrap();
     assert_eq!(std::mem::take(&mut *received.borrow_mut()), [(0, SELECTION.into())]);
     for mode in ["stall-before-data", "stall-after-prefix"] {
         let marker = directory.join(mode);
         fs::write(&marker, []).unwrap();
-        clipboard.read(receipt.as_com_ref()).unwrap();
+        clipboard.read(neocogi_com_sdk::SharedBorrow::from_arc(&receipt)).into_result().unwrap();
         fs::remove_file(marker).unwrap();
         assert_eq!(
             std::mem::take(&mut *received.borrow_mut()),
@@ -332,10 +325,19 @@ fn exercise_platform(directory: &Path) {
     }
     *cut.borrow_mut() = Some(CUT.into());
     for input in [NcCopyFromBufferOffset::new(1, b"bad"), NcCopyFromBufferOffset::new(0, b"\0")] {
-        assert_eq!(clipboard.write(input, receipt.as_com_ref()), Err(NC_E_INVALID_ARG));
+        assert_eq!(
+            clipboard.write(input, neocogi_com_sdk::SharedBorrow::from_arc(&receipt)),
+            ComResult::Err(NC_E_INVALID_ARG)
+        );
     }
     assert!(received.borrow().is_empty());
-    clipboard.write(NcCopyFromBufferOffset::new(0, CUT.as_bytes()), receipt.as_com_ref()).unwrap();
+    clipboard
+        .write(
+            NcCopyFromBufferOffset::new(0, CUT.as_bytes()),
+            neocogi_com_sdk::SharedBorrow::from_arc(&receipt),
+        )
+        .into_result()
+        .unwrap();
     assert_eq!(received.borrow().as_slice(), [(PLATFORM_E_BACKEND.code(), String::new())]);
     assert_eq!(cut.borrow().as_deref(), Some(CUT));
 
@@ -352,7 +354,7 @@ fn exercise_platform(directory: &Path) {
     assert!(device.upgrade().is_some(), "graphics must still own the actual native window");
     assert_eq!(keyboard.focused_window_id(), Some(id), "SDL still sees the retained native window as focused");
     assert!(!host.upgrade().unwrap().queues.borrow().contains_key(&id), "the public input route ended");
-    clipboard.read(receipt.as_com_ref()).unwrap();
+    clipboard.read(neocogi_com_sdk::SharedBorrow::from_arc(&receipt)).into_result().unwrap();
     assert_eq!(
         received.borrow().as_slice(),
         [(PLATFORM_E_BACKEND.code(), String::new()), (PLATFORM_E_BACKEND.code(), String::new())]
@@ -369,7 +371,7 @@ fn exercise_platform(directory: &Path) {
     });
     drop(graphics);
     assert!(host.upgrade().is_none(), "the clipboard holds only a weak host");
-    clipboard.read(receipt.as_com_ref()).unwrap();
+    clipboard.read(neocogi_com_sdk::SharedBorrow::from_arc(&receipt)).into_result().unwrap();
     assert_eq!(received.borrow().last(), Some(&(PLATFORM_E_BACKEND.code(), String::new())));
     assert_eq!(received.borrow().len(), 3);
 }

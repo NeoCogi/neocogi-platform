@@ -1,7 +1,7 @@
 //! Viewer command-line and optional real software-GPU qualification.
 use super::*;
 #[cfg(feature = "test-support")]
-use neocogi_com_sdk::{ComRef, NcOutputWriter, NC_E_OUT_OF_RANGE};
+use neocogi_com_sdk::{ComResult, ComRef, NcOutputWriter, NC_E_OUT_OF_RANGE};
 
 /// SDL permits one event-pump owner per process. Native cases hold this permit until
 /// every window/context/resource drops, while CPU-only scene tests remain independent.
@@ -90,7 +90,7 @@ fn large_finite_camera_frame_retains_native_triangle_coverage() {
     let lighting = camera_lighting(Background::Hidden);
     let native = neocogi_platform_examples::sdk::platform::testing::window("finite glTF camera", Size { width: 64, height: 64 }).unwrap();
     let target = Target::new(native.window).unwrap();
-    let size = target.window.size().unwrap();
+    let size = target.window.size().into_result().unwrap();
     assert_eq!(size.width, size.height);
     let coverage = [(1, 1.0), (2, 2e36)].map(|(invocation, scale)| {
         let scene = camera_triangle(scale);
@@ -104,14 +104,14 @@ fn large_finite_camera_frame_retains_native_triangle_coverage() {
         let offset = ((size.height / 2 * size.width + size.width / 2) * 4) as usize;
         assert!(pixels[offset] > 180, "scale {scale:e} center pixel {:?}", &pixels[offset..offset + 4]);
         assert_ne!(&pixels[offset..offset + 4], &pixels[..4], "scale {scale:e} must draw a silhouette");
-        pixels.chunks_exact(4).map(|pixel| pixel != &pixels[..4]).collect::<Vec<_>>()
+        pixels.as_chunks::<4>().0.iter().map(|pixel| pixel != &pixels[..4]).collect::<Vec<_>>()
     });
     assert_eq!(coverage[0], coverage[1]);
 }
 
 /// Records any attempted frame-side effect through the generated COM calls.
 #[cfg(feature = "test-support")]
-#[com_object(interfaces(IRenderHost, IRenderer))]
+#[com_object(persist = false, interfaces(IRenderHost, IRenderer))]
 struct FrameEntryProbe {
     /// Shared with the upload capabilities and retained after fixture teardown.
     entries: Rc<RefCell<Vec<&'static str>>>,
@@ -129,45 +129,45 @@ impl FrameEntryProbe {
 #[cfg(feature = "test-support")]
 impl IRenderDriverBound for FrameEntryProbe {
     /// A skipped frame needs no driver identity.
-    fn driver_identity(&self) -> Result<ComPtr<IRenderDriverIdentityAbi>, NcStatus> {
-        self.reject("driver identity")
+    fn driver_identity(&self) -> ComResult<ComArc<IRenderDriverIdentityAbi>, NcStatus> {
+        self.reject("driver identity").into()
     }
 }
 
 #[cfg(feature = "test-support")]
 impl IRenderHost for FrameEntryProbe {
     /// Captures maintenance entry before any provider work.
-    fn maintain_result(&self) -> Result<ComPtr<IRenderOutcomeAbi>, NcStatus> {
-        self.reject("maintenance")
+    fn maintain_result(&self) -> ComResult<ComArc<IRenderOutcomeAbi>, NcStatus> {
+        self.reject("maintenance").into()
     }
 
     /// Rejected frames must never import a texture.
-    fn import_texture_result(&self, _: ComRef<'_, IRenderResourcesAbi>, _: ComRef<'_, ITextureAbi>) -> Result<ComBox<ITextureImportResultAbi>, NcStatus> {
-        self.reject("texture import")
+    fn import_texture_result(&self, _: ComRef<'_, IRenderResourcesAbi>, _: ComRef<'_, ITextureAbi>) -> ComResult<ComBox<ITextureImportResultAbi>, NcStatus> {
+        self.reject("texture import").into()
     }
 
     /// Rejected frames must never prepare a texture.
-    fn prepare_texture_result(&self, _: ComRef<'_, IRenderResourcesAbi>, _: ComRef<'_, IGpuBufferAbi>) -> Result<ComPtr<IRenderOutcomeAbi>, NcStatus> {
-        self.reject("texture preparation")
+    fn prepare_texture_result(&self, _: ComRef<'_, IRenderResourcesAbi>, _: ComRef<'_, IGpuBufferAbi>) -> ComResult<ComArc<IRenderOutcomeAbi>, NcStatus> {
+        self.reject("texture preparation").into()
     }
 
     /// Captures recording admission before any native recorder exists.
-    fn recording_broker(&self) -> Result<ComPtr<IRenderViewBrokerAbi>, NcStatus> {
-        self.reject("recording broker")
+    fn recording_broker(&self) -> ComResult<ComArc<IRenderViewBrokerAbi>, NcStatus> {
+        self.reject("recording broker").into()
     }
 }
 
 #[cfg(feature = "test-support")]
 impl IRenderer for FrameEntryProbe {
     /// Captures entry before any renderer work.
-    fn render_result(&self, _: RenderInfo, _: ComRef<'_, IRenderStreamAbi>) -> Result<ComPtr<IRenderOutcomeAbi>, NcStatus> {
-        self.reject("renderer")
+    fn render_result(&self, _: RenderInfo, _: ComRef<'_, IRenderStreamAbi>) -> ComResult<ComArc<IRenderOutcomeAbi>, NcStatus> {
+        self.reject("renderer").into()
     }
 }
 
 /// Replaces a single frame uniform with the same declared shape and observable upload entry.
 #[cfg(feature = "test-support")]
-#[com_object(interfaces(IGpuBuffer), ownership = exclusive)]
+#[com_object(persist = false, interfaces(IGpuBuffer), ownership = exclusive)]
 struct UploadEntryProbe {
     /// Exact metadata from the production buffer replaced by this fixture.
     info: GpuBufferInfo,
@@ -178,27 +178,27 @@ struct UploadEntryProbe {
 #[cfg(feature = "test-support")]
 impl IRenderDriverBound for UploadEntryProbe {
     /// These test buffers never pretend to belong to the window's driver.
-    fn driver_identity(&self) -> Result<ComPtr<IRenderDriverIdentityAbi>, NcStatus> {
-        Err(neocogi_com_sdk::NC_E_INVALID_ARG)
+    fn driver_identity(&self) -> ComResult<ComArc<IRenderDriverIdentityAbi>, NcStatus> {
+        ComResult::Err(neocogi_com_sdk::NC_E_INVALID_ARG)
     }
 }
 
 #[cfg(feature = "test-support")]
 impl IGpuBuffer for UploadEntryProbe {
     /// Permits the typed wrapper's setup-time shape check.
-    fn info(&self) -> Result<GpuBufferInfo, NcStatus> {
-        Ok(self.info)
+    fn info(&self) -> ComResult<GpuBufferInfo, NcStatus> {
+        ComResult::Ok(self.info)
     }
 
     /// Records even uploads that would leave identical bytes in the original buffer.
-    fn upload(&mut self, _: NcCopyFromBufferOffset<'_, u8>) -> Result<(), NcStatus> {
+    fn upload(&mut self, _: NcCopyFromBufferOffset<'_, u8>) -> ComResult<(), NcStatus> {
         self.entries.borrow_mut().push("uniform upload");
-        Err(neocogi_com_sdk::NC_E_INVALID_ARG)
+        ComResult::Err(neocogi_com_sdk::NC_E_INVALID_ARG)
     }
 
     /// No application frame reads uniform contents back.
-    fn read(&self, _: NcOutputWriter<'_, u8>) -> Result<(), NcStatus> {
-        Err(neocogi_com_sdk::NC_E_INVALID_ARG)
+    fn read(&self, _: NcOutputWriter<'_, u8>) -> ComResult<(), NcStatus> {
+        ComResult::Err(neocogi_com_sdk::NC_E_INVALID_ARG)
     }
 }
 
@@ -217,11 +217,11 @@ fn unrepresentable_camera_frame_returns_owned_error_before_frame_entry() {
         let lighting = camera_lighting(Background::Environment);
         let native = neocogi_platform_examples::sdk::platform::testing::window("out of range glTF camera", Size { width: 64, height: 64 }).unwrap();
         let mut target = Target::new(native.window).unwrap();
-        let size = target.window.size().unwrap();
+        let size = target.window.size().into_result().unwrap();
         assert_eq!(size.width, size.height);
         let camera = Camera::new(center, radius, size);
         let mut graphics = Graphics::new(&scene, prepare_materials(&scene).unwrap(), &lighting.environment, &target.resources).unwrap();
-        let probe = FrameEntryProbe::from_value(FrameEntryProbe { entries: entries.clone() });
+        let probe = ComArc::<neocogi_com_sdk::IUnknown>::new(FrameEntryProbe { entries: entries.clone() });
         target.host = probe.query().unwrap();
         target.renderer = probe.query().unwrap();
         for uniform in [&mut graphics.camera, &mut graphics.sky, &mut graphics.lighting]
@@ -229,12 +229,10 @@ fn unrepresentable_camera_frame_returns_owned_error_before_frame_entry() {
             .chain(&mut graphics.skins)
             .chain(&mut graphics.parameters)
         {
-            let buffer = UploadEntryProbe::into_box(UploadEntryProbe {
+            let buffer = ComBox::new(UploadEntryProbe {
                 entries: entries.clone(),
                 info: uniform.info(),
-            })
-            .query()
-            .unwrap();
+            });
             *uniform = TypedGpuBuffer::wrap(buffer).unwrap();
         }
         target.render(&scene, &mut graphics, &camera, 0., &lighting, 1).unwrap_err()
@@ -657,7 +655,10 @@ fn normals_preserve_rotation_mirroring_and_skin_interpolation() {
     }
     .source()
     .unwrap();
-    let pipeline = resources.create_pipeline(descriptor.as_com_ref(), vs.as_com_ref(), fs.as_com_ref()).unwrap();
+    let pipeline = resources
+        .create_pipeline(descriptor.as_com_ref(), vs.as_com_ref(), fs.as_com_ref())
+        .into_result()
+        .unwrap();
     let rotate = |xy, z| [[0., xy, 0.], [-xy, 0., 0.], [0., 0., z]];
     let cases = [
         ("unit", vec![rotate(1., 1.)], None, 1., false),
@@ -709,11 +710,12 @@ fn normals_preserve_rotation_mirroring_and_skin_interpolation() {
         let frame = buffer(resources, GpuBufferRole::Uniform, frame).unwrap();
         target
             .submit(size, (index + 1) as u64, |view| {
-                view.bind_pipeline(pipeline.as_com_ref())?;
-                view.bind_uniform_buffer(GpuShaderStage::Vertex, 0, frame.as_com_ref(), 0, 64)?;
-                view.bind_uniform_buffer(GpuShaderStage::Vertex, 1, skin.as_com_ref(), 0, (MAX_JOINTS * 64) as u64)?;
-                view.bind_vertex_buffer(0, vertices.as_com_ref(), 0)?;
-                view.draw(3, 1, 0)
+                view.bind_pipeline(pipeline.as_com_ref()).into_result()?;
+                view.bind_uniform_buffer(GpuShaderStage::Vertex, 0, frame.as_com_ref(), 0, 64).into_result()?;
+                view.bind_uniform_buffer(GpuShaderStage::Vertex, 1, skin.as_com_ref(), 0, (MAX_JOINTS * 64) as u64)
+                    .into_result()?;
+                view.bind_vertex_buffer(0, vertices.as_com_ref(), 0).into_result()?;
+                view.draw(3, 1, 0).into_result()
             })
             .unwrap();
         let pixels = native.probe.pixels().unwrap();
@@ -782,7 +784,7 @@ fn models_render_animate_and_respond_to_arcball_pan_zoom() {
         let mut graphics =
             Graphics::new(&scene, prepare_materials(&scene).unwrap(), &lighting.environment, &target.resources).expect("validated sample pipeline");
         let (center, radius) = scene.bounds();
-        let mut camera = Camera::new(center, radius, window.size().unwrap());
+        let mut camera = Camera::new(center, radius, window.size().into_result().unwrap());
         let mut invocation = 0;
         let mut draw = |camera: &Camera, lighting: &Lighting, time: f32| {
             invocation += 1;
@@ -821,7 +823,7 @@ fn models_render_animate_and_respond_to_arcball_pan_zoom() {
         );
         if let Ok(directory) = std::env::var("NEOCOGI_GLTF_CAPTURE") {
             let pixels = if model == "DamagedHelmet" {
-                let mut preview = Camera::new(center, radius, window.size().unwrap());
+                let mut preview = Camera::new(center, radius, window.size().into_result().unwrap());
                 // A sideward/downward arcball drag puts the eye slightly above and
                 // beside the helmet. Keep the interactive reset view unchanged.
                 preview.input(UiInput::Down {
@@ -918,7 +920,7 @@ fn hdr_interpolation_probe() {
         regions: [region; environment::REGION_COUNT],
     };
     let image = texture(&target.resources, Size { width: 2, height: 1 }, data.pixels.clone()).unwrap();
-    let sampler = target.resources.create_sampler(GpuSamplerDesc::default()).unwrap();
+    let sampler = target.resources.create_sampler(GpuSamplerDesc::default()).into_result().unwrap();
     let shader = Bytes::source(neocogi_platform_examples::shaders::lighting(
         r#"
 (vertex vs ((index u32 (builtin vertex_index))) (returns vec4 (builtin position)) (let points ((array vec2 3) (vec2 (- 1.0) (- 1.0)) (vec2 3.0 (- 1.0)) (vec2 (- 1.0) 3.0))) (return (vec4 (index points index) 0.5 1.0)))
@@ -953,19 +955,22 @@ fn hdr_interpolation_probe() {
     let pipeline = target
         .resources
         .create_pipeline(description.as_com_ref(), vs.as_com_ref(), fs.as_com_ref())
+        .into_result()
         .unwrap();
     target
-        .submit(target.window.size().unwrap(), 1, |view| {
-            view.bind_pipeline(pipeline.as_com_ref())?;
+        .submit(target.window.size().into_result().unwrap(), 1, |view| {
+            view.bind_pipeline(pipeline.as_com_ref()).into_result()?;
             let uniform = TypedGpuBufferFactory::new(target.resources.clone()).create_static(
                 TypedGpuBufferDesc::Uniform {
                     element_count: u64::from(environment::UNIFORM_BYTES),
                 },
                 &data.uniforms(1., 1.),
             )?;
-            view.bind_uniform_buffer(GpuShaderStage::Fragment, 1, uniform.as_gpu_buffer(), 0, u64::from(environment::UNIFORM_BYTES))?;
-            view.bind_texture(GpuShaderStage::Fragment, 1, image.as_com_ref(), sampler.as_com_ref())?;
-            view.draw(3, 1, 0)
+            view.bind_uniform_buffer(GpuShaderStage::Fragment, 1, uniform.as_gpu_buffer(), 0, u64::from(environment::UNIFORM_BYTES))
+                .into_result()?;
+            view.bind_texture(GpuShaderStage::Fragment, 1, image.as_com_ref(), sampler.as_com_ref())
+                .into_result()?;
+            view.draw(3, 1, 0).into_result()
         })
         .unwrap();
     let pixels = native.probe.pixels().unwrap();

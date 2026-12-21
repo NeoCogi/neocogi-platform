@@ -107,9 +107,10 @@ Left-drag rotates, right/middle-drag pans, and the wheel zooms. Press R to reset
 Space to pause animation, B to toggle the skybox, or Escape to close. See the [example guide](examples/native/gltf/README.md)
 for backend selection, bounded headless runs, supported glTF features and asset licenses.
 
-Platform `0.4.0` pins the COM base, SDK, host, serialization and IDL compiler to
-`0.4.0` and uses provisional COM ABI v3, core generation 21. Rebuild
-the host, providers and generated consumers together. Shared dependencies
+Platform `0.5.0-wip` pins the COM base, SDK, host, serialization and IDL
+compiler to `0.5.0-alpha.1` (ABI v4). Regenerate bindings and rebuild the
+host, providers and consumers together. Native plugins export
+`nc_get_plugin_descriptor`. Shared dependencies
 participate in one application Cargo graph.
 Independent builds can reuse compatible artifacts through `CARGO_TARGET_DIR`.
 

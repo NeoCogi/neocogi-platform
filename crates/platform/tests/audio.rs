@@ -1,6 +1,6 @@
 //! Real SDL dummy devices and generated COM calls; no display, GPU or physical microphone is used.
 #![cfg(not(target_arch = "wasm32"))]
-use neocogi_com_sdk::{ComBox, ComStringExt, NcCopyFromBufferOffset, NcOutputBuffer, NC_E_INVALID_ARG, NC_E_NOINTERFACE};
+use neocogi_com_sdk::{ComResult, ComBox, ComStringExt, NcCopyFromBufferOffset, NcOutputBuffer, NC_E_INVALID_ARG, NC_E_NOINTERFACE};
 use neocogi_platform::audio::*;
 use std::time::{Duration, Instant};
 
@@ -29,14 +29,14 @@ fn dropped(info: AudioInfo) -> u64 {
 /// Native requests complete synchronously; a wrong direction must preserve their untaken stream.
 fn playback(config: AudioConfig) -> ComBox<IAudioPlaybackAbi> {
     let mut request = open(AudioDirection::Playback, config).unwrap();
-    assert_eq!(request.poll().unwrap(), AudioOpenState::Ready);
-    assert_eq!(request.take_capture().err().unwrap(), NC_E_NOINTERFACE);
-    assert_eq!(request.poll().unwrap(), AudioOpenState::Ready);
-    let stream = request.take_playback().unwrap();
-    assert_eq!(request.poll().unwrap(), AudioOpenState::Taken);
-    assert_eq!(request.take_playback().err().unwrap(), AUDIO_E_STATE);
-    request.cancel().unwrap();
-    assert_eq!(request.poll().unwrap(), AudioOpenState::Taken);
+    assert_eq!(request.poll().into_result().unwrap(), AudioOpenState::Ready);
+    assert_eq!(request.take_capture().into_result().err().unwrap(), NC_E_NOINTERFACE);
+    assert_eq!(request.poll().into_result().unwrap(), AudioOpenState::Ready);
+    let stream = request.take_playback().into_result().unwrap();
+    assert_eq!(request.poll().into_result().unwrap(), AudioOpenState::Taken);
+    assert_eq!(request.take_playback().into_result().err().unwrap(), AUDIO_E_STATE);
+    request.cancel().into_result().unwrap();
+    assert_eq!(request.poll().into_result().unwrap(), AudioOpenState::Taken);
     assert_eq!(stream.query_ref::<IAudioCaptureAbi>().err().unwrap(), NC_E_NOINTERFACE);
     stream
 }
@@ -67,7 +67,7 @@ fn native_playback_capture_and_owned_failures() {
         ..AudioConfig::stereo()
     };
     let capabilities = neocogi_platform::audio::capabilities().unwrap();
-    let info = capabilities.info().unwrap();
+    let info = capabilities.info().into_result().unwrap();
     assert_eq!(info.backend, AudioBackend::Sdl);
     assert!(matches!(info.playback, AudioSupport::Available { access: AudioAccess::System, .. }));
     assert!(matches!(info.capture, AudioSupport::Available { access: AudioAccess::System, .. }));
@@ -98,77 +98,89 @@ fn native_playback_capture_and_owned_failures() {
     ] {
         let config = AudioConfig { format, ..config };
         let mut output = playback(config);
-        assert_eq!(output.info().unwrap().state, AudioState::Paused);
+        assert_eq!(output.info().into_result().unwrap().state, AudioState::Paused);
         let bytes = pcm(config, 128, 0.25);
         output.write_f32(&[0.25; 256]).unwrap();
-        assert_eq!(output.info().unwrap().queued_frames(), 128);
-        assert_eq!(output.write(NcCopyFromBufferOffset::new(0, &pcm(config, 1, 0.))), Err(AUDIO_E_LIMIT));
-        assert_eq!(output.info().unwrap().queued_frames(), 128);
-        assert_eq!(output.write(NcCopyFromBufferOffset::new(1, &bytes)), Err(NC_E_INVALID_ARG));
+        assert_eq!(output.info().into_result().unwrap().queued_frames(), 128);
+        assert_eq!(
+            output.write(NcCopyFromBufferOffset::new(0, &pcm(config, 1, 0.))),
+            neocogi_com_sdk::ComResult::Err(AUDIO_E_LIMIT)
+        );
+        assert_eq!(output.info().into_result().unwrap().queued_frames(), 128);
+        assert_eq!(
+            output.write(NcCopyFromBufferOffset::new(1, &bytes)),
+            neocogi_com_sdk::ComResult::Err(NC_E_INVALID_ARG)
+        );
         if matches!(format.sample_type, PcmType::FloatingPoint(_)) {
             let invalid: Vec<_> = [0f32, f32::NAN].iter().flat_map(|sample| sample.to_le_bytes()).collect();
-            assert_eq!(output.write(NcCopyFromBufferOffset::new(0, &invalid)), Err(NC_E_INVALID_ARG));
-            assert_eq!(output.info().unwrap().queued_frames(), 128);
+            assert_eq!(
+                output.write(NcCopyFromBufferOffset::new(0, &invalid)),
+                neocogi_com_sdk::ComResult::Err(NC_E_INVALID_ARG)
+            );
+            assert_eq!(output.info().into_result().unwrap().queued_frames(), 128);
         }
-        output.start().unwrap();
-        output.start().unwrap();
-        assert_eq!(output.clear(), Err(AUDIO_E_STATE));
+        output.start().into_result().unwrap();
+        output.start().into_result().unwrap();
+        assert_eq!(output.clear(), neocogi_com_sdk::ComResult::Err(AUDIO_E_STATE));
         let deadline = Instant::now() + Duration::from_secs(2);
-        while silent(output.info().unwrap()) == 0 {
+        while silent(output.info().into_result().unwrap()) == 0 {
             assert!(Instant::now() < deadline, "dummy playback callback did not run");
             std::thread::sleep(Duration::from_millis(5));
         }
-        output.pause().unwrap();
-        output.pause().unwrap();
-        output.clear().unwrap();
-        assert_eq!(output.info().unwrap().queued_frames(), 0);
-        output.close().unwrap();
-        output.close().unwrap();
-        assert_eq!(output.info().unwrap().state, AudioState::Closed);
-        assert!(silent(output.info().unwrap()) > 0);
-        assert_eq!(output.write(NcCopyFromBufferOffset::new(0, &bytes)), Err(AUDIO_E_STATE));
-        assert_eq!(output.start(), Err(AUDIO_E_STATE));
+        output.pause().into_result().unwrap();
+        output.pause().into_result().unwrap();
+        output.clear().into_result().unwrap();
+        assert_eq!(output.info().into_result().unwrap().queued_frames(), 0);
+        output.close().into_result().unwrap();
+        output.close().into_result().unwrap();
+        assert_eq!(output.info().into_result().unwrap().state, AudioState::Closed);
+        assert!(silent(output.info().into_result().unwrap()) > 0);
+        assert_eq!(
+            output.write(NcCopyFromBufferOffset::new(0, &bytes)),
+            neocogi_com_sdk::ComResult::Err(AUDIO_E_STATE)
+        );
+        assert_eq!(output.start(), neocogi_com_sdk::ComResult::Err(AUDIO_E_STATE));
     }
     let mut cancelled = open(AudioDirection::Playback, config).unwrap();
-    cancelled.cancel().unwrap();
-    assert_eq!(cancelled.poll().unwrap(), AudioOpenState::Cancelled);
-    assert_eq!(cancelled.take_playback().err().unwrap(), AUDIO_E_STATE);
+    cancelled.cancel().into_result().unwrap();
+    assert_eq!(cancelled.poll().into_result().unwrap(), AudioOpenState::Cancelled);
+    assert_eq!(cancelled.take_playback().into_result().err().unwrap(), AUDIO_E_STATE);
     let mut request = open(AudioDirection::Capture, config).unwrap();
-    assert_eq!(request.take_playback().err().unwrap(), NC_E_NOINTERFACE);
-    let mut capture = request.take_capture().unwrap();
+    assert_eq!(request.take_playback().into_result().err().unwrap(), NC_E_NOINTERFACE);
+    let mut capture = request.take_capture().into_result().unwrap();
     assert_eq!(capture.query_ref::<IAudioPlaybackAbi>().err().unwrap(), NC_E_NOINTERFACE);
     drop(request);
     let mut bytes = NcOutputBuffer::<u8>::new();
-    assert_eq!(capture.read(bytes.output(0, 1024)).unwrap(), 0);
-    capture.start().unwrap();
+    assert_eq!(capture.read(bytes.output(0, 1024)).into_result().unwrap(), 0);
+    capture.start().into_result().unwrap();
     let deadline = Instant::now() + Duration::from_secs(2);
-    while dropped(capture.info().unwrap()) == 0 {
+    while dropped(capture.info().into_result().unwrap()) == 0 {
         assert!(Instant::now() < deadline, "dummy capture callback did not run");
         std::thread::sleep(Duration::from_millis(5));
     }
-    capture.pause().unwrap();
-    let queued = capture.info().unwrap().queued_frames();
+    capture.pause().into_result().unwrap();
+    let queued = capture.info().into_result().unwrap().queued_frames();
     assert_eq!(queued, 128);
-    assert_eq!(capture.read(bytes.output(1, 16)), Err(NC_E_INVALID_ARG));
-    assert_eq!(capture.read(bytes.output(0, 3)), Err(NC_E_INVALID_ARG));
-    assert_eq!(capture.info().unwrap().queued_frames(), queued);
-    let frames = capture.read(bytes.output(0, 512)).unwrap();
+    assert_eq!(capture.read(bytes.output(1, 16)), ComResult::Err(NC_E_INVALID_ARG));
+    assert_eq!(capture.read(bytes.output(0, 3)), ComResult::Err(NC_E_INVALID_ARG));
+    assert_eq!(capture.info().into_result().unwrap().queued_frames(), queued);
+    let frames = capture.read(bytes.output(0, 512)).into_result().unwrap();
     assert_eq!(frames, 64);
     assert_eq!(bytes.as_slice().len(), frames as usize * 8);
     for sample in bytes.as_slice().as_chunks::<4>().0 {
         config.format.decode(sample).unwrap();
     }
     assert_eq!(capture.read_f32(64).unwrap().len(), 128);
-    capture.clear().unwrap();
-    assert_eq!(capture.info().unwrap().queued_frames(), 0);
-    capture.close().unwrap();
-    capture.close().unwrap();
-    assert_eq!(capture.info().unwrap().state, AudioState::Closed);
-    assert_eq!(capture.read(bytes.output(0, 8)), Err(AUDIO_E_STATE));
+    capture.clear().into_result().unwrap();
+    assert_eq!(capture.info().into_result().unwrap().queued_frames(), 0);
+    capture.close().into_result().unwrap();
+    capture.close().into_result().unwrap();
+    assert_eq!(capture.info().into_result().unwrap().state, AudioState::Closed);
+    assert_eq!(capture.read(bytes.output(0, 8)), ComResult::Err(AUDIO_E_STATE));
     let mut invalid = open(AudioDirection::Capture, AudioConfig { sample_rate: 0, ..config }).unwrap();
-    assert_eq!(invalid.poll().unwrap(), AudioOpenState::Failed(NC_E_INVALID_ARG.code()));
-    let text = invalid.message().unwrap();
-    assert_eq!(invalid.take_capture().err().unwrap(), NC_E_INVALID_ARG);
+    assert_eq!(invalid.poll().into_result().unwrap(), AudioOpenState::Failed(NC_E_INVALID_ARG.code()));
+    let text = invalid.message().into_result().unwrap();
+    assert_eq!(invalid.take_capture().into_result().err().unwrap(), NC_E_INVALID_ARG);
     drop(invalid);
     assert!(text.to_string().unwrap().contains("invalid PCM"));
 }
@@ -194,10 +206,10 @@ fn unavailable_audio_driver_has_owned_diagnostic() {
     }
     let _runtime = neocogi_com_host::initialize_runtime();
     let mut failed = open(AudioDirection::Playback, AudioConfig::stereo()).unwrap();
-    let capabilities = neocogi_platform::audio::capabilities().unwrap().info().unwrap();
+    let capabilities = neocogi_platform::audio::capabilities().unwrap().info().into_result().unwrap();
     assert!(matches!(capabilities.playback, AudioSupport::Available { devices: AudioDeviceCount::Failed(status), .. } if status == AUDIO_E_BACKEND.code()));
-    assert_eq!(failed.poll().unwrap(), AudioOpenState::Failed(AUDIO_E_BACKEND.code()));
-    let text = failed.message().unwrap();
+    assert_eq!(failed.poll().into_result().unwrap(), AudioOpenState::Failed(AUDIO_E_BACKEND.code()));
+    let text = failed.message().into_result().unwrap();
     drop(failed);
     assert!(text.to_string().unwrap().contains("neocogi-unavailable-audio-driver"));
 }

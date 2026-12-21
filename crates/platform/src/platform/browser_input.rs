@@ -467,7 +467,7 @@ impl BrowserInputHost {
     pub(super) fn poll(&self, destination: ComRef<'_, IInputSinkAbi>) -> Result<bool, NcStatus> {
         match self.dequeue() {
             Some(PendingInput::Event { event, text }) => {
-                destination.input(event, NcCopyFromBufferOffset::new(0, text.as_bytes()))?;
+                destination.input(event, NcCopyFromBufferOffset::new(0, text.as_bytes())).into_result()?;
                 Ok(true)
             }
             Some(PendingInput::TextLimit) => Err(PLATFORM_E_INPUT_LIMIT),

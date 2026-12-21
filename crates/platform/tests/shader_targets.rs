@@ -1,6 +1,6 @@
 //! Real minimal compiler builds: no test-support feature may enable another output.
 use neocogi_platform::render::abi::*;
-use neocogi_com_sdk::{com_object, ComPtr, NcCopyFromBufferOffset, NcStatus, NcBytes, INcStringAbi, INcBytesAbi, ComBytesExt, NC_OK, NC_E_INVALID_ARG};
+use neocogi_com_sdk::{ComResult, com_object, ComArc, NcCopyFromBufferOffset, NcStatus, NcBytes, INcStringAbi, INcBytesAbi, ComBytesExt, NC_OK, NC_E_INVALID_ARG};
 use neocogi_platform::{
     render::compiler::CompilerObject,
     render::abi::GpuShaderStage,
@@ -28,13 +28,13 @@ fn supported(target: ShaderTarget) -> bool {
 }
 
 /// Invokes the real generated ABI on a compiler with immutable renderer configuration.
-fn compile(target: ShaderTarget) -> ComPtr<IShaderCompilationAbi> {
+fn compile(target: ShaderTarget) -> ComArc<IShaderCompilationAbi> {
     compile_source(target, SOURCE)
 }
 
 /// Compiles real source so wire encoding checks exercise the generated backend-code getter.
-fn compile_source(target: ShaderTarget, source: &str) -> ComPtr<IShaderCompilationAbi> {
-    let root: ComPtr<ShaderCompilerAbi> = CompilerObject::from_value(CompilerObject::new(target).unwrap()).query().unwrap();
+fn compile_source(target: ShaderTarget, source: &str) -> ComArc<IShaderCompilationAbi> {
+    let root: ComArc<ShaderCompilerAbi> = ComArc::new(CompilerObject::new(target).unwrap());
     root.compile_result(
         ShaderCompileRequest {
             stage: GpuShaderStage::Vertex,
@@ -43,6 +43,7 @@ fn compile_source(target: ShaderTarget, source: &str) -> ComPtr<IShaderCompilati
         NcCopyFromBufferOffset::new(0, source.as_bytes()),
         NcCopyFromBufferOffset::new(0, b"vs"),
     )
+    .into_result()
     .unwrap()
 }
 
@@ -55,9 +56,9 @@ fn compiled_formats_match_renderer_backends() {
             continue;
         }
         let report = compile(target);
-        assert_eq!(report.status().unwrap(), NC_OK.code());
-        let info = report.info().unwrap();
-        assert_eq!(report.target().unwrap(), target);
+        assert_eq!(report.status().into_result().unwrap(), NC_OK.code());
+        let info = report.info().into_result().unwrap();
+        assert_eq!(report.target().into_result().unwrap(), target);
         assert_eq!(info.target, target);
         let prepared = PreparedShader::new(report.clone(), GpuShaderStage::Vertex, target, b"vs", 4194304).unwrap();
         assert_eq!(prepared.byte_len() as u64, info.entry_point_byte_count + info.code_byte_count);
@@ -83,7 +84,7 @@ fn repeated_requests_cannot_change_a_compilers_configured_output() {
         .into_iter()
         .filter(|target| supported(*target))
         .map(|target| {
-            let compiler: ComPtr<ShaderCompilerAbi> = CompilerObject::from_value(CompilerObject::new(target).unwrap()).query().unwrap();
+            let compiler: ComArc<ShaderCompilerAbi> = ComArc::new(CompilerObject::new(target).unwrap());
             (target, compiler)
         })
         .collect();
@@ -103,15 +104,16 @@ fn repeated_requests_cannot_change_a_compilers_configured_output() {
                         NcCopyFromBufferOffset::new(0, source.as_bytes()),
                         NcCopyFromBufferOffset::new(0, b"vs"),
                     )
+                    .into_result()
                     .unwrap();
-                assert_eq!(report.status().unwrap(), status.code());
+                assert_eq!(report.status().into_result().unwrap(), status.code());
                 if status == NC_OK {
-                    assert_eq!(report.target().unwrap(), *target);
-                    assert_eq!(report.info().unwrap().target, *target);
+                    assert_eq!(report.target().into_result().unwrap(), *target);
+                    assert_eq!(report.info().into_result().unwrap().target, *target);
                     let prepared = PreparedShader::new(report, GpuShaderStage::Vertex, *target, b"vs", cap as usize).unwrap();
                     assert_eq!(prepared.copy().unwrap().code.target(), *target);
                 } else {
-                    assert_eq!(report.target().unwrap_err(), status);
+                    assert_eq!(report.target().into_result().unwrap_err(), status);
                 }
             }
         }
@@ -119,42 +121,42 @@ fn repeated_requests_cannot_change_a_compilers_configured_output() {
 }
 
 /// A real report with a controlled backend-code getter exercises import without any fallback.
-#[com_object(interfaces(neocogi_platform::render::abi::IShaderCompilation))]
+#[com_object(persist = false, interfaces(neocogi_platform::render::abi::IShaderCompilation))]
 struct ReportProbe {
     /// Actual successful report retains one independently owned code object.
-    inner: ComPtr<IShaderCompilationAbi>,
+    inner: ComArc<IShaderCompilationAbi>,
     /// Independently owned backend bytes or a deliberate getter failure.
-    code: Result<ComPtr<INcBytesAbi>, NcStatus>,
+    code: Result<ComArc<INcBytesAbi>, NcStatus>,
 }
 impl IShaderCompilation for ReportProbe {
-    fn status(&self) -> Result<i32, NcStatus> {
+    fn status(&self) -> ComResult<i32, NcStatus> {
         self.inner.status()
     }
-    fn diagnostic(&self) -> Result<ComPtr<INcStringAbi>, NcStatus> {
+    fn diagnostic(&self) -> ComResult<ComArc<INcStringAbi>, NcStatus> {
         self.inner.diagnostic()
     }
-    fn info(&self) -> Result<ShaderInfo, NcStatus> {
+    fn info(&self) -> ComResult<ShaderInfo, NcStatus> {
         self.inner.info()
     }
-    fn target(&self) -> Result<ShaderTarget, NcStatus> {
+    fn target(&self) -> ComResult<ShaderTarget, NcStatus> {
         self.inner.target()
     }
-    fn entry_point(&self) -> Result<ComPtr<INcStringAbi>, NcStatus> {
+    fn entry_point(&self) -> ComResult<ComArc<INcStringAbi>, NcStatus> {
         self.inner.entry_point()
     }
-    fn code(&self) -> Result<ComPtr<INcBytesAbi>, NcStatus> {
-        self.code.clone()
+    fn code(&self) -> ComResult<ComArc<INcBytesAbi>, NcStatus> {
+        self.code.clone().into()
     }
-    fn inputs(&self) -> Result<ComPtr<IShaderLocationsAbi>, NcStatus> {
+    fn inputs(&self) -> ComResult<ComArc<IShaderLocationsAbi>, NcStatus> {
         self.inner.inputs()
     }
-    fn outputs(&self) -> Result<ComPtr<IShaderLocationsAbi>, NcStatus> {
+    fn outputs(&self) -> ComResult<ComArc<IShaderLocationsAbi>, NcStatus> {
         self.inner.outputs()
     }
-    fn uniforms(&self) -> Result<ComPtr<IShaderUniformsAbi>, NcStatus> {
+    fn uniforms(&self) -> ComResult<ComArc<IShaderUniformsAbi>, NcStatus> {
         self.inner.uniforms()
     }
-    fn sampled_textures(&self) -> Result<ComPtr<IShaderSampledTexturesAbi>, NcStatus> {
+    fn sampled_textures(&self) -> ComResult<ComArc<IShaderSampledTexturesAbi>, NcStatus> {
         self.inner.sampled_textures()
     }
 }
@@ -168,8 +170,8 @@ fn backend_code_is_acquired_and_getter_failures_propagate() {
         }
         for missing in [false, true] {
             let inner = compile(target);
-            let code = if missing { Err(NC_E_INVALID_ARG) } else { inner.code() };
-            let report = ReportProbe::from_value(ReportProbe { inner, code }).query().unwrap();
+            let code = if missing { Err(NC_E_INVALID_ARG) } else { inner.code().into_result() };
+            let report = ComArc::new(ReportProbe { inner, code });
             let prepared = PreparedShader::new(report, GpuShaderStage::Vertex, target, b"vs", 4194304);
             if missing {
                 assert!(matches!(prepared, Err(NC_E_INVALID_ARG)));
@@ -187,12 +189,10 @@ fn a_mismatched_target_rejects_before_the_code_getter_is_called() {
         if !supported(target) {
             continue;
         }
-        let report: ComPtr<IShaderCompilationAbi> = ReportProbe::from_value(ReportProbe {
+        let report: ComArc<IShaderCompilationAbi> = ComArc::new(ReportProbe {
             inner: compile(target),
             code: Err(neocogi_com_sdk::NC_E_LOAD_FAILED),
-        })
-        .query()
-        .unwrap();
+        });
         let other = if target == ShaderTarget::Wgsl {
             ShaderTarget::SpirV
         } else {
@@ -218,7 +218,7 @@ fn text_shader_bytes_require_utf8_without_losing_non_ascii_source() {
         }
         let source = format!("; shader π 🦀\n{SOURCE}");
         let inner = compile_source(target, &source);
-        let bytes = inner.code().unwrap().to_vec().unwrap();
+        let bytes = inner.code().into_result().unwrap().to_vec().unwrap();
         assert!(std::str::from_utf8(&bytes).is_ok());
         let prepared = PreparedShader::new(inner.clone(), GpuShaderStage::Vertex, target, b"vs", 4194304).unwrap();
         let shader = prepared.copy().unwrap();
@@ -229,12 +229,10 @@ fn text_shader_bytes_require_utf8_without_losing_non_ascii_source() {
         }
         let mut malformed = bytes;
         malformed[0] = 0xff;
-        let report = ReportProbe::from_value(ReportProbe {
+        let report = ComArc::new(ReportProbe {
             inner,
             code: Ok(NcBytes::from_vec(malformed)),
-        })
-        .query()
-        .unwrap();
+        });
         // Summary, length and reflection remain legitimate; only the wire encoding is invalid.
         let prepared = PreparedShader::new(report, GpuShaderStage::Vertex, target, b"vs", 4194304).unwrap();
         assert!(matches!(prepared.copy(), Err(NC_E_INVALID_ARG)));
@@ -251,20 +249,20 @@ fn python_frontend_matches_its_explicit_cargo_feature() {
     {
         let report = compile_source(target, source);
         if cfg!(feature = "shader-python") {
-            assert_eq!(report.status().unwrap(), NC_OK.code());
+            assert_eq!(report.status().into_result().unwrap(), NC_OK.code());
             PreparedShader::new(report, GpuShaderStage::Vertex, target, b"vs", 4194304)
                 .unwrap()
                 .copy()
                 .unwrap();
         } else {
-            assert_eq!(report.status().unwrap(), NC_E_INVALID_ARG.code());
-            assert_eq!(report.code().unwrap_err(), NC_E_INVALID_ARG);
-            let text = report.diagnostic().unwrap().to_string().unwrap();
+            assert_eq!(report.status().into_result().unwrap(), NC_E_INVALID_ARG.code());
+            assert_eq!(report.code().into_result().unwrap_err(), NC_E_INVALID_ARG);
+            let text = report.diagnostic().into_result().unwrap().to_string().unwrap();
             assert!(
                 text.starts_with("1:1:") && text.contains("disabled") && text.contains("shader-python") && text.contains('^'),
                 "{text}"
             );
         }
-        assert_eq!(compile(target).status().unwrap(), NC_OK.code(), "S-expressions remain available");
+        assert_eq!(compile(target).status().into_result().unwrap(), NC_OK.code(), "S-expressions remain available");
     }
 }

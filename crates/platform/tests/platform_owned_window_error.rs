@@ -1,6 +1,6 @@
 //! Isolated process validates actual SDL construction failure without a display dependency.
 #![cfg(not(target_arch = "wasm32"))]
-use neocogi_com_sdk::{ComPtr, NcCopyFromBufferOffset, NC_E_INVALID_ARG};
+use neocogi_com_sdk::{ComArc, NcCopyFromBufferOffset, NC_E_INVALID_ARG};
 use neocogi_platform::render::{
     abi::Size,
     platform::{PlatformAbi, PLATFORM_E_BACKEND},
@@ -25,9 +25,7 @@ fn native_window_construction_error_is_owned_by_its_call() {
         );
         return;
     }
-    let platform: ComPtr<PlatformAbi> = neocogi_platform::platform::PlatformObject::from_value(neocogi_platform::platform::PlatformObject::new())
-        .query()
-        .unwrap();
+    let platform: ComArc<PlatformAbi> = ComArc::new(neocogi_platform::platform::PlatformObject::new());
     let error = platform
         .create_window(NcCopyFromBufferOffset::new(0, b"failure"), Size { width: 8, height: 8 })
         .unwrap_err();

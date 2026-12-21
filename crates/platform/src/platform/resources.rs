@@ -1,4 +1,5 @@
 //! Authenticated immutable images retain native pixels and physical lifetime, without a driver facade.
+use neocogi_com_sdk::ComResult;
 use super::*;
 
 /// Native allocation retained independently of its public COM editing/ownership object.
@@ -10,7 +11,7 @@ pub(super) struct TextureRecord {
     /// Registered canonical COM identity, installed before publication and removed on COM final release.
     key: Cell<usize>,
 }
-#[com_object(interfaces(ITexture))]
+#[com_object(persist = false, interfaces(ITexture))]
 /// Immutable image capability; one allocation has one canonical identity in its native registry.
 struct Texture {
     /// A prepared draw can keep the native image alive after this COM allocation is released.
@@ -18,8 +19,8 @@ struct Texture {
 }
 impl ITexture for Texture {
     /// Immutable dimensions come from the actual admitted native allocation.
-    fn size(&self) -> Result<Size, NcStatus> {
-        Ok(<gpu::Backend as neocogi_platform::gpu::native::NativeResources>::image_size(&self.record.image))
+    fn size(&self) -> ComResult<Size, NcStatus> {
+        ComResult::Ok(<gpu::Backend as neocogi_platform::gpu::native::NativeResources>::image_size(&self.record.image))
     }
 }
 impl Drop for Texture {
@@ -32,11 +33,7 @@ impl Drop for Texture {
 }
 impl ITextureFactory for WindowObject {
     /// Validates exact RGBA length through the common image policy, uploads, then publishes one capability.
-    fn create_texture_result(
-        &self,
-        size: Size,
-        pixels: neocogi_com_sdk::NcValueRef<'_, InitialGpuData>,
-    ) -> Result<neocogi_com_sdk::ComBox<ITextureCreationResultAbi>, NcStatus> {
+    fn create_texture_result(&self, size: Size, pixels: InitialGpuData<'_>) -> ComResult<neocogi_com_sdk::ComBox<ITextureCreationResultAbi>, NcStatus> {
         let result = (|| -> Result<_, RenderError> {
             let len = rgba_bytes(size)?;
             let image = self.device.execute(|state| {
@@ -45,7 +42,7 @@ impl ITextureFactory for WindowObject {
             })?;
             Ok(publish_texture(retain_texture(&self.device, image)))
         })();
-        Ok(texture_creation_result(result.map_err(|error| error.context("create native texture"))))
+        ComResult::Ok(texture_creation_result(result.map_err(|error| error.context("create native texture"))))
     }
 }
 
@@ -59,12 +56,10 @@ pub(super) fn retain_texture(device: &Device, image: gpu::Image) -> Rc<TextureRe
 }
 
 /// Publishes one local native image only after upload or offscreen rendering succeeds.
-pub(super) fn publish_texture(record: Rc<TextureRecord>) -> ComPtr<ITextureAbi> {
-    // The identity is queried from our own closed implementation, never foreign code.
-    let texture: ComPtr<ITextureAbi> = Texture::from_value(Texture { record: record.clone() })
-        .query()
-        .expect("Texture declares ITexture");
-    let key = identity(&texture).expect("local texture declares canonical IUnknown identity");
+pub(super) fn publish_texture(record: Rc<TextureRecord>) -> ComArc<ITextureAbi> {
+    // Register the local allocation before publishing the first shared owner.
+    let texture: ComArc<ITextureAbi> = ComArc::new(Texture { record: record.clone() });
+    let key = identity(&texture);
     record.key.set(key);
     if let Some(registry) = record.registry.upgrade() {
         registry.borrow_mut().insert(key, Rc::downgrade(&record));
@@ -75,15 +70,15 @@ pub(super) fn publish_texture(record: Rc<TextureRecord>) -> ComPtr<ITextureAbi> 
 impl Resources for Device {
     type Backend = gpu::Backend;
     /// Authenticates construction-proven generic blocks before any target is acquired.
-    fn view(&self, view: neocogi_com_sdk::WeakComBox<IRenderViewBlockAbi>) -> Result<Rc<neocogi_platform::gpu::record::Block<gpu::Backend>>, NcStatus> {
-        self.logical.block_snapshot(view.as_com_ref())
+    fn view(&self, view: neocogi_com_sdk::ComRef<'_, IRenderViewBlockAbi>) -> Result<Rc<neocogi_platform::gpu::record::Block<gpu::Backend>>, NcStatus> {
+        self.logical.block_snapshot(view)
     }
 }
 
 impl Device {
     /// Resolve ordinary immutable image identity only at trusted UI import, never during native execution.
-    pub(super) fn texture(&self, texture: ComPtr<ITextureAbi>) -> Result<Rc<TextureRecord>, NcStatus> {
-        let key = identity(&texture)?;
+    pub(super) fn texture(&self, texture: ComRef<'_, ITextureAbi>) -> Result<Rc<TextureRecord>, NcStatus> {
+        let key = texture.as_raw().object as usize;
         let registry = self.textures.try_borrow().map_err(|_| RENDER_E_BUSY)?;
         let resolved = registry.get(&key).and_then(Weak::upgrade);
         drop(registry);
@@ -92,11 +87,11 @@ impl Device {
 }
 
 impl IRenderDriverBound for Texture {
-    fn driver_identity(&self) -> Result<ComPtr<IRenderDriverIdentityAbi>, NcStatus> {
-        Ok(
-            <gpu::Backend as neocogi_platform::gpu::native::NativeResources>::identity(<gpu::Backend as neocogi_platform::gpu::native::NativeResources>::image_core(
-                &self.record.image,
-            ))
+    fn driver_identity(&self) -> ComResult<ComArc<IRenderDriverIdentityAbi>, NcStatus> {
+        ComResult::Ok(
+            <gpu::Backend as neocogi_platform::gpu::native::NativeResources>::identity(
+                <gpu::Backend as neocogi_platform::gpu::native::NativeResources>::image_core(&self.record.image),
+            )
             .clone(),
         )
     }

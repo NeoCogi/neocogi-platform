@@ -25,7 +25,7 @@ fn uploaded_resource_slots_keep_native_names_across_uploads() {
             Default::default(),
         )
         .unwrap();
-    let resources = domain.resources().unwrap();
+    let resources = domain.resources().into_result().unwrap();
     let foreign = super::super::tests::ForeignState::new(gl.clone());
     for usage in [GpuBufferUsage::Dynamic, GpuBufferUsage::Streamed] {
         let create = |desc| {
@@ -34,10 +34,11 @@ fn uploaded_resource_slots_keep_native_names_across_uploads() {
             } else {
                 resources.create_streamed_buffer(desc)
             }
+            .into_result()
             .unwrap()
         };
-        let buffer = create(GpuBufferDesc::Uniform { byte_len: 260 });
-        let image = create(GpuBufferDesc::Texture {
+        let mut buffer = create(GpuBufferDesc::Uniform { byte_len: 260 });
+        let mut image = create(GpuBufferDesc::Texture {
             size: Size { width: 2, height: 2 },
             format: GpuTextureFormat::Rgba8Unorm,
             mip_count: 1,
@@ -46,8 +47,8 @@ fn uploaded_resource_slots_keep_native_names_across_uploads() {
         let mut expected = Vec::new();
         let mut pinned = Vec::new();
         for fill in 1..=8u8 {
-            crate::gpu::testing::write_buffer(buffer.as_com_ref(), 0, &[fill; 260]).unwrap();
-            crate::gpu::testing::write_pixels(image.as_com_ref(), Rect { x: 0, y: 0, width: 2, height: 2 }, &[fill; 16]).unwrap();
+            crate::gpu::testing::write_buffer(buffer.as_com_mut(), 0, &[fill; 260]).unwrap();
+            crate::gpu::testing::write_pixels(image.as_com_mut(), Rect { x: 0, y: 0, width: 2, height: 2 }, &[fill; 16]).unwrap();
             let source = gpu.buffer_snapshot(resources.as_com_ref(), buffer.as_com_ref()).unwrap();
             let pixels = gpu.texture_snapshot(resources.as_com_ref(), image.as_com_ref()).unwrap();
             // A valid application's PBO/strides must not change the CPU source addressed on creation or refresh.
@@ -84,8 +85,8 @@ fn uploaded_resource_slots_keep_native_names_across_uploads() {
             assert_eq!(super::super::tests::read_image(&gl, &texture, 2, 2), [fill; 16]);
             drop((source, pixels));
             if usage == GpuBufferUsage::Dynamic {
-                assert_eq!(crate::gpu::testing::write_buffer(buffer.as_com_ref(), 0, &[fill; 4]), Err(RENDER_E_BUSY));
-                assert_eq!(crate::gpu::testing::write_buffer(image.as_com_ref(), 0, &[fill; 4]), Err(RENDER_E_BUSY));
+                assert_eq!(crate::gpu::testing::write_buffer(buffer.as_com_mut(), 0, &[fill; 4]), Err(RENDER_E_BUSY));
+                assert_eq!(crate::gpu::testing::write_buffer(image.as_com_mut(), 0, &[fill; 4]), Err(RENDER_E_BUSY));
             }
             drop((backing, texture));
             executor.complete().unwrap();
@@ -95,8 +96,8 @@ fn uploaded_resource_slots_keep_native_names_across_uploads() {
             if pinned.len() == slots {
                 pinned.clear();
             }
-            crate::gpu::testing::write_buffer(buffer.as_com_ref(), 0, &[fill; 4]).unwrap();
-            crate::gpu::testing::write_buffer(image.as_com_ref(), 0, &[fill; 4]).unwrap();
+            crate::gpu::testing::write_buffer(buffer.as_com_mut(), 0, &[fill; 4]).unwrap();
+            crate::gpu::testing::write_buffer(image.as_com_mut(), 0, &[fill; 4]).unwrap();
         }
         drop((buffer, image));
         executor.collect().unwrap();
@@ -131,7 +132,7 @@ fn logical_uniform_spans_use_private_native_extents() {
             Default::default(),
         )
         .unwrap();
-    let resources = domain.resources().unwrap();
+    let resources = domain.resources().into_result().unwrap();
     for usage in [GpuBufferUsage::Static, GpuBufferUsage::Dynamic, GpuBufferUsage::Streamed] {
         for members in 1..=8 {
             for offset in [0, 256] {

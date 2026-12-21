@@ -178,7 +178,7 @@ fn rust_frame_reports_first_fence_observation_and_keeps_primary_failure() {
             RenderGroupPermissions::default(),
         )
         .unwrap();
-    let resources = group.resources().unwrap();
+    let resources = group.resources().into_result().unwrap();
     let bounds = Rect {
         x: 0,
         y: 0,
@@ -238,7 +238,7 @@ fn window_slots_retire_before_acquire_and_keep_uncertain_submit_owners() {
             RenderGroupPermissions::default(),
         )
         .unwrap();
-    let resources = group.resources().unwrap();
+    let resources = group.resources().into_result().unwrap();
     let bounds = Rect {
         x: 0,
         y: 0,
@@ -382,7 +382,7 @@ fn rust_window_rejects_stale_prepared_blocks_before_acquiring() {
             RenderGroupPermissions::default(),
         )
         .unwrap();
-    let resources = group.resources().unwrap();
+    let resources = group.resources().into_result().unwrap();
     let root = Rect { x: 0, y: 0, width: 64, height: 64 };
     let owner = sampled::block(&gpu, &resources, root, Size { width: 1, height: 1 }, &[255; 4]);
     let block = gpu.block_snapshot(owner.as_com_ref()).unwrap();
@@ -594,7 +594,7 @@ fn independent_texture_frames_preserve_pixels_and_native_surface_configuration()
             },
         )
         .unwrap();
-    let resources = domain.resources().unwrap();
+    let resources = domain.resources().into_result().unwrap();
     let size = crate::gpu::abi::Size { width: 2, height: 2 };
     let owner = sampled::block(&gpu, &resources, crate::gpu::abi::Rect { x: 0, y: 0, width: 2, height: 2 }, size, &source);
     let prepared = renderer.prepare_block(&gpu.block_snapshot(owner.as_com_ref()).unwrap(), true).unwrap();
@@ -791,7 +791,7 @@ fn reconstruction_failure_rejects_every_native_entry_and_preserves_finalizer_pha
                     },
                 )
                 .unwrap();
-            let resources = domain.resources().unwrap();
+            let resources = domain.resources().into_result().unwrap();
             let root = Rect { x: 0, y: 0, width: 64, height: 64 };
             let owner = sampled::block(&gpu, &resources, root, Size { width: 1, height: 1 }, &[255; 4]);
             let block = gpu.block_snapshot(owner.as_com_ref()).unwrap();
@@ -804,6 +804,7 @@ fn reconstruction_failure_rejects_every_native_entry_and_preserves_finalizer_pha
                     },
                     Bytes::source(vec![255; 4]).as_com_ref(),
                 )
+                .into_result()
                 .unwrap();
             let snapshot = gpu.texture_snapshot(resources.as_com_ref(), image.as_com_ref()).unwrap();
             assert!(renderer.context.swapchain_images.len() >= 2);

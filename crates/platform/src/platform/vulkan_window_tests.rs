@@ -4,13 +4,13 @@ use crate::gpu::{
     backends::vulkan::surface_tests::{NATIVE_SESSION, WINDOW_PROBE, WindowScope},
     testing::sampled,
 };
-use neocogi_com_sdk::{ComBox, WeakComBox};
+use neocogi_com_sdk::{ComResult, ComBox, ComRef};
 use sdl2::{
     event::{Event, WindowEvent},
     keyboard::{Keycode, Mod},
 };
 
-#[com_object(interfaces(IInputSink))]
+#[com_object(persist = false, interfaces(IInputSink))]
 /// Captures normal native COM sink delivery after injecting a lost surface.
 struct InputSink {
     /// Each delivery copies its input and releases this short observation borrow.
@@ -19,17 +19,17 @@ struct InputSink {
 
 impl IInputSink for InputSink {
     /// The queued key and focus transitions carry no text.
-    fn input(&self, event: UiInput, text: NcCopyFromBufferOffset<'_, u8>) -> Result<(), NcStatus> {
+    fn input(&self, event: UiInput, text: NcCopyFromBufferOffset<'_, u8>) -> ComResult<(), NcStatus> {
         assert!(text.as_slice().is_empty());
         self.events.borrow_mut().push(event);
-        Ok(())
+        ComResult::Ok(())
     }
 }
 
 /// A terminal drawable failure does not consume later non-positional events.
-fn check_surface_loss_input(device: &Device, window: &ComPtr<IPlatformWindowAbi>) {
+fn check_surface_loss_input(device: &Device, window: &ComArc<IPlatformWindowAbi>) {
     device.drawable.inject_surface_loss();
-    assert_eq!(window.size(), Err(PLATFORM_E_BACKEND));
+    assert_eq!(window.size(), ComResult::Err(PLATFORM_E_BACKEND));
     let window_id = device.window.id();
     let event = |win_event| Event::Window { timestamp: 0, window_id, win_event };
     {
@@ -62,12 +62,12 @@ fn check_surface_loss_input(device: &Device, window: &ComPtr<IPlatformWindowAbi>
         }
     }
     let events = Rc::new(RefCell::new(Vec::new()));
-    let sink = InputSink::from_value(InputSink { events: events.clone() }).query::<IInputSinkAbi>().unwrap();
-    assert_eq!(window.poll(sink.as_com_ref()), Err(PLATFORM_E_BACKEND));
+    let sink = ComArc::<IInputSinkAbi>::new(InputSink { events: events.clone() });
+    assert_eq!(window.poll(sink.as_com_ref()), ComResult::Err(PLATFORM_E_BACKEND));
     assert!(events.borrow().is_empty());
-    assert_eq!(window.poll(sink.as_com_ref()), Ok(PollStatus::Event));
-    assert_eq!(window.poll(sink.as_com_ref()), Ok(PollStatus::Event));
-    assert_eq!(window.poll(sink.as_com_ref()), Ok(PollStatus::Close));
+    assert_eq!(window.poll(sink.as_com_ref()), ComResult::Ok(PollStatus::Event));
+    assert_eq!(window.poll(sink.as_com_ref()), ComResult::Ok(PollStatus::Event));
+    assert_eq!(window.poll(sink.as_com_ref()), ComResult::Ok(PollStatus::Close));
     assert!(matches!(
         events.borrow().as_slice(),
         [UiInput::Cancel, UiInput::Key(KeyStroke { key: KeyCode::Escape, .. })]
@@ -79,12 +79,12 @@ struct Resize {
     /// SDL needs mutable window access for this test's native resize.
     native: RefCell<gpu::Window>,
     /// Invokes the normal size query while renderer state is detached.
-    window: ComPtr<IPlatformWindowAbi>,
+    window: ComArc<IPlatformWindowAbi>,
     /// Retains the reentrant observation outside the callback.
     observed: Cell<Option<Size>>,
 }
 
-#[com_object(interfaces(IRenderStream))]
+#[com_object(persist = false, interfaces(IRenderStream))]
 /// Retains a real draw block while optionally changing the window in its callback.
 struct Stream {
     /// Sealed COM block includes shader, texture and draw commands.
@@ -95,13 +95,15 @@ struct Stream {
 
 impl IRenderStream for Stream {
     /// Reentrant metadata observation happens before returning a valid block.
-    fn view(&self, _: u64, index: u32) -> Result<WeakComBox<IRenderViewBlockAbi>, NcStatus> {
-        assert_eq!(index, 0);
-        if let Some(resize) = &self.resize {
-            resize.native.borrow_mut().set_size(80, 64).unwrap();
-            resize.observed.set(Some(resize.window.size()?));
-        }
-        Ok(self.block.downgrade())
+    fn view(&self, _: u64, index: u32) -> ComResult<ComRef<'_, IRenderViewBlockAbi>, NcStatus> {
+        ComResult::from_fn(|| {
+            assert_eq!(index, 0);
+            if let Some(resize) = &self.resize {
+                resize.native.borrow_mut().set_size(80, 64).unwrap();
+                resize.observed.set(Some(resize.window.size().into_result()?));
+            }
+            Ok(self.block.as_com_ref())
+        })
     }
 }
 
@@ -116,12 +118,12 @@ fn vulkan_com_window_prepares_the_selected_generation_and_retries_rejected_prese
         .window("Vulkan COM presentation generations", Size { width: 64, height: 64 })
         .unwrap();
     let device = object.device.clone();
-    let window: ComPtr<IPlatformWindowAbi> = WindowObject::from_value(object).query().unwrap();
-    let renderer: ComPtr<IRendererAbi> = window.query().unwrap();
-    let host = window.graphics_host().unwrap();
-    let surfaces: ComPtr<IRenderSurfaceFactoryAbi> = host.query().unwrap();
-    let surface = surfaces.create_surface(RenderSurfaceDesc::Framebuffer).unwrap();
-    let groups: ComPtr<IRenderResourceGroupFactoryAbi> = host.query().unwrap();
+    let window: ComArc<IPlatformWindowAbi> = ComArc::new(object);
+    let renderer: ComArc<IRendererAbi> = window.query().unwrap();
+    let host = window.graphics_host().into_result().unwrap();
+    let surfaces: ComArc<IRenderSurfaceFactoryAbi> = host.query().unwrap();
+    let surface = surfaces.create_surface(RenderSurfaceDesc::Framebuffer).into_result().unwrap();
+    let groups: ComArc<IRenderResourceGroupFactoryAbi> = host.query().unwrap();
     let group = groups
         .create_group(
             Default::default(),
@@ -134,8 +136,9 @@ fn vulkan_com_window_prepares_the_selected_generation_and_retries_rejected_prese
                 ..RenderGroupPermissions::none()
             },
         )
+        .into_result()
         .unwrap();
-    let resources = group.resources().unwrap();
+    let resources = group.resources().into_result().unwrap();
     let make_stream = |size: Size, resize| {
         let root = Rect {
             x: 0,
@@ -144,9 +147,9 @@ fn vulkan_com_window_prepares_the_selected_generation_and_retries_rejected_prese
             height: size.height,
         };
         let block = sampled::block(&device.logical, &resources, root, Size { width: 1, height: 1 }, &[255; 4]);
-        Stream::from_value(Stream { block, resize }).query::<IRenderStreamAbi>().unwrap()
+        ComArc::<IRenderStreamAbi>::new(Stream { block, resize })
     };
-    let old = window.size().unwrap();
+    let old = window.size().into_result().unwrap();
     let previous = make_stream(old, None);
     let info = RenderInfo {
         size: old,
@@ -170,9 +173,9 @@ fn vulkan_com_window_prepares_the_selected_generation_and_retries_rejected_prese
     let stale = renderer
         .render(RenderInfo { invocation: 2, ..info }, make_stream(old, Some(resize.clone())).as_com_ref())
         .unwrap_err();
-    let current = window.size().unwrap();
+    let current = window.size().into_result().unwrap();
     assert_ne!(old, current);
-    assert_eq!(surface.size().unwrap(), current);
+    assert_eq!(surface.size().into_result().unwrap(), current);
     assert_eq!(resize.observed.get(), Some(current));
     assert_eq!(stale.status, NC_E_INVALID_ARG);
     WINDOW_PROBE.with_borrow_mut(|slot| {
@@ -198,7 +201,7 @@ fn vulkan_com_window_prepares_the_selected_generation_and_retries_rejected_prese
     assert_eq!(rejected.status, RENDER_E_WINDOW_RETRY);
     assert!(rejected.message.contains("Vulkan presentation rejected an out-of-date swapchain"));
     WINDOW_PROBE.with_borrow(|slot| assert_eq!(slot.as_ref().unwrap().formats.len(), 3));
-    let current = window.size().unwrap();
+    let current = window.size().into_result().unwrap();
     let retry = make_stream(current, None);
     // Finish through both slots, including the one used by the rejected call.
     for invocation in [5, 6] {

@@ -1,5 +1,5 @@
 //! Exercise typed frontend, independently owned reports, and actual native validators.
-use neocogi_com_sdk::{ComPtr, ComStringExt, NcCopyFromBufferOffset, NC_OK};
+use neocogi_com_sdk::{ComArc, ComStringExt, NcCopyFromBufferOffset, NC_OK};
 use neocogi_platform::render::compiler::{Compiler, CompileError, CompilerObject};
 use neocogi_platform_contracts::render::{
     abi::{GpuShaderStage, ShaderCompileRequest, ShaderCompilerAbi},
@@ -214,7 +214,7 @@ def fs() -> location[vec4, 0]:
 
 /// Compiles and imports a real generated report before handing the output to an independent validator.
 fn compile_literal_report(target: ShaderTarget, source: &str) -> Shader {
-    let compiler: ComPtr<ShaderCompilerAbi> = CompilerObject::from_value(CompilerObject::new(target).unwrap()).query().unwrap();
+    let compiler: ComArc<ShaderCompilerAbi> = ComArc::new(CompilerObject::new(target).unwrap());
     let stage = GpuShaderStage::Fragment;
     let report = compiler
         .compile_result(
@@ -225,8 +225,14 @@ fn compile_literal_report(target: ShaderTarget, source: &str) -> Shader {
             NcCopyFromBufferOffset::new(0, source.as_bytes()),
             NcCopyFromBufferOffset::new(0, b"fs"),
         )
+        .into_result()
         .unwrap();
-    assert_eq!(report.status().unwrap(), NC_OK.code(), "{}", report.diagnostic().unwrap().to_string().unwrap());
+    assert_eq!(
+        report.status().into_result().unwrap(),
+        NC_OK.code(),
+        "{}",
+        report.diagnostic().into_result().unwrap().to_string().unwrap()
+    );
     PreparedShader::new(report, stage, target, b"fs", MAX_SHADER_ARTIFACT_BYTES)
         .unwrap()
         .copy()

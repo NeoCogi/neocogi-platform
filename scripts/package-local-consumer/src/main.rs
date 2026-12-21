@@ -1,5 +1,5 @@
-//! Exercised on each qualified toolchain against the archived v3 provider.
-use neocogi_com_sdk::{ComInterface, ComPtr};
+//! Exercised on each qualified toolchain against the archived v4 provider.
+use neocogi_com_sdk::{ComInterface, ComArc};
 
 extern crate self as local_projection;
 
@@ -15,7 +15,7 @@ mod sound {
     include!(env!("IDL_NEOCOGI_AUDIO"));
 }
 
-/// The Platform v3 root and its cross-namespace service methods.
+/// The Platform v4 root and its cross-namespace service methods.
 #[allow(dead_code, clippy::len_without_is_empty)]
 mod host {
     include!(env!("IDL_NEOCOGI_PLATFORM"));
@@ -40,20 +40,23 @@ fn main() {
     assert_eq!(first::MODULE_NAME, "sample.a_b");
     assert_eq!(second::MODULE_NAME, "sample_a.b");
     assert_ne!(first::MODULE_ID, second::MODULE_ID);
-    assert_ne!(first::ISampleAbi::IID, second::ISampleAbi::IID);
+    assert_ne!(first::ISampleAbi::INTERFACE_ID.iid, second::ISampleAbi::INTERFACE_ID.iid);
     assert_eq!(first::FirstValue { value: 7 }.value, 7);
     assert_eq!(second::SecondValue { value: 8 }.value, 8);
 
     let library = std::path::PathBuf::from(std::env::args_os().nth(1).expect("qualified platform library"));
     let runtime = neocogi_com_host::initialize_runtime();
     // SAFETY: The archive qualifier passes the library it built from the inspected shim.
-    let id = unsafe { runtime.load_plugin_library(library) };
-    assert_eq!(id, neocogi_com_sdk::guid_from_qualified_name("neocogi.platform.glow"));
-    let platform = runtime.acquire_plugin_root::<host::PlatformAbi>(id).unwrap();
-    let audio: ComPtr<sound::IAudioCapabilitiesAbi> = platform.audio_capabilities().unwrap();
-    assert_eq!(audio.info().unwrap().backend, sound::AudioBackend::Sdl);
+    let plugin = unsafe { runtime.load_plugin_library(library) };
+    assert_eq!(plugin.plugin_id(), neocogi_com_sdk::guid_from_qualified_name("neocogi.platform.glow"));
+    let platform = plugin.acquire_root::<host::PlatformAbi>().unwrap();
+    let audio: ComArc<sound::IAudioCapabilitiesAbi> = platform.audio_capabilities().into_result().unwrap();
+    assert_eq!(audio.info().into_result().unwrap().backend, sound::AudioBackend::Sdl);
     let mut supported = neocogi_com_sdk::NcOutputBuffer::<sound::PcmType>::new();
-    audio.pcm_types(supported.output(0, audio.pcm_type_count().unwrap() as usize)).unwrap();
+    audio
+        .pcm_types(supported.output(0, audio.pcm_type_count().into_result().unwrap() as usize))
+        .into_result()
+        .unwrap();
     assert!(supported.as_slice().contains(&sound::PcmType::FixedPoint(32, 16)));
     assert!(supported.as_slice().contains(&sound::PcmType::UnsignedInteger(8)));
 }

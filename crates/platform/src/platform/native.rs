@@ -55,8 +55,12 @@ impl WindowQueue {
                 0
             }
             Event::TextInput { text, .. } => text.capacity(),
-            Event::Window { .. } | Event::MouseButtonDown { .. } | Event::MouseButtonUp { .. }
-            | Event::MouseWheel { .. } | Event::KeyDown { .. } | Event::KeyUp { .. } => 0,
+            Event::Window { .. }
+            | Event::MouseButtonDown { .. }
+            | Event::MouseButtonUp { .. }
+            | Event::MouseWheel { .. }
+            | Event::KeyDown { .. }
+            | Event::KeyUp { .. } => 0,
             _ => return,
         };
         self.backlog.push(event, bytes);
@@ -247,24 +251,33 @@ mod tests {
     /// Invalid envelope values reject before SDL/window/device construction.
     #[test]
     fn invalid_window_requests_do_not_initialize_native_services() {
-        let local = PlatformObject::into_local(PlatformObject::new());
-        let platform = local.query::<PlatformAbi>().unwrap();
+        let platform = PlatformObject::new();
         for size in [Size { width: 0, height: 8 }, Size { width: 8, height: -1 }] {
             assert_eq!(
-                platform
-                    .create_window(NcCopyFromBufferOffset::new(0, b"invalid"), size)
-                    .map_err(|error| error.status)
-                    .unwrap_err(),
+                check_outcome(
+                    &platform
+                        .create_window_result(NcCopyFromBufferOffset::new(0, b"invalid"), size)
+                        .into_result()
+                        .unwrap(),
+                    "create window"
+                )
+                .map_err(|error| error.status)
+                .unwrap_err(),
                 NC_E_INVALID_ARG
             );
         }
         assert_eq!(
-            platform
-                .create_window(NcCopyFromBufferOffset::new(0, &[0xff]), Size { width: 8, height: 8 })
-                .map_err(|error| error.status)
-                .unwrap_err(),
+            check_outcome(
+                &platform
+                    .create_window_result(NcCopyFromBufferOffset::new(0, &[0xff]), Size { width: 8, height: 8 })
+                    .into_result()
+                    .unwrap(),
+                "create window"
+            )
+            .map_err(|error| error.status)
+            .unwrap_err(),
             NC_E_INVALID_ARG
         );
-        assert!(local.try_borrow().unwrap().host.borrow().is_none());
+        assert!(platform.host.borrow().is_none());
     }
 }

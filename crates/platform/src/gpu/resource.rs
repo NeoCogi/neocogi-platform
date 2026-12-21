@@ -12,8 +12,8 @@ use crate::gpu::{
     shader::Shader,
 };
 use neocogi_com_sdk::{
-    com_object, ComBox, ComInterface, ComObject, ComPtr, ComRef, IUnknown, LocalBox, NcCopyFromBufferOffset, NcOutputBuffer, NcStatus, ThreadLocal, WeakComBox,
-    WeakComPtr, WeakLocalBox, NC_E_DROPPED, NC_E_INVALID_ARG, NC_E_OUT_OF_MEMORY, NC_E_OUT_OF_RANGE,
+    ComResult, com_object, ComBox, ComInterface, ComArc, ComRef, NcCopyFromBufferOffset, NcOutputBuffer, NcStatus, ComWeak, NC_E_DROPPED, NC_E_INVALID_ARG,
+    NC_E_OUT_OF_MEMORY, NC_E_OUT_OF_RANGE,
 };
 use crate::gpu::native::{NativeResources, NativeSlot, check_core};
 use std::{
@@ -42,11 +42,11 @@ impl<B: NativeResources> Clone for GpuDevice<B> {
 /// Registries hold only construction-proven weak observers, never resource owners.
 pub(crate) struct Device<B: crate::gpu::native::NativeResources> {
     /// Required compiler capability, acquired once by the renderer assembly.
-    compiler: ComPtr<neocogi_platform::render::abi::ShaderCompilerAbi>,
+    compiler: ComArc<neocogi_platform::render::abi::ShaderCompilerAbi>,
     /// Actual compatible native instance retained without any renderer or submission owner.
     pub(crate) core: Rc<B::Core>,
     /// Exclusive buffer objects constructed by this device.
-    pub(crate) buffers: RefCell<Registry<BufferObject<B>>>,
+    pub(crate) buffers: RefCell<Registry<RefCell<BufferObject<B>>>>,
     /// Exclusive sampler objects constructed by this device.
     pub(crate) samplers: RefCell<Registry<SamplerObject<B>>>,
     /// Exclusive shader objects constructed by this device.
@@ -64,7 +64,7 @@ pub(crate) struct Device<B: crate::gpu::native::NativeResources> {
 /// Weak factory metadata prevents allocation-address reuse while its registry entry exists.
 pub(crate) struct FactoryEntry<B: crate::gpu::native::NativeResources> {
     /// Keeps metadata, not the shareable factory value, alive.
-    observer: WeakComPtr<IRenderResourcesAbi>,
+    observer: ComWeak<IRenderResourcesAbi>,
     /// Controllers/resources may outlive a factory; this link is deliberately weak.
     domain: Weak<Domain<B>>,
 }
@@ -111,16 +111,35 @@ impl<B: crate::gpu::native::NativeResources> Domain<B> {
     }
 }
 
-/// Exact checked weak registration, without an erased implementation payload.
-pub(crate) struct Entry<T: ComObject<Threading = ThreadLocal>> {
-    /// Construction proves this implementation; with/with_mut take the provider gate.
-    observer: WeakLocalBox<T>,
-    /// Cached lifetime signal avoids temporary queries during registry sweeps.
-    alive: WeakComBox<IUnknown>,
+/// One class of driver-created boxes, indexed by the allocation address of a live borrow.
+/// Each entry points to a separate private allocation that expires with its box.
+/// A new box at the same address never revives an earlier recording binding.
+pub(crate) type Registry<T> = HashMap<usize, Weak<T>>;
+
+/// A device-local binding survives between calls without borrowing or retaining a COM box.
+/// Only the corresponding box owns the state between operations. Inspection may copy
+/// immutable versions out, but never returns the private owner or calls foreign code.
+pub(crate) struct Binding<T>(Weak<T>);
+
+impl<T> Binding<T> {
+    /// Pin the registered state only for this inspection. An expired binding fails
+    /// even if a new object has since occupied the same COM address.
+    pub(crate) fn with<R>(&self, inspect: impl FnOnce(&T) -> Result<R, NcStatus>) -> Result<R, NcStatus> {
+        let state = self.0.upgrade().ok_or(NC_E_DROPPED)?;
+        inspect(&state)
+    }
 }
 
-/// Typed map for one GPU resource class; arbitrary foreign objects are never downcast.
-pub(crate) type Registry<T> = HashMap<usize, Entry<T>>;
+impl<T> Binding<RefCell<T>> {
+    /// Buffer uploads require exclusive access to reusable slots. A conflicting
+    /// capture must fail before inspecting a partially updated version.
+    pub(crate) fn read<R>(&self, inspect: impl FnOnce(&T) -> Result<R, NcStatus>) -> Result<R, NcStatus> {
+        self.with(|state| {
+            let current = state.try_borrow().map_err(|_| RENDER_E_BUSY)?;
+            inspect(&current)
+        })
+    }
+}
 
 /// Operation ownership does not hold a registry/account borrow across callbacks.
 pub struct Operation<B: crate::gpu::native::NativeResources> {
@@ -138,19 +157,19 @@ impl<B: crate::gpu::native::NativeResources> GpuDevice<B> {
     /// Owns a compiler fixed to this backend; callers cannot choose output per request.
     pub fn new(core: Rc<B::Core>) -> Result<Self, NcStatus> {
         use crate::render::compiler::CompilerObject;
-        let compiler = CompilerObject::from_value(CompilerObject::new(B::shader_target(&core))?).query()?;
+        let compiler = ComArc::try_new(CompilerObject::new(B::shader_target(&core))?)?;
         Ok(Self::from_compiler(core, compiler))
     }
 
     /// Acceptance-only injection exercises malformed foreign reports through real ABI calls.
     /// Production construction always uses the renderer's own fixed-format compiler.
     #[cfg(any(test, feature = "test-support"))]
-    pub fn with_compiler(core: Rc<B::Core>, compiler: ComPtr<neocogi_platform::render::abi::ShaderCompilerAbi>) -> Self {
+    pub fn with_compiler(core: Rc<B::Core>, compiler: ComArc<neocogi_platform::render::abi::ShaderCompilerAbi>) -> Self {
         Self::from_compiler(core, compiler)
     }
 
     /// Retains one compiler for the device lifetime; no registry lookup occurs per shader.
-    fn from_compiler(core: Rc<B::Core>, compiler: ComPtr<neocogi_platform::render::abi::ShaderCompilerAbi>) -> Self {
+    fn from_compiler(core: Rc<B::Core>, compiler: ComArc<neocogi_platform::render::abi::ShaderCompilerAbi>) -> Self {
         Self {
             inner: Rc::new(Device {
                 compiler,
@@ -167,7 +186,7 @@ impl<B: crate::gpu::native::NativeResources> GpuDevice<B> {
     }
 
     /// Stable compatibility metadata; this getter grants no renderer or factory authority.
-    pub fn driver_identity(&self) -> ComPtr<IRenderDriverIdentityAbi> {
+    pub fn driver_identity(&self) -> ComArc<IRenderDriverIdentityAbi> {
         B::identity(self.inner.core.as_ref()).clone()
     }
 
@@ -201,9 +220,9 @@ impl<B: crate::gpu::native::NativeResources> GpuDevice<B> {
             account: Account::new(limits)?,
             sessions: RefCell::new(Vec::new()),
         });
-        let factory: ComPtr<IRenderResourcesAbi> = Factory::from_value(Factory { domain: domain.clone() }).query()?;
+        let factory: ComArc<IRenderResourcesAbi> = ComArc::try_new(Factory { domain: domain.clone() })?;
         let entry = FactoryEntry {
-            observer: factory.downgrade()?,
+            observer: factory.try_downgrade()?,
             domain: Rc::downgrade(&domain),
         };
         let key = factory.as_raw().object as usize;
@@ -215,7 +234,7 @@ impl<B: crate::gpu::native::NativeResources> GpuDevice<B> {
             factories.try_reserve(1).map_err(|_| NC_E_OUT_OF_MEMORY)?;
             factories.insert(key, entry);
         }
-        DomainOwner::into_box(DomainOwner { domain, factory }).query().map_err(|(status, _)| status)
+        ComBox::try_new(DomainOwner { domain, factory })
     }
 
     /// Blocks reentrant factory writes throughout CPU source transactions/native preparation.
@@ -306,14 +325,14 @@ impl<B: crate::gpu::native::NativeResources> GpuDevice<B> {
 macro_rules! snapshot_method {
     ($method:ident, $interface:ident, $field:ident, $version:ident) => {
         impl<B: NativeResources> GpuDevice<B> {
-            #[doc = concat!("Captures one live same-domain ", stringify!($version), " under its provider reader gate; no public owner is promoted.")]
+            #[doc = concat!("Captures one live same-domain ", stringify!($version), " without retaining the public owner.")]
             pub fn $method(&self, factory: ComRef<'_, IRenderResourcesAbi>, resource: ComRef<'_, $interface>) -> Result<Rc<$version<B>>, NcStatus> {
                 let domain = self.domain(factory)?;
-                let observer = observe(&self.inner.$field, resource.as_raw().object as usize)?;
+                let observer = observe(&self.inner.$field, resource)?;
                 observer.with(|resource| {
                     same_domain(&domain, &resource.domain)?;
                     Ok(resource.current.clone())
-                })?
+                })
             }
         }
     };
@@ -322,18 +341,18 @@ impl<B: NativeResources> GpuDevice<B> {
     /// Captures the selected completed write of an authenticated linear resource.
     pub fn buffer_snapshot(&self, factory: ComRef<'_, IRenderResourcesAbi>, resource: ComRef<'_, IGpuBufferAbi>) -> Result<Rc<BufferVersion<B>>, NcStatus> {
         let domain = self.domain(factory)?;
-        observe(&self.inner.buffers, resource.as_raw().object as usize)?.with(|buffer| {
+        observe(&self.inner.buffers, resource)?.read(|buffer| {
             same_domain(&domain, &buffer.domain)?;
             buffer.linear().cloned()
-        })?
+        })
     }
     /// Texture-role buffers share the same registration and provenance boundary.
     pub fn texture_snapshot(&self, factory: ComRef<'_, IRenderResourcesAbi>, resource: ComRef<'_, IGpuBufferAbi>) -> Result<Rc<TextureVersion<B>>, NcStatus> {
         let domain = self.domain(factory)?;
-        observe(&self.inner.buffers, resource.as_raw().object as usize)?.with(|buffer| {
+        observe(&self.inner.buffers, resource)?.read(|buffer| {
             same_domain(&domain, &buffer.domain)?;
             buffer.texture().cloned()
-        })?
+        })
     }
 }
 snapshot_method!(sampler_snapshot, IGpuSamplerAbi, samplers, SamplerVersion);
@@ -590,56 +609,63 @@ impl<B: NativeResources> PipelineVersion<B> {
 
 /// Produces concrete exclusive resource classes without type-erased storage.
 macro_rules! resource_object {
-    ($name:ident, $interface:ident, $version:ident) => {
-        #[com_object(interfaces($interface), ownership = exclusive)]
-        /// Exclusive public owner; registry observers retain only lifetime metadata.
+    ($name:ident, $owner:ident, $interface:ident, $version:ident) => {
+        #[com_object(persist = false, interfaces($interface), ownership = exclusive)]
+        /// Exclusive public capability. The registry holds a weak link to its private state.
+        struct $owner<B: NativeResources> {
+            /// Sole long-lived owner of the registered state.
+            state: Rc<$name<B>>,
+        }
+        /// Typed registration for one immutable resource, separate from captured versions.
         pub(crate) struct $name<B: NativeResources> {
             /// Domain/device authority exists only while this public value exists.
             pub(crate) domain: Rc<Domain<B>>,
-            /// Ordinary mutable current pointer, accessed through checked local gates.
+            /// Immutable payload retained by successful captures.
             pub(crate) current: Rc<$version<B>>,
             /// Released at public value destruction, independently of version bytes.
             _owner: ResourceCharge,
         }
-        impl<B: NativeResources> $interface for $name<B> {}
-        impl<B: NativeResources> IRenderDriverBound for $name<B> {
-            fn driver_identity(&self) -> Result<ComPtr<IRenderDriverIdentityAbi>, NcStatus> {
-                Ok(B::identity(self.current.core.as_ref()).clone())
+        impl<B: NativeResources> $interface for $owner<B> {}
+        impl<B: NativeResources> IRenderDriverBound for $owner<B> {
+            fn driver_identity(&self) -> ComResult<ComArc<IRenderDriverIdentityAbi>, NcStatus> {
+                ComResult::Ok(B::identity(self.state.current.core.as_ref()).clone())
             }
         }
     };
 }
-resource_object!(SamplerObject, IGpuSampler, SamplerVersion);
-resource_object!(ShaderObject, IGpuShader, ShaderVersion);
-resource_object!(PipelineObject, IGpuPipeline, PipelineVersion);
+resource_object!(SamplerObject, SamplerOwner, IGpuSampler, SamplerVersion);
+resource_object!(ShaderObject, ShaderOwner, IGpuShader, ShaderVersion);
+resource_object!(PipelineObject, PipelineOwner, IGpuPipeline, PipelineVersion);
 
-/// Registers only locally constructed metadata before transferring the unique owner.
-pub(crate) fn publish<T: ComObject<Threading = ThreadLocal>, I: ComInterface>(
+/// Construct the sole public owner and register its private state before returning it.
+/// Failure at any step drops the unpublished box and refunds its charges. Registry
+/// borrows end before cleanup, which may release native resources.
+pub(crate) fn publish<T, I: ComInterface>(
     registry: &RefCell<Registry<T>>,
-    local: LocalBox<T>,
+    state: T,
+    construct: impl FnOnce(Rc<T>) -> Result<ComBox<I>, NcStatus>,
 ) -> Result<ComBox<I>, NcStatus> {
-    let projection = local.query::<I>()?;
-    let key = projection.as_raw().object as usize;
-    let entry = Entry {
-        observer: local.downgrade(),
-        alive: local.query::<IUnknown>()?,
-    };
-    {
-        let mut registry = registry.try_borrow_mut().map_err(|_| RENDER_E_BUSY)?;
-        registry.retain(|_, entry| entry.alive.is_alive());
-        registry.try_reserve(1).map_err(|_| NC_E_OUT_OF_MEMORY)?;
-        registry.insert(key, entry);
-    }
-    local.into_interface().map_err(|(status, _)| status)
+    let state = Rc::new(state);
+    let registration = Rc::downgrade(&state);
+    let owner = construct(state)?;
+    let key = owner.as_raw().object as usize;
+    let mut registry = registry.try_borrow_mut().map_err(|_| RENDER_E_BUSY)?;
+    registry.retain(|_, entry| entry.strong_count() != 0);
+    registry.try_reserve(1).map_err(|_| NC_E_OUT_OF_MEMORY)?;
+    registry.insert(key, registration);
+    Ok(owner)
 }
 
-/// Clones construction proof under a short map borrow; the resource gate is acquired afterwards.
-pub(crate) fn observe<T: ComObject<Threading = ThreadLocal>>(registry: &RefCell<Registry<T>>, key: usize) -> Result<WeakLocalBox<T>, NcStatus> {
+/// Authenticate the address of a live method borrow on this device. Expired
+/// registrations cannot authenticate an unrelated object reusing the address.
+pub(crate) fn observe<T, I: ComInterface>(registry: &RefCell<Registry<T>>, resource: ComRef<'_, I>) -> Result<Binding<T>, NcStatus> {
+    let key = resource.as_raw().object as usize;
     registry
         .try_borrow()
         .map_err(|_| RENDER_E_BUSY)?
         .get(&key)
-        .map(|entry| entry.observer.clone())
+        .filter(|entry| entry.strong_count() != 0)
+        .map(|entry| Binding(entry.clone()))
         .ok_or(RENDER_E_OWNER)
 }
 
@@ -649,24 +675,26 @@ pub(crate) fn same_domain<B: crate::gpu::native::NativeResources>(expected: &Rc<
     if Rc::ptr_eq(expected, actual) { Ok(()) } else { Err(RENDER_E_OWNER) }
 }
 
-#[com_object(interfaces(IRenderResourceGroup), ownership = exclusive)]
+#[com_object(persist = false, interfaces(IRenderResourceGroup), ownership = exclusive)]
 /// Host controller and resource factory deliberately have different QI identities.
 struct DomainOwner<B: crate::gpu::native::NativeResources> {
     /// One authoritative close/account record.
     domain: Rc<Domain<B>>,
     /// Shareable restricted creation service delegated explicitly to callers.
-    factory: ComPtr<IRenderResourcesAbi>,
+    factory: ComArc<IRenderResourcesAbi>,
 }
 impl<B: crate::gpu::native::NativeResources> IRenderResourceGroup for DomainOwner<B> {
     /// Existing factory clones remain in the same domain and never reset accounting.
-    fn resources(&self) -> Result<ComPtr<IRenderResourcesAbi>, NcStatus> {
-        self.domain.open()?;
-        Ok(self.factory.clone())
+    fn resources(&self) -> ComResult<ComArc<IRenderResourcesAbi>, NcStatus> {
+        ComResult::from_fn(|| {
+            self.domain.open()?;
+            Ok(self.factory.clone())
+        })
     }
     /// Pending session retirement is handled through the shared domain gate.
-    fn close(&mut self) -> Result<(), NcStatus> {
+    fn close(&mut self) -> ComResult<(), NcStatus> {
         self.domain.close();
-        Ok(())
+        ComResult::Ok(())
     }
 }
 impl<B: crate::gpu::native::NativeResources> Drop for DomainOwner<B> {
@@ -676,7 +704,7 @@ impl<B: crate::gpu::native::NativeResources> Drop for DomainOwner<B> {
     }
 }
 
-#[com_object(interfaces(IRenderResources))]
+#[com_object(persist = false, interfaces(IRenderResources))]
 /// Shareable factory; exclusive resources carry separate identities and ownership.
 struct Factory<B: crate::gpu::native::NativeResources> {
     /// Holds device authority while callers deliberately retain this service.
@@ -696,13 +724,13 @@ fn read_bytes(source: ComRef<'_, IGpuDataSourceAbi>, len: usize, mut write: impl
     let mut output = NcOutputBuffer::new();
     for offset in (0..len).step_by(SOURCE_CHUNK) {
         let wanted = (len - offset).min(SOURCE_CHUNK);
-        source.read(output.output(offset as u64, wanted))?;
+        source.read(output.output(offset as u64, wanted)).into_result()?;
         if output.len() != wanted {
             return Err(NC_E_INVALID_ARG);
         }
         write(offset, output.as_slice());
     }
-    if source.byte_count()? != len as u64 {
+    if source.byte_count().into_result()? != len as u64 {
         return Err(NC_E_INVALID_ARG);
     }
     Ok(())
@@ -731,47 +759,56 @@ fn sampler_desc(desc: GpuSamplerDesc) -> Result<(), NcStatus> {
 }
 
 impl<B: crate::gpu::native::NativeResources> IRenderDriverBound for Factory<B> {
-    fn driver_identity(&self) -> Result<ComPtr<IRenderDriverIdentityAbi>, NcStatus> {
-        Ok(self.domain.device.driver_identity())
+    fn driver_identity(&self) -> ComResult<ComArc<IRenderDriverIdentityAbi>, NcStatus> {
+        ComResult::Ok(self.domain.device.driver_identity())
     }
 }
 impl<B: crate::gpu::native::NativeResources> IRenderResources for Factory<B> {
     /// Complete immutable input is validated and copied before owner publication.
-    fn create_static_buffer(&self, desc: GpuBufferDesc, source: ComRef<'_, IGpuDataSourceAbi>) -> Result<ComBox<IGpuBufferAbi>, NcStatus> {
-        let _operation = self.domain.device.operation()?;
-        BufferObject::create(&self.domain, desc, GpuBufferUsage::Static, Some(source))
+    fn create_static_buffer(&self, desc: GpuBufferDesc, source: ComRef<'_, IGpuDataSourceAbi>) -> ComResult<ComBox<IGpuBufferAbi>, NcStatus> {
+        ComResult::from_fn(|| {
+            let _operation = self.domain.device.operation()?;
+            BufferObject::create(&self.domain, desc, GpuBufferUsage::Static, Some(source))
+        })
     }
     /// Dynamic allocation reserves fixed initialized upload capacity once.
-    fn create_dynamic_buffer(&self, desc: GpuBufferDesc) -> Result<ComBox<IGpuBufferAbi>, NcStatus> {
-        let _operation = self.domain.device.operation()?;
-        BufferObject::create(&self.domain, desc, GpuBufferUsage::Dynamic, None)
+    fn create_dynamic_buffer(&self, desc: GpuBufferDesc) -> ComResult<ComBox<IGpuBufferAbi>, NcStatus> {
+        ComResult::from_fn(|| {
+            let _operation = self.domain.device.operation()?;
+            BufferObject::create(&self.domain, desc, GpuBufferUsage::Dynamic, None)
+        })
     }
     /// Streaming reserves every slot before publication; map exhaustion remains Pending.
-    fn create_streamed_buffer(&self, desc: GpuBufferDesc) -> Result<ComBox<IGpuBufferAbi>, NcStatus> {
-        let _operation = self.domain.device.operation()?;
-        BufferObject::create(&self.domain, desc, GpuBufferUsage::Streamed, None)
+    fn create_streamed_buffer(&self, desc: GpuBufferDesc) -> ComResult<ComBox<IGpuBufferAbi>, NcStatus> {
+        ComResult::from_fn(|| {
+            let _operation = self.domain.device.operation()?;
+            BufferObject::create(&self.domain, desc, GpuBufferUsage::Streamed, None)
+        })
     }
 
     /// Filtering/addressing state contains no resource lookup or native callback.
-    fn create_sampler(&self, desc: GpuSamplerDesc) -> Result<ComBox<IGpuSamplerAbi>, NcStatus> {
-        let _operation = self.domain.device.operation()?;
-        self.domain.open()?;
-        sampler_desc(desc)?;
-        let owner = self.domain.account.resource()?;
-        let current = Rc::new(SamplerVersion {
-            core: self.domain.device.inner.core.clone(),
-            native: NativeSlot::default(),
-            desc,
-            _charge: Rc::new(self.domain.account.bytes(std::mem::size_of::<GpuSamplerDesc>())?),
-        });
-        publish(
-            &self.domain.device.inner.samplers,
-            SamplerObject::into_local_box(SamplerObject {
-                domain: self.domain.clone(),
-                current,
-                _owner: owner,
-            }),
-        )
+    fn create_sampler(&self, desc: GpuSamplerDesc) -> ComResult<ComBox<IGpuSamplerAbi>, NcStatus> {
+        ComResult::from_fn(|| {
+            let _operation = self.domain.device.operation()?;
+            self.domain.open()?;
+            sampler_desc(desc)?;
+            let owner = self.domain.account.resource()?;
+            let current = Rc::new(SamplerVersion {
+                core: self.domain.device.inner.core.clone(),
+                native: NativeSlot::default(),
+                desc,
+                _charge: Rc::new(self.domain.account.bytes(std::mem::size_of::<GpuSamplerDesc>())?),
+            });
+            publish(
+                &self.domain.device.inner.samplers,
+                SamplerObject {
+                    domain: self.domain.clone(),
+                    current,
+                    _owner: owner,
+                },
+                |state| ComBox::try_new(SamplerOwner { state }),
+            )
+        })
     }
 
     /// Canonical UTF-8 source goes through shared profile validation before logical publication.
@@ -780,7 +817,7 @@ impl<B: crate::gpu::native::NativeResources> IRenderResources for Factory<B> {
         stage: GpuShaderStage,
         source: ComRef<'_, IGpuDataSourceAbi>,
         entry: NcCopyFromBufferOffset<'_, u8>,
-    ) -> Result<ComBox<IShaderCreationResultAbi>, NcStatus> {
+    ) -> ComResult<ComBox<IShaderCreationResultAbi>, NcStatus> {
         let result = (|| -> Result<_, RenderError> {
             let _operation = self.domain.device.operation()?;
             self.domain.open()?;
@@ -801,7 +838,7 @@ impl<B: crate::gpu::native::NativeResources> IRenderResources for Factory<B> {
                 }
                 let mut expected = [0u8; 128];
                 expected[..entry.len()].copy_from_slice(entry);
-                let len = usize::try_from(source.byte_count()?).map_err(|_| NC_E_OUT_OF_RANGE)?;
+                let len = usize::try_from(source.byte_count().into_result()?).map_err(|_| NC_E_OUT_OF_RANGE)?;
                 self.domain.open()?;
                 if len == 0 || len > crate::gpu::shader::MAX_SHADER_BYTES {
                     return Err(NC_E_OUT_OF_RANGE.into());
@@ -821,7 +858,7 @@ impl<B: crate::gpu::native::NativeResources> IRenderResources for Factory<B> {
                 );
                 drop(bytes);
                 drop(input_charge);
-                let report = result?;
+                let report = result.into_result()?;
                 neocogi_platform::render::shader::check_compilation(&report)?;
                 let prepared = neocogi_platform::render::shader::PreparedShader::new(report, stage, target, &expected[..entry.len()], cap)?;
                 provider_charge.shrink(prepared.byte_len())?;
@@ -840,15 +877,16 @@ impl<B: crate::gpu::native::NativeResources> IRenderResources for Factory<B> {
             });
             publish(
                 &self.domain.device.inner.shaders,
-                ShaderObject::into_local_box(ShaderObject {
+                ShaderObject {
                     domain: self.domain.clone(),
                     current,
                     _owner: owner,
-                }),
+                },
+                |state| ComBox::try_new(ShaderOwner { state }),
             )
             .map_err(RenderError::from)
         })();
-        Ok(shader_creation_result(result.map_err(|error| error.context("create shader"))))
+        ComResult::Ok(shader_creation_result(result.map_err(|error| error.context("create shader"))))
     }
 
     /// Copies finite descriptor arrays and captures live same-domain shaders under local gates.
@@ -857,8 +895,8 @@ impl<B: crate::gpu::native::NativeResources> IRenderResources for Factory<B> {
         source: ComRef<'_, IGpuPipelineSourceAbi>,
         vertex: ComRef<'_, IGpuShaderAbi>,
         fragment: ComRef<'_, IGpuShaderAbi>,
-    ) -> Result<ComBox<IGpuPipelineAbi>, NcStatus> {
-        crate::gpu::pipeline::create(&self.domain, source, vertex, fragment)
+    ) -> ComResult<ComBox<IGpuPipelineAbi>, NcStatus> {
+        crate::gpu::pipeline::create(&self.domain, source, vertex, fragment).into()
     }
 }
 
@@ -872,11 +910,12 @@ pub(crate) fn publish_pipeline<B: crate::gpu::native::NativeResources>(
     let current = Rc::new(version);
     publish(
         &domain.device.inner.pipelines,
-        PipelineObject::into_local_box(PipelineObject {
+        PipelineObject {
             domain: domain.clone(),
             current,
             _owner: owner,
-        }),
+        },
+        |state| ComBox::try_new(PipelineOwner { state }),
     )
 }
 

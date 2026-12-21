@@ -2,7 +2,7 @@
 use super::*;
 use crate::gpu::testing::device as new_device;
 type GpuDevice = crate::gpu::GpuDevice<crate::gpu::testing::Backend>;
-use neocogi_com_sdk::{ComInlineValue, NcOutputWriter};
+use neocogi_com_sdk::{ComResult, ComInlineValue, NcOutputWriter};
 
 /// Deliberate provider behavior at a foreign-source boundary.
 enum ReadMode {
@@ -15,14 +15,14 @@ enum ReadMode {
     /// Change the total header between admission and final validation.
     Changing,
     /// Close the domain during a foreign read.
-    Close(WeakComBox<IRenderResourceGroupAbi>),
+    Close(RefCell<ComBox<IRenderResourceGroupAbi>>),
     /// Destroy a resource owner while an update is copying outside its local gate.
     DropBuffer(Rc<RefCell<Option<ComBox<IGpuBufferAbi>>>>),
     /// Attempt factory reentry while the outer source transaction is detached.
-    Reenter(ComPtr<IRenderResourcesAbi>, Rc<Cell<Option<NcStatus>>>),
+    Reenter(ComArc<IRenderResourcesAbi>, Rc<Cell<Option<NcStatus>>>),
 }
 
-#[com_object(interfaces(IGpuDataSource))]
+#[com_object(persist = false, interfaces(IGpuDataSource))]
 /// Typed CPU provider; all probes use ordinary valid output storage.
 struct Bytes {
     /// Producer-owned immutable input bytes.
@@ -38,53 +38,55 @@ struct Bytes {
 }
 impl IGpuDataSource for Bytes {
     /// Header access is intentionally independent from output prefix publication.
-    fn byte_count(&self) -> Result<u64, NcStatus> {
+    fn byte_count(&self) -> ComResult<u64, NcStatus> {
         let previous = self.headers.replace(self.headers.get() + 1);
-        Ok(self.bytes.len() as u64 + u64::from(matches!(self.mode, ReadMode::Changing) && previous > 0))
+        ComResult::Ok(self.bytes.len() as u64 + u64::from(matches!(self.mode, ReadMode::Changing) && previous > 0))
     }
     /// Provider callbacks run before initialization, while the renderer holds no resource gate.
-    fn read(&self, mut output: NcOutputWriter<'_, u8>) -> Result<(), NcStatus> {
-        self.reads.set(self.reads.get() + 1);
-        self.largest.set(self.largest.get().max(output.capacity()));
-        match &self.mode {
-            ReadMode::Fail => return Err(NC_E_INVALID_ARG),
-            ReadMode::Close(controller) => controller.clone().close()?,
-            ReadMode::DropBuffer(owner) => {
-                let removed = owner.borrow_mut().take();
-                drop(removed);
+    fn read(&self, mut output: NcOutputWriter<'_, u8>) -> ComResult<(), NcStatus> {
+        ComResult::from_fn(|| {
+            self.reads.set(self.reads.get() + 1);
+            self.largest.set(self.largest.get().max(output.capacity()));
+            match &self.mode {
+                ReadMode::Fail => return Err(NC_E_INVALID_ARG),
+                ReadMode::Close(controller) => controller.borrow_mut().close().into_result()?,
+                ReadMode::DropBuffer(owner) => {
+                    let removed = owner.borrow_mut().take();
+                    drop(removed);
+                }
+                ReadMode::Reenter(factory, result) => {
+                    result.set(Some(factory.create_sampler(GpuSamplerDesc::default()).into_result().unwrap_err()));
+                }
+                ReadMode::Exact | ReadMode::Short | ReadMode::Changing => {}
             }
-            ReadMode::Reenter(factory, result) => {
-                result.set(Some(factory.create_sampler(GpuSamplerDesc::default()).unwrap_err()));
-            }
-            ReadMode::Exact | ReadMode::Short | ReadMode::Changing => {}
-        }
-        let start = usize::try_from(output.offset()).map_err(|_| NC_E_OUT_OF_RANGE)?;
-        let count = if matches!(self.mode, ReadMode::Short) {
-            output.capacity().saturating_sub(1)
-        } else {
-            output.capacity()
-        };
-        let end = start.checked_add(count).ok_or(NC_E_OUT_OF_RANGE)?;
-        output.extend_from_slice(self.bytes.get(start..end).ok_or(NC_E_OUT_OF_RANGE)?)
+            let start = usize::try_from(output.offset()).map_err(|_| NC_E_OUT_OF_RANGE)?;
+            let count = if matches!(self.mode, ReadMode::Short) {
+                output.capacity().saturating_sub(1)
+            } else {
+                output.capacity()
+            };
+            let end = start.checked_add(count).ok_or(NC_E_OUT_OF_RANGE)?;
+            output.extend_from_slice(self.bytes.get(start..end).ok_or(NC_E_OUT_OF_RANGE)?)
+        })
     }
 }
 
 /// Builds a real provider plus independent observations of its bulk-read behavior.
-fn source(bytes: Vec<u8>, mode: ReadMode) -> (ComPtr<IGpuDataSourceAbi>, Rc<Cell<usize>>, Rc<Cell<usize>>) {
+fn source(bytes: Vec<u8>, mode: ReadMode) -> (ComArc<IGpuDataSourceAbi>, Rc<Cell<usize>>, Rc<Cell<usize>>) {
     let reads = Rc::new(Cell::new(0));
     let largest = Rc::new(Cell::new(0));
-    let value = Bytes::from_value(Bytes {
+    let value = ComArc::new(Bytes {
         bytes,
         mode,
         headers: Cell::new(0),
         reads: reads.clone(),
         largest: largest.clone(),
     });
-    (value.query().unwrap(), reads, largest)
+    (value, reads, largest)
 }
 
 /// Keeps the exclusive host controller alive while handing a shareable factory to test callers.
-fn resource_group(device: &GpuDevice, limits: RenderGroupLimits) -> (ComBox<IRenderResourceGroupAbi>, ComPtr<IRenderResourcesAbi>) {
+fn resource_group(device: &GpuDevice, limits: RenderGroupLimits) -> (ComBox<IRenderResourceGroupAbi>, ComArc<IRenderResourcesAbi>) {
     let owner = device
         .create_group(
             limits,
@@ -92,7 +94,7 @@ fn resource_group(device: &GpuDevice, limits: RenderGroupLimits) -> (ComBox<IRen
             neocogi_platform::render::abi::RenderGroupPermissions::default(),
         )
         .unwrap();
-    let factory = owner.resources().unwrap();
+    let factory = owner.resources().into_result().unwrap();
     (owner, factory)
 }
 
@@ -100,13 +102,9 @@ fn resource_group(device: &GpuDevice, limits: RenderGroupLimits) -> (ComBox<IRen
 /// Capturing native pixels retains neither a public image COM owner nor a cycle through the group/device.
 #[test]
 fn permitted_image_import_shares_native_storage_without_public_com_or_group_cycles() {
-    let device = new_device(
-        neocogi_platform::render::compiler::CompilerObject::from_value(
-            neocogi_platform::render::compiler::CompilerObject::new(neocogi_platform::render::shader::ShaderTarget::Wgsl).unwrap(),
-        )
-        .query()
-        .unwrap(),
-    );
+    let device = new_device(ComArc::new(
+        neocogi_platform::render::compiler::CompilerObject::new(neocogi_platform::render::shader::ShaderTarget::Wgsl).unwrap(),
+    ));
     let (_client, ordinary) = resource_group(&device, RenderGroupLimits::default());
     let permitted = device
         .create_group(
@@ -121,13 +119,13 @@ fn permitted_image_import_shares_native_storage_without_public_com_or_group_cycl
             },
         )
         .unwrap();
-    let factory = permitted.resources().unwrap();
+    let factory = permitted.resources().into_result().unwrap();
     let core = device.inner.core.clone();
     let image = crate::gpu::testing::Image::ordinary(core.clone(), Size { width: 1, height: 1 }, 7);
     let other = crate::gpu::testing::Image::ordinary(crate::gpu::testing::Core::new(), Size { width: 1, height: 1 }, 8);
     assert!(matches!(device.import_texture(ordinary.as_com_ref(), image.clone()), Err(RENDER_E_PERMISSION)));
     assert!(matches!(device.import_texture(factory.as_com_ref(), other), Err(RENDER_E_OWNER)));
-    let imported = device.import_texture(factory.as_com_ref(), image.clone()).unwrap();
+    let mut imported = device.import_texture(factory.as_com_ref(), image.clone()).unwrap();
     assert!(imported.query_ref::<ITextureAbi>().is_err());
     assert!(imported.query_ref::<IRenderHostAbi>().is_err());
     assert!(matches!(
@@ -137,12 +135,12 @@ fn permitted_image_import_shares_native_storage_without_public_com_or_group_cycl
     let snapshot = device.imported_texture_snapshot(factory.as_com_ref(), imported.as_com_ref()).unwrap();
     assert!(snapshot.pixels().is_none());
     let mut copied = NcOutputBuffer::new();
-    assert_eq!(imported.read(copied.output(0, 4)), Err(RENDER_E_PERMISSION));
+    assert_eq!(imported.read(copied.output(0, 4)), ComResult::Err(RENDER_E_PERMISSION));
     assert!(copied.is_empty(), "native-only images provide no CPU readback");
     assert!(Rc::ptr_eq(snapshot.imported_image().unwrap(), &image));
     assert_eq!(
-        imported.as_com_ref().upload(neocogi_com_sdk::NcCopyFromBufferOffset::new(0, &[0; 4])),
-        Err(RENDER_E_PERMISSION)
+        imported.upload(neocogi_com_sdk::NcCopyFromBufferOffset::new(0, &[0; 4])),
+        ComResult::Err(RENDER_E_PERMISSION)
     );
     let native = snapshot.native(&mut crate::gpu::testing::Preparation::new(&core)).unwrap();
     assert!(Rc::ptr_eq(&native, &image));
@@ -155,32 +153,29 @@ fn permitted_image_import_shares_native_storage_without_public_com_or_group_cycl
 }
 
 /// Complete buffer descriptor for a supplied byte payload.
-fn buffer(factory: &ComPtr<IRenderResourcesAbi>, bytes: &[u8]) -> ComBox<IGpuBufferAbi> {
+fn buffer(factory: &ComArc<IRenderResourcesAbi>, bytes: &[u8]) -> ComBox<IGpuBufferAbi> {
     let (source, _, _) = source(bytes.to_vec(), ReadMode::Exact);
     factory
         .create_static_buffer(GpuBufferDesc::Vertex { byte_len: bytes.len() as u64 }, source.as_com_ref())
+        .into_result()
         .unwrap()
 }
 
 /// Large byte payloads avoid semantic-vertex codec limits and use bounded output chunks.
 #[test]
 fn exclusive_buffer_creation_reads_bounded_chunks_and_exposes_no_renderer() {
-    let device = new_device(
-        neocogi_platform::render::compiler::CompilerObject::from_value(
-            neocogi_platform::render::compiler::CompilerObject::new(neocogi_platform::render::shader::ShaderTarget::Wgsl).unwrap(),
-        )
-        .query()
-        .unwrap(),
-    );
+    let device = new_device(ComArc::new(
+        neocogi_platform::render::compiler::CompilerObject::new(neocogi_platform::render::shader::ShaderTarget::Wgsl).unwrap(),
+    ));
     let (_owner, factory) = resource_group(&device, RenderGroupLimits::default());
     let bytes: Vec<_> = (0..SOURCE_CHUNK * 2 + 17).map(|n| n as u8).collect();
     let (source, reads, largest) = source(bytes.clone(), ReadMode::Exact);
     let owner = factory
         .create_static_buffer(GpuBufferDesc::Vertex { byte_len: bytes.len() as u64 }, source.as_com_ref())
+        .into_result()
         .unwrap();
     assert_eq!(reads.get(), 3);
     assert_eq!(largest.get(), SOURCE_CHUNK);
-    assert!(owner.as_com_ref().try_add_ref().is_err());
     assert!(owner.query_ref::<IRendererAbi>().is_err());
     assert!(owner.query_ref::<IRenderResourcesAbi>().is_err());
     assert!(factory.query::<IRenderResourceGroupAbi>().is_err());
@@ -193,24 +188,20 @@ fn exclusive_buffer_creation_reads_bounded_chunks_and_exposes_no_renderer() {
 /// No public owner promotion occurs; captured A/B versions determine actual byte retirement.
 #[test]
 fn weak_expiry_does_not_invalidate_snapshots_or_refund_retained_versions() {
-    let device = new_device(
-        neocogi_platform::render::compiler::CompilerObject::from_value(
-            neocogi_platform::render::compiler::CompilerObject::new(neocogi_platform::render::shader::ShaderTarget::Wgsl).unwrap(),
-        )
-        .query()
-        .unwrap(),
-    );
+    let device = new_device(ComArc::new(
+        neocogi_platform::render::compiler::CompilerObject::new(neocogi_platform::render::shader::ShaderTarget::Wgsl).unwrap(),
+    ));
     let (_controller, factory) = resource_group(&device, Default::default());
-    let owner = factory.create_streamed_buffer(GpuBufferDesc::Vertex { byte_len: 4 }).unwrap();
-    crate::gpu::testing::write_buffer(owner.as_com_ref(), 0, &[1, 2, 3, 4]).unwrap();
-    let weak = owner.downgrade();
+    let mut owner = factory.create_streamed_buffer(GpuBufferDesc::Vertex { byte_len: 4 }).into_result().unwrap();
+    crate::gpu::testing::write_buffer(owner.as_com_mut(), 0, &[1, 2, 3, 4]).unwrap();
+    let weak = observe(&device.inner.buffers, owner.as_com_ref()).unwrap();
     let before = device.buffer_snapshot(factory.as_com_ref(), owner.as_com_ref()).unwrap();
-    crate::gpu::testing::write_buffer(owner.as_com_ref(), 0, &[9; 4]).unwrap();
+    crate::gpu::testing::write_buffer(owner.as_com_mut(), 0, &[9; 4]).unwrap();
     let after = device.buffer_snapshot(factory.as_com_ref(), owner.as_com_ref()).unwrap();
     assert!(!Rc::ptr_eq(&before, &after));
     assert_eq!(device.live_bytes(factory.as_com_ref()).unwrap(), 12);
     drop(owner);
-    assert!(!weak.is_alive());
+    assert_eq!(weak.read(|_| Ok(())), Err(NC_E_DROPPED));
     assert_eq!(before.bytes().as_slice(), &[1, 2, 3, 4]);
     assert_eq!(after.bytes().as_slice(), &[9; 4]);
     assert_eq!(device.live_bytes(factory.as_com_ref()).unwrap(), 8);
@@ -220,16 +211,39 @@ fn weak_expiry_does_not_invalidate_snapshots_or_refund_retained_versions() {
     assert_eq!(device.live_bytes(factory.as_com_ref()).unwrap(), 0);
 }
 
+/// Simulate reuse deterministically without relying on an allocator to recycle an address.
+/// A binding resolves its original state, even when the next lookup finds a different one.
+#[test]
+fn reused_registry_slot_cannot_revive_an_expired_binding() {
+    let device = new_device(ComArc::new(
+        neocogi_platform::render::compiler::CompilerObject::new(neocogi_platform::render::shader::ShaderTarget::Wgsl).unwrap(),
+    ));
+    let (_controller, factory) = resource_group(&device, Default::default());
+    let owner = buffer(&factory, &[1; 4]);
+    let key = owner.as_raw().object as usize;
+    let first = Rc::new(RefCell::new(1));
+    let registry = RefCell::new(Registry::from([(key, Rc::downgrade(&first))]));
+    let binding = observe(&registry, owner.as_com_ref()).unwrap();
+    assert_eq!(binding.read(|value| Ok(*value)), Ok(1));
+    let writer = first.borrow_mut();
+    assert_eq!(binding.read(|_| Ok(())), Err(RENDER_E_BUSY));
+    drop(writer);
+    drop(first);
+    assert!(matches!(observe(&registry, owner.as_com_ref()), Err(RENDER_E_OWNER)));
+
+    let second = Rc::new(RefCell::new(2));
+    registry.borrow_mut().insert(key, Rc::downgrade(&second));
+    let replacement = observe(&registry, owner.as_com_ref()).unwrap();
+    assert_eq!(replacement.read(|value| Ok(*value)), Ok(2));
+    assert_eq!(binding.read(|_| Ok(())), Err(NC_E_DROPPED));
+}
+
 /// Owner/resource limits reject before foreign bulk reads, and controller clones cannot reset them.
 #[test]
 fn quota_admission_precedes_bulk_copy_and_retained_versions_keep_their_charge() {
-    let device = new_device(
-        neocogi_platform::render::compiler::CompilerObject::from_value(
-            neocogi_platform::render::compiler::CompilerObject::new(neocogi_platform::render::shader::ShaderTarget::Wgsl).unwrap(),
-        )
-        .query()
-        .unwrap(),
-    );
+    let device = new_device(ComArc::new(
+        neocogi_platform::render::compiler::CompilerObject::new(neocogi_platform::render::shader::ShaderTarget::Wgsl).unwrap(),
+    ));
     let (_controller, factory) = resource_group(
         &device,
         RenderGroupLimits {
@@ -238,38 +252,42 @@ fn quota_admission_precedes_bulk_copy_and_retained_versions_keep_their_charge() 
             ..Default::default()
         },
     );
-    let mut owner = factory.create_dynamic_buffer(GpuBufferDesc::Vertex { byte_len: 4 }).unwrap();
-    crate::gpu::testing::write_buffer(owner.as_com_ref(), 0, &[1; 4]).unwrap();
+    let mut owner = factory.create_dynamic_buffer(GpuBufferDesc::Vertex { byte_len: 4 }).into_result().unwrap();
+    crate::gpu::testing::write_buffer(owner.as_com_mut(), 0, &[1; 4]).unwrap();
     let (input, reads, _) = source(vec![5; 4], ReadMode::Exact);
     assert!(matches!(
         factory.create_static_buffer(GpuBufferDesc::Index { byte_len: 4 }, input.as_com_ref()),
-        Err(NC_E_OUT_OF_RANGE)
+        ComResult::Err(NC_E_OUT_OF_RANGE)
     ));
     assert_eq!(reads.get(), 0);
     let captured = device.buffer_snapshot(factory.as_com_ref(), owner.as_com_ref()).unwrap();
-    assert_eq!(owner.upload(neocogi_com_sdk::NcCopyFromBufferOffset::new(0, &[5; 4])), Err(RENDER_E_BUSY));
+    assert_eq!(
+        owner.upload(neocogi_com_sdk::NcCopyFromBufferOffset::new(0, &[5; 4])),
+        ComResult::Err(RENDER_E_BUSY)
+    );
     assert_eq!(device.live_bytes(factory.as_com_ref()).unwrap(), 4);
     drop(captured);
-    owner.upload(neocogi_com_sdk::NcCopyFromBufferOffset::new(0, &[5; 4])).unwrap();
+    owner.upload(neocogi_com_sdk::NcCopyFromBufferOffset::new(0, &[5; 4])).into_result().unwrap();
     assert_eq!(device.live_bytes(factory.as_com_ref()).unwrap(), 4);
 }
 
 /// Short prefixes/errors/changing headers roll back the entire unpublished candidate.
 #[test]
 fn failed_sources_preserve_current_buffer_and_release_candidate_charges() {
-    let device = new_device(
-        neocogi_platform::render::compiler::CompilerObject::from_value(
-            neocogi_platform::render::compiler::CompilerObject::new(neocogi_platform::render::shader::ShaderTarget::Wgsl).unwrap(),
-        )
-        .query()
-        .unwrap(),
-    );
+    let device = new_device(ComArc::new(
+        neocogi_platform::render::compiler::CompilerObject::new(neocogi_platform::render::shader::ShaderTarget::Wgsl).unwrap(),
+    ));
     let (_controller, factory) = resource_group(&device, Default::default());
     let owner = buffer(&factory, &[1, 2, 3, 4]);
     let before = device.buffer_snapshot(factory.as_com_ref(), owner.as_com_ref()).unwrap();
     for mode in [ReadMode::Short, ReadMode::Fail, ReadMode::Changing] {
         let (input, _, _) = source(vec![9; 4], mode);
-        assert!(factory.create_static_buffer(GpuBufferDesc::Vertex { byte_len: 4 }, input.as_com_ref()).is_err());
+        assert!(
+            factory
+                .create_static_buffer(GpuBufferDesc::Vertex { byte_len: 4 }, input.as_com_ref())
+                .into_result()
+                .is_err()
+        );
         let after = device.buffer_snapshot(factory.as_com_ref(), owner.as_com_ref()).unwrap();
         assert!(Rc::ptr_eq(&before, &after));
         assert_eq!(device.live_bytes(factory.as_com_ref()).unwrap(), 4);
@@ -279,44 +297,36 @@ fn failed_sources_preserve_current_buffer_and_release_candidate_charges() {
 /// Identical interface shapes cannot substitute another renderer's or domain's registered object.
 #[test]
 fn different_domains_devices_and_forged_buffers_reject() {
-    #[com_object(interfaces(IGpuBuffer), ownership = exclusive)]
+    #[com_object(persist = false, interfaces(IGpuBuffer), ownership = exclusive)]
     /// Valid foreign COM implementation with no renderer provenance.
     struct Forged;
     impl neocogi_platform::render::abi::IRenderDriverBound for Forged {
-        fn driver_identity(&self) -> Result<neocogi_com_sdk::ComPtr<neocogi_platform::render::abi::IRenderDriverIdentityAbi>, neocogi_com_sdk::NcStatus> {
-            Err(neocogi_com_sdk::NC_E_NOINTERFACE)
+        fn driver_identity(&self) -> ComResult<neocogi_com_sdk::ComArc<neocogi_platform::render::abi::IRenderDriverIdentityAbi>, neocogi_com_sdk::NcStatus> {
+            ComResult::Err(neocogi_com_sdk::NC_E_NOINTERFACE)
         }
     }
     impl IGpuBuffer for Forged {
-        fn info(&self) -> Result<GpuBufferInfo, NcStatus> {
+        fn info(&self) -> ComResult<GpuBufferInfo, NcStatus> {
             panic!("forged resource called")
         }
-        fn upload(&mut self, _: NcCopyFromBufferOffset<'_, u8>) -> Result<(), NcStatus> {
+        fn upload(&mut self, _: NcCopyFromBufferOffset<'_, u8>) -> ComResult<(), NcStatus> {
             panic!("forged resource called")
         }
-        fn read(&self, _: neocogi_com_sdk::NcOutputWriter<'_, u8>) -> Result<(), NcStatus> {
+        fn read(&self, _: neocogi_com_sdk::NcOutputWriter<'_, u8>) -> ComResult<(), NcStatus> {
             panic!("forged resource called")
         }
     }
-    let device = new_device(
-        neocogi_platform::render::compiler::CompilerObject::from_value(
-            neocogi_platform::render::compiler::CompilerObject::new(neocogi_platform::render::shader::ShaderTarget::Wgsl).unwrap(),
-        )
-        .query()
-        .unwrap(),
-    );
-    let other = new_device(
-        neocogi_platform::render::compiler::CompilerObject::from_value(
-            neocogi_platform::render::compiler::CompilerObject::new(neocogi_platform::render::shader::ShaderTarget::Wgsl).unwrap(),
-        )
-        .query()
-        .unwrap(),
-    );
+    let device = new_device(ComArc::new(
+        neocogi_platform::render::compiler::CompilerObject::new(neocogi_platform::render::shader::ShaderTarget::Wgsl).unwrap(),
+    ));
+    let other = new_device(ComArc::new(
+        neocogi_platform::render::compiler::CompilerObject::new(neocogi_platform::render::shader::ShaderTarget::Wgsl).unwrap(),
+    ));
     let (_a, factory) = resource_group(&device, RenderGroupLimits::default());
     let (_b, foreign_factory) = resource_group(&other, RenderGroupLimits::default());
     let (_c, domain_factory) = resource_group(&device, RenderGroupLimits::default());
     let owner = buffer(&factory, &[0; 4]);
-    let forged: ComBox<IGpuBufferAbi> = Forged::into_box(Forged).query().unwrap();
+    let forged: ComBox<IGpuBufferAbi> = ComBox::new(Forged);
     assert!(matches!(
         other.buffer_snapshot(foreign_factory.as_com_ref(), owner.as_com_ref()),
         Err(RENDER_E_OWNER)
@@ -331,48 +341,43 @@ fn different_domains_devices_and_forged_buffers_reject() {
 /// Closing can happen inside a source callback; publication rechecks it with no borrowed account.
 #[test]
 fn close_during_source_read_rejects_publication_and_drop_closes_shared_factories() {
-    let device = new_device(
-        neocogi_platform::render::compiler::CompilerObject::from_value(
-            neocogi_platform::render::compiler::CompilerObject::new(neocogi_platform::render::shader::ShaderTarget::Wgsl).unwrap(),
-        )
-        .query()
-        .unwrap(),
-    );
+    let device = new_device(ComArc::new(
+        neocogi_platform::render::compiler::CompilerObject::new(neocogi_platform::render::shader::ShaderTarget::Wgsl).unwrap(),
+    ));
     let (controller, factory) = resource_group(&device, RenderGroupLimits::default());
     let account = device.domain(factory.as_com_ref()).unwrap().account.clone();
-    let (input, _, _) = source(vec![1; 4], ReadMode::Close(controller.downgrade()));
+    let (input, _, _) = source(vec![1; 4], ReadMode::Close(RefCell::new(controller)));
     assert!(matches!(
         factory.create_static_buffer(GpuBufferDesc::Vertex { byte_len: 4 }, input.as_com_ref()),
-        Err(NC_E_DROPPED)
+        ComResult::Err(NC_E_DROPPED)
     ));
     assert_eq!(account.live_bytes(), 0);
     let clone = factory.clone();
-    drop(controller);
-    assert!(matches!(clone.create_sampler(GpuSamplerDesc::default()), Err(NC_E_DROPPED)));
+    drop(input);
+    assert!(matches!(clone.create_sampler(GpuSamplerDesc::default()), ComResult::Err(NC_E_DROPPED)));
     // Operation ownership was restored even though the original domain closed.
     let (_next, next_factory) = resource_group(&device, RenderGroupLimits::default());
-    next_factory.create_sampler(GpuSamplerDesc::default()).unwrap();
+    next_factory.create_sampler(GpuSamplerDesc::default()).into_result().unwrap();
 }
 
 /// The resource reader/writer gate is never retained through a foreign read that removes its owner.
 #[test]
 fn owner_removal_during_static_creation_does_not_pin_another_public_value() {
-    let device = new_device(
-        neocogi_platform::render::compiler::CompilerObject::from_value(
-            neocogi_platform::render::compiler::CompilerObject::new(neocogi_platform::render::shader::ShaderTarget::Wgsl).unwrap(),
-        )
-        .query()
-        .unwrap(),
-    );
+    let device = new_device(ComArc::new(
+        neocogi_platform::render::compiler::CompilerObject::new(neocogi_platform::render::shader::ShaderTarget::Wgsl).unwrap(),
+    ));
     let (_controller, factory) = resource_group(&device, Default::default());
     let owner = buffer(&factory, &[1; 4]);
-    let weak = owner.downgrade();
+    let weak = observe(&device.inner.buffers, owner.as_com_ref()).unwrap();
     let captured = device.buffer_snapshot(factory.as_com_ref(), owner.as_com_ref()).unwrap();
     let owner = Rc::new(RefCell::new(Some(owner)));
     let (input, _, _) = source(vec![2; 4], ReadMode::DropBuffer(owner.clone()));
-    let created = factory.create_static_buffer(GpuBufferDesc::Vertex { byte_len: 4 }, input.as_com_ref()).unwrap();
+    let created = factory
+        .create_static_buffer(GpuBufferDesc::Vertex { byte_len: 4 }, input.as_com_ref())
+        .into_result()
+        .unwrap();
     assert!(owner.borrow().is_none());
-    assert!(!weak.is_alive());
+    assert_eq!(weak.read(|_| Ok(())), Err(NC_E_DROPPED));
     assert_eq!(captured.bytes.as_slice(), [1; 4]);
     assert_eq!(device.live_bytes(factory.as_com_ref()).unwrap(), 8);
     drop(created);
@@ -382,17 +387,16 @@ fn owner_removal_during_static_creation_does_not_pin_another_public_value() {
 /// CPU input methods cannot borrow native/device preparation state recursively.
 #[test]
 fn factory_reentry_returns_busy_and_the_outer_copy_remains_valid() {
-    let device = new_device(
-        neocogi_platform::render::compiler::CompilerObject::from_value(
-            neocogi_platform::render::compiler::CompilerObject::new(neocogi_platform::render::shader::ShaderTarget::Wgsl).unwrap(),
-        )
-        .query()
-        .unwrap(),
-    );
+    let device = new_device(ComArc::new(
+        neocogi_platform::render::compiler::CompilerObject::new(neocogi_platform::render::shader::ShaderTarget::Wgsl).unwrap(),
+    ));
     let (_controller, factory) = resource_group(&device, RenderGroupLimits::default());
     let status = Rc::new(Cell::new(None));
     let (input, _, _) = source(vec![7; 4], ReadMode::Reenter(factory.clone(), status.clone()));
-    let owner = factory.create_static_buffer(GpuBufferDesc::Vertex { byte_len: 4 }, input.as_com_ref()).unwrap();
+    let owner = factory
+        .create_static_buffer(GpuBufferDesc::Vertex { byte_len: 4 }, input.as_com_ref())
+        .into_result()
+        .unwrap();
     assert_eq!(status.get(), Some(RENDER_E_BUSY));
     assert_eq!(
         device.buffer_snapshot(factory.as_com_ref(), owner.as_com_ref()).unwrap().bytes.as_slice(),
@@ -403,25 +407,22 @@ fn factory_reentry_returns_busy_and_the_outer_copy_remains_valid() {
 /// Rectangle composition crosses pixel rows without changing other dynamic texels.
 #[test]
 fn texture_upload_preserves_pixels_outside_the_admitted_dynamic_patch() {
-    let device = new_device(
-        neocogi_platform::render::compiler::CompilerObject::from_value(
-            neocogi_platform::render::compiler::CompilerObject::new(neocogi_platform::render::shader::ShaderTarget::Wgsl).unwrap(),
-        )
-        .query()
-        .unwrap(),
-    );
+    let device = new_device(ComArc::new(
+        neocogi_platform::render::compiler::CompilerObject::new(neocogi_platform::render::shader::ShaderTarget::Wgsl).unwrap(),
+    ));
     let (_controller, factory) = resource_group(&device, Default::default());
-    let owner = factory
+    let mut owner = factory
         .create_dynamic_buffer(GpuBufferDesc::Texture {
             size: Size { width: 256, height: 256 },
             format: GpuTextureFormat::Rgba8Unorm,
             mip_count: 1,
         })
+        .into_result()
         .unwrap();
     assert!(owner.query_ref::<ITextureAbi>().is_err());
-    crate::gpu::testing::write_pixels(owner.as_com_ref(), Rect { x: 0, y: 0, width: 256, height: 256 }, &vec![7; 256 * 256 * 4]).unwrap();
+    crate::gpu::testing::write_pixels(owner.as_com_mut(), Rect { x: 0, y: 0, width: 256, height: 256 }, &vec![7; 256 * 256 * 4]).unwrap();
     let patch: Vec<_> = (0..201 * 201 * 4).map(|n| n as u8).collect();
-    crate::gpu::testing::write_pixels(owner.as_com_ref(), Rect { x: 5, y: 7, width: 201, height: 201 }, &patch).unwrap();
+    crate::gpu::testing::write_pixels(owner.as_com_mut(), Rect { x: 5, y: 7, width: 201, height: 201 }, &patch).unwrap();
     let snapshot = device.texture_snapshot(factory.as_com_ref(), owner.as_com_ref()).unwrap();
     let mut expected = vec![7; 256 * 256 * 4];
     for row in 0..201 {
@@ -433,13 +434,9 @@ fn texture_upload_preserves_pixels_outside_the_admitted_dynamic_patch() {
 /// All pointer-free descriptors still reject unknown open-enum and inconsistent size values.
 #[test]
 fn malformed_shapes_and_overflowing_uploads_reject_before_state_changes() {
-    let device = new_device(
-        neocogi_platform::render::compiler::CompilerObject::from_value(
-            neocogi_platform::render::compiler::CompilerObject::new(neocogi_platform::render::shader::ShaderTarget::Wgsl).unwrap(),
-        )
-        .query()
-        .unwrap(),
-    );
+    let device = new_device(ComArc::new(
+        neocogi_platform::render::compiler::CompilerObject::new(neocogi_platform::render::shader::ShaderTarget::Wgsl).unwrap(),
+    ));
     let (_controller, factory) = resource_group(&device, Default::default());
     let (input, reads, _) = source(vec![0; 4], ReadMode::Exact);
     for desc in [
@@ -456,26 +453,22 @@ fn malformed_shapes_and_overflowing_uploads_reject_before_state_changes() {
             mip_count: 1,
         },
     ] {
-        assert!(factory.create_static_buffer(desc, input.as_com_ref()).is_err());
+        assert!(factory.create_static_buffer(desc, input.as_com_ref()).into_result().is_err());
     }
     assert_eq!(reads.get(), 0);
-    let mut owner = factory.create_dynamic_buffer(GpuBufferDesc::Vertex { byte_len: 4 }).unwrap();
+    let mut owner = factory.create_dynamic_buffer(GpuBufferDesc::Vertex { byte_len: 4 }).into_result().unwrap();
     for (offset, bytes) in [(1, &[1; 4][..]), (u64::MAX, &[2; 2][..]), (5, &[][..])] {
-        assert_eq!(owner.upload(NcCopyFromBufferOffset::new(offset, bytes)), Err(NC_E_OUT_OF_RANGE));
+        assert_eq!(owner.upload(NcCopyFromBufferOffset::new(offset, bytes)), ComResult::Err(NC_E_OUT_OF_RANGE));
     }
-    owner.upload(NcCopyFromBufferOffset::new(4, &[])).unwrap();
+    owner.upload(NcCopyFromBufferOffset::new(4, &[])).into_result().unwrap();
 }
 
 /// Captured native owners retain hardware and receipts without retaining logical admission authority.
 #[test]
 fn native_backing_keeps_only_narrow_core_and_accounting_alive() {
-    let device = new_device(
-        neocogi_platform::render::compiler::CompilerObject::from_value(
-            neocogi_platform::render::compiler::CompilerObject::new(neocogi_platform::render::shader::ShaderTarget::Wgsl).unwrap(),
-        )
-        .query()
-        .unwrap(),
-    );
+    let device = new_device(ComArc::new(
+        neocogi_platform::render::compiler::CompilerObject::new(neocogi_platform::render::shader::ShaderTarget::Wgsl).unwrap(),
+    ));
     let weak_device = Rc::downgrade(&device.inner);
     let core = device.inner.core.clone();
     let weak_core = Rc::downgrade(&core);
@@ -495,7 +488,7 @@ fn native_backing_keeps_only_narrow_core_and_accounting_alive() {
     assert!(metadata.query::<IRenderDriverIdentityAbi>().is_ok());
 }
 
-#[com_object(interfaces(IGpuPipelineSource))]
+#[com_object(persist = false, interfaces(IGpuPipelineSource))]
 /// Complete independently callable pipeline descriptor source.
 struct PipelineSource {
     /// Exact copied header.
@@ -515,20 +508,20 @@ fn copy<T: ComInlineValue>(values: &[T], mut output: NcOutputWriter<'_, T>) -> R
 }
 impl IGpuPipelineSource for PipelineSource {
     /// Header is immutable across all descriptor callbacks.
-    fn info(&self) -> Result<GpuPipelineInfo, NcStatus> {
-        Ok(self.info)
+    fn info(&self) -> ComResult<GpuPipelineInfo, NcStatus> {
+        ComResult::Ok(self.info)
     }
     /// Copies the requested stream prefix exactly.
-    fn vertex_buffers(&self, output: NcOutputWriter<'_, GpuVertexBufferLayout>) -> Result<(), NcStatus> {
-        copy(&self.layouts, output)
+    fn vertex_buffers(&self, output: NcOutputWriter<'_, GpuVertexBufferLayout>) -> ComResult<(), NcStatus> {
+        copy(&self.layouts, output).into()
     }
     /// Copies the requested location prefix exactly.
-    fn attributes(&self, output: NcOutputWriter<'_, GpuVertexAttribute>) -> Result<(), NcStatus> {
-        copy(&self.attributes, output)
+    fn attributes(&self, output: NcOutputWriter<'_, GpuVertexAttribute>) -> ComResult<(), NcStatus> {
+        copy(&self.attributes, output).into()
     }
     /// Copies the requested binding prefix exactly.
-    fn bindings(&self, output: NcOutputWriter<'_, GpuShaderBinding>) -> Result<(), NcStatus> {
-        copy(&self.bindings, output)
+    fn bindings(&self, output: NcOutputWriter<'_, GpuShaderBinding>) -> ComResult<(), NcStatus> {
+        copy(&self.bindings, output).into()
     }
 }
 
@@ -538,7 +531,7 @@ const GRAPHICS: &str = r#"(module
   (fragment fs () (returns vec4 (location 0)) (return (vec4 0.2 0.4 0.8 1.0))))"#;
 
 /// Creates an actual typed shader owner through the public factory ABI.
-fn shader(factory: &ComPtr<IRenderResourcesAbi>, stage: GpuShaderStage, entry: &[u8]) -> ComBox<IGpuShaderAbi> {
+fn shader(factory: &ComArc<IRenderResourcesAbi>, stage: GpuShaderStage, entry: &[u8]) -> ComBox<IGpuShaderAbi> {
     let (code, _, _) = source(GRAPHICS.as_bytes().to_vec(), ReadMode::Exact);
     factory.create_shader(stage, code.as_com_ref(), NcCopyFromBufferOffset::new(0, entry)).unwrap()
 }
@@ -546,18 +539,14 @@ fn shader(factory: &ComPtr<IRenderResourcesAbi>, stage: GpuShaderStage, entry: &
 /// The native pipeline owns immutable artifacts, not shared promotions of its shader inputs.
 #[test]
 fn pipeline_retains_shader_artifacts_after_exclusive_shader_owners_expire() {
-    let device = new_device(
-        neocogi_platform::render::compiler::CompilerObject::from_value(
-            neocogi_platform::render::compiler::CompilerObject::new(neocogi_platform::render::shader::ShaderTarget::Wgsl).unwrap(),
-        )
-        .query()
-        .unwrap(),
-    );
+    let device = new_device(ComArc::new(
+        neocogi_platform::render::compiler::CompilerObject::new(neocogi_platform::render::shader::ShaderTarget::Wgsl).unwrap(),
+    ));
     let (_controller, factory) = resource_group(&device, RenderGroupLimits::default());
     let vertex = shader(&factory, GpuShaderStage::Vertex, b"vs");
     let fragment = shader(&factory, GpuShaderStage::Fragment, b"fs");
-    let weak_vertex = vertex.downgrade();
-    let layout: ComPtr<IGpuPipelineSourceAbi> = PipelineSource::from_value(PipelineSource {
+    let weak_vertex = observe(&device.inner.shaders, vertex.as_com_ref()).unwrap();
+    let layout: ComArc<IGpuPipelineSourceAbi> = ComArc::new(PipelineSource {
         info: GpuPipelineInfo {
             vertex_buffer_count: 1,
             attribute_count: 1,
@@ -575,15 +564,14 @@ fn pipeline_retains_shader_artifacts_after_exclusive_shader_owners_expire() {
             offset: 0,
         }],
         bindings: Vec::new(),
-    })
-    .query()
-    .unwrap();
+    });
     let pipeline = factory
         .create_pipeline(layout.as_com_ref(), vertex.as_com_ref(), fragment.as_com_ref())
+        .into_result()
         .unwrap();
     drop(vertex);
     drop(fragment);
-    assert!(!weak_vertex.is_alive());
+    assert_eq!(weak_vertex.with(|_| Ok(())), Err(NC_E_DROPPED));
     let captured = device.pipeline_snapshot(factory.as_com_ref(), pipeline.as_com_ref()).unwrap();
     assert_eq!(captured.vertex.artifact.entry, "vs");
     assert_eq!(captured.fragment.artifact.entry, "fs");
@@ -609,23 +597,15 @@ fn pipeline_retains_shader_artifacts_after_exclusive_shader_owners_expire() {
     assert_eq!(account.live_bytes(), 0);
     assert_eq!(core.created(), 2);
     assert_eq!(core.destroyed(), 2);
-    assert!(
-        factory
-            .create_pipeline(layout.as_com_ref(), weak_vertex.as_com_ref(), weak_vertex.as_com_ref())
-            .is_err()
-    );
+    assert_eq!(weak_vertex.with(|_| Ok(())), Err(NC_E_DROPPED));
 }
 
 /// Correctly typed but inconsistent descriptors cannot defer validation to a native driver.
 #[test]
 fn incompatible_attribute_footprints_and_shader_shapes_reject() {
-    let device = new_device(
-        neocogi_platform::render::compiler::CompilerObject::from_value(
-            neocogi_platform::render::compiler::CompilerObject::new(neocogi_platform::render::shader::ShaderTarget::Wgsl).unwrap(),
-        )
-        .query()
-        .unwrap(),
-    );
+    let device = new_device(ComArc::new(
+        neocogi_platform::render::compiler::CompilerObject::new(neocogi_platform::render::shader::ShaderTarget::Wgsl).unwrap(),
+    ));
     let (_controller, factory) = resource_group(&device, RenderGroupLimits::default());
     let vertex = shader(&factory, GpuShaderStage::Vertex, b"vs");
     let fragment = shader(&factory, GpuShaderStage::Fragment, b"fs");
@@ -635,7 +615,7 @@ fn incompatible_attribute_footprints_and_shader_shapes_reject() {
         (12, GpuVertexFormat::Float32x3, 1),
         (256, GpuVertexFormat::Float32x3, 0),
     ] {
-        let layout: ComPtr<IGpuPipelineSourceAbi> = PipelineSource::from_value(PipelineSource {
+        let layout: ComArc<IGpuPipelineSourceAbi> = ComArc::new(PipelineSource {
             info: GpuPipelineInfo {
                 vertex_buffer_count: 1,
                 attribute_count: 1,
@@ -648,12 +628,11 @@ fn incompatible_attribute_footprints_and_shader_shapes_reject() {
             }],
             attributes: vec![GpuVertexAttribute { location: 0, slot: 0, format, offset }],
             bindings: Vec::new(),
-        })
-        .query()
-        .unwrap();
+        });
         assert!(
             factory
                 .create_pipeline(layout.as_com_ref(), vertex.as_com_ref(), fragment.as_com_ref())
+                .into_result()
                 .is_err()
         );
     }
@@ -662,13 +641,9 @@ fn incompatible_attribute_footprints_and_shader_shapes_reject() {
 /// Even byte-normalized four-channel formats require portable four-byte attribute alignment.
 #[test]
 fn packed_color_footprint_uses_webgpu_alignment() {
-    let device = new_device(
-        neocogi_platform::render::compiler::CompilerObject::from_value(
-            neocogi_platform::render::compiler::CompilerObject::new(neocogi_platform::render::shader::ShaderTarget::Wgsl).unwrap(),
-        )
-        .query()
-        .unwrap(),
-    );
+    let device = new_device(ComArc::new(
+        neocogi_platform::render::compiler::CompilerObject::new(neocogi_platform::render::shader::ShaderTarget::Wgsl).unwrap(),
+    ));
     let (_controller, factory) = resource_group(&device, RenderGroupLimits::default());
     let code = r#"(module
   (vertex vs ((color vec4 (location 0))) (returns vec4 (builtin position))
@@ -682,7 +657,7 @@ fn packed_color_footprint_uses_webgpu_alignment() {
         .create_shader(GpuShaderStage::Fragment, input.as_com_ref(), NcCopyFromBufferOffset::new(0, b"fs"))
         .unwrap();
     for offset in [0, 1] {
-        let layout: ComPtr<IGpuPipelineSourceAbi> = PipelineSource::from_value(PipelineSource {
+        let layout: ComArc<IGpuPipelineSourceAbi> = ComArc::new(PipelineSource {
             info: GpuPipelineInfo {
                 vertex_buffer_count: 1,
                 attribute_count: 1,
@@ -700,11 +675,12 @@ fn packed_color_footprint_uses_webgpu_alignment() {
                 offset,
             }],
             bindings: Vec::new(),
-        })
-        .query()
-        .unwrap();
+        });
         assert_eq!(
-            factory.create_pipeline(layout.as_com_ref(), vertex.as_com_ref(), fragment.as_com_ref()).is_ok(),
+            factory
+                .create_pipeline(layout.as_com_ref(), vertex.as_com_ref(), fragment.as_com_ref())
+                .into_result()
+                .is_ok(),
             offset == 0
         );
     }
@@ -713,13 +689,9 @@ fn packed_color_footprint_uses_webgpu_alignment() {
 /// Equal varying shapes with conflicting interpolation reject before any native driver linking.
 #[test]
 fn independent_shader_stages_require_matching_interpolation() {
-    let device = new_device(
-        neocogi_platform::render::compiler::CompilerObject::from_value(
-            neocogi_platform::render::compiler::CompilerObject::new(neocogi_platform::render::shader::ShaderTarget::Wgsl).unwrap(),
-        )
-        .query()
-        .unwrap(),
-    );
+    let device = new_device(ComArc::new(
+        neocogi_platform::render::compiler::CompilerObject::new(neocogi_platform::render::shader::ShaderTarget::Wgsl).unwrap(),
+    ));
     let (_controller, factory) = resource_group(&device, RenderGroupLimits::default());
     for (vertex_interpolation, expected) in [("(interpolate flat)", false), ("", true)] {
         let code = format!(
@@ -737,7 +709,10 @@ fn independent_shader_stages_require_matching_interpolation() {
             .unwrap();
         let desc = crate::gpu::source::PipelineDesc::default().source().unwrap();
         assert_eq!(
-            factory.create_pipeline(desc.as_com_ref(), vertex.as_com_ref(), fragment.as_com_ref()).is_ok(),
+            factory
+                .create_pipeline(desc.as_com_ref(), vertex.as_com_ref(), fragment.as_com_ref())
+                .into_result()
+                .is_ok(),
             expected
         );
     }
@@ -750,26 +725,23 @@ fn owned_versions_stay_distinct_across_drivers_updates_and_owner_release() {
     let mut native = Vec::new();
     let mut metadata = Vec::new();
     for pixel in [17, 233] {
-        let device = new_device(
-            neocogi_platform::render::compiler::CompilerObject::from_value(
-                neocogi_platform::render::compiler::CompilerObject::new(neocogi_platform::render::shader::ShaderTarget::Wgsl).unwrap(),
-            )
-            .query()
-            .unwrap(),
-        );
+        let device = new_device(ComArc::new(
+            neocogi_platform::render::compiler::CompilerObject::new(neocogi_platform::render::shader::ShaderTarget::Wgsl).unwrap(),
+        ));
         let (_owner, factory) = resource_group(&device, Default::default());
         let core = device.inner.core.clone();
         metadata.push(device.driver_identity());
-        let texture = factory
+        let mut texture = factory
             .create_streamed_buffer(GpuBufferDesc::Texture {
                 size: Size { width: 1, height: 1 },
                 format: GpuTextureFormat::Rgba8Unorm,
                 mip_count: 1,
             })
+            .into_result()
             .unwrap();
-        crate::gpu::testing::write_pixels(texture.as_com_ref(), Rect { x: 0, y: 0, width: 1, height: 1 }, &[pixel; 4]).unwrap();
+        crate::gpu::testing::write_pixels(texture.as_com_mut(), Rect { x: 0, y: 0, width: 1, height: 1 }, &[pixel; 4]).unwrap();
         let before = device.texture_snapshot(factory.as_com_ref(), texture.as_com_ref()).unwrap();
-        crate::gpu::testing::write_pixels(texture.as_com_ref(), Rect { x: 0, y: 0, width: 1, height: 1 }, &[pixel + 1; 4]).unwrap();
+        crate::gpu::testing::write_pixels(texture.as_com_mut(), Rect { x: 0, y: 0, width: 1, height: 1 }, &[pixel + 1; 4]).unwrap();
         let after = device.texture_snapshot(factory.as_com_ref(), texture.as_com_ref()).unwrap();
         let a = before.native(&mut crate::gpu::testing::Preparation::new(&core)).unwrap();
         let b = after.native(&mut crate::gpu::testing::Preparation::new(&core)).unwrap();
@@ -792,13 +764,9 @@ fn owned_versions_stay_distinct_across_drivers_updates_and_owner_release() {
 /// Native failure never publishes a stale Ready slot; native loss rejects reuse of an earlier success.
 #[test]
 fn resource_owned_slots_retry_failures_and_check_health_on_reuse() {
-    let device = new_device(
-        neocogi_platform::render::compiler::CompilerObject::from_value(
-            neocogi_platform::render::compiler::CompilerObject::new(neocogi_platform::render::shader::ShaderTarget::Wgsl).unwrap(),
-        )
-        .query()
-        .unwrap(),
-    );
+    let device = new_device(ComArc::new(
+        neocogi_platform::render::compiler::CompilerObject::new(neocogi_platform::render::shader::ShaderTarget::Wgsl).unwrap(),
+    ));
     let (_owner, factory) = resource_group(&device, Default::default());
     let owner = buffer(&factory, &[1, 2, 3, 4]);
     let source = device.buffer_snapshot(factory.as_com_ref(), owner.as_com_ref()).unwrap();
@@ -820,21 +788,17 @@ fn resource_owned_slots_retry_failures_and_check_health_on_reuse() {
 /// Size-only creation initializes fixed capacity; uploads preserve captured contents.
 #[test]
 fn size_only_storage_is_initialized_and_dynamic_uploads_wait_for_captures() {
-    let device = new_device(
-        neocogi_platform::render::compiler::CompilerObject::from_value(
-            neocogi_platform::render::compiler::CompilerObject::new(neocogi_platform::render::shader::ShaderTarget::Wgsl).unwrap(),
-        )
-        .query()
-        .unwrap(),
-    );
+    let device = new_device(ComArc::new(
+        neocogi_platform::render::compiler::CompilerObject::new(neocogi_platform::render::shader::ShaderTarget::Wgsl).unwrap(),
+    ));
     let (_controller, factory) = resource_group(&device, Default::default());
-    let mut owner = factory.create_dynamic_buffer(GpuBufferDesc::Index { byte_len: 4 }).unwrap();
+    let mut owner = factory.create_dynamic_buffer(GpuBufferDesc::Index { byte_len: 4 }).into_result().unwrap();
     let before = device.buffer_snapshot(factory.as_com_ref(), owner.as_com_ref()).unwrap();
     assert_eq!(before.bytes().as_slice(), &[0; 4]);
-    assert_eq!(owner.upload(NcCopyFromBufferOffset::new(1, &[9, 8])), Err(RENDER_E_BUSY));
+    assert_eq!(owner.upload(NcCopyFromBufferOffset::new(1, &[9, 8])), ComResult::Err(RENDER_E_BUSY));
     assert_eq!(before.bytes().as_slice(), &[0; 4]);
     drop(before);
-    owner.upload(NcCopyFromBufferOffset::new(1, &[9, 8])).unwrap();
+    owner.upload(NcCopyFromBufferOffset::new(1, &[9, 8])).into_result().unwrap();
     let after = device.buffer_snapshot(factory.as_com_ref(), owner.as_com_ref()).unwrap();
     assert_eq!(after.bytes().as_slice(), &[0, 9, 8, 0]);
     assert_eq!(device.live_bytes(factory.as_com_ref()).unwrap(), 4);
@@ -843,24 +807,22 @@ fn size_only_storage_is_initialized_and_dynamic_uploads_wait_for_captures() {
 /// Optional-tag rejection uses valid aligned initialized wire, not arbitrary foreign pointers.
 #[test]
 fn shape_wire_tags_and_static_lengths_are_checked_before_publication() {
-    let device = new_device(
-        neocogi_platform::render::compiler::CompilerObject::from_value(
-            neocogi_platform::render::compiler::CompilerObject::new(neocogi_platform::render::shader::ShaderTarget::Wgsl).unwrap(),
-        )
-        .query()
-        .unwrap(),
-    );
+    let device = new_device(ComArc::new(
+        neocogi_platform::render::compiler::CompilerObject::new(neocogi_platform::render::shader::ShaderTarget::Wgsl).unwrap(),
+    ));
     let (_controller, factory) = resource_group(&device, Default::default());
     let (input, reads, _) = source(vec![1; 4], ReadMode::Exact);
     let mut wire = neocogi_com_sdk::encode_inline(&GpuBufferDesc::Vertex { byte_len: 4 }).unwrap();
     wire.tag = 255;
     let raw = factory.as_raw();
-    let mut output = neocogi_com_sdk::ComRaw::<IGpuBufferAbi>::null();
+    let mut output = std::mem::MaybeUninit::uninit();
     // SAFETY: This is complete initialized descriptor wire and live interface/output
     // storage. Only its discriminant is invalid; no arbitrary pointer is fabricated.
-    let status = unsafe { ((*raw.vtable).create_static_buffer)(raw.object, wire, input.as_raw(), &mut output) };
-    assert_eq!(status, neocogi_com_sdk::NC_E_INVALID_TAG);
-    assert!(output.is_null());
+    unsafe { ((*raw.vtable).create_static_buffer)(raw.object, wire, input.as_raw(), output.as_mut_ptr()) };
+    // SAFETY: The generated method initialized one active arm. Take its result
+    // exactly once so even an unexpected success releases the transferred box.
+    let result = unsafe { output.assume_init().take() };
+    assert_eq!(result.unwrap_err(), neocogi_com_sdk::NC_E_INVALID_TAG);
     assert_eq!(reads.get(), 0);
     for len in [0, 3, 5] {
         let (input, reads, _) = source(vec![4; len], ReadMode::Exact);
@@ -872,7 +834,10 @@ fn shape_wire_tags_and_static_lengths_are_checked_before_publication() {
                 mip_count: 1,
             },
         ] {
-            assert!(matches!(factory.create_static_buffer(desc, input.as_com_ref()), Err(NC_E_INVALID_ARG)));
+            assert!(matches!(
+                factory.create_static_buffer(desc, input.as_com_ref()),
+                ComResult::Err(NC_E_INVALID_ARG)
+            ));
         }
         assert_eq!(reads.get(), 0);
         assert_eq!(device.live_bytes(factory.as_com_ref()).unwrap(), 0);
@@ -882,20 +847,17 @@ fn shape_wire_tags_and_static_lengths_are_checked_before_publication() {
 /// Compatibility metadata is retained, distinct per device and cannot keep driver authority alive.
 #[test]
 fn driver_identity_is_stable_without_owning_the_driver() {
-    let compiler: ComPtr<neocogi_platform::render::abi::ShaderCompilerAbi> = neocogi_platform::render::compiler::CompilerObject::from_value(
-        neocogi_platform::render::compiler::CompilerObject::new(neocogi_platform::render::shader::ShaderTarget::Wgsl).unwrap(),
-    )
-    .query()
-    .unwrap();
+    let compiler: ComArc<neocogi_platform::render::abi::ShaderCompilerAbi> =
+        ComArc::new(neocogi_platform::render::compiler::CompilerObject::new(neocogi_platform::render::shader::ShaderTarget::Wgsl).unwrap());
     let first = new_device(compiler.clone());
     let second = new_device(compiler);
     let weak = Rc::downgrade(&first.inner);
     let first_id = first.driver_identity();
     let second_id = second.driver_identity();
     let (_owner, factory) = resource_group(&first, RenderGroupLimits::default());
-    let resource = factory.create_dynamic_buffer(GpuBufferDesc::Vertex { byte_len: 4 }).unwrap();
-    assert_eq!(first_id.as_raw().object, factory.driver_identity().unwrap().as_raw().object);
-    assert_eq!(first_id.as_raw().object, resource.driver_identity().unwrap().as_raw().object);
+    let resource = factory.create_dynamic_buffer(GpuBufferDesc::Vertex { byte_len: 4 }).into_result().unwrap();
+    assert_eq!(first_id.as_raw().object, factory.driver_identity().into_result().unwrap().as_raw().object);
+    assert_eq!(first_id.as_raw().object, resource.driver_identity().into_result().unwrap().as_raw().object);
     assert_ne!(first_id.as_raw().object, second_id.as_raw().object);
     assert!(first_id.query::<IRenderHostAbi>().is_err());
     assert!(first_id.query::<IRendererAbi>().is_err());
@@ -907,26 +869,15 @@ fn driver_identity_is_stable_without_owning_the_driver() {
 /// A matching nominal interface identity still requires the exact generated contract signature.
 #[test]
 fn nominal_identity_requires_an_exact_contract_signature() {
-    struct StaleShape;
-    // SAFETY: Only QueryInterface uses this marker. The readable vtable prefix matches,
-    // and no method is dispatched under the deliberately incompatible signature.
-    unsafe impl ComInterface for StaleShape {
-        const INTERFACE_ID: neocogi_com_sdk::NcInterfaceId = neocogi_com_sdk::NcInterfaceId {
-            iid: IRenderResourcesAbi::INTERFACE_ID.iid,
-            abi_signature: ITextureFactoryAbi::INTERFACE_ID.abi_signature,
-        };
-        type VTable = <IRenderResourcesAbi as ComInterface>::VTable;
-        type Threading = ThreadLocal;
-    }
-    let device = new_device(
-        neocogi_platform::render::compiler::CompilerObject::from_value(
-            neocogi_platform::render::compiler::CompilerObject::new(neocogi_platform::render::shader::ShaderTarget::Wgsl).unwrap(),
-        )
-        .query()
-        .unwrap(),
-    );
+    let stale = neocogi_com_sdk::NcInterfaceId {
+        iid: IRenderResourcesAbi::INTERFACE_ID.iid,
+        abi_signature: ITextureFactoryAbi::INTERFACE_ID.abi_signature,
+    };
+    let device = new_device(ComArc::new(
+        neocogi_platform::render::compiler::CompilerObject::new(neocogi_platform::render::shader::ShaderTarget::Wgsl).unwrap(),
+    ));
     let (_owner, factory) = resource_group(&device, RenderGroupLimits::default());
-    assert_eq!(factory.query::<StaleShape>().unwrap_err(), neocogi_com_sdk::NC_E_ABI_VERSION);
+    assert_eq!(factory.supports_interface_id(&stale).unwrap_err(), neocogi_com_sdk::NC_E_ABI_VERSION);
     assert!(factory.query::<IRenderResourcesAbi>().is_ok());
 }
 
@@ -969,6 +920,7 @@ fn typed_binding_payloads_match_reflection_and_fail_without_leaking_quota() {
     .unwrap();
     let pipeline = factory
         .create_pipeline(description.as_com_ref(), vertex.as_com_ref(), fragment.as_com_ref())
+        .into_result()
         .unwrap();
     let snapshot = device.pipeline_snapshot(factory.as_com_ref(), pipeline.as_com_ref()).unwrap();
     assert_eq!(snapshot.bindings, [uniform, texture]);
@@ -1002,6 +954,7 @@ fn typed_binding_payloads_match_reflection_and_fail_without_leaking_quota() {
         assert_eq!(
             factory
                 .create_pipeline(description.as_com_ref(), vertex.as_com_ref(), fragment.as_com_ref())
+                .into_result()
                 .err(),
             Some(NC_E_INVALID_ARG)
         );
@@ -1011,6 +964,7 @@ fn typed_binding_payloads_match_reflection_and_fail_without_leaking_quota() {
     drop(
         factory
             .create_pipeline(description.as_com_ref(), vertex.as_com_ref(), fragment.as_com_ref())
+            .into_result()
             .unwrap(),
     );
     assert_eq!(device.live_bytes(factory.as_com_ref()).unwrap(), baseline);

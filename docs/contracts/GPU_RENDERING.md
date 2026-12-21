@@ -23,13 +23,14 @@ levels and BRDF data into ordinary 2D images; the example owns HDR decoding,
 material atlases and skybox semantics. This does not extend the portable texture
 formats, mip count or sampled-slot limits.
 
-Each public GPU resource has one `ComBox` owner. Renderers observe its lifetime
-through construction-proven `WeakLocalBox` and typed `WeakComBox` registrations.
-Borrowed interface arguments validate identity, not resource liveness. Resource
-capture takes the provider's local reader gate; mutation commits under its writer
-gate. Neither guard spans a foreign call or owner destruction. Identity checks
-use registered canonical allocation addresses, never a caller's owner number,
-downcast or shared-owner promotion.
+Each public GPU resource has one `ComBox` owner. The driver registers the
+allocation address of the live interface and a weak reference to private,
+typed state owned by that box. A synchronous `ComRef` authenticates against
+this device's registry. Later captures use the weak reference, so address
+reuse cannot revive an expired binding. Uploads take an exclusive receiver
+borrow. Buffer capture borrows the current slot just long enough to copy
+its immutable version handle. Registry and slot borrows end before calling
+foreign code.
 
 Bindings weakly observe public resources. Each draw checks current liveness and
 captures exact slot contents, complete bindings, persistent uniform ranges
@@ -41,12 +42,11 @@ and completion requirements are satisfied.
 
 Static buffer creation requires an exact `&IGpuDataSource`; mutable creation takes
 only its descriptor. Empty, short and long static sources reject. Ordinary
-immutable `ITextureFactory` image creation retains its checked optional initial
-source: `None` initializes zeros, while `Some` supplies exactly the image bytes.
-The Rust `InitialGpuData` alias and `source::initial`/`initial_bytes` helpers serve
-that ordinary image API only. The alias derives from its generated method rather
-than a copied specialization UUID. Receiver-owned source references and their
-foreign Release calls end before final admission and publication.
+immutable `ITextureFactory` image creation accepts `InitialGpuData<'_>`.
+Pass `InitialGpuData::None` to initialize zero pixels or
+`InitialGpuData::Some(source.as_com_ref())` to supply exactly the image bytes.
+The optional source is borrowed for this synchronous call. The caller retains
+ownership throughout the upload.
 
 Driver-bound resources, factories and renderer/surface capabilities expose the
 same opaque `IRenderDriverIdentity` for one compatible native driver instance.
@@ -112,7 +112,7 @@ at capacity are valid; empty uploads are no-ops and do not need an idle slot.
 Static buffers and groups without write permission reject uploads, including empty
 ones. A nonempty upload succeeds only when an eligible slot has no recorded,
 prepared or submitted owners. Rust weak snapshot observers also exclude reuse
-because they could upgrade to readers; public COM weak bindings alone do not pin
+because they could upgrade to readers; weak driver bindings alone do not pin
 slots. Busy returns immediately, leaves every published byte unchanged and keeps
 recording/reads available. Host maintenance releases completed native owners before
 a retry. There is no persistent public transfer state to cancel or poll.
@@ -125,7 +125,7 @@ No caller pointer, reference or output destination survives a transfer call.
 
 ## Typed Rust buffers
 
-The upper-layer `TypedGpuBufferFactory` takes `ComPtr<IRenderResourcesAbi>`. It
+The upper-layer `TypedGpuBufferFactory` takes `ComArc<IRenderResourcesAbi>`. It
 asks that ordinary untyped factory for storage and returns `TypedGpuBuffer<T>`
 with checked element capacity, stride and index/texel constraints. Application
 vertex definitions and vertex factories belong above this layer. The unsafe
@@ -134,10 +134,10 @@ padding or ownership. Typed Rust `upload(first, values)` and `read(first, output
 interpret first in elements, with checked conversion to driver byte offsets.
 An application exporting COM can specialize the NCIDL
 `ITypedGpuBuffer<T>: IGpuBuffer` template using `upload_elements` and `read_elements`;
-COM layout alone does not prove shader packing. Its `underlying_buffer()` returns
-the original registered resource observer: COM inheritance does not turn a
-wrapper's address into authenticated driver identity. Rust binding uses
-`as_gpu_buffer()` for that same original resource.
+COM layout alone does not prove shader packing. Its `underlying_buffer()` lends
+the original registered resource for the wrapper borrow. Inheritance preserves
+the wrapper's distinct identity. Rust binding uses `as_gpu_buffer()`. An upload
+through `as_gpu_buffer_mut()` requires earlier shared borrows to have ended.
 
 Create a bounded buffer once, retain its owner across frames and upload into it
 when the selected slots are available. This example defines a 16-byte vertex
@@ -145,7 +145,7 @@ with a `Float32x3` position and `Unorm8x4` color; the application's pipeline mus
 declare those attributes at offsets 0 and 12 with stride 16:
 
 ```rust,no_run
-use neocogi_com_sdk::{ComPtr, NcStatus};
+use neocogi_com_sdk::{ComArc, NcStatus};
 use neocogi_platform_contracts::render::{
     abi::IRenderResourcesAbi,
     buffer::{GpuElement, TypedGpuBuffer, TypedGpuBufferDesc, TypedGpuBufferFactory},
@@ -165,7 +165,7 @@ unsafe impl GpuElement for Vertex {}
 
 /// Creates the persistent owner and initializes its first selected range.
 fn create_vertices(
-    resources: ComPtr<IRenderResourcesAbi>,
+    resources: ComArc<IRenderResourcesAbi>,
     frame_vertices: &[Vertex],
 ) -> Result<TypedGpuBuffer<Vertex>, NcStatus> {
     let factory = TypedGpuBufferFactory::new(resources);
@@ -181,7 +181,7 @@ Later `vertices.upload(first_element, &values)` and
 `vertices.read(first_element, &mut output)` count elements, including four-byte
 texture texels. Typed native authoring rejects big-endian hosts and zero-sized
 elements. Bind the original driver resource with
-`view.bind_vertex_buffer(0, vertices.as_gpu_buffer(), 0)`; keep the returned
+`view.bind_vertex_buffer(0, vertices.as_gpu_buffer(), 0).into_result()?`. Keep the
 `TypedGpuBuffer` owner alive for subsequent capture. The unpublished
 `neocogi-typed-buffer-tests` fixture exercises an application-defined
 `ITypedGpuBuffer<Point>` through actual generated COM calls, including inherited
@@ -222,8 +222,9 @@ framebuffer follow every actual native use, including a zero-block host clear
 and uncertain submission. A retained completed image never changes on later
 frames, resize, or surface release.
 
-Imports capture the authenticated native image directly after receiver-owned
-foreign QI/AddRef/Release calls end. They retain no public-image COM lease. An
+Imports use the borrowed interface address to authenticate the image without
+a foreign call. They capture the native image directly and retain no public
+COM owner. An
 ordinary image owns native pixels and physical device/context lifetime without
 retaining the driver facade, event pump, UI runtime, or provenance registry. Each
 import's logical reservation follows that import and its prepared/in-flight use;
@@ -393,7 +394,9 @@ The view's `info().root` is the actual visible local rectangle in widget-local
 coordinates. Its initial viewport is `(0,0,width,height)` relative to that root.
 The runtime derives both from committed content geometry and clipping; caller
 tokens or supplied painter rectangles cannot redefine them. Sealed blocks have
-exclusive owners through synchronous GFX submission and weak stream observers.
+exclusive owners through synchronous GFX submission. `IRenderStream::view`
+lends a block for the stream borrow. Preparation can keep authenticated native
+snapshots after that borrow ends.
 
 GFX owns the UI shader, packed vertex layout and geometry expansion. It records
 UI triangles and ordinary immutable images through the same generic command
@@ -591,8 +594,10 @@ data and expose no partial resource.
 
 Window construction, ordinary image uploads, shader creation, window/image frame
 submission, host image import/preparation and maintenance use this contract.
-The raw generated methods end in `_result` and return the per-call report;
-ordinary Rust methods retain the operation name and return `Result<T, RenderError>`.
+The generated methods end in `_result` and return the per-call report inside
+`ComResult<_, NcStatus>`. Use `.into_result()?` to propagate transport failures.
+The Rust convenience methods check both the transport and the report, retain
+the operation name and return `Result<T, RenderError>`.
 `IRenderDiagnostics` and the device-wide last-error slot have been removed.
 
 Native submission retires its prepared references and restores detached native

@@ -1,6 +1,6 @@
 //! Typed PCM services. No application/COM callback executes on a native audio thread.
 #![deny(missing_docs)]
-use neocogi_com_sdk::{ComBox, ComPtr, INcStringAbi, NcCopyFromBufferOffset, NcOutputWriter, NcStatus, NcString, NC_E_NOINTERFACE, com_object};
+use neocogi_com_sdk::{ComResult, ComBox, ComArc, INcStringAbi, NcCopyFromBufferOffset, NcOutputWriter, NcStatus, NcString, NC_E_NOINTERFACE, com_object};
 /// Canonical audio values and generated wrappers, exposed here for linked Rust applications.
 pub use neocogi_platform_contracts::audio::*;
 
@@ -61,7 +61,7 @@ enum RequestState {
     Cancelled,
 }
 
-#[com_object(interfaces(IAudioOpenRequest), ownership = exclusive)]
+#[com_object(persist = false, interfaces(IAudioOpenRequest), ownership = exclusive)]
 /// Exclusive construction transaction; dropping a pending/ready state cleans up all native resources.
 struct OpenRequest {
     /// One authoritative lifecycle value, mutated only under exclusive COM access.
@@ -111,47 +111,47 @@ impl OpenRequest {
     }
 }
 impl IAudioOpenRequest for OpenRequest {
-    fn poll(&mut self) -> Result<AudioOpenState, NcStatus> {
+    fn poll(&mut self) -> ComResult<AudioOpenState, NcStatus> {
         self.refresh();
-        Ok(self.phase())
+        ComResult::Ok(self.phase())
     }
-    fn message(&self) -> Result<ComPtr<INcStringAbi>, NcStatus> {
-        Ok(NcString::from_utf8_str(match &self.state {
+    fn message(&self) -> ComResult<ComArc<INcStringAbi>, NcStatus> {
+        ComResult::Ok(NcString::from_utf8_str(match &self.state {
             RequestState::Failed(error) => &error.message,
             _ => "",
         }))
     }
-    fn take_playback(&mut self) -> Result<ComBox<IAudioPlaybackAbi>, NcStatus> {
-        let Stream::Playback(driver) = self.take(AudioDirection::Playback)? else {
-            unreachable!("checked playback direction")
-        };
-        Ok(PlaybackObject::into_local_box(PlaybackObject { driver })
-            .into_interface()
-            .unwrap_or_else(|(status, _)| panic!("playback interface: {status}")))
+    fn take_playback(&mut self) -> ComResult<ComBox<IAudioPlaybackAbi>, NcStatus> {
+        ComResult::from_fn(|| {
+            let Stream::Playback(driver) = self.take(AudioDirection::Playback)? else {
+                unreachable!("checked playback direction")
+            };
+            Ok(ComBox::new(PlaybackObject { driver }))
+        })
     }
-    fn take_capture(&mut self) -> Result<ComBox<IAudioCaptureAbi>, NcStatus> {
-        let Stream::Capture(driver) = self.take(AudioDirection::Capture)? else {
-            unreachable!("checked capture direction")
-        };
-        Ok(CaptureObject::into_local_box(CaptureObject { driver })
-            .into_interface()
-            .unwrap_or_else(|(status, _)| panic!("capture interface: {status}")))
+    fn take_capture(&mut self) -> ComResult<ComBox<IAudioCaptureAbi>, NcStatus> {
+        ComResult::from_fn(|| {
+            let Stream::Capture(driver) = self.take(AudioDirection::Capture)? else {
+                unreachable!("checked capture direction")
+            };
+            Ok(ComBox::new(CaptureObject { driver }))
+        })
     }
-    fn cancel(&mut self) -> Result<(), NcStatus> {
+    fn cancel(&mut self) -> ComResult<(), NcStatus> {
         if !matches!(self.state, RequestState::Taken) {
             self.state = RequestState::Cancelled;
         }
-        Ok(())
+        ComResult::Ok(())
     }
 }
 
-#[com_object(interfaces(IAudioPlayback), ownership = exclusive)]
+#[com_object(persist = false, interfaces(IAudioPlayback), ownership = exclusive)]
 /// Exclusive PCM producer, exposing only playback and inherited stream controls.
 struct PlaybackObject {
     /// Concrete owner keeps its SDL subsystem or browser graph alive through final release.
     driver: backend::Playback,
 }
-#[com_object(interfaces(IAudioCapture), ownership = exclusive)]
+#[com_object(persist = false, interfaces(IAudioCapture), ownership = exclusive)]
 /// Exclusive PCM consumer, exposing only capture and inherited stream controls.
 struct CaptureObject {
     /// Concrete owner retains microphone resources until explicit close or final release.
@@ -162,25 +162,25 @@ struct CaptureObject {
 macro_rules! controls {
     ($object:ty) => {
         impl IAudioStream for $object {
-            fn info(&mut self) -> Result<AudioInfo, NcStatus> {
-                self.driver.info()
+            fn info(&mut self) -> ComResult<AudioInfo, NcStatus> {
+                self.driver.info().into()
             }
-            fn start(&mut self) -> Result<(), NcStatus> {
-                self.driver.start()
+            fn start(&mut self) -> ComResult<(), NcStatus> {
+                self.driver.start().into()
             }
-            fn pause(&mut self) -> Result<(), NcStatus> {
-                self.driver.pause()
+            fn pause(&mut self) -> ComResult<(), NcStatus> {
+                self.driver.pause().into()
             }
-            fn clear(&mut self) -> Result<(), NcStatus> {
-                self.driver.clear()
+            fn clear(&mut self) -> ComResult<(), NcStatus> {
+                self.driver.clear().into()
             }
-            fn close(&mut self) -> Result<(), NcStatus> {
+            fn close(&mut self) -> ComResult<(), NcStatus> {
                 self.driver.close();
-                Ok(())
+                ComResult::Ok(())
             }
-            fn failure_message(&self) -> Result<ComPtr<INcStringAbi>, NcStatus> {
+            fn failure_message(&self) -> ComResult<ComArc<INcStringAbi>, NcStatus> {
                 let failure = self.driver.failure();
-                Ok(NcString::from_utf8_str(failure.as_ref().map_or("", |error| error.message.as_str())))
+                ComResult::Ok(NcString::from_utf8_str(failure.as_ref().map_or("", |error| error.message.as_str())))
             }
         }
     };
@@ -189,24 +189,28 @@ controls!(PlaybackObject);
 controls!(CaptureObject);
 
 impl IAudioPlayback for PlaybackObject {
-    fn write(&mut self, samples: NcCopyFromBufferOffset<'_, u8>) -> Result<(), NcStatus> {
-        let mut processing = [0.; MAX_AUDIO_TRANSFER_FRAMES * 2];
-        let count = self.driver.config().decode(samples.offset(), samples.as_slice(), &mut processing)?;
-        self.driver.write(&processing[..count])
+    fn write(&mut self, samples: NcCopyFromBufferOffset<'_, u8>) -> ComResult<(), NcStatus> {
+        ComResult::from_fn(|| {
+            let mut processing = [0.; MAX_AUDIO_TRANSFER_FRAMES * 2];
+            let count = self.driver.config().decode(samples.offset(), samples.as_slice(), &mut processing)?;
+            self.driver.write(&processing[..count])
+        })
     }
 }
 impl IAudioCapture for CaptureObject {
-    fn read(&mut self, mut output: NcOutputWriter<'_, u8>) -> Result<u32, NcStatus> {
-        let config = self.driver.config();
-        let frames = config.transfer_frames(output.offset(), output.capacity())?;
-        let mut processing = [0.; MAX_AUDIO_TRANSFER_FRAMES * 2];
-        let read = self.driver.read(&mut processing[..frames * config.channels.count() as usize])?;
-        let bytes = config.format.sample_bytes()?;
-        for sample in &processing[..read as usize * config.channels.count() as usize] {
-            let encoded = config.format.encode(*sample).expect("captured processing PCM is normalized");
-            output.extend_from_slice(&encoded[..bytes]).expect("validated PCM output capacity");
-        }
-        Ok(read)
+    fn read(&mut self, mut output: NcOutputWriter<'_, u8>) -> ComResult<u32, NcStatus> {
+        ComResult::from_fn(|| {
+            let config = self.driver.config();
+            let frames = config.transfer_frames(output.offset(), output.capacity())?;
+            let mut processing = [0.; MAX_AUDIO_TRANSFER_FRAMES * 2];
+            let read = self.driver.read(&mut processing[..frames * config.channels.count() as usize])?;
+            let bytes = config.format.sample_bytes()?;
+            for sample in &processing[..read as usize * config.channels.count() as usize] {
+                let encoded = config.format.encode(*sample).expect("captured processing PCM is normalized");
+                output.extend_from_slice(&encoded[..bytes]).expect("validated PCM output capacity");
+            }
+            Ok(read)
+        })
     }
 }
 
@@ -221,15 +225,13 @@ pub fn open(direction: AudioDirection, config: AudioConfig) -> Result<ComBox<IAu
         Err(status) => RequestState::Failed(AudioError::new(status, "invalid PCM direction or configuration")),
         Ok(()) => backend::open(direction, config),
     };
-    Ok(OpenRequest::into_local_box(OpenRequest { state })
-        .into_interface()
-        .unwrap_or_else(|(status, _)| panic!("audio opening interface: {status}")))
+    Ok(ComBox::new(OpenRequest { state }))
 }
 
 /// Query PCM profile, backend API support and available device-count observations without opening a device.
 /// Browser queries never request microphone permission; enumeration has a typed Unknown result. Format support describes
 /// application-side conversion and does not claim native hardware precision or guarantee a later open.
-pub fn capabilities() -> Result<ComPtr<IAudioCapabilitiesAbi>, NcStatus> {
+pub fn capabilities() -> Result<ComArc<IAudioCapabilitiesAbi>, NcStatus> {
     let mut types = vec![PcmType::FloatingPoint(32), PcmType::FloatingPoint(64)];
     for bits in [8, 16, 24, 32] {
         types.extend([PcmType::UnsignedInteger(bits), PcmType::SignedInteger(bits)]);
@@ -237,10 +239,10 @@ pub fn capabilities() -> Result<ComPtr<IAudioCapabilitiesAbi>, NcStatus> {
             types.push(PcmType::FixedPoint(bits, fraction));
         }
     }
-    CapabilitySnapshot::from_value(CapabilitySnapshot { info: backend::capabilities(), types }).query()
+    ComArc::try_new(CapabilitySnapshot { info: backend::capabilities(), types })
 }
 
-#[com_object(interfaces(IAudioCapabilities))]
+#[com_object(persist = false, interfaces(IAudioCapabilities))]
 /// Immutable backend observation and exact typed numerical formats; no native devices are retained.
 struct CapabilitySnapshot {
     /// Copied typed availability/access and common limits.
@@ -255,25 +257,25 @@ fn copy_capabilities<T: neocogi_com_sdk::ComInlineValue>(values: &[T], mut outpu
     output.extend_from_slice(values.get(start..end).ok_or(neocogi_com_sdk::NC_E_INVALID_ARG)?)
 }
 impl IAudioCapabilities for CapabilitySnapshot {
-    fn info(&self) -> Result<AudioCapabilities, NcStatus> {
-        Ok(self.info)
+    fn info(&self) -> ComResult<AudioCapabilities, NcStatus> {
+        ComResult::Ok(self.info)
     }
-    fn pcm_type_count(&self) -> Result<u32, NcStatus> {
-        Ok(self.types.len() as u32)
+    fn pcm_type_count(&self) -> ComResult<u32, NcStatus> {
+        ComResult::Ok(self.types.len() as u32)
     }
-    fn pcm_types(&self, output: NcOutputWriter<'_, PcmType>) -> Result<(), NcStatus> {
-        copy_capabilities(&self.types, output)
+    fn pcm_types(&self, output: NcOutputWriter<'_, PcmType>) -> ComResult<(), NcStatus> {
+        copy_capabilities(&self.types, output).into()
     }
-    fn byte_order_count(&self) -> Result<u32, NcStatus> {
-        Ok(2)
+    fn byte_order_count(&self) -> ComResult<u32, NcStatus> {
+        ComResult::Ok(2)
     }
-    fn byte_orders(&self, output: NcOutputWriter<'_, PcmByteOrder>) -> Result<(), NcStatus> {
-        copy_capabilities(&[PcmByteOrder::LittleEndian, PcmByteOrder::BigEndian], output)
+    fn byte_orders(&self, output: NcOutputWriter<'_, PcmByteOrder>) -> ComResult<(), NcStatus> {
+        copy_capabilities(&[PcmByteOrder::LittleEndian, PcmByteOrder::BigEndian], output).into()
     }
-    fn channel_count(&self) -> Result<u32, NcStatus> {
-        Ok(2)
+    fn channel_count(&self) -> ComResult<u32, NcStatus> {
+        ComResult::Ok(2)
     }
-    fn channels(&self, output: NcOutputWriter<'_, AudioChannels>) -> Result<(), NcStatus> {
-        copy_capabilities(&[AudioChannels::Mono, AudioChannels::Stereo], output)
+    fn channels(&self, output: NcOutputWriter<'_, AudioChannels>) -> ComResult<(), NcStatus> {
+        copy_capabilities(&[AudioChannels::Mono, AudioChannels::Stereo], output).into()
     }
 }

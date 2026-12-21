@@ -1,4 +1,5 @@
 //! SDL translation owns no UI references. Delivery occurs after every native state borrow ends.
+use neocogi_com_sdk::ComResult;
 use super::*;
 use super::{input_backlog::KeyRecovery, native::RoutedInput};
 use neocogi_platform::platform::wheel::{WheelAccumulator, WheelUnit};
@@ -198,77 +199,84 @@ fn modifiers(value: Mod) -> u8 {
 
 impl IPlatformWindow for WindowObject {
     /// Trusted assembly receives only the separate graphics identity, without input registrations.
-    fn graphics_host(&self) -> Result<ComPtr<IRenderHostAbi>, NcStatus> {
-        GraphicsHost::for_device(self.device.clone())
+    fn graphics_host(&self) -> ComResult<ComArc<IRenderHostAbi>, NcStatus> {
+        GraphicsHost::for_device(self.device.clone()).into()
     }
 
     /// Returns only the separate delegable clipboard identity.
-    fn clipboard(&self) -> Result<ComPtr<ITextClipboardAbi>, NcStatus> {
-        clipboard::Clipboard::for_host(&self.device.host, &self.device.window)
+    fn clipboard(&self) -> ComResult<ComArc<ITextClipboardAbi>, NcStatus> {
+        clipboard::Clipboard::for_host(&self.device.host, &self.device.window).into()
     }
 
     /// Reports drawable pixels, which are also the coordinates used by every delivered pointer.
-    fn size(&self) -> Result<Size, NcStatus> {
-        self.device.drawable_size_status()
+    fn size(&self) -> ComResult<Size, NcStatus> {
+        self.device.drawable_size_status().into()
     }
 
     /// Removes only the attempted event; foreign delivery cannot retain any SDL or queue borrow.
-    fn poll(&self, destination: ComRef<'_, IInputSinkAbi>) -> Result<PollStatus, NcStatus> {
-        if self.polling.replace(true) {
-            return Err(PLATFORM_E_BUSY);
-        }
-        let _polling = Polling { active: &self.polling };
-        while let Some(event) = self.device.host.poll(self.device.window.id())? {
-            let transition = match event {
-                RoutedInput::Event(event) => self.input.borrow_mut().translate(event, self.device.window.size(), || self.size())?,
-                RoutedInput::Cancel => self.input.borrow_mut().recover(),
-                RoutedInput::Close => return Ok(PollStatus::Close),
-            };
-            match transition {
-                Transition::Ignore => continue,
-                Transition::Changed => return Ok(PollStatus::Event),
-                Transition::Input(event, text) => {
-                    destination.input(event, NcCopyFromBufferOffset::new(0, text.as_bytes()))?;
-                    return Ok(PollStatus::Event);
+    fn poll(&self, destination: ComRef<'_, IInputSinkAbi>) -> ComResult<PollStatus, NcStatus> {
+        ComResult::from_fn(|| {
+            if self.polling.replace(true) {
+                return Err(PLATFORM_E_BUSY);
+            }
+            let _polling = Polling { active: &self.polling };
+            while let Some(event) = self.device.host.poll(self.device.window.id())? {
+                let transition = match event {
+                    RoutedInput::Event(event) => self
+                        .input
+                        .borrow_mut()
+                        .translate(event, self.device.window.size(), || self.size().into_result())?,
+                    RoutedInput::Cancel => self.input.borrow_mut().recover(),
+                    RoutedInput::Close => return Ok(PollStatus::Close),
+                };
+                match transition {
+                    Transition::Ignore => continue,
+                    Transition::Changed => return Ok(PollStatus::Event),
+                    Transition::Input(event, text) => {
+                        destination.input(event, NcCopyFromBufferOffset::new(0, text.as_bytes())).into_result()?;
+                        return Ok(PollStatus::Event);
+                    }
                 }
             }
-        }
-        Ok(PollStatus::Idle)
+            Ok(PollStatus::Idle)
+        })
     }
 
     /// Converts physical editor placement to logical window pixels and preserves active composition.
-    fn text_input(&self, area: TextInputArea) -> Result<(), NcStatus> {
-        if matches!(area, TextInputArea::Area(Rect { width, height, .. }) if width < 0 || height < 0) {
-            return Err(NC_E_INVALID_ARG);
-        }
-        // SDL's IME service is process-wide. An unfocused window must not stop or reposition the
-        // focused window's composition when applications synchronize several windows each frame.
-        if !self.device.window.has_input_focus() {
-            return Ok(());
-        }
-        let ime = self.device.host.video.text_input();
-        match area {
-            TextInputArea::None => {
-                if ime.is_active() {
-                    ime.stop();
+    fn text_input(&self, area: TextInputArea) -> ComResult<(), NcStatus> {
+        ComResult::from_fn(|| {
+            if matches!(area, TextInputArea::Area(Rect { width, height, .. }) if width < 0 || height < 0) {
+                return Err(NC_E_INVALID_ARG);
+            }
+            // SDL's IME service is process-wide. An unfocused window must not stop or reposition the
+            // focused window's composition when applications synchronize several windows each frame.
+            if !self.device.window.has_input_focus() {
+                return Ok(());
+            }
+            let ime = self.device.host.video.text_input();
+            match area {
+                TextInputArea::None => {
+                    if ime.is_active() {
+                        ime.stop();
+                    }
+                }
+                TextInputArea::Area(area) => {
+                    let logical = self.device.window.size();
+                    let drawable = self.size().into_result()?;
+                    let rect = sdl2::rect::Rect::new(
+                        scale(area.x, logical.0, drawable.width as u32),
+                        scale(area.y, logical.1, drawable.height as u32),
+                        scale(area.width, logical.0, drawable.width as u32).max(1) as u32,
+                        scale(area.height, logical.1, drawable.height as u32).max(1) as u32,
+                    );
+                    ime.set_rect(rect);
+                    if !ime.is_active() {
+                        ime.start();
+                    }
                 }
             }
-            TextInputArea::Area(area) => {
-                let logical = self.device.window.size();
-                let drawable = self.size()?;
-                let rect = sdl2::rect::Rect::new(
-                    scale(area.x, logical.0, drawable.width as u32),
-                    scale(area.y, logical.1, drawable.height as u32),
-                    scale(area.width, logical.0, drawable.width as u32).max(1) as u32,
-                    scale(area.height, logical.1, drawable.height as u32).max(1) as u32,
-                );
-                ime.set_rect(rect);
-                if !ime.is_active() {
-                    ime.start();
-                }
-            }
-        }
-        Ok(())
+            Ok(())
+        })
     }
 }
 

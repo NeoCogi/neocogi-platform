@@ -5,7 +5,7 @@ use crate::gpu::{
     native::NativeResources,
     source::{Bytes, PipelineDesc},
 };
-use neocogi_com_sdk::{ComBox, ComPtr, NcCopyFromBufferOffset, NcOutputBuffer};
+use neocogi_com_sdk::{ComBox, ComArc, NcCopyFromBufferOffset, NcOutputBuffer};
 
 /// One recorded public-COM draw and its still-owned logical uniform buffer.
 pub struct Fixture {
@@ -17,7 +17,7 @@ pub struct Fixture {
 
 /// Compile and record a scalar-member block ending exactly at public capacity.
 /// The final member supplies red=1; a prefix before an offset binding contains sentinel bytes.
-pub fn fixture<B: NativeResources>(gpu: &GpuDevice<B>, resources: &ComPtr<IRenderResourcesAbi>, members: u32, offset: u64, usage: GpuBufferUsage) -> Fixture {
+pub fn fixture<B: NativeResources>(gpu: &GpuDevice<B>, resources: &ComArc<IRenderResourcesAbi>, members: u32, offset: u64, usage: GpuBufferUsage) -> Fixture {
     assert!((1..=8).contains(&members));
     let fields = (0..members).map(|index| format!("(v{index} f32)")).collect::<String>();
     let source = Bytes::source(
@@ -52,6 +52,7 @@ pub fn fixture<B: NativeResources>(gpu: &GpuDevice<B>, resources: &ComPtr<IRende
     .unwrap();
     let pipeline = resources
         .create_pipeline(descriptor.as_com_ref(), vertex.as_com_ref(), fragment.as_com_ref())
+        .into_result()
         .unwrap();
     let capacity = offset + u64::from(span);
     let desc = GpuBufferDesc::Uniform { byte_len: capacity };
@@ -59,45 +60,56 @@ pub fn fixture<B: NativeResources>(gpu: &GpuDevice<B>, resources: &ComPtr<IRende
     bytes[offset as usize..].fill(0);
     bytes[capacity as usize - 4..].copy_from_slice(&1f32.to_le_bytes());
     let buffer = match usage {
-        GpuBufferUsage::Static => resources.create_static_buffer(desc, Bytes::source(bytes.clone()).as_com_ref()).unwrap(),
+        GpuBufferUsage::Static => resources
+            .create_static_buffer(desc, Bytes::source(bytes.clone()).as_com_ref())
+            .into_result()
+            .unwrap(),
         GpuBufferUsage::Dynamic => {
-            let mut buffer = resources.create_dynamic_buffer(desc).unwrap();
-            buffer.upload(NcCopyFromBufferOffset::new(0, &bytes)).unwrap();
+            let mut buffer = resources.create_dynamic_buffer(desc).into_result().unwrap();
+            buffer.upload(NcCopyFromBufferOffset::new(0, &bytes)).into_result().unwrap();
             buffer
         }
         GpuBufferUsage::Streamed => {
-            let mut buffer = resources.create_streamed_buffer(desc).unwrap();
-            buffer.upload(NcCopyFromBufferOffset::new(0, &bytes)).unwrap();
+            let mut buffer = resources.create_streamed_buffer(desc).into_result().unwrap();
+            buffer.upload(NcCopyFromBufferOffset::new(0, &bytes)).into_result().unwrap();
             buffer
         }
         _ => panic!("fixture usage must be known"),
     };
     let mut read = NcOutputBuffer::new();
-    buffer.read(read.output(0, capacity as usize)).unwrap();
+    buffer.read(read.output(0, capacity as usize)).into_result().unwrap();
     assert_eq!(read.as_slice(), bytes, "native padding must not enter public contents");
     let root = Rect { x: 0, y: 0, width: 8, height: 8 };
-    let mut frame = gpu.broker().begin_frame().unwrap();
-    let mut session = frame.begin_view(RenderViewRoot { local: root, target: root }, resources.as_com_ref()).unwrap();
-    let mut view = session.view().unwrap();
-    view.bind_pipeline(pipeline.as_com_ref()).unwrap();
+    let mut frame = gpu.broker().begin_frame().into_result().unwrap();
+    let mut session = frame
+        .begin_view(RenderViewRoot { local: root, target: root }, resources.as_com_ref())
+        .into_result()
+        .unwrap();
+    let mut view = session.view().into_result().unwrap();
+    view.bind_pipeline(pipeline.as_com_ref()).into_result().unwrap();
     // Enlarging the public range to native padding remains invalid.
     if !span.is_multiple_of(16) {
         assert!(
             view.bind_uniform_buffer(GpuShaderStage::Fragment, 0, buffer.as_com_ref(), offset, u64::from(span.next_multiple_of(16)))
+                .into_result()
                 .is_err()
         );
         // A rejected view is terminal, so use a fresh session for the accepted exact range.
         drop(view);
-        session.expire().unwrap();
-        session = frame.begin_view(RenderViewRoot { local: root, target: root }, resources.as_com_ref()).unwrap();
-        view = session.view().unwrap();
-        view.bind_pipeline(pipeline.as_com_ref()).unwrap();
+        session.expire().into_result().unwrap();
+        session = frame
+            .begin_view(RenderViewRoot { local: root, target: root }, resources.as_com_ref())
+            .into_result()
+            .unwrap();
+        view = session.view().into_result().unwrap();
+        view.bind_pipeline(pipeline.as_com_ref()).into_result().unwrap();
     }
     view.bind_uniform_buffer(GpuShaderStage::Fragment, 0, buffer.as_com_ref(), offset, u64::from(span))
+        .into_result()
         .unwrap();
-    view.draw(3, 1, 0).unwrap();
-    view.finish().unwrap();
-    let block = session.take_block().unwrap();
-    frame.finish().unwrap();
+    view.draw(3, 1, 0).into_result().unwrap();
+    view.finish().into_result().unwrap();
+    let block = session.take_block().into_result().unwrap();
+    frame.finish().into_result().unwrap();
     Fixture { block, buffer }
 }

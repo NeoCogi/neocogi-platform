@@ -24,9 +24,9 @@ fn platform_plugin_exposes_its_builtin_shader_factory() {
     let runtime = neocogi_com_host::initialize_runtime();
     let descriptor = neocogi_platform::platform::plugin_descriptor();
     // SAFETY: All descriptor metadata and code remain statically mapped for process lifetime.
-    unsafe { runtime.register_plugin_descriptor(descriptor) }.unwrap();
-    let first = runtime.acquire_plugin_root::<PlatformAbi>(descriptor.plugin_id).unwrap();
-    let second = runtime.acquire_plugin_root::<PlatformAbi>(descriptor.plugin_id).unwrap();
+    let plugin = unsafe { runtime.register_plugin_descriptor(descriptor) }.unwrap();
+    let first = plugin.acquire_root::<PlatformAbi>().unwrap();
+    let second = plugin.acquire_root::<PlatformAbi>().unwrap();
     let factory = first.query::<neocogi_platform::render::abi::ShaderCompilerFactoryAbi>().unwrap();
     let target = if cfg!(feature = "vulkan") {
         neocogi_platform::render::shader::ShaderTarget::SpirV
@@ -35,7 +35,7 @@ fn platform_plugin_exposes_its_builtin_shader_factory() {
     } else {
         neocogi_platform::render::shader::ShaderTarget::GlslEs300
     };
-    let compiler = factory.create(target).unwrap();
+    let compiler = factory.create(target).into_result().unwrap();
     let result = compiler
         .compile(
             neocogi_platform::render::abi::ShaderCompileRequest {
@@ -46,7 +46,7 @@ fn platform_plugin_exposes_its_builtin_shader_factory() {
             neocogi_com_sdk::NcCopyFromBufferOffset::new(0, b"vs"),
         )
         .unwrap();
-    assert_eq!(result.target().unwrap(), target);
+    assert_eq!(result.target().into_result().unwrap(), target);
     drop((first, second));
     assert!(
         runtime
@@ -81,10 +81,10 @@ fn platform_audio_imports_preserve_typed_stream_authority() {
     let runtime = neocogi_com_host::initialize_runtime();
     let descriptor = neocogi_platform::platform::plugin_descriptor();
     // SAFETY: Descriptor metadata and provider code stay statically mapped throughout the process.
-    unsafe { runtime.register_plugin_descriptor(descriptor) }.unwrap();
-    let platform = runtime.acquire_plugin_root::<PlatformAbi>(descriptor.plugin_id).unwrap();
-    let capabilities = platform.audio_capabilities().unwrap();
-    assert_eq!(capabilities.info().unwrap().backend, AudioBackend::Sdl);
+    let plugin = unsafe { runtime.register_plugin_descriptor(descriptor) }.unwrap();
+    let platform = plugin.acquire_root::<PlatformAbi>().unwrap();
+    let capabilities = platform.audio_capabilities().into_result().unwrap();
+    assert_eq!(capabilities.info().into_result().unwrap().backend, AudioBackend::Sdl);
     assert!(capabilities.supported_pcm_types().unwrap().contains(&PcmType::FixedPoint(16, 8)));
     let config = AudioConfig {
         format: PcmFormat {
@@ -93,16 +93,16 @@ fn platform_audio_imports_preserve_typed_stream_authority() {
         },
         ..AudioConfig::stereo()
     };
-    let mut request = platform.open_audio(AudioDirection::Playback, config).unwrap();
-    assert_eq!(request.poll().unwrap(), AudioOpenState::Ready);
-    assert_eq!(request.take_capture().err(), Some(NC_E_NOINTERFACE));
-    assert_eq!(request.poll().unwrap(), AudioOpenState::Ready);
-    let mut playback = request.take_playback().unwrap();
-    assert_eq!(request.poll().unwrap(), AudioOpenState::Taken);
+    let mut request = platform.open_audio(AudioDirection::Playback, config).into_result().unwrap();
+    assert_eq!(request.poll().into_result().unwrap(), AudioOpenState::Ready);
+    assert_eq!(request.take_capture().into_result().err(), Some(NC_E_NOINTERFACE));
+    assert_eq!(request.poll().into_result().unwrap(), AudioOpenState::Ready);
+    let mut playback = request.take_playback().into_result().unwrap();
+    assert_eq!(request.poll().into_result().unwrap(), AudioOpenState::Taken);
     drop((platform, request, capabilities));
     playback.write_f32(&[0.25, -0.25]).unwrap();
-    let info = playback.info().unwrap();
+    let info = playback.info().into_result().unwrap();
     assert_eq!(info.config, config);
     assert!(matches!(info.queue, AudioQueueInfo::Playback { queued_frames: 1, .. }));
-    playback.close().unwrap();
+    playback.close().into_result().unwrap();
 }

@@ -12,8 +12,8 @@ on macOS/Windows). No independent compiler library is deployed or loaded.
 Use the same profile/target/output as the application. Dynamic applications build
 with only their `dynamic` feature; backend features belong to static implementations.
 At startup the executable initializes its linked COM host and loads that one
-file. The host finds the descriptor through `nc_get_plugin_descriptor_v3` and
-checks core generation 21. The executable identifies its backend from the
+file. The host finds the descriptor through `nc_get_plugin_descriptor` and checks
+the `NCBA` marker and ABI version 4. The executable identifies its backend from the
 descriptor. Optional `--backend NAME` verifies the compiled backend; a mismatch
 rejects before native initialization or asset work. Missing or unreadable
 providers produce preparation instructions. Loading never probes another file or silently chooses

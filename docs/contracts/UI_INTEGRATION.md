@@ -74,6 +74,11 @@ installation, input delivery, and offscreen rendering belong at that boundary.
 UIs have updated; an embedded host translates preview coordinates into its
 pane's committed screen rectangle. Neither operation belongs inside painting.
 
+Clipboard callers pass a shared completion with `SharedBorrow::from_arc(&completion)`.
+A synchronous implementation borrows the callback for the call. Browser work
+retains its own `ComArc` before returning and releases it after delivery. The
+caller can release its owner as soon as the request returns.
+
 A retained clipboard keeps its host service available according to the active
 driver's lifetime rules. Browser access follows the page's clipboard
 permissions. A successful read can contain empty text. A fresh SDL error,

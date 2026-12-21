@@ -1,22 +1,23 @@
 //! Input-route ownership ends independently of retained native graphics lifetime.
+use neocogi_com_sdk::ComResult;
 use super::*;
 
-#[com_object(interfaces(IInputSink))]
+#[com_object(persist = false, interfaces(IInputSink))]
 /// Records only copied text commits, ignoring construction/focus transitions.
 struct TextSink {
     /// The synchronous input receiver and assertion share no window ownership.
     text: Rc<RefCell<Vec<String>>>,
 }
 impl IInputSink for TextSink {
-    fn input(&self, event: UiInput, text: NcCopyFromBufferOffset<'_, u8>) -> Result<(), NcStatus> {
+    fn input(&self, event: UiInput, text: NcCopyFromBufferOffset<'_, u8>) -> ComResult<(), NcStatus> {
         if event == UiInput::Text {
             self.text.borrow_mut().push(String::from_utf8(text.as_slice().to_vec()).unwrap());
         }
-        Ok(())
+        ComResult::Ok(())
     }
 }
 
-#[com_object(interfaces(IClipboardCompletion))]
+#[com_object(persist = false, interfaces(IClipboardCompletion))]
 /// Copies the bounded receipt while the native clipboard owns its text storage.
 struct ClipboardReceipt {
     /// COM callbacks share a receiver, with no borrow retained beyond delivery.
@@ -25,11 +26,11 @@ struct ClipboardReceipt {
 
 impl IClipboardCompletion for ClipboardReceipt {
     /// Both an empty write receipt and a successful read must arrive once.
-    fn complete(&self, result: i32, text: NcCopyFromBufferOffset<'_, u8>) -> Result<(), NcStatus> {
+    fn complete(&self, result: i32, text: NcCopyFromBufferOffset<'_, u8>) -> ComResult<(), NcStatus> {
         self.results
             .borrow_mut()
             .push((result, std::str::from_utf8(text.as_slice()).unwrap().to_owned()));
-        Ok(())
+        ComResult::Ok(())
     }
 }
 
@@ -43,8 +44,8 @@ fn retained_clipboard_survives_application_window_destruction() {
     let id = native.device.window.id();
     let device = Rc::downgrade(&native.device);
     let host = Rc::downgrade(&native.device.host);
-    let window = WindowObject::from_value(native).query::<IPlatformWindowAbi>().unwrap();
-    let clipboard = window.clipboard().unwrap();
+    let window = ComArc::<IPlatformWindowAbi>::new(native);
+    let clipboard = window.clipboard().into_result().unwrap();
     assert!(clipboard.query::<IPlatformWindowAbi>().is_err());
     assert!(clipboard.query::<IRendererAbi>().is_err());
     #[cfg(windows)]
@@ -54,7 +55,7 @@ fn retained_clipboard_survives_application_window_destruction() {
             let owner = host.clipboard_window().unwrap();
             assert_ne!(owner.id(), id);
             assert!(!host.queues.borrow().contains_key(&owner.id()));
-            (owner.id(), host.video.clone(), window.clipboard().unwrap())
+            (owner.id(), host.video.clone(), window.clipboard().into_result().unwrap())
         })
     };
     drop(window);
@@ -71,16 +72,23 @@ fn retained_clipboard_survives_application_window_destruction() {
     }
 
     let results = Rc::new(RefCell::new(Vec::new()));
-    let receipt = ClipboardReceipt::from_value(ClipboardReceipt { results: results.clone() })
-        .query::<IClipboardCompletionAbi>()
-        .unwrap();
+    let receipt = ComArc::<IClipboardCompletionAbi>::new(ClipboardReceipt { results: results.clone() });
     let value = "retained clipboard é☃";
-    clipboard.write(NcCopyFromBufferOffset::new(0, value.as_bytes()), receipt.as_com_ref()).unwrap();
-    clipboard.read(receipt.as_com_ref()).unwrap();
+    clipboard
+        .write(
+            NcCopyFromBufferOffset::new(0, value.as_bytes()),
+            neocogi_com_sdk::SharedBorrow::from_arc(&receipt),
+        )
+        .into_result()
+        .unwrap();
+    clipboard.read(neocogi_com_sdk::SharedBorrow::from_arc(&receipt)).into_result().unwrap();
     assert_eq!(results.borrow().as_slice(), [(0, String::new()), (0, value.to_owned())]);
-    clipboard.write(NcCopyFromBufferOffset::new(0, &[]), receipt.as_com_ref()).unwrap();
+    clipboard
+        .write(NcCopyFromBufferOffset::new(0, &[]), neocogi_com_sdk::SharedBorrow::from_arc(&receipt))
+        .into_result()
+        .unwrap();
     sdl2::set_error("unrelated earlier SDL error").unwrap();
-    clipboard.read(receipt.as_com_ref()).unwrap();
+    clipboard.read(neocogi_com_sdk::SharedBorrow::from_arc(&receipt)).into_result().unwrap();
     assert_eq!(results.borrow().as_slice()[2..], [(0, String::new()), (0, String::new())]);
     #[cfg(windows)]
     if let Some((private_id, _video, second)) = private_owner {
@@ -108,19 +116,23 @@ fn retained_x11_clipboard_serves_an_external_client_without_application_pumping(
     assert_eq!(native.device.host.video.current_video_driver(), "x11");
     let host = Rc::downgrade(&native.device.host);
     let gpu = Rc::downgrade(&native.device);
-    let window = WindowObject::from_value(native).query::<IPlatformWindowAbi>().unwrap();
-    let writer = window.clipboard().unwrap();
-    let retained = window.clipboard().unwrap();
+    let window = ComArc::<IPlatformWindowAbi>::new(native);
+    let writer = window.clipboard().into_result().unwrap();
+    let retained = window.clipboard().into_result().unwrap();
     drop(window);
     drop(platform);
     assert!(host.upgrade().is_none() && gpu.upgrade().is_none());
 
     let results = Rc::new(RefCell::new(Vec::new()));
-    let receipt = ClipboardReceipt::from_value(ClipboardReceipt { results: results.clone() })
-        .query::<IClipboardCompletionAbi>()
-        .unwrap();
+    let receipt = ComArc::<IClipboardCompletionAbi>::new(ClipboardReceipt { results: results.clone() });
     let value = "NeoCogi retained text é☃";
-    writer.write(NcCopyFromBufferOffset::new(0, value.as_bytes()), receipt.as_com_ref()).unwrap();
+    writer
+        .write(
+            NcCopyFromBufferOffset::new(0, value.as_bytes()),
+            neocogi_com_sdk::SharedBorrow::from_arc(&receipt),
+        )
+        .into_result()
+        .unwrap();
     assert_eq!(results.borrow().as_slice(), [(0, String::new())]);
     drop(writer);
 
@@ -183,8 +195,8 @@ fn external_clipboard_timeout_returns_one_failed_receipt() {
     let platform = PlatformObject::new();
     let native = platform.window("clipboard reader", SIZE).unwrap();
     assert_eq!(native.device.host.video.current_video_driver(), "x11");
-    let window = WindowObject::from_value(native).query::<IPlatformWindowAbi>().unwrap();
-    let clipboard = window.clipboard().unwrap();
+    let window = ComArc::<IPlatformWindowAbi>::new(native);
+    let clipboard = window.clipboard().into_result().unwrap();
     let directory = tempfile::tempdir().unwrap();
     let ready = directory.path().join("clipboard-owner-ready");
     let mut owner = Owner(
@@ -203,10 +215,8 @@ fn external_clipboard_timeout_returns_one_failed_receipt() {
         std::thread::sleep(Duration::from_millis(10));
     }
     let results = Rc::new(RefCell::new(Vec::new()));
-    let receipt = ClipboardReceipt::from_value(ClipboardReceipt { results: results.clone() })
-        .query::<IClipboardCompletionAbi>()
-        .unwrap();
-    clipboard.read(receipt.as_com_ref()).unwrap();
+    let receipt = ComArc::<IClipboardCompletionAbi>::new(ClipboardReceipt { results: results.clone() });
+    clipboard.read(neocogi_com_sdk::SharedBorrow::from_arc(&receipt)).into_result().unwrap();
     assert_eq!(results.borrow().as_slice(), [(PLATFORM_E_BACKEND.code(), String::new())]);
 }
 
@@ -220,23 +230,23 @@ fn retained_graphics_release_public_window_input_routes() {
     let id = native.device.window.id();
     let weak = Rc::downgrade(&native.device);
     let host = native.device.host.clone();
-    let window = WindowObject::from_value(native);
-    let graphics = window.query::<IPlatformWindowAbi>().unwrap().graphics_host().unwrap();
+    let window = ComArc::<neocogi_com_sdk::IUnknown>::new(native);
+    let graphics = window.query::<IPlatformWindowAbi>().unwrap().graphics_host().into_result().unwrap();
     let native_b = platform.window("live input lifetime", SIZE).unwrap();
     let id_b = native_b.device.window.id();
-    let window_b = WindowObject::from_value(native_b);
+    let window_b = ComArc::<neocogi_com_sdk::IUnknown>::new(native_b);
     let platform_b = window_b.query::<IPlatformWindowAbi>().unwrap();
     drop(window);
     assert!(weak.upgrade().is_some(), "graphics must keep its native device alive");
     assert!(!host.queues.borrow().contains_key(&id), "input routing belongs to the released public window");
 
     let text = Rc::new(RefCell::new(Vec::new()));
-    let sink: ComPtr<IInputSinkAbi> = TextSink::from_value(TextSink { text: text.clone() }).query().unwrap();
-    while platform_b.poll(sink.as_com_ref()).unwrap() == PollStatus::Event {}
+    let sink: ComArc<IInputSinkAbi> = ComArc::new(TextSink { text: text.clone() });
+    while platform_b.poll(sink.as_com_ref()).into_result().unwrap() == PollStatus::Event {}
     text.borrow_mut().clear();
     push_sdl_text(id, "abandoned A");
     push_sdl_text(id_b, "live B");
-    while platform_b.poll(sink.as_com_ref()).unwrap() == PollStatus::Event {}
+    while platform_b.poll(sink.as_com_ref()).into_result().unwrap() == PollStatus::Event {}
     assert_eq!(&*text.borrow(), &["live B"]);
     assert!(!host.queues.borrow().contains_key(&id));
     drop(graphics);

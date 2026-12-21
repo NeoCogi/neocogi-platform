@@ -3,6 +3,7 @@
 //! A slot can be rewritten only when neither a recorded snapshot nor a concrete
 //! prepared/submitted native owner retains it. Transfers copy synchronously; no
 //! storage pointer, mapping session or lease escapes the public buffer.
+use neocogi_com_sdk::ComResult;
 use super::*;
 use neocogi_com_sdk::NcOutputWriter;
 
@@ -40,7 +41,7 @@ pub(crate) enum BufferSlot<B: NativeResources> {
 impl<B: NativeResources> BufferSlot<B> {
     /// Both logical captures and private queue/prepared owners must be absent.
     /// Weak Rust snapshot observers also exclude reuse: they could upgrade into
-    /// readers while an upload writes. Public COM weak bindings do not hold slots.
+    /// readers while an upload writes. Private recording bindings do not hold slots.
     fn idle(&self) -> bool {
         match self {
             Self::Linear(value) => Rc::strong_count(value) == 1 && Rc::weak_count(value) == 0 && value.native.idle(),
@@ -70,7 +71,15 @@ impl<B: NativeResources> BufferSlot<B> {
     }
 }
 
-#[com_object(interfaces(IGpuBuffer), ownership = exclusive)]
+#[com_object(persist = false, interfaces(IGpuBuffer), ownership = exclusive)]
+/// Only this exclusive capability can upload bytes. Bound views can observe the
+/// current version independently of the method receiver, so the slot borrow is
+/// checked dynamically even when an upload holds exclusive COM access.
+struct BufferOwner<B: NativeResources> {
+    /// Sole persistent owner of this buffer's registered state.
+    state: Rc<RefCell<BufferObject<B>>>,
+}
+
 /// One persistent driver-created resource with bounded reusable physical backing.
 pub(crate) struct BufferObject<B: NativeResources> {
     /// Public authority ends with this object, not with retained snapshots.
@@ -103,7 +112,7 @@ impl<B: NativeResources> BufferObject<B> {
         for _ in 0..count {
             let charge = Rc::new(domain.account.bytes(len)?);
             let bytes = if let Some(source) = source {
-                if source.byte_count()? != len as u64 {
+                if source.byte_count().into_result()? != len as u64 {
                     return Err(NC_E_INVALID_ARG);
                 }
                 let mut bytes = zeroed(len)?;
@@ -143,13 +152,14 @@ impl<B: NativeResources> BufferObject<B> {
         }
         publish(
             &domain.device.inner.buffers,
-            Self::into_local_box(Self {
+            RefCell::new(Self {
                 domain: domain.clone(),
                 info: GpuBufferInfo { desc, usage },
                 slots,
                 current: 0,
                 _owner: owner,
             }),
+            |state| ComBox::try_new(BufferOwner { state }),
         )
     }
 
@@ -163,13 +173,14 @@ impl<B: NativeResources> BufferObject<B> {
         let registry = domain.device.inner.clone();
         publish(
             &registry.buffers,
-            Self::into_local_box(Self {
+            RefCell::new(Self {
                 domain,
                 info: GpuBufferInfo { desc, usage: GpuBufferUsage::Static },
                 slots: vec![BufferSlot::Texture(value)],
                 current: 0,
                 _owner: owner,
             }),
+            |state| ComBox::try_new(BufferOwner { state }),
         )
     }
 
@@ -214,52 +225,65 @@ impl<B: NativeResources> BufferObject<B> {
     }
 }
 
-impl<B: NativeResources> IRenderDriverBound for BufferObject<B> {
-    fn driver_identity(&self) -> Result<ComPtr<IRenderDriverIdentityAbi>, NcStatus> {
-        Ok(B::identity(self.domain.device.inner.core.as_ref()).clone())
+impl<B: NativeResources> IRenderDriverBound for BufferOwner<B> {
+    fn driver_identity(&self) -> ComResult<ComArc<IRenderDriverIdentityAbi>, NcStatus> {
+        ComResult::from_fn(|| {
+            let state = self.state.try_borrow().map_err(|_| RENDER_E_BUSY)?;
+            Ok(B::identity(state.domain.device.inner.core.as_ref()).clone())
+        })
     }
 }
-impl<B: NativeResources> IGpuBuffer for BufferObject<B> {
-    fn info(&self) -> Result<GpuBufferInfo, NcStatus> {
-        self.open()?;
-        Ok(self.info)
+impl<B: NativeResources> IGpuBuffer for BufferOwner<B> {
+    fn info(&self) -> ComResult<GpuBufferInfo, NcStatus> {
+        ComResult::from_fn(|| {
+            let state = self.state.try_borrow().map_err(|_| RENDER_E_BUSY)?;
+            state.open()?;
+            Ok(state.info)
+        })
     }
-    fn upload(&mut self, data: NcCopyFromBufferOffset<'_, u8>) -> Result<(), NcStatus> {
-        let _operation = self.domain.device.operation()?;
-        self.open()?;
-        if self.info.usage == GpuBufferUsage::Static || !self.domain.permissions.write_resources {
-            return Err(RENDER_E_PERMISSION);
-        }
-        let range = self.range(data.offset(), data.len())?;
-        if data.is_empty() {
-            return Ok(());
-        }
-        let slot = self.available().ok_or(RENDER_E_BUSY)?;
-        let bytes = self.slots[slot].bytes_mut()?;
-        // All fallible checks precede mutation. A failed upload leaves current and
-        // every captured version unchanged. Streamed updates replace full contents.
-        if self.info.usage == GpuBufferUsage::Streamed {
-            bytes.fill(0);
-        }
-        bytes[range].copy_from_slice(data.as_slice());
-        self.slots[slot].changed();
-        self.current = slot;
-        Ok(())
+    fn upload(&mut self, data: NcCopyFromBufferOffset<'_, u8>) -> ComResult<(), NcStatus> {
+        ComResult::from_fn(|| {
+            let mut state = self.state.try_borrow_mut().map_err(|_| RENDER_E_BUSY)?;
+            let _operation = state.domain.device.operation()?;
+            state.open()?;
+            if state.info.usage == GpuBufferUsage::Static || !state.domain.permissions.write_resources {
+                return Err(RENDER_E_PERMISSION);
+            }
+            let range = state.range(data.offset(), data.len())?;
+            if data.is_empty() {
+                return Ok(());
+            }
+            let slot = state.available().ok_or(RENDER_E_BUSY)?;
+            let streamed = state.info.usage == GpuBufferUsage::Streamed;
+            let bytes = state.slots[slot].bytes_mut()?;
+            // All fallible checks precede mutation. A failed upload leaves current and
+            // every captured version unchanged. Streamed updates replace full contents.
+            if streamed {
+                bytes.fill(0);
+            }
+            bytes[range].copy_from_slice(data.as_slice());
+            state.slots[slot].changed();
+            state.current = slot;
+            Ok(())
+        })
     }
-    fn read(&self, mut output: NcOutputWriter<'_, u8>) -> Result<(), NcStatus> {
-        let _operation = self.domain.device.operation()?;
-        self.open()?;
-        let range = self.range(output.offset(), output.capacity())?;
-        let bytes = match &self.slots[self.current] {
-            BufferSlot::Linear(value) => value.bytes.as_slice(),
-            BufferSlot::Texture(value) => match &value.contents {
-                TextureContents::Pixels(bytes) => bytes.as_slice(),
-                // An imported GPU-only image supplies no CPU representation. This
-                // transfer API deliberately does not initiate native GPU readback.
-                TextureContents::Imported { .. } => return Err(RENDER_E_PERMISSION),
-            },
-        };
-        output.extend_from_slice(&bytes[range])
+    fn read(&self, mut output: NcOutputWriter<'_, u8>) -> ComResult<(), NcStatus> {
+        ComResult::from_fn(|| {
+            let state = self.state.try_borrow().map_err(|_| RENDER_E_BUSY)?;
+            let _operation = state.domain.device.operation()?;
+            state.open()?;
+            let range = state.range(output.offset(), output.capacity())?;
+            let bytes = match &state.slots[state.current] {
+                BufferSlot::Linear(value) => value.bytes.as_slice(),
+                BufferSlot::Texture(value) => match &value.contents {
+                    TextureContents::Pixels(bytes) => bytes.as_slice(),
+                    // An imported GPU-only image supplies no CPU representation. This
+                    // transfer API deliberately does not initiate native GPU readback.
+                    TextureContents::Imported { .. } => return Err(RENDER_E_PERMISSION),
+                },
+            };
+            output.extend_from_slice(&bytes[range])
+        })
     }
 }
 

@@ -55,11 +55,9 @@ const EXPANDING: &str = r#"(module
 #[test]
 fn generated_output_obeys_remaining_domain_quota_before_large_allocation() {
     let device = neocogi_platform::gpu::testing::device_with_target(
-        neocogi_platform::render::compiler::CompilerObject::from_value(
+        neocogi_com_sdk::ComArc::new(
             neocogi_platform::render::compiler::CompilerObject::new(neocogi_platform::render::shader::ShaderTarget::GlslEs300).unwrap(),
-        )
-        .query()
-        .unwrap(),
+        ),
         neocogi_platform::render::shader::ShaderTarget::GlslEs300,
     );
     let domain = device
@@ -69,7 +67,7 @@ fn generated_output_obeys_remaining_domain_quota_before_large_allocation() {
             neocogi_platform::render::abi::RenderGroupPermissions::default(),
         )
         .unwrap();
-    let factory = domain.resources().unwrap();
+    let factory = domain.resources().into_result().unwrap();
     let source = Bytes::source(EXPANDING.as_bytes().to_vec());
     LARGEST.with(|largest| largest.set(0));
     OBSERVING.with(|observing| observing.set(true));
@@ -83,11 +81,9 @@ fn generated_output_obeys_remaining_domain_quota_before_large_allocation() {
     // rather than merely observing the status returned after an unbounded String grows.
     assert!(largest <= 256 * 1024, "compiler requested {largest} bytes before quota rejection");
     assert_eq!(device.live_bytes(factory.as_com_ref()).unwrap(), 0);
-    let root: neocogi_com_sdk::ComPtr<neocogi_platform::render::abi::ShaderCompilerAbi> = neocogi_platform::render::compiler::CompilerObject::from_value(
+    let root: neocogi_com_sdk::ComArc<neocogi_platform::render::abi::ShaderCompilerAbi> = neocogi_com_sdk::ComArc::new(
         neocogi_platform::render::compiler::CompilerObject::new(neocogi_platform::render::shader::ShaderTarget::GlslEs300).unwrap(),
-    )
-    .query()
-    .unwrap();
+    );
     let report = root
         .compile(
             neocogi_platform::render::abi::ShaderCompileRequest {

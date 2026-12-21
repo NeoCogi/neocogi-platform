@@ -1,4 +1,5 @@
 //! Platform clipboard transfer with copied completion facts and no retained UI borrows.
+use neocogi_com_sdk::{ComResult, SharedBorrow};
 use super::*;
 
 #[cfg(windows)]
@@ -28,7 +29,7 @@ enum Backend {
     X11(Rc<X11Clipboard>),
 }
 
-#[com_object(interfaces(ITextClipboard))]
+#[com_object(persist = false, interfaces(ITextClipboard))]
 /// Delegable clipboard with no renderer, factory, or window interface on its COM identity.
 pub(super) struct Clipboard {
     /// Keeps the selected native clipboard service alive after window/root release.
@@ -39,7 +40,7 @@ pub(super) struct Clipboard {
 impl Clipboard {
     /// Retains clipboard services independently of the application window and graphics objects.
     #[cfg(not(target_arch = "wasm32"))]
-    pub(super) fn for_host(host: &Rc<NativeHost>, _window: &gpu::Window) -> Result<ComPtr<ITextClipboardAbi>, NcStatus> {
+    pub(super) fn for_host(host: &Rc<NativeHost>, _window: &gpu::Window) -> Result<ComArc<ITextClipboardAbi>, NcStatus> {
         let backend = match host.video.current_video_driver() {
             #[cfg(target_os = "linux")]
             "x11" => Backend::X11(host.x11_clipboard(_window)?),
@@ -51,13 +52,13 @@ impl Clipboard {
             "windows" => Backend::Win32(windows::Win32Clipboard::new(host.clipboard_window()?)?),
             _ => Backend::Sdl(host.video.clipboard()),
         };
-        Self::from_value(Self { backend }).query()
+        ComArc::try_new(Self { backend })
     }
 
     /// Browser clipboard operations resolve the navigator service without a canvas owner.
     #[cfg(target_arch = "wasm32")]
-    pub(super) fn browser() -> Result<ComPtr<ITextClipboardAbi>, NcStatus> {
-        Self::from_value(Self {}).query()
+    pub(super) fn browser() -> Result<ComArc<ITextClipboardAbi>, NcStatus> {
+        ComArc::try_new(Self {})
     }
 }
 
@@ -83,8 +84,8 @@ fn complete(completion: ComRef<'_, IClipboardCompletionAbi>, result: Result<Stri
         }
     });
     match result {
-        Ok(text) => completion.complete(0, NcCopyFromBufferOffset::new(0, text.as_bytes())),
-        Err(error) => completion.complete(error.code(), NcCopyFromBufferOffset::new(0, &[])),
+        Ok(text) => completion.complete(0, NcCopyFromBufferOffset::new(0, text.as_bytes())).into_result(),
+        Err(error) => completion.complete(error.code(), NcCopyFromBufferOffset::new(0, &[])).into_result(),
     }
 }
 
@@ -139,30 +140,36 @@ fn read_wayland_text(service: &sdl2::clipboard::ClipboardUtil, host: &Weak<Nativ
 #[cfg(not(target_arch = "wasm32"))]
 impl ITextClipboard for Clipboard {
     /// Native drivers complete synchronously with a detached copied receipt.
-    fn read(&self, completion: ComRef<'_, IClipboardCompletionAbi>) -> Result<(), NcStatus> {
-        let result = match &self.backend {
-            Backend::Sdl(service) => read_sdl_text(service),
-            Backend::Wayland { service, host } => read_wayland_text(service, host),
-            #[cfg(windows)]
-            Backend::Win32(service) => service.read(),
-            #[cfg(target_os = "linux")]
-            Backend::X11(service) => service.read(),
-        };
-        complete(completion, result)
+    fn read(&self, completion: SharedBorrow<'_, IClipboardCompletionAbi>) -> ComResult<(), NcStatus> {
+        ComResult::from_fn(|| {
+            let completion = completion.query_ref()?;
+            let result = match &self.backend {
+                Backend::Sdl(service) => read_sdl_text(service),
+                Backend::Wayland { service, host } => read_wayland_text(service, host),
+                #[cfg(windows)]
+                Backend::Win32(service) => service.read(),
+                #[cfg(target_os = "linux")]
+                Backend::X11(service) => service.read(),
+            };
+            complete(completion, result)
+        })
     }
     /// Never acknowledge a cut until the OS accepted the entire validated selection.
-    fn write(&self, input: NcCopyFromBufferOffset<'_, u8>, completion: ComRef<'_, IClipboardCompletionAbi>) -> Result<(), NcStatus> {
-        let text = text(input)?;
-        let result = match &self.backend {
-            Backend::Sdl(service) => service.set_clipboard_text(text).map_err(|_| PLATFORM_E_BACKEND),
-            // SDL2 cannot acknowledge compositor ownership. Avoid even a deferred SDL offer.
-            Backend::Wayland { .. } => Err(PLATFORM_E_BACKEND),
-            #[cfg(windows)]
-            Backend::Win32(service) => service.write(text),
-            #[cfg(target_os = "linux")]
-            Backend::X11(service) => service.write(text),
-        };
-        complete(completion, result.map(|()| String::new()))
+    fn write(&self, input: NcCopyFromBufferOffset<'_, u8>, completion: SharedBorrow<'_, IClipboardCompletionAbi>) -> ComResult<(), NcStatus> {
+        ComResult::from_fn(|| {
+            let text = text(input)?;
+            let completion = completion.query_ref()?;
+            let result = match &self.backend {
+                Backend::Sdl(service) => service.set_clipboard_text(text).map_err(|_| PLATFORM_E_BACKEND),
+                // SDL2 cannot acknowledge compositor ownership. Avoid even a deferred SDL offer.
+                Backend::Wayland { .. } => Err(PLATFORM_E_BACKEND),
+                #[cfg(windows)]
+                Backend::Win32(service) => service.write(text),
+                #[cfg(target_os = "linux")]
+                Backend::X11(service) => service.write(text),
+            };
+            complete(completion, result.map(|()| String::new()))
+        })
     }
 }
 
@@ -179,7 +186,7 @@ fn browser_clipboard() -> Result<web_sys::Clipboard, NcStatus> {
 
 #[cfg(target_arch = "wasm32")]
 /// Owns only a completion capability while the browser obtains clipboard permission/data.
-fn await_result(promise: js_sys::Promise, completion: ComPtr<IClipboardCompletionAbi>, read: bool) {
+fn await_result(promise: js_sys::Promise, completion: ComArc<IClipboardCompletionAbi>, read: bool) {
     wasm_bindgen_futures::spawn_local(async move {
         let result = match wasm_bindgen_futures::JsFuture::from(promise).await {
             Ok(value) if read => {
@@ -202,17 +209,21 @@ fn await_result(promise: js_sys::Promise, completion: ComPtr<IClipboardCompletio
 #[cfg(target_arch = "wasm32")]
 impl ITextClipboard for Clipboard {
     /// Browser denial is an asynchronous failed receipt, never an empty successful paste.
-    fn read(&self, completion: ComRef<'_, IClipboardCompletionAbi>) -> Result<(), NcStatus> {
-        let completion = completion.try_add_ref()?;
-        await_result(browser_clipboard()?.read_text(), completion, true);
-        Ok(())
+    fn read(&self, completion: SharedBorrow<'_, IClipboardCompletionAbi>) -> ComResult<(), NcStatus> {
+        ComResult::from_fn(|| {
+            let completion = completion.try_retain()?;
+            await_result(browser_clipboard()?.read_text(), completion, true);
+            Ok(())
+        })
     }
     /// The promise resolves before the requesting editor may remove cut text.
-    fn write(&self, input: NcCopyFromBufferOffset<'_, u8>, completion: ComRef<'_, IClipboardCompletionAbi>) -> Result<(), NcStatus> {
-        let text = text(input)?;
-        let completion = completion.try_add_ref()?;
-        await_result(browser_clipboard()?.write_text(text), completion, false);
-        Ok(())
+    fn write(&self, input: NcCopyFromBufferOffset<'_, u8>, completion: SharedBorrow<'_, IClipboardCompletionAbi>) -> ComResult<(), NcStatus> {
+        ComResult::from_fn(|| {
+            let text = text(input)?;
+            let completion = completion.try_retain()?;
+            await_result(browser_clipboard()?.write_text(text), completion, false);
+            Ok(())
+        })
     }
 }
 

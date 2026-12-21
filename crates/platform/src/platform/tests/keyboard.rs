@@ -6,9 +6,9 @@ use sdl2::{
 };
 
 /// Drains bounded fixture input through public polling, rejecting unexpected window closure.
-fn drain(window: &ComPtr<IPlatformWindowAbi>, sink: &ComPtr<IInputSinkAbi>) {
+fn drain(window: &ComArc<IPlatformWindowAbi>, sink: &ComArc<IInputSinkAbi>) {
     for _ in 0..64 {
-        match window.poll(sink.as_com_ref()).unwrap() {
+        match window.poll(sink.as_com_ref()).into_result().unwrap() {
             PollStatus::Event => (),
             PollStatus::Idle => return,
             other => panic!("shortcut fixture returned unexpected poll status {other:?}"),
@@ -26,16 +26,14 @@ fn keypad_shortcuts_preserve_actions_modifiers_and_text_through_com() {
     let native = PlatformObject::new().window("keypad shortcut contract", Size { width: 8, height: 8 }).unwrap();
     let id = native.device.window.id();
     let events = sdl2::init().unwrap().event().unwrap();
-    let window: ComPtr<IPlatformWindowAbi> = WindowObject::from_value(native).query().unwrap();
+    let window: ComArc<IPlatformWindowAbi> = ComArc::new(native);
     let received = Rc::new(RefCell::new(Vec::new()));
-    let sink: ComPtr<IInputSinkAbi> = InputProbe::from_value(InputProbe {
+    let sink: ComArc<IInputSinkAbi> = ComArc::new(InputProbe {
         window: None,
         empty: None,
         received: received.clone(),
         fail: Cell::new(false),
-    })
-    .query()
-    .unwrap();
+    });
     drain(&window, &sink);
     received.borrow_mut().clear();
 
@@ -104,17 +102,15 @@ fn dormant_route_bounds_input_and_preserves_close_through_com() {
     let b = platform.window("input pump", Size { width: 8, height: 8 }).unwrap();
     let a_id = a.device.window.id();
     let b_id = b.device.window.id();
-    let a = WindowObject::from_value(a).query::<IPlatformWindowAbi>().unwrap();
-    let b = WindowObject::from_value(b).query::<IPlatformWindowAbi>().unwrap();
+    let a = ComArc::<IPlatformWindowAbi>::new(a);
+    let b = ComArc::<IPlatformWindowAbi>::new(b);
     let received = Rc::new(RefCell::new(Vec::new()));
-    let sink = InputProbe::from_value(InputProbe {
+    let sink = ComArc::<IInputSinkAbi>::new(InputProbe {
         window: None,
         empty: None,
         received: received.clone(),
         fail: Cell::new(false),
-    })
-    .query::<IInputSinkAbi>()
-    .unwrap();
+    });
     drain(&a, &sink);
     drain(&b, &sink);
     received.borrow_mut().clear();
@@ -139,21 +135,23 @@ fn dormant_route_bounds_input_and_preserves_close_through_com() {
         received.borrow_mut().clear();
     }
     events.push_event(Event::Quit { timestamp: 0 }).unwrap();
-    assert_eq!(b.poll(sink.as_com_ref()), Ok(PollStatus::Close));
+    assert_eq!(b.poll(sink.as_com_ref()), neocogi_com_sdk::ComResult::Ok(PollStatus::Close));
     for _ in 0..MAX_ENTRIES {
-        assert_eq!(a.poll(sink.as_com_ref()), Ok(PollStatus::Event));
+        assert_eq!(a.poll(sink.as_com_ref()), neocogi_com_sdk::ComResult::Ok(PollStatus::Event));
     }
-    let cancel = InputProbe::from_value(InputProbe {
+    let cancel = ComArc::<IInputSinkAbi>::new(InputProbe {
         window: Some(a.clone()),
         empty: Some(sink.clone()),
         received: received.clone(),
         fail: Cell::new(true),
-    })
-    .query::<IInputSinkAbi>()
-    .unwrap();
-    assert_eq!(a.poll(cancel.as_com_ref()), Err(NC_E_INVALID_ARG), "the failed cancellation is consumed");
-    assert_eq!(a.poll(sink.as_com_ref()), Ok(PollStatus::Close));
-    assert_eq!(a.poll(sink.as_com_ref()), Ok(PollStatus::Idle));
+    });
+    assert_eq!(
+        a.poll(cancel.as_com_ref()),
+        neocogi_com_sdk::ComResult::Err(NC_E_INVALID_ARG),
+        "the failed cancellation is consumed"
+    );
+    assert_eq!(a.poll(sink.as_com_ref()), neocogi_com_sdk::ComResult::Ok(PollStatus::Close));
+    assert_eq!(a.poll(sink.as_com_ref()), neocogi_com_sdk::ComResult::Ok(PollStatus::Idle));
     {
         let received = received.borrow();
         assert_eq!(received.len(), MAX_ENTRIES + 1);

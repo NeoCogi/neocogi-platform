@@ -36,7 +36,7 @@ pub struct Sample {
 /// Factory-created platform window paired with non-owning acceptance observations.
 pub struct NativeWindow {
     /// Actual production window capability; dropping it ends input ownership normally.
-    pub window: ComPtr<IPlatformWindowAbi>,
+    pub window: ComArc<IPlatformWindowAbi>,
     /// Weak observations never extend device or physical context lifetime.
     pub probe: NativeProbe,
 }
@@ -57,10 +57,7 @@ pub fn window(title: &str, size: Size) -> Result<NativeWindow, RenderError> {
         device: Rc::downgrade(&native.device),
         core: Rc::downgrade(&native.device.access()?.state().gpu.core()),
     };
-    Ok(NativeWindow {
-        window: WindowObject::from_value(native).query()?,
-        probe,
-    })
+    Ok(NativeWindow { window: ComArc::try_new(native)?, probe })
 }
 impl NativeProbe {
     /// Whether public windows, hosts or active renderer calls still retain the device facade.

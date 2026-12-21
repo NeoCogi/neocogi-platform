@@ -5,8 +5,8 @@
 //! serves the checked-in page and requires actual browser PASS.
 
 use super::*;
-use crate::platform::{PlatformObject, WindowObject, identity};
-use neocogi_com_sdk::{ComPtr, NC_E_INVALID_ARG, com_object};
+use crate::platform::{PlatformObject, identity};
+use neocogi_com_sdk::{ComResult, ComArc, NC_E_INVALID_ARG, com_object};
 use neocogi_platform::render::abi::*;
 use std::cell::Cell;
 use wasm_bindgen::prelude::*;
@@ -16,7 +16,7 @@ use neocogi_platform::gpu::testing::{derivatives, sampled};
 #[path = "browser_geometry_tests.rs"]
 mod geometry_tests;
 
-#[com_object(interfaces(IRenderStream))]
+#[com_object(persist = false, interfaces(IRenderStream))]
 /// Browser-owned sealed contributions exercise the same generated COM path as native applications.
 struct SurfaceBlocks {
     /// Exclusive owners remain alive through each synchronous image/window submission.
@@ -24,37 +24,40 @@ struct SurfaceBlocks {
 }
 impl IRenderStream for SurfaceBlocks {
     /// Borrows a sealed contribution without transferring its owner to the renderer.
-    fn view(&self, _: u64, index: u32) -> Result<neocogi_com_sdk::WeakComBox<IRenderViewBlockAbi>, NcStatus> {
-        self.blocks.get(index as usize).map(neocogi_com_sdk::ComBox::downgrade).ok_or(NC_E_INVALID_ARG)
+    fn view(&self, _: u64, index: u32) -> ComResult<neocogi_com_sdk::ComRef<'_, IRenderViewBlockAbi>, NcStatus> {
+        self.blocks
+            .get(index as usize)
+            .map(neocogi_com_sdk::ComBox::as_com_ref)
+            .ok_or(NC_E_INVALID_ARG)
+            .into()
     }
 }
 
 /// Records a regional color clear with depth disabled; no automatic depth command may be required.
 fn surface_clear_block(
-    host: &ComPtr<IRenderHostAbi>,
+    host: &ComArc<IRenderHostAbi>,
     group: &neocogi_com_sdk::ComBox<IRenderResourceGroupAbi>,
 ) -> neocogi_com_sdk::ComBox<IRenderViewBlockAbi> {
     let bounds = Rect { x: 0, y: 0, width: 4, height: 4 };
-    let mut frame = host.recording_broker().unwrap().begin_frame().unwrap();
-    let resources = group.resources().unwrap();
+    let mut frame = host.recording_broker().into_result().unwrap().begin_frame().into_result().unwrap();
+    let resources = group.resources().into_result().unwrap();
     let mut session = frame
         .begin_view(RenderViewRoot { local: bounds, target: bounds }, resources.as_com_ref())
+        .into_result()
         .unwrap();
-    let mut view = session.view().unwrap();
-    view.clear_color(0xff0000ff).unwrap();
-    view.finish().unwrap();
-    let block = session.take_block().unwrap();
-    frame.finish().unwrap();
+    let mut view = session.view().into_result().unwrap();
+    view.clear_color(0xff0000ff).into_result().unwrap();
+    view.finish().into_result().unwrap();
+    let block = session.take_block().into_result().unwrap();
+    frame.finish().into_result().unwrap();
     block
 }
 
 /// Wraps one regional clear block for a normal synchronous submission.
-fn surface_clear(host: &ComPtr<IRenderHostAbi>, group: &neocogi_com_sdk::ComBox<IRenderResourceGroupAbi>) -> ComPtr<IRenderStreamAbi> {
-    SurfaceBlocks::from_value(SurfaceBlocks {
+fn surface_clear(host: &ComArc<IRenderHostAbi>, group: &neocogi_com_sdk::ComBox<IRenderResourceGroupAbi>) -> ComArc<IRenderStreamAbi> {
+    ComArc::new(SurfaceBlocks {
         blocks: vec![surface_clear_block(host, group)],
     })
-    .query()
-    .unwrap()
 }
 
 /// Actual WebGL COM submission distinguishes framebuffer views from exact image targets.
@@ -66,11 +69,11 @@ fn browser_surface_targets() {
     let object = platform.window("browser target contract", size).unwrap();
     object.device.window.style().set_css_text("width:8px;height:8px");
     let gl = object.device.access().unwrap().state().gpu.core().dispatch().clone();
-    let window: ComPtr<IPlatformWindowAbi> = WindowObject::from_value(object).query().unwrap();
-    let drawable = window.size().unwrap();
-    let host = window.graphics_host().unwrap();
-    let groups: ComPtr<IRenderResourceGroupFactoryAbi> = host.query().unwrap();
-    let surfaces: ComPtr<IRenderSurfaceFactoryAbi> = host.query().unwrap();
+    let window: ComArc<IPlatformWindowAbi> = ComArc::new(object);
+    let drawable = window.size().into_result().unwrap();
+    let host = window.graphics_host().into_result().unwrap();
+    let groups: ComArc<IRenderResourceGroupFactoryAbi> = host.query().unwrap();
+    let surfaces: ComArc<IRenderSurfaceFactoryAbi> = host.query().unwrap();
     assert!(host.query::<IRendererAbi>().is_err());
     let permissions = RenderGroupPermissions {
         clear_color: true,
@@ -79,13 +82,16 @@ fn browser_surface_targets() {
         import_images: true,
         ..RenderGroupPermissions::none()
     };
-    let framebuffer = surfaces.create_surface(RenderSurfaceDesc::Framebuffer).unwrap();
-    assert_eq!(framebuffer.size().unwrap(), drawable);
+    let framebuffer = surfaces.create_surface(RenderSurfaceDesc::Framebuffer).into_result().unwrap();
+    assert_eq!(framebuffer.size().into_result().unwrap(), drawable);
     assert!(framebuffer.query::<IRendererAbi>().is_err());
-    let window_group = groups.create_group(Default::default(), framebuffer.as_com_ref(), permissions).unwrap();
-    let image = surfaces.create_surface(RenderSurfaceDesc::Image(size)).unwrap();
-    let image_group = groups.create_group(Default::default(), image.as_com_ref(), permissions).unwrap();
-    let image_renderer: ComPtr<IRendererAbi> = image.query().unwrap();
+    let window_group = groups
+        .create_group(Default::default(), framebuffer.as_com_ref(), permissions)
+        .into_result()
+        .unwrap();
+    let image = surfaces.create_surface(RenderSurfaceDesc::Image(size)).into_result().unwrap();
+    let image_group = groups.create_group(Default::default(), image.as_com_ref(), permissions).into_result().unwrap();
+    let image_renderer: ComArc<IRendererAbi> = image.query().unwrap();
     let image_stream = surface_clear(&host, &image_group);
     let info = RenderInfo {
         size,
@@ -94,8 +100,8 @@ fn browser_surface_targets() {
         block_count: 1,
     };
     image_renderer.render(info, image_stream.as_com_ref()).map_err(|error| error.status).unwrap();
-    let old = image.completed_image().unwrap();
-    let other = surfaces.create_surface(RenderSurfaceDesc::Image(size)).unwrap();
+    let old = image.completed_image().into_result().unwrap();
+    let other = surfaces.create_surface(RenderSurfaceDesc::Image(size)).into_result().unwrap();
     assert_eq!(
         other
             .query::<IRendererAbi>()
@@ -104,8 +110,8 @@ fn browser_surface_targets() {
             .map_err(|error| error.status),
         Err(RENDER_E_OWNER)
     );
-    assert!(matches!(other.completed_image(), Err(neocogi_com_sdk::NC_E_NOT_FOUND)));
-    let renderer: ComPtr<IRendererAbi> = window.query().unwrap();
+    assert!(matches!(other.completed_image(), ComResult::Err(neocogi_com_sdk::NC_E_NOT_FOUND)));
+    let renderer: ComArc<IRendererAbi> = window.query().unwrap();
     assert_eq!(
         renderer
             .render(RenderInfo { size: drawable, ..info }, image_stream.as_com_ref())
@@ -144,7 +150,7 @@ fn browser_surface_targets() {
     }
     assert_eq!(inside, [255, 0, 0, 255]);
     assert_eq!(outside, [0, 255, 0, 255]);
-    let empty: ComPtr<IRenderStreamAbi> = SurfaceBlocks::from_value(SurfaceBlocks { blocks: vec![] }).query().unwrap();
+    let empty: ComArc<IRenderStreamAbi> = ComArc::new(SurfaceBlocks { blocks: vec![] });
     image_renderer
         .render(
             RenderInfo {
@@ -156,8 +162,8 @@ fn browser_surface_targets() {
         )
         .map_err(|error| error.status)
         .unwrap();
-    assert_ne!(identity(&old).unwrap(), identity(&image.completed_image().unwrap()).unwrap());
-    let resources = window_group.resources().unwrap();
+    assert_ne!(identity(&old), identity(&image.completed_image().into_result().unwrap()));
+    let resources = window_group.resources().into_result().unwrap();
     let imported = host.import_texture(resources.as_com_ref(), old.as_com_ref()).unwrap();
     host.prepare_texture(resources.as_com_ref(), imported.as_com_ref()).unwrap();
 }
@@ -178,9 +184,9 @@ fn clamped_drawing_buffer_uses_physical_coordinates() {
     canvas
         .style()
         .set_css_text(&format!("width:64px;height:{content_height}px;border:3px solid black;padding:9px"));
-    let window: ComPtr<IPlatformWindowAbi> = WindowObject::from_value(object).query().unwrap();
+    let window: ComArc<IPlatformWindowAbi> = ComArc::new(object);
     let actual = core.drawable_size().unwrap();
-    let size = window.size().unwrap();
+    let size = window.size().into_result().unwrap();
     assert_eq!(size, core.drawable_size().unwrap());
     assert_ne!(size, actual);
     let requested = Size {
@@ -188,11 +194,20 @@ fn clamped_drawing_buffer_uses_physical_coordinates() {
         height: canvas.height() as i32,
     };
     assert!(requested.height > size.height);
-    let surfaces: ComPtr<IRenderSurfaceFactoryAbi> = window.graphics_host().unwrap().query().unwrap();
-    assert_eq!(surfaces.create_surface(RenderSurfaceDesc::Framebuffer).unwrap().size().unwrap(), size);
+    let surfaces: ComArc<IRenderSurfaceFactoryAbi> = window.graphics_host().into_result().unwrap().query().unwrap();
+    assert_eq!(
+        surfaces
+            .create_surface(RenderSurfaceDesc::Framebuffer)
+            .into_result()
+            .unwrap()
+            .size()
+            .into_result()
+            .unwrap(),
+        size
+    );
 
-    let renderer: ComPtr<IRendererAbi> = window.query().unwrap();
-    let stream: ComPtr<IRenderStreamAbi> = SurfaceBlocks::from_value(SurfaceBlocks { blocks: Vec::new() }).query().unwrap();
+    let renderer: ComArc<IRendererAbi> = window.query().unwrap();
+    let stream: ComArc<IRenderStreamAbi> = ComArc::new(SurfaceBlocks { blocks: Vec::new() });
     let info = RenderInfo {
         size,
         clear: 0xffff0000,
@@ -222,24 +237,25 @@ fn clamped_drawing_buffer_uses_physical_coordinates() {
     assert_eq!(top, [0, 0, 255, 255]);
 
     let observations = Rc::new(RefCell::new(Vec::new()));
-    let sink = ShortcutSink::from_value(ShortcutSink { received: observations.clone() })
-        .query::<IInputSinkAbi>()
-        .unwrap();
-    while window.poll(sink.as_com_ref()).unwrap() == PollStatus::Event {}
+    let sink = ComArc::<IInputSinkAbi>::new(ShortcutSink { received: observations.clone() });
+    while window.poll(sink.as_com_ref()).into_result().unwrap() == PollStatus::Event {}
     observations.borrow_mut().clear();
     let bounds = canvas.get_bounding_client_rect();
     let pointer_y = (bounds.top() + bounds.height() * 0.75).round();
     let content_top = bounds.top() + 12.0;
     let scale = f64::from(size.height) / f64::from(content_height);
     exercise(canvas.unchecked_ref(), "scaled-drawable");
-    while window.poll(sink.as_com_ref()).unwrap() == PollStatus::Event {}
+    while window.poll(sink.as_com_ref()).into_result().unwrap() == PollStatus::Event {}
     assert!(matches!(observations.borrow().as_slice(), [
         (UiInput::Pointer(Point { y, .. }), _), (UiInput::Scroll(Point { x: 0, y: scroll }), _),
     ] if *y == ((pointer_y - content_top) * scale).round() as i32 && *scroll == size.height));
 
     canvas.focus().unwrap();
     let height = size.height / 2;
-    window.text_input(TextInputArea::Area(Rect { x: 0, y: 0, width: 1, height })).unwrap();
+    window
+        .text_input(TextInputArea::Area(Rect { x: 0, y: 0, width: 1, height }))
+        .into_result()
+        .unwrap();
     let applied = text.style().get_property_value("height").unwrap();
     let applied = applied.trim_end_matches("px").parse::<f64>().unwrap();
     assert!((applied - f64::from(height) / scale).abs() < 0.02);
@@ -247,7 +263,7 @@ fn clamped_drawing_buffer_uses_physical_coordinates() {
     assert!((top.trim_end_matches("px").parse::<f64>().unwrap() - content_top).abs() < 0.02);
 }
 
-#[com_object(interfaces(IRenderStream))]
+#[com_object(persist = false, interfaces(IRenderStream))]
 /// Real stream callback that loses its own drawable after renderer state is detached.
 struct LosingStream {
     /// Context created for the same window whose submission is invoking this callback.
@@ -258,11 +274,11 @@ struct LosingStream {
 
 impl IRenderStream for LosingStream {
     /// Lose the live context while still supplying the authenticated contribution.
-    fn view(&self, _: u64, index: u32) -> Result<neocogi_com_sdk::WeakComBox<IRenderViewBlockAbi>, NcStatus> {
+    fn view(&self, _: u64, index: u32) -> ComResult<neocogi_com_sdk::ComRef<'_, IRenderViewBlockAbi>, NcStatus> {
         assert_eq!(index, 0);
         lose_test_context(&self.context);
         assert!(self.context.is_context_lost());
-        Ok(self.block.downgrade())
+        ComResult::Ok(self.block.as_com_ref())
     }
 }
 
@@ -278,12 +294,12 @@ fn drawable_loss_keeps_render_diagnostics() {
         .unwrap()
         .dyn_into::<web_sys::WebGl2RenderingContext>()
         .unwrap();
-    let window: ComPtr<IPlatformWindowAbi> = WindowObject::from_value(object).query().unwrap();
-    let size = window.size().unwrap();
-    let host = window.graphics_host().unwrap();
-    let surfaces: ComPtr<IRenderSurfaceFactoryAbi> = host.query().unwrap();
-    let framebuffer = surfaces.create_surface(RenderSurfaceDesc::Framebuffer).unwrap();
-    let groups: ComPtr<IRenderResourceGroupFactoryAbi> = host.query().unwrap();
+    let window: ComArc<IPlatformWindowAbi> = ComArc::new(object);
+    let size = window.size().into_result().unwrap();
+    let host = window.graphics_host().into_result().unwrap();
+    let surfaces: ComArc<IRenderSurfaceFactoryAbi> = host.query().unwrap();
+    let framebuffer = surfaces.create_surface(RenderSurfaceDesc::Framebuffer).into_result().unwrap();
+    let groups: ComArc<IRenderResourceGroupFactoryAbi> = host.query().unwrap();
     let group = groups
         .create_group(
             Default::default(),
@@ -293,10 +309,11 @@ fn drawable_loss_keeps_render_diagnostics() {
                 ..RenderGroupPermissions::none()
             },
         )
+        .into_result()
         .unwrap();
     let block = surface_clear_block(&host, &group);
-    let stream: ComPtr<IRenderStreamAbi> = LosingStream::from_value(LosingStream { context, block }).query().unwrap();
-    let renderer: ComPtr<IRendererAbi> = window.query().unwrap();
+    let stream: ComArc<IRenderStreamAbi> = ComArc::new(LosingStream { context, block });
+    let renderer: ComArc<IRendererAbi> = window.query().unwrap();
     let info = RenderInfo {
         size,
         invocation: 1,
@@ -304,8 +321,8 @@ fn drawable_loss_keeps_render_diagnostics() {
         block_count: 1,
     };
     let post_callback = renderer.render(info, stream.as_com_ref()).unwrap_err();
-    assert_eq!(window.size(), Err(PLATFORM_E_BACKEND));
-    assert_eq!(framebuffer.size(), Err(PLATFORM_E_BACKEND));
+    assert_eq!(window.size(), ComResult::Err(PLATFORM_E_BACKEND));
+    assert_eq!(framebuffer.size(), ComResult::Err(PLATFORM_E_BACKEND));
     let preflight = renderer.render(RenderInfo { invocation: 2, ..info }, stream.as_com_ref()).unwrap_err();
     assert_eq!(post_callback.status, RENDER_E_BACKEND);
     assert_eq!(preflight.status, RENDER_E_BACKEND);
@@ -318,16 +335,16 @@ async fn restoration_requires_a_fresh_driver() {
     let object = PlatformObject::new().window("WebGL generation", Size { width: 8, height: 8 }).unwrap();
     let canvas = object.device.window.clone();
     canvas.style().set_css_text("width:8px;height:8px");
-    let window: ComPtr<IPlatformWindowAbi> = WindowObject::from_value(object).query().unwrap();
-    let renderer: ComPtr<IRendererAbi> = window.query().unwrap();
-    let surfaces: ComPtr<IRenderSurfaceFactoryAbi> = window.query().unwrap();
-    let framebuffer = surfaces.create_surface(RenderSurfaceDesc::Framebuffer).unwrap();
-    let bound: ComPtr<IRenderDriverBoundAbi> = renderer.query().unwrap();
-    let original = bound.driver_identity().unwrap();
-    let stream: ComPtr<IRenderStreamAbi> = SurfaceBlocks::from_value(SurfaceBlocks { blocks: Vec::new() }).query().unwrap();
+    let window: ComArc<IPlatformWindowAbi> = ComArc::new(object);
+    let renderer: ComArc<IRendererAbi> = window.query().unwrap();
+    let surfaces: ComArc<IRenderSurfaceFactoryAbi> = window.query().unwrap();
+    let framebuffer = surfaces.create_surface(RenderSurfaceDesc::Framebuffer).into_result().unwrap();
+    let bound: ComArc<IRenderDriverBoundAbi> = renderer.query().unwrap();
+    let original = bound.driver_identity().into_result().unwrap();
+    let stream: ComArc<IRenderStreamAbi> = ComArc::new(SurfaceBlocks { blocks: Vec::new() });
     let info = RenderInfo {
         invocation: 1,
-        size: window.size().unwrap(),
+        size: window.size().into_result().unwrap(),
         clear: 0xff123456,
         block_count: 0,
     };
@@ -341,29 +358,37 @@ async fn restoration_requires_a_fresh_driver() {
     assert_eq!(failure.status, RENDER_E_BACKEND);
     assert!(failure.message.contains("WebGL context was lost"));
     assert_eq!((canvas.width(), canvas.height()), attributes, "the stale renderer must not reset the canvas");
-    assert_eq!(window.size(), Err(PLATFORM_E_BACKEND));
-    assert_eq!(framebuffer.size(), Err(PLATFORM_E_BACKEND));
-    assert_eq!(identity(&original).unwrap(), identity(&bound.driver_identity().unwrap()).unwrap());
+    assert_eq!(window.size(), ComResult::Err(PLATFORM_E_BACKEND));
+    assert_eq!(framebuffer.size(), ComResult::Err(PLATFORM_E_BACKEND));
+    assert_eq!(identity(&original), identity(&bound.driver_identity().into_result().unwrap()));
     assert_eq!((canvas.width(), canvas.height()), attributes, "the stale window must not resize the canvas");
 
     let mut replacement = gpu::Gpu::from_canvas(canvas).unwrap();
     let core = replacement.core();
-    assert_ne!(identity(&original).unwrap(), identity(core.identity()).unwrap());
+    assert_ne!(identity(&original), identity(core.identity()));
     assert_eq!(core.drawable_size().unwrap(), info.size);
     replacement.render(info, &crate::platform::Prepared::default()).unwrap();
-    assert_eq!(window.size(), Err(PLATFORM_E_BACKEND));
+    assert_eq!(window.size(), ComResult::Err(PLATFORM_E_BACKEND));
 }
 
 /// Explicit finish preserves a primary error while latching loss during a real sync observation.
 async fn explicit_finish_latches_webgl_loss() {
     use crate::gpu::backends::webgl::{Core, WebGlCanvasRenderer};
-    use crate::render::{FrameInfo, RendererBackend, RendererFrame, prelude::{Dimensioni, color}};
+    use crate::render::{
+        FrameInfo, RendererBackend, RendererFrame,
+        prelude::{Dimensioni, color},
+    };
 
     let document = web_sys::window().unwrap().document().unwrap();
     let canvas = document.create_element("canvas").unwrap().dyn_into::<HtmlCanvasElement>().unwrap();
     canvas.set_width(8);
     canvas.set_height(8);
-    let native = canvas.get_context("webgl2").unwrap().unwrap().dyn_into::<web_sys::WebGl2RenderingContext>().unwrap();
+    let native = canvas
+        .get_context("webgl2")
+        .unwrap()
+        .unwrap()
+        .dyn_into::<web_sys::WebGl2RenderingContext>()
+        .unwrap();
     let original = Core::from_canvas(canvas.clone(), native.clone()).unwrap();
     let mut renderer = WebGlCanvasRenderer::new(original.clone(), 8, 8).unwrap();
     let gpu = crate::gpu::GpuDevice::new(original.clone()).unwrap();
@@ -378,7 +403,7 @@ async fn explicit_finish_latches_webgl_loss() {
         )
         .unwrap();
     let case = derivatives::cases().into_iter().next().unwrap();
-    let owner = derivatives::block(&gpu, &group.resources().unwrap(), &case.source);
+    let owner = derivatives::block(&gpu, &group.resources().into_result().unwrap(), &case.source);
     let prepared = renderer.prepare_block(&gpu.block_snapshot(owner.as_com_ref()).unwrap(), false).unwrap();
     let size = Size { width: 8, height: 8 };
     let info = FrameInfo::try_new(Dimensioni::new(8, 8), color(0, 0, 0, 255)).unwrap();
@@ -386,20 +411,26 @@ async fn explicit_finish_latches_webgl_loss() {
     let mut frame = renderer.texture_frame(info, output).unwrap();
     frame.execute_block(&prepared);
     let restored = restore_test_context(&canvas, true);
-    assert_eq!(frame.finish().err().unwrap().to_string(), "prepared GL block belongs to another driver or target");
+    assert_eq!(
+        frame.finish().err().unwrap().to_string(),
+        "prepared GL block belongs to another driver or target"
+    );
     assert!(native.is_context_lost(), "explicit finish must have reached the sync wait");
     wasm_bindgen_futures::JsFuture::from(restored).await.unwrap();
     let loss = original.current().unwrap_err();
-    assert!(loss.contains("0x9242"), "finish must preserve the native loss diagnostic before the event: {loss}");
+    assert!(
+        loss.contains("0x9242"),
+        "finish must preserve the native loss diagnostic before the event: {loss}"
+    );
 
     let replacement = Core::from_canvas(canvas, native).unwrap();
-    assert_ne!(identity(original.identity()).unwrap(), identity(replacement.identity()).unwrap());
+    assert_ne!(identity(original.identity()), identity(replacement.identity()));
     let mut renderer = WebGlCanvasRenderer::new(replacement, 8, 8).unwrap();
     let output = renderer.create_render_texture(size).unwrap();
     assert!(renderer.texture_frame(info, output).unwrap().finish().unwrap().is_some());
 }
 
-#[com_object(interfaces(IGpuDataSource))]
+#[com_object(persist = false, interfaces(IGpuDataSource))]
 /// Supplies valid static contents and loses the browser context in the final header callback.
 struct LosingBufferSource {
     /// Only this exact test window's browser context is changed.
@@ -408,17 +439,19 @@ struct LosingBufferSource {
     headers: Rc<Cell<u32>>,
 }
 impl IGpuDataSource for LosingBufferSource {
-    fn byte_count(&self) -> Result<u64, NcStatus> {
+    fn byte_count(&self) -> ComResult<u64, NcStatus> {
         let previous = self.headers.replace(self.headers.get() + 1);
         if previous == 1 {
             lose_test_context(&self.context);
             assert!(self.context.is_context_lost());
         }
-        Ok(4)
+        ComResult::Ok(4)
     }
-    fn read(&self, mut output: neocogi_com_sdk::NcOutputWriter<'_, u8>) -> Result<(), NcStatus> {
-        assert_eq!(output.offset(), 0);
-        output.extend_from_slice(&[1, 2, 3, 4])
+    fn read(&self, mut output: neocogi_com_sdk::NcOutputWriter<'_, u8>) -> ComResult<(), NcStatus> {
+        ComResult::from_fn(|| {
+            assert_eq!(output.offset(), 0);
+            output.extend_from_slice(&[1, 2, 3, 4])
+        })
     }
 }
 
@@ -434,15 +467,13 @@ fn buffer_publication_requires_live_storage() {
         .unwrap()
         .dyn_into::<web_sys::WebGl2RenderingContext>()
         .unwrap();
-    let window: ComPtr<IPlatformWindowAbi> = WindowObject::from_value(object).query().unwrap();
-    let images: ComPtr<ITextureFactoryAbi> = window.query().unwrap();
-    let image = images
-        .create_texture(size, neocogi_platform::render::source::initial(None).borrow().unwrap())
-        .unwrap();
-    let host = window.graphics_host().unwrap();
-    let groups: ComPtr<IRenderResourceGroupFactoryAbi> = host.query().unwrap();
-    let surfaces: ComPtr<IRenderSurfaceFactoryAbi> = host.query().unwrap();
-    let framebuffer = surfaces.create_surface(RenderSurfaceDesc::Framebuffer).unwrap();
+    let window: ComArc<IPlatformWindowAbi> = ComArc::new(object);
+    let images: ComArc<ITextureFactoryAbi> = window.query().unwrap();
+    let image = images.create_texture(size, InitialGpuData::None).unwrap();
+    let host = window.graphics_host().into_result().unwrap();
+    let groups: ComArc<IRenderResourceGroupFactoryAbi> = host.query().unwrap();
+    let surfaces: ComArc<IRenderSurfaceFactoryAbi> = host.query().unwrap();
+    let framebuffer = surfaces.create_surface(RenderSurfaceDesc::Framebuffer).into_result().unwrap();
     let limits = RenderGroupLimits { resources: 1, ..Default::default() };
     let owner = groups
         .create_group(
@@ -453,25 +484,33 @@ fn buffer_publication_requires_live_storage() {
                 ..RenderGroupPermissions::none()
             },
         )
+        .into_result()
         .unwrap();
-    let denied = groups.create_group(limits, framebuffer.as_com_ref(), RenderGroupPermissions::none()).unwrap();
-    let resources = owner.resources().unwrap();
-    let denied_resources = denied.resources().unwrap();
+    let denied = groups
+        .create_group(limits, framebuffer.as_com_ref(), RenderGroupPermissions::none())
+        .into_result()
+        .unwrap();
+    let resources = owner.resources().into_result().unwrap();
+    let denied_resources = denied.resources().into_result().unwrap();
     let account = device.logical.domain(resources.as_com_ref()).unwrap().account.clone();
     let headers = Rc::new(Cell::new(0));
-    let source: ComPtr<IGpuDataSourceAbi> = LosingBufferSource::from_value(LosingBufferSource { context, headers: headers.clone() })
-        .query()
-        .unwrap();
+    let source: ComArc<IGpuDataSourceAbi> = ComArc::new(LosingBufferSource { context, headers: headers.clone() });
     let desc = GpuBufferDesc::Vertex { byte_len: 4 };
-    assert!(matches!(resources.create_static_buffer(desc, source.as_com_ref()), Err(RENDER_E_BACKEND)));
+    assert!(matches!(
+        resources.create_static_buffer(desc, source.as_com_ref()),
+        ComResult::Err(RENDER_E_BACKEND)
+    ));
     assert_eq!(headers.get(), 2, "the final header caused context loss");
-    assert!(matches!(resources.create_static_buffer(desc, source.as_com_ref()), Err(RENDER_E_BACKEND)));
+    assert!(matches!(
+        resources.create_static_buffer(desc, source.as_com_ref()),
+        ComResult::Err(RENDER_E_BACKEND)
+    ));
     assert_eq!(headers.get(), 2, "known loss stops before calling the source");
-    assert!(matches!(resources.create_dynamic_buffer(desc), Err(RENDER_E_BACKEND)));
-    assert!(matches!(resources.create_streamed_buffer(desc), Err(RENDER_E_BACKEND)));
+    assert!(matches!(resources.create_dynamic_buffer(desc), ComResult::Err(RENDER_E_BACKEND)));
+    assert!(matches!(resources.create_streamed_buffer(desc), ComResult::Err(RENDER_E_BACKEND)));
     assert!(matches!(
         resources.create_dynamic_buffer(GpuBufferDesc::Vertex { byte_len: 0 }),
-        Err(neocogi_com_sdk::NC_E_OUT_OF_RANGE)
+        ComResult::Err(neocogi_com_sdk::NC_E_OUT_OF_RANGE)
     ));
     let failure = host.import_texture(resources.as_com_ref(), image.as_com_ref()).err().unwrap();
     assert_eq!(failure.status, RENDER_E_BACKEND);
@@ -485,7 +524,7 @@ fn buffer_publication_requires_live_storage() {
 /// Mutable native slots must ignore application unpack addressing on every reuse.
 async fn browser_texture_refresh(
     gpu: &crate::gpu::GpuDevice<crate::gpu::backends::webgl::Backend>,
-    resources: &ComPtr<IRenderResourcesAbi>,
+    resources: &ComArc<IRenderResourcesAbi>,
     renderer: &mut crate::gpu::backends::webgl::WebGlCanvasRenderer,
     gl: &glow::Context,
     native: &web_sys::WebGl2RenderingContext,
@@ -509,6 +548,7 @@ async fn browser_texture_refresh(
         } else {
             resources.create_streamed_buffer(desc)
         }
+        .into_result()
         .unwrap();
         let slots = if usage == GpuBufferUsage::Dynamic { 1 } else { 3 };
         let mut names = Vec::new();
@@ -520,12 +560,12 @@ async fn browser_texture_refresh(
             // the real in-flight exclusion and wait for ordinary maintenance to retire it.
             for attempt in 0..200 {
                 match buffer.upload(neocogi_com_sdk::NcCopyFromBufferOffset::new(0, &bytes)) {
-                    Ok(()) => break,
-                    Err(crate::render::abi::RENDER_E_BUSY) if attempt < 199 => {
+                    ComResult::Ok(()) => break,
+                    ComResult::Err(crate::render::abi::RENDER_E_BUSY) if attempt < 199 => {
                         wasm_bindgen_futures::JsFuture::from(next_test_task()).await.unwrap();
                         renderer.maintain().unwrap();
                     }
-                    Err(error) => panic!("upload did not become writable: {error}"),
+                    ComResult::Err(error) => panic!("upload did not become writable: {error}"),
                 }
             }
             // SAFETY: valid private application state; the small PBO makes an omitted reset reject
@@ -652,7 +692,7 @@ async fn canonical_browser_derivatives() {
             },
         )
         .unwrap();
-    let resources = domain.resources().unwrap();
+    let resources = domain.resources().into_result().unwrap();
     browser_texture_refresh(&gpu, &resources, &mut renderer, &gl, &native).await;
     // Strict WebGL validates the complete native std140 block, unlike lenient native drivers.
     // Exercise the real compiler, COM buffer/pipeline/recording and actual renderer path.
@@ -795,6 +835,7 @@ async fn canonical_browser_derivatives() {
             format: GpuTextureFormat::Rgba8Unorm,
             mip_count: 1,
         })
+        .into_result()
         .unwrap();
     let version = gpu.imported_texture_snapshot(resources.as_com_ref(), image.as_com_ref()).unwrap();
     renderer.prepare_texture(version.clone()).unwrap();
@@ -805,7 +846,7 @@ async fn canonical_browser_derivatives() {
     assert!(renderer.prepare_texture(version).is_err(), "a Ready image cannot bypass terminal context loss");
     assert_eq!(
         image.upload(neocogi_com_sdk::NcCopyFromBufferOffset::new(0, &[0; 4])),
-        Err(neocogi_platform::render::abi::RENDER_E_BACKEND),
+        ComResult::Err(neocogi_platform::render::abi::RENDER_E_BACKEND),
         "uploads must observe actual WebGL loss"
     );
 }
@@ -959,7 +1000,7 @@ extern "C" {
     fn next_test_task() -> js_sys::Promise;
 }
 
-#[com_object(interfaces(IInputSink))]
+#[com_object(persist = false, interfaces(IInputSink))]
 /// Copies synchronous COM delivery without retaining the window or any event-buffer borrow.
 struct ShortcutSink {
     /// COM requires a shared receiver; each short observation borrow ends before polling resumes.
@@ -967,11 +1008,11 @@ struct ShortcutSink {
 }
 impl IInputSink for ShortcutSink {
     /// Preserves the complete canonical event and exact text argument for comparison after dispatch.
-    fn input(&self, event: UiInput, text: NcCopyFromBufferOffset<'_, u8>) -> Result<(), NcStatus> {
+    fn input(&self, event: UiInput, text: NcCopyFromBufferOffset<'_, u8>) -> ComResult<(), NcStatus> {
         self.received
             .borrow_mut()
             .push((event, std::str::from_utf8(text.as_slice()).unwrap().to_owned()));
-        Ok(())
+        ComResult::Ok(())
     }
 }
 
@@ -980,9 +1021,9 @@ impl IInputSink for ShortcutSink {
 fn browser_shortcuts_through_com() {
     let native = PlatformObject::new().window("browser shortcut contract", Size { width: 8, height: 8 }).unwrap();
     let canvas = native.device.window.clone();
-    let window: ComPtr<IPlatformWindowAbi> = WindowObject::from_value(native).query().unwrap();
+    let window: ComArc<IPlatformWindowAbi> = ComArc::new(native);
     let received = Rc::new(RefCell::new(Vec::new()));
-    let sink: ComPtr<IInputSinkAbi> = ShortcutSink::from_value(ShortcutSink { received: received.clone() }).query().unwrap();
+    let sink: ComArc<IInputSinkAbi> = ComArc::new(ShortcutSink { received: received.clone() });
     for modifiers in 0u8..16 {
         for (text, code, location, key) in [
             ("+", "NumpadAdd", 3, KeyCode::Character(u32::from('+'))),
@@ -999,9 +1040,9 @@ fn browser_shortcuts_through_com() {
             exercise_shortcut(canvas.unchecked_ref(), text, code, location, modifiers);
             let actions = [KeyAction::Pressed { repeat: false }, KeyAction::Pressed { repeat: true }, KeyAction::Released];
             for _ in actions {
-                assert_eq!(window.poll(sink.as_com_ref()), Ok(PollStatus::Event));
+                assert_eq!(window.poll(sink.as_com_ref()), ComResult::Ok(PollStatus::Event));
             }
-            assert_eq!(window.poll(sink.as_com_ref()), Ok(PollStatus::Idle));
+            assert_eq!(window.poll(sink.as_com_ref()), ComResult::Ok(PollStatus::Idle));
             let expected = actions.map(|action| (UiInput::Key(KeyStroke { key, action, modifiers }), String::new()));
             assert_eq!(received.borrow().as_slice(), expected, "{code}, modifiers {modifiers}");
             received.borrow_mut().clear();
@@ -1015,17 +1056,18 @@ fn browser_shortcuts_through_com() {
 fn browser_text_commit_limit_through_com() {
     let object = PlatformObject::new().window("text commit admission", Size { width: 8, height: 8 }).unwrap();
     let text = object.input.text.clone();
-    let window = WindowObject::from_value(object).query::<IPlatformWindowAbi>().unwrap();
-    window.text_input(TextInputArea::Area(Rect { x: 0, y: 0, width: 1, height: 1 })).unwrap();
-    let received = Rc::new(RefCell::new(Vec::new()));
-    let sink = ShortcutSink::from_value(ShortcutSink { received: received.clone() })
-        .query::<IInputSinkAbi>()
+    let window = ComArc::<IPlatformWindowAbi>::new(object);
+    window
+        .text_input(TextInputArea::Area(Rect { x: 0, y: 0, width: 1, height: 1 }))
+        .into_result()
         .unwrap();
-    while window.poll(sink.as_com_ref()).unwrap() == PollStatus::Event {}
+    let received = Rc::new(RefCell::new(Vec::new()));
+    let sink = ComArc::<IInputSinkAbi>::new(ShortcutSink { received: received.clone() });
+    while window.poll(sink.as_com_ref()).into_result().unwrap() == PollStatus::Event {}
     received.borrow_mut().clear();
     let dispatch = |mode| boundary_text(text.unchecked_ref(), mode, MAX_TEXT_INPUT_BYTES as u32);
     dispatch("preedit");
-    assert_eq!(window.poll(sink.as_com_ref()), Ok(PollStatus::Idle));
+    assert_eq!(window.poll(sink.as_com_ref()), ComResult::Ok(PollStatus::Idle));
     dispatch("commit");
     dispatch("ascii-over");
     dispatch("é between");
@@ -1039,7 +1081,7 @@ fn browser_text_commit_limit_through_com() {
         (Ok(PollStatus::Event), 3),
         (Ok(PollStatus::Idle), 3),
     ] {
-        assert_eq!(window.poll(sink.as_com_ref()), expected);
+        assert_eq!(window.poll(sink.as_com_ref()).into_result(), expected);
         assert_eq!(received.borrow().len(), deliveries);
     }
     let received = received.borrow();
@@ -1051,20 +1093,20 @@ fn browser_text_commit_limit_through_com() {
     assert!(text.value().is_empty());
 }
 
-#[com_object(interfaces(IInputSink))]
+#[com_object(persist = false, interfaces(IInputSink))]
 /// Reenters DOM input at the cancellation callback, then rejects that attempted delivery.
 struct OverflowSink {
-    window: ComPtr<IPlatformWindowAbi>,
-    ordinary: ComPtr<IInputSinkAbi>,
+    window: ComArc<IPlatformWindowAbi>,
+    ordinary: ComArc<IInputSinkAbi>,
     canvas: HtmlCanvasElement,
 }
 impl IInputSink for OverflowSink {
-    fn input(&self, event: UiInput, text: NcCopyFromBufferOffset<'_, u8>) -> Result<(), NcStatus> {
+    fn input(&self, event: UiInput, text: NcCopyFromBufferOffset<'_, u8>) -> ComResult<(), NcStatus> {
         assert_eq!(event, UiInput::Cancel);
         assert!(text.as_slice().is_empty());
         keyboard_test_event(self.canvas.unchecked_ref(), "n", "KeyN", 0);
-        assert_eq!(self.window.poll(self.ordinary.as_com_ref()), Err(PLATFORM_E_BUSY));
-        Err(NC_E_INVALID_ARG)
+        assert_eq!(self.window.poll(self.ordinary.as_com_ref()), ComResult::Err(PLATFORM_E_BUSY));
+        ComResult::Err(NC_E_INVALID_ARG)
     }
 }
 
@@ -1074,70 +1116,67 @@ fn browser_text_backlog_recovers_through_com() {
     let object = platform.window("bounded browser input", Size { width: 8, height: 8 }).unwrap();
     let sibling = platform.window("unaffected browser input", Size { width: 8, height: 8 }).unwrap();
     let sibling_canvas = sibling.device.window.clone();
-    let sibling = WindowObject::from_value(sibling).query::<IPlatformWindowAbi>().unwrap();
+    let sibling = ComArc::<IPlatformWindowAbi>::new(sibling);
     let text = object.input.text.clone();
     let canvas = object.device.window.clone();
-    let window = WindowObject::from_value(object).query::<IPlatformWindowAbi>().unwrap();
-    window.text_input(TextInputArea::Area(Rect { x: 0, y: 0, width: 1, height: 1 })).unwrap();
-    let received = Rc::new(RefCell::new(Vec::new()));
-    let sink = ShortcutSink::from_value(ShortcutSink { received: received.clone() })
-        .query::<IInputSinkAbi>()
+    let window = ComArc::<IPlatformWindowAbi>::new(object);
+    window
+        .text_input(TextInputArea::Area(Rect { x: 0, y: 0, width: 1, height: 1 }))
+        .into_result()
         .unwrap();
-    while window.poll(sink.as_com_ref()).unwrap() == PollStatus::Event {}
-    while sibling.poll(sink.as_com_ref()).unwrap() == PollStatus::Event {}
+    let received = Rc::new(RefCell::new(Vec::new()));
+    let sink = ComArc::<IInputSinkAbi>::new(ShortcutSink { received: received.clone() });
+    while window.poll(sink.as_com_ref()).into_result().unwrap() == PollStatus::Event {}
+    while sibling.poll(sink.as_com_ref()).into_result().unwrap() == PollStatus::Event {}
     received.borrow_mut().clear();
 
     exercise(canvas.unchecked_ref(), "down");
-    while window.poll(sink.as_com_ref()).unwrap() == PollStatus::Event {}
+    while window.poll(sink.as_com_ref()).into_result().unwrap() == PollStatus::Event {}
     assert!(matches!(received.borrow().last(), Some((UiInput::Down { .. }, _))));
     received.borrow_mut().clear();
     exercise(canvas.unchecked_ref(), "half-wheel");
-    assert_eq!(window.poll(sink.as_com_ref()), Ok(PollStatus::Idle));
+    assert_eq!(window.poll(sink.as_com_ref()), ComResult::Ok(PollStatus::Idle));
     let dispatch = |mode| boundary_text(text.unchecked_ref(), mode, MAX_TEXT_INPUT_BYTES as u32);
     for _ in 0..2 {
         dispatch("preedit");
         dispatch("commit");
     }
     dispatch("aggregate overflow");
-    assert_eq!(window.poll(sink.as_com_ref()), Ok(PollStatus::Event));
+    assert_eq!(window.poll(sink.as_com_ref()), ComResult::Ok(PollStatus::Event));
     assert!(
         keyboard_test_event(text.unchecked_ref(), "z", "KeyZ", 0),
         "a full route rejects the attempted down"
     );
     dispatch("drop until cancel");
     exercise(text.unchecked_ref(), "compose-start");
-    assert_eq!(window.poll(sink.as_com_ref()), Ok(PollStatus::Event));
+    assert_eq!(window.poll(sink.as_com_ref()), ComResult::Ok(PollStatus::Event));
     {
         let events = received.borrow();
         assert_eq!(events.len(), 2);
         assert!(events.iter().all(|(event, text)| *event == UiInput::Text && text.len() == MAX_TEXT_INPUT_BYTES));
     }
 
-    let cancellation = OverflowSink::from_value(OverflowSink {
+    let cancellation = ComArc::<IInputSinkAbi>::new(OverflowSink {
         window: window.clone(),
         ordinary: sink.clone(),
         canvas: canvas.clone(),
-    })
-    .query::<IInputSinkAbi>()
-    .unwrap();
-    assert_eq!(window.poll(cancellation.as_com_ref()), Err(NC_E_INVALID_ARG));
+    });
+    assert_eq!(window.poll(cancellation.as_com_ref()), ComResult::Err(NC_E_INVALID_ARG));
     let sibling_events = Rc::new(RefCell::new(Vec::new()));
-    let sibling_sink = ShortcutSink::from_value(ShortcutSink { received: sibling_events.clone() })
-        .query::<IInputSinkAbi>()
-        .unwrap();
+    let sibling_sink = ComArc::<IInputSinkAbi>::new(ShortcutSink { received: sibling_events.clone() });
     // Focusing the main editor can enqueue a normal blur on its sibling.
-    while sibling.poll(sibling_sink.as_com_ref()).unwrap() == PollStatus::Event {}
+    while sibling.poll(sibling_sink.as_com_ref()).into_result().unwrap() == PollStatus::Event {}
     sibling_events.borrow_mut().clear();
     keyboard_test_event(sibling_canvas.unchecked_ref(), "q", "", 2);
-    while sibling.poll(sibling_sink.as_com_ref()).unwrap() == PollStatus::Event {}
+    while sibling.poll(sibling_sink.as_com_ref()).into_result().unwrap() == PollStatus::Event {}
     let sibling_events = sibling_events.borrow();
     assert!(
         matches!(sibling_events.as_slice(), [(UiInput::Key(stroke), _)]
             if stroke.key == KeyCode::Character(u32::from('q')) && stroke.action == KeyAction::Pressed { repeat: true }),
         "unexpected sibling events after primary overflow: {sibling_events:?}"
     );
-    assert_eq!(window.poll(sink.as_com_ref()), Ok(PollStatus::Event));
-    assert_eq!(window.poll(sink.as_com_ref()), Ok(PollStatus::Idle));
+    assert_eq!(window.poll(sink.as_com_ref()), ComResult::Ok(PollStatus::Event));
+    assert_eq!(window.poll(sink.as_com_ref()), ComResult::Ok(PollStatus::Idle));
     assert!(matches!(received.borrow().last(), Some((UiInput::Key(stroke), _)) if stroke.key == KeyCode::Character(u32::from('n'))));
     received.borrow_mut().clear();
 
@@ -1151,7 +1190,7 @@ fn browser_text_backlog_recovers_through_com() {
     assert!(!key("n", "KeyN", 2), "fresh repeats must retain editable defaults");
     exercise(canvas.unchecked_ref(), "half-wheel");
     exercise(canvas.unchecked_ref(), "chord");
-    while window.poll(sink.as_com_ref()).unwrap() == PollStatus::Event {}
+    while window.poll(sink.as_com_ref()).into_result().unwrap() == PollStatus::Event {}
     assert!(
         matches!(
             received.borrow().as_slice(),
@@ -1175,7 +1214,7 @@ fn browser_text_backlog_recovers_through_com() {
         assert!(!key(character, anonymous, 0));
         assert!(key(character, anonymous, 2));
     }
-    while window.poll(sink.as_com_ref()).unwrap() == PollStatus::Event {}
+    while window.poll(sink.as_com_ref()).into_result().unwrap() == PollStatus::Event {}
     let strokes = std::mem::take(&mut *received.borrow_mut());
     assert_eq!(strokes.len(), 6);
     for ((event, _), (character, repeat, modifiers)) in strokes.iter().zip([
@@ -1200,7 +1239,7 @@ fn browser_text_backlog_recovers_through_com() {
     assert!(!key("e", "KeyE", 2), "ordinary focus cancellation leaves the overflow policy unchanged");
     key("e", "KeyE", 1);
     assert!(key("e", "KeyE", 2), "a mapped physical release ends repeat eligibility");
-    while window.poll(sink.as_com_ref()).unwrap() == PollStatus::Event {}
+    while window.poll(sink.as_com_ref()).into_result().unwrap() == PollStatus::Event {}
     let strokes = std::mem::take(&mut *received.borrow_mut());
     let e = |action| {
         (
@@ -1225,7 +1264,7 @@ fn browser_text_backlog_recovers_through_com() {
     exercise(canvas.unchecked_ref(), "up");
     dispatch("preedit");
     dispatch("commit");
-    while window.poll(sink.as_com_ref()).unwrap() == PollStatus::Event {}
+    while window.poll(sink.as_com_ref()).into_result().unwrap() == PollStatus::Event {}
     let events = received.borrow();
     assert!(events.iter().any(|(event, _)| matches!(event, UiInput::Down { .. })));
     assert!(events.iter().any(|(event, _)| matches!(event, UiInput::Up { .. })));
