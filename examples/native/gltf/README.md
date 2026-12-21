@@ -24,8 +24,9 @@ cargo run --locked -p neocogi-platform-examples --bin gltf_brainstem
 | B | Show/hide the skybox while retaining environment lighting |
 | Escape or window close | Exit |
 
-For shared-library loading use the [native assembly guide](../README.md). Both
-models use the same scene/render loop in static and dynamic mode.
+Both viewers always load `nc_gltf` from `lib/` beside the executable. The
+[static and dynamic modes](../README.md) select how the viewer gets Platform.
+The scene plugin uses the same linked COM host in either mode.
 
 Both cameras initially fit the model's world-space bounds. Resize updates the
 projection without resetting orientation or pan. Focus loss and resize end
@@ -78,9 +79,24 @@ See its [upstream model](https://github.com/KhronosGroup/glTF-Sample-Assets/tree
 The downloaded artwork retains its own license; the workspace software license
 does not relicense these assets.
 
-`scene.rs` owns local import, scene hierarchy, materials, animation and skinning.
-These semantics belong to the application; the renderer receives only typed
-resources, explicit byte layouts and sealed commands. The selected default (or
+## Scene ownership and rendering
+
+Three private example crates separate file handling from rendering. The
+[NCIDL scene contract](../../scene-contracts/schemas/neocogi/scene/scene.ncidl)
+defines the CPU data, interface lifetimes and typed output ranges. The
+[glTF implementation](../../gltf/implementation/) owns parsing, scene hierarchy,
+material and image decoding, animation and skin palettes. Its [cdylib](../../gltf/dylib/)
+exports the COM descriptor for `neocogi.examples.gltf`.
+
+`ISceneLoader` accepts a local UTF-8 path. Each load owns its diagnostic or a
+shared `IScene`. Meshes, materials and images borrow from that scene. The viewer's
+`scene.rs` copies their typed data in bounded chunks, validates references and
+releases the scene. Each exclusive `IScenePose` retains only the animation rig
+and mesh bindings. The viewer releases its CPU snapshot after GPU upload and
+samples the pose into reusable palette storage each frame. Camera controls,
+lighting, GPU layout and rendering stay in the viewer.
+
+The selected default (or
 first) scene supplies indexed triangle primitives with normals, UV0 and at most
 four skin influences. Each skin has 1–64 joints. Weights are normalized on import;
 out-of-range joints/indices and inconsistent attribute counts reject. Matrix nodes
@@ -142,6 +158,8 @@ precision. No renderer material/mesh/environment API is introduced.
 Offline import/animation tests and optional downloaded-asset acceptance:
 
 ```sh
+cargo test --locked -p neocogi-gltf -p neocogi-gltf-dylib
+cargo test --locked -p neocogi-gltf -- --include-ignored
 cargo test --locked -p neocogi-platform-examples --test gltf_scene
 cargo test --locked -p neocogi-platform-examples --test gltf_scene -- --include-ignored
 cargo test --locked -p neocogi-platform-examples --test gltf_camera

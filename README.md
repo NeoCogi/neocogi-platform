@@ -66,10 +66,10 @@ Both native modes link the COM host (`neocogi-com-host`) as an `rlib`.
 The executable owns one runtime. The SDK supplies the Rust ABI bindings
 and ownership types.
 
-| Example features | Platform, renderer, shader compiler and audio | NCB and JSON codecs |
-| --- | --- | --- |
-| `static,glow` (default), `static,vulkan` or `static,wgpu` | Linked into the executable | Unused |
-| `dynamic` | Loaded from `nc_platform` | Loaded from `nc_serialization` |
+| Example features | Platform, renderer, shader compiler and audio | NCB and JSON codecs | Scene import and animation in the viewers |
+| --- | --- | --- | --- |
+| `static,glow` (default), `static,vulkan` or `static,wgpu` | Linked into the executable | Unused | Loaded from `nc_gltf` |
+| `dynamic` | Loaded from `nc_platform` | Loaded from `nc_serialization` | Loaded from `nc_gltf` |
 
 Use `--no-default-features` when changing modes or backends. For a shared
 Platform, select the backend when building `neocogi-platform-dylib` and pass
@@ -97,17 +97,18 @@ cargo run --locked -p neocogi-platform-examples --bin gltf_brainstem
 ```
 
 Run these two commands separately for BrainStem with a linked COM host
-and dynamically loaded serialization and Glow Platform plugins.
+and dynamically loaded serialization, Glow Platform and glTF plugins.
 
 ~~~sh
 cargo build --locked -p neocogi-platform-dylib --no-default-features --features glow
 cargo run --locked -p neocogi-platform-examples --bin gltf_brainstem --no-default-features --features dynamic
 ~~~
 
-The application build stages both libraries in `target/debug/lib/` on Linux.
-Cargo builds the published `nc-serialization` shared library with the viewer's
-target and profile. The viewer opens `libnc_serialization.so` and `libnc_platform.so`
-at startup and supplies both with the same COM service tables. See [native assembly and relocation](examples/native/README.md).
+The application build stages all three libraries in `target/debug/lib/` on Linux.
+Cargo builds the published `nc-serialization` and private `nc_gltf` libraries
+with the viewer's target and profile. The same COM host loads all three. The
+[scene contracts](examples/scene-contracts/) and [glTF provider](examples/gltf/)
+are unpublished examples. See [native assembly and relocation](examples/native/README.md).
 
 Left-drag rotates, right/middle-drag pans, and the wheel zooms. Press R to reset,
 Space to pause animation, B to toggle the skybox, or Escape to close. See the [example guide](examples/native/gltf/README.md)

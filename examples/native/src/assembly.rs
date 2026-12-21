@@ -2,6 +2,19 @@
 use crate::sdk::render::{abi::RenderError, platform::PlatformAbi};
 use neocogi_com_sdk::ComArc;
 
+neocogi_example_stage::stage_gltf!();
+
+/// Private glTF library name for the viewer's native target.
+pub fn gltf_filename() -> &'static str {
+    if cfg!(windows) {
+        "nc_gltf.dll"
+    } else if cfg!(target_os = "macos") {
+        "libnc_gltf.dylib"
+    } else {
+        "libnc_gltf.so"
+    }
+}
+
 /// Runtime backend request separated from each application's remaining arguments.
 pub struct LaunchArguments {
     /// User spelling is resolved to the loader's typed backend before any plugin/native work.

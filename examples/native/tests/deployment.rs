@@ -39,7 +39,11 @@ impl Deployment {
             .unwrap_or_else(|| Path::new(binaries[0]).parent().unwrap().to_path_buf());
         let requested = std::env::var("NEOCOGI_TEST_BACKEND").ok();
         let backend = neocogi_example_plugins::Backend::parse(requested.as_deref().unwrap_or("glow")).expect("known test backend");
-        for filename in [neocogi_example_plugins::library_filename(), neocogi_example_plugins::serialization_filename()] {
+        for filename in [
+            neocogi_example_plugins::library_filename(),
+            neocogi_example_plugins::serialization_filename(),
+            neocogi_platform_examples::gltf_filename(),
+        ] {
             fs::copy(profile.join("lib").join(filename), before.join("lib").join(filename)).unwrap();
         }
         if assets {
@@ -182,6 +186,40 @@ fn relocated_serialization_requires_its_own_dynamic_provider() {
     let failure = app.run("deployment_probe", &[], false);
     assert_eq!(failure.status.code(), Some(24));
     assert!(String::from_utf8_lossy(&failure.stderr).contains("Expected the nc.serialization plugin"));
+}
+
+/// Viewers need the executable-relative scene plugin before importing any file.
+/// Help and the unrelated platform probe remain usable without it.
+#[test]
+fn relocated_scene_loader_is_required_only_by_the_viewers() {
+    let app = Deployment::new(false);
+    let path = app.root.join("lib").join(neocogi_platform_examples::gltf_filename());
+    let missing = app.root.join("not-present.gltf");
+    let args = ["--asset", missing.to_str().unwrap(), "--frames", "1"];
+    let failure = app.run("gltf_brainstem", &args, false);
+    let diagnostic = String::from_utf8_lossy(&failure.stderr);
+    assert_eq!(failure.status.code(), Some(1), "{diagnostic}");
+    assert!(diagnostic.contains("not-present.gltf"), "{diagnostic}");
+    fs::remove_file(&path).unwrap();
+    for viewer in ["gltf_brainstem", "gltf_damaged_helmet"] {
+        assert!(app.run(viewer, &["--help"], false).status.success());
+        let failure = app.run(viewer, &args, false);
+        let diagnostic = String::from_utf8_lossy(&failure.stderr);
+        assert_eq!(failure.status.code(), Some(1), "{diagnostic}");
+        assert!(
+            diagnostic.contains("NC_E_LOAD_FAILED") && diagnostic.contains(&path.display().to_string()),
+            "{diagnostic}"
+        );
+        assert!(!diagnostic.contains("not-present.gltf"));
+    }
+    assert!(app.run("deployment_probe", &[], false).status.success());
+    fs::write(&path, b"invalid scene plugin").unwrap();
+    let failure = app.run("gltf_brainstem", &args, false);
+    let diagnostic = String::from_utf8_lossy(&failure.stderr);
+    assert!(
+        !failure.status.success() && diagnostic.contains("fatal neocogi-com-sdk plugin load failure:"),
+        "{diagnostic}"
+    );
 }
 
 /// Mode-zero regular files yield the same owned startup error as absent files under an unprivileged account.

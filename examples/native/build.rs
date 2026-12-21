@@ -12,19 +12,22 @@ fn main() {
     let manifest = std::path::PathBuf::from(std::env::var_os("CARGO_MANIFEST_DIR").unwrap());
     let gltf = manifest.join("gltf");
     let downloads = gltf.join("assets");
+    use neocogi_platform_contracts::build::layout::{Resource, cargo_layout, stage_resources};
+    let anchor = std::path::PathBuf::from(std::env::var_os("OUT_DIR").unwrap());
+    let layout = cargo_layout(
+        &anchor,
+        std::env::var_os("NEOCOGI_CARGO_PROFILE_DIR").map(Into::into),
+        std::env::var_os("NEOCOGI_NATIVE_OUTPUT_DIR").map(Into::into),
+    )
+    .expect("resolve native example layout");
+    // Stage the scene plugin even for offline builds with no downloaded assets.
+    let Some(output) = layout.destination else {
+        println!("cargo::rustc-env=NEOCOGI_PLUGIN_STAGE_DIR=");
+        println!("cargo::warning=Scene plugin and artwork staging need an absolute NEOCOGI_CARGO_PROFILE_DIR or NEOCOGI_NATIVE_OUTPUT_DIR");
+        return;
+    };
+    println!("cargo::rustc-env=NEOCOGI_PLUGIN_STAGE_DIR={}", output.display());
     if DOWNLOADS.iter().all(|name| downloads.join(name).is_file()) {
-        use neocogi_platform_contracts::build::layout::{Resource, cargo_layout, stage_resources};
-        let anchor = std::path::PathBuf::from(std::env::var_os("OUT_DIR").unwrap());
-        let layout = cargo_layout(
-            &anchor,
-            std::env::var_os("NEOCOGI_CARGO_PROFILE_DIR").map(Into::into),
-            std::env::var_os("NEOCOGI_NATIVE_OUTPUT_DIR").map(Into::into),
-        )
-        .expect("resolve example artwork layout");
-        let Some(output) = layout.destination else {
-            println!("cargo::warning=Artwork staging needs an absolute NEOCOGI_CARGO_PROFILE_DIR or NEOCOGI_NATIVE_OUTPUT_DIR");
-            return;
-        };
         println!("cargo::rustc-cfg=example_assets_available");
         let resources = DOWNLOADS
             .into_iter()

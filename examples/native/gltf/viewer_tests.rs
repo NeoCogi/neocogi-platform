@@ -98,7 +98,7 @@ fn large_finite_camera_frame_retains_native_triangle_coverage() {
         assert!(radius.is_finite() && center.iter().all(|value| value.is_finite()));
         let camera = Camera::new(center, radius, size);
         let mut graphics = Graphics::new(&scene, prepare_materials(&scene).unwrap(), &lighting.environment, &target.resources).unwrap();
-        target.render(&scene, &mut graphics, &camera, 0., &lighting, invocation).unwrap();
+        target.render(&mut graphics, &camera, 0., &lighting, invocation).unwrap();
         let pixels = native.probe.pixels().unwrap();
         assert_eq!(pixels.len(), (size.width * size.height * 4) as usize);
         let offset = ((size.height / 2 * size.width + size.width / 2) * 4) as usize;
@@ -235,7 +235,7 @@ fn unrepresentable_camera_frame_returns_owned_error_before_frame_entry() {
             });
             *uniform = TypedGpuBuffer::wrap(buffer).unwrap();
         }
-        target.render(&scene, &mut graphics, &camera, 0., &lighting, 1).unwrap_err()
+        target.render(&mut graphics, &camera, 0., &lighting, 1).unwrap_err()
     };
     assert!(
         entries.borrow().is_empty(),
@@ -313,7 +313,7 @@ fn rigid_mesh_facing_follows_sampled_world_orientation() {
         let (center, radius) = scene.bounds();
         let camera = Camera::new(center, radius, size);
         for (frame, seconds) in [0.25, 1.25].into_iter().take(if animated { 2 } else { 1 }).enumerate() {
-            target.render(&scene, &mut graphics, &camera, seconds, &lighting, frame as u64 + 1).unwrap();
+            target.render(&mut graphics, &camera, seconds, &lighting, frame as u64 + 1).unwrap();
             let pixels = native.probe.pixels().unwrap();
             let offset = ((size.height / 2 * size.width + size.width / 2) * 4) as usize;
             let center = &pixels[offset..offset + 4];
@@ -394,7 +394,7 @@ fn double_sided_materials_reverse_the_mapped_back_face_normal() {
         let (center, radius) = scene.bounds();
         let camera = Camera::new(center, radius, size);
         let mut graphics = Graphics::new(&scene, prepare_materials(&scene).unwrap(), &lighting.environment, &target.resources).unwrap();
-        target.render(&scene, &mut graphics, &camera, 0., &lighting, 1).unwrap();
+        target.render(&mut graphics, &camera, 0., &lighting, 1).unwrap();
         let pixels = native.probe.pixels().unwrap();
         let offset = ((size.height / 2 * size.width + size.width / 2) * 4) as usize;
         let center = &pixels[offset..offset + 4];
@@ -468,7 +468,7 @@ fn emissive_materials_render_their_factor_and_texture_independently_of_environme
         let mut graphics = Graphics::new(&scene, prepare_materials(&scene).unwrap(), &lighting.environment, &target.resources).unwrap();
         let (center, radius) = scene.bounds();
         let camera = Camera::new(center, radius, size);
-        target.render(&scene, &mut graphics, &camera, 0., &lighting, 1).unwrap();
+        target.render(&mut graphics, &camera, 0., &lighting, 1).unwrap();
         let pixels = native.probe.pixels().unwrap();
         let offset = ((size.height / 2 * size.width + size.width / 2) * 4) as usize;
         results.push(<[u8; 4]>::try_from(&pixels[offset..offset + 4]).unwrap());
@@ -693,10 +693,10 @@ fn normals_preserve_rotation_mirroring_and_skin_interpolation() {
     for (index, (label, transforms, weights, projection, fallback)) in cases.into_iter().enumerate() {
         let scene = normal_scene(&transforms, weights);
         let primitive = &scene.primitives[0];
-        let palette = scene.palette(primitive, &scene.pose(0.));
+        let palette: Vec<_> = scene.sampler().unwrap().palette(0, primitive.joints).unwrap().collect();
         let expected = reference_normal_pixel(primitive, &palette, projection, clip_xy, fallback);
         let mut vertices = Vec::new();
-        primitive.vertices.iter().for_each(|vertex| vertex.encode(&mut vertices));
+        primitive.vertices.iter().for_each(|vertex| scene::encode_vertex(vertex, &mut vertices));
         let vertices = buffer(resources, GpuBufferRole::Vertex, vertices).unwrap();
         let mut skin = Vec::new();
         palette.into_iter().for_each(|matrix| matrix_bytes(&mut skin, matrix));
@@ -788,7 +788,7 @@ fn models_render_animate_and_respond_to_arcball_pan_zoom() {
         let mut invocation = 0;
         let mut draw = |camera: &Camera, lighting: &Lighting, time: f32| {
             invocation += 1;
-            target.render(&scene, &mut graphics, camera, time, lighting, invocation).unwrap();
+            target.render(&mut graphics, camera, time, lighting, invocation).unwrap();
             native.probe.pixels().unwrap()
         };
         lighting.background = Background::Hidden;
@@ -873,12 +873,9 @@ fn models_render_animate_and_respond_to_arcball_pan_zoom() {
         assert_ne!(initial, draw(&camera, &lighting, 0.), "{model} zoom changes rendered output");
         camera.reset();
         assert_eq!(initial, draw(&camera, &lighting, 0.), "{model} reset restores the original view");
-        if scene.duration > 0. {
-            assert_ne!(
-                initial,
-                draw(&camera, &lighting, scene.duration * 0.37),
-                "GPU skinning must visibly deform BrainStem"
-            );
+        let duration = scene.animation.duration().into_result().unwrap();
+        if duration > 0. {
+            assert_ne!(initial, draw(&camera, &lighting, duration * 0.37), "GPU skinning must visibly deform BrainStem");
         }
         let mut sky_only = |camera: &Camera| {
             invocation += 1;
@@ -1015,9 +1012,40 @@ fn scene_render_failure_keeps_native_texture_reason_after_target_destruction() {
         let mut graphics = Graphics::new(&scene, prepare_materials(&scene).unwrap(), &lighting.environment, &target.resources).unwrap();
         let (center, radius) = scene.bounds();
         let camera = Camera::new(center, radius, SIZE);
-        target.render(&scene, &mut graphics, &camera, 0., &lighting, 1).unwrap_err()
+        target.render(&mut graphics, &camera, 0., &lighting, 1).unwrap_err()
     };
     assert_eq!(error.status, RENDER_E_BACKEND);
     let displayed = format!("DamagedHelmet: {error}");
     assert!(displayed.contains("texture 32770x2 exceeds native dimension limit"), "{displayed}");
+}
+
+/// Upload bytes have the documented stride and little-endian joint/matrix offsets.
+#[test]
+fn explicit_gpu_encoding() {
+    let scene = emissive_scene(None, None);
+    let mut bytes = Vec::new();
+    scene::encode_vertex(&scene.primitives[0].vertices[0], &mut bytes);
+    assert_eq!(bytes.len(), VERTEX_STRIDE as usize);
+    assert_eq!(&bytes[48..52], &1_f32.to_le_bytes());
+    matrix_bytes(&mut bytes, rs_math3d::translate(rs_math3d::Vec3f::new(2., 3., 4.)));
+    assert_eq!(&bytes[112..116], &2_f32.to_le_bytes());
+}
+
+/// Matrix packing preserves all sixteen column-major scalar bit patterns and appends to owned bytes.
+#[test]
+fn column_major_packing_preserves_exact_scalar_bits() {
+    let bits = [
+        0x80000000, 0x7fc12345, 0x3f800000, 0xbf800000, 0x40000000, 0x40400000, 0x40800000, 0x40a00000, 0x40c00000, 0x40e00000, 0x41000000, 0x41100000,
+        0x41200000, 0x41300000, 0x41400000, 0x41500000,
+    ];
+    let columns = std::array::from_fn(|column| std::array::from_fn(|row| f32::from_bits(bits[column * 4 + row])));
+    let mut bytes = vec![0x5a; 3];
+    matrix_bytes(
+        &mut bytes,
+        rs_math3d::Mat4f {
+            col: columns.map(rs_math3d::Vec4f::from_array),
+        },
+    );
+    assert_eq!(&bytes[..3], &[0x5a; 3]);
+    assert_eq!(&bytes[3..], bits.into_iter().flat_map(u32::to_le_bytes).collect::<Vec<_>>());
 }

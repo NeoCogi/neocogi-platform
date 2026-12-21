@@ -1,7 +1,7 @@
 //! Material packing belongs to the example, preserving the renderer's four sampled-slot limit.
 //! Four full-resolution tiles share one atlas; AO occupies the unused metallic/roughness red
 //! channel. Shader-side bilinear sampling repeats within each tile, preventing cross-tile bleed.
-use super::scene::{Image, Material};
+use super::scene::{Image, ImageSlot, Material};
 
 /// Four explicit material rectangles follow the four existing material parameter vec4 values.
 pub const UNIFORM_BYTES: u32 = 128;
@@ -36,9 +36,9 @@ impl MaterialAtlas {
     /// Missing emissive images use white so the shader can apply the authored factor unchanged.
     /// Factors remain separate uniforms; invalid references, extents and atlas sizes reject before upload.
     pub fn prepare(material: &Material, images: &[Image]) -> Result<Self, String> {
-        let lookup = |index: Option<usize>| match index {
-            Some(index) => images.get(index).map(Some).ok_or("material image index is out of range"),
-            None => Ok(None),
+        let lookup = |index: ImageSlot| match index {
+            ImageSlot::Image(index) => images.get(index as usize).map(Some).ok_or("material image index is out of range"),
+            ImageSlot::Empty => Ok(None),
         };
         let maps = material.images.map(lookup);
         let [base, mr, normal, emissive] = maps;
@@ -147,8 +147,8 @@ mod tests {
             emissive: [0.; 3],
             metal_rough: [1.; 2],
             normal_scale: 1.,
-            images: [None; 4],
-            occlusion: None,
+            images: [ImageSlot::Empty; 4],
+            occlusion: ImageSlot::Empty,
             occlusion_strength: 1.,
         }
     }
@@ -171,8 +171,8 @@ mod tests {
             image([0, 0, 0, 255]),
         ];
         let mut material = material();
-        material.images = [Some(0), Some(1), Some(2), Some(3)];
-        material.occlusion = Some(4);
+        material.images = [ImageSlot::Image(0), ImageSlot::Image(1), ImageSlot::Image(2), ImageSlot::Image(3)];
+        material.occlusion = ImageSlot::Image(4);
         material.occlusion_strength = 0.5;
         let atlas = MaterialAtlas::prepare(&material, &images).unwrap();
         assert_eq!((atlas.width, atlas.height), (2, 2));
@@ -189,9 +189,9 @@ mod tests {
             MaterialAtlas::prepare(&material, &[]).unwrap().pixels,
             [255, 255, 255, 255, 255, 255, 255, 255, 128, 128, 255, 255, 255, 255, 255, 255]
         );
-        material.images[0] = Some(1);
+        material.images[0] = ImageSlot::Image(1);
         assert!(MaterialAtlas::prepare(&material, &[]).is_err());
-        material.images[0] = Some(0);
+        material.images[0] = ImageSlot::Image(0);
         let broken = Image { width: 2, height: 2, pixels: vec![0; 4] };
         assert!(MaterialAtlas::prepare(&material, &[broken]).is_err());
     }
@@ -207,10 +207,10 @@ mod tests {
             },
         ];
         let mut material = material();
-        material.occlusion = Some(1);
+        material.occlusion = ImageSlot::Image(1);
         let atlas = MaterialAtlas::prepare(&material, &images).unwrap();
         assert_eq!(atlas.tiles[1].width, 2);
-        material.images[1] = Some(0);
+        material.images[1] = ImageSlot::Image(0);
         let atlas = MaterialAtlas::prepare(&material, &images).unwrap();
         let tile = atlas.tiles[1];
         assert_eq!(atlas.pixels[((tile.y * atlas.width + tile.x) * 4) as usize], 128);

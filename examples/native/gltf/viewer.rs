@@ -1,4 +1,4 @@
-//! Native glTF viewer using public platform/graphics COM contracts exclusively.
+//! Native viewer using the example scene contract and public Platform graphics interfaces.
 //! The application owns its resource group and every GPU resource until the loop ends.
 
 #[path = "camera.rs"]
@@ -61,6 +61,10 @@ impl IInputSink for InputSink {
 
 /// Exclusive GPU owners for a primitive; geometry remains immutable during animation.
 struct Mesh {
+    /// Matches this mesh to its immutable material and sampled transform count.
+    material: usize,
+    /// Zero denotes a rigid instance with one world matrix.
+    joints: usize,
     /// Packed 64-byte mesh-local vertex stream.
     vertices: ComBox<IGpuBufferAbi>,
     /// Explicit little-endian U32 triangle list.
@@ -92,6 +96,8 @@ struct Lighting {
 
 /// Immutable texture and region metadata for one imported material.
 struct GpuMaterial {
+    /// Scene factors retained independently of the decoded source images.
+    description: scene::Material,
     /// Exclusive owner of its four full-resolution map tiles (including packed AO).
     texture: ComBox<IGpuBufferAbi>,
     /// Explicit pixel rectangles, copied with each primitive's material parameters.
@@ -100,6 +106,8 @@ struct GpuMaterial {
 
 /// Rendering state separate from imported scene semantics and camera interaction.
 struct Graphics {
+    /// Animation is the only plugin state retained after GPU upload.
+    pose: scene::Sampler,
     /// Ordinary winding for rigid and skinned geometry.
     mesh_ccw: ComBox<IGpuPipelineAbi>,
     /// Reverses the front-face definition for a mirrored rigid draw.
@@ -215,17 +223,20 @@ impl Graphics {
         let mut meshes = Vec::new();
         for primitive in &scene.primitives {
             let mut vertices = Vec::with_capacity(primitive.vertices.len() * VERTEX_STRIDE as usize);
-            primitive.vertices.iter().for_each(|v| v.encode(&mut vertices));
+            primitive.vertices.iter().for_each(|v| scene::encode_vertex(v, &mut vertices));
             let indices: Vec<_> = primitive.indices.iter().flat_map(|i| i.to_le_bytes()).collect();
             meshes.push(Mesh {
+                material: primitive.material,
+                joints: primitive.joints,
                 vertices: buffer(resources, GpuBufferRole::Vertex, vertices)?,
                 indices: buffer(resources, GpuBufferRole::Index, indices)?,
                 count: primitive.indices.len().try_into().map_err(|_| neocogi_com_sdk::NC_E_OUT_OF_RANGE)?,
             });
         }
         let mut gpu_materials = Vec::with_capacity(materials.len());
-        for atlas in materials {
+        for (atlas, &description) in materials.into_iter().zip(&scene.materials) {
             gpu_materials.push(GpuMaterial {
+                description,
                 texture: texture(
                     resources,
                     Size {
@@ -282,6 +293,7 @@ impl Graphics {
             .map(|_| uniform(u64::from(material::UNIFORM_BYTES)))
             .collect::<Result<_, _>>()?;
         Ok(Self {
+            pose: scene.sampler()?,
             camera: uniform(64)?,
             sky: uniform(64)?,
             lighting: uniform(u64::from(environment::UNIFORM_BYTES))?,
@@ -300,13 +312,13 @@ impl Graphics {
     }
 
     /// Copies this frame's camera/material/palette uniforms and records indexed depth-tested draws.
-    fn record(&mut self, scene: &Scene, camera: &FrameCamera, seconds: f32, lighting: &Lighting, view: &mut ComBox<IRenderViewAbi>) -> Result<(), NcStatus> {
+    fn record(&mut self, camera: &FrameCamera, seconds: f32, lighting: &Lighting, view: &mut ComBox<IRenderViewAbi>) -> Result<(), NcStatus> {
         if lighting.background == Background::Environment {
             self.record_sky(camera, lighting, view)?;
         } else {
             self.lighting.upload(0, &lighting.environment.uniforms(lighting.exposure, lighting.intensity))?;
         }
-        let pose = scene.pose(seconds);
+        self.pose.sample(seconds)?;
         self.bind_environment(lighting, view)?;
         let mut frame = Vec::with_capacity(64);
         matrix_bytes(&mut frame, camera.view_projection());
@@ -314,10 +326,11 @@ impl Graphics {
         view.bind_uniform_buffer(GpuShaderStage::Vertex, 0, self.camera.as_gpu_buffer(), 0, 64)
             .into_result()?;
         let eye = camera.eye();
-        for (index, (primitive, mesh)) in scene.primitives.iter().zip(&self.meshes).enumerate() {
-            let palette = scene.palette(primitive, &pose);
-            let mirrored = primitive.skin.is_none() && mirrored_basis(&palette[0]);
-            let material = &scene.materials[primitive.material];
+        for (index, mesh) in self.meshes.iter().enumerate() {
+            let mut palette = self.pose.palette(index, mesh.joints)?.peekable();
+            let mirrored = mesh.joints == 0 && palette.peek().is_some_and(mirrored_basis);
+            let gpu_material = &self.materials[mesh.material];
+            let material = &gpu_material.description;
             let pipeline = match (mirrored, material.double_sided) {
                 (false, false) => &self.mesh_ccw,
                 (true, false) => &self.mesh_cw,
@@ -326,8 +339,8 @@ impl Graphics {
             };
             view.bind_pipeline(pipeline.as_com_ref()).into_result()?;
             let mut skin = Vec::with_capacity(MAX_JOINTS * 64);
-            for index in 0..MAX_JOINTS {
-                matrix_bytes(&mut skin, palette.get(index).copied().unwrap_or_else(rs_math3d::Mat4f::identity));
+            for _ in 0..MAX_JOINTS {
+                matrix_bytes(&mut skin, palette.next().unwrap_or_else(rs_math3d::Mat4f::identity));
             }
             self.skins[index].upload(0, &skin)?;
             view.bind_uniform_buffer(GpuShaderStage::Vertex, 1, self.skins[index].as_gpu_buffer(), 0, skin.len() as u64)
@@ -340,12 +353,15 @@ impl Graphics {
                 [
                     material.metal_rough[0],
                     material.metal_rough[1],
-                    if material.images[2].is_some() { material.normal_scale } else { 0. },
+                    if matches!(material.images[2], scene::ImageSlot::Image(_)) {
+                        material.normal_scale
+                    } else {
+                        0.
+                    },
                     if material.double_sided { 1.0 } else { 0.0 },
                 ],
             );
             floats(&mut parameters, eye.into_iter().chain([0.]));
-            let gpu_material = &self.materials[primitive.material];
             for tile in gpu_material.tiles {
                 floats(&mut parameters, [tile.x as f32, tile.y as f32, tile.width as f32, tile.height as f32]);
             }
@@ -461,11 +477,9 @@ impl Target {
     }
 
     /// Validates one camera snapshot before the host, recorder or GPU receives any work.
-    fn render(&self, scene: &Scene, graphics: &mut Graphics, camera: &Camera, seconds: f32, lighting: &Lighting, invocation: u64) -> Result<(), RenderError> {
+    fn render(&self, graphics: &mut Graphics, camera: &Camera, seconds: f32, lighting: &Lighting, invocation: u64) -> Result<(), RenderError> {
         let camera = camera.frame()?;
-        self.submit(camera.drawable_size(), invocation, |view| {
-            graphics.record(scene, &camera, seconds, lighting, view)
-        })
+        self.submit(camera.drawable_size(), invocation, |view| graphics.record(&camera, seconds, lighting, view))
     }
 
     /// Owns the complete recording/sealing boundary for either a scene or a sky-only probe.
@@ -595,6 +609,8 @@ pub fn run(model: &str) -> scene::Result<()> {
         let window = &target.window;
         let mut graphics = Graphics::new(&scene, materials, &lighting.environment, &target.resources)?;
         let (center, radius) = scene.bounds();
+        // Rendering retains only GPU resources, material factors and a live pose.
+        drop(scene);
         let mut camera = Camera::new(center, radius, window.size().into_result()?);
         let events = Rc::new(RefCell::new(Vec::new()));
         let sink: ComArc<IInputSinkAbi> = ComArc::try_new(InputSink { events: events.clone() })?;
@@ -645,7 +661,7 @@ pub fn run(model: &str) -> scene::Result<()> {
             let size = window.size().into_result()?;
             camera.resize(size);
             if size.width > 0 && size.height > 0 {
-                match target.render(&scene, &mut graphics, &camera, options.time.unwrap_or(seconds), &lighting, rendered + 1) {
+                match target.render(&mut graphics, &camera, options.time.unwrap_or(seconds), &lighting, rendered + 1) {
                     Ok(()) => rendered += 1,
                     Err(error) if error.status == RENDER_E_WINDOW_RETRY => {}
                     Err(error) => return Err(error),

@@ -8,13 +8,15 @@ The application build script stages that normal library from the same Cargo
 profile's output directory. The private loader declares `nc-serialization`
 as a target artifact dependency with `artifact = "cdylib"`. Cargo builds the
 plugin with the application's profile and supplies only the file to the loader.
-The viewer links neither implementation as a Rust library.
-No build script invokes Cargo. On Linux the two files are `libnc_platform.so`
-and `libnc_serialization.so`. Both use the target's prefix and extension.
+On Linux these libraries are `libnc_platform.so` and `libnc_serialization.so`.
+The examples also declare the private `neocogi-gltf-dylib` as a target cdylib
+artifact (`libnc_gltf.so` on Linux) in both Platform modes. All three use the
+target's prefix and extension. No build script invokes Cargo.
 
 Build dynamic applications with only `dynamic`. Static implementations select
 their backend with Cargo features. At startup the executable initializes its
-linked COM host and checks that both deployed files are readable. The host
+linked COM host. Dynamic assembly checks serialization and Platform for
+readability before loading either library. The host
 loads serialization first and then Platform through `nc_get_plugin_descriptor`,
 checking the `NCBA` marker and ABI version 4. The loader validates the
 `nc.serialization` identity and typed factory for NCB and JSON. It reads
@@ -22,6 +24,12 @@ the backend from the Platform descriptor. Optional `--backend NAME` verifies
 that choice before native initialization or asset work. Neither library has
 a fallback. The compiler lives in Platform and emits the selected backend's
 required format.
+
+After Platform acquisition, each glTF viewer checks the executable-relative
+scene library, loads it through the same host, checks the `neocogi.examples.gltf`
+identity and acquires `ISceneLoader`. The plugin is required even with a static
+Platform. The viewer links only the private scene contract for this exchange.
+Triangle needs no scene library at runtime. See [scene ownership](../../examples/native/gltf/README.md#scene-ownership-and-rendering).
 
 Resource staging and output policy live in `neocogi_platform_contracts::build::layout`,
 available through the contracts crate's `build-support` feature on a build dependency.
@@ -37,17 +45,17 @@ the target artifact path to rustc while compiling the loader. The private
 code or paths into the executable. Published Platform packages remain independent
 of this staging helper.
 
-Keep the serializer in target dependencies. Cargo's build dependencies use host
-settings, including `opt-level = 0` by default even under `min-size`. The target
-artifact inherits `opt-level = "z"` and uses the same rebuilt standard library
-and panic strategy as the viewer.
+Keep the serializer and scene plugin in target dependencies. Cargo's build
+dependencies use host settings, including `opt-level = 0` by default even under
+`min-size`. Both target artifacts inherit `opt-level = "z"` and use the same
+rebuilt standard library and panic strategy as the viewer.
 
 ## Cross-builds
 
 With `TARGET` set to the target triple, use matching profiles on both commands.
-Cargo links the target serialization plugin automatically. The target linker
-and native libraries must be available even when checking a dynamic example
-with `cargo check`, because the artifact is a complete shared library.
+Cargo links the scene plugin automatically and includes serialization for
+`dynamic`. Even `cargo check` of the native examples package needs the target
+linker and native libraries to produce the requested shared libraries.
 
 ~~~sh
 cargo build --locked -p neocogi-platform-dylib --no-default-features --features glow --target "$TARGET"
@@ -126,9 +134,10 @@ package qualification exercises a real consumer build script on stable Rust.
 
 ## Missing development artifacts
 
-Dynamic examples require both executable-relative plugin libraries to be regular
-files that can be opened for reading. Failed admission returns an owned `RenderError`
-with `NC_E_LOAD_FAILED`, the selected path and a backend/profile preparation command.
+Each required plugin must be a readable regular file. Failed admission returns
+an owned `RenderError` with `NC_E_LOAD_FAILED` and the selected path. For a
+missing scene library, rebuild the native examples and redeploy `lib/`. For
+Platform and serialization, the diagnostic includes a preparation command.
 Unknown backend names reject before loading, and a mismatched requested backend
 reports the actual descriptor and required rebuild.
 The build-script hint records only a known Cargo profile name, without embedding

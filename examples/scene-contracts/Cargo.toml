@@ -1,0 +1,14 @@
+[package]
+name = "neocogi-scene-contracts"
+version.workspace = true
+publish = false
+edition.workspace = true
+license.workspace = true
+repository.workspace = true
+description = "Private format-neutral scene contracts for the native examples"
+
+[dependencies]
+neocogi-com-sdk = { workspace = true, features = ["std", "macros", "runtime"] }
+
+[build-dependencies]
+neocogi-idl.workspace = true

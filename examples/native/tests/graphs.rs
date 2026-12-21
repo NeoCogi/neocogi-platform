@@ -2,9 +2,9 @@
 #![cfg(not(target_arch = "wasm32"))]
 use std::{collections::HashSet, fs, path::Path, process::Command};
 
-/// Platform is a normal cdylib target. Serialization is a target artifact with no rlib dependency.
+/// Platform is a normal cdylib. Serialization and glTF use artifact-only dependencies.
 #[test]
-fn cargo_declares_both_providers_as_shared_libraries() {
+fn cargo_declares_native_providers_as_shared_libraries() {
     let output = Command::new(env!("CARGO"))
         .current_dir(env!("CARGO_MANIFEST_DIR"))
         .args(["metadata", "--no-deps", "--offline", "--locked", "--format-version=1"])
@@ -20,22 +20,27 @@ fn cargo_declares_both_providers_as_shared_libraries() {
     assert_eq!(targets[0]["kind"], serde_json::json!(["cdylib"]));
     assert_eq!(targets[0]["crate_types"], serde_json::json!(["cdylib"]));
 
-    let loader = packages.iter().find(|package| package["name"] == "neocogi-example-plugins").unwrap();
-    let serializer = loader["dependencies"]
-        .as_array()
-        .unwrap()
-        .iter()
-        .find(|dep| dep["name"] == "nc-serialization")
-        .unwrap();
-    assert!(serializer["kind"].is_null(), "serialization must use the target profile");
-    assert_eq!(serializer["artifact"]["kinds"], serde_json::json!(["cdylib"]));
-    assert_eq!(serializer["artifact"]["lib"], false, "no Rust link edge into the viewer");
+    for (package, provider) in [
+        ("neocogi-example-plugins", "nc-serialization"),
+        ("neocogi-platform-examples", "neocogi-gltf-dylib"),
+    ] {
+        let consumer = packages.iter().find(|p| p["name"] == package).unwrap();
+        let artifact = consumer["dependencies"].as_array().unwrap().iter().find(|dep| dep["name"] == provider).unwrap();
+        assert!(artifact["kind"].is_null(), "{provider} must use the target profile");
+        assert_eq!(artifact["artifact"]["kinds"], serde_json::json!(["cdylib"]));
+        assert_eq!(artifact["artifact"]["lib"], false, "no Rust link edge into the viewer");
+    }
+    for name in ["neocogi-example-stage", "neocogi-scene-contracts", "neocogi-gltf", "neocogi-gltf-dylib"] {
+        let package = packages.iter().find(|p| p["name"] == name).unwrap();
+        assert_eq!(package["publish"], serde_json::json!([]), "{name} must remain private");
+        assert!(Path::new(package["manifest_path"].as_str().unwrap()).starts_with(Path::new(metadata["workspace_root"].as_str().unwrap()).join("examples")));
+    }
 }
 
 /// Cargo's build dependencies default to opt-level 0 and unwinding even in min-size.
-/// Inspect the planned compiler settings for the final plugin and its codec implementation.
+/// Inspect the planned compiler settings for both artifacts and their implementations.
 #[test]
-fn serialization_uses_the_viewers_min_size_profile() {
+fn example_plugins_use_the_viewers_min_size_profile() {
     let output = Command::new(env!("CARGO"))
         .current_dir(env!("CARGO_MANIFEST_DIR"))
         .args([
@@ -59,18 +64,18 @@ fn serialization_uses_the_viewers_min_size_profile() {
     let units = graph["units"].as_array().unwrap();
     let viewer = &units[graph["roots"][0].as_u64().unwrap() as usize];
     assert_eq!(viewer["profile"]["opt_level"], "z");
-    for name in ["nc_serialization", "neocogi_com_serialization"] {
+    for name in ["nc_serialization", "neocogi_com_serialization", "nc_gltf", "neocogi_gltf", "gltf"] {
         let mut matches = units.iter().filter(|unit| unit["target"]["name"] == name);
-        let plugin = matches.next().expect("serialization unit");
+        let plugin = matches.next().expect("target plugin unit");
         assert!(matches.next().is_none(), "unexpected second {name} build");
         assert_eq!(plugin["platform"], viewer["platform"], "{name}");
         assert_eq!(plugin["profile"], viewer["profile"], "{name}");
     }
 }
 
-/// Neither Platform provider embeds the application host or the separate codecs.
+/// The Platform and scene providers share the application's host and codec plugins.
 #[test]
-fn platform_providers_do_not_link_the_com_host_or_codecs() {
+fn platform_and_scene_providers_do_not_link_the_com_host_or_codecs() {
     let output = Command::new(env!("CARGO"))
         .current_dir(env!("CARGO_MANIFEST_DIR"))
         .args([
@@ -81,6 +86,8 @@ fn platform_providers_do_not_link_the_com_host_or_codecs() {
             "neocogi-platform",
             "-p",
             "neocogi-platform-dylib",
+            "-p",
+            "neocogi-gltf-dylib",
             "--all-features",
             "--target",
             "all",
@@ -118,10 +125,13 @@ fn graph(features: &[&str], edges: &str) -> HashSet<String> {
     command
         .current_dir(directory.path())
         .args(["tree", "-Zbindeps", "--offline", "--edges", edges, "--prefix", "none", "--format", "{p}"]);
-    if edges == "normal" && features.contains(&"dynamic") {
-        // Cargo tree includes artifact edges. Exclude only the verified cdylib
-        // subtree so an independent Rust dependency on the codecs still fails.
-        command.args(["--prune", "nc-serialization"]);
+    if edges == "normal" {
+        // Cargo tree includes artifact edges. Exclude only verified cdylibs
+        // so an independent Rust dependency on an implementation still fails.
+        command.args(["--prune", "neocogi-gltf-dylib"]);
+        if features.contains(&"dynamic") {
+            command.args(["--prune", "nc-serialization"]);
+        }
     }
     let output = command.output().unwrap();
     assert!(output.status.success(), "{}", String::from_utf8_lossy(&output.stderr));
@@ -159,6 +169,20 @@ fn static_and_dynamic_graphs_keep_provider_implementation_ownership_distinct() {
         assert_eq!(linked.contains("naga"), backend == "wgpu");
         assert!(linked.contains("sdl2"));
         assert!(!linked.contains("neocogi-example-plugins"));
+    }
+}
+
+/// The example importer and its parser dependencies belong only to the plugin.
+#[test]
+fn scene_loading_is_dynamic_even_with_a_static_platform() {
+    for features in [&["dynamic"][..], &["static", "glow"][..]] {
+        let linked = graph(features, "normal");
+        assert!(linked.contains("neocogi-scene-contracts"));
+        for implementation in ["neocogi-gltf", "gltf", "gltf-json", "gltf-derive"] {
+            assert!(!linked.contains(implementation), "viewer links {implementation}");
+        }
+        let full = graph(features, "normal,build");
+        assert!(full.contains("neocogi-gltf-dylib") && full.contains("gltf"));
     }
 }
 

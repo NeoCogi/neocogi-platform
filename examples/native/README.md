@@ -3,7 +3,9 @@
 The native applications are triangle, gltf_damaged_helmet and gltf_brainstem.
 They share an example-owned typed platform bootstrap and the same graphics COM
 render loop in both assembly modes. Native platform-root/session behavior is
-unchanged; each application acquires and retains one root.
+unchanged. Each application acquires and retains one Platform root. The two viewers
+load the `neocogi.examples.gltf` COM plugin in both assembly modes. Triangle
+shares the Cargo package and stages that artifact but never loads it.
 
 All examples use S-expressions by default. Opt into `shader-python` to select the
 SDK's [Python-like Triangle shader](../../crates/platform/examples/triangle.pysh);
@@ -52,11 +54,11 @@ cargo run --profile min-size -p neocogi-platform-examples --bin gltf_brainstem -
 ~~~
 
 Both commands must use the same profile and target. The first builds
-`nc_platform`. The second builds the published `nc-serialization` cdylib for
-the application target and stages both plugins under `lib/` beside the viewer.
+`nc_platform`. The second builds the published `nc-serialization` and private
+`nc_gltf` cdylibs and stages all three plugins under `lib/` beside the viewer.
 The `min-size` profile applies `opt-level = "z"`, fat LTO and immediate abort
-to the viewer and the serializer. Cross-builds require the target linker
-for the cdylib, even during `cargo check`. See
+to the viewer and its plugin artifacts. Cross-builds require the target linker
+for these cdylibs, even during `cargo check`. See
 [cross-build staging](../../docs/contracts/NATIVE_LAYOUT.md#cross-builds).
 
 Optional `-- --backend vulkan` verifies the Platform descriptor. To change
@@ -68,8 +70,8 @@ validates the exact Triangle, mesh and skybox sources for all three shader outpu
 then measures the three min-size applications. See [the tools guide](../../scripts/README.md)
 for reference comparisons, Linux perf counters and Intel instruction/spill gates.
 
-Startup checks both libraries and returns an owned error with
-the matching preparation command when a file is missing. This check runs before
+Startup checks each required library and reports its path and preparation
+instructions when a file is missing. These checks run before
 model import and HDR lighting preparation. It never starts Cargo from a build script
 or application. Existing library validation still follows the SDK loader policy.
 
@@ -92,8 +94,10 @@ QueryInterface; the renderer owns its built-in fixed-format compiler.
 Dynamic assembly loads the `nc.serialization` plugin, checks its typed
 `ISerializationPluginAbi` factory and then acquires the selected Platform root.
 The serializer provides both NCB and JSON. Only the final shared libraries export
-discovery. `cargo tree` includes the serialization artifact and its dependencies.
-The viewer links neither implementation into the executable.
+discovery. `cargo tree` includes artifact dependencies even when they provide
+only a shared library. The viewers link the [scene contracts](../scene-contracts/)
+and acquire `ISceneLoader` from `nc_gltf` for parsing and animation.
+The glTF importer and codecs stay in their respective libraries.
 
 Both modes link `neocogi-com-host` as an `rlib`. The executable initializes
 one runtime and supplies its service tables to the plugins. Both sides use
@@ -112,11 +116,11 @@ To relocate a deployment, copy the executable, `lib/` and `assets/gltf/` from
 the same Cargo profile into a fresh application directory. Both directories
 are resolved relative to the executable, independently of the current directory.
 
-| Target | Serialization in `lib/` | Platform in `lib/` |
-| --- | --- | --- |
-| Linux | `libnc_serialization.so` | `libnc_platform.so` |
-| macOS | `libnc_serialization.dylib` | `libnc_platform.dylib` |
-| Windows | `nc_serialization.dll` | `nc_platform.dll` |
+| Target | Dynamic serialization | Dynamic Platform | Both glTF viewer modes |
+| --- | --- | --- | --- |
+| Linux | `libnc_serialization.so` | `libnc_platform.so` | `libnc_gltf.so` |
+| macOS | `libnc_serialization.dylib` | `libnc_platform.dylib` | `libnc_gltf.dylib` |
+| Windows | `nc_serialization.dll` | `nc_platform.dll` | `nc_gltf.dll` |
 
 The explicit asset download remains separate from compilation. When all pinned
 models/HDR are present, build stages their files and checked-in license notices

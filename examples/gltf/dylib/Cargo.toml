@@ -1,0 +1,16 @@
+[package]
+name = "neocogi-gltf-dylib"
+version.workspace = true
+publish = false
+edition.workspace = true
+license.workspace = true
+repository.workspace = true
+description = "Private native glTF plugin for the example scene viewer"
+
+[lib]
+name = "nc_gltf"
+crate-type = ["cdylib"]
+
+[dependencies]
+neocogi-gltf = { path = "../implementation" }
+neocogi-com.workspace = true

@@ -8,7 +8,7 @@ contains three publishable packages.
 2. `neocogi-platform`: renderer SDK with optional backends, owned compiler and hosting.
 3. `neocogi-platform-dylib`: final platform libraries including renderer-owned compilation.
 
-The five example/test/tool packages remain `publish = false`. This supersedes
+All example, test and tool packages remain `publish = false`. This supersedes
 the eleven-package release layout. Schema/build helpers and staging belong to the contracts archive; implementation
 modules belong to the SDK archive. There are no private path
 or Git dependencies hidden behind a facade. All internal registry requirements
@@ -113,7 +113,10 @@ dynamic assembly. The shim's Cargo features choose its backend; optional runtime
 --backend verifies that choice. Qualify automatic descriptor identification and
 mismatched requests before asset/HDR work. Copy the executable with its `lib` and optional assets
 folders. Verify the linked host loads both `nc_serialization` and the selected
-`nc_platform`, then exercise the NCB and JSON round trips. The renderer owns
+`nc_platform`, then exercise the NCB and JSON round trips. Both glTF viewers
+also require `nc_gltf` in `lib/`, even with a linked Platform. Exercise both
+models after relocation. The scene contracts, importer and glTF cdylib are
+private examples excluded from publication. The renderer owns
 compilation and has no external compiler plugin dependency. See [native staging](../contracts/NATIVE_LAYOUT.md).
 
 Run relevant native/browser acceptance and review the actual archives before

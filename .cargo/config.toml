@@ -1,5 +1,5 @@
 [unstable]
-# The unpublished native loader stages the target's serialization cdylib.
+# Native examples stage the target's serialization and scene cdylibs.
 bindeps = true
 # Cargo cannot enable build-std conditionally by profile. Rebuild target std in
 # this nightly development workspace so plain --profile min-size is complete;

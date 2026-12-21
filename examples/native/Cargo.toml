@@ -25,11 +25,16 @@ neocogi-com-host.workspace = true
 provider = { package = "neocogi-platform", path = "../../crates/platform", default-features = false, optional = true }
 neocogi-example-plugins = { path = "plugins", default-features = false, optional = true }
 rs-math3d.workspace = true
-gltf = { version = "1.4.1", default-features = false, features = ["import", "utils", "names"] }
+neocogi-scene-contracts.workspace = true
+neocogi-example-stage = { path = "plugins/stage" }
+# The viewer consumes only a target cdylib. The importer has no Rust link edge.
+neocogi-gltf-dylib = { path = "../gltf/dylib", artifact = "cdylib" }
 image = { version = "0.25.10", default-features = false, features = ["hdr"] }
 sha2 = "0.10"
 
 [dev-dependencies]
+# Synthetic viewer tests author PNG fixtures, while production reads only HDR.
+image = { version = "0.25.10", default-features = false, features = ["png"] }
 tempfile.workspace = true
 serde_json = "1"
 

@@ -12,11 +12,17 @@ render streams lend sealed blocks and typed buffers lend the original driver
 resource. Uploads require exclusive access. Browser clipboard requests retain
 the shared completion only for asynchronous delivery.
 
-Native dynamic examples link the COM host as an `rlib` and load two plugins
+Native dynamic examples link the COM host as an `rlib` and load plugins
 from the executable's `lib/` directory. Ship `nc_serialization` for NCB and
 JSON alongside `nc_platform` for rendering, shader compilation and audio.
 Cargo now builds the serializer for the viewer's target and profile, including
 the full `min-size` optimizations. Cross-builds no longer need a COM checkout.
+
+Both native viewers now load `nc_gltf` from `lib/` even with a static Platform.
+The private scene contracts, importer and shared library live under `examples/`.
+The plugin owns parsing and animation. An independent pose keeps the rig alive
+after the viewer releases its scene and upload data. Cargo stages the scene
+library automatically. Cross-checking native examples requires a target linker.
 
 SDL playback and capture now close the device before releasing the last
 audio subsystem guard. This also applies when an untaken request is cancelled

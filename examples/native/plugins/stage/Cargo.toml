@@ -5,7 +5,7 @@ publish = false
 edition.workspace = true
 license.workspace = true
 repository.workspace = true
-description = "Stage Cargo's target serialization artifact for the native example loader"
+description = "Stage Cargo's target shared libraries for the native example loader"
 
 [lib]
 proc-macro = true

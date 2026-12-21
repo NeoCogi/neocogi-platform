@@ -1,0 +1,149 @@
+/// CPU vertex with four normalized influences. Rigid meshes use only matrix zero.
+struct Vertex {
+    /// Position in mesh coordinates.
+    position: [f32; 3],
+    /// Surface normal in mesh coordinates.
+    normal: [f32; 3],
+    /// Primary texture coordinates with a top-left origin.
+    uv: [f32; 2],
+    /// Indices into the primitive's own palette.
+    joints: [u32; 4],
+    /// Finite nonnegative weights summing to one.
+    weights: [f32; 4],
+}
+
+/// A material references a scene image or uses the semantic default.
+enum ImageSlot {
+    /// The material has no authored map for this channel.
+    Empty,
+    /// Zero-based index in the scene's shared image table.
+    Image(u32),
+}
+
+/// Linear factors for one opaque metallic/roughness material.
+struct Material {
+    /// Keep both front and back faces.
+    double_sided: bool,
+    /// Linear base color and alpha.
+    base: [f32; 4],
+    /// Linear emissive multiplier.
+    emissive: [f32; 3],
+    /// Metallic and roughness multipliers, respectively.
+    metal_rough: [f32; 2],
+    /// Multiplier for the normal map's XY components.
+    normal_scale: f32,
+    /// Base color, metallic/roughness, normal and emissive maps, in order.
+    images: [ImageSlot; 4],
+    /// Red channel of the optional ambient occlusion map.
+    occlusion: ImageSlot,
+    /// Occlusion blend weight in the closed unit interval.
+    occlusion_strength: f32,
+}
+
+/// Dimensions of an uncompressed, tightly packed RGBA8 image.
+struct ImageSize {
+    /// Positive width in pixels.
+    width: u32,
+    /// Positive height in pixels.
+    height: u32,
+}
+
+/// One indexed triangle-list instance.
+struct MeshInfo {
+    /// Number of Vertex elements.
+    vertices: u32,
+    /// Number of zero-based u32 indices, a positive multiple of three.
+    indices: u32,
+    /// Index of the material, including a default when required.
+    material: u32,
+    /// Zero for a rigid instance with a single world matrix, otherwise 1..=64.
+    joints: u32,
+}
+
+/// Immutable inventory and world-space camera fit at time zero.
+struct SceneInfo {
+    /// Number of indexed triangle mesh instances.
+    meshes: u32,
+    /// Number of materials including defaults.
+    materials: u32,
+    /// Number of image objects shared across all materials.
+    images: u32,
+    /// World-space center of the initial bounding sphere.
+    center: [f32; 3],
+    /// Initial sphere radius, possibly infinite for an unrepresentable camera fit.
+    radius: f32,
+}
+
+/// Column-major world transform acting on column vectors.
+struct Matrix {
+    /// Four consecutive columns of four components each.
+    columns: [[f32; 4]; 4],
+}
+
+/// Immutable geometry. Output offsets and lengths count elements, never bytes.
+interface IMesh {
+    /// Describes both bulk streams and their material and pose references.
+    fn info(&self) -> ComResult<MeshInfo, Status>;
+    /// Copy the exact requested range of vertices.
+    fn vertices(&self, output: &mut [Vertex]) -> ComResult<(), Status>;
+    /// Copy the exact requested range of triangle indices.
+    fn indices(&self, output: &mut [u32]) -> ComResult<(), Status>;
+}
+
+/// A scene-owned immutable material.
+interface IMaterial {
+    /// Copy the complete set of factors and image references.
+    fn description(&self) -> ComResult<Material, Status>;
+}
+
+/// A scene-owned decoded image.
+interface IImage {
+    /// Retrieve the positive pixel dimensions.
+    fn size(&self) -> ComResult<ImageSize, Status>;
+    /// Copy the requested byte range, row zero first.
+    fn pixels(&self, output: &mut [u8]) -> ComResult<(), Status>;
+}
+
+/// Exclusive sampler retaining its immutable animation independently of the scene.
+interface IScenePose {
+    /// Replace the complete pose at a looping time in seconds. Nonfinite time selects zero.
+    fn sample(&mut self, seconds: f32) -> ComResult<(), Status>;
+    /// Copy a range of mesh-local joint palette entries or the single rigid world matrix.
+    fn palette(&self, mesh: u32, output: &mut [Matrix]) -> ComResult<(), Status>;
+}
+
+/// The default animation or a static rest pose.
+interface IAnimation {
+    /// Loop period in seconds, zero for static scenes.
+    fn duration(&self) -> ComResult<f32, Status>;
+    /// Create an independent sampler initially positioned at zero seconds.
+    fn create_pose(&self) -> ComResult<ComBox<IScenePose>, Status>;
+}
+
+/// Shared immutable scene. Indexed children are borrowed for the scene borrow.
+interface IScene {
+    /// Read camera bounds and table sizes before allocating.
+    fn info(&self) -> ComResult<SceneInfo, Status>;
+    /// Lend one immutable triangle-list instance.
+    fn mesh(&self, index: u32) -> ComResult<&IMesh, Status>;
+    /// Lend one immutable material.
+    fn material(&self, index: u32) -> ComResult<&IMaterial, Status>;
+    /// Lend one decoded image.
+    fn image(&self, index: u32) -> ComResult<&IImage, Status>;
+    /// Retain the animation without retaining the geometry or textures.
+    fn animation(&self) -> ComResult<ComArc<IAnimation>, Status>;
+}
+
+/// Per-load outcome. A rejected file has an owned diagnostic and no scene.
+interface ISceneLoad {
+    /// A successful load lends another shared owner of the immutable scene.
+    fn scene(&self) -> ComResult<ComOption<ComArc<IScene>>, Status>;
+    /// Return the UTF-8 reason for a rejected load, empty on success.
+    fn diagnostic(&self) -> ComResult<ComArc<INcString>, Status>;
+}
+
+/// Scene importer root. No GPU, window or renderer access is required.
+interface ISceneLoader {
+    /// Read a local UTF-8 path at offset zero. Relative references resolve beside the file.
+    fn load(&self, path: &[u8]) -> ComResult<ComBox<ISceneLoad>, Status>;
+}

@@ -61,6 +61,8 @@ pub(super) struct Deployment {
     pub(super) provider: BuiltArtifact,
     /// Locked serialization cdylib staged alongside the platform by the application build.
     serialization: BuiltArtifact,
+    /// Private glTF scene plugin shared by the two model viewers.
+    scene: BuiltArtifact,
     /// One checked executable per measured workload, keyed by target name.
     applications: BTreeMap<&'static str, BuiltArtifact>,
     /// Required model, HDR and license files plus any authored cache staged before warmup.
@@ -153,7 +155,7 @@ fn select<'a>(
     target: &Path,
 ) -> Result<BTreeMap<&'a str, ProducedArtifact>> {
     let manifest = member.manifest_path.canonicalize()?;
-    let features: BTreeSet<_> = requested_features.split(',').collect();
+    let features: BTreeSet<_> = requested_features.split(',').filter(|name| !name.is_empty()).collect();
     let mut selected = BTreeMap::new();
     for receipt in receipts(bytes)? {
         let Some(&name) = names.iter().find(|&&name| name == receipt.target.name) else {
@@ -253,6 +255,7 @@ pub(super) fn prepare(workspace: &Workspace, options: &Options, output: &Path, l
     require_gltf_downloads(&authored)?;
     let shim = workspace.member(SHIM, "crates/platform-dylib/Cargo.toml")?;
     let examples = workspace.member(EXAMPLES, "examples/native/Cargo.toml")?;
+    let gltf = workspace.member("neocogi-gltf-dylib", "examples/gltf/dylib/Cargo.toml")?;
     let artifacts = tempfile::Builder::new()
         .prefix(".cargo-")
         .tempdir_in(output)
@@ -338,7 +341,13 @@ pub(super) fn prepare(workspace: &Workspace, options: &Options, output: &Path, l
     let apps_output = cargo_log(&mut build, logs, "applications")?;
     let records = fs::read(apps_output)?;
     let apps = select(&records, examples, application_features, Kind::Application, &APPLICATIONS, &target)?;
-    let codec = serialization_artifact(&records, &directories.build.canonicalize()?)?;
+    let intermediate = directories.build.canonicalize()?;
+    let importer = select(&records, gltf, "", Kind::Provider, &["nc_gltf"], &intermediate)?
+        .remove("nc_gltf")
+        .expect("validated glTF plugin receipt");
+    let importer_relative = Path::new("lib").join(importer.path.file_name().context("glTF plugin filename")?);
+    let scene = importer.verify(draft.path(), &importer_relative)?;
+    let codec = serialization_artifact(&records, &intermediate)?;
     let codec_relative = Path::new("lib").join(codec.path.file_name().context("serialization filename")?);
     let serialization = codec.verify(draft.path(), &codec_relative)?;
     let library_relative = Path::new("lib").join(library.path.file_name().context("library filename")?);
@@ -381,6 +390,7 @@ pub(super) fn prepare(workspace: &Workspace, options: &Options, output: &Path, l
         deployment: Deployment {
             provider,
             serialization,
+            scene,
             applications,
             assets,
         },

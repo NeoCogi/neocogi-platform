@@ -1233,6 +1233,25 @@ dependencies = [
 ]
 
 [[package]]
+name = "neocogi-gltf"
+version = "0.5.0-wip"
+dependencies = [
+ "gltf",
+ "neocogi-com-sdk",
+ "neocogi-scene-contracts",
+ "rs-math3d",
+ "serde_json",
+]
+
+[[package]]
+name = "neocogi-gltf-dylib"
+version = "0.5.0-wip"
+dependencies = [
+ "neocogi-com",
+ "neocogi-gltf",
+]
+
+[[package]]
 name = "neocogi-idl"
 version = "0.5.0-alpha.1"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -1302,13 +1321,15 @@ dependencies = [
 name = "neocogi-platform-examples"
 version = "0.5.0-wip"
 dependencies = [
- "gltf",
  "image",
  "neocogi-com-host",
  "neocogi-com-sdk",
  "neocogi-example-plugins",
+ "neocogi-example-stage",
+ "neocogi-gltf-dylib",
  "neocogi-platform",
  "neocogi-platform-contracts",
+ "neocogi-scene-contracts",
  "rs-math3d",
  "serde_json",
  "sha2",
@@ -1334,6 +1355,14 @@ dependencies = [
  "toml",
  "ureq",
  "windows-sys 0.61.2",
+]
+
+[[package]]
+name = "neocogi-scene-contracts"
+version = "0.5.0-wip"
+dependencies = [
+ "neocogi-com-sdk",
+ "neocogi-idl",
 ]
 
 [[package]]

@@ -65,6 +65,13 @@ The executable links the COM host as an `rlib` and passes its typed runtime to
 providers. Dynamic examples also load the published `nc-serialization` cdylib
 for NCB and JSON. The codec implementation stays in that library.
 
+The unpublished [scene contracts](../../examples/scene-contracts/) describe
+meshes, materials, images and sampled transforms independently of Platform.
+Both native viewers use these interfaces to load [the glTF provider](../../examples/gltf/)
+from `nc_gltf`, even with a linked Platform. Parsing, validation and pose
+evaluation stay in the plugin. The application owns lighting, GPU resource
+creation and rendering. The published packages have no scene dependency.
+
 `cargo build -p neocogi-platform-dylib --no-default-features --features glow`
 builds the normal platform library. The application build script stages it from
 the profile's output directory beside applications. Dynamic examples compile with
@@ -74,8 +81,8 @@ identifies the backend. Optional `--backend` verifies it. Application Cargo back
 static implementations only.
 No build script invokes Cargo. The contracts crate's `build::layout` owns output
 policy and resource snapshots. Build scripts stage Platform and artwork. The
-unpublished example loader uses a private procedural macro to stage Cargo's
-target serialization artifact at compile time. See
+unpublished examples use a private procedural macro to stage Cargo's target
+serialization and scene artifacts at compile time. See
 [native staging](../contracts/NATIVE_LAYOUT.md).
 
 NeoCogi UI remains a separate consumer owning retained trees, widgets, themes,

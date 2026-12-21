@@ -2,6 +2,11 @@
 use super::*;
 use serde_json::{Value, json};
 
+/// Fixture buffers use little-endian scalar encoding.
+fn floats(bytes: &mut Vec<u8>, values: impl IntoIterator<Item = f32>) {
+    bytes.extend(values.into_iter().flat_map(f32::to_le_bytes));
+}
+
 /// A complete tiny triangle with a mesh, child joint, parent joint and animated translation.
 /// Node indices deliberately put the child before its parent.
 fn fixture(change: impl FnOnce(&mut Value, &mut Vec<u8>)) -> Result<Scene> {
@@ -55,12 +60,12 @@ fn samples_hierarchy_and_skin_without_double_mesh_transform() {
     let scene = fixture(|_, _| {}).unwrap();
     assert_eq!(scene.primitives.len(), 1);
     assert_eq!(scene.primitives[0].vertices[0].weights, [1., 0., 0., 0.]);
-    let pose = scene.pose(1.0);
-    let palette = scene.palette(&scene.primitives[0], &pose);
+    let pose = scene.rig.pose(1.0);
+    let palette = scene.rig.palette(scene.primitives[0].binding, &pose);
     assert_eq!(palette[0].col[3].x, 2.0);
     assert_eq!(palette[0].col[3].y, 3.0);
-    assert_eq!(scene.pose(3.0)[1].col[3].x, 2.0);
-    assert_eq!(scene.pose(2.0)[1].col[3].x, 0.0);
+    assert_eq!(scene.rig.pose(3.0)[1].col[3].x, 2.0);
+    assert_eq!(scene.rig.pose(2.0)[1].col[3].x, 0.0);
     let (center, radius) = scene.bounds();
     assert_eq!(center, [0.5, 3.5, 0.0]);
     assert!((radius - 0.5_f32.sqrt()).abs() < 1e-6);
@@ -74,8 +79,8 @@ fn rigid_nodes_and_step_animation_keep_authored_semantics() {
         doc["animations"][0]["samplers"][0]["interpolation"] = json!("STEP");
     })
     .unwrap();
-    assert_eq!(scene.palette(&scene.primitives[0], &scene.pose(1.0))[0].col[3].x, 100.0);
-    assert_eq!(scene.pose(1.0)[1].col[3].x, 0.0);
+    assert_eq!(scene.rig.palette(scene.primitives[0].binding, &scene.rig.pose(1.0))[0].col[3].x, 100.0);
+    assert_eq!(scene.rig.pose(1.0)[1].col[3].x, 0.0);
 }
 
 /// Exercises real translation and scale accessor values that overflow narrow subtraction.
@@ -120,7 +125,7 @@ fn extreme_vector_keys_keep_representable_clamped_and_interior_poses() {
             })
             .unwrap();
             let x = |time| {
-                let world = scene.pose(time);
+                let world = scene.rig.pose(time);
                 let [x_axis, y_axis, z_axis, origin] = world[2].col;
                 assert!(
                     [x_axis, y_axis, z_axis, origin]
@@ -163,8 +168,8 @@ fn deep_hierarchy_is_iterative_and_rejects_detached_cycles() {
             }
         })
     };
-    let forward = build(false, false).unwrap().pose(1.0);
-    let reverse = build(true, false).unwrap().pose(1.0);
+    let forward = build(false, false).unwrap().rig.pose(1.0);
+    let reverse = build(true, false).unwrap().rig.pose(1.0);
     let columns = |matrix: &Mat4f| matrix.col.map(|column| column.to_array());
     for (a, b) in forward[..3].iter().zip(&reverse[..3]) {
         assert_eq!(columns(a), columns(b));
@@ -278,52 +283,75 @@ fn adjacent_large_coordinates_remain_inside_the_camera_sphere() {
     }
 }
 
-/// Upload bytes have the documented stride and little-endian joint/matrix offsets.
-#[test]
-fn explicit_gpu_encoding() {
-    let scene = fixture(|_, _| {}).unwrap();
-    let mut bytes = Vec::new();
-    scene.primitives[0].vertices[0].encode(&mut bytes);
-    assert_eq!(bytes.len(), VERTEX_STRIDE as usize);
-    assert_eq!(&bytes[48..52], &1_f32.to_le_bytes());
-    matrix_bytes(&mut bytes, translate(Vec3f::new(2., 3., 4.)));
-    assert_eq!(&bytes[112..116], &2_f32.to_le_bytes());
-}
-
-/// Matrix packing preserves all sixteen column-major scalar bit patterns and appends to owned bytes.
-#[test]
-fn column_major_packing_preserves_exact_scalar_bits() {
-    let bits = [
-        0x80000000, 0x7fc12345, 0x3f800000, 0xbf800000, 0x40000000, 0x40400000, 0x40800000, 0x40a00000, 0x40c00000, 0x40e00000, 0x41000000, 0x41100000,
-        0x41200000, 0x41300000, 0x41400000, 0x41500000,
-    ];
-    let columns = std::array::from_fn(|column| std::array::from_fn(|row| f32::from_bits(bits[column * 4 + row])));
-    let mut bytes = vec![0x5a; 3];
-    matrix_bytes(&mut bytes, matrix_from_columns(columns));
-    assert_eq!(&bytes[..3], &[0x5a; 3]);
-    assert_eq!(&bytes[3..], bits.into_iter().flat_map(u32::to_le_bytes).collect::<Vec<_>>());
-}
-
 /// Explicit asset acceptance runs after the pinned download; ordinary tests stay offline.
 #[test]
 #[ignore = "requires cargo tools fetch-gltf-examples"]
 fn pinned_assets_import_and_brainstem_deforms() {
-    let directory = Path::new(env!("CARGO_MANIFEST_DIR")).join("gltf/assets");
+    let directory = Path::new(env!("CARGO_MANIFEST_DIR")).join("../../native/gltf/assets");
     let helmet = Scene::load(&directory.join("DamagedHelmet.glb")).unwrap();
     assert_eq!(helmet.primitives.len(), 1);
-    assert_eq!(helmet.duration, 0.0);
-    assert!(helmet.materials[0].images.iter().all(Option::is_some));
+    assert_eq!(helmet.rig.duration, 0.0);
+    assert!(helmet.materials[0].images.iter().all(|slot| matches!(slot, ImageSlot::Image(_))));
     let brainstem = Scene::load(&directory.join("BrainStem.glb")).unwrap();
-    assert_eq!(brainstem.skins[0].joints.len(), 18);
-    assert!(brainstem.duration > 0.0);
-    assert!(brainstem.primitives.iter().all(|p| p.skin.is_some()));
-    let start = brainstem.pose(0.0);
-    let later = brainstem.pose(brainstem.duration * 0.37);
-    assert!(brainstem.skins[0].joints.iter().any(|j| {
-        let mut a = Vec::new();
-        let mut b = Vec::new();
-        matrix_bytes(&mut a, start[*j]);
-        matrix_bytes(&mut b, later[*j]);
-        a != b
-    }));
+    assert_eq!(brainstem.rig.skins[0].joints.len(), 18);
+    assert!(brainstem.rig.duration > 0.0);
+    assert!(brainstem.primitives.iter().all(|p| p.binding.skin.is_some()));
+    let start = brainstem.rig.pose(0.0);
+    let later = brainstem.rig.pose(brainstem.rig.duration * 0.37);
+    assert!(
+        brainstem.rig.skins[0]
+            .joints
+            .iter()
+            .any(|j| { start[*j].to_cols_array() != later[*j].to_cols_array() })
+    );
+}
+
+/// Generated COM calls must honor partial ranges and expose no stale values after rejection.
+#[test]
+fn borrowed_mesh_streams_validate_ranges_and_indices() {
+    use neocogi_com_sdk::{NcOutputBuffer, NC_E_OUT_OF_RANGE};
+    let scene = crate::LoadedScene::publish(fixture(|_, _| {}).unwrap()).unwrap();
+    let info = scene.info().into_result().unwrap();
+    assert_eq!(info.meshes, 1);
+    assert_eq!(scene.mesh(info.meshes).into_result().err(), Some(NC_E_OUT_OF_RANGE));
+    assert_eq!(scene.image(info.images).into_result().err(), Some(NC_E_OUT_OF_RANGE));
+    assert_eq!(scene.material(info.materials).into_result().err(), Some(NC_E_OUT_OF_RANGE));
+    let mesh = scene.mesh(0).into_result().unwrap();
+    assert_eq!(mesh.info().into_result().unwrap().joints, 1);
+    let mut indices = NcOutputBuffer::new();
+    mesh.indices(indices.output(1, 2)).into_result().unwrap();
+    assert_eq!(indices.as_slice(), &[1, 2]);
+    for offset in [2, u64::MAX] {
+        assert!(mesh.indices(indices.output(offset, 2)).into_result().is_err());
+        assert!(indices.is_empty());
+    }
+    mesh.indices(indices.output(3, 0)).into_result().unwrap();
+    let mut vertices = NcOutputBuffer::new();
+    mesh.vertices(vertices.output(1, 1)).into_result().unwrap();
+    assert_eq!(vertices.as_slice()[0].position, [1., 0., 0.]);
+}
+
+/// Exclusive samplers advance independently after both of their parent owners drop.
+#[test]
+fn sampled_poses_outlive_all_scene_owners() {
+    use neocogi_com_sdk::{NcOutputBuffer, NC_E_OUT_OF_RANGE};
+    let scene = crate::LoadedScene::publish(fixture(|_, _| {}).unwrap()).unwrap();
+    let animation = scene.animation().into_result().unwrap();
+    drop(scene);
+    assert_eq!(animation.duration().into_result().unwrap(), 2.);
+    let mut moving = animation.create_pose().into_result().unwrap();
+    let rest = animation.create_pose().into_result().unwrap();
+    drop(animation);
+    let mut matrices = NcOutputBuffer::new();
+    moving.sample(1.).into_result().unwrap();
+    moving.palette(0, matrices.output(0, 1)).into_result().unwrap();
+    assert_eq!(matrices.as_slice()[0].columns[3], [2., 3., 0., 1.]);
+    rest.palette(0, matrices.output(0, 1)).into_result().unwrap();
+    assert_eq!(matrices.as_slice()[0].columns[3], [0., 3., 0., 1.]);
+    assert_eq!(moving.palette(1, matrices.output(0, 1)).into_result(), Err(NC_E_OUT_OF_RANGE));
+    assert!(matrices.is_empty());
+    assert_eq!(moving.palette(0, matrices.output(1, 1)).into_result(), Err(NC_E_OUT_OF_RANGE));
+    moving.sample(f32::NAN).into_result().unwrap();
+    moving.palette(0, matrices.output(0, 1)).into_result().unwrap();
+    assert_eq!(matrices.as_slice()[0].columns[3], [0., 3., 0., 1.]);
 }
