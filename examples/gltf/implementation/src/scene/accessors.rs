@@ -1,0 +1,125 @@
+//! Validate the subset used by skin and geometry readers before constructing their iterators.
+use gltf::{
+    Accessor,
+    accessor::{DataType, Dimensions},
+    buffer::{Data, View},
+};
+
+/// The typed reader for each supported semantic assumes a specific shape and encoding.
+#[derive(Clone, Copy)]
+pub(super) enum Field {
+    /// Three floating point position components.
+    Position,
+    /// Three floating point normal components.
+    Normal,
+    /// Two floating point or normalized unsigned texture coordinates.
+    Uv,
+    /// Four unnormalized unsigned joint indices.
+    Joints,
+    /// Four floating point or normalized unsigned skin weights.
+    Weights,
+    /// One inverse transform per joint.
+    InverseBind,
+    /// Unsigned scalar mesh indices.
+    Indices,
+}
+
+impl Field {
+    /// Decode only after validating the declaration and all referenced spans.
+    /// A declared attribute can fail here, but cannot become an omitted attribute.
+    pub(super) fn read<I: Iterator>(
+        self,
+        accessor: Accessor<'_>,
+        count: usize,
+        buffers: &[Data],
+        reader: impl FnOnce() -> Option<I>,
+    ) -> Result<Vec<I::Item>, String> {
+        use DataType::{F32, U8, U16, U32};
+        use Dimensions::{Mat4, Scalar, Vec2, Vec3, Vec4};
+        let component = accessor.data_type();
+        let float = component == F32 && !accessor.normalized();
+        let unsigned = matches!(component, U8 | U16);
+        let fraction = float || (unsigned && accessor.normalized());
+        let (name, shape, supported) = match self {
+            Self::Position => ("POSITION", Vec3, float),
+            Self::Normal => ("NORMAL", Vec3, float),
+            Self::Uv => ("TEXCOORD_0", Vec2, fraction),
+            Self::Joints => ("JOINTS_0", Vec4, unsigned && !accessor.normalized()),
+            Self::Weights => ("WEIGHTS_0", Vec4, fraction),
+            Self::InverseBind => ("inverseBindMatrices", Mat4, float),
+            Self::Indices => ("indices", Scalar, (unsigned || component == U32) && !accessor.normalized()),
+        };
+        let error = |reason: &str| format!("{name} accessor {}: {reason}", accessor.index());
+        if accessor.dimensions() != shape || !supported {
+            return Err(error("unsupported shape, component type or normalization"));
+        }
+        if count == 0 || count != accessor.count() || u32::try_from(count).is_err() {
+            return Err(error("invalid or mismatched element count"));
+        }
+        storage(&accessor, buffers).map_err(error)?;
+        let values: Vec<_> = reader().ok_or_else(|| error("unreadable data"))?.collect();
+        if values.len() != count {
+            return Err(error("decoded element count differs from declaration"));
+        }
+        Ok(values)
+    }
+}
+
+/// Match the iterator's final unpadded element. Both the outer view and
+/// the strided subrange must be inside the loaded buffer.
+fn span<'a>(buffers: &'a [Data], view: View<'_>, offset: usize, count: usize, width: usize) -> Result<(&'a [u8], usize), &'static str> {
+    let stride = view.stride().unwrap_or(width);
+    if stride < width {
+        return Err("byte stride is smaller than one element");
+    }
+    let end = view.offset().checked_add(view.length()).ok_or("view range overflow")?;
+    let buffer = view.buffer();
+    if end > buffer.length() {
+        return Err("view exceeds the declared buffer length");
+    }
+    let bytes = buffers
+        .get(buffer.index())
+        .and_then(|data| data.0.get(view.offset()..end))
+        .ok_or("view exceeds the source buffer")?;
+    let end = count
+        .checked_sub(1)
+        .and_then(|last| last.checked_mul(stride))
+        .and_then(|last| offset.checked_add(last))
+        .and_then(|last| last.checked_add(width))
+        .ok_or("element range overflow")?;
+    Ok((bytes.get(offset..end).ok_or("elements exceed the buffer view")?, stride))
+}
+
+/// Sparse accessors can have an implicit zero base. The glTF iterator assumes
+/// one value per index, consumes indices in order and silently skips stale ones.
+fn storage(accessor: &Accessor<'_>, buffers: &[Data]) -> Result<(), &'static str> {
+    let width = accessor.size();
+    if let Some(view) = accessor.view() {
+        span(buffers, view, accessor.offset(), accessor.count(), width)?;
+    } else if accessor.sparse().is_none() || accessor.offset() != 0 {
+        return Err("missing base buffer view");
+    }
+    if let Some(sparse) = accessor.sparse() {
+        let count = sparse.count();
+        if !(1..=accessor.count()).contains(&count) {
+            return Err("invalid sparse count");
+        }
+        let values = sparse.values();
+        span(buffers, values.view(), values.offset(), count, width)?;
+        let indices = sparse.indices();
+        let size = indices.index_type().size();
+        let (bytes, stride) = span(buffers, indices.view(), indices.offset(), count, size)?;
+        let mut previous = None;
+        for element in bytes.chunks(stride) {
+            // All supported sparse indices are little-endian u8, u16 or u32.
+            let mut encoded = [0; 4];
+            encoded[..size].copy_from_slice(&element[..size]);
+            let index = u32::from_le_bytes(encoded) as usize;
+            if index >= accessor.count() || previous.is_some_and(|last| last >= index) {
+                return Err("sparse indices must increase strictly and stay in range");
+            }
+            previous = Some(index);
+        }
+    }
+    Ok(())
+}

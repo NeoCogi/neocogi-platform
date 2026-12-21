@@ -4,6 +4,8 @@
 //! triangles, normals, UV0, four joint influences, opaque materials and LINEAR/STEP TRS.
 //! Unsupported topology, morphing and animation interpolation fail explicitly.
 
+mod accessors;
+use accessors::Field;
 use std::path::Path;
 use neocogi_scene_runtime::scene::*;
 use neocogi_scene_contracts::{
@@ -121,14 +123,12 @@ fn import(document: gltf::Document, buffers: Vec<gltf::buffer::Data>, images: Ve
             if joints.is_empty() || joints.len() > MAX_JOINTS {
                 return Err("skin must contain 1..=64 joints".into());
             }
-            let inverse_bind: Vec<_> = skin
-                .reader(data)
-                .read_inverse_bind_matrices()
-                .map(|values| values.collect())
-                .unwrap_or_else(|| vec![Mat4f::identity().col.map(|v| v.to_array()); joints.len()]);
-            if inverse_bind.len() != joints.len() {
-                return Err("inverse bind matrix count differs from joint count".into());
-            }
+            let inverse_bind = match skin.inverse_bind_matrices() {
+                Some(accessor) => Field::InverseBind
+                    .read(accessor, joints.len(), &buffers, || skin.reader(data).read_inverse_bind_matrices())
+                    .map_err(|reason| format!("skin {}: {reason}", skin.index()))?,
+                None => vec![Mat4f::identity().col.map(|v| v.to_array()); joints.len()],
+            };
             Ok(Skin { joints, inverse_bind })
         })
         .collect::<Result<_>>()?;
@@ -189,55 +189,9 @@ fn import(document: gltf::Document, buffers: Vec<gltf::buffer::Data>, images: Ve
             if primitive.mode() != gltf::mesh::Mode::Triangles || primitive.morph_targets().next().is_some() {
                 return Err("examples require triangle lists without morph targets".into());
             }
-            let reader = primitive.reader(data);
-            let positions: Vec<_> = reader.read_positions().ok_or("primitive lacks POSITION")?.collect();
-            let normals: Vec<_> = reader.read_normals().ok_or("primitive lacks NORMAL")?.collect();
-            let uvs: Vec<_> = reader
-                .read_tex_coords(0)
-                .map(|v| v.into_f32().collect())
-                .unwrap_or_else(|| vec![[0.0; 2]; positions.len()]);
             let skin = node.skin().map(|skin| skin.index());
-            let joints: Vec<_> = reader
-                .read_joints(0)
-                .map(|v| v.into_u16().map(|v| v.map(u32::from)).collect())
-                .unwrap_or_else(|| if skin.is_none() { vec![[0; 4]; positions.len()] } else { vec![] });
-            let weights: Vec<_> = reader.read_weights(0).map(|v| v.into_f32().collect()).unwrap_or_else(|| {
-                if skin.is_none() {
-                    vec![[1.0, 0.0, 0.0, 0.0]; positions.len()]
-                } else {
-                    vec![]
-                }
-            });
-            let count = positions.len();
-            if count == 0 || [normals.len(), uvs.len(), joints.len(), weights.len()].iter().any(|len| *len != count) {
-                return Err("missing or mismatched vertex attributes".into());
-            }
-            let mut vertices = Vec::with_capacity(count);
-            for i in 0..count {
-                let mut weights = weights[i];
-                let sum: f32 = weights.iter().sum();
-                let joint_count = skin.map_or(1, |index| skins[index].joints.len());
-                if !sum.is_finite()
-                    || sum <= 0.0
-                    || weights.iter().any(|w| !w.is_finite() || *w < 0.0)
-                    || joints[i].iter().any(|j| *j as usize >= joint_count)
-                    || positions[i].iter().chain(normals[i].iter()).chain(uvs[i].iter()).any(|v| !v.is_finite())
-                {
-                    return Err("invalid vertex, joint index or skin weight".into());
-                }
-                weights.iter_mut().for_each(|w| *w /= sum);
-                vertices.push(Vertex {
-                    position: positions[i],
-                    normal: normals[i],
-                    uv: uvs[i],
-                    joints: joints[i],
-                    weights,
-                });
-            }
-            let indices: Vec<_> = reader.read_indices().ok_or("examples require indexed geometry")?.into_u32().collect();
-            if indices.is_empty() || indices.len() % 3 != 0 || indices.iter().any(|i| *i as usize >= count) {
-                return Err("invalid triangle index list".into());
-            }
+            let (vertices, indices) = geometry(&primitive, skin.map(|index| skins[index].joints.len()), &buffers)
+                .map_err(|reason| format!("mesh {} primitive {}: {reason}", mesh.index(), primitive.index()))?;
             primitives.push(Primitive {
                 binding: Binding { node: node.index(), skin },
                 material: primitive.material().index().unwrap_or(materials.len() - 1),
@@ -292,6 +246,68 @@ fn import(document: gltf::Document, buffers: Vec<gltf::buffer::Data>, images: Ve
         rig: Rig { nodes, order, skins, channels, duration },
     })
 }
+
+/// Preserve authored vertex data or fail the entire load. Only absent optional
+/// declarations get defaults, and one pair of four influences fits the scene ABI.
+fn geometry(primitive: &gltf::Primitive<'_>, skin_joints: Option<usize>, buffers: &[gltf::buffer::Data]) -> Result<(Vec<Vertex>, Vec<u32>)> {
+    use gltf::Semantic::{Joints, Normals, Positions, TexCoords, Weights};
+    for (semantic, accessor) in primitive.attributes() {
+        let (name, set) = match semantic {
+            Joints(set) if set > 0 => ("JOINTS", set),
+            Weights(set) if set > 0 => ("WEIGHTS", set),
+            _ => continue,
+        };
+        return Err(format!("{name}_{set} accessor {}: only JOINTS_0 and WEIGHTS_0 are supported", accessor.index()));
+    }
+    let reader = primitive.reader(|buffer| buffers.get(buffer.index()).map(|data| data.0.as_slice()));
+    let positions = primitive.get(&Positions).ok_or("primitive lacks POSITION")?;
+    let count = positions.count();
+    let positions = Field::Position.read(positions, count, buffers, || reader.read_positions())?;
+    let normals = primitive.get(&Normals).ok_or("primitive lacks NORMAL")?;
+    let normals = Field::Normal.read(normals, count, buffers, || reader.read_normals())?;
+    let uvs = match primitive.get(&TexCoords(0)) {
+        Some(accessor) => Field::Uv.read(accessor, count, buffers, || reader.read_tex_coords(0).map(|v| v.into_f32()))?,
+        None => vec![[0.; 2]; count],
+    };
+    let (joints, weights) = match (primitive.get(&Joints(0)), primitive.get(&Weights(0))) {
+        (Some(joints), Some(weights)) => (
+            Field::Joints.read(joints, count, buffers, || reader.read_joints(0).map(|v| v.into_u16().map(|j| j.map(u32::from))))?,
+            Field::Weights.read(weights, count, buffers, || reader.read_weights(0).map(|v| v.into_f32()))?,
+        ),
+        (None, None) if skin_joints.is_none() => (vec![[0; 4]; count], vec![[1., 0., 0., 0.]; count]),
+        _ => return Err("expected one paired JOINTS_0 and WEIGHTS_0 declaration".into()),
+    };
+    let joint_count = skin_joints.unwrap_or(1);
+    let mut vertices = Vec::with_capacity(count);
+    for i in 0..count {
+        let mut weights = weights[i];
+        let sum: f32 = weights.iter().sum();
+        if !sum.is_finite()
+            || sum <= 0.0
+            || weights.iter().any(|w| !w.is_finite() || *w < 0.0)
+            || joints[i].iter().any(|j| *j as usize >= joint_count)
+            || positions[i].iter().chain(normals[i].iter()).chain(uvs[i].iter()).any(|v| !v.is_finite())
+        {
+            return Err("invalid vertex, joint index or skin weight".into());
+        }
+        weights.iter_mut().for_each(|w| *w /= sum);
+        vertices.push(Vertex {
+            position: positions[i],
+            normal: normals[i],
+            uv: uvs[i],
+            joints: joints[i],
+            weights,
+        });
+    }
+    let indices = primitive.indices().ok_or("examples require indexed geometry")?;
+    let index_count = indices.count();
+    let indices = Field::Indices.read(indices, index_count, buffers, || reader.read_indices().map(|v| v.into_u32()))?;
+    if indices.is_empty() || indices.len() % 3 != 0 || indices.iter().any(|i| *i as usize >= count) {
+        return Err("invalid triangle index list".into());
+    }
+    Ok((vertices, indices))
+}
+
 #[cfg(test)]
 #[path = "scene_tests.rs"]
 mod tests;

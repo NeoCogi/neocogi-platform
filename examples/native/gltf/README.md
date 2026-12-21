@@ -142,11 +142,22 @@ and mesh bindings. The viewer releases its CPU snapshot after GPU upload and
 samples the pose into reusable palette storage each frame. Camera controls,
 lighting, GPU layout and rendering stay in the viewer.
 
-The selected default (or
-first) scene supplies indexed triangle primitives with normals, UV0 and at most
-four skin influences. Each skin has 1–64 joints. Weights are normalized on import;
-out-of-range joints/indices and inconsistent attribute counts reject. Matrix nodes
-keep their exact transforms; TRS animation targets decomposed nodes. The first
+The default scene, or the first scene if none is selected, supplies indexed
+triangle primitives with positions and normals. An absent `TEXCOORD_0` gives
+zero UVs. Absent inverse bind matrices give one identity per joint. A declared
+accessor must have a supported type, the expected count and readable storage.
+Interleaved and sparse data are supported.
+
+Each skin has 1–64 joints. A skinned primitive must supply one four-component
+pair of `JOINTS_0` and `WEIGHTS_0`. Rigid primitives may omit both. Joint indices
+use unsigned bytes or shorts. UVs and weights use floats or normalized unsigned
+bytes or shorts. The importer normalizes weights after checking all four
+influences. It rejects incomplete pairs, additional sets even with zero weights,
+and out-of-range indices. The SCN1 archive format is unchanged. Existing
+archives cannot recover discarded influences. Prepare affected originals
+with up to four influences per vertex, then convert them again.
+
+Matrix nodes keep their exact transforms. TRS animation targets decomposed nodes. The first
 clip loops in seconds. It preserves authored STEP and clamped vector keys, uses
 wide intermediates to blend LINEAR translation and scale, and interpolates
 rotations along the shortest quaternion arc. A nonfinite clock samples time

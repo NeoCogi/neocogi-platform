@@ -6,6 +6,8 @@ mod assembly;
 use neocogi_platform_examples::{Source, Application, Files};
 #[path = "../src/launch.rs"]
 mod launch;
+#[path = "support/mesh_attributes.rs"]
+mod mesh_attributes;
 #[path = "../../viewer/implementation/src/scene.rs"]
 mod scene;
 #[path = "support/snapshot.rs"]

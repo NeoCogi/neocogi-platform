@@ -1,0 +1,273 @@
+//! Adversarial source declarations exercise the same staged importer and converter.
+use crate::{assembly, launch, triangle_asset::write_triangle};
+use neocogi_com_sdk::{ComArc, ComStringExt, NcCopyFromBufferOffset, NcOutputBuffer};
+use neocogi_platform_examples::{Files, Source};
+use neocogi_scene_contracts::abi::ISceneAbi;
+use serde_json::{Value, json};
+use std::process::Command;
+
+/// Append an aligned view of exactly the requested bytes.
+fn view(document: &mut Value, bytes: &mut Vec<u8>, data: &[u8]) -> usize {
+    bytes.resize(bytes.len().next_multiple_of(4), 0);
+    let views = document["bufferViews"].as_array_mut().unwrap();
+    let index = views.len();
+    views.push(json!({"buffer":0, "byteOffset":bytes.len(), "byteLength":data.len()}));
+    bytes.extend_from_slice(data);
+    index
+}
+
+/// Return the declaration index separately from the storage, including for sparse data.
+fn accessor(document: &mut Value, declaration: Value) -> usize {
+    let accessors = document["accessors"].as_array_mut().unwrap();
+    let index = accessors.len();
+    accessors.push(declaration);
+    index
+}
+
+/// Three vertices share each test attribute.
+fn attribute(document: &mut Value, name: &str, declaration: Value) -> usize {
+    let index = accessor(document, declaration);
+    document["meshes"][0]["primitives"][0]["attributes"][name] = json!(index);
+    index
+}
+
+/// Reproduce the fifth translating joint separately from the four stored indices.
+fn skin(doc: &mut Value, bytes: &mut Vec<u8>, weights: [f32; 4]) {
+    doc["nodes"] = json!([{"mesh":0,"skin":0},{},{},{},{},{"translation":[10.,0.,0.]}]);
+    doc["scenes"][0]["nodes"] = json!([0, 1, 2, 3, 4, 5]);
+    doc["skins"] = json!([{"joints":[1,2,3,4,5]}]);
+    let joints = view(doc, bytes, &[0, 1, 2, 3].repeat(3));
+    let weights = view(doc, bytes, &weights.repeat(3).into_iter().flat_map(f32::to_le_bytes).collect::<Vec<_>>());
+    attribute(doc, "JOINTS_0", json!({"bufferView":joints, "type":"VEC4", "componentType":5121,"count":3}));
+    attribute(doc, "WEIGHTS_0", json!({"bufferView":weights, "type":"VEC4", "componentType":5126,"count":3}));
+}
+
+/// The last matrix may be readable, omitted or truncated independently of the joint count.
+fn binds(doc: &mut Value, bytes: &mut Vec<u8>, matrices: usize) -> usize {
+    let identity = [1., 0., 0., 0., 0., 1., 0., 0., 0., 0., 1., 0., 0., 0., 0., 1.];
+    let storage = view(
+        doc,
+        bytes,
+        &identity.repeat(matrices).into_iter().flat_map(f32::to_le_bytes).collect::<Vec<_>>(),
+    );
+    let index = accessor(doc, json!({"bufferView":storage, "type":"MAT4", "componentType":5126, "count":5}));
+    doc["skins"][0]["inverseBindMatrices"] = json!(index);
+    index
+}
+
+/// No base view means zero coordinates except for the explicit replacements.
+fn sparse_uv(doc: &mut Value, bytes: &mut Vec<u8>, indices: &[u8], count: usize) -> usize {
+    let indices = view(doc, bytes, indices);
+    let values = view(doc, bytes, &[255, 0, 0, 255]);
+    attribute(
+        doc,
+        "TEXCOORD_0",
+        json!({
+            "count":3, "type":"VEC2", "componentType":5121, "normalized":true,
+            "sparse":{"count":count,"indices":{"bufferView":indices,"componentType":5121},"values":{"bufferView":values}}
+        }),
+    )
+}
+
+/// Require the same owned file diagnostic across the generated ABI and CLI before publication.
+fn rejected(reason: &str, change: impl FnOnce(&mut Value, &mut Vec<u8>)) {
+    let temp = tempfile::tempdir().unwrap();
+    let path = write_triangle(temp.path(), None, None, |_, doc, bytes| change(doc, bytes));
+    let loader = assembly::staged().files(Files::Load(Source::Gltf)).unwrap();
+    let report = loader
+        .load(NcCopyFromBufferOffset::new(0, path.to_str().unwrap().as_bytes()))
+        .into_result()
+        .unwrap();
+    let scene: Option<ComArc<ISceneAbi>> = report.scene().into_result().unwrap().into();
+    assert!(scene.is_none(), "published scene for {reason}");
+    let diagnostic = report.diagnostic().into_result().unwrap().to_string_bounded(4096).unwrap();
+    assert!(diagnostic.contains(reason), "expected {reason}: {diagnostic}");
+    let output = path.with_extension("ncb");
+    let conversion = Command::new(env!("CARGO_BIN_EXE_gltf_to_ncb")).arg(&path).output().unwrap();
+    let error = String::from_utf8_lossy(&conversion.stderr);
+    assert!(!conversion.status.success() && error.contains(&diagnostic), "{error}");
+    assert!(!output.exists(), "published archive for {reason}");
+}
+
+/// A real fifth influence or a later declaration across a gap must never disappear on import.
+#[test]
+fn rejects_extra_and_incomplete_skin_sets() {
+    rejected("only JOINTS_0 and WEIGHTS_0", |doc, bytes| {
+        skin(doc, bytes, [0.125; 4]);
+        let joints = view(doc, bytes, &[4, 0, 0, 0].repeat(3));
+        let weights = view(
+            doc,
+            bytes,
+            &[0.5, 0., 0., 0.].repeat(3).into_iter().flat_map(f32::to_le_bytes).collect::<Vec<_>>(),
+        );
+        attribute(doc, "JOINTS_1", json!({"bufferView":joints,"type":"VEC4","componentType":5121,"count":3}));
+        attribute(doc, "WEIGHTS_1", json!({"bufferView":weights,"type":"VEC4","componentType":5126,"count":3}));
+    });
+    for extra in ["JOINTS_2", "WEIGHTS_3"] {
+        rejected(extra, |doc, bytes| {
+            skin(doc, bytes, [0.25; 4]);
+            let storage = view(doc, bytes, &[0; 12]);
+            attribute(
+                doc,
+                extra,
+                json!({"bufferView":storage,"type":"VEC4","componentType":5121,"count":3,"normalized":extra.starts_with("WEIGHTS")}),
+            );
+        });
+    }
+    rejected("expected one paired JOINTS_0 and WEIGHTS_0", |doc, bytes| {
+        skin(doc, bytes, [0.25; 4]);
+        let attributes = doc["meshes"][0]["primitives"][0]["attributes"].as_object_mut().unwrap();
+        attributes.remove("JOINTS_0");
+        attributes.remove("WEIGHTS_0");
+    });
+    for rigid in [true, false] {
+        for missing in ["JOINTS_0", "WEIGHTS_0"] {
+            rejected("mesh 0 primitive 0: expected one paired JOINTS_0 and WEIGHTS_0", |doc, bytes| {
+                skin(doc, bytes, [0.25; 4]);
+                if rigid {
+                    doc["nodes"][0].as_object_mut().unwrap().remove("skin");
+                }
+                doc["meshes"][0]["primitives"][0]["attributes"].as_object_mut().unwrap().remove(missing);
+            });
+        }
+    }
+}
+
+/// A malformed declaration is never an instruction to synthesize a default.
+#[test]
+fn rejects_invalid_counts_types_and_storage_before_reading() {
+    rejected("POSITION accessor", |doc, _| doc["accessors"][0]["count"] = json!(0));
+    rejected("NORMAL accessor", |doc, _| doc["accessors"][1]["type"] = json!("VEC2"));
+    rejected("indices accessor", |doc, _| doc["accessors"][2]["componentType"] = json!(5126));
+    for (count, length, stride) in [(3, 16, None), (2, 16, None), (0, 24, None), (3, 24, Some(4))] {
+        rejected("TEXCOORD_0 accessor", |doc, bytes| {
+            let storage = view(doc, bytes, &vec![0; length]);
+            if let Some(stride) = stride {
+                doc["bufferViews"][storage]["byteStride"] = json!(stride);
+            }
+            attribute(
+                doc,
+                "TEXCOORD_0",
+                json!({"bufferView":storage,"count":count,"type":"VEC2","componentType":5126}),
+            );
+        });
+    }
+    rejected("view exceeds the declared buffer length", |doc, bytes| {
+        let storage = view(doc, bytes, &[0; 24]);
+        doc["bufferViews"][storage]["byteLength"] = json!(28);
+        attribute(doc, "TEXCOORD_0", json!({"bufferView":storage,"count":3,"type":"VEC2","componentType":5126}));
+    });
+    for (semantic, property, value) in [
+        ("JOINTS_0", "type", json!("VEC3")),
+        ("JOINTS_0", "normalized", json!(true)),
+        ("WEIGHTS_0", "componentType", json!(5123)),
+        ("WEIGHTS_0", "count", json!(2)),
+        ("WEIGHTS_0", "byteOffset", json!(usize::MAX)),
+    ] {
+        rejected(&format!("{semantic} accessor"), |doc, bytes| {
+            skin(doc, bytes, [0.25; 4]);
+            let index = doc["meshes"][0]["primitives"][0]["attributes"][semantic].as_u64().unwrap() as usize;
+            doc["accessors"][index][property] = value;
+        });
+    }
+    for matrices in [4, 5] {
+        rejected("skin 0: inverseBindMatrices accessor", |doc, bytes| {
+            skin(doc, bytes, [0.25; 4]);
+            let index = binds(doc, bytes, matrices);
+            if matrices == 5 {
+                doc["accessors"][index]["type"] = json!("MAT3");
+            }
+        });
+    }
+    for (indices, count) in [
+        (&[1, 1][..], 2),
+        (&[2, 1], 2),
+        (&[0, 3], 2),
+        (&[0], 2),
+        (&[0, 1, 2], 3),
+        (&[0, 1], 0),
+        (&[0, 1], 4),
+    ] {
+        rejected("TEXCOORD_0 accessor", |doc, bytes| {
+            sparse_uv(doc, bytes, indices, count);
+        });
+    }
+}
+
+/// Inspect source semantics first, then require the same observations from the converted document.
+fn accepted(change: impl FnOnce(&mut Value, &mut Vec<u8>), check: impl Fn(&ComArc<ISceneAbi>)) {
+    let temp = tempfile::tempdir().unwrap();
+    let path = write_triangle(temp.path(), None, None, |_, doc, bytes| change(doc, bytes));
+    let gltf = assembly::staged().files(Files::Load(Source::Gltf)).unwrap();
+    check(&launch::load_scene(&gltf, &path).unwrap());
+    let conversion = Command::new(env!("CARGO_BIN_EXE_gltf_to_ncb")).arg(&path).output().unwrap();
+    assert!(conversion.status.success(), "{}", String::from_utf8_lossy(&conversion.stderr));
+    let ncb = assembly::staged().files(Files::Load(Source::Ncb)).unwrap();
+    check(&launch::load_scene(&ncb, &path.with_extension("ncb")).unwrap());
+}
+
+/// Both defaulted and declared data survive including legal strided and sparse encodings.
+#[test]
+fn preserves_defaults_interleaving_and_sparse_attributes() {
+    accepted(
+        |_, _| {},
+        |scene| {
+            let mut vertices = NcOutputBuffer::new();
+            scene.mesh(0).into_result().unwrap().vertices(vertices.output(0, 3)).into_result().unwrap();
+            for vertex in vertices.as_slice() {
+                assert_eq!(vertex.joints, [0; 4]);
+                assert_eq!(vertex.weights, [1., 0., 0., 0.]);
+                assert_eq!(vertex.uv, [0.; 2]);
+            }
+        },
+    );
+    for explicit in [false, true] {
+        accepted(
+            |doc, bytes| {
+                skin(doc, bytes, [0.125, 0.25, 0.125, 0.5].map(|w| w * 0.5));
+                if explicit {
+                    binds(doc, bytes, 5);
+                    let weights = view(doc, bytes, &[16, 32, 16, 64].repeat(3));
+                    attribute(
+                        doc,
+                        "WEIGHTS_0",
+                        json!({"bufferView":weights, "type":"VEC4", "componentType":5121, "count":3, "normalized":true}),
+                    );
+                    // Two u16 coordinates in an eight-byte stride, no final padding.
+                    let storage = view(
+                        doc,
+                        bytes,
+                        &[65535, 0, 0, 0, 0, 0, 0, 0, 0, 65535]
+                            .into_iter()
+                            .flat_map(u16::to_le_bytes)
+                            .collect::<Vec<_>>(),
+                    );
+                    doc["bufferViews"][storage]["byteStride"] = json!(8);
+                    attribute(
+                        doc,
+                        "TEXCOORD_0",
+                        json!({"bufferView":storage,"componentType":5123,"type":"VEC2","count":3,"normalized":true}),
+                    );
+                } else {
+                    sparse_uv(doc, bytes, &[0, 2], 2);
+                }
+            },
+            |scene| {
+                let mut vertices = NcOutputBuffer::new();
+                scene.mesh(0).into_result().unwrap().vertices(vertices.output(0, 3)).into_result().unwrap();
+                assert_eq!(vertices.as_slice().len(), 3);
+                for (vertex, uv) in vertices.as_slice().iter().zip([[1., 0.], [0., 0.], [0., 1.]]) {
+                    assert_eq!(vertex.joints, [0, 1, 2, 3]);
+                    assert_eq!(vertex.weights, [0.125, 0.25, 0.125, 0.5]);
+                    assert_eq!(vertex.uv, uv);
+                }
+                let animation = scene.animation().into_result().unwrap();
+                let pose = animation.create_pose().into_result().unwrap();
+                let mut palette = NcOutputBuffer::new();
+                pose.palette(0, palette.output(0, 5)).into_result().unwrap();
+                assert_eq!(palette.as_slice()[4].columns[3], [10., 0., 0., 1.]);
+                assert_eq!(scene.info().into_result().unwrap().center, [0.; 3]);
+            },
+        );
+    }
+}
