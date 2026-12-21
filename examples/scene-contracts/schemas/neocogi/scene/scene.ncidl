@@ -147,3 +147,11 @@ interface ISceneLoader {
     /// Read a local UTF-8 path at offset zero. Relative references resolve beside the file.
     fn load(&self, path: &[u8]) -> ComResult<ComBox<ISceneLoad>, Status>;
 }
+
+/// Optional import service for offline conversion. The viewer never needs it.
+interface ISceneConverter {
+    /// Read the local source and create a new NCB scene file. Both paths must
+    /// be nonempty UTF-8 at offset zero. A file failure returns a diagnostic.
+    /// Success returns no message. Existing output files are never replaced.
+    fn convert(&self, source: &[u8], destination: &[u8]) -> ComResult<ComOption<ComArc<INcString>>, Status>;
+}

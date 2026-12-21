@@ -1218,9 +1218,7 @@ dependencies = [
 name = "neocogi-example-plugins"
 version = "0.5.0-wip"
 dependencies = [
- "nc-serialization",
  "neocogi-com-sdk",
- "neocogi-example-stage",
  "neocogi-platform-contracts",
  "tempfile",
 ]
@@ -1236,11 +1234,14 @@ dependencies = [
 name = "neocogi-gltf"
 version = "0.5.0-wip"
 dependencies = [
+ "base64 0.13.1",
  "gltf",
  "neocogi-com-sdk",
  "neocogi-scene-contracts",
+ "neocogi-scene-runtime",
  "rs-math3d",
  "serde_json",
+ "urlencoding",
 ]
 
 [[package]]
@@ -1322,6 +1323,7 @@ name = "neocogi-platform-examples"
 version = "0.5.0-wip"
 dependencies = [
  "image",
+ "nc-serialization",
  "neocogi-com-host",
  "neocogi-com-sdk",
  "neocogi-example-plugins",
@@ -1330,6 +1332,7 @@ dependencies = [
  "neocogi-platform",
  "neocogi-platform-contracts",
  "neocogi-scene-contracts",
+ "neocogi-scene-ncb",
  "neocogi-viewer-contracts",
  "neocogi-viewer-dylib",
  "rs-math3d",
@@ -1365,6 +1368,26 @@ version = "0.5.0-wip"
 dependencies = [
  "neocogi-com-sdk",
  "neocogi-idl",
+]
+
+[[package]]
+name = "neocogi-scene-ncb"
+version = "0.5.0-wip"
+dependencies = [
+ "neocogi-com",
+ "neocogi-com-sdk",
+ "neocogi-scene-contracts",
+ "neocogi-scene-runtime",
+]
+
+[[package]]
+name = "neocogi-scene-runtime"
+version = "0.5.0-wip"
+dependencies = [
+ "image",
+ "neocogi-com-sdk",
+ "neocogi-scene-contracts",
+ "rs-math3d",
 ]
 
 [[package]]

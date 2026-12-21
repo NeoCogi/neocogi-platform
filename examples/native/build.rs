@@ -1,7 +1,7 @@
 //! Optional local artwork is staged as file slots; ordinary builds never download assets.
 #[path = "gltf/artwork.rs"]
 mod artwork;
-use artwork::{DOWNLOADS, LICENSES, STAGED_DIR};
+use artwork::{CONVERSIONS, DOWNLOADS, LICENSES, STAGED_DIR};
 
 /// Stages present local artwork using the contracts crate's shared resource ownership policy.
 fn main() {
@@ -27,11 +27,18 @@ fn main() {
         return;
     };
     println!("cargo::rustc-env=NEOCOGI_PLUGIN_STAGE_DIR={}", output.display());
-    if DOWNLOADS.iter().all(|name| downloads.join(name).is_file()) {
+    let originals = DOWNLOADS.iter().all(|name| downloads.join(name).is_file());
+    if originals {
         println!("cargo::rustc-cfg=example_assets_available");
+    }
+    // A converted model can ship on its own, even if its original has been
+    // removed. Include a local HDR when available and always ship the notices.
+    if originals || CONVERSIONS.iter().any(|name| downloads.join(name).is_file()) {
         let resources = DOWNLOADS
             .into_iter()
+            .chain(CONVERSIONS)
             .map(|name| (name, downloads.join(name)))
+            .filter(|(_, file)| file.is_file())
             .chain(LICENSES.into_iter().map(|name| (name, gltf.join(name))))
             .map(|(name, source)| Resource {
                 source,

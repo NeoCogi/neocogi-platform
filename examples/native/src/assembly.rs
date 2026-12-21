@@ -2,9 +2,15 @@
 use crate::sdk::render::{abi::RenderError, platform::PlatformAbi};
 use neocogi_com_sdk::ComArc;
 
+neocogi_example_stage::stage_serialization!();
 neocogi_example_stage::stage_gltf!();
-
+neocogi_example_stage::stage_ncb!();
 neocogi_example_stage::stage_viewer!();
+
+/// NCB scene provider available independently from the glTF importer.
+pub fn ncb_filename() -> String {
+    format!("{}nc_scene_ncb{}", std::env::consts::DLL_PREFIX, std::env::consts::DLL_SUFFIX)
+}
 
 /// Private viewer plugin on the executable's target OS.
 pub fn viewer_filename() -> String {

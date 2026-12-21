@@ -19,7 +19,7 @@ fn stage(variable: &str) -> TokenStream {
     TokenStream::new()
 }
 
-/// Stage both codecs when compiling the dynamic Platform loader.
+/// Stage the NCB and JSON codecs for hosts and the converter.
 #[proc_macro]
 pub fn stage_serialization(_: TokenStream) -> TokenStream {
     stage("CARGO_CDYLIB_FILE_NC_SERIALIZATION_nc_serialization")
@@ -35,4 +35,10 @@ pub fn stage_gltf(_: TokenStream) -> TokenStream {
 #[proc_macro]
 pub fn stage_viewer(_: TokenStream) -> TokenStream {
     stage("CARGO_CDYLIB_FILE_NEOCOGI_VIEWER_DYLIB_nc_viewer")
+}
+
+/// Deploy the independent NCB provider next to the model viewer.
+#[proc_macro]
+pub fn stage_ncb(_: TokenStream) -> TokenStream {
+    stage("CARGO_CDYLIB_FILE_NEOCOGI_SCENE_NCB_nc_scene_ncb")
 }

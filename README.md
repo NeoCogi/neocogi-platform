@@ -68,8 +68,8 @@ and ownership types.
 
 | Example features | Platform, renderer, shader compiler and audio | NCB and JSON codecs | Scene import and animation in the viewers |
 | --- | --- | --- | --- |
-| `static,glow` (default), `static,vulkan` or `static,wgpu` | Linked into the executable | Unused | Loaded from `nc_gltf` |
-| `dynamic` | Loaded from `nc_platform` | Loaded from `nc_serialization` | Loaded from `nc_gltf` |
+| `static,glow` (default), `static,vulkan` or `static,wgpu` | Linked into the executable | `nc_serialization` for NCB scenes | `nc_gltf` or `nc_scene_ncb` |
+| `dynamic` | Loaded from `nc_platform` | Loaded from `nc_serialization` | `nc_gltf` or `nc_scene_ncb` |
 
 Use `--no-default-features` when changing modes or backends. For a shared
 Platform, select the backend when building `neocogi-platform-dylib` and pass
@@ -104,12 +104,17 @@ cargo build --locked -p neocogi-platform-dylib --no-default-features --features 
 cargo run --locked -p neocogi-platform-examples --bin gltf_brainstem --no-default-features --features dynamic
 ~~~
 
-The application build stages all four libraries in `target/debug/lib/` on Linux.
-Cargo builds the published `nc-serialization` and private `nc_gltf` libraries
-with the application's target and profile. The linked host passes a scene and
-Platform to the [independent viewer plugin](examples/viewer/). The
-[scene contracts](examples/scene-contracts/) and [glTF provider](examples/gltf/)
-are unpublished examples. See [native assembly and relocation](examples/native/README.md).
+The dynamic build stages five libraries under `target/debug/lib/` on Linux.
+The host loads one scene provider and passes the scene to [the viewer plugin](examples/viewer/).
+All crates under `examples/` are unpublished. See [native assembly and relocation](examples/native/README.md).
+
+To run the same viewer with a converted scene, run the headless converter once
+and add `--ncb`. The converter embeds the original JPEG or PNG bytes.
+
+~~~sh
+cargo run --locked -p neocogi-platform-examples --bin gltf_to_ncb -- examples/native/gltf/assets/BrainStem.glb
+cargo run --locked -p neocogi-platform-examples --bin gltf_brainstem -- --ncb
+~~~
 
 Left-drag rotates, right/middle-drag pans, and the wheel zooms. Press R to reset,
 Space to pause animation, B to toggle the skybox, or Escape to close. See the [example guide](examples/native/gltf/README.md)

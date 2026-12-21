@@ -114,7 +114,7 @@ jobs:
           cargo tools fetch-gltf-examples
       - name: glTF import, arcball and native pixel regressions
         run: |
-          cargo test --locked -p neocogi-gltf -p neocogi-gltf-dylib -- --include-ignored
+          cargo test --locked -p neocogi-gltf -p neocogi-gltf-dylib -p neocogi-scene-runtime -p neocogi-scene-ncb -p neocogi-viewer-dylib -- --include-ignored
           xvfb-run -a cargo test --locked -p neocogi-platform-examples --test shader_corpus --test gltf_scene --test gltf_environment --test gltf_material --test gltf_camera --test gltf_viewer --no-default-features --features static,${{ matrix.backend }},test-support -- --include-ignored --test-threads=1
       - name: Standalone glTF applications
         run: |
@@ -124,7 +124,7 @@ jobs:
         run: |
           cargo test --locked -p neocogi-platform-dylib --no-default-features --features ${{ matrix.backend }}
           cargo build --locked -p neocogi-platform-dylib --no-default-features --features ${{ matrix.backend }}
-          NEOCOGI_TEST_BACKEND=${{ matrix.backend }} xvfb-run -a cargo test --locked -p neocogi-platform-examples --no-default-features --features dynamic --test graphs --test deployment --test gltf_scene --test triangle -- --include-ignored --test-threads=1
+          NEOCOGI_TEST_BACKEND=${{ matrix.backend }} xvfb-run -a cargo test --locked -p neocogi-platform-examples --no-default-features --features dynamic --test graphs --test deployment --test gltf_scene --test gltf_viewer --test triangle -- --include-ignored --test-threads=1
       - name: Backend warnings
         run: |
           cargo clippy --locked -p neocogi-platform --all-targets --no-default-features --features ${{ matrix.backend }} -- -D warnings

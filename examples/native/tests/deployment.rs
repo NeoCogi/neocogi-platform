@@ -29,6 +29,7 @@ impl Deployment {
             env!("CARGO_BIN_EXE_triangle"),
             env!("CARGO_BIN_EXE_gltf_damaged_helmet"),
             env!("CARGO_BIN_EXE_gltf_brainstem"),
+            env!("CARGO_BIN_EXE_gltf_to_ncb"),
         ];
         for source in binaries {
             fs::copy(source, before.join(Path::new(source).file_name().unwrap())).unwrap();
@@ -44,6 +45,7 @@ impl Deployment {
             neocogi_example_plugins::serialization_filename(),
             neocogi_platform_examples::gltf_filename(),
             &neocogi_platform_examples::viewer_filename(),
+            &neocogi_platform_examples::ncb_filename(),
         ] {
             fs::copy(profile.join("lib").join(filename), before.join("lib").join(filename)).unwrap();
         }
@@ -302,4 +304,35 @@ fn relocated_viewer_is_separate_from_scene_import() {
             "{message}"
         );
     }
+}
+
+/// The converter requires no presentation stack. Playback then needs neither
+/// the original file nor its importer and resolves the default --ncb location.
+#[test]
+#[ignore = "requires fetched BrainStem, HDR and a native display or offscreen Glow"]
+fn relocated_ncb_uses_only_the_selected_importer() {
+    let app = Deployment::new(true);
+    let lib = app.root.join("lib");
+    let viewer = lib.join(neocogi_platform_examples::viewer_filename());
+    let platform = lib.join(neocogi_example_plugins::library_filename());
+    for path in [&viewer, &platform] {
+        fs::rename(path, path.with_extension("disabled")).unwrap();
+    }
+    let source = app.root.join(STAGED_DIR).join(artwork::BRAINSTEM);
+    let output = app.run("gltf_to_ncb", &[source.to_str().unwrap()], false);
+    assert!(output.status.success(), "{}", String::from_utf8_lossy(&output.stderr));
+    for path in [&viewer, &platform] {
+        fs::rename(path.with_extension("disabled"), path).unwrap();
+    }
+    assert!(app.root.join(STAGED_DIR).join(artwork::CONVERSIONS[0]).is_file());
+    fs::remove_file(source).unwrap();
+    fs::remove_file(lib.join(neocogi_platform_examples::gltf_filename())).unwrap();
+    let output = app.run("gltf_brainstem", &["--ncb", "--frames", "3", "--time", "1"], true);
+    assert!(output.status.success(), "{}", String::from_utf8_lossy(&output.stderr));
+    assert!(String::from_utf8_lossy(&output.stdout).contains("Rendered 3"));
+    let plugin = lib.join(neocogi_platform_examples::ncb_filename());
+    fs::remove_file(&plugin).unwrap();
+    let output = app.run("gltf_brainstem", &["--ncb", "--frames", "1"], false);
+    assert!(!output.status.success());
+    assert!(String::from_utf8_lossy(&output.stderr).contains(&plugin.display().to_string()));
 }

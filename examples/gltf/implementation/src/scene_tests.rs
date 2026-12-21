@@ -51,7 +51,7 @@ fn fixture(change: impl FnOnce(&mut Value, &mut Vec<u8>)) -> Result<Scene> {
     });
     change(&mut document, &mut bytes);
     let parsed = gltf::Gltf::from_slice(&serde_json::to_vec(&document).unwrap()).map_err(|e| e.to_string())?;
-    Scene::import(parsed.document, vec![gltf::buffer::Data(bytes)], vec![])
+    import(parsed.document, vec![gltf::buffer::Data(bytes)], vec![])
 }
 
 /// Checks parent ordering, weight normalization, absent inverse binds and skin-space ownership.
@@ -217,28 +217,6 @@ fn rejects_unsupported_and_inconsistent_inputs() {
     assert!(fixture(|d, _| d["nodes"][1]["children"] = json!([2])).is_err());
 }
 
-/// Exact key boundaries, clamping and antipodal quaternions avoid jumps and NaNs.
-#[test]
-fn interpolation_boundaries_and_shortest_arc() {
-    assert_eq!(interval(&[1., 2., 3.], 0., false), (0, 1, 0.));
-    assert_eq!(interval(&[1., 2., 3.], 2., false), (1, 2, 0.));
-    assert_eq!(interval(&[1., 2., 3.], 4., false), (2, 2, 0.));
-    assert_eq!(interval(&[1.], 1., false), (0, 0, 0.));
-    assert_eq!(interval(&[0., 2.], 1., true), (0, 1, 0.));
-    let same = slerp(Quatf::identity(), Quatf::new(0., 0., 0., -1.), 0.5);
-    assert_eq!([same.x, same.y, same.z, same.w], [0., 0., 0., 1.]);
-    let halfway = slerp(Quatf::identity(), Quatf::new(0., 0., 1., 0.), 0.5);
-    assert!((halfway.z - 0.5_f32.sqrt()).abs() < 1e-6);
-    let rotated = halfway.mat4() * Vec4f::new(1., 0., 0., 0.);
-    assert!(rotated.x.abs() < 1e-6 && (rotated.y - 1.).abs() < 1e-6);
-    // Near-parallel keys use the linear limit, with final normalization owned by the library.
-    let small = Quatf::of_axis_angle(&Vec3f::new(0., 0., 1.), 0.001);
-    let midway = slerp(Quatf::identity(), small, 0.5);
-    let rotated = midway.mat4() * Vec4f::new(1., 0., 0., 0.);
-    assert!((rotated.y - 0.0005_f32.sin()).abs() < 1e-6);
-    assert!((midway.length() - 1.).abs() < 1e-6);
-}
-
 /// Bounds remain finite when the radius fits f32 but the old squared-distance sum would overflow.
 #[test]
 fn large_scene_bounds_use_a_representable_radius() {
@@ -288,11 +266,11 @@ fn adjacent_large_coordinates_remain_inside_the_camera_sphere() {
 #[ignore = "requires cargo tools fetch-gltf-examples"]
 fn pinned_assets_import_and_brainstem_deforms() {
     let directory = Path::new(env!("CARGO_MANIFEST_DIR")).join("../../native/gltf/assets");
-    let helmet = Scene::load(&directory.join("DamagedHelmet.glb")).unwrap();
+    let helmet = load(&directory.join("DamagedHelmet.glb")).unwrap();
     assert_eq!(helmet.primitives.len(), 1);
     assert_eq!(helmet.rig.duration, 0.0);
     assert!(helmet.materials[0].images.iter().all(|slot| matches!(slot, ImageSlot::Image(_))));
-    let brainstem = Scene::load(&directory.join("BrainStem.glb")).unwrap();
+    let brainstem = load(&directory.join("BrainStem.glb")).unwrap();
     assert_eq!(brainstem.rig.skins[0].joints.len(), 18);
     assert!(brainstem.rig.duration > 0.0);
     assert!(brainstem.primitives.iter().all(|p| p.binding.skin.is_some()));
@@ -310,7 +288,7 @@ fn pinned_assets_import_and_brainstem_deforms() {
 #[test]
 fn borrowed_mesh_streams_validate_ranges_and_indices() {
     use neocogi_com_sdk::{NcOutputBuffer, NC_E_OUT_OF_RANGE};
-    let scene = crate::LoadedScene::publish(fixture(|_, _| {}).unwrap()).unwrap();
+    let scene = neocogi_scene_runtime::publish(fixture(|_, _| {}).unwrap()).unwrap();
     let info = scene.info().into_result().unwrap();
     assert_eq!(info.meshes, 1);
     assert_eq!(scene.mesh(info.meshes).into_result().err(), Some(NC_E_OUT_OF_RANGE));
@@ -335,7 +313,7 @@ fn borrowed_mesh_streams_validate_ranges_and_indices() {
 #[test]
 fn sampled_poses_outlive_all_scene_owners() {
     use neocogi_com_sdk::{NcOutputBuffer, NC_E_OUT_OF_RANGE};
-    let scene = crate::LoadedScene::publish(fixture(|_, _| {}).unwrap()).unwrap();
+    let scene = neocogi_scene_runtime::publish(fixture(|_, _| {}).unwrap()).unwrap();
     let animation = scene.animation().into_result().unwrap();
     drop(scene);
     assert_eq!(animation.duration().into_result().unwrap(), 2.);
@@ -354,4 +332,50 @@ fn sampled_poses_outlive_all_scene_owners() {
     moving.sample(f32::NAN).into_result().unwrap();
     moving.palette(0, matrices.output(0, 1)).into_result().unwrap();
     assert_eq!(matrices.as_slice()[0].columns[3], [0., 3., 0., 1.]);
+}
+
+/// Typed deserialization verifies shape. Recheck all references and numerical
+/// invariants independently before either provider publishes callable objects.
+#[test]
+fn invalid_scene_relationships_reject_before_sampling() {
+    let reject = |mutate: fn(&mut Scene)| {
+        let mut scene = fixture(|_, _| {}).unwrap();
+        scene.validate().unwrap();
+        mutate(&mut scene);
+        assert!(scene.validate().is_err());
+        assert!(neocogi_scene_runtime::publish(scene).is_err());
+    };
+    reject(|s| s.rig.order[0] = usize::MAX);
+    reject(|s| s.rig.order[1] = s.rig.order[0]);
+    reject(|s| s.rig.nodes[0].parent = Some(0));
+    reject(|s| s.rig.skins[0].joints[0] = usize::MAX);
+    reject(|s| s.rig.skins[0].inverse_bind.clear());
+    reject(|s| s.rig.channels[0].times.clear());
+    reject(|s| s.rig.channels[0].times[0] = f32::NAN);
+    reject(|s| s.rig.channels[0].node = usize::MAX);
+    reject(|s| s.rig.duration = f32::INFINITY);
+    reject(|s| s.primitives[0].binding.skin = Some(usize::MAX));
+    reject(|s| s.primitives[0].binding.node = usize::MAX);
+    reject(|s| s.primitives[0].indices[0] = u32::MAX);
+    reject(|s| s.primitives[0].vertices[0].weights = [0.; 4]);
+    reject(|s| s.primitives[0].vertices[0].joints[0] = u32::MAX);
+    reject(|s| s.primitives[0].material = usize::MAX);
+    reject(|s| s.materials[0].images[0] = ImageSlot::Image(0));
+    reject(|s| {
+        s.images.push(Image {
+            width: u32::MAX,
+            height: u32::MAX,
+            pixels: vec![1],
+        })
+    });
+}
+
+/// Embedded data and local resources are the only supported URI families.
+#[test]
+fn encoded_image_uri_is_exact_and_failures_are_owned() {
+    let base = Path::new(".");
+    assert_eq!(read_image_uri(base, "data:image/png;base64,AAECAwQ=").unwrap(), [0, 1, 2, 3, 4]);
+    for invalid in ["data:malformed", "data:image/png;base64,***", "https://invalid.example/texture.jpg", "%ff.png"] {
+        assert!(read_image_uri(base, invalid).is_err());
+    }
 }

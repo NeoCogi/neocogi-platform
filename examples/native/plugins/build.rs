@@ -1,4 +1,4 @@
-//! Resolve the deployment root for both target libraries and stage the prebuilt Platform.
+//! Resolve the deployment root and stage the prebuilt Platform library.
 use std::path::{Path, PathBuf};
 #[path = "src/artifacts.rs"]
 pub mod artifacts;
@@ -20,7 +20,6 @@ fn main() {
     .expect("resolve native layout");
     let Some(profile_root) = layout.profile else {
         println!("cargo::rustc-env=NEOCOGI_PLUGIN_BUILD_PROFILE=");
-        println!("cargo::rustc-env=NEOCOGI_PLUGIN_STAGE_DIR=");
         println!("cargo::warning=Native shim staging needs NEOCOGI_CARGO_PROFILE_DIR set to the absolute Cargo final profile directory");
         return;
     };
@@ -29,7 +28,6 @@ fn main() {
     println!("cargo::rustc-env=NEOCOGI_PLUGIN_BUILD_PROFILE={profile}");
     let output = layout.destination.expect("a known profile supplies the default deployment destination");
     let system = artifacts::System::from_os(&std::env::var("CARGO_CFG_TARGET_OS").expect("Cargo target OS"));
-    println!("cargo::rustc-env=NEOCOGI_PLUGIN_STAGE_DIR={}", output.display());
     stage_prebuilt(&profile_root, &output, artifacts::library_filename(system));
 }
 

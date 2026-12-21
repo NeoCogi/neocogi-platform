@@ -18,9 +18,19 @@ fn emissive_scene(factor: Option<[f32; 3]>, pixel: Option<[u8; 4]>) -> Scene {
 
 /// Builds one localized input file and lets a fixture author its own transforms or material maps.
 fn triangle_scene(factor: Option<[f32; 3]>, pixel: Option<[u8; 4]>, customize: impl FnOnce(&std::path::Path, &mut serde_json::Value, &mut Vec<u8>)) -> Scene {
-    use serde_json::json;
     let directory = tempfile::tempdir().unwrap();
-    let root = directory.path();
+    let path = write_triangle(directory.path(), factor, pixel, customize);
+    Scene::load(&path).unwrap()
+}
+
+/// Author a real multi-file asset for rendering and headless conversion.
+fn write_triangle(
+    root: &std::path::Path,
+    factor: Option<[f32; 3]>,
+    pixel: Option<[u8; 4]>,
+    customize: impl FnOnce(&std::path::Path, &mut serde_json::Value, &mut Vec<u8>),
+) -> std::path::PathBuf {
+    use serde_json::json;
     let mut bytes = Vec::new();
     floats(&mut bytes, [-1., -1., 0., 1., -1., 0., 0., 1., 0.]);
     floats(&mut bytes, [0., 0., 1., 0., 0., 1., 0., 0., 1.]);
@@ -50,7 +60,7 @@ fn triangle_scene(factor: Option<[f32; 3]>, pixel: Option<[u8; 4]>, customize: i
     std::fs::write(root.join("mesh.bin"), &bytes).unwrap();
     let path = root.join("scene.gltf");
     std::fs::write(&path, serde_json::to_vec(&document).unwrap()).unwrap();
-    Scene::load(&path).unwrap()
+    path
 }
 
 /// Reimports the same authored triangle with scaled binary positions and accessor bounds.
@@ -1020,4 +1030,45 @@ fn column_major_packing_preserves_exact_scalar_bits() {
     );
     assert_eq!(&bytes[..3], &[0x5a; 3]);
     assert_eq!(&bytes[3..], bits.into_iter().flat_map(u32::to_le_bytes).collect::<Vec<_>>());
+}
+
+/// A headless conversion embeds an external PNG byte for byte, including alpha.
+/// The result can be moved independently of the JSON, buffer and image files.
+#[test]
+fn headless_conversion_is_self_contained_and_rejects_corruption() {
+    use std::{fs, process::Command};
+    let input = tempfile::tempdir().unwrap();
+    let source = write_triangle(input.path(), Some([1., 0., 0.]), Some([42, 77, 101, 33]), |_, _, _| {});
+    let convert = || {
+        Command::new(env!("CARGO_BIN_EXE_gltf_to_ncb"))
+            .arg(&source)
+            .env("SDL_VIDEODRIVER", "invalid")
+            .output()
+            .unwrap()
+    };
+    let result = convert();
+    assert!(result.status.success(), "{}", String::from_utf8_lossy(&result.stderr));
+    let png = fs::read(input.path().join("emissive.png")).unwrap();
+    let file = source.with_extension("ncb");
+    let bytes = fs::read(&file).unwrap();
+    assert_eq!(&bytes[..4], b"NCB\x01");
+    assert!(bytes.windows(png.len()).any(|window| window == png));
+    assert!(!convert().status.success(), "must preserve existing output");
+    assert_eq!(fs::read(&file).unwrap(), bytes);
+    drop(input);
+    let output = tempfile::tempdir().unwrap();
+    let path = output.path().join("converted asset.ncb");
+    fs::write(&path, &bytes).unwrap();
+    let scene = launch::load_scene(launch::Source::Ncb, &path).unwrap();
+    let snapshot = Scene::snapshot(scene.as_com_ref()).unwrap();
+    assert_eq!(snapshot.images[0].pixels, [42, 77, 101, 33]);
+    assert_eq!(snapshot.primitives[0].indices, [0, 1, 2]);
+    let mut wrong_schema = bytes.clone();
+    wrong_schema[8] ^= 1;
+    let mut trailing = bytes.clone();
+    trailing.push(0);
+    for invalid in [wrong_schema, trailing, bytes[..bytes.len() - 1].to_vec(), b"not NCB".to_vec()] {
+        fs::write(&path, invalid).unwrap();
+        assert!(launch::load_scene(launch::Source::Ncb, &path).is_err());
+    }
 }

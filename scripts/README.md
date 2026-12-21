@@ -33,7 +33,7 @@ application builds and build scripts never invoke these tools.
 Shader qualification requires fetched glTF assets, `glslangValidator`, `spirv-val`
 and a working native display/GPU. Choose `vulkan`, `glow` or `wgpu`; each invocation
 validates that renderer's encoding and the virtual WGSL fixtures before building
-the selected Platform library and staging the serialization, glTF and viewer plugins.
+the selected Platform library and staging the serialization, viewer and scene plugins.
 Run all three backends to cover every output writer.
 The default is three 300-frame samples per application, with a three-frame warmup
 and fixed glTF animation time 1. Measurements include process startup/teardown;
@@ -62,9 +62,9 @@ path components before creating the report. Qualification then uses
 private final and intermediate directories for the corpus, provider and three
 explicitly named applications. The workspace receipts must match the selected
 package, manifest, target kind and features and point to files in that run's
-final directory for applications and Platform. The locked `nc-serialization`
-dependency and private `neocogi-gltf-dylib` and the viewer each supply one cdylib receipt in
-the private intermediate directory. The example build stages all four plugins
+final directory for applications and Platform. The serializer, viewer and both
+scene providers each supply a cdylib receipt in the private intermediate
+directory. The example build stages all five plugins
 and artwork. Qualification copies the three executable receipts
 into the same private draft and checks the SHA-256 of each staged file against
 its source before publishing `candidate/`.

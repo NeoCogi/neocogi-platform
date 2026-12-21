@@ -67,23 +67,25 @@ for NCB and JSON. The codec implementation stays in that library.
 
 The unpublished [scene contracts](../../examples/scene-contracts/) describe
 meshes, materials, images and sampled transforms independently of Platform.
-Both native viewers use these interfaces to load [the glTF provider](../../examples/gltf/)
-from `nc_gltf`, even with a linked Platform. Parsing, validation and pose
-evaluation stay in the plugin. The [viewer plugin](../../examples/viewer/) owns lighting, GPU resource
+The host selects the [glTF provider](../../examples/gltf/) or the
+[NCB provider](../../examples/scene-ncb/). They share the [CPU scene runtime](../../examples/scene-runtime/)
+for validation, image decoding and pose evaluation. The converter queries
+`ISceneConverter` on the glTF loader and uses the host's dynamic serialization
+provider. The [viewer plugin](../../examples/viewer/) owns lighting, GPU resource
 creation and rendering. Its separate contract imports Platform and scene types.
 The application selects providers and parses the command line. The published packages have no scene dependency.
 
 `cargo build -p neocogi-platform-dylib --no-default-features --features glow`
 builds the normal platform library. The application build script stages it from
 the profile's output directory beside applications. Dynamic examples compile with
-only `dynamic`. Their private loader stages both libraries and checks the
+only `dynamic`. Their private loader checks the
 serialization factory before acquiring the Platform root. The Platform descriptor
 identifies the backend. Optional `--backend` verifies it. Application Cargo backend features select
 static implementations only.
 No build script invokes Cargo. The contracts crate's `build::layout` owns output
 policy and resource snapshots. Build scripts stage Platform and artwork. The
 unpublished examples use a private procedural macro to stage Cargo's target
-serialization and scene artifacts at compile time. See
+serialization, viewer and scene artifacts at compile time. See
 [native staging](../contracts/NATIVE_LAYOUT.md).
 
 NeoCogi UI remains a separate consumer owning retained trees, widgets, themes,

@@ -1,7 +1,7 @@
 //! Build the profiler input in private Cargo roots and publish one verified native deployment.
 use super::{APPLICATIONS, Backend, Options};
 use crate::{
-    artwork::{DOWNLOADS, LICENSES, STAGED_DIR},
+    artwork::{CONVERSIONS, DOWNLOADS, LICENSES, STAGED_DIR},
     assets::{digest, gltf_download_directory, require_gltf_downloads},
     cargo_artifacts::{ArtifactReceipt, CargoDirectories, owned_artifact, receipts},
     workspace::{Member, Workspace},
@@ -65,6 +65,8 @@ pub(super) struct Deployment {
     scene: BuiltArtifact,
     /// Format-independent presentation plugin used by both model workloads.
     viewer: BuiltArtifact,
+    /// Separately staged reader for converted scenes.
+    ncb: BuiltArtifact,
     /// One checked executable per measured workload, keyed by target name.
     applications: BTreeMap<&'static str, BuiltArtifact>,
     /// Required model, HDR and license files plus any authored cache staged before warmup.
@@ -257,6 +259,7 @@ pub(super) fn prepare(workspace: &Workspace, options: &Options, output: &Path, l
     require_gltf_downloads(&authored)?;
     let shim = workspace.member(SHIM, "crates/platform-dylib/Cargo.toml")?;
     let examples = workspace.member(EXAMPLES, "examples/native/Cargo.toml")?;
+    let ncb = workspace.member("neocogi-scene-ncb", "examples/scene-ncb/Cargo.toml")?;
     let viewer = workspace.member("neocogi-viewer-dylib", "examples/viewer/dylib/Cargo.toml")?;
     let gltf = workspace.member("neocogi-gltf-dylib", "examples/gltf/dylib/Cargo.toml")?;
     let artifacts = tempfile::Builder::new()
@@ -354,6 +357,7 @@ pub(super) fn prepare(workspace: &Workspace, options: &Options, output: &Path, l
     };
     let scene = plugin(gltf, "nc_gltf")?;
     let viewer = plugin(viewer, "nc_viewer")?;
+    let ncb = plugin(ncb, "nc_scene_ncb")?;
     let codec = serialization_artifact(&records, &intermediate)?;
     let codec_relative = Path::new("lib").join(codec.path.file_name().context("serialization filename")?);
     let serialization = codec.verify(draft.path(), &codec_relative)?;
@@ -375,6 +379,7 @@ pub(super) fn prepare(workspace: &Workspace, options: &Options, output: &Path, l
     let mut assets = Vec::new();
     for (name, directory) in DOWNLOADS
         .into_iter()
+        .chain(CONVERSIONS.into_iter().filter(|name| authored.join(name).is_file()))
         .map(|name| (name, authored.as_path()))
         .chain(LICENSES.into_iter().map(|name| (name, authored.parent().expect("glTF source location"))))
     {
@@ -399,6 +404,7 @@ pub(super) fn prepare(workspace: &Workspace, options: &Options, output: &Path, l
             serialization,
             scene,
             viewer,
+            ncb,
             applications,
             assets,
         },

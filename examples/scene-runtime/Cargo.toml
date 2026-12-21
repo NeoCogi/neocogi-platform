@@ -1,0 +1,14 @@
+[package]
+name = "neocogi-scene-runtime"
+version.workspace = true
+publish = false
+edition.workspace = true
+license.workspace = true
+repository.workspace = true
+description = "Shared CPU scene, animation and typed NCB scene documents"
+
+[dependencies]
+image = { version = "0.25.10", default-features = false, features = ["jpeg", "png"] }
+neocogi-scene-contracts.workspace = true
+neocogi-com-sdk = { workspace = true, features = ["std", "macros", "runtime"] }
+rs-math3d.workspace = true

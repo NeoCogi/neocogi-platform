@@ -2,7 +2,7 @@
 #![cfg(not(target_arch = "wasm32"))]
 use std::{collections::HashSet, fs, path::Path, process::Command};
 
-/// Platform is a normal cdylib. Serialization and glTF use artifact-only dependencies.
+/// Platform is a normal cdylib. The application builds all remaining plugins as artifacts.
 #[test]
 fn cargo_declares_native_providers_as_shared_libraries() {
     let output = Command::new(env!("CARGO"))
@@ -21,7 +21,8 @@ fn cargo_declares_native_providers_as_shared_libraries() {
     assert_eq!(targets[0]["crate_types"], serde_json::json!(["cdylib"]));
 
     for (package, provider) in [
-        ("neocogi-example-plugins", "nc-serialization"),
+        ("neocogi-platform-examples", "nc-serialization"),
+        ("neocogi-platform-examples", "neocogi-scene-ncb"),
         ("neocogi-platform-examples", "neocogi-gltf-dylib"),
         ("neocogi-platform-examples", "neocogi-viewer-dylib"),
     ] {
@@ -35,7 +36,11 @@ fn cargo_declares_native_providers_as_shared_libraries() {
         "neocogi-viewer",
         "neocogi-viewer-contracts",
         "neocogi-viewer-dylib",
+        "neocogi-platform-examples",
+        "neocogi-example-plugins",
         "neocogi-example-stage",
+        "neocogi-scene-ncb",
+        "neocogi-scene-runtime",
         "neocogi-scene-contracts",
         "neocogi-gltf",
         "neocogi-gltf-dylib",
@@ -47,7 +52,7 @@ fn cargo_declares_native_providers_as_shared_libraries() {
 }
 
 /// Cargo's build dependencies default to opt-level 0 and unwinding even in min-size.
-/// Inspect the planned compiler settings for both artifacts and their implementations.
+/// Inspect the planned compiler settings for the artifacts and their implementations.
 #[test]
 fn example_plugins_use_the_viewers_min_size_profile() {
     let output = Command::new(env!("CARGO"))
@@ -81,6 +86,8 @@ fn example_plugins_use_the_viewers_min_size_profile() {
         "gltf",
         "neocogi_viewer",
         "nc_viewer",
+        "nc_scene_ncb",
+        "neocogi_scene_runtime",
     ] {
         let mut matches = units.iter().filter(|unit| unit["target"]["name"] == name);
         let plugin = matches.next().expect("target plugin unit");
@@ -107,6 +114,8 @@ fn platform_and_scene_providers_do_not_link_the_com_host_or_codecs() {
             "neocogi-gltf-dylib",
             "-p",
             "neocogi-viewer-dylib",
+            "-p",
+            "neocogi-scene-ncb",
             "--all-features",
             "--target",
             "all",
@@ -148,9 +157,7 @@ fn graph(features: &[&str], edges: &str) -> HashSet<String> {
         // Cargo tree includes artifact edges. Exclude only verified cdylibs
         // so an independent Rust dependency on an implementation still fails.
         command.args(["--prune", "neocogi-gltf-dylib", "--prune", "neocogi-viewer-dylib"]);
-        if features.contains(&"dynamic") {
-            command.args(["--prune", "nc-serialization"]);
-        }
+        command.args(["--prune", "nc-serialization", "--prune", "neocogi-scene-ncb"]);
     }
     let output = command.output().unwrap();
     assert!(output.status.success(), "{}", String::from_utf8_lossy(&output.stderr));
@@ -198,11 +205,21 @@ fn scene_loading_is_dynamic_even_with_a_static_platform() {
         let linked = graph(features, "normal");
         assert!(linked.contains("neocogi-scene-contracts"));
         assert!(linked.contains("neocogi-viewer-contracts"));
-        for implementation in ["neocogi-viewer", "image", "neocogi-gltf", "gltf", "gltf-json", "gltf-derive"] {
+        for implementation in [
+            "clap",
+            "neocogi-scene-runtime",
+            "neocogi-com-serialization",
+            "neocogi-viewer",
+            "image",
+            "neocogi-gltf",
+            "gltf",
+            "gltf-json",
+            "gltf-derive",
+        ] {
             assert!(!linked.contains(implementation), "viewer links {implementation}");
         }
         let full = graph(features, "normal,build");
-        assert!(full.contains("neocogi-viewer-dylib"));
+        assert!(full.contains("neocogi-viewer-dylib") && full.contains("neocogi-scene-ncb") && full.contains("nc-serialization"));
         assert!(full.contains("neocogi-gltf-dylib") && full.contains("gltf"));
     }
 }
@@ -260,9 +277,9 @@ fn invalid_assembly_and_backend_subsets_report_only_selection_diagnostics() {
     }
 }
 
-/// Presentation consumes only the typed interfaces provided by the host.
+/// Neither the NCB reader nor presentation may link another input provider or backend.
 #[test]
-fn viewer_has_no_host_importer_or_graphics_backend() {
+fn viewer_and_ncb_reader_have_no_host_gltf_or_graphics_backend() {
     let output = Command::new(env!("CARGO"))
         .current_dir(env!("CARGO_MANIFEST_DIR"))
         .args([
@@ -271,6 +288,8 @@ fn viewer_has_no_host_importer_or_graphics_backend() {
             "--offline",
             "-p",
             "neocogi-viewer-dylib",
+            "-p",
+            "neocogi-scene-ncb",
             "--edges",
             "normal,build",
             "--prefix",

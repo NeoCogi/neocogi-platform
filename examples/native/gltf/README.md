@@ -24,9 +24,42 @@ cargo run --locked -p neocogi-platform-examples --bin gltf_brainstem
 | B | Show/hide the skybox while retaining environment lighting |
 | Escape or window close | Exit |
 
-Both viewers always load `nc_gltf` from `lib/` beside the executable. The
-[static and dynamic modes](../README.md) select how the viewer gets Platform.
-The scene plugin uses the same linked COM host in either mode.
+Both examples load `nc_viewer` and one scene provider from `lib/` beside the
+executable. The [static and dynamic modes](../README.md) select how the host
+acquires Platform. All plugins use one linked COM host.
+
+## Converting and loading NCB scenes
+
+After fetching the models, run the headless converter once for each desired
+asset. It accepts a local GLB or glTF and an optional destination. The default
+output is a sibling with the extension `.ncb`. The tool refuses to overwrite an
+existing file. No graphics device or display is needed.
+
+~~~sh
+cargo run --locked -p neocogi-platform-examples --bin gltf_to_ncb -- examples/native/gltf/assets/BrainStem.glb
+cargo run --locked -p neocogi-platform-examples --bin gltf_to_ncb -- examples/native/gltf/assets/DamagedHelmet.glb
+cargo run --locked -p neocogi-platform-examples --bin gltf_brainstem -- --ncb
+cargo run --locked -p neocogi-platform-examples --bin gltf_damaged_helmet -- --ncb
+~~~
+
+The next example build stages available conversions with the pinned artwork.
+Without `--ncb`, each example defaults to the original GLB. An explicit
+`--asset PATH` selects the NCB loader for a `.ncb` suffix or when combined with
+`--ncb`. Other paths use the glTF loader. Selection never retries another loader.
+The host parses these options with the standard library.
+
+The private [scene document](../../scene-runtime/src/archive.rs) uses the
+published serialization plugin's NCB codec. The `SCN1` schema holds indexed
+geometry, material factors, original compressed JPEG/PNG streams, hierarchy,
+skin bindings and animation keys. Textures retain their original bytes including
+PNG alpha. The NCB has no dependency on the source GLB, JSON, external mesh
+buffers or texture files. The HDR lighting panorama remains a separate viewer
+input. Keep the original asset licenses with converted files.
+
+The reader accepts at most 128 MiB of encoded data, 64 MiB of decoded RGBA8
+per image and 128 MiB of decoded images per scene. It rejects invalid indices,
+node orders, animation keys, unsupported versions and trailing data before
+publishing a scene. Both loaders share the same pose evaluation code.
 
 Both cameras initially fit the model's world-space bounds. Resize updates the
 projection without resetting orientation or pan. Focus loss and resize end
@@ -84,9 +117,11 @@ does not relicense these assets.
 Private example crates separate file handling from rendering. The
 [NCIDL scene contract](../../scene-contracts/schemas/neocogi/scene/scene.ncidl)
 defines the CPU data, interface lifetimes and typed output ranges. The
-[glTF implementation](../../gltf/implementation/) owns parsing, scene hierarchy,
-material and image decoding, animation and skin palettes. Its [cdylib](../../gltf/dylib/)
-exports the COM descriptor for `neocogi.examples.gltf`.
+[glTF implementation](../../gltf/implementation/) owns source parsing. Its
+[cdylib](../../gltf/dylib/) exposes `neocogi.examples.gltf`. The independent
+[NCB provider](../../scene-ncb/) exposes `neocogi.examples.scene_ncb`. Both
+use the [scene runtime](../../scene-runtime/) for image decoding, validation,
+animation and skin palettes.
 
 `ISceneLoader` accepts a local UTF-8 path. Each load owns its diagnostic or a
 shared `IScene`. Meshes, materials and images borrow from that scene. The

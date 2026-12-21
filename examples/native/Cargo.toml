@@ -27,7 +27,10 @@ neocogi-example-plugins = { path = "plugins", default-features = false, optional
 neocogi-scene-contracts.workspace = true
 neocogi-viewer-contracts.workspace = true
 neocogi-example-stage = { path = "plugins/stage" }
-# The viewer consumes only a target cdylib. The importer has no Rust link edge.
+# Target artifacts are never Rust link dependencies. The converter and both
+# Platform modes can acquire NCB independently of presentation.
+nc-serialization.workspace = true
+neocogi-scene-ncb = { path = "../scene-ncb", artifact = "cdylib" }
 neocogi-gltf-dylib = { path = "../gltf/dylib", artifact = "cdylib" }
 neocogi-viewer-dylib = { path = "../viewer/dylib", artifact = "cdylib" }
 
@@ -62,6 +65,10 @@ test = false
 name = "gltf_damaged_helmet"
 path = "src/bin/gltf_damaged_helmet.rs"
 test = false
+
+[[bin]]
+name = "gltf_to_ncb"
+path = "src/bin/gltf_to_ncb.rs"
 
 [[bin]]
 name = "gltf_brainstem"

@@ -8,6 +8,11 @@ repository.workspace = true
 description = "Example glTF scene importer and animation provider"
 
 [dependencies]
+# Match the URI and data URL handling used by the glTF reader. Conversion
+# needs the original image bytes before the image decoder expands them.
+base64 = "0.13.1"
+urlencoding = "2.1.3"
+neocogi-scene-runtime.workspace = true
 neocogi-scene-contracts.workspace = true
 neocogi-com-sdk = { workspace = true, features = ["std", "macros", "runtime"] }
 rs-math3d.workspace = true

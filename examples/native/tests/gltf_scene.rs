@@ -93,7 +93,7 @@ fn viewer_session_outlives_source_and_reports_a_single_run() {
     let viewer = launch::acquire::<IViewerAbi>(&neocogi_platform_examples::viewer_filename(), "neocogi.examples.viewer").unwrap();
     let dir = tempfile::tempdir().unwrap();
     let missing = dir.path().join("missing.hdr");
-    let source = launch::load_scene(&Path::new(env!("CARGO_MANIFEST_DIR")).join("gltf/assets/BrainStem.glb")).unwrap();
+    let source = launch::load_scene(launch::Source::Gltf, &Path::new(env!("CARGO_MANIFEST_DIR")).join("gltf/assets/BrainStem.glb")).unwrap();
     let mut session = viewer.prepare(source.as_com_ref()).into_result().unwrap();
     drop(source);
     drop(viewer);
@@ -117,4 +117,70 @@ fn viewer_session_outlives_source_and_reports_a_single_run() {
     let error = session.diagnostic().into_result().unwrap();
     drop(session);
     assert!(error.to_string_bounded(4096).unwrap().contains("missing.hdr"));
+}
+
+/// Compare every material, pixel, vertex and index as well as several poses.
+/// The converter and both loaders cross the real dynamic COM interfaces.
+#[test]
+#[ignore = "requires both pinned model downloads"]
+fn ncb_preserves_original_models_and_sampled_animation() {
+    let temp = tempfile::tempdir().unwrap();
+    for model in ["BrainStem", "DamagedHelmet"] {
+        let file = Path::new(env!("CARGO_MANIFEST_DIR")).join(format!("gltf/assets/{model}.glb"));
+        let output = temp.path().join(format!("{model}.ncb"));
+        let status = std::process::Command::new(env!("CARGO_BIN_EXE_gltf_to_ncb"))
+            .arg(&file)
+            .arg(&output)
+            .output()
+            .unwrap();
+        assert!(status.status.success(), "{}", String::from_utf8_lossy(&status.stderr));
+        if model == "DamagedHelmet" {
+            assert_original_jpegs(&file, &output);
+        }
+        let original = scene::Scene::load(&file).unwrap();
+        let loaded = launch::load_scene(launch::Source::Ncb, &output).unwrap();
+        let converted = scene::Scene::snapshot(loaded.as_com_ref()).unwrap();
+        drop(loaded);
+        assert_eq!(original.bounds(), converted.bounds());
+        assert_eq!(original.materials, converted.materials);
+        assert_eq!(original.images.len(), converted.images.len());
+        for (a, b) in original.images.iter().zip(&converted.images) {
+            assert_eq!((a.width, a.height), (b.width, b.height));
+            assert!(a.pixels == b.pixels);
+        }
+        assert_eq!(original.primitives.len(), converted.primitives.len());
+        let mut a = original.sampler().unwrap();
+        let mut b = converted.sampler().unwrap();
+        for (i, (left, right)) in original.primitives.iter().zip(&converted.primitives).enumerate() {
+            assert_eq!((left.joints, left.material), (right.joints, right.material));
+            assert!(left.vertices == right.vertices && left.indices == right.indices);
+            for t in [0., 0.37, 1., 5.5] {
+                a.sample(t).unwrap();
+                b.sample(t).unwrap();
+                let left = a.palette(i, left.joints).unwrap().map(|m| m.to_cols_array());
+                let right = b.palette(i, right.joints).unwrap().map(|m| m.to_cols_array());
+                assert!(left.eq(right), "mesh {i} at {t}");
+            }
+        }
+    }
+}
+
+/// Compare original compressed bytes as well as decoded texels. The pinned
+/// GLB contains one JSON chunk and one BIN chunk with five JPEG views.
+fn assert_original_jpegs(file: &Path, output: &Path) {
+    let glb = std::fs::read(file).unwrap();
+    let ncb = std::fs::read(output).unwrap();
+    let json_end = 20 + u32::from_le_bytes(glb[12..16].try_into().unwrap()) as usize;
+    let document: serde_json::Value = serde_json::from_slice(&glb[20..json_end]).unwrap();
+    let binary = &glb[json_end + 8..];
+    let images = document["images"].as_array().unwrap();
+    assert_eq!(images.len(), 5);
+    for image in images {
+        assert_eq!(image["mimeType"], "image/jpeg");
+        let view = &document["bufferViews"][image["bufferView"].as_u64().unwrap() as usize];
+        let offset = view["byteOffset"].as_u64().unwrap() as usize;
+        let count = view["byteLength"].as_u64().unwrap() as usize;
+        let jpeg = &binary[offset..offset + count];
+        assert_eq!(ncb.windows(count).filter(|w| *w == jpeg).count(), 1);
+    }
 }

@@ -1,0 +1,18 @@
+[package]
+name = "neocogi-scene-ncb"
+version.workspace = true
+publish = false
+edition.workspace = true
+license.workspace = true
+repository.workspace = true
+description = "Private NCB scene loader plugin"
+
+[dependencies]
+neocogi-scene-contracts.workspace = true
+neocogi-com-sdk = { workspace = true, features = ["std", "macros", "runtime"] }
+neocogi-scene-runtime.workspace = true
+neocogi-com.workspace = true
+
+[lib]
+name = "nc_scene_ncb"
+crate-type = ["cdylib"]

@@ -7,6 +7,11 @@ unchanged. Each application acquires and retains one Platform root. The two view
 load `nc_viewer` and the scene importer in both assembly modes. Triangle
 shares the Cargo package and stages these artifacts but never loads them.
 
+Use `gltf_to_ncb INPUT.glb [OUTPUT.ncb]` to prepare a binary scene without a
+window. The tool requires only the serializer and glTF plugin. Pass `--ncb`
+to either example to use its converted asset, or `--asset PATH.ncb` to select
+an explicit document. See the [conversion guide](gltf/README.md#converting-and-loading-ncb-scenes).
+
 All examples use S-expressions by default. Opt into `shader-python` to select the
 SDK's [Python-like Triangle shader](../../crates/platform/examples/triangle.pysh);
 static builds also enable that frontend in their linked provider. The glTF mesh
@@ -54,8 +59,8 @@ cargo run --profile min-size -p neocogi-platform-examples --bin gltf_brainstem -
 ~~~
 
 Both commands must use the same profile and target. The first builds
-`nc_platform`. The second builds `nc_serialization`, `nc_gltf` and `nc_viewer` and stages
-all four shared libraries under `lib/` beside the application.
+`nc_platform`. The second builds the serializer, both scene providers and
+`nc_viewer`, then stages all five libraries under `lib/` beside the application.
 The `min-size` profile applies `opt-level = "z"`, fat LTO and immediate abort
 to the viewer and its plugin artifacts. Cross-builds require the target linker
 for these cdylibs, even during `cargo check`. See
@@ -96,7 +101,9 @@ Dynamic assembly loads the `nc.serialization` plugin, checks its typed
 The serializer provides both NCB and JSON. Only the final shared libraries export
 discovery. `cargo tree` includes artifact dependencies even when they provide
 only a shared library. The viewers link the [scene contracts](../scene-contracts/)
-and acquire `ISceneLoader` from `nc_gltf` for parsing and animation.
+and acquire `ISceneLoader` from either `nc_gltf` or `nc_scene_ncb`.
+Both loaders use the same CPU scene model and animation logic. Static
+Platform also loads `nc_serialization` when the NCB loader is selected.
 The host passes a borrowed scene to the [viewer service](../viewer/contracts/).
 The viewer plugin owns all presentation code and the rendering loop.
 
@@ -117,15 +124,16 @@ To relocate a deployment, copy the executable, `lib/` and `assets/gltf/` from
 the same Cargo profile into a fresh application directory. Both directories
 are resolved relative to the executable, independently of the current directory.
 
-| Target | Dynamic serialization | Dynamic Platform | Scene importer | Viewer in both modes |
-| --- | --- | --- | --- | --- |
-| Linux | `libnc_serialization.so` | `libnc_platform.so` | `libnc_gltf.so` | `libnc_viewer.so` |
-| macOS | `libnc_serialization.dylib` | `libnc_platform.dylib` | `libnc_gltf.dylib` | `libnc_viewer.dylib` |
-| Windows | `nc_serialization.dll` | `nc_platform.dll` | `nc_gltf.dll` | `nc_viewer.dll` |
+| Target | Serialization | Dynamic Platform | glTF | NCB | Viewer |
+| --- | --- | --- | --- | --- | --- |
+| Linux | `libnc_serialization.so` | `libnc_platform.so` | `libnc_gltf.so` | `libnc_scene_ncb.so` | `libnc_viewer.so` |
+| macOS | `libnc_serialization.dylib` | `libnc_platform.dylib` | `libnc_gltf.dylib` | `libnc_scene_ncb.dylib` | `libnc_viewer.dylib` |
+| Windows | `nc_serialization.dll` | `nc_platform.dll` | `nc_gltf.dll` | `nc_scene_ncb.dll` | `nc_viewer.dll` |
 
-The explicit asset download remains separate from compilation. When all pinned
-models/HDR are present, build stages their files and checked-in license notices
-as exclusive file slots. Ordinary builds without artwork still compile; viewers
+The explicit asset download remains separate from compilation. With the pinned
+artwork or a converted model present, Cargo stages the available sample assets
+and license notices in individual slots. Converted scenes can be deployed
+without their original files. Ordinary builds without artwork still compile. Viewers
 then diagnose missing runtime assets. The sibling source-keyed IBL cache is runtime
 data and is not a build-owned slot, so rebuilding does not prune it. No downloads
 or lighting bake occur in build scripts.

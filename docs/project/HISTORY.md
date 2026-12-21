@@ -18,11 +18,12 @@ JSON alongside `nc_platform` for rendering, shader compilation and audio.
 Cargo now builds the serializer for the viewer's target and profile, including
 the full `min-size` optimizations. Cross-builds no longer need a COM checkout.
 
-Both native viewers now load `nc_gltf` from `lib/` even with a static Platform.
-The private scene contracts, importer and shared library live under `examples/`.
-The plugin owns parsing and animation. An independent pose keeps the rig alive
-after the viewer releases its scene and upload data. Cargo stages the scene
-library automatically. Cross-checking native examples requires a target linker.
+Both model hosts load `nc_viewer` with either `nc_gltf` or `nc_scene_ncb`.
+`gltf_to_ncb` converts assets into typed NCB documents with the original JPEG
+or PNG bytes and animation keys. Select the converted model with `--ncb`.
+A viewer session borrows the scene during preparation and retains a pose after
+GPU upload. All new crates are private examples. Cargo stages the libraries
+automatically. Cross-checking native examples requires a target linker.
 
 SDL playback and capture now close the device before releasing the last
 audio subsystem guard. This also applies when an untaken request is cancelled

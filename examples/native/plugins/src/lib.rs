@@ -5,9 +5,6 @@
 pub use neocogi_platform_contracts as sdk;
 mod artifacts;
 
-// Only the target compilation has access to Cargo's optimized cdylib artifact.
-neocogi_example_stage::stage_serialization!();
-
 /// Recognized platform identities; runtime requests verify the library's compiled backend.
 pub use artifacts::Backend;
 use sdk::render::abi::RenderError;

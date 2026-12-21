@@ -1,49 +1,32 @@
 //! Native sample host. Choose providers and transfer a typed scene into a viewer session.
-use neocogi_com_sdk::{ComArc, ComInterface, ComStringExt, NcCopyFromBufferOffset, NC_E_LOAD_FAILED, NC_E_INVALID_ARG};
-use neocogi_platform_examples::{gltf_filename, viewer_filename, sdk::render::abi::RenderError};
+#[path = "files.rs"]
+mod files;
+pub(crate) use files::{acquire, acquire_scene_loader};
+use neocogi_com_sdk::{ComArc, ComStringExt, NcCopyFromBufferOffset};
+use neocogi_platform_examples::{viewer_filename, ncb_filename};
 use neocogi_scene_contracts::abi::{ISceneAbi, ISceneLoaderAbi};
 use neocogi_viewer_contracts::abi::{IViewerAbi, Playback, ViewerOptions};
 use std::path::{Path, PathBuf};
 
-/// Open only an executable-relative deployment artifact. Cargo runs integration
-/// binaries in a separate directory, so tests use the actual staging root.
-pub(crate) fn acquire<T: ComInterface>(filename: &str, identity: &str) -> Result<ComArc<T>, RenderError> {
-    #[cfg(test)]
-    let directory = Path::new(env!("NEOCOGI_PLUGIN_STAGE_DIR")).join("lib");
-    #[cfg(not(test))]
-    let directory = std::env::current_exe()
-        .map_err(|_| NC_E_INVALID_ARG)?
-        .parent()
-        .ok_or(NC_E_INVALID_ARG)?
-        .join("lib");
-    let path = directory.join(filename);
-    if !path.is_file() || std::fs::File::open(&path).is_err() {
-        return Err(RenderError::new(
-            NC_E_LOAD_FAILED,
-            format!(
-                "Missing or unreadable plugin {}. Rebuild the native examples and deploy their lib directory.",
-                path.display()
-            ),
-        ));
-    }
-    let runtime = neocogi_com_host::initialize_runtime();
-    // SAFETY: callers only select the trusted libraries staged with this
-    // executable. The host validates descriptors and pins their code.
-    let plugin = unsafe { runtime.load_plugin_library(path) };
-    if plugin.plugin_id() != neocogi_com_sdk::guid_from_qualified_name(identity) {
-        return Err(RenderError::new(NC_E_INVALID_ARG, format!("Expected the {identity} plugin")));
-    }
-    plugin.acquire_root().map_err(Into::into)
-}
-
-/// Acquire the selected file importer independently from presentation.
-pub(crate) fn acquire_scene_loader() -> Result<ComArc<ISceneLoaderAbi>, RenderError> {
-    acquire(gltf_filename(), "neocogi.examples.gltf")
+/// Select one input provider before importing, without probing other formats.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum Source {
+    /// Original interchange file, including external buffers and images.
+    Gltf,
+    /// Converted self-contained binary scene with embedded source images.
+    Ncb,
 }
 
 /// Preserve the file diagnostic from this load even after releasing the loader.
-pub(crate) fn load_scene(path: &Path) -> Result<ComArc<ISceneAbi>, String> {
-    let loader = acquire_scene_loader().map_err(|error| error.to_string())?;
+pub(crate) fn load_scene(source: Source, path: &Path) -> Result<ComArc<ISceneAbi>, String> {
+    let loader = match source {
+        Source::Gltf => acquire_scene_loader(),
+        Source::Ncb => {
+            files::require_codec().map_err(|error| error.to_string())?;
+            acquire::<ISceneLoaderAbi>(&ncb_filename(), "neocogi.examples.scene_ncb")
+        }
+    }
+    .map_err(|error| error.to_string())?;
     let path = path.to_str().ok_or("scene paths must be UTF-8")?;
     let report = loader
         .load(NcCopyFromBufferOffset::new(0, path.as_bytes()))
@@ -64,7 +47,9 @@ pub(crate) fn load_scene(path: &Path) -> Result<ComArc<ISceneAbi>, String> {
 struct Options {
     /// Optional expected backend; absent accepts the deployed platform library's compiled backend.
     backend: Option<String>,
-    /// Default pinned model path, or an explicitly supplied local compatible glTF/GLB.
+    /// The selected importer, independent of the presentation settings.
+    source: Source,
+    /// Default pinned model path, or an explicitly supplied local scene.
     asset: PathBuf,
     /// External floating-point HDR panorama; these sample model files contain no environment.
     environment: PathBuf,
@@ -84,6 +69,7 @@ impl Options {
         let assets = neocogi_platform_examples::assets_directory().map_err(|error| error.to_string())?;
         let mut options = Self {
             backend: launch.backend,
+            source: Source::Gltf,
             asset: assets.join(format!("{model}.glb")),
             environment: assets.join("Cannon_Exterior.hdr"),
             exposure: 1.0,
@@ -91,13 +77,21 @@ impl Options {
             frames: None,
             time: None,
         };
+        let mut explicit_path = None;
         let mut args = launch.arguments.into_iter();
         while let Some(option) = args.next() {
             if option == "--help" {
                 println!(
-                    "{model}: [--backend NAME] [--asset PATH] [--environment HDR] [--exposure MULTIPLIER] [--no-skybox] [--frames N] [--time SECONDS]\nLeft drag: arcball rotation. Right/middle drag: pan. Wheel: zoom. R: reset. B: skybox. Space: pause. Escape: close."
+                    "{model}: [--backend NAME] [--ncb] [--asset PATH] [--environment HDR] [--exposure MULTIPLIER] [--no-skybox] [--frames N] [--time SECONDS]\nLeft drag: arcball rotation. Right/middle drag: pan. Wheel: zoom. R: reset. B: skybox. Space: pause. Escape: close."
                 );
                 return Ok(None);
+            }
+            if option == "--ncb" {
+                if options.source == Source::Ncb {
+                    return Err("--ncb may be specified only once".into());
+                }
+                options.source = Source::Ncb;
+                continue;
             }
             if option == "--no-skybox" {
                 options.skybox = false;
@@ -105,7 +99,8 @@ impl Options {
             }
             let value = args.next().ok_or_else(|| format!("missing value for {option}"))?;
             match option.as_str() {
-                "--asset" => options.asset = PathBuf::from(value),
+                "--asset" if explicit_path.is_none() && !value.is_empty() && !value.starts_with("--") => explicit_path = Some(PathBuf::from(value)),
+                "--asset" => return Err("--asset requires one local path".into()),
                 "--environment" => options.environment = PathBuf::from(value),
                 "--exposure" => {
                     options.exposure = value
@@ -127,6 +122,14 @@ impl Options {
                 _ => return Err(format!("unknown option {option}")),
             }
         }
+        if let Some(path) = explicit_path {
+            if path.extension().is_some_and(|ext| ext.eq_ignore_ascii_case("ncb")) {
+                options.source = Source::Ncb;
+            }
+            options.asset = path;
+        } else if options.source == Source::Ncb {
+            options.asset.set_extension("ncb");
+        }
         Ok(Some(options))
     }
 }
@@ -138,7 +141,7 @@ pub fn run(model: &str) -> Result<(), String> {
     };
     let platform = neocogi_platform_examples::acquire_platform(options.backend.as_deref()).map_err(|error| format!("graphics setup: {error}"))?;
     let viewer = acquire::<IViewerAbi>(&viewer_filename(), "neocogi.examples.viewer").map_err(|e| e.to_string())?;
-    let scene = load_scene(&options.asset)?;
+    let scene = load_scene(options.source, &options.asset)?;
     let mut session = viewer
         .prepare(scene.as_com_ref())
         .into_result()
@@ -181,9 +184,24 @@ mod tests {
     #[test]
     fn command_line_is_checked_before_window_creation() {
         let parse = |args: &[&str]| Options::parse("BrainStem", args.iter().map(|v| v.to_string()));
+        let ncb = parse(&["--ncb"]).unwrap().unwrap();
+        assert!(ncb.asset.ends_with("BrainStem.ncb"));
+        assert_eq!(ncb.source, Source::Ncb);
+        for args in [
+            vec!["--asset", "test.NCB"],
+            vec!["--ncb", "--asset", "test.NCB"],
+            vec!["--asset", "test.NCB", "--ncb"],
+        ] {
+            let input = parse(&args).unwrap().unwrap();
+            assert_eq!(input.asset, PathBuf::from("test.NCB"));
+            assert_eq!(input.source, Source::Ncb);
+        }
         assert!(parse(&["--help"]).unwrap().is_none());
         for args in [
             vec!["--frames"],
+            vec!["--ncb", "--ncb"],
+            vec!["--asset", "--ncb"],
+            vec!["--asset", "first", "--asset", "second"],
             vec!["--frames", "0"],
             vec!["--frames", "-1"],
             vec!["--time", "NaN"],

@@ -5,13 +5,12 @@ its built-in S-expression COM shader compiler. Build the selected library
 with `cargo build -p neocogi-platform-dylib --no-default-features --features glow`
 (or vulkan/wgpu). Cargo features select the backend inside the `nc_platform` library.
 The application build script stages that normal library from the same Cargo
-profile's output directory. The private loader declares `nc-serialization`
+profile's output directory. The native examples declare `nc-serialization`
 as a target artifact dependency with `artifact = "cdylib"`. Cargo builds the
 plugin with the application's profile and supplies only the file to the loader.
 On Linux these libraries are `libnc_platform.so` and `libnc_serialization.so`.
-The examples also declare the private `neocogi-gltf-dylib` as a target cdylib
-artifact (`libnc_gltf.so` on Linux) in both Platform modes. The same staging mechanism builds
-`nc_viewer` for scene presentation. All libraries use the
+The native examples also declare three private target artifacts in both
+Platform modes. These are `nc_gltf`, `nc_scene_ncb` and `nc_viewer`. All libraries use the
 target's prefix and extension. No build script invokes Cargo.
 
 Build dynamic applications with only `dynamic`. Static implementations select
@@ -30,7 +29,9 @@ After Platform acquisition the example host loads the executable-relative
 viewer and importer. It checks their identities and acquires typed roots.
 The viewer prepares a session from a borrowed scene. The host releases both
 the scene and the viewer root before running the session with its Platform.
-Both plugins are required even with a static Platform. Triangle uses neither.
+Both modes require `nc_viewer` and the selected importer. NCB playback uses
+`nc_scene_ncb` and `nc_serialization` independently of `nc_gltf`. Conversion
+requires only `nc_gltf` and `nc_serialization`. Triangle uses no scene or viewer plugins.
 See [scene ownership](../../examples/native/gltf/README.md#scene-ownership-and-rendering).
 
 Resource staging and output policy live in `neocogi_platform_contracts::build::layout`,
@@ -47,16 +48,16 @@ the target artifact path to rustc while compiling the loader. The private
 code or paths into the executable. Published Platform packages remain independent
 of this staging helper.
 
-Keep the serializer and scene plugin in target dependencies. Cargo's build
+Keep the example plugins in target dependencies. Cargo's build
 dependencies use host settings, including `opt-level = 0` by default even under
-`min-size`. Both target artifacts inherit `opt-level = "z"` and use the same
+`min-size`. Target artifacts inherit `opt-level = "z"` and use the same
 rebuilt standard library and panic strategy as the viewer.
 
 ## Cross-builds
 
 With `TARGET` set to the target triple, use matching profiles on both commands.
-Cargo links the scene plugin automatically and includes serialization for
-`dynamic`. Even `cargo check` of the native examples package needs the target
+Cargo builds the serialization, viewer and scene plugins automatically.
+Even `cargo check` of the native examples package needs the target
 linker and native libraries to produce the requested shared libraries.
 
 ~~~sh
@@ -162,7 +163,8 @@ shim artifact and Cargo's application output. Include the target directory for
 explicit cross-target or host-target builds. If a final profile cannot be found,
 the build warns and skips provider staging. Help remains usable, and acquisition
 reports how to supply the profile. Artwork stages to the same destination as the
-libraries by default. An explicit destination alone suffices for artwork export.
+libraries by default. An explicit destination alone suffices for artwork and
+target artifact export. Prebuilt Platform still requires a known profile.
 
 A distinct absolute `NEOCOGI_NATIVE_OUTPUT_DIR` stages a detached export. The
 export retains a prebuilt library if its Cargo input disappears. Cargo still writes

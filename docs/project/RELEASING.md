@@ -113,10 +113,10 @@ dynamic assembly. The shim's Cargo features choose its backend; optional runtime
 --backend verifies that choice. Qualify automatic descriptor identification and
 mismatched requests before asset/HDR work. Copy the executable with its `lib` and optional assets
 folders. Verify the linked host loads both `nc_serialization` and the selected
-`nc_platform`, then exercise the NCB and JSON round trips. Both glTF viewers
-also require `nc_gltf` in `lib/`, even with a linked Platform. Exercise both
-models after relocation. The scene contracts, importer and glTF cdylib are
-private examples excluded from publication. The renderer owns
+`nc_platform`, then exercise the NCB and JSON round trips. Exercise `nc_viewer`
+with `nc_gltf` and `nc_scene_ncb` after relocation. Check NCB playback with
+the source file and glTF importer removed. Every crate under `examples/`
+remains private. The renderer owns
 compilation and has no external compiler plugin dependency. See [native staging](../contracts/NATIVE_LAYOUT.md).
 
 Run relevant native/browser acceptance and review the actual archives before
