@@ -62,6 +62,15 @@ pub const fn library_filename(system: System) -> &'static str {
         System::Unix => "libnc_platform.so",
     }
 }
+/// Cargo library target of the published nc-serialization plugin.
+pub const fn serialization_filename(system: System) -> &'static str {
+    match system {
+        System::Windows => "nc_serialization.dll",
+        System::Macos => "libnc_serialization.dylib",
+        System::Unix => "libnc_serialization.so",
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -70,6 +79,7 @@ mod tests {
     fn platform_filenames_follow_target_conventions() {
         for (system, prefix, suffix) in [(System::Windows, "", ".dll"), (System::Macos, "lib", ".dylib"), (System::Unix, "lib", ".so")] {
             assert_eq!(library_filename(system), format!("{prefix}nc_platform{suffix}"));
+            assert_eq!(serialization_filename(system), format!("{prefix}nc_serialization{suffix}"));
         }
     }
 }

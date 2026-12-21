@@ -62,15 +62,19 @@ Shader output is fixed by each renderer: WGPU uses WGSL, Vulkan uses SPIR-V and
 GLES3/WebGL uses ES300. The compiler is built in; renderer features select the
 available writers. `shader-python` is the only shader Cargo feature.
 
-Native examples select `static,glow` by default. Use `--no-default-features
---features static,vulkan` or `static,wgpu` for alternatives. For dynamic assembly,
-first run `cargo build -p neocogi-platform-dylib --no-default-features --features glow` (or vulkan/wgpu),
-then select only `dynamic` in the application. It loads the deployed
-`libnc_platform.so` (target-specific suffix/prefix on macOS/Windows). Backend
-selection belongs to the library build; optional `-- --backend vulkan` verifies
-that the deployed library uses Vulkan. Pass the same
-`--profile` to both commands; min-size runs require preparing `--profile min-size`. Normal Rust
-applications link the SDK; final shared-library shims expose the existing COM ABI.
+Both native modes link the COM host (`neocogi-com-host`) as an `rlib`.
+The executable owns one runtime. The SDK supplies the Rust ABI bindings
+and ownership types.
+
+| Example features | Platform, renderer, shader compiler and audio | NCB and JSON codecs |
+| --- | --- | --- |
+| `static,glow` (default), `static,vulkan` or `static,wgpu` | Linked into the executable | Unused |
+| `dynamic` | Loaded from `nc_platform` | Loaded from `nc_serialization` |
+
+Use `--no-default-features` when changing modes or backends. For a shared
+Platform, select the backend when building `neocogi-platform-dylib` and pass
+the same Cargo profile to both commands. The optional `-- --backend vulkan`
+checks that the deployed library uses Vulkan.
 
 The native glTF examples include a textured DamagedHelmet and animated GPU-skinned
 BrainStem, both with arcball rotation, pan and zoom.
@@ -92,16 +96,18 @@ cargo run --locked -p neocogi-platform-examples --bin gltf_damaged_helmet
 cargo run --locked -p neocogi-platform-examples --bin gltf_brainstem
 ```
 
-Load the platform shared object in the examples with:
+Run these two commands separately for BrainStem with a linked COM host
+and dynamically loaded serialization and Glow Platform plugins.
 
 ~~~sh
 cargo build --locked -p neocogi-platform-dylib --no-default-features --features glow
 cargo run --locked -p neocogi-platform-examples --bin gltf_brainstem --no-default-features --features dynamic
 ~~~
 
-The application build stages the prebuilt platform library, which includes its
-renderer-owned compiler. Requests carry no shader target; results identify it for
-backend validation. See [native assembly and relocation](examples/native/README.md).
+The application build stages both libraries in `target/debug/lib/` on Linux.
+Cargo builds the published `nc-serialization` shared library as a build
+dependency. The viewer opens `libnc_serialization.so` and `libnc_platform.so`
+at startup and supplies both with the same COM service tables. See [native assembly and relocation](examples/native/README.md).
 
 Left-drag rotates, right/middle-drag pans, and the wheel zooms. Press R to reset,
 Space to pause animation, B to toggle the skybox, or Escape to close. See the [example guide](examples/native/gltf/README.md)

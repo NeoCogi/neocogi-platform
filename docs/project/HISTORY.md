@@ -12,6 +12,10 @@ render streams lend sealed blocks and typed buffers lend the original driver
 resource. Uploads require exclusive access. Browser clipboard requests retain
 the shared completion only for asynchronous delivery.
 
+Native dynamic examples link the COM host as an `rlib` and load two plugins
+from the executable's `lib/` directory. Ship `nc_serialization` for NCB and
+JSON alongside `nc_platform` for rendering, shader compilation and audio.
+
 SDL playback and capture now close the device before releasing the last
 audio subsystem guard. This also applies when an untaken request is cancelled
 or the final stream owner is dropped.

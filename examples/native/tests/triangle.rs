@@ -22,8 +22,9 @@ fn stage_test_plugins() -> neocogi_example_plugins::Backend {
     std::fs::create_dir_all(&directory).unwrap();
     let requested = std::env::var("NEOCOGI_TEST_BACKEND").ok();
     let backend = neocogi_example_plugins::Backend::parse(requested.as_deref().unwrap_or("glow")).expect("known test backend");
-    let filename = neocogi_example_plugins::library_filename();
-    std::fs::copy(profile.join("lib").join(filename), directory.join(filename)).unwrap();
+    for filename in [neocogi_example_plugins::library_filename(), neocogi_example_plugins::serialization_filename()] {
+        std::fs::copy(profile.join("lib").join(filename), directory.join(filename)).unwrap();
+    }
     backend
 }
 

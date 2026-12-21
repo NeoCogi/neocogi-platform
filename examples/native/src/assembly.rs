@@ -32,8 +32,9 @@ impl LaunchArguments {
     }
 }
 
-/// Acquire one process-lived platform root using linked static code or the deployed platform library.
-/// Requests verify the compiled backend; dynamic requests never enable SDK features.
+/// Acquire a shared Platform root from the application's process-lived COM host.
+/// Dynamic assembly loads serialization and Platform once at startup. A backend
+/// request verifies the implementation compiled into Platform.
 pub fn acquire_platform(requested: Option<&str>) -> Result<ComArc<PlatformAbi>, RenderError> {
     #[cfg(feature = "static")]
     if let Some(requested) = requested {

@@ -1141,6 +1141,16 @@ dependencies = [
 ]
 
 [[package]]
+name = "nc-serialization"
+version = "0.5.0-alpha.1"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "d66cd9128b5b2c8a05f807b2d73b7dd25eb6158d9a1422c03b4c6d5ee54469f3"
+dependencies = [
+ "neocogi-com-sdk",
+ "neocogi-com-serialization",
+]
+
+[[package]]
 name = "ndk-sys"
 version = "0.6.0+11769913"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -1208,6 +1218,7 @@ dependencies = [
 name = "neocogi-example-plugins"
 version = "0.5.0-wip"
 dependencies = [
+ "nc-serialization",
  "neocogi-com-sdk",
  "neocogi-platform-contracts",
  "tempfile",

@@ -57,18 +57,20 @@ The shim's normal `nc_platform` cdylib exports the selected platform descriptor
 with its renderer-owned compiler. Cargo features select the one backend; the
 filename remains `libnc_platform.so` (target-specific suffix/prefix on macOS/Windows).
 It links ordinary SDK implementations and exports exactly one discovery symbol.
-The SDK exports no discovery symbol. Only the platform is
-registered or loaded; it has no external compiler dependency.
+The SDK exports no discovery symbol. Platform has no external compiler dependency.
 The platform root also exposes `ShaderCompilerFactory` through QueryInterface.
 The compiler is built into that same platform library and registers no separate
 plugin descriptor.
-The executable owns the one COM host; providers receive its typed runtime.
+The executable links the COM host as an `rlib` and passes its typed runtime to
+providers. Dynamic examples also load the published `nc-serialization` cdylib
+for NCB and JSON. The codec implementation stays in that library.
 
 `cargo build -p neocogi-platform-dylib --no-default-features --features glow`
 builds the normal platform library. The application build script stages it from
 the profile's output directory beside applications. Dynamic examples compile with
-only `dynamic` and load that one deployed library. Its descriptor identifies the
-backend; optional --backend verifies it. Application Cargo backend features select
+only `dynamic`. Their private loader stages both libraries and checks the
+serialization factory before acquiring the Platform root. The Platform descriptor
+identifies the backend. Optional `--backend` verifies it. Application Cargo backend features select
 static implementations only.
 No build script invokes Cargo. The contracts crate's `build::layout` owns output
 policy and resource snapshots; ordinary build scripts replace the former nightly

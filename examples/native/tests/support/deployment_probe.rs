@@ -1,5 +1,5 @@
-//! Test-only executable: standalone platform acquisition without constructing a GPU.
-/// Loads the single selected platform library with no external compiler registration.
+//! Test-only executable exercising both plugins without constructing a GPU.
+/// Acquires the selected Platform with its built-in shader compiler.
 #[cfg(not(target_arch = "wasm32"))]
 fn main() {
     let launch = neocogi_platform_examples::LaunchArguments::parse(std::env::args().skip(1)).unwrap_or_else(|error| {
@@ -66,7 +66,7 @@ fn main() {
         capture.start().into_result().unwrap();
         capture.pause().into_result().unwrap();
         capture.close().into_result().unwrap();
-        println!("Dynamic audio playback and capture acquired without a window or external plugin.");
+        println!("Dynamic audio playback and capture acquired without a window.");
     }
     let runtime = neocogi_com_host::initialize_runtime();
     let loaded: Vec<_> = neocogi_example_plugins::Backend::ALL
@@ -80,13 +80,45 @@ fn main() {
         .collect();
     assert_eq!(loaded.len(), 1, "exactly one requested backend is activated");
     let name = loaded[0].plugin_name();
+    let directory = std::env::current_exe().unwrap().parent().unwrap().join("lib");
+    for (plugin, filename) in [
+        (name, neocogi_example_plugins::library_filename()),
+        ("nc.serialization", neocogi_example_plugins::serialization_filename()),
+    ] {
+        let info = runtime.plugin_info(neocogi_com_sdk::guid_from_qualified_name(plugin)).unwrap().unwrap();
+        assert_eq!(info.origin, neocogi_com_sdk::PluginOrigin::Dynamic { path: directory.join(filename) });
+    }
+    if launch.arguments == ["--serialization"] {
+        serialization_round_trips(runtime);
+    }
     assert!(
         runtime
             .plugin_info(neocogi_com_sdk::guid_from_qualified_name("neocogi.shader.compiler"))
             .unwrap()
             .is_none()
     );
-    println!("Dynamic platform root acquired through its single shared library: {name}.");
+    println!("Dynamic platform root acquired from {name}.");
+}
+
+/// Codec owners retain their own implementation after the plugin root is released.
+#[cfg(not(target_arch = "wasm32"))]
+fn serialization_round_trips(runtime: neocogi_com_sdk::RuntimeHandle) {
+    use neocogi_com_sdk::serialization::{Format, ISerializationPluginAbi, Limits};
+    use neocogi_example_plugins::sdk::render::abi::{RenderSurfaceDesc, Size};
+
+    let plugin = runtime.find_plugin(neocogi_com_sdk::guid_from_qualified_name("nc.serialization")).unwrap();
+    let root = plugin.acquire_root::<ISerializationPluginAbi>().unwrap();
+    let binary = root.default_format().into_result().unwrap();
+    let json = root.format(neocogi_com_sdk::NcCopyFromBufferOffset::new(0, b"json")).into_result().unwrap();
+    drop(root);
+    let value = RenderSurfaceDesc::Image(Size { width: 320, height: 180 });
+    for (codec, prefix) in [(binary, b"NCB\x01".as_slice()), (json, b"{".as_slice())] {
+        let format = Format::new(codec, Limits::default());
+        let bytes = format.serialize(&value).unwrap();
+        assert!(bytes.starts_with(prefix), "unexpected serialization format");
+        assert_eq!(format.deserialize::<RenderSurfaceDesc>(&bytes).unwrap(), value);
+    }
+    println!("Dynamic NCB and JSON round trips passed.");
 }
 /// This deployment fixture has no browser entry behavior.
 #[cfg(target_arch = "wasm32")]

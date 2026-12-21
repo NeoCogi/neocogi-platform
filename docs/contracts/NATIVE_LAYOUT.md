@@ -5,30 +5,47 @@ its built-in S-expression COM shader compiler. Build the selected library
 with `cargo build -p neocogi-platform-dylib --no-default-features --features glow`
 (or vulkan/wgpu). Cargo features select the backend inside the `nc_platform` library.
 The application build script stages that normal library from the same Cargo
-profile's output directory. It never invokes Cargo, and dynamic
-executables have no provider dependency.
-The library stages as `libnc_platform.so` (target-specific suffix/prefix
-on macOS/Windows). No independent compiler library is deployed or loaded.
-Use the same profile/target/output as the application. Dynamic applications build
-with only their `dynamic` feature; backend features belong to static implementations.
-At startup the executable initializes its linked COM host and loads that one
-file. The host finds the descriptor through `nc_get_plugin_descriptor` and checks
-the `NCBA` marker and ABI version 4. The executable identifies its backend from the
-descriptor. Optional `--backend NAME` verifies the compiled backend; a mismatch
-rejects before native initialization or asset work. Missing or unreadable
-providers produce preparation instructions. Loading never probes another file or silently chooses
-another implementation on activation failure. The compiler
-contains only that backend's required output support; formats never fall back to
-another representation. Missing libraries
-remain errors; there is no alternative backend fallback.
+profile's output directory. Native builds also stage the `nc-serialization`
+cdylib that Cargo builds as an artifact dependency of the private example
+loader. Neither implementation is a normal Rust dependency of the viewer.
+No build script invokes Cargo. On Linux the two files are `libnc_platform.so`
+and `libnc_serialization.so`. Both use the target's prefix and extension.
+
+Build dynamic applications with only `dynamic`. Static implementations select
+their backend with Cargo features. At startup the executable initializes its
+linked COM host and checks that both deployed files are readable. The host
+loads serialization first and then Platform through `nc_get_plugin_descriptor`,
+checking the `NCBA` marker and ABI version 4. The loader validates the
+`nc.serialization` identity and typed factory for NCB and JSON. It reads
+the backend from the Platform descriptor. Optional `--backend NAME` verifies
+that choice before native initialization or asset work. Neither library has
+a fallback. The compiler lives in Platform and emits the selected backend's
+required format.
 
 Resource staging and output policy live in `neocogi_platform_contracts::build::layout`,
 available through the contracts crate's `build-support` feature on a build dependency.
 `stage_resources(manifest, root, &[Resource { source, destination }])` returns
 `StagedResources { inputs, outputs }`. Build scripts must emit
 `cargo::rerun-if-changed` for both sets and track relevant environment overrides
-with `cargo::rerun-if-env-changed`. SDK consumers generate normal Rust code;
-there are no procedural macros, tracked macro paths or artifact dependencies.
+with `cargo::rerun-if-env-changed`. SDK consumers generate normal Rust code.
+Only the unpublished example loader requires nightly Cargo artifact dependencies.
+
+## Cross-builds
+
+Cargo supplies host artifacts for build dependencies. When `HOST` and `TARGET`
+differ, the loader ignores the host cdylib and stages both target libraries from
+the final target profile directory. Build `nc-serialization` from a matching
+COM `0.5.0-alpha.1` checkout. For example, with `COM_ROOT` set to the checkout
+and `TARGET` to the target triple, run the following from the Platform workspace.
+
+~~~sh
+cargo build --locked --manifest-path "$COM_ROOT/Cargo.toml" -p nc-serialization --target "$TARGET" --target-dir "$PWD/target"
+cargo build --locked -p neocogi-platform-dylib --no-default-features --features glow --target "$TARGET"
+cargo build --locked -p neocogi-platform-examples --no-default-features --features dynamic --target "$TARGET"
+~~~
+
+Use matching profiles on all three commands. The application build mirrors both
+prebuilt files into the target's `lib/` directory.
 
 ## Output selection
 
@@ -102,8 +119,8 @@ package qualification exercises a real consumer build script on stable Rust.
 
 ## Missing development artifacts
 
-Dynamic examples require the executable-relative platform library to be a regular
-file that can be opened for reading. Failed admission returns an owned `RenderError`
+Dynamic examples require both executable-relative plugin libraries to be regular
+files that can be opened for reading. Failed admission returns an owned `RenderError`
 with `NC_E_LOAD_FAILED`, the selected path and a backend/profile preparation command.
 Unknown backend names reject before loading, and a mismatched requested backend
 reports the actual descriptor and required rebuild.
@@ -112,7 +129,7 @@ private build paths. `debug` maps to Cargo's `dev` profile. For min-size Vulkan,
 `cargo build --profile min-size -p neocogi-platform-dylib --no-default-features --features vulkan` before the
 matching `cargo run --profile min-size ... --features dynamic` invocation.
 Both commands default to dev and must select the same profile/target. The build
-script tracks both prebuilt inputs and staged outputs. Rebuilding a shim refreshes
+script tracks library inputs and staged outputs. Rebuilding a shim refreshes
 its deployed copy, and deleting a staged output causes restoration on the next
 application build. The Cargo development profile mirrors a missing shim by
 retiring its exact, unchanged staged copy. A receipt identifies the file
@@ -127,10 +144,10 @@ shim artifact and Cargo's application output. Include the target directory for
 explicit cross-target or host-target builds. If a final profile cannot be found,
 the build warns and skips provider staging. Help remains usable, and acquisition
 reports how to supply the profile. Artwork stages to the same destination as the
-library by default. An explicit destination alone suffices for artwork export.
+libraries by default. An explicit destination alone suffices for artwork export.
 
 A distinct absolute `NEOCOGI_NATIVE_OUTPUT_DIR` stages a detached export. The
-export retains its library if the Cargo input disappears. Cargo still writes
+export retains a prebuilt library if its Cargo input disappears. Cargo still writes
 the executable into the profile directory. Copy the executable to the export
 root to run with its adjacent staged `lib` directory.
 The SDK separately opens and validates the admitted path, so admission and

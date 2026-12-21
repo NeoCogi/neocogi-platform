@@ -42,7 +42,7 @@ pub(super) struct FileCheck {
 pub(super) struct BuiltArtifact {
     /// Exact package ID from Cargo's compiler-artifact message.
     package_id: String,
-    /// Manifest of the producing workspace package.
+    /// Manifest of the producing package, including registry dependencies.
     manifest_path: PathBuf,
     /// Cargo target name and kind, documented independently of file names.
     target: String,
@@ -59,6 +59,8 @@ pub(super) struct BuiltArtifact {
 pub(super) struct Deployment {
     /// Run-owned normal provider, verified against the library staged by the application build.
     pub(super) provider: BuiltArtifact,
+    /// Locked serialization cdylib staged alongside the platform by the application build.
+    serialization: BuiltArtifact,
     /// One checked executable per measured workload, keyed by target name.
     applications: BTreeMap<&'static str, BuiltArtifact>,
     /// Required model, HDR and license files plus any authored cache staged before warmup.
@@ -80,7 +82,7 @@ pub(super) struct Prepared {
 struct ProducedArtifact {
     /// Cargo's package, target and feature evidence.
     receipt: ArtifactReceipt,
-    /// The verified native file below the final Cargo output directory.
+    /// The verified native file in this run's Cargo directories.
     path: PathBuf,
 }
 
@@ -103,7 +105,7 @@ impl ProducedArtifact {
 /// Distinguish native final outputs from similarly named targets and intermediates.
 #[derive(Clone, Copy)]
 enum Kind {
-    /// The ordinary platform library, exposed as a final cdylib.
+    /// A provider exposing its discovery entry point as a cdylib.
     Provider,
     /// A named workload's normal executable target.
     Application,
@@ -177,6 +179,23 @@ fn select<'a>(
         );
     }
     Ok(selected)
+}
+
+/// The serialization dependency has no workspace member. Use the locked build's
+/// registry receipt and require its file in the run's private intermediate tree.
+fn serialization_artifact(bytes: &[u8], build: &Path) -> Result<ProducedArtifact> {
+    let mut plugins = receipts(bytes)?
+        .into_iter()
+        .filter(|receipt| receipt.target.name == "nc_serialization" && receipt.target.kind == [Kind::Provider.cargo_name()]);
+    let receipt = plugins.next().context("missing nc_serialization cdylib receipt")?;
+    ensure!(plugins.next().is_none(), "multiple nc_serialization cdylib receipts");
+    ensure!(
+        receipt.package_id.starts_with("registry+") && receipt.package_id.contains("#nc-serialization@") && receipt.features.is_empty(),
+        "unexpected serialization provider or features in {}",
+        receipt.package_id
+    );
+    let path = owned_artifact(&Kind::Provider.output(&receipt)?, build)?;
+    Ok(ProducedArtifact { receipt, path })
 }
 
 /// Check the staged bytes against the exact source before exposing the deployment.
@@ -317,14 +336,11 @@ pub(super) fn prepare(workspace: &Workspace, options: &Options, output: &Path, l
         build.args(["--bin", name]);
     }
     let apps_output = cargo_log(&mut build, logs, "applications")?;
-    let apps = select(
-        &fs::read(apps_output)?,
-        examples,
-        application_features,
-        Kind::Application,
-        &APPLICATIONS,
-        &target,
-    )?;
+    let records = fs::read(apps_output)?;
+    let apps = select(&records, examples, application_features, Kind::Application, &APPLICATIONS, &target)?;
+    let codec = serialization_artifact(&records, &directories.build.canonicalize()?)?;
+    let codec_relative = Path::new("lib").join(codec.path.file_name().context("serialization filename")?);
+    let serialization = codec.verify(draft.path(), &codec_relative)?;
     let library_relative = Path::new("lib").join(library.path.file_name().context("library filename")?);
     let provider = library.verify(draft.path(), &library_relative)?;
     if matches!(options.backend, Backend::Vulkan) {
@@ -362,7 +378,12 @@ pub(super) fn prepare(workspace: &Workspace, options: &Options, output: &Path, l
     Ok(Prepared {
         candidate,
         rustc,
-        deployment: Deployment { provider, applications, assets },
+        deployment: Deployment {
+            provider,
+            serialization,
+            applications,
+            assets,
+        },
     })
 }
 
@@ -370,6 +391,28 @@ pub(super) fn prepare(workspace: &Workspace, options: &Options, output: &Path, l
 mod tests {
     use super::*;
     use serde_json::{Value, json};
+
+    /// A similarly named library or a second receipt cannot substitute for the plugin Cargo built.
+    #[test]
+    fn requires_one_locked_serialization_artifact() {
+        let directory = tempfile::tempdir().unwrap();
+        let build = directory.path().canonicalize().unwrap();
+        let path = build.join(format!("{}nc_serialization{}", std::env::consts::DLL_PREFIX, std::env::consts::DLL_SUFFIX));
+        fs::write(&path, b"codec").unwrap();
+        let mut record = json!({
+            "reason": "compiler-artifact",
+            "package_id": "registry+https://example.org/index#nc-serialization@1.0.0",
+            "manifest_path": build.join("Cargo.toml"),
+            "target": {"name": "nc_serialization", "kind": ["cdylib"]},
+            "filenames": [path],
+        });
+        let select = |data: &str| serialization_artifact(data.as_bytes(), &build);
+        assert_eq!(select(&record.to_string()).unwrap().path, path);
+        assert!(select("").is_err());
+        assert!(select(&format!("{record}\n{record}")).is_err());
+        record["package_id"] = json!("registry+https://example.org/index#other@1.0.0");
+        assert!(select(&record.to_string()).is_err());
+    }
 
     /// The fixture includes actual files so receipt paths pass the same physical checks as production.
     fn binary_receipt(member: &Member, target: &Path, name: &str) -> Value {

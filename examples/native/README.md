@@ -16,7 +16,7 @@ cargo run -p neocogi-platform-examples --bin triangle --features shader-python -
 ```
 
 For dynamic Python-like Triangle, enable the feature on both the library and the
-application's source selection. The dynamic application remains schema-only:
+application's source selection. The shader compiler stays in the Platform library.
 
 ```sh
 cargo build --profile min-size -p neocogi-platform-dylib --no-default-features --features vulkan,shader-python
@@ -51,14 +51,20 @@ cargo build --profile min-size -p neocogi-platform-dylib --no-default-features -
 cargo run --profile min-size -p neocogi-platform-examples --bin gltf_brainstem --no-default-features --features dynamic
 ~~~
 
-Both commands must use the same profile and target. The first builds the normal
-`nc_platform` library target; the second automatically stages `libnc_platform.so`
-from that profile's output directory into `lib/` (target-specific suffix/prefix
-on macOS/Windows). No runtime option is needed. Optional `-- --backend vulkan`
-verifies the deployed library's descriptor; it does not change the implementation.
-To change backends, rebuild the shim and application staging with the same profile.
-The dynamic executable has no backend implementation dependency and needs no
-source changes. Only Cargo and Rust are needed for building and staging libraries.
+Both commands must use the same profile and target. The first builds
+`nc_platform`. For native builds the second gets the `nc-serialization`
+cdylib from Cargo and stages both shared libraries under `lib/` beside the
+executable. The loader uses Cargo's nightly artifact dependency support.
+The published Platform crates remain usable with stable Rust.
+
+Cross-builds need the target's `nc-serialization` cdylib beside the prebuilt
+`nc_platform` in the target profile directory. Build it from the COM
+`0.5.0-alpha.1` workspace with the same `--target`, `--profile` and
+absolute `--target-dir` before building the application. See
+[cross-build staging](../../docs/contracts/NATIVE_LAYOUT.md#cross-builds).
+
+Optional `-- --backend vulkan` verifies the Platform descriptor. To change
+backends, rebuild the shim and application staging with the same profile.
 
 For repeatable shader performance checks, use `cargo tools profile-shaders
 --backend vulkan --output /tmp/shaders-current` after fetching the assets. It
@@ -66,7 +72,7 @@ validates the exact Triangle, mesh and skybox sources for all three shader outpu
 then measures the three min-size applications. See [the tools guide](../../scripts/README.md)
 for reference comparisons, Linux perf counters and Intel instruction/spill gates.
 
-Startup checks the platform library and returns an owned error with
+Startup checks both libraries and returns an owned error with
 the matching preparation command when a file is missing. This check runs before
 model import and HDR lighting preparation. It never starts Cargo from a build script
 or application. Existing library validation still follows the SDK loader policy.
@@ -87,34 +93,33 @@ is shared by the executable and the real linked/shared-library regression test.
 Static assembly registers the platform descriptor and acquires its typed root
 through the SDK. That same root exposes `ShaderCompilerFactory` through
 QueryInterface; the renderer owns its built-in fixed-format compiler.
-Dynamic assembly uses final cdylib artifacts explicitly prepared by
-`cargo build`; `neocogi-example-plugins` stages the normal library output,
-loads the platform, then acquires its typed root.
-Only final dylib roots export discovery; normal provider implementations are not
-Rust dependencies of a dynamic executable. The compiler is internal to the selected renderer.
+Dynamic assembly loads the `nc.serialization` plugin, checks its typed
+`ISerializationPluginAbi` factory and then acquires the selected Platform root.
+The serializer provides both NCB and JSON. Only the final shared libraries export
+discovery. The executable's normal dependencies exclude both implementations.
 
-Dynamic applications depend only on `neocogi-platform-contracts` contracts and the
-example loader. Asset/plugin build scripts use the contracts crate's `build-support`
-API through normal Cargo dependencies. The contracts crate has no renderer or Naga
-dependency, so dynamic builds compile neither in host or target units. Linked
-static applications use the SDK and include their renderer/compiler normally.
+Both modes link `neocogi-com-host` as an `rlib`. The executable initializes
+one runtime and supplies its service tables to the plugins. Both sides use
+`neocogi-com-sdk` for ABI calls and ownership. The dynamic loader and build
+scripts use `neocogi-platform-contracts` for schema types and staging.
+Renderer and compiler implementations stay in the selected Platform library.
 
 Platform roots also expose typed PCM capabilities and playback/capture opening.
 Audio lives in the same selected platform library and can be used without creating
 a window. See [audio contracts](../../docs/contracts/AUDIO.md).
 
-The application owns its one process-lived SDK host in both modes. Plugin code
-and metadata remain mapped under the SDK's existing loader policy. Missing
-platform libraries fail through that policy. No new renderer ABI or native-handle exchange
-is introduced.
+The host keeps loaded plugin code and metadata mapped for the life of the
+process. Missing libraries stop startup before model import or HDR preparation.
 
-Build and run use the same assembly; only static builds select a backend feature. For a debug deployment, copy the
-selected executable from target/debug together with lib/ and assets/gltf/ into
-a fresh application directory. Release/min-size use their corresponding output
-profile. Executables load `lib/nc_platform.dll`, `lib/libnc_platform.dylib`, or
-`lib/libnc_platform.so` beside themselves and locate artwork in
-assets/gltf, independent of CWD or checkout paths. Each deployment contains the
-one platform library built for its selected backend.
+To relocate a deployment, copy the executable, `lib/` and `assets/gltf/` from
+the same Cargo profile into a fresh application directory. Both directories
+are resolved relative to the executable, independently of the current directory.
+
+| Target | Serialization in `lib/` | Platform in `lib/` |
+| --- | --- | --- |
+| Linux | `libnc_serialization.so` | `libnc_platform.so` |
+| macOS | `libnc_serialization.dylib` | `libnc_platform.dylib` |
+| Windows | `nc_serialization.dll` | `nc_platform.dll` |
 
 The explicit asset download remains separate from compilation. When all pinned
 models/HDR are present, build stages their files and checked-in license notices

@@ -14,5 +14,9 @@ neocogi-platform-contracts.workspace = true
 [build-dependencies]
 neocogi-platform-contracts = { workspace = true, features = ["build-support"] }
 
+[target.'cfg(not(target_arch = "wasm32"))'.build-dependencies]
+# Cargo supplies the plugin file to build.rs without linking a codec into the viewer.
+nc-serialization.workspace = true
+
 [dev-dependencies]
 tempfile.workspace = true

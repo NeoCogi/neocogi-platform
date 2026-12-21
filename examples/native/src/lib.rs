@@ -16,7 +16,7 @@ pub mod shaders;
     )
 ))]
 pub use provider as sdk;
-/// Dynamic applications require only contracts and choose their platform at runtime.
+/// Dynamic applications use the contracts exposed by the loader for the deployed Platform.
 #[cfg(all(feature = "dynamic", not(any(feature = "static", feature = "glow", feature = "vulkan", feature = "wgpu"))))]
 pub use neocogi_example_plugins::sdk;
 

@@ -25,9 +25,9 @@ fn cargo_declares_one_normal_platform_library() {
     assert_eq!(targets[0]["crate_types"], serde_json::json!(["cdylib"]));
 }
 
-/// The SDK and shim receive runtime access from the caller across every supported target.
+/// Neither Platform provider embeds the application host or the separate codecs.
 #[test]
-fn platform_providers_do_not_link_the_com_host() {
+fn platform_providers_do_not_link_the_com_host_or_codecs() {
     let output = Command::new(env!("CARGO"))
         .current_dir(env!("CARGO_MANIFEST_DIR"))
         .args([
@@ -52,7 +52,9 @@ fn platform_providers_do_not_link_the_com_host() {
         .unwrap();
     assert!(output.status.success(), "{}", String::from_utf8_lossy(&output.stderr));
     let tree = String::from_utf8(output.stdout).unwrap();
-    assert!(!tree.lines().any(|line| line.starts_with("neocogi-com-host ")), "{tree}");
+    for package in ["neocogi-com-host", "neocogi-com-serialization", "nc-serialization"] {
+        assert!(!tree.lines().any(|line| line.split_whitespace().next() == Some(package)), "{tree}");
+    }
 }
 
 /// Resolve one isolated consumer, explicitly selecting normal and/or build dependency edges.
@@ -70,7 +72,8 @@ fn graph(features: &[&str], edges: &str) -> HashSet<String> {
     fs::copy(package.join("../../Cargo.lock"), directory.path().join("Cargo.lock")).unwrap();
     let output = Command::new(env!("CARGO"))
         .current_dir(directory.path())
-        .args(["tree", "--offline", "--edges", edges, "--prefix", "none", "--format", "{p}"])
+        // This isolated caller lives outside the checkout's nightly Cargo configuration.
+        .args(["tree", "-Zbindeps", "--offline", "--edges", edges, "--prefix", "none", "--format", "{p}"])
         .output()
         .unwrap();
     assert!(output.status.success(), "{}", String::from_utf8_lossy(&output.stderr));
@@ -85,15 +88,26 @@ fn graph(features: &[&str], edges: &str) -> HashSet<String> {
 #[test]
 fn static_and_dynamic_graphs_keep_provider_implementation_ownership_distinct() {
     let dynamic = graph(&["dynamic"], "normal");
-    for forbidden in ["neocogi-platform", "naga", "sdl2", "wgpu", "ash"] {
+    for forbidden in [
+        "neocogi-platform",
+        "nc-serialization",
+        "neocogi-com-serialization",
+        "naga",
+        "sdl2",
+        "glow",
+        "wgpu",
+        "ash",
+    ] {
         assert!(!dynamic.contains(forbidden), "{dynamic:?}");
     }
     assert!(dynamic.contains("neocogi-platform-contracts"));
     assert!(dynamic.contains("neocogi-example-plugins"));
+    assert!(dynamic.contains("neocogi-com-host"));
     for backend in ["glow", "vulkan", "wgpu"] {
         let linked = graph(&["static", backend], "normal");
         assert!(linked.contains("neocogi-platform"));
         assert!(linked.contains("neocogi-platform-contracts"));
+        assert!(linked.contains("neocogi-com-host"));
         assert_eq!(linked.contains("naga"), backend == "wgpu");
         assert!(linked.contains("sdl2"));
         assert!(!linked.contains("neocogi-example-plugins"));
@@ -108,11 +122,12 @@ fn dynamic_build_helpers_do_not_compile_shader_or_native_backend_implementations
         assert!(!selected.contains(forbidden), "dynamic enabled {forbidden}: {selected:?}");
     }
     assert!(selected.contains("neocogi-idl"), "schema generation remains available");
+    assert!(selected.contains("nc-serialization"), "the loader needs the standalone serialization artifact");
 }
 
 /// Selecting Python source in a dynamic application does not link a provider implementation.
 #[test]
-fn dynamic_python_source_keeps_the_host_schema_only() {
+fn dynamic_python_source_keeps_the_compiler_in_platform() {
     let graph = graph(&["dynamic", "shader-python"], "normal,build");
     for forbidden in ["neocogi-platform", "naga", "sdl2", "glow", "wgpu", "ash"] {
         assert!(!graph.contains(forbidden), "dynamic Python source linked {forbidden}: {graph:?}");

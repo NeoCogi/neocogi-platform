@@ -112,8 +112,9 @@ Before dynamic acceptance, run `cargo build -p neocogi-platform-dylib --no-defau
 dynamic assembly. The shim's Cargo features choose its backend; optional runtime
 --backend verifies that choice. Qualify automatic descriptor identification and
 mismatched requests before asset/HDR work. Copy the executable with its `lib` and optional assets
-folders. Load only the selected platform; its renderer owns compilation and
-has no external compiler plugin dependency. See [native staging](../contracts/NATIVE_LAYOUT.md).
+folders. Verify the linked host loads both `nc_serialization` and the selected
+`nc_platform`, then exercise the NCB and JSON round trips. The renderer owns
+compilation and has no external compiler plugin dependency. See [native staging](../contracts/NATIVE_LAYOUT.md).
 
 Run relevant native/browser acceptance and review the actual archives before
 publication. Publication remains a separate explicit action. Publish the contracts crate first, then the SDK, then the shim, waiting for each

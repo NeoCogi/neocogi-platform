@@ -28,6 +28,7 @@ neocogi-com = { version = "=0.5.0-alpha.1", default-features = false }
 neocogi-com-sdk = { version = "=0.5.0-alpha.1", default-features = false }
 neocogi-com-host = { version = "=0.5.0-alpha.1", default-features = false }
 neocogi-com-serialization = { version = "=0.5.0-alpha.1", default-features = false }
+nc-serialization = { version = "=0.5.0-alpha.1", artifact = "cdylib" }
 neocogi-idl = { version = "=0.5.0-alpha.1" }
 syn = { version = "2", features = ["full", "extra-traits"] }
 ash = { version = "0.38", default-features = false, features = ["linked"] }

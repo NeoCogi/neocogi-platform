@@ -33,7 +33,7 @@ application builds and build scripts never invoke these tools.
 Shader qualification requires fetched glTF assets, `glslangValidator`, `spirv-val`
 and a working native display/GPU. Choose `vulkan`, `glow` or `wgpu`; each invocation
 validates that renderer's encoding and the virtual WGSL fixtures before building
-only the selected library. Run all three backends to cover every output writer.
+the selected Platform library and staging the serialization plugin. Run all three backends to cover every output writer.
 The default is three 300-frame samples per application, with a three-frame warmup
 and fixed glTF animation time 1. Measurements include process startup/teardown;
 they are not GPU-only frame times. No builds run during timed workloads.
@@ -51,7 +51,7 @@ cargo tools profile-shaders --backend vulkan --output /tmp/shaders-current \
 ```
 
 The optional reference must be a trusted deployment of the same three programs,
-including its matching `lib/libnc_platform.so` and assets. Runs alternate reference
+including their matching plugins under `lib/` and assets. Runs alternate reference
 and candidate. A candidate/reference median elapsed-time ratio above 1.2 fails;
 `--max-slowdown`, `--frames` and `--runs` set explicit qualification conditions.
 The report directory must be new or empty and disjoint from both effective Cargo
@@ -59,10 +59,11 @@ directories, including the final target and intermediate build directories.
 This check covers nesting in either direction and resolves aliases and missing
 path components before creating the report. Qualification then uses
 private final and intermediate directories for the corpus, provider and three
-explicitly named applications. Each receipt must match the selected package,
-manifest, target kind and features and point to a file in that run's final
-directory. The native build scripts use the selected library receipt to stage
-the provider and artwork. Qualification copies the three executable receipts
+explicitly named applications. The workspace receipts must match the selected
+package, manifest, target kind and features and point to files in that run's
+final directory. The locked `nc-serialization` dependency supplies one cdylib
+receipt in the private intermediate directory. The native build scripts
+stage both plugins and artwork. Qualification copies the three executable receipts
 into the same private draft and checks the SHA-256 of each staged file against
 its source before publishing `candidate/`.
 

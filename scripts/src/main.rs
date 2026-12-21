@@ -46,7 +46,7 @@ enum Operation {
         /// Fresh report/deployment directory separate from both Cargo build directories.
         #[arg(long)]
         output: PathBuf,
-        /// Optional prior deployment containing the same three applications and lib/nc_platform.
+        /// Optional prior deployment containing the same three applications, their plugins and assets.
         #[arg(long)]
         reference: Option<PathBuf>,
         /// Rendered frames per timed application invocation; startup is included explicitly.

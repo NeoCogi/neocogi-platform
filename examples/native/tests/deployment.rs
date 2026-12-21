@@ -39,8 +39,9 @@ impl Deployment {
             .unwrap_or_else(|| Path::new(binaries[0]).parent().unwrap().to_path_buf());
         let requested = std::env::var("NEOCOGI_TEST_BACKEND").ok();
         let backend = neocogi_example_plugins::Backend::parse(requested.as_deref().unwrap_or("glow")).expect("known test backend");
-        let filename = neocogi_example_plugins::library_filename();
-        fs::copy(profile.join("lib").join(filename), before.join("lib").join(filename)).unwrap();
+        for filename in [neocogi_example_plugins::library_filename(), neocogi_example_plugins::serialization_filename()] {
+            fs::copy(profile.join("lib").join(filename), before.join("lib").join(filename)).unwrap();
+        }
         if assets {
             let source = profile.join(STAGED_DIR);
             let destination = before.join(STAGED_DIR);
@@ -99,7 +100,7 @@ impl Deployment {
     }
 }
 
-/// A relocated schema-only executable uses actual playback/capture through its one platform library.
+/// The platform plugin owns playback and capture without requiring a window.
 #[test]
 fn relocated_audio_uses_platform_library_without_window_or_compiler_plugin() {
     let application = Deployment::new(false);
@@ -115,7 +116,7 @@ fn relocated_audio_uses_platform_library_without_window_or_compiler_plugin() {
 
 /// The descriptor supplies the deployed backend; optional requests verify it without selecting another file.
 #[test]
-fn one_normal_library_identifies_its_backend_and_rejects_mismatched_requests() {
+fn platform_identifies_its_backend_and_rejects_mismatched_requests() {
     use neocogi_example_plugins::Backend;
     let app = Deployment::new(false);
     let executable = app.root.join(format!("deployment_probe{}", std::env::consts::EXE_SUFFIX));
@@ -146,7 +147,7 @@ fn one_normal_library_identifies_its_backend_and_rejects_mismatched_requests() {
     assert!(String::from_utf8_lossy(&unknown.stderr).contains("Unknown backend"));
 }
 
-/// A single real platform library must activate with no compiler registration or extra library.
+/// Platform provides compilation without a separate compiler plugin.
 #[test]
 fn relocated_platform_owns_compilation_and_missing_library_reports_setup() {
     let app = Deployment::new(false);
@@ -164,6 +165,25 @@ fn relocated_platform_owns_compilation_and_missing_library_reports_setup() {
     }
 }
 
+/// Both codecs run across the native ABI. Removing the serialization library must
+/// fail before opening a window or processing assets, even with Platform present.
+#[test]
+fn relocated_serialization_requires_its_own_dynamic_provider() {
+    let app = Deployment::new(false);
+    let output = app.run("deployment_probe", &["--serialization"], false);
+    assert!(output.status.success(), "{}", String::from_utf8_lossy(&output.stderr));
+    assert!(String::from_utf8_lossy(&output.stdout).contains("Dynamic NCB and JSON round trips passed"));
+    let source = app.root.join("lib").join(neocogi_example_plugins::serialization_filename());
+    fs::remove_file(&source).unwrap();
+    app.expect_library_admission_error(&source);
+
+    // A valid library at the wrong path still has the wrong descriptor.
+    fs::copy(app.root.join("lib").join(neocogi_example_plugins::library_filename()), &source).unwrap();
+    let failure = app.run("deployment_probe", &[], false);
+    assert_eq!(failure.status.code(), Some(24));
+    assert!(String::from_utf8_lossy(&failure.stderr).contains("Expected the nc.serialization plugin"));
+}
+
 /// Mode-zero regular files yield the same owned startup error as absent files under an unprivileged account.
 #[cfg(unix)]
 #[test]
@@ -173,7 +193,7 @@ fn relocated_unreadable_library_returns_owned_error() {
     let app = Deployment::new(false);
     let source = app.root.join("lib").join(neocogi_example_plugins::library_filename());
     let original = fs::metadata(&source).unwrap().permissions();
-    fs::set_permissions(&source, fs::Permissions::from_mode(0)).unwrap();
+    fs::set_permissions(&source, fs::Permissions::from_mode(0o000)).unwrap();
     assert!(source.is_file());
     match fs::File::open(&source) {
         Err(error) => assert_eq!(error.kind(), ErrorKind::PermissionDenied),
@@ -192,14 +212,16 @@ fn relocated_unreadable_library_returns_owned_error() {
 /// The SDK still terminates the subprocess when a readable file is an invalid native library.
 #[test]
 fn relocated_readable_corrupt_library_fails_in_sdk_validation() {
-    let app = Deployment::new(false);
-    let source = app.root.join("lib").join(neocogi_example_plugins::library_filename());
-    fs::write(&source, b"invalid library").unwrap();
-    let failure = app.run("deployment_probe", &["--backend", app.backend.name()], false);
-    let error = String::from_utf8_lossy(&failure.stderr);
-    assert!(!failure.status.success() && failure.status.code() != Some(24), "{error}");
-    assert!(error.contains("fatal neocogi-com-sdk plugin load failure:"), "{error}");
-    assert!(error.contains(&source.display().to_string()), "{error}");
+    for filename in [neocogi_example_plugins::library_filename(), neocogi_example_plugins::serialization_filename()] {
+        let app = Deployment::new(false);
+        let source = app.root.join("lib").join(filename);
+        fs::write(&source, b"invalid library").unwrap();
+        let failure = app.run("deployment_probe", &["--backend", app.backend.name()], false);
+        let error = String::from_utf8_lossy(&failure.stderr);
+        assert!(!failure.status.success() && failure.status.code() != Some(24), "{error}");
+        assert!(error.contains("fatal neocogi-com-sdk plugin load failure:"), "{error}");
+        assert!(error.contains(&source.display().to_string()), "{error}");
+    }
 }
 
 /// The same public render loop draws models through the one loaded platform library.
