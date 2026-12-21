@@ -79,15 +79,17 @@ pub use neocogi_platform::render::source;
 ///     Rc::get_mut(&mut snapshot).unwrap().root.target.width = 4096;
 /// }
 /// ```
-/// ```compile_fail
-/// use std::rc::Rc;
-/// use neocogi_platform::gpu::command::{Command, UniformData};
-/// use neocogi_platform::gpu::record::Block;
-/// fn corrupt<B:neocogi_platform::gpu::native::NativeResources>(block: Rc<Block<B>>) {
-///     let Command::Draw(draw) = &block.commands()[0] else { return };
-///     let mut uniform = draw.uniforms[0].data.clone();
-///     drop(block);
-///     Rc::get_mut(&mut uniform).unwrap().bytes.resize(4096, 0);
+/// ```compile_fail,E0616
+/// use neocogi_platform::gpu::{command::UniformData, native::NativeResources};
+/// fn corrupt<B: NativeResources>(data: &mut UniformData<B>) {
+///     data.offset = 0;
+/// }
+/// ```
+/// ```
+/// use neocogi_platform::gpu::{command::UniformData, native::NativeResources};
+/// fn inspect_range<B: NativeResources>(data: &UniformData<B>) {
+///     assert_eq!(data.offset() % 256, 0);
+///     assert_eq!(data.bytes().len() as u64, data.byte_len());
 /// }
 /// ```
 /// ```

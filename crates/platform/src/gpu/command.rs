@@ -54,8 +54,8 @@ pub struct UniformBinding<B: crate::gpu::native::NativeResources> {
     pub stage: GpuShaderStage,
     /// Stage-local uniform slot.
     pub slot: u32,
-    /// Immutable bytes, not a borrowed application pointer.
-    pub data: Rc<UniformData<B>>,
+    /// Inline range holding a shared reference to the captured buffer version.
+    pub data: UniformData<B>,
 }
 
 /// Validated direct-draw range; restart, indirect draws and nonzero bases are excluded.

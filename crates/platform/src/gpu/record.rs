@@ -573,17 +573,27 @@ impl<B: crate::gpu::native::NativeResources> Recorder<B> {
                 max
             }
         };
+        // Admission bounds streams at eight and bindings at sixteen. All terms
+        // below are small fixed-size records holding handles or scalar fields.
+        let (mut uniform_count, mut texture_count) = (0, 0);
+        for binding in &pipeline.bindings {
+            match binding.kind {
+                GpuBindingKind::Uniform(_) => uniform_count += 1,
+                GpuBindingKind::SampledTexture => texture_count += 1,
+            }
+        }
         let charge = core.domain.account.pending(
             std::mem::size_of::<Draw<B>>()
                 + pipeline.vertex_buffers.len() * std::mem::size_of::<VertexBinding<B>>()
-                + pipeline.bindings.len() * (std::mem::size_of::<SampledBinding<B>>() + std::mem::size_of::<UniformBinding<B>>()),
+                + texture_count * std::mem::size_of::<SampledBinding<B>>()
+                + uniform_count * std::mem::size_of::<UniformBinding<B>>(),
         )?;
         let mut streams = Vec::new();
         let mut textures = Vec::new();
         let mut uniforms = Vec::new();
         streams.try_reserve_exact(pipeline.vertex_buffers.len()).map_err(|_| NC_E_OUT_OF_MEMORY)?;
-        textures.try_reserve_exact(pipeline.bindings.len()).map_err(|_| NC_E_OUT_OF_MEMORY)?;
-        uniforms.try_reserve_exact(pipeline.bindings.len()).map_err(|_| NC_E_OUT_OF_MEMORY)?;
+        textures.try_reserve_exact(texture_count).map_err(|_| NC_E_OUT_OF_MEMORY)?;
+        uniforms.try_reserve_exact(uniform_count).map_err(|_| NC_E_OUT_OF_MEMORY)?;
         for layout in &pipeline.vertex_buffers {
             let bound = self.vertices.iter().find(|bound| bound.slot == layout.slot).ok_or(RENDER_E_STATE)?;
             let buffer = bound.object.read(|buffer| {
@@ -642,11 +652,11 @@ impl<B: crate::gpu::native::NativeResources> Recorder<B> {
                     uniforms.push(UniformBinding {
                         stage: bound.stage,
                         slot: bound.slot,
-                        data: Rc::new(UniformData {
+                        data: UniformData {
                             buffer,
                             offset: bound.offset,
                             len: bound.len,
-                        }),
+                        },
                     });
                 }
                 GpuBindingKind::SampledTexture => {

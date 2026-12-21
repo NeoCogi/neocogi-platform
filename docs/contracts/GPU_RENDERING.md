@@ -194,6 +194,11 @@ range through `bind_uniform_buffer(stage, slot, buffer, offset, byte_len)`.
 Portable offsets are multiples of 256 bytes; the reflected block size must
 match the selected range, which is at most 16 KiB. Draws retain the selected slot,
 including its charge and native allocation, without copying fresh uniform bytes.
+Rust `UniformBinding.data` holds `UniformData` by value. Its read-only range
+shares the captured buffer version across draws until a new version is written.
+Pending command bytes cover the draw and one record per vertex stream, sampled
+pair and uniform range. Each collection reserves only the slots it needs.
+Native padding remains private to the backend.
 GFX retains streamed geometry chunks and one frame-size uniform across frames;
 callers retain one uniform buffer for each independently rewritten draw value.
 

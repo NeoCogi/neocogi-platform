@@ -859,24 +859,146 @@ fn sampled_and_uniform_versions_are_captured_per_draw() {
         .into_result()
         .unwrap();
     let a = floats(&[1.0; 4]);
-    let _uniform_a = crate::gpu::testing::bind_uniform(factory.as_com_ref(), &mut view, GpuShaderStage::Fragment, 0, &a).unwrap();
+    let mut uniform = factory.create_streamed_buffer(GpuBufferDesc::Uniform { byte_len: 272 }).into_result().unwrap();
+    crate::gpu::testing::write_buffer(uniform.as_com_mut(), 256, &a).unwrap();
+    view.bind_uniform_buffer(GpuShaderStage::Fragment, 0, uniform.as_com_ref(), 256, 16)
+        .into_result()
+        .unwrap();
+    view.draw(3, 1, 0).into_result().unwrap();
     view.draw(3, 1, 0).into_result().unwrap();
     crate::gpu::testing::write_pixels(texture.as_com_mut(), Rect { x: 0, y: 0, width: 1, height: 1 }, &[0; 4]).unwrap();
     let b = floats(&[0.5; 4]);
-    let _uniform_b = crate::gpu::testing::bind_uniform(factory.as_com_ref(), &mut view, GpuShaderStage::Fragment, 0, &b).unwrap();
+    crate::gpu::testing::write_buffer(uniform.as_com_mut(), 256, &b).unwrap();
     view.draw(3, 1, 0).into_result().unwrap();
     view.finish().into_result().unwrap();
     let owner = session.take_block().into_result().unwrap();
     let block = device.block_snapshot(owner.as_com_ref()).unwrap();
-    let Command::Draw(first) = &block.commands[1] else {
-        panic!("first sampled draw")
-    };
-    let Command::Draw(second) = &block.commands[2] else {
-        panic!("second sampled draw")
-    };
-    assert_eq!(first.uniforms[0].data.bytes(), a);
-    assert_eq!(second.uniforms[0].data.bytes(), b);
-    assert_eq!(first.textures[0].texture.pixels().unwrap().as_slice(), [255; 4]);
-    assert_eq!(second.textures[0].texture.pixels().unwrap().as_slice(), [0; 4]);
+    drop((uniform, texture, sampler, vertices, pipeline));
     frame.finish().into_result().unwrap();
+    let [Command::Draw(first), Command::Draw(repeat), Command::Draw(last)] = &block.commands()[1..] else {
+        panic!("expected three sampled draws after depth initialization")
+    };
+    let ranges = [first, repeat, last].map(|draw| &draw.uniforms[0].data);
+    assert!(Rc::ptr_eq(&ranges[0].buffer, &ranges[1].buffer));
+    assert!(!Rc::ptr_eq(&ranges[0].buffer, &ranges[2].buffer));
+    for (data, expected) in ranges.into_iter().zip([&a, &a, &b]) {
+        assert_eq!((data.offset(), data.byte_len()), (256, 16));
+        assert_eq!(data.bytes(), expected);
+    }
+    assert_eq!(first.textures[0].texture.pixels().unwrap().as_slice(), [255; 4]);
+    assert_eq!(last.textures[0].texture.pixels().unwrap().as_slice(), [0; 4]);
+    drop((block, owner));
+    assert_eq!(device.recording_usage(factory.as_com_ref()).unwrap().0, 0);
+    assert_eq!(device.live_bytes(factory.as_com_ref()).unwrap(), 0);
+}
+
+/// Include the recorder and its implicit depth clear, measured independently of
+/// the storage formula under test. Each trial gets a new group and frame.
+#[test]
+fn pending_draw_capacity_tracks_the_selected_binding_kinds() {
+    use crate::gpu::testing::Backend;
+    use std::mem::size_of;
+    let device = new_device(ComArc::new(crate::render::compiler::CompilerObject::new(ShaderTarget::Wgsl).unwrap()));
+    let baseline = {
+        let (_controller, factory) = resource_group(&device, RenderGroupLimits::default());
+        let mut frame = device.broker().begin_frame().into_result().unwrap();
+        let mut session = frame.begin_view(root(), factory.as_com_ref()).into_result().unwrap();
+        let mut view = session.view().into_result().unwrap();
+        let pending = device.recording_usage(factory.as_com_ref()).unwrap().0;
+        view.cancel().into_result().unwrap();
+        frame.finish().into_result().unwrap();
+        pending
+    };
+    for (uniform, sampled, expression) in [
+        (false, false, "(vec4 1.0)"),
+        (true, false, "(. tint color)"),
+        (false, true, "(sample image (vec2 0.5))"),
+        (true, true, "(* (sample image (vec2 0.5)) (. tint color))"),
+    ] {
+        let code = format!(
+            "(module (struct Tint (color vec4)) (uniform tint Tint fragment 0) (texture image fragment 0)
+          (vertex vs ((p vec3 (location 0))) (returns vec4 (builtin position)) (return (vec4 p 1.0)))
+          (fragment fs () (returns vec4 (location 0)) (return {expression})))"
+        );
+        let draw = size_of::<Draw<Backend>>()
+            + size_of::<VertexBinding<Backend>>()
+            + usize::from(uniform) * size_of::<UniformBinding<Backend>>()
+            + usize::from(sampled) * size_of::<SampledBinding<Backend>>();
+        let exact = baseline + draw as u64;
+        for short in [false, true] {
+            let (_controller, factory) = resource_group(
+                &device,
+                RenderGroupLimits {
+                    pending_bytes: exact - u64::from(short),
+                    ..Default::default()
+                },
+            );
+            let stage = GpuShaderStage::Fragment;
+            let mut bindings = Vec::new();
+            if uniform {
+                bindings.push(GpuShaderBinding {
+                    stage,
+                    slot: 0,
+                    kind: GpuBindingKind::Uniform(16),
+                });
+            }
+            if sampled {
+                bindings.push(GpuShaderBinding {
+                    stage,
+                    slot: 0,
+                    kind: GpuBindingKind::SampledTexture,
+                });
+            }
+            let pipeline = make_pipeline(
+                &factory,
+                &code,
+                vec![GpuVertexBufferLayout {
+                    slot: 0,
+                    stride: 12,
+                    step: GpuStepMode::Vertex,
+                }],
+                vec![GpuVertexAttribute {
+                    location: 0,
+                    slot: 0,
+                    format: GpuVertexFormat::Float32x3,
+                    offset: 0,
+                }],
+                bindings,
+            );
+            let vertices = buffer(&factory, GpuBufferRole::Vertex, vec![0; 36]);
+            let mut frame = device.broker().begin_frame().into_result().unwrap();
+            let mut session = frame.begin_view(root(), factory.as_com_ref()).into_result().unwrap();
+            let mut view = session.view().into_result().unwrap();
+            view.bind_pipeline(pipeline.as_com_ref()).into_result().unwrap();
+            view.bind_vertex_buffer(0, vertices.as_com_ref(), 0).into_result().unwrap();
+            let _uniform = uniform.then(|| crate::gpu::testing::bind_uniform(factory.as_com_ref(), &mut view, stage, 0, &[0; 16]).unwrap());
+            let _pair = sampled.then(|| {
+                let texture = factory
+                    .create_streamed_buffer(GpuBufferDesc::Texture {
+                        size: Size { width: 1, height: 1 },
+                        format: GpuTextureFormat::Rgba8Unorm,
+                        mip_count: 1,
+                    })
+                    .into_result()
+                    .unwrap();
+                let sampler = factory.create_sampler(GpuSamplerDesc::default()).into_result().unwrap();
+                view.bind_texture(stage, 0, texture.as_com_ref(), sampler.as_com_ref()).into_result().unwrap();
+                (texture, sampler)
+            });
+            let pending = || device.recording_usage(factory.as_com_ref()).unwrap().0;
+            assert_eq!(pending(), baseline);
+            if short {
+                assert_eq!(view.draw(3, 1, 0), ComResult::Err(NC_E_OUT_OF_RANGE));
+                assert_eq!(view.finish(), ComResult::Err(NC_E_OUT_OF_RANGE));
+                assert_eq!(session.state().into_result().unwrap(), RenderViewState::Rejected);
+                frame.abort().into_result().unwrap();
+            } else {
+                view.draw(3, 1, 0).into_result().unwrap();
+                assert_eq!(pending(), exact);
+                view.cancel().into_result().unwrap();
+                frame.finish().into_result().unwrap();
+            }
+            assert_eq!(pending(), 0);
+        }
+    }
 }
