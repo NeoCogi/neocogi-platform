@@ -84,7 +84,7 @@ jobs:
       - name: Platform contracts and compiler
         run: |
           cargo test --locked -p neocogi-platform-contracts --features build-support,test-support
-          cargo test --locked -p neocogi-platform --test audio
+          cargo test --locked -p neocogi-platform --test audio -- --include-ignored
           cargo test --locked -p neocogi-platform --no-default-features --features ${{ matrix.backend }},test-support
       - name: Minimal compiler output ABI and disabled-format rejection
         run: |

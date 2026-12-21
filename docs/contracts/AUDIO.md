@@ -97,10 +97,12 @@ data, never irrelevant counters for both directions.
 
 Rates span 8000–192000 Hz, queues 128–65536 complete frames, and each transfer at
 most 4096 frames. Complete admission precedes initialization and permission.
-Samples must decode to finite normalized [-1,1]. Unsigned silence is the midpoint;
-signed integers divide by 2^(bits-1), fixed point by 2^fractional_bits. Capture
-encoding rounds nearest with halfway cases away from zero and saturates
-integer/fixed endpoints. Signed decoding aligns packed values exactly in
+Samples must decode to finite normalized [-1,1]. Unsigned silence is the midpoint.
+Signed integers divide by 2^(bits-1), fixed point by 2^fractional_bits. Capture
+rounds the scaled amplitude to nearest with halfway cases away from physical
+silence. Unsigned encoding adds the midpoint after rounding. For example, at
+8 bits, −1/256 and +1/256 encode as 127 and 129. All integer and fixed-point
+formats saturate at the endpoints. Signed decoding aligns packed values exactly in
 rs-math3d's wide fixed representation before float conversion. Wire widths and
 fractional precision remain runtime PCM metadata; they do not select a new
 public Rust sample type. The encoder keeps its explicit rounding rule rather
@@ -125,13 +127,15 @@ installed worklet asset is required.
 
 ```sh
 cargo test --locked -p neocogi-platform-contracts --features build-support,test-support
-cargo test --locked -p neocogi-platform --test audio
+cargo test --locked -p neocogi-platform --test audio -- --include-ignored
 cargo test --locked -p neocogi-platform --test gpu_backend_features
 cargo tools test-browser --browser /path/to/chrome
 ```
 
-Native acceptance uses isolated SDL dummy devices and invalid video, never a
-physical microphone. Browser acceptance uses fake devices/permission in a fresh
+Native qualification uses isolated SDL dummy devices and invalid video. The
+additional capture test requires SDL's optional disk driver. It reads known
+float32 samples from a temporary file through COM and verifies the unsigned
+bytes without a physical microphone. Browser acceptance uses fake devices/permission in a fresh
 profile and tests actual worklet PCM, denial, late cancellation and track teardown.
 A real-time load-event barrier prevents DOM capture from outrunning asynchronous
 audio. Dynamic acceptance opens both directions from one relocated platform

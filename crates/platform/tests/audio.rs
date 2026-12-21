@@ -1,4 +1,4 @@
-//! Real SDL dummy devices and generated COM calls; no display, GPU or physical microphone is used.
+//! Real SDL dummy and disk devices and generated COM calls; no display, GPU or physical microphone is used.
 #![cfg(not(target_arch = "wasm32"))]
 use neocogi_com_sdk::{ComResult, ComBox, ComStringExt, NcCopyFromBufferOffset, NcOutputBuffer, NC_E_INVALID_ARG, NC_E_NOINTERFACE};
 use neocogi_platform::audio::*;
@@ -233,4 +233,69 @@ fn unavailable_audio_driver_has_owned_diagnostic() {
     let text = failed.message().into_result().unwrap();
     drop(failed);
     assert!(text.to_string().unwrap().contains("neocogi-unavailable-audio-driver"));
+}
+
+/// Feed known float32 samples through SDL capture and the generated COM read.
+/// The child owns the driver environment and the parent bounds device teardown.
+#[test]
+#[ignore = "requires the SDL disk audio driver"]
+fn disk_capture_rounds_unsigned_half_steps_away_from_silence() {
+    const CHILD: &str = "NEOCOGI_AUDIO_DISK_CHILD";
+    if std::env::var_os(CHILD).is_none() {
+        let dir = tempfile::tempdir().unwrap();
+        let input = dir.path().join("input.f32");
+        let samples: Vec<_> = [-1.0f32, 1.0, -3.0, 3.0].into_iter().flat_map(|n| (n / 256.0).to_ne_bytes()).collect();
+        std::fs::write(&input, samples.repeat(4096)).unwrap();
+        let mut child = std::process::Command::new(std::env::current_exe().unwrap())
+            .args([
+                "--ignored",
+                "--exact",
+                "disk_capture_rounds_unsigned_half_steps_away_from_silence",
+                "--nocapture",
+            ])
+            .env(CHILD, "1")
+            .env("SDL_AUDIODRIVER", "disk")
+            .env("SDL_DISKAUDIOFILEIN", input)
+            .env_remove("SDL_DISKAUDIODELAY")
+            .current_dir(dir.path())
+            .spawn()
+            .unwrap();
+        let deadline = Instant::now() + Duration::from_secs(10);
+        loop {
+            if let Some(status) = child.try_wait().unwrap() {
+                assert!(status.success(), "disk capture exited with {status}");
+                assert!(dir.path().join("completed").is_file(), "child did not exercise capture");
+                return;
+            }
+            if Instant::now() >= deadline {
+                let _ = child.kill();
+                let _ = child.wait();
+                panic!("SDL disk capture timed out");
+            }
+            std::thread::sleep(Duration::from_millis(10));
+        }
+    }
+
+    let _runtime = neocogi_com_host::initialize_runtime();
+    let config = AudioConfig {
+        channels: AudioChannels::Mono,
+        format: PcmFormat {
+            sample_type: PcmType::UnsignedInteger(8),
+            byte_order: PcmByteOrder::LittleEndian,
+        },
+        ..AudioConfig::stereo()
+    };
+    let mut request = open(AudioDirection::Capture, config).unwrap();
+    let mut capture = request.take_capture().into_result().unwrap();
+    capture.start().into_result().unwrap();
+    let deadline = Instant::now() + Duration::from_secs(2);
+    while capture.info().into_result().unwrap().queued_frames() < 4 {
+        assert!(Instant::now() < deadline, "disk capture callback did not run");
+        std::thread::sleep(Duration::from_millis(5));
+    }
+    let mut out = NcOutputBuffer::<u8>::new();
+    assert_eq!(capture.read(out.output(0, 4)).into_result().unwrap(), 4);
+    assert_eq!(out.as_slice(), &[127, 129, 126, 130]);
+    capture.close().into_result().unwrap();
+    std::fs::File::create_new("completed").unwrap();
 }

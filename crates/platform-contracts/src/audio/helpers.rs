@@ -324,7 +324,9 @@ impl PcmFormat {
         let raw = match self.sample_type {
             PcmType::UnsignedInteger(bits) => {
                 let midpoint = (1u64 << (bits - 1)) as f64;
-                (sample as f64 * midpoint + midpoint).round().clamp(0., (1u64 << bits) as f64 - 1.) as u64
+                // Round around physical silence before moving zero to the unsigned midpoint.
+                let amplitude = (f64::from(sample) * midpoint).round();
+                (amplitude + midpoint).clamp(0., (1u64 << bits) as f64 - 1.) as u64
             }
             PcmType::SignedInteger(bits) | PcmType::FixedPoint(bits, _) => {
                 let fraction = match self.sample_type {
@@ -551,6 +553,47 @@ mod tests {
                         };
                         assert_eq!(format.decode(bytes), expected, "{bits}.{fraction}, {byte_order:?}, raw={raw}");
                     }
+                }
+            }
+        }
+    }
+
+    /// Expected displacements are relative to silence. Compare wire bytes
+    /// directly so matching mistakes in the decoder cannot hide a shifted tie.
+    #[test]
+    fn unsigned_pcm_rounds_away_from_silence_before_bias() {
+        for bits in [8, 16, 24, 32] {
+            let midpoint = 1i64 << (bits - 1);
+            let half = 1.0 / (1u64 << bits) as f32;
+            for byte_order in [PcmByteOrder::LittleEndian, PcmByteOrder::BigEndian] {
+                let format = PcmFormat {
+                    sample_type: PcmType::UnsignedInteger(bits),
+                    byte_order,
+                };
+                let size = usize::from(bits / 8);
+                for (sample, displacement) in [
+                    (-1.0, -midpoint),
+                    (-3.0 * half, -2),
+                    (-half.next_up(), -1),
+                    (-half, -1),
+                    (-half.next_down(), 0),
+                    (0.0, 0),
+                    (half.next_down(), 0),
+                    (half, 1),
+                    (half.next_up(), 1),
+                    (3.0 * half, 2),
+                    (1.0, midpoint - 1),
+                ] {
+                    let expected = midpoint + displacement;
+                    let bytes = format.encode(sample).unwrap();
+                    if byte_order == PcmByteOrder::LittleEndian {
+                        assert_eq!(&bytes[..size], &expected.to_le_bytes()[..size]);
+                    } else {
+                        assert_eq!(&bytes[..size], &expected.to_be_bytes()[8 - size..]);
+                    }
+                }
+                for invalid in [f32::NAN, f32::INFINITY, -1.0f32.next_up(), 1.0f32.next_up()] {
+                    assert_eq!(format.encode(invalid), Err(NC_E_INVALID_ARG));
                 }
             }
         }
