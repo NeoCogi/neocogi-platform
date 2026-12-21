@@ -116,19 +116,19 @@ struct AudioCapabilities {
 /// Immutable system snapshot; querying never opens a microphone, window or running audio context.
 interface IAudioCapabilities {
     /// Backend, directional support and admission limits.
-    fn info(&self) -> Result<AudioCapabilities>;
+    fn info(&self) -> ComResult<AudioCapabilities, Status>;
     /// Number of concrete PCM variants, including fixed-point width/scale combinations.
-    fn pcm_type_count(&self) -> Result<u32>;
+    fn pcm_type_count(&self) -> ComResult<u32, Status>;
     /// Copies the exact requested PCM-type interval; offset counts types, not bytes.
-    fn pcm_types(&self, output: &mut [PcmType]) -> Result<()>;
+    fn pcm_types(&self, output: &mut [PcmType]) -> ComResult<(), Status>;
     /// Number of supported encoded byte orders.
-    fn byte_order_count(&self) -> Result<u32>;
+    fn byte_order_count(&self) -> ComResult<u32, Status>;
     /// Copies the requested byte-order interval.
-    fn byte_orders(&self, output: &mut [PcmByteOrder]) -> Result<()>;
+    fn byte_orders(&self, output: &mut [PcmByteOrder]) -> ComResult<(), Status>;
     /// Number of supported channel layouts.
-    fn channel_count(&self) -> Result<u32>;
+    fn channel_count(&self) -> ComResult<u32, Status>;
     /// Copies the requested layout interval.
-    fn channels(&self, output: &mut [AudioChannels]) -> Result<()>;
+    fn channels(&self, output: &mut [AudioChannels]) -> ComResult<(), Status>;
 }
 
 /// Interleaved normalized PCM; each frame contains one encoded sample per channel.
@@ -192,17 +192,17 @@ struct AudioInfo {
 /// Exclusive stream controls, independent of windows, graphics, codecs and mixing policy.
 interface IAudioStream {
     /// Incorporates pending control completion and returns the latest bounded snapshot.
-    fn info(&mut self) -> Result<AudioInfo>;
+    fn info(&mut self) -> ComResult<AudioInfo, Status>;
     /// Starts Paused; repeated starts while Running succeed without resetting PCM.
-    fn start(&mut self) -> Result<()>;
+    fn start(&mut self) -> ComResult<(), Status>;
     /// Pauses Running without discarding PCM; repeated pauses while Paused succeed.
-    fn pause(&mut self) -> Result<()>;
+    fn pause(&mut self) -> ComResult<(), Status>;
     /// Discards PCM only while Paused; browsers enter Clearing until acknowledged. Counters persist.
-    fn clear(&mut self) -> Result<()>;
+    fn clear(&mut self) -> ComResult<(), Status>;
     /// Idempotently releases the device/context and all microphone tracks.
-    fn close(&mut self) -> Result<()>;
+    fn close(&mut self) -> ComResult<(), Status>;
     /// Independent bounded explanation for Failed; empty in other phases.
-    fn failure_message(&self) -> Result<ComPtr<INcString>>;
+    fn failure_message(&self) -> ComResult<ComArc<INcString>, Status>;
 }
 
 /// Exclusive PCM producer; QI cannot obtain microphone capture authority.
@@ -210,7 +210,7 @@ interface IAudioPlayback: IAudioStream {
     /// Copies all frames or rejects without enqueueing any. Offset is zero and length is whole encoded
     /// frames, at most 4096. Decoded samples must be finite and in [-1,1]. Paused/Running accept writes;
     /// overflow returns Limit, never waits for the device to consume PCM.
-    fn write(&mut self, samples: &[u8]) -> Result<()>;
+    fn write(&mut self, samples: &[u8]) -> ComResult<(), Status>;
 }
 
 /// Exclusive microphone consumer; QI cannot obtain output authority.
@@ -218,7 +218,7 @@ interface IAudioCapture: IAudioStream {
     /// Copies up to the requested whole frames and returns their count; an empty queue returns zero.
     /// Offset is zero, capacity is at most 4096 frames, and only the returned prefix is initialized.
     /// Invalid requests write nothing and consume no queued PCM.
-    fn read(&mut self, output: &mut [u8]) -> Result<u32>;
+    fn read(&mut self, output: &mut [u8]) -> ComResult<u32, Status>;
 }
 
 /// Opening is asynchronous where permission or worklet initialization requires it.
@@ -238,13 +238,13 @@ enum AudioOpenState {
 /// Exclusive opening transaction; dropping an untaken request closes/cancels its stream.
 interface IAudioOpenRequest {
     /// Incorporates asynchronous completion into the request's owned state.
-    fn poll(&mut self) -> Result<AudioOpenState>;
+    fn poll(&mut self) -> ComResult<AudioOpenState, Status>;
     /// Independent bounded text for this opening failure; empty while pending or ready.
-    fn message(&self) -> Result<ComPtr<INcString>>;
+    fn message(&self) -> ComResult<ComArc<INcString>, Status>;
     /// Takes playback once; a wrong-direction NOINTERFACE leaves the ready stream owned by the request.
-    fn take_playback(&mut self) -> Result<ComBox<IAudioPlayback>>;
+    fn take_playback(&mut self) -> ComResult<ComBox<IAudioPlayback>, Status>;
     /// Takes capture once; a wrong-direction NOINTERFACE leaves the ready stream owned by the request.
-    fn take_capture(&mut self) -> Result<ComBox<IAudioCapture>>;
+    fn take_capture(&mut self) -> ComResult<ComBox<IAudioCapture>, Status>;
     /// Cancels Pending/Ready and closes owned devices; Taken remains terminal.
-    fn cancel(&mut self) -> Result<()>;
+    fn cancel(&mut self) -> ComResult<(), Status>;
 }

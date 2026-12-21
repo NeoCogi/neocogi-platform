@@ -143,11 +143,11 @@ pub mod testing;
 pub fn check_compilation(report: &abi::IShaderCompilationWrapper) -> Result<(), neocogi_platform_contracts::render::abi::RenderError> {
     use neocogi_com_sdk::{ComStringExt, NcStatus};
     use neocogi_platform_contracts::render::abi::RenderError;
-    let status = NcStatus::from_code(report.status().map_err(RenderError::from)?);
+    let status = NcStatus::from_code(report.status().into_result().map_err(RenderError::from)?);
     if status.is_ok() {
         return Ok(());
     }
-    let message = match report.diagnostic().and_then(|text| text.to_string_bounded(MAX_DIAGNOSTIC_BYTES)) {
+    let message = match report.diagnostic().into_result().and_then(|text| text.to_string_bounded(MAX_DIAGNOSTIC_BYTES)) {
         Ok(text) if !text.is_empty() => text,
         Ok(_) => format!("shader compilation failed: {status}"),
         Err(detail) => format!("shader compilation failed: {status}; error text unavailable: {detail}"),
@@ -164,10 +164,11 @@ impl abi::ShaderCompilerWrapper {
         request: abi::ShaderCompileRequest,
         source: neocogi_com_sdk::NcCopyFromBufferOffset<'_, u8>,
         entry: neocogi_com_sdk::NcCopyFromBufferOffset<'_, u8>,
-    ) -> Result<neocogi_com_sdk::ComPtr<abi::IShaderCompilationAbi>, neocogi_platform_contracts::render::abi::RenderError> {
+    ) -> Result<neocogi_com_sdk::ComArc<abi::IShaderCompilationAbi>, neocogi_platform_contracts::render::abi::RenderError> {
         use neocogi_platform_contracts::render::abi::RenderError;
         let report = self
             .compile_result(request, source, entry)
+            .into_result()
             .map_err(|status| RenderError::from(status).context("compile shader"))?;
         check_compilation(&report)?;
         Ok(report)

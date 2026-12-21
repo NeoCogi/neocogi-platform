@@ -4,23 +4,23 @@
 /// font, icon, skin, chrome, palette, or catalog metadata to renderer plugins.
 interface IRgbaImage {
     /// Returns positive immutable pixel dimensions.
-    fn size(&self) -> Result<Size>;
+    fn size(&self) -> ComResult<Size, Status>;
     /// Copies the exact requested byte range from tightly packed RGBA storage.
-    fn pixels(&self, output: &mut [u8]) -> Result<()>;
+    fn pixels(&self, output: &mut [u8]) -> ComResult<(), Status>;
 }
 
 /// Immutable GPU pixels retain only their native allocation and creating physical device/context.
 /// Final native use retires through driver maintenance, or owned cleanup after driver shutdown.
 interface ITexture: IRenderDriverBound {
     /// Returns positive immutable pixel dimensions, independent of its destination rectangle.
-    fn size(&self) -> Result<Size>;
+    fn size(&self) -> ComResult<Size, Status>;
 }
 
 /// Optional renderer capability for uploading immutable external images.
 interface ITextureFactory: IRenderDriverBound {
     /// Some copies exact tightly packed RGBA; None creates initialized transparent-black pixels.
     /// The returned report owns this upload's image or its original native failure.
-    fn create_texture_result(&self, size: Size, pixels: &Option<ComPtr<IGpuDataSource>>) -> Result<ComBox<ITextureCreationResult>>;
+    fn create_texture_result(&self, size: Size, pixels: ComOption<&IGpuDataSource>) -> ComResult<ComBox<ITextureCreationResult>, Status>;
 }
 
 /// Selects an existing framebuffer view or a separately rendered immutable image.
@@ -45,13 +45,13 @@ enum RenderSurfaceDesc: u8 {
 /// Releasing this capability does not change targets retained by existing groups or completed immutable images.
 interface IRenderSurface: IRenderDriverBound {
     /// Returns the immutable target kind established by its trusted factory.
-    fn kind(&self) -> Result<RenderSurfaceKind>;
+    fn kind(&self) -> ComResult<RenderSurfaceKind, Status>;
     /// Framebuffer views report the window's current physical pixel size; images report their requested size.
-    fn size(&self) -> Result<Size>;
+    fn size(&self) -> ComResult<Size, Status>;
     /// Changes future image dimensions without mutating completed images; framebuffer views reject resizing.
-    fn resize(&self, size: Size) -> Result<()>;
+    fn resize(&self, size: Size) -> ComResult<(), Status>;
     /// Last successfully completed image; framebuffer views and never-rendered image surfaces return NC_E_NOT_FOUND.
-    fn completed_image(&self) -> Result<ComPtr<ITexture>>;
+    fn completed_image(&self) -> ComResult<ComArc<ITexture>, Status>;
 }
 
 /// Creates image targets and views of this window's framebuffer without acquiring a frame.
@@ -60,19 +60,19 @@ interface IRenderSurfaceFactory: IRenderDriverBound {
     /// Image surfaces preserve completed images across subsequent rendering, resize and failed submissions.
     /// Unknown wire-enum tags return NC_E_INVALID_TAG at the generated ABI boundary.
     /// Negative or over-budget image extents return NC_E_INVALID_ARG before publication.
-    fn create_surface(&self, desc: RenderSurfaceDesc) -> Result<ComPtr<IRenderSurface>>;
+    fn create_surface(&self, desc: RenderSurfaceDesc) -> ComResult<ComArc<IRenderSurface>, Status>;
 }
 
 /// Immutable status/text belonging to one completed operation, never a shared device error slot.
 interface IRenderOutcome {
     /// Original operation status; zero/nonnegative means success. This getter's own error is transport failure.
-    fn status(&self) -> Result<i32>;
+    fn status(&self) -> ComResult<i32, Status>;
     /// Independently owned UTF-8 text for this result only, bounded to 4096 bytes; empty on success.
-    fn message(&self) -> Result<ComPtr<INcString>>;
+    fn message(&self) -> ComResult<ComArc<INcString>, Status>;
 }
 
 /// One native image creation result, independent of later operations and factory lifetime.
 interface ITextureCreationResult: IRenderOutcome {
     /// Transfers the complete immutable image once; abandonment releases an untaken image.
-    fn take_texture(&mut self) -> Result<ComPtr<ITexture>>;
+    fn take_texture(&mut self) -> ComResult<ComArc<ITexture>, Status>;
 }

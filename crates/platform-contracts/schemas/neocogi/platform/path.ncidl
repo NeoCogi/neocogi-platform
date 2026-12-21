@@ -9,13 +9,13 @@ enum PathEncoding: u8 {
 /// Immutable native path snapshot with explicit encoding and separate display-only text.
 interface INativePath {
     /// Reports which typed copy method applies; callers reject incompatible host encodings.
-    fn encoding(&self) -> Result<PathEncoding>;
+    fn encoding(&self) -> ComResult<PathEncoding, Status>;
     /// Returns bytes or UTF-16 code units according to encoding, without a trailing terminator.
-    fn unit_count(&self) -> Result<u64>;
+    fn unit_count(&self) -> ComResult<u64, Status>;
     /// Copies the exact requested byte range; wrong encoding or invalid range changes no output.
-    fn unix_bytes(&self, output: &mut [u8]) -> Result<()>;
+    fn unix_bytes(&self, output: &mut [u8]) -> ComResult<(), Status>;
     /// Copies the exact requested UTF-16 range; wrong encoding or invalid range changes no output.
-    fn windows_units(&self, output: &mut [u16]) -> Result<()>;
+    fn windows_units(&self, output: &mut [u16]) -> ComResult<(), Status>;
     /// Returns human-readable UTF-8 which must never be used to reconstruct native selection.
-    fn display(&self) -> Result<ComPtr<INcString>>;
+    fn display(&self) -> ComResult<ComArc<INcString>, Status>;
 }

@@ -7,7 +7,6 @@
 #![deny(missing_docs)]
 
 include!(env!("IDL_NEOCOGI_RENDERER"));
-include!(env!("IDL_INITIAL_GPU_DATA"));
 
 mod helpers;
 pub use helpers::*;
@@ -17,3 +16,7 @@ pub use budget::*;
 
 mod outcomes;
 pub use outcomes::*;
+
+/// Optional texture bytes borrowed for one synchronous upload. A missing source
+/// selects initialized transparent black pixels.
+pub type InitialGpuData<'a> = neocogi_com_sdk::ComOption<neocogi_com_sdk::ComRef<'a, IGpuDataSourceAbi>>;

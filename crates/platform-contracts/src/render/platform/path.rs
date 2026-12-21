@@ -6,8 +6,8 @@ use std::path::PathBuf;
 
 /// Copies a borrowed platform path into exact host-native owned storage.
 pub fn decode(path: ComRef<'_, INativePathAbi>) -> Result<PathBuf, NcStatus> {
-    let encoding = path.encoding()?;
-    let count = usize::try_from(path.unit_count()?).map_err(|_| NC_E_INVALID_ARG)?;
+    let encoding = path.encoding().into_result()?;
+    let count = usize::try_from(path.unit_count().into_result()?).map_err(|_| NC_E_INVALID_ARG)?;
     #[cfg(windows)]
     {
         use std::os::windows::ffi::OsStringExt;
@@ -15,7 +15,7 @@ pub fn decode(path: ComRef<'_, INativePathAbi>) -> Result<PathBuf, NcStatus> {
             return Err(NC_E_INVALID_ARG);
         }
         let mut units = NcOutputBuffer::<u16>::new();
-        path.windows_units(units.output(0, count))?;
+        path.windows_units(units.output(0, count)).into_result()?;
         if units.len() != count {
             return Err(NC_E_INVALID_ARG);
         }
@@ -28,7 +28,7 @@ pub fn decode(path: ComRef<'_, INativePathAbi>) -> Result<PathBuf, NcStatus> {
             return Err(NC_E_INVALID_ARG);
         }
         let mut bytes = NcOutputBuffer::<u8>::new();
-        path.unix_bytes(bytes.output(0, count))?;
+        path.unix_bytes(bytes.output(0, count)).into_result()?;
         if bytes.len() != count {
             return Err(NC_E_INVALID_ARG);
         }

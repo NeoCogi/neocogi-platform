@@ -3,15 +3,15 @@ interface IPlatformWindow {
     /// Returns a separate trusted graphics assembly object. It retains native graphics lifetime
     /// without exposing this window, input registrations, window renderer or ordinary image-upload factory by QI.
     /// Trusted group/surface assembly remains available through the host's separate factory projections.
-    fn graphics_host(&self) -> Result<ComPtr<IRenderHost>>;
+    fn graphics_host(&self) -> ComResult<ComArc<IRenderHost>, Status>;
     /// Creates a separate narrow clipboard identity safe to delegate to widget services.
     /// QueryInterface on this result cannot recover this window or its renderer/factories.
     /// Keeping this capability alive does not retain the application window.
-    fn clipboard(&self) -> Result<ComPtr<ITextClipboard>>;
+    fn clipboard(&self) -> ComResult<ComArc<ITextClipboard>, Status>;
     /// Returns current drawable dimensions in physical pixels, including device scaling and resize.
     /// Query before recording each frame; use the same value for drawing bounds and RenderInfo.size.
     /// A zero component suspends rendering; the original window request is not the submitted pixel extent.
-    fn size(&self) -> Result<Size>;
+    fn size(&self) -> ComResult<Size, Status>;
     /// Removes one relevant transition and borrows the destination for synchronous delivery.
     /// A failed delivery consumes the attempted event; later events remain queued. Recursive
     /// polling of this window returns Busy. The destination is never retained by the platform.
@@ -22,39 +22,39 @@ interface IPlatformWindow {
     /// The per-window backlog admits 4096 entries and up to 8 MiB of owned text payload.
     /// Overflow retains the queued prefix and discards incoming input until an ordered UiInput::Cancel.
     /// Native close and quit preserve their position even when ordinary input is full.
-    fn poll(&self, destination: &IInputSink) -> Result<PollStatus>;
+    fn poll(&self, destination: &IInputSink) -> ComResult<PollStatus, Status>;
     /// Enables or disables native text input and positions composition UI after a UI update.
     /// Calling repeatedly with the same editable focus preserves an active composition.
-    fn text_input(&self, area: TextInputArea) -> Result<()>;
+    fn text_input(&self, area: TextInputArea) -> ComResult<(), Status>;
 }
 
 /// Exclusive result of one window construction, with no shared diagnostic dependency.
 interface IWindowCreationResult: IRenderOutcome {
     /// Transfers a fully constructed shareable window once; dropping an untaken result closes it.
-    fn take_window(&mut self) -> Result<ComPtr<IPlatformWindow>>;
+    fn take_window(&mut self) -> ComResult<ComArc<IPlatformWindow>, Status>;
 }
 
 /// Constructible platform root for typed system services and independent native windows.
 interface Platform {
     /// Queries the audio implementation and application PCM profile without opening a microphone or window.
-    fn audio_capabilities(&self) -> Result<ComPtr<IAudioCapabilities>>;
+    fn audio_capabilities(&self) -> ComResult<ComArc<IAudioCapabilities>, Status>;
     /// Opens the default PCM playback or capture device independently of windows and graphics.
     /// Browser capture requests permission asynchronously. A ready stream starts paused.
-    fn open_audio(&self, direction: AudioDirection, config: AudioConfig) -> Result<ComBox<IAudioOpenRequest>>;
+    fn open_audio(&self, direction: AudioDirection, config: AudioConfig) -> ComResult<ComBox<IAudioOpenRequest>, Status>;
     /// Creates an independent native window and graphics device without UI assets.
     /// Construction detail belongs to the returned report, never to shared platform state.
     fn create_window_result(
         &self,
         title: &[u8],
         size: Size,
-    ) -> Result<ComBox<IWindowCreationResult>>;
+    ) -> ComResult<ComBox<IWindowCreationResult>, Status>;
 }
 
 /// Completion of one bounded clipboard operation; implementations may deliver asynchronously.
 interface IClipboardCompletion {
     /// Status is zero on success or a failing NcStatus code. Successful reads supply UTF-8 at
     /// offset zero; writes and failures supply empty text. The recipient queues this copied fact.
-    fn complete(&self, status: i32, text: &[u8]) -> Result<()>;
+    fn complete(&self, status: i32, text: &[u8]) -> ComResult<(), Status>;
 }
 
 /// System text clipboard independent of SDL, DOM, and widget ownership.
@@ -62,9 +62,9 @@ interface ITextClipboard {
     /// Retains the completion until exactly one success/failure is delivered, or fails immediately.
     /// Reading may require browser permission or a live focused SDL2 Wayland input route.
     /// No callback borrows a UI traversal.
-    fn read(&self, completion: &IClipboardCompletion) -> Result<()>;
+    fn read(&self, completion: &ComArc<IClipboardCompletion>) -> ComResult<(), Status>;
     /// Copies bounded UTF-8 text before returning. A successful completion means the platform
     /// accepted the write; callers must wait for that receipt before removing cut text.
     /// SDL2 Wayland completes valid writes with PLATFORM_E_BACKEND and empty text.
-    fn write(&self, text: &[u8], completion: &IClipboardCompletion) -> Result<()>;
+    fn write(&self, text: &[u8], completion: &ComArc<IClipboardCompletion>) -> ComResult<(), Status>;
 }

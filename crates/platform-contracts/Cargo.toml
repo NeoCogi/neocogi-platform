@@ -27,8 +27,6 @@ sha2 = { version = "0.10", optional = true }
 
 [build-dependencies]
 neocogi-idl.workspace = true
-syn.workspace = true
-quote.workspace = true
 
 [dev-dependencies]
 neocogi-com-host.workspace = true

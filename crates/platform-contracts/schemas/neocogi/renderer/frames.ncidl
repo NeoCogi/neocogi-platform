@@ -14,9 +14,9 @@ struct RenderInfo {
 
 /// Owned sealed contributions readable only during one active synchronous submission.
 interface IRenderStream {
-    /// Observes a block without manufacturing another public resource owner.
+    /// Borrows a sealed block from the stream. The stream keeps its box alive for the receiver borrow.
     /// Invalid indices and expired invocations reject; the renderer authenticates private provenance.
-    fn view(&self, invocation: u64, block: u32) -> Result<WeakComBox<IRenderViewBlock>>;
+    fn view(&self, invocation: u64, block: u32) -> ComResult<&IRenderViewBlock, Status>;
 }
 
 /// Device accepts only complete generic graphics blocks, with no UI layout or atlas state.
@@ -24,7 +24,7 @@ interface IRenderer: IRenderDriverBound {
     /// Prepares all resources before target acquisition, executes in order and explicitly submits.
     /// Preparation failure never acquires or presents a target. Backend/retirement failures may follow
     /// immediate execution or presentation, which cannot be rolled back. The report owns this call's failure.
-    fn render_result(&self, info: RenderInfo, stream: &IRenderStream) -> Result<ComPtr<IRenderOutcome>>;
+    fn render_result(&self, info: RenderInfo, stream: &IRenderStream) -> ComResult<ComArc<IRenderOutcome>, Status>;
 }
 
 /// Normalized source rectangle for one immutable texture; every edge lies in the unit square.

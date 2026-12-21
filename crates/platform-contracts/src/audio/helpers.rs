@@ -78,12 +78,12 @@ impl AudioCapabilities {
 impl IAudioCapabilitiesWrapper {
     /// Read all supported numerical variants from a bounded immutable capability snapshot.
     pub fn supported_pcm_types(&self) -> Result<Vec<PcmType>, NcStatus> {
-        let count = self.pcm_type_count()? as usize;
+        let count = self.pcm_type_count().into_result()? as usize;
         if count > 128 {
             return Err(AUDIO_E_LIMIT);
         }
         let mut output = NcOutputBuffer::new();
-        self.pcm_types(output.output(0, count))?;
+        self.pcm_types(output.output(0, count)).into_result()?;
         if output.len() != count {
             return Err(NC_E_INVALID_ARG);
         }
@@ -91,12 +91,12 @@ impl IAudioCapabilitiesWrapper {
     }
     /// Read supported byte orders as typed values rather than flags.
     pub fn supported_byte_orders(&self) -> Result<Vec<PcmByteOrder>, NcStatus> {
-        let count = self.byte_order_count()? as usize;
+        let count = self.byte_order_count().into_result()? as usize;
         if count > 2 {
             return Err(AUDIO_E_LIMIT);
         }
         let mut output = NcOutputBuffer::new();
-        self.byte_orders(output.output(0, count))?;
+        self.byte_orders(output.output(0, count)).into_result()?;
         if output.len() != count {
             return Err(NC_E_INVALID_ARG);
         }
@@ -104,12 +104,12 @@ impl IAudioCapabilitiesWrapper {
     }
     /// Read supported channel layouts as typed values rather than a numeric maximum.
     pub fn supported_channels(&self) -> Result<Vec<AudioChannels>, NcStatus> {
-        let count = self.channel_count()? as usize;
+        let count = self.channel_count().into_result()? as usize;
         if count > 2 {
             return Err(AUDIO_E_LIMIT);
         }
         let mut output = NcOutputBuffer::new();
-        self.channels(output.output(0, count))?;
+        self.channels(output.output(0, count)).into_result()?;
         if output.len() != count {
             return Err(NC_E_INVALID_ARG);
         }
@@ -122,7 +122,9 @@ impl IAudioCapabilitiesWrapper {
     }
     /// Check advertised application admission without claiming a later device open or permission will succeed.
     pub fn supports_config(&self, config: AudioConfig) -> Result<bool, NcStatus> {
-        Ok(self.info()?.limits.admits(config).is_ok() && self.supports_format(config.format)? && self.supported_channels()?.contains(&config.channels))
+        Ok(self.info().into_result()?.limits.admits(config).is_ok()
+            && self.supports_format(config.format)?
+            && self.supported_channels()?.contains(&config.channels))
     }
 }
 impl AudioQueueInfo {
@@ -204,14 +206,14 @@ impl AudioConfig {
 impl IAudioPlaybackWrapper {
     /// Enqueue an ordinary Rust f32 slice using the stream's requested integer/fixed/float encoding.
     pub fn write_f32(&mut self, samples: &[f32]) -> Result<(), NcStatus> {
-        let bytes = self.info()?.config.encode(samples)?;
-        self.write(neocogi_com_sdk::NcCopyFromBufferOffset::new(0, &bytes))
+        let bytes = self.info().into_result()?.config.encode(samples)?;
+        self.write(neocogi_com_sdk::NcCopyFromBufferOffset::new(0, &bytes)).into_result()
     }
 }
 impl IAudioCaptureWrapper {
     /// Read and decode up to the requested complete frames into owned Rust f32 samples without raw casts.
     pub fn read_f32(&mut self, frames: usize) -> Result<Vec<f32>, NcStatus> {
-        let config = self.info()?.config;
+        let config = self.info().into_result()?.config;
         let stride = config
             .format
             .sample_bytes()?
@@ -220,7 +222,7 @@ impl IAudioCaptureWrapper {
         let capacity = frames.checked_mul(stride).ok_or(AUDIO_E_LIMIT)?;
         config.transfer_frames(0, capacity)?;
         let mut output = NcOutputBuffer::new();
-        let read = self.read(output.output(0, capacity))? as usize;
+        let read = self.read(output.output(0, capacity)).into_result()? as usize;
         if read > frames || output.len() != read * stride {
             return Err(NC_E_INVALID_ARG);
         }

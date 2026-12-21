@@ -4,7 +4,7 @@ interface IRenderDriverIdentity {}
 /// Read-only compatibility metadata. Providers still authenticate local resource provenance.
 interface IRenderDriverBound {
     /// Stable process-local identity; independent devices/contexts return different tokens.
-    fn driver_identity(&self) -> Result<ComPtr<IRenderDriverIdentity>>;
+    fn driver_identity(&self) -> ComResult<ComArc<IRenderDriverIdentity>, Status>;
 }
 
 // Generic graphics resources and bounded CPU recording. Native objects never cross this ABI.
@@ -404,34 +404,34 @@ struct RenderGroupPermissions {
 /// Exclusive persistent resource with synchronous copied transfers and fixed capacity.
 interface IGpuBuffer: IRenderDriverBound {
     /// Returns immutable shape and usage established at creation.
-    fn info(&self) -> Result<GpuBufferInfo>;
+    fn info(&self) -> ComResult<GpuBufferInfo, Status>;
     /// Copies input bytes at the slice's logical byte offset before returning.
     /// Textures use tightly packed row-major RGBA bytes, with no native row padding.
     /// Static/imported buffers reject writes. Dynamic preserves unselected bytes;
     /// streamed clears them. Busy leaves the published contents unchanged and
     /// never allocates another slot. An empty upload is a checked no-op.
-    fn upload(&mut self, data: &[u8]) -> Result<()>;
+    fn upload(&mut self, data: &[u8]) -> ComResult<(), Status>;
     /// Copies exactly output capacity bytes from its logical byte offset.
     /// Reads the published CPU contents, not GPU readback; native-only imports
     /// reject. Bounds are checked before any output is written. Empty reads at
     /// capacity are valid. No pointer or borrow survives either transfer call.
-    fn read(&self, output: &mut [u8]) -> Result<()>;
+    fn read(&self, output: &mut [u8]) -> ComResult<(), Status>;
 }
 
 /// Optional upper-layer specialization; drivers never instantiate application types.
 /// The wrapper owns the original driver buffer and validates T's GPU packing.
 interface ITypedGpuBuffer<T>: IGpuBuffer {
     /// Logical element capacity; textures count four-byte texels in row-major order.
-    fn element_count(&self) -> Result<u64>;
+    fn element_count(&self) -> ComResult<u64, Status>;
     /// Explicit GPU byte stride; COM layout alone does not establish shader packing.
-    fn element_stride(&self) -> Result<u64>;
-    /// Original registered resource; inheritance does not change wrapper identity.
-    fn underlying_buffer(&self) -> Result<WeakComBox<IGpuBuffer>>;
+    fn element_stride(&self) -> ComResult<u64, Status>;
+    /// Borrows the original registered resource for the wrapper borrow. Inheritance preserves wrapper identity.
+    fn underlying_buffer(&self) -> ComResult<&IGpuBuffer, Status>;
     /// Synchronous typed upload; the slice's logical offset counts elements.
-    fn upload_elements(&mut self, data: &[T]) -> Result<()>;
+    fn upload_elements(&mut self, data: &[T]) -> ComResult<(), Status>;
     /// Synchronous typed read; output offset and capacity count elements.
     /// Every requested element is copied or the call fails without publishing output.
-    fn read_elements(&self, output: &mut [T]) -> Result<()>;
+    fn read_elements(&self, output: &mut [T]) -> ComResult<(), Status>;
 }
 
 /// Exclusive immutable sampler state.
@@ -446,87 +446,87 @@ interface IGpuPipeline: IRenderDriverBound {}
 /// Immutable bounded CPU bytes copied synchronously before logical publication.
 interface IGpuDataSource {
     /// Exact total byte length.
-    fn byte_count(&self) -> Result<u64>;
+    fn byte_count(&self) -> ComResult<u64, Status>;
     /// Initialize exactly the requested offset/capacity; short successful prefixes reject.
-    fn read(&self, output: &mut [u8]) -> Result<()>;
+    fn read(&self, output: &mut [u8]) -> ComResult<(), Status>;
 }
 
 /// Copied pipeline header and bounded typed layout declarations.
 interface IGpuPipelineSource {
     /// Returns fixed state and exact array lengths.
-    fn info(&self) -> Result<GpuPipelineInfo>;
+    fn info(&self) -> ComResult<GpuPipelineInfo, Status>;
     /// Copies stream layouts at the requested element offset.
-    fn vertex_buffers(&self, output: &mut [GpuVertexBufferLayout]) -> Result<()>;
+    fn vertex_buffers(&self, output: &mut [GpuVertexBufferLayout]) -> ComResult<(), Status>;
     /// Copies attribute layouts at the requested element offset.
-    fn attributes(&self, output: &mut [GpuVertexAttribute]) -> Result<()>;
+    fn attributes(&self, output: &mut [GpuVertexAttribute]) -> ComResult<(), Status>;
     /// Copies stage resource declarations at the requested element offset.
-    fn bindings(&self, output: &mut [GpuShaderBinding]) -> Result<()>;
+    fn bindings(&self, output: &mut [GpuShaderBinding]) -> ComResult<(), Status>;
 }
 
 /// Exclusive operation result retaining either a shader owner or a bounded immutable failure.
 interface IShaderCreationResult: IRenderOutcome {
     /// Transfers the complete shader exactly once after successful status; subsequent takes reject.
     /// Dropping an untaken successful result releases the shader normally. Failed results stay readable.
-    fn take_shader(&mut self) -> Result<ComBox<IGpuShader>>;
+    fn take_shader(&mut self) -> ComResult<ComBox<IGpuShader>, Status>;
 }
 
 /// Exclusive operation result retaining either an imported texture owner or an owned failure.
 interface ITextureImportResult: IRenderOutcome {
     /// Transfers the imported logical resource once; failure retains no partial public resource.
-    fn take_texture(&mut self) -> Result<ComBox<IGpuBuffer>>;
+    fn take_texture(&mut self) -> ComResult<ComBox<IGpuBuffer>, Status>;
 }
 
 /// Restricted shareable factory; all created GPU resource owners are exclusive.
 interface IRenderResources: IRenderDriverBound {
     /// Creates immutable initialized storage. Supplied bytes must exactly match the shape.
-    fn create_static_buffer(&self, desc: GpuBufferDesc, data: &IGpuDataSource) -> Result<ComBox<IGpuBuffer>>;
+    fn create_static_buffer(&self, desc: GpuBufferDesc, data: &IGpuDataSource) -> ComResult<ComBox<IGpuBuffer>, Status>;
     /// Creates fixed initialized capacity with no caller-supplied data; writes preserve other contents.
-    fn create_dynamic_buffer(&self, desc: GpuBufferDesc) -> Result<ComBox<IGpuBuffer>>;
+    fn create_dynamic_buffer(&self, desc: GpuBufferDesc) -> ComResult<ComBox<IGpuBuffer>, Status>;
     /// Creates bounded reusable capacity with no caller-supplied data; never allocates on a map miss.
-    fn create_streamed_buffer(&self, desc: GpuBufferDesc) -> Result<ComBox<IGpuBuffer>>;
+    fn create_streamed_buffer(&self, desc: GpuBufferDesc) -> ComResult<ComBox<IGpuBuffer>, Status>;
     /// Create immutable portable filtering state.
-    fn create_sampler(&self, desc: GpuSamplerDesc) -> Result<ComBox<IGpuSampler>>;
+    fn create_sampler(&self, desc: GpuSamplerDesc) -> ComResult<ComBox<IGpuSampler>, Status>;
     /// Validate WGSL graphics profile and retain CPU artifacts for one UTF-8 entry point.
-    fn create_shader_result(&self, stage: GpuShaderStage, code: &IGpuDataSource, entry: &[u8]) -> Result<ComBox<IShaderCreationResult>>;
+    fn create_shader_result(&self, stage: GpuShaderStage, code: &IGpuDataSource, entry: &[u8]) -> ComResult<ComBox<IShaderCreationResult>, Status>;
     /// Capture live shader artifacts and validate the complete pipeline layout.
-    fn create_pipeline(&self, desc: &IGpuPipelineSource, vertex: &IGpuShader, fragment: &IGpuShader) -> Result<ComBox<IGpuPipeline>>;
+    fn create_pipeline(&self, desc: &IGpuPipelineSource, vertex: &IGpuShader, fragment: &IGpuShader) -> ComResult<ComBox<IGpuPipeline>, Status>;
 }
 
 /// Invocation-bound exclusive graphics recorder; every operation checks its private lease.
 interface IRenderView {
     /// Report root, projection mapping and visible clip separately.
-    fn info(&self) -> Result<RenderViewInfo>;
+    fn info(&self) -> ComResult<RenderViewInfo, Status>;
     /// Push a contained child viewport without refitting to its clip.
-    fn push_view(&mut self, local: Rect) -> Result<RenderViewInfo>;
+    fn push_view(&mut self, local: Rect) -> ComResult<RenderViewInfo, Status>;
     /// Narrow raster visibility without changing projection mapping.
-    fn push_clip(&mut self, local: Rect) -> Result<()>;
+    fn push_clip(&mut self, local: Rect) -> ComResult<(), Status>;
     /// Restore the preceding stack entry; root underflow rejects.
-    fn pop(&mut self) -> Result<()>;
+    fn pop(&mut self) -> ComResult<(), Status>;
     /// Restore root view/clip and stack depth; retain bindings, attachment depth and charges.
-    fn reset(&mut self) -> Result<()>;
+    fn reset(&mut self) -> ComResult<(), Status>;
     /// Install a weakly observed pipeline binding.
-    fn bind_pipeline(&mut self, pipeline: &IGpuPipeline) -> Result<()>;
+    fn bind_pipeline(&mut self, pipeline: &IGpuPipeline) -> ComResult<(), Status>;
     /// Install a vertex/instance stream; role and ranges are validated at draw admission.
-    fn bind_vertex_buffer(&mut self, slot: u32, buffer: &IGpuBuffer, offset: u64) -> Result<()>;
+    fn bind_vertex_buffer(&mut self, slot: u32, buffer: &IGpuBuffer, offset: u64) -> ComResult<(), Status>;
     /// Install an index stream with explicit little-endian element format.
-    fn bind_index_buffer(&mut self, buffer: &IGpuBuffer, format: GpuIndexFormat, offset: u64) -> Result<()>;
+    fn bind_index_buffer(&mut self, buffer: &IGpuBuffer, format: GpuIndexFormat, offset: u64) -> ComResult<(), Status>;
     /// Install a sampled texture/sampler pair in a stage slot.
-    fn bind_texture(&mut self, stage: GpuShaderStage, slot: u32, texture: &IGpuBuffer, sampler: &IGpuSampler) -> Result<()>;
+    fn bind_texture(&mut self, stage: GpuShaderStage, slot: u32, texture: &IGpuBuffer, sampler: &IGpuSampler) -> ComResult<(), Status>;
     /// Observe fixed uniform storage; draws capture its selected completed write and exact range.
-    fn bind_uniform_buffer(&mut self, stage: GpuShaderStage, slot: u32, buffer: &IGpuBuffer, offset: u64, byte_len: u64) -> Result<()>;
+    fn bind_uniform_buffer(&mut self, stage: GpuShaderStage, slot: u32, buffer: &IGpuBuffer, offset: u64, byte_len: u64) -> ComResult<(), Status>;
     /// Capture live bindings, current versions and uniforms for a non-indexed triangle draw.
-    fn draw(&mut self, vertices: u32, instances: u32, first_vertex: u32) -> Result<()>;
+    fn draw(&mut self, vertices: u32, instances: u32, first_vertex: u32) -> ComResult<(), Status>;
     /// Capture and validate all indexed vertex/instance ranges; base vertex and first instance are zero.
-    fn draw_indexed(&mut self, indices: u32, instances: u32, first_index: u32) -> Result<()>;
+    fn draw_indexed(&mut self, indices: u32, instances: u32, first_index: u32) -> ComResult<(), Status>;
     /// Replace color only inside the effective clip.
-    fn clear_color(&mut self, rgba: u32) -> Result<()>;
+    fn clear_color(&mut self, rgba: u32) -> ComResult<(), Status>;
     /// Replace finite normalized depth only inside the effective clip.
-    fn clear_depth(&mut self, depth: f32) -> Result<()>;
+    fn clear_depth(&mut self, depth: f32) -> ComResult<(), Status>;
     /// Seal a balanced complete payload exactly once; never submits or presents.
-    fn finish(&mut self) -> Result<()>;
+    fn finish(&mut self) -> ComResult<(), Status>;
     /// Cancel healthy recording and release pending storage without refunding attempted work.
     /// Preserve rejection, commitment and expiry. View handle Drop does not imply cancellation.
-    fn cancel(&mut self) -> Result<()>;
+    fn cancel(&mut self) -> ComResult<(), Status>;
 }
 
 /// Host-owned sealed CPU commands; canonical identity recovers private immutable snapshots.
@@ -536,39 +536,39 @@ interface IRenderViewBlock {
 /// Host-only owner of one revocable pending payload; never exposed by view QI.
 interface IRenderViewSession {
     /// Transfer one exclusive view handle at most once.
-    fn view(&mut self) -> Result<ComBox<IRenderView>>;
+    fn view(&mut self) -> ComResult<ComBox<IRenderView>, Status>;
     /// Inspect exhaustive session state.
-    fn state(&self) -> Result<RenderViewState>;
+    fn state(&self) -> ComResult<RenderViewState, Status>;
     /// Move committed payload once; expire the view handle.
-    fn take_block(&mut self) -> Result<ComBox<IRenderViewBlock>>;
+    fn take_block(&mut self) -> ComResult<ComBox<IRenderViewBlock>, Status>;
     /// Revoke access and release all unmoved storage, including unfinished dropped-view work.
-    fn expire(&mut self) -> Result<()>;
+    fn expire(&mut self) -> ComResult<(), Status>;
 }
 
 /// Trusted CPU traversal lifetime; cumulative domain charges survive sequential views.
 interface IRenderRecordingFrame {
     /// Authenticate the factory and create a host session for committed root geometry.
-    fn begin_view(&mut self, root: RenderViewRoot, resources: &IRenderResources) -> Result<ComBox<IRenderViewSession>>;
+    fn begin_view(&mut self, root: RenderViewRoot, resources: &IRenderResources) -> ComResult<ComBox<IRenderViewSession>, Status>;
     /// End CPU recording only after all sessions were harvested, expired or explicitly cancelled.
     /// Unfinished and rejected sessions fail this call; it never submits.
-    fn finish(&mut self) -> Result<()>;
+    fn finish(&mut self) -> ComResult<(), Status>;
     /// Abandon unfinished sessions on error even when no GPU submission occurs.
-    fn abort(&mut self) -> Result<()>;
+    fn abort(&mut self) -> ComResult<(), Status>;
 }
 
 /// Trusted CPU recording bridge; it grants no native frame acquisition or presentation.
 /// Applications may install it in a UI runtime while delegating only bounded views to widgets.
 interface IRenderViewBroker {
     /// Start one CPU traversal with fresh attempted-work counters.
-    fn begin_frame(&self) -> Result<ComBox<IRenderRecordingFrame>>;
+    fn begin_frame(&self) -> ComResult<ComBox<IRenderRecordingFrame>, Status>;
 }
 
 /// Exclusive host-only admission controller, on a different identity from its factory.
 interface IRenderResourceGroup {
     /// Delegate only this restricted shareable factory to callers.
-    fn resources(&self) -> Result<ComPtr<IRenderResources>>;
+    fn resources(&self) -> ComResult<ComArc<IRenderResources>, Status>;
     /// Close new admission while captured and in-flight storage retires normally.
-    fn close(&mut self) -> Result<()>;
+    fn close(&mut self) -> ComResult<(), Status>;
 }
 
 /// Application-owned factory for independently limited resource groups bound to an authenticated drawing target.
@@ -582,20 +582,20 @@ interface IRenderResourceGroupFactory: IRenderDriverBound {
         limits: RenderGroupLimits,
         surface: &IRenderSurface,
         permissions: RenderGroupPermissions,
-    ) -> Result<ComBox<IRenderResourceGroup>>;
+    ) -> ComResult<ComBox<IRenderResourceGroup>, Status>;
 }
 
 /// Trusted host-only assembly capability; never delegated to widgets.
 interface IRenderHost: IRenderDriverBound {
     /// Observe completed work and reclaim retired storage before quota-sensitive creation.
     /// No target is acquired, cleared or presented; incomplete work remains owned and charged.
-    fn maintain_result(&self) -> Result<ComPtr<IRenderOutcome>>;
+    fn maintain_result(&self) -> ComResult<ComArc<IRenderOutcome>, Status>;
     /// Import an authenticated immutable image when this group's creation permissions allow it.
     /// Same-device and exact-group ownership remain mandatory; no native handle or image editing is exposed.
-    fn import_texture_result(&self, resources: &IRenderResources, image: &ITexture) -> Result<ComBox<ITextureImportResult>>;
+    fn import_texture_result(&self, resources: &IRenderResources, image: &ITexture) -> ComResult<ComBox<ITextureImportResult>, Status>;
     /// Complete fallible preparation of a permitted imported image before the caller publishes its resource revision.
     /// This never acquires a target or invokes a caller during native execution.
-    fn prepare_texture_result(&self, resources: &IRenderResources, texture: &IGpuBuffer) -> Result<ComPtr<IRenderOutcome>>;
+    fn prepare_texture_result(&self, resources: &IRenderResources, texture: &IGpuBuffer) -> ComResult<ComArc<IRenderOutcome>, Status>;
     /// Creates a narrow CPU recording broker for one host-controlled drawing traversal.
-    fn recording_broker(&self) -> Result<ComPtr<IRenderViewBroker>>;
+    fn recording_broker(&self) -> ComResult<ComArc<IRenderViewBroker>, Status>;
 }

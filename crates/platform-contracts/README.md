@@ -18,7 +18,7 @@ are reconstructed in each consumer's own `OUT_DIR`. The helper maintains only
 the reserved `neocogi-shared-sources` directory. An alias for the outer
 `OUT_DIR` is supported. An existing file, link or junction at the reserved
 entry fails generation before any pruning. This checkout pins the IDL compiler to
-`0.4.0`. Generated Rust refers to the `neocogi_com_sdk` crate.
+`0.5.0-alpha.1`. Generated Rust refers to the `neocogi_com_sdk` crate.
 An independent generator consumer declares `neocogi-com-sdk` directly at the
 same version. Rebuild providers and generated consumers together when changing
 the toolchain. The schema determines declaration identities and exact signatures.
@@ -62,3 +62,18 @@ The application supplies its chosen codec from `neocogi-com-serialization`.
 Tests exercise NCB and JSON, including malformed
 documents and owned source/field diagnostics. Deserialization checks representation;
 callers still apply the subsystem's semantic validation before admitting resources.
+
+## COM 0.5 ownership and results
+
+Regenerate the bindings and rebuild every caller and provider for ABI v4.
+A generated fallible method returns `ComResult<T, NcStatus>`. Use
+`.into_result()?` in Rust callers and `ComResult::from_fn` for implementations
+that use `?`. The selected error case carries its original status. Creation
+reports still own their operation outcome and transfer a successful payload once.
+
+`ComArc` shares a capability. `ComBox` transfers sole ownership. A stream's
+`view` and a typed buffer's `underlying_buffer` return a `ComRef` tied to the
+receiver. Keep the box in the provider for the entire borrow. Texture uploads
+take `InitialGpuData::Some(source.as_com_ref())` or `InitialGpuData::None`
+for transparent black. Clipboard operations accept a shared owner borrow so
+asynchronous implementations can retain the completion until delivery.

@@ -112,7 +112,7 @@ enum UiInput: u8 {
 interface IInputSink {
     /// Copies one ordered event. Text carries at most 4 MiB of complete UTF-8 at offset zero. Every other event
     /// requires an empty text argument. The platform borrows this interface only during polling.
-    fn input(&self, event: UiInput, text: &[u8]) -> Result<()>;
+    fn input(&self, event: UiInput, text: &[u8]) -> ComResult<(), Status>;
 }
 
 /// Outcome of removing one relevant native transition from a window's queue.

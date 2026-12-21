@@ -6,7 +6,7 @@
 //! object involved. Creation reports exclusively own unpublished result handles.
 use crate::render::abi::*;
 use crate::render::platform::{IPlatformWindowAbi, IWindowCreationResult, IWindowCreationResultAbi, IWindowCreationResultVtblFor};
-use neocogi_com_sdk::{com_object, ComBox, ComPtr, INcStringAbi, ComStringExt, NcStatus, NcString, NC_E_INVALID_ARG, NC_OK};
+use neocogi_com_sdk::{ComResult, com_object, ComBox, ComArc, INcStringAbi, ComStringExt, NcStatus, NcString, NC_E_INVALID_ARG, NC_OK};
 
 /// Maximum UTF-8 length and retained String capacity after failure normalization.
 pub const MAX_RENDER_ERROR_BYTES: usize = 4096;
@@ -67,11 +67,11 @@ impl std::error::Error for RenderError {
 /// preserve the original operation code and supply a bounded local explanation.
 /// Derived creation wrappers dereference to this same generated base wrapper.
 pub fn check_outcome(report: &IRenderOutcomeWrapper, operation: &str) -> Result<(), RenderError> {
-    let status = NcStatus::from_code(report.status().map_err(|status| RenderError::from(status).context(operation))?);
+    let status = NcStatus::from_code(report.status().into_result().map_err(|status| RenderError::from(status).context(operation))?);
     if status.is_ok() {
         return Ok(());
     }
-    let message = match report.message().and_then(|text| text.to_string_bounded(MAX_RENDER_ERROR_BYTES)) {
+    let message = match report.message().into_result().and_then(|text| text.to_string_bounded(MAX_RENDER_ERROR_BYTES)) {
         Ok(message) if !message.is_empty() => message,
         Ok(_) => format!("{operation} failed: {status}"),
         Err(detail_status) => format!("{operation} failed: {status}; error text unavailable: {detail_status}"),
@@ -91,9 +91,13 @@ impl IRenderResourcesWrapper {
     ) -> Result<ComBox<IGpuShaderAbi>, RenderError> {
         let mut report = self
             .create_shader_result(stage, code, entry)
+            .into_result()
             .map_err(|status| RenderError::from(status).context("create shader"))?;
         check_outcome(&report, "create shader")?;
-        report.take_shader().map_err(|status| RenderError::from(status).context("take compiled shader"))
+        report
+            .take_shader()
+            .into_result()
+            .map_err(|status| RenderError::from(status).context("take compiled shader"))
     }
 }
 
@@ -124,7 +128,7 @@ impl<T> Outcome<T> {
         }
     }
     /// Every returned text is an independent immutable snapshot of this operation alone.
-    fn message(&self) -> Result<ComPtr<INcStringAbi>, NcStatus> {
+    fn message(&self) -> Result<ComArc<INcStringAbi>, NcStatus> {
         match self {
             Self::Ready(_) => Ok(NcString::from_utf8_str("")),
             Self::Rejected(error) => Ok(NcString::from_utf8_str(&error.message)),
@@ -145,7 +149,7 @@ impl<T> Outcome<T> {
     }
 }
 
-#[com_object(interfaces(IRenderOutcome))]
+#[com_object(persist = false, interfaces(IRenderOutcome))]
 /// Immutable result for an operation with no success payload.
 struct Completion {
     /// Success contains no device; failure contains only bounded owned error data.
@@ -153,23 +157,21 @@ struct Completion {
 }
 impl IRenderOutcome for Completion {
     /// Exposes only this operation's discriminator.
-    fn status(&self) -> Result<i32, NcStatus> {
-        self.outcome.status()
+    fn status(&self) -> ComResult<i32, NcStatus> {
+        self.outcome.status().into()
     }
     /// Copies only this operation's immutable text.
-    fn message(&self) -> Result<ComPtr<INcStringAbi>, NcStatus> {
-        self.outcome.message()
+    fn message(&self) -> ComResult<ComArc<INcStringAbi>, NcStatus> {
+        self.outcome.message().into()
     }
 }
 /// Publishes an owned completion report; providers may retain/reuse an immutable
 /// success report to avoid allocating a new object for every successful frame.
-pub fn operation_result(result: Result<(), RenderError>) -> ComPtr<IRenderOutcomeAbi> {
-    Completion::from_value(Completion { outcome: Outcome::new(result) })
-        .query()
-        .expect("completion interface")
+pub fn operation_result(result: Result<(), RenderError>) -> ComArc<IRenderOutcomeAbi> {
+    ComArc::new(Completion { outcome: Outcome::new(result) })
 }
 
-#[com_object(interfaces(IShaderCreationResult), ownership = exclusive)]
+#[com_object(persist = false, interfaces(IShaderCreationResult), ownership = exclusive)]
 /// Exclusive carrier for one shader or one failure; dropping it drops an untaken shader.
 struct ShaderCreation {
     /// Real resource ownership, never a borrowed facade or a numeric lookup key.
@@ -177,28 +179,26 @@ struct ShaderCreation {
 }
 impl IRenderOutcome for ShaderCreation {
     /// Return this result's fixed status while it is unconsumed.
-    fn status(&self) -> Result<i32, NcStatus> {
-        self.outcome.status()
+    fn status(&self) -> ComResult<i32, NcStatus> {
+        self.outcome.status().into()
     }
     /// Return independently owned text from this result only.
-    fn message(&self) -> Result<ComPtr<INcStringAbi>, NcStatus> {
-        self.outcome.message()
+    fn message(&self) -> ComResult<ComArc<INcStringAbi>, NcStatus> {
+        self.outcome.message().into()
     }
 }
 impl IShaderCreationResult for ShaderCreation {
     /// Exclusive access permits ordinary owned mutation and one transfer without a RefCell.
-    fn take_shader(&mut self) -> Result<ComBox<IGpuShaderAbi>, NcStatus> {
-        self.outcome.take()
+    fn take_shader(&mut self) -> ComResult<ComBox<IGpuShaderAbi>, NcStatus> {
+        self.outcome.take().into()
     }
 }
 /// Packages a shader result without discarding either its resource owner or failure detail.
 pub fn shader_creation_result(result: Result<ComBox<IGpuShaderAbi>, RenderError>) -> ComBox<IShaderCreationResultAbi> {
-    ShaderCreation::into_local_box(ShaderCreation { outcome: Outcome::new(result) })
-        .into_interface()
-        .unwrap_or_else(|(status, _)| panic!("shader result interface: {status}"))
+    ComBox::new(ShaderCreation { outcome: Outcome::new(result) })
 }
 
-#[com_object(interfaces(ITextureImportResult), ownership = exclusive)]
+#[com_object(persist = false, interfaces(ITextureImportResult), ownership = exclusive)]
 /// Exclusive carrier for a prepared logical texture import or an owned failure.
 struct TextureImport {
     /// Untaken imported resources retain their own normal quota/native ownership.
@@ -206,109 +206,114 @@ struct TextureImport {
 }
 impl IRenderOutcome for TextureImport {
     /// Return only this operation's success/failure discriminator.
-    fn status(&self) -> Result<i32, NcStatus> {
-        self.outcome.status()
+    fn status(&self) -> ComResult<i32, NcStatus> {
+        self.outcome.status().into()
     }
     /// Export immutable text independently of later operations.
-    fn message(&self) -> Result<ComPtr<INcStringAbi>, NcStatus> {
-        self.outcome.message()
+    fn message(&self) -> ComResult<ComArc<INcStringAbi>, NcStatus> {
+        self.outcome.message().into()
     }
 }
 impl ITextureImportResult for TextureImport {
     /// Transfer the exclusive imported resource once.
-    fn take_texture(&mut self) -> Result<ComBox<IGpuBufferAbi>, NcStatus> {
-        self.outcome.take()
+    fn take_texture(&mut self) -> ComResult<ComBox<IGpuBufferAbi>, NcStatus> {
+        self.outcome.take().into()
     }
 }
 /// Packages a texture import without retaining a shared diagnostic slot.
 pub fn texture_import_result(result: Result<ComBox<IGpuBufferAbi>, RenderError>) -> ComBox<ITextureImportResultAbi> {
-    TextureImport::into_local_box(TextureImport { outcome: Outcome::new(result) })
-        .into_interface()
-        .unwrap_or_else(|(status, _)| panic!("texture result interface: {status}"))
+    ComBox::new(TextureImport { outcome: Outcome::new(result) })
 }
 
-#[com_object(interfaces(ITextureCreationResult), ownership = exclusive)]
+#[com_object(persist = false, interfaces(ITextureCreationResult), ownership = exclusive)]
 /// One exclusive report owns an ordinary shareable native image until transfer.
 struct TextureCreation {
     /// Untaken success retains pixels; rejection retains only bounded text/status.
-    outcome: Outcome<ComPtr<ITextureAbi>>,
+    outcome: Outcome<ComArc<ITextureAbi>>,
 }
 impl IRenderOutcome for TextureCreation {
     /// Reads this operation's unconsumed discriminator.
-    fn status(&self) -> Result<i32, NcStatus> {
-        self.outcome.status()
+    fn status(&self) -> ComResult<i32, NcStatus> {
+        self.outcome.status().into()
     }
     /// Exports immutable text owned by this operation.
-    fn message(&self) -> Result<ComPtr<INcStringAbi>, NcStatus> {
-        self.outcome.message()
+    fn message(&self) -> ComResult<ComArc<INcStringAbi>, NcStatus> {
+        self.outcome.message().into()
     }
 }
 impl ITextureCreationResult for TextureCreation {
     /// Transfers the one image capability and consumes this report's success.
-    fn take_texture(&mut self) -> Result<ComPtr<ITextureAbi>, NcStatus> {
-        self.outcome.take()
+    fn take_texture(&mut self) -> ComResult<ComArc<ITextureAbi>, NcStatus> {
+        self.outcome.take().into()
     }
 }
 /// Publishes a native image or its original owned failure without a shared diagnostic slot.
-pub fn texture_creation_result(result: Result<ComPtr<ITextureAbi>, RenderError>) -> ComBox<ITextureCreationResultAbi> {
-    TextureCreation::into_local_box(TextureCreation { outcome: Outcome::new(result) })
-        .into_interface()
-        .unwrap_or_else(|(status, _)| panic!("native image result interface: {status}"))
+pub fn texture_creation_result(result: Result<ComArc<ITextureAbi>, RenderError>) -> ComBox<ITextureCreationResultAbi> {
+    ComBox::new(TextureCreation { outcome: Outcome::new(result) })
 }
 
-#[com_object(interfaces(IWindowCreationResult), ownership = exclusive)]
+#[com_object(persist = false, interfaces(IWindowCreationResult), ownership = exclusive)]
 /// Exclusive construction report; an untaken window is released with this report.
 struct WindowCreation {
     /// The complete window or plain failure, with no partially constructed native state.
-    outcome: Outcome<ComPtr<IPlatformWindowAbi>>,
+    outcome: Outcome<ComArc<IPlatformWindowAbi>>,
 }
 impl IRenderOutcome for WindowCreation {
     /// Constructor failure detail belongs to this report, not the platform root.
-    fn status(&self) -> Result<i32, NcStatus> {
-        self.outcome.status()
+    fn status(&self) -> ComResult<i32, NcStatus> {
+        self.outcome.status().into()
     }
     /// The returned snapshot survives report/platform/window release.
-    fn message(&self) -> Result<ComPtr<INcStringAbi>, NcStatus> {
-        self.outcome.message()
+    fn message(&self) -> ComResult<ComArc<INcStringAbi>, NcStatus> {
+        self.outcome.message().into()
     }
 }
 impl IWindowCreationResult for WindowCreation {
     /// A completed window remains shareable after its one transfer out of the report.
-    fn take_window(&mut self) -> Result<ComPtr<IPlatformWindowAbi>, NcStatus> {
-        self.outcome.take()
+    fn take_window(&mut self) -> ComResult<ComArc<IPlatformWindowAbi>, NcStatus> {
+        self.outcome.take().into()
     }
 }
 /// Packages native/browser window construction as an owned per-call result.
-pub fn window_creation_result(result: Result<ComPtr<IPlatformWindowAbi>, RenderError>) -> ComBox<IWindowCreationResultAbi> {
-    WindowCreation::into_local_box(WindowCreation { outcome: Outcome::new(result) })
-        .into_interface()
-        .unwrap_or_else(|(status, _)| panic!("window result interface: {status}"))
+pub fn window_creation_result(result: Result<ComArc<IPlatformWindowAbi>, RenderError>) -> ComBox<IWindowCreationResultAbi> {
+    ComBox::new(WindowCreation { outcome: Outcome::new(result) })
 }
 
 impl crate::render::platform::PlatformWrapper {
     /// Constructs one window or returns the failure and text belonging to that construction.
-    pub fn create_window(&self, title: neocogi_com_sdk::NcCopyFromBufferOffset<'_, u8>, size: Size) -> Result<ComPtr<IPlatformWindowAbi>, RenderError> {
+    pub fn create_window(&self, title: neocogi_com_sdk::NcCopyFromBufferOffset<'_, u8>, size: Size) -> Result<ComArc<IPlatformWindowAbi>, RenderError> {
         let mut report = self
             .create_window_result(title, size)
+            .into_result()
             .map_err(|status| RenderError::from(status).context("create window"))?;
         check_outcome(&report, "create window")?;
-        report.take_window().map_err(|status| RenderError::from(status).context("take window"))
+        report
+            .take_window()
+            .into_result()
+            .map_err(|status| RenderError::from(status).context("take window"))
     }
 }
 impl ITextureFactoryWrapper {
     /// Uploads an ordinary immutable image, retaining any native failure in the returned error.
-    pub fn create_texture(&self, size: Size, pixels: neocogi_com_sdk::NcValueRef<'_, InitialGpuData>) -> Result<ComPtr<ITextureAbi>, RenderError> {
+    pub fn create_texture(&self, size: Size, pixels: InitialGpuData<'_>) -> Result<ComArc<ITextureAbi>, RenderError> {
         let mut report = self
             .create_texture_result(size, pixels)
+            .into_result()
             .map_err(|status| RenderError::from(status).context("create native texture"))?;
         check_outcome(&report, "create native texture")?;
-        report.take_texture().map_err(|status| RenderError::from(status).context("take native texture"))
+        report
+            .take_texture()
+            .into_result()
+            .map_err(|status| RenderError::from(status).context("take native texture"))
     }
 }
 impl IRendererWrapper {
     /// Submits one frame and returns that submission's complete owned failure, if any.
     pub fn render(&self, info: RenderInfo, stream: neocogi_com_sdk::ComRef<'_, IRenderStreamAbi>) -> Result<(), RenderError> {
-        let report = self.render_result(info, stream).map_err(|status| RenderError::from(status).context("render"))?;
+        let report = self
+            .render_result(info, stream)
+            .into_result()
+            .map_err(|status| RenderError::from(status).context("render"))?;
         check_outcome(&report, "render")
     }
 }
@@ -317,6 +322,7 @@ impl IRenderHostWrapper {
     pub fn maintain(&self) -> Result<(), RenderError> {
         let report = self
             .maintain_result()
+            .into_result()
             .map_err(|status| RenderError::from(status).context("maintain renderer"))?;
         check_outcome(&report, "maintain renderer")
     }
@@ -328,10 +334,12 @@ impl IRenderHostWrapper {
     ) -> Result<ComBox<IGpuBufferAbi>, RenderError> {
         let mut report = self
             .import_texture_result(resources, image)
+            .into_result()
             .map_err(|status| RenderError::from(status).context("import texture"))?;
         check_outcome(&report, "import texture")?;
         report
             .take_texture()
+            .into_result()
             .map_err(|status| RenderError::from(status).context("take imported texture"))
     }
     /// Prepares one imported image before recording, with owned native failure detail.
@@ -342,6 +350,7 @@ impl IRenderHostWrapper {
     ) -> Result<(), RenderError> {
         let report = self
             .prepare_texture_result(resources, texture)
+            .into_result()
             .map_err(|status| RenderError::from(status).context("prepare texture"))?;
         check_outcome(&report, "prepare texture")
     }
@@ -352,19 +361,19 @@ mod tests {
     use super::*;
     use std::{cell::Cell, rc::Rc};
 
-    #[com_object(interfaces(IGpuShader), ownership = exclusive)]
+    #[com_object(persist = false, interfaces(IGpuShader), ownership = exclusive)]
     /// Minimal real COM shader owner records exactly one destruction after transfer or abandonment.
     struct Shader {
         /// Ordinary driver identity keeps interface metadata concrete.
-        identity: ComPtr<IRenderDriverIdentityAbi>,
+        identity: ComArc<IRenderDriverIdentityAbi>,
         /// Observation only; no observer retains the resource itself.
         drops: Rc<Cell<usize>>,
     }
     impl IGpuShader for Shader {}
     impl IRenderDriverBound for Shader {
         /// Returns the immutable metadata identity, not a native owner.
-        fn driver_identity(&self) -> Result<ComPtr<IRenderDriverIdentityAbi>, NcStatus> {
-            Ok(self.identity.clone())
+        fn driver_identity(&self) -> ComResult<ComArc<IRenderDriverIdentityAbi>, NcStatus> {
+            ComResult::Ok(self.identity.clone())
         }
     }
     impl Drop for Shader {
@@ -375,15 +384,13 @@ mod tests {
     }
     /// Construct the actual exclusive COM capability used by result-transfer regressions.
     fn shader(drops: Rc<Cell<usize>>) -> ComBox<IGpuShaderAbi> {
-        Shader::into_local_box(Shader {
+        ComBox::new(Shader {
             identity: crate::render::source::new_driver_identity(),
             drops,
         })
-        .into_interface()
-        .unwrap_or_else(|(status, _)| panic!("test shader interface: {status}"))
     }
 
-    #[com_object(interfaces(IRenderOutcome))]
+    #[com_object(persist = false, interfaces(IRenderOutcome))]
     /// Valid foreign-style report storage isolates error-text failure from the operation status.
     struct UnreadableFailure {
         /// Oversized successful text export versus an explicit failing getter.
@@ -391,23 +398,25 @@ mod tests {
     }
     impl IRenderOutcome for UnreadableFailure {
         /// The original failed operation always retains its distinct backend status.
-        fn status(&self) -> Result<i32, NcStatus> {
-            Ok(RENDER_E_BACKEND.code())
+        fn status(&self) -> ComResult<i32, NcStatus> {
+            ComResult::Ok(RENDER_E_BACKEND.code())
         }
         /// Both forms are legal COM interactions with initialized storage.
-        fn message(&self) -> Result<ComPtr<INcStringAbi>, NcStatus> {
-            if self.oversized {
-                Ok(NcString::from_utf8_str(&"x".repeat(MAX_RENDER_ERROR_BYTES + 1)))
-            } else {
-                Err(NC_E_INVALID_ARG)
-            }
+        fn message(&self) -> ComResult<ComArc<INcStringAbi>, NcStatus> {
+            ComResult::from_fn(|| {
+                if self.oversized {
+                    Ok(NcString::from_utf8_str(&"x".repeat(MAX_RENDER_ERROR_BYTES + 1)))
+                } else {
+                    Err(NC_E_INVALID_ARG)
+                }
+            })
         }
     }
     /// A secondary getter/size failure must not replace the actual operation's code.
     #[test]
     fn unreadable_report_text_preserves_original_operation_status() {
         for oversized in [false, true] {
-            let report: ComPtr<IRenderOutcomeAbi> = UnreadableFailure::from_value(UnreadableFailure { oversized }).query().unwrap();
+            let report: ComArc<IRenderOutcomeAbi> = ComArc::new(UnreadableFailure { oversized });
             let error = check_outcome(&report, "native upload").unwrap_err();
             drop(report);
             assert_eq!(error.status, RENDER_E_BACKEND);
@@ -444,7 +453,7 @@ mod tests {
             assert_eq!(failure.message, expected);
             assert!(failure.message.capacity() <= MAX_RENDER_ERROR_BYTES);
             let report = operation_result(Err(failure));
-            let snapshot = report.message().unwrap();
+            let snapshot = report.message().into_result().unwrap();
             let retained = check_outcome(&report, "bounded report").unwrap_err();
             assert_eq!(retained.status, RENDER_E_BACKEND);
             assert!(retained.message.capacity() <= MAX_RENDER_ERROR_BYTES);
@@ -488,8 +497,8 @@ mod tests {
         let drops = Rc::new(Cell::new(0));
         let mut result = shader_creation_result(Ok(shader(drops.clone())));
         check_outcome(&result, "create shader").unwrap();
-        let owner = result.take_shader().unwrap();
-        assert_eq!(result.take_shader().err(), Some(RENDER_E_STATE));
+        let owner = result.take_shader().into_result().unwrap();
+        assert_eq!(result.take_shader().into_result().err(), Some(RENDER_E_STATE));
         drop(result);
         assert_eq!(drops.get(), 0);
         drop(owner);
@@ -497,7 +506,7 @@ mod tests {
         drop(shader_creation_result(Ok(shader(drops.clone()))));
         assert_eq!(drops.get(), 2);
         let mut rejected = shader_creation_result(Err(RenderError::new(NC_E_INVALID_ARG, "invalid source")));
-        assert_eq!(rejected.take_shader().err(), Some(NC_E_INVALID_ARG));
+        assert_eq!(rejected.take_shader().into_result().err(), Some(NC_E_INVALID_ARG));
         assert_eq!(check_outcome(&rejected, "create shader").unwrap_err().message, "invalid source");
     }
 }

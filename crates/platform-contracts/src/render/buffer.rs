@@ -3,7 +3,7 @@
 //! The factory owns only `IRenderResources`. Drivers allocate ordinary buffers;
 //! application element types and shader packing never become backend parameters.
 use crate::render::{abi::*, source::Bytes};
-use neocogi_com_sdk::{ComBox, ComPtr, ComRef, WeakComBox, NcCopyFromBufferOffset, NcOutput, NcStatus, NC_E_INVALID_ARG, NC_E_OUT_OF_MEMORY, NC_E_OUT_OF_RANGE};
+use neocogi_com_sdk::{ComBox, ComArc, ComRef, NcCopyFromBufferOffset, NcOutput, NcStatus, NC_E_INVALID_ARG, NC_E_OUT_OF_MEMORY, NC_E_OUT_OF_RANGE};
 use std::{marker::PhantomData, mem, slice};
 
 /// Plain initialized native values whose exact bytes are their declared GPU layout.
@@ -100,11 +100,11 @@ impl TypedGpuBufferDesc {
 /// There is no native backend type parameter or application-specific COM factory.
 pub struct TypedGpuBufferFactory {
     /// Shared capability preserves the original device, domain permissions and quotas.
-    resources: ComPtr<IRenderResourcesAbi>,
+    resources: ComArc<IRenderResourcesAbi>,
 }
 impl TypedGpuBufferFactory {
     /// Retains the selected resource group without acquiring a backend or renderer.
-    pub fn new(resources: ComPtr<IRenderResourcesAbi>) -> Self {
+    pub fn new(resources: ComArc<IRenderResourcesAbi>) -> Self {
         Self { resources }
     }
 
@@ -122,17 +122,17 @@ impl TypedGpuBufferFactory {
         encoded.try_reserve_exact(bytes.len()).map_err(|_| NC_E_OUT_OF_MEMORY)?;
         encoded.extend_from_slice(bytes);
         let source = Bytes::source(encoded);
-        TypedGpuBuffer::wrap(self.resources.create_static_buffer(desc, source.as_com_ref())?)
+        TypedGpuBuffer::wrap(self.resources.create_static_buffer(desc, source.as_com_ref()).into_result()?)
     }
 
     /// Reserves preserving fixed-capacity storage; no initial data source is created.
     pub fn create_dynamic<T: GpuElement>(&self, desc: TypedGpuBufferDesc) -> Result<TypedGpuBuffer<T>, NcStatus> {
-        TypedGpuBuffer::wrap(self.resources.create_dynamic_buffer(desc.resolve::<T>()?)?)
+        TypedGpuBuffer::wrap(self.resources.create_dynamic_buffer(desc.resolve::<T>()?).into_result()?)
     }
 
     /// Reserves bounded replacement slots once; exhausted writes never grow storage.
     pub fn create_streamed<T: GpuElement>(&self, desc: TypedGpuBufferDesc) -> Result<TypedGpuBuffer<T>, NcStatus> {
-        TypedGpuBuffer::wrap(self.resources.create_streamed_buffer(desc.resolve::<T>()?)?)
+        TypedGpuBuffer::wrap(self.resources.create_streamed_buffer(desc.resolve::<T>()?).into_result()?)
     }
 }
 
@@ -152,7 +152,7 @@ impl<T: GpuElement> TypedGpuBuffer<T> {
     /// Wraps an existing driver result after checking shape, stride and element capacity.
     pub fn wrap(inner: ComBox<IGpuBufferAbi>) -> Result<Self, NcStatus> {
         element_layout::<T>()?;
-        let info = inner.info()?;
+        let info = inner.info().into_result()?;
         let bytes = info.desc.byte_len()?;
         if bytes % mem::size_of::<T>() != 0 || (info.desc.role() == GpuBufferRole::Texture && mem::size_of::<T>() != 4) {
             return Err(NC_E_INVALID_ARG);
@@ -171,11 +171,6 @@ impl<T: GpuElement> TypedGpuBuffer<T> {
     /// Borrows the original registered resource; this is not a wrapper COM projection.
     pub fn as_gpu_buffer(&self) -> ComRef<'_, IGpuBufferAbi> {
         self.inner.as_com_ref()
-    }
-    /// Returns a non-owning observer of the original resource for COM wrappers.
-    /// It neither duplicates the exclusive owner nor pins any internal upload slot.
-    pub fn underlying_buffer(&self) -> WeakComBox<IGpuBufferAbi> {
-        self.inner.downgrade()
     }
     /// Transfers the same sole driver owner, discarding only local typed metadata.
     pub fn into_gpu_buffer(self) -> ComBox<IGpuBufferAbi> {
@@ -201,7 +196,7 @@ impl<T: GpuElement> TypedGpuBuffer<T> {
         // SAFETY: GpuElement proves initialized bytes and the checked multiplication
         // covers the complete input slice. Only a shared call-scoped view is lent.
         let bytes = unsafe { slice::from_raw_parts(values.as_ptr().cast::<u8>(), len) };
-        self.inner.upload(NcCopyFromBufferOffset::new(offset, bytes))
+        self.inner.upload(NcCopyFromBufferOffset::new(offset, bytes)).into_result()
     }
 
     /// Copies published CPU contents into caller-owned elements. This is not GPU
@@ -214,7 +209,7 @@ impl<T: GpuElement> TypedGpuBuffer<T> {
         // the exclusive caller borrow covers the whole checked output region.
         let slots = unsafe { slice::from_raw_parts_mut(values.as_mut_ptr().cast::<mem::MaybeUninit<u8>>(), len) };
         let mut written = 0;
-        self.inner.read(NcOutput::from_slots(offset, slots, &mut written)?)?;
+        self.inner.read(NcOutput::from_slots(offset, slots, &mut written)?).into_result()?;
         if written != len {
             return Err(NC_E_INVALID_ARG);
         }

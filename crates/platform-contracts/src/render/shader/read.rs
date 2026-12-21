@@ -2,17 +2,17 @@
 //! charge across construction, copying, errors and final destruction of this reader.
 use neocogi_platform_contracts::render::abi::*;
 use crate::render::shader::{*};
-use neocogi_com_sdk::{ComPtr, INcStringAbi, INcBytesAbi, ComStringExt, ComBytesExt, NcStatus, NC_E_INVALID_ARG, NC_E_OUT_OF_RANGE, NC_E_OUT_OF_MEMORY};
+use neocogi_com_sdk::{ComArc, INcStringAbi, INcBytesAbi, ComStringExt, ComBytesExt, NcStatus, NC_E_INVALID_ARG, NC_E_OUT_OF_RANGE, NC_E_OUT_OF_MEMORY};
 
 /// Owned foreign exports admitted before receiving code allocation. Metadata is
 /// separately bounded and deliberately excluded from the code-payload receipt.
 pub struct PreparedShader {
     /// Retains the immutable report until all post-copy agreement checks finish.
-    report: ComPtr<IShaderCompilationAbi>,
+    report: ComArc<IShaderCompilationAbi>,
     /// Initial immutable summary, checked against object results.
     info: ShaderInfo,
     /// Selected entry export.
-    entry: ComPtr<INcStringAbi>,
+    entry: ComArc<INcStringAbi>,
     /// Only the target selected by the actual device is acquired.
     code: CodeExport,
     /// Copied bounded metadata, with no remaining foreign item owners.
@@ -33,15 +33,15 @@ pub struct PreparedShader {
 /// One typed foreign export retained through receiving allocation and final validation.
 enum CodeExport {
     /// Validated WGSL for WGPU.
-    Wgsl(ComPtr<INcBytesAbi>),
+    Wgsl(ComArc<INcBytesAbi>),
     /// Guarded Vulkan words in the SDK's byte ABI.
-    SpirV(ComPtr<INcBytesAbi>),
+    SpirV(ComArc<INcBytesAbi>),
     /// Guarded GLSL for GLES3/WebGL2.
-    GlslEs300(ComPtr<INcBytesAbi>),
+    GlslEs300(ComArc<INcBytesAbi>),
 }
 impl CodeExport {
     /// The authenticated format determines decoding of this single byte export.
-    fn bytes(&self) -> &ComPtr<INcBytesAbi> {
+    fn bytes(&self) -> &ComArc<INcBytesAbi> {
         match self {
             Self::Wgsl(bytes) | Self::SpirV(bytes) | Self::GlslEs300(bytes) => bytes,
         }
@@ -63,20 +63,20 @@ impl CodeExport {
 impl PreparedShader {
     /// Acquires and bounds each export. Summary is checked, never used as authority
     /// in place of a collection/object. Failure releases all acquired foreign owners.
-    pub fn new(report: ComPtr<IShaderCompilationAbi>, stage: GpuShaderStage, target: ShaderTarget, entry: &[u8], cap: usize) -> Result<Self, NcStatus> {
+    pub fn new(report: ComArc<IShaderCompilationAbi>, stage: GpuShaderStage, target: ShaderTarget, entry: &[u8], cap: usize) -> Result<Self, NcStatus> {
         if entry.is_empty() || entry.len() > 128 {
             return Err(NC_E_INVALID_ARG);
         }
-        let status = NcStatus::from_code(report.status()?);
+        let status = NcStatus::from_code(report.status().into_result()?);
         if status != neocogi_com_sdk::NC_OK {
             return Err(if status.is_err() { status } else { NC_E_INVALID_ARG });
         }
-        let info = report.info()?;
-        let entry_object = report.entry_point()?;
-        if report.target()? != target {
+        let info = report.info().into_result()?;
+        let entry_object = report.entry_point().into_result()?;
+        if report.target().into_result()? != target {
             return Err(NC_E_INVALID_ARG);
         }
-        let bytes = report.code()?;
+        let bytes = report.code().into_result()?;
         let code = match target {
             ShaderTarget::Wgsl => CodeExport::Wgsl(bytes),
             ShaderTarget::SpirV => CodeExport::SpirV(bytes),
@@ -137,8 +137,8 @@ impl PreparedShader {
         }
         let code = self.code.copy(self.info.code_byte_count as usize)?;
         let metadata = reflection(&self.report, self.info.stage, self.info.target, self.info.code_byte_count as usize)?;
-        if !same_info(self.info, self.report.info()?)
-            || self.report.target()? != self.info.target
+        if !same_info(self.info, self.report.info().into_result()?)
+            || self.report.target().into_result()? != self.info.target
             || metadata.0 != self.inputs
             || metadata.1 != self.outputs
             || metadata.2 != self.uniforms
@@ -171,7 +171,7 @@ fn same_info(a: ShaderInfo, b: ShaderInfo) -> bool {
         && a.code_byte_count == b.code_byte_count
 }
 /// Reads exactly the previously admitted immutable UTF-8 length and detects length changes.
-fn string(value: &ComPtr<INcStringAbi>, len: usize) -> Result<String, NcStatus> {
+fn string(value: &ComArc<INcStringAbi>, len: usize) -> Result<String, NcStatus> {
     if value.byte_len()? != len as u64 {
         return Err(NC_E_INVALID_ARG);
     }
@@ -183,7 +183,7 @@ fn string(value: &ComPtr<INcStringAbi>, len: usize) -> Result<String, NcStatus> 
 }
 /// Decode one admitted text payload without a second full allocation. UTF-8 and
 /// exact lengths are checked before publishing a Rust String; SPIR-V never uses this path.
-fn code_text(value: &ComPtr<INcBytesAbi>, len: usize) -> Result<String, NcStatus> {
+fn code_text(value: &ComArc<INcBytesAbi>, len: usize) -> Result<String, NcStatus> {
     if value.len()? != len as u64 {
         return Err(NC_E_INVALID_ARG);
     }
@@ -195,7 +195,7 @@ fn code_text(value: &ComPtr<INcBytesAbi>, len: usize) -> Result<String, NcStatus
 }
 /// Decodes LE words into aligned storage with bounded stack scratch, never a second
 /// full byte allocation. Exact-write SDK calls must initialize the complete output.
-fn spirv_words(value: &ComPtr<INcBytesAbi>, words: usize) -> Result<Vec<u32>, NcStatus> {
+fn spirv_words(value: &ComArc<INcBytesAbi>, words: usize) -> Result<Vec<u32>, NcStatus> {
     let len = words.checked_mul(4).ok_or(NC_E_OUT_OF_RANGE)?;
     if words < 5 || value.len()? != len as u64 {
         return Err(NC_E_INVALID_ARG);
@@ -218,9 +218,9 @@ fn spirv_words(value: &ComPtr<INcBytesAbi>, words: usize) -> Result<Vec<u32>, Nc
 /// Metadata is bounded separately from code, and contains no opaque implementation types.
 type Reflection = (Vec<IoLocation>, Vec<IoLocation>, Vec<Uniform>, Vec<SampledTexture>);
 /// Copies independently accessible items and verifies finite qualifiers and uniqueness.
-fn reflection(report: &ComPtr<IShaderCompilationAbi>, stage: GpuShaderStage, target: ShaderTarget, name_limit: usize) -> Result<Reflection, NcStatus> {
-    let inputs = locations(report.inputs()?, stage, ShaderDirection::Input)?;
-    let outputs = locations(report.outputs()?, stage, ShaderDirection::Output)?;
+fn reflection(report: &ComArc<IShaderCompilationAbi>, stage: GpuShaderStage, target: ShaderTarget, name_limit: usize) -> Result<Reflection, NcStatus> {
+    let inputs = locations(report.inputs().into_result()?, stage, ShaderDirection::Input)?;
+    let outputs = locations(report.outputs().into_result()?, stage, ShaderDirection::Output)?;
     if stage == GpuShaderStage::Fragment
         && (outputs.len() != 1
             || outputs[0].location != 0
@@ -232,25 +232,25 @@ fn reflection(report: &ComPtr<IShaderCompilationAbi>, stage: GpuShaderStage, tar
     {
         return Err(NC_E_INVALID_ARG);
     }
-    let list = report.uniforms()?;
-    let count = list.len()?;
+    let list = report.uniforms().into_result()?;
+    let count = list.len().into_result()?;
     if count > 4 {
         return Err(NC_E_OUT_OF_RANGE);
     }
     let mut uniforms = Vec::<Uniform>::new();
     let mut names = 0usize;
     for index in 0..count {
-        let item = list.get(index)?;
-        let info = item.info()?;
+        let item = list.get(index).into_result()?;
+        let info = item.info().into_result()?;
         if info.stage != stage || info.slot >= 4 || info.byte_len == 0 || info.byte_len > 16384 || uniforms.iter().any(|v| v.slot == info.slot) {
             return Err(NC_E_INVALID_ARG);
         }
         let gl_block = if target == ShaderTarget::GlslEs300 {
-            Some(native_name(&item.glsl_block_name()?, name_limit, &mut names)?)
+            Some(native_name(&item.glsl_block_name().into_result()?, name_limit, &mut names)?)
         } else {
             None
         };
-        let again = item.info()?;
+        let again = item.info().into_result()?;
         if info.stage != again.stage || info.slot != again.slot || info.byte_len != again.byte_len {
             return Err(NC_E_INVALID_ARG);
         }
@@ -260,39 +260,39 @@ fn reflection(report: &ComPtr<IShaderCompilationAbi>, stage: GpuShaderStage, tar
             gl_block,
         });
     }
-    if list.len()? != count {
+    if list.len().into_result()? != count {
         return Err(NC_E_INVALID_ARG);
     }
-    let list = report.sampled_textures()?;
-    let count = list.len()?;
+    let list = report.sampled_textures().into_result()?;
+    let count = list.len().into_result()?;
     if count > 4 {
         return Err(NC_E_OUT_OF_RANGE);
     }
     let mut textures = Vec::<SampledTexture>::new();
     for index in 0..count {
-        let item = list.get(index)?;
-        let info = item.info()?;
+        let item = list.get(index).into_result()?;
+        let info = item.info().into_result()?;
         if info.stage != stage || info.slot >= 4 || textures.iter().any(|v| v.slot == info.slot) {
             return Err(NC_E_INVALID_ARG);
         }
         let gl_name = if target == ShaderTarget::GlslEs300 {
-            Some(native_name(&item.glsl_name()?, name_limit, &mut names)?)
+            Some(native_name(&item.glsl_name().into_result()?, name_limit, &mut names)?)
         } else {
             None
         };
-        let again = item.info()?;
+        let again = item.info().into_result()?;
         if info.stage != again.stage || info.slot != again.slot {
             return Err(NC_E_INVALID_ARG);
         }
         textures.push(SampledTexture { slot: info.slot, gl_name });
     }
-    if list.len()? != count {
+    if list.len().into_result()? != count {
         return Err(NC_E_INVALID_ARG);
     }
     Ok((inputs, outputs, uniforms, textures))
 }
 /// Native identifiers are bounded by admitted GLSL length, retaining long valid names.
-fn native_name(value: &ComPtr<INcStringAbi>, limit: usize, total: &mut usize) -> Result<String, NcStatus> {
+fn native_name(value: &ComArc<INcStringAbi>, limit: usize, total: &mut usize) -> Result<String, NcStatus> {
     let len = usize::try_from(value.byte_len()?).map_err(|_| NC_E_OUT_OF_RANGE)?;
     if len == 0 || len > limit {
         return Err(NC_E_OUT_OF_RANGE);
@@ -309,15 +309,15 @@ fn native_name(value: &ComPtr<INcStringAbi>, limit: usize, total: &mut usize) ->
     Ok(name)
 }
 /// Checks each location independently of aggregate report counts.
-fn locations(list: ComPtr<IShaderLocationsAbi>, stage: GpuShaderStage, direction: ShaderDirection) -> Result<Vec<IoLocation>, NcStatus> {
-    let count = list.len()?;
+fn locations(list: ComArc<IShaderLocationsAbi>, stage: GpuShaderStage, direction: ShaderDirection) -> Result<Vec<IoLocation>, NcStatus> {
+    let count = list.len().into_result()?;
     if count > 16 {
         return Err(NC_E_OUT_OF_RANGE);
     }
     let mut values = Vec::<IoLocation>::new();
     for index in 0..count {
-        let item = list.get(index)?;
-        let v = item.info()?;
+        let item = list.get(index).into_result()?;
+        let v = item.info().into_result()?;
         if v.stage != stage
             || v.direction != direction
             || v.location >= 16
@@ -340,7 +340,7 @@ fn locations(list: ComPtr<IShaderLocationsAbi>, stage: GpuShaderStage, direction
         {
             return Err(NC_E_INVALID_ARG);
         }
-        let again = item.info()?;
+        let again = item.info().into_result()?;
         if v.stage != again.stage
             || v.direction != again.direction
             || v.location != again.location
@@ -358,7 +358,7 @@ fn locations(list: ComPtr<IShaderLocationsAbi>, stage: GpuShaderStage, direction
             sampling: v.sampling,
         });
     }
-    if list.len()? != count {
+    if list.len().into_result()? != count {
         return Err(NC_E_INVALID_ARG);
     }
     values.sort_by_key(|v| v.location);

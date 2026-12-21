@@ -1,11 +1,11 @@
 //! Logical key payloads are validated and preserved through the generated COM boundary.
-use neocogi_com_sdk::{ComPtr, NC_E_INVALID_ARG, NC_E_INVALID_TAG, NcStatus, NcCopyFromBufferOffset, com_object, decode_inline, encode_inline};
+use neocogi_com_sdk::{ComResult, ComArc, NC_E_INVALID_ARG, NC_E_INVALID_TAG, NcStatus, NcCopyFromBufferOffset, com_object, decode_inline, encode_inline};
 use neocogi_platform_contracts::render::{
     abi::{RenderSurfaceDesc, Size},
     platform::*,
 };
 
-#[com_object(interfaces(IInputSink))]
+#[com_object(persist = false, interfaces(IInputSink))]
 /// Immutable expected transition; comparison observes the values decoded by a real COM call.
 struct ExpectedInput {
     /// Exact event the generated wrapper must deliver.
@@ -13,14 +13,16 @@ struct ExpectedInput {
 }
 impl IInputSink for ExpectedInput {
     /// Check semantic key bounds before comparing the transition decoded by the generated server.
-    fn input(&self, event: UiInput, text: NcCopyFromBufferOffset<'_, u8>) -> Result<(), NcStatus> {
-        let UiInput::Key(key) = event else { return Err(NC_E_INVALID_ARG) };
-        key.validate()?;
-        if key == self.expected && text.offset() == 0 && text.as_slice().is_empty() {
-            Ok(())
-        } else {
-            Err(NC_E_INVALID_ARG)
-        }
+    fn input(&self, event: UiInput, text: NcCopyFromBufferOffset<'_, u8>) -> ComResult<(), NcStatus> {
+        ComResult::from_fn(|| {
+            let UiInput::Key(key) = event else { return Err(NC_E_INVALID_ARG) };
+            key.validate()?;
+            if key == self.expected && text.offset() == 0 && text.as_slice().is_empty() {
+                Ok(())
+            } else {
+                Err(NC_E_INVALID_ARG)
+            }
+        })
     }
 }
 
@@ -53,12 +55,12 @@ fn key_identity_and_action_survive_real_com_calls() {
     for key in keys {
         for action in [KeyAction::Pressed { repeat: false }, KeyAction::Pressed { repeat: true }, KeyAction::Released] {
             let expected = KeyStroke { key, action, modifiers: 15 };
-            let sink: ComPtr<IInputSinkAbi> = ExpectedInput::from_value(ExpectedInput { expected }).query().unwrap();
-            sink.input(UiInput::Key(expected), NcCopyFromBufferOffset::new(0, &[])).unwrap();
+            let sink: ComArc<IInputSinkAbi> = ComArc::new(ExpectedInput { expected });
+            sink.input(UiInput::Key(expected), NcCopyFromBufferOffset::new(0, &[])).into_result().unwrap();
             assert_eq!(KeyStroke { modifiers: 16, ..expected }.validate(), Err(NC_E_INVALID_ARG));
             assert_eq!(
                 sink.input(UiInput::Key(KeyStroke { modifiers: 16, ..expected }), NcCopyFromBufferOffset::new(0, &[])),
-                Err(NC_E_INVALID_ARG)
+                ComResult::Err(NC_E_INVALID_ARG)
             );
             for key in [
                 KeyCode::Character(0xd800),
@@ -69,7 +71,7 @@ fn key_identity_and_action_survive_real_com_calls() {
                 assert_eq!(KeyStroke { key, ..expected }.validate(), Err(NC_E_INVALID_ARG));
                 assert_eq!(
                     sink.input(UiInput::Key(KeyStroke { key, ..expected }), NcCopyFromBufferOffset::new(0, &[])),
-                    Err(NC_E_INVALID_ARG)
+                    ComResult::Err(NC_E_INVALID_ARG)
                 );
             }
         }

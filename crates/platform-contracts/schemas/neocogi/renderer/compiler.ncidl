@@ -119,85 +119,85 @@ struct ShaderSampledTextureInfo {
 /// S-expression COM compiler with an optional Python-like frontend and immutable output configuration.
 interface ShaderCompiler {
     /// Returns a complete success or a rejected report; no partial artifacts.
-    fn compile_result(&self, request: ShaderCompileRequest, source: &[u8], entry: &[u8]) -> Result<ComPtr<IShaderCompilation>>;
+    fn compile_result(&self, request: ShaderCompileRequest, source: &[u8], entry: &[u8]) -> ComResult<ComArc<IShaderCompilation>, Status>;
 }
 
 /// Native-free compiler factory queried from the platform COM root; creates immutable target configurations.
 interface ShaderCompilerFactory {
     /// Rejects disabled or invalid targets; no backend or window initialization occurs.
-    fn create(&self, target: ShaderTarget) -> Result<ComPtr<ShaderCompiler>>;
+    fn create(&self, target: ShaderTarget) -> ComResult<ComArc<ShaderCompiler>, Status>;
 }
 
 /// Immutable outcome whose exports independently outlive the report.
 interface IShaderCompilation {
     /// Compilation status; transport errors remain outer failures.
-    fn status(&self) -> Result<i32>;
+    fn status(&self) -> ComResult<i32, Status>;
     /// Owned diagnostic capped at 4096 UTF-8 bytes.
-    fn diagnostic(&self) -> Result<ComPtr<INcString>>;
+    fn diagnostic(&self) -> ComResult<ComArc<INcString>, Status>;
     /// Optional counts; not required to use exports.
-    fn info(&self) -> Result<ShaderInfo>;
+    fn info(&self) -> ComResult<ShaderInfo, Status>;
     /// Selected target, independently accessible without the summary.
-    fn target(&self) -> Result<ShaderTarget>;
+    fn target(&self) -> ComResult<ShaderTarget, Status>;
     /// Selected entry, owned independently.
-    fn entry_point(&self) -> Result<ComPtr<INcString>>;
+    fn entry_point(&self) -> ComResult<ComArc<INcString>, Status>;
     /// The sole backend shader payload, owned independently of this report.
     /// Wgsl/GlslEs300 use UTF-8 without a terminator; SpirV uses little-endian u32 words.
     /// The backend validates target() before decoding. GLSL uses standard main;
     /// its vertex clip output is (x,-y,2z-w,w). No alternative format is exported.
-    fn code(&self) -> Result<ComPtr<INcBytes>>;
+    fn code(&self) -> ComResult<ComArc<INcBytes>, Status>;
     /// Owned input location collection.
-    fn inputs(&self) -> Result<ComPtr<IShaderLocations>>;
+    fn inputs(&self) -> ComResult<ComArc<IShaderLocations>, Status>;
     /// Owned output location collection.
-    fn outputs(&self) -> Result<ComPtr<IShaderLocations>>;
+    fn outputs(&self) -> ComResult<ComArc<IShaderLocations>, Status>;
     /// Owned uniform collection.
-    fn uniforms(&self) -> Result<ComPtr<IShaderUniforms>>;
+    fn uniforms(&self) -> ComResult<ComArc<IShaderUniforms>, Status>;
     /// Owned sampled-pair collection.
-    fn sampled_textures(&self) -> Result<ComPtr<IShaderSampledTextures>>;
+    fn sampled_textures(&self) -> ComResult<ComArc<IShaderSampledTextures>, Status>;
 }
 
 /// Immutable bounded typed collection; returned items survive collection release.
 interface IShaderLocations {
     /// Number of items.
-    fn len(&self) -> Result<u32>;
+    fn len(&self) -> ComResult<u32, Status>;
     /// Retains an item, or returns OUT_OF_RANGE.
-    fn get(&self, index: u32) -> Result<ComPtr<IShaderLocation>>;
+    fn get(&self, index: u32) -> ComResult<ComArc<IShaderLocation>, Status>;
 }
 
 /// Immutable bounded typed collection; returned items survive collection release.
 interface IShaderUniforms {
     /// Number of items.
-    fn len(&self) -> Result<u32>;
+    fn len(&self) -> ComResult<u32, Status>;
     /// Retains an item, or returns OUT_OF_RANGE.
-    fn get(&self, index: u32) -> Result<ComPtr<IShaderUniform>>;
+    fn get(&self, index: u32) -> ComResult<ComArc<IShaderUniform>, Status>;
 }
 
 /// Immutable bounded typed collection; returned items survive collection release.
 interface IShaderSampledTextures {
     /// Number of items.
-    fn len(&self) -> Result<u32>;
+    fn len(&self) -> ComResult<u32, Status>;
     /// Retains an item, or returns OUT_OF_RANGE.
-    fn get(&self, index: u32) -> Result<ComPtr<IShaderSampledTexture>>;
+    fn get(&self, index: u32) -> ComResult<ComArc<IShaderSampledTexture>, Status>;
 }
 
 /// Independent immutable reflection item with no parent or code owner.
 interface IShaderLocation {
     /// Copied portable metadata.
-    fn info(&self) -> Result<ShaderLocationInfo>;
+    fn info(&self) -> ComResult<ShaderLocationInfo, Status>;
 }
 
 /// Independent immutable reflection item with no parent or code owner.
 interface IShaderUniform {
     /// Copied portable metadata.
-    fn info(&self) -> Result<ShaderUniformInfo>;
+    fn info(&self) -> ComResult<ShaderUniformInfo, Status>;
     /// Native identifier for GlslEs300 only; other targets return NOINTERFACE.
-    fn glsl_block_name(&self) -> Result<ComPtr<INcString>>;
+    fn glsl_block_name(&self) -> ComResult<ComArc<INcString>, Status>;
 }
 
 /// Independent immutable reflection item with no parent or code owner.
 interface IShaderSampledTexture {
     /// Copied portable metadata.
-    fn info(&self) -> Result<ShaderSampledTextureInfo>;
+    fn info(&self) -> ComResult<ShaderSampledTextureInfo, Status>;
     /// Native identifier for GlslEs300 only; other targets return NOINTERFACE.
-    fn glsl_name(&self) -> Result<ComPtr<INcString>>;
+    fn glsl_name(&self) -> ComResult<ComArc<INcString>, Status>;
 }
 

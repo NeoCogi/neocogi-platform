@@ -46,9 +46,9 @@ fn blend_equations_and_binding_payloads_survive_real_com_calls() {
         }
         .source()
         .unwrap();
-        assert_eq!(source.info().unwrap().blend, blend);
+        assert_eq!(source.info().into_result().unwrap().blend, blend);
         let mut output = NcOutputBuffer::new();
-        source.bindings(output.output(0, 2)).unwrap();
+        source.bindings(output.output(0, 2)).into_result().unwrap();
         assert_eq!(output.as_slice(), bindings);
     }
 }
