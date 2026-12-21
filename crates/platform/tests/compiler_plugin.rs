@@ -5,6 +5,7 @@ use neocogi_platform_contracts::render::{
     shader::{ShaderTarget, PreparedShader},
 };
 
+/// Position-only vertices require a stage even when all reflection collections are empty.
 #[test]
 fn static_com_factory_and_owned_reports() {
     let _runtime = neocogi_com_host::initialize_runtime();
@@ -32,14 +33,24 @@ fn static_com_factory_and_owned_reports() {
             .into_result()
             .unwrap();
         assert_eq!(bad.status().into_result().unwrap(), NC_E_INVALID_ARG.code());
+        assert_eq!(bad.header().into_result().err(), Some(NC_E_INVALID_ARG));
         assert_eq!(bad.code().into_result().unwrap_err(), NC_E_INVALID_ARG);
         let diagnostic = bad.diagnostic().into_result().unwrap();
         drop(bad);
         let result = compiler
             .compile(request, NcCopyFromBufferOffset::new(0, source), NcCopyFromBufferOffset::new(0, b"vs"))
             .unwrap();
+        let header = result.header().into_result().unwrap();
+        assert_eq!(header.stage, GpuShaderStage::Vertex);
+        assert_eq!(header.target, target);
+        assert!(matches!(
+            PreparedShader::new(result.clone(), GpuShaderStage::Fragment, target, b"vs", 4194304),
+            Err(NC_E_INVALID_ARG)
+        ));
         let prepared = PreparedShader::new(result.clone(), GpuShaderStage::Vertex, target, b"vs", 4194304).unwrap();
-        assert_eq!(prepared.copy().unwrap().entry, "vs");
+        let shader = prepared.copy().unwrap();
+        assert_eq!(shader.entry, "vs");
+        assert!(shader.inputs.is_empty() && shader.outputs.is_empty() && shader.uniforms.is_empty() && shader.textures.is_empty());
         let code = result.code().into_result().unwrap();
         let inputs = result.inputs().into_result().unwrap();
         assert_eq!(inputs.get(0).into_result().unwrap_err(), NC_E_OUT_OF_RANGE);
@@ -116,6 +127,9 @@ fn dynamic_platform_plugin_exposes_its_builtin_compiler() {
                 continue;
             }
             let result = result.unwrap();
+            let header = result.header().into_result().unwrap();
+            assert_eq!(header.stage, GpuShaderStage::Vertex);
+            assert_eq!(header.target, target);
             let shader = PreparedShader::new(result, GpuShaderStage::Vertex, target, b"vs", 4194304)
                 .unwrap()
                 .copy()

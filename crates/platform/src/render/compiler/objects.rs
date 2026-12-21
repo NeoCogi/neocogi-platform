@@ -88,12 +88,12 @@ enum Outcome {
 }
 /// Independent immutable code exports and typed collections, each stored once.
 struct Exports {
-    /// Optional count shortcut derived from the same data.
-    info: ShaderInfo,
+    /// Required identity derived from the selected typed artifact.
+    header: ShaderHeader,
     /// Selected entry name.
     entry: ComArc<INcStringAbi>,
-    /// One independently owned backend shader payload with an explicit encoding tag.
-    code: ExportCode,
+    /// Independent byte export in the encoding declared by the header.
+    code: ComArc<INcBytesAbi>,
     /// Location input items.
     inputs: ComArc<IShaderLocationsAbi>,
     /// Location output items.
@@ -105,44 +105,9 @@ struct Exports {
     /// Success has an owned empty diagnostic.
     diagnostic: ComArc<INcStringAbi>,
 }
-/// Exactly one exported code owner; unused representations are never allocated.
-enum ExportCode {
-    /// Generated validated WGSL text.
-    Wgsl(ComArc<INcBytesAbi>),
-    /// Guarded SPIR-V bytes in little-endian wire order.
-    SpirV(ComArc<INcBytesAbi>),
-    /// Bounded ES300 text.
-    GlslEs300(ComArc<INcBytesAbi>),
-}
-impl ExportCode {
-    /// Every format uses one byte export; its enum variant fixes the wire encoding.
-    fn bytes(&self) -> &ComArc<INcBytesAbi> {
-        match self {
-            Self::Wgsl(bytes) | Self::SpirV(bytes) | Self::GlslEs300(bytes) => bytes,
-        }
-    }
-    /// Derives the wire target from the actual owned representation.
-    fn target(&self) -> ShaderTarget {
-        match self {
-            Self::Wgsl(_) => ShaderTarget::Wgsl,
-            Self::SpirV(_) => ShaderTarget::SpirV,
-            Self::GlslEs300(_) => ShaderTarget::GlslEs300,
-        }
-    }
-}
 impl Exports {
     /// Moves plain outputs into independent SDK-owned exports before publishing the report.
     fn new(shader: Shader) -> Result<Self, NcStatus> {
-        let info = ShaderInfo {
-            stage: shader.stage,
-            input_count: shader.inputs.len() as u32,
-            output_count: shader.outputs.len() as u32,
-            uniform_count: shader.uniforms.len() as u32,
-            sampled_texture_count: shader.textures.len() as u32,
-            entry_point_byte_count: shader.entry.len() as u64,
-            target: shader.code.target(),
-            code_byte_count: shader.code.byte_len() as u64,
-        };
         let locations = |values: Vec<neocogi_platform_contracts::render::shader::IoLocation>, direction| -> Result<ComArc<IShaderLocationsAbi>, NcStatus> {
             let items = values
                 .into_iter()
@@ -192,22 +157,25 @@ impl Exports {
                 })
                 .collect::<Result<_, _>>()?,
         })?;
-        let code = match shader.code {
-            ShaderCode::Wgsl(text) => ExportCode::Wgsl(NcBytes::from_vec(text.into_bytes())),
-            ShaderCode::GlslEs300(text) => ExportCode::GlslEs300(NcBytes::from_vec(text.into_bytes())),
+        let header = ShaderHeader {
+            stage: shader.stage,
+            target: shader.code.target(),
+        };
+        let bytes = match shader.code {
+            ShaderCode::Wgsl(text) | ShaderCode::GlslEs300(text) => text.into_bytes(),
             ShaderCode::SpirV(words) => {
                 let mut bytes = Vec::new();
                 bytes.try_reserve_exact(words.len() * 4).map_err(|_| NC_E_OUT_OF_MEMORY)?;
                 for word in words {
                     bytes.extend_from_slice(&word.to_le_bytes());
                 }
-                ExportCode::SpirV(NcBytes::from_vec(bytes))
+                bytes
             }
         };
         Ok(Self {
-            info,
+            header,
             entry: NcString::from_string(shader.entry),
-            code,
+            code: NcBytes::from_vec(bytes),
             inputs,
             outputs,
             uniforms,
@@ -247,17 +215,14 @@ impl IShaderCompilation for Report {
             Outcome::Rejected { diagnostic, .. } => diagnostic.clone(),
         })
     }
-    fn info(&self) -> ComResult<ShaderInfo, NcStatus> {
-        ComResult::from_fn(|| Ok(self.exports()?.info))
+    fn header(&self) -> ComResult<ShaderHeader, NcStatus> {
+        ComResult::from_fn(|| Ok(self.exports()?.header))
     }
     fn entry_point(&self) -> ComResult<ComArc<INcStringAbi>, NcStatus> {
         ComResult::from_fn(|| Ok(self.exports()?.entry.clone()))
     }
-    fn target(&self) -> ComResult<ShaderTarget, NcStatus> {
-        ComResult::from_fn(|| Ok(self.exports()?.code.target()))
-    }
     fn code(&self) -> ComResult<ComArc<INcBytesAbi>, NcStatus> {
-        ComResult::from_fn(|| Ok(self.exports()?.code.bytes().clone()))
+        ComResult::from_fn(|| Ok(self.exports()?.code.clone()))
     }
     fn inputs(&self) -> ComResult<ComArc<IShaderLocationsAbi>, NcStatus> {
         ComResult::from_fn(|| Ok(self.exports()?.inputs.clone()))

@@ -127,12 +127,18 @@ enum Fault {
     MissingCode,
     /// Structural binary rejection, with initialized backing.
     Binary,
-    /// Wrong selected stage in optional metadata.
+    /// Wrong stage in the initial header.
     Stage,
-    /// Independent target getter disagrees with the device's immutable format.
+    /// The initial header disagrees with the device's immutable format.
     Target,
-    /// Optional code count disagrees with the selected export.
-    CodeCount,
+    /// A header getter failure preserves its status.
+    HeaderError,
+    /// Unknown target tag in otherwise valid header storage.
+    HeaderTag,
+    /// The second header changes the admitted stage.
+    ChangedStage,
+    /// The second header changes the admitted target.
+    ChangedTarget,
     /// Closure during a getter.
     CloseGetter,
     /// Closure during final report Release.
@@ -145,8 +151,8 @@ enum Fault {
     ChangingLength,
     /// A returned copy error preserves rollback.
     CopyError,
-    /// Optional summary disagrees with independently queried collection.
-    Count,
+    /// Second traversal adds a valid location to the initially empty inputs.
+    ChangedInputs,
     /// Foreign collection exceeds the fixed reflection bound.
     LocationCount,
     /// Unknown scalar family crosses valid raw storage.
@@ -206,7 +212,12 @@ impl ShaderCompiler for CompilerProxy {
         ComResult::from_fn(|| {
             self.probe.call();
             let inner = self.inner.compile_result(request, source, entry).into_result()?;
-            ComArc::try_new(ReportProxy { inner, probe: self.probe.clone() })
+            ComArc::try_new(ReportProxy {
+                inner,
+                probe: self.probe.clone(),
+                header_seen: Cell::new(false),
+                inputs_seen: Cell::new(false),
+            })
         })
     }
 }
@@ -217,6 +228,10 @@ struct ReportProxy {
     inner: ComArc<IShaderCompilationAbi>,
     /// Weak reentry target and chosen intervention.
     probe: Rc<Probe>,
+    /// The shared COM getter must distinguish admission from the post-copy check.
+    header_seen: Cell<bool>,
+    /// The shared collection getter tracks its own traversal independently.
+    inputs_seen: Cell<bool>,
 }
 impl Drop for ReportProxy {
     fn drop(&mut self) {
@@ -241,31 +256,25 @@ impl IShaderCompilation for ReportProxy {
             _ => self.inner.diagnostic(),
         }
     }
-    fn info(&self) -> ComResult<ShaderInfo, NcStatus> {
+    fn header(&self) -> ComResult<ShaderHeader, NcStatus> {
         ComResult::from_fn(|| {
             self.probe.call();
-            let mut v = self.inner.info().into_result()?;
-            if matches!(self.probe.fault, Fault::CodeCount) {
-                v.code_byte_count += 4;
+            let mut header = self.inner.header().into_result()?;
+            let repeat = self.header_seen.replace(true);
+            match self.probe.fault {
+                Fault::Stage => header.stage = GpuShaderStage::Fragment,
+                Fault::Target => header.target = ShaderTarget::Wgsl,
+                Fault::HeaderError => return Err(RENDER_E_BUSY),
+                Fault::HeaderTag => header.target = ShaderTarget::from_raw(255),
+                Fault::ChangedStage if repeat => header.stage = GpuShaderStage::Fragment,
+                Fault::ChangedTarget if repeat => header.target = ShaderTarget::Wgsl,
+                _ => {}
             }
-            if matches!(self.probe.fault, Fault::Stage) {
-                v.stage = GpuShaderStage::Fragment;
-            }
-            if matches!(self.probe.fault, Fault::Count) {
-                v.input_count += 1;
-            }
-            Ok(v)
+            Ok(header)
         })
     }
     fn entry_point(&self) -> ComResult<ComArc<INcStringAbi>, NcStatus> {
         self.inner.entry_point()
-    }
-    fn target(&self) -> ComResult<ShaderTarget, NcStatus> {
-        if matches!(self.probe.fault, Fault::Target) {
-            ComResult::Ok(ShaderTarget::Wgsl)
-        } else {
-            self.inner.target()
-        }
     }
     fn code(&self) -> ComResult<ComArc<INcBytesAbi>, NcStatus> {
         ComResult::from_fn(|| {
@@ -298,7 +307,8 @@ impl IShaderCompilation for ReportProxy {
         if matches!(
             self.probe.fault,
             Fault::LocationCount | Fault::LocationEnum | Fault::DuplicateLocation | Fault::LocationDirection
-        ) {
+        ) || (matches!(self.probe.fault, Fault::ChangedInputs) && self.inputs_seen.replace(true))
+        {
             return ComArc::try_new(LocationsProbe { fault: self.probe.fault }).into();
         }
         self.inner.inputs()
@@ -314,7 +324,7 @@ impl IShaderCompilation for ReportProxy {
     }
 }
 /// Publishes the fixture's weak domain only after construction has finished.
-fn fixture(fault: Fault, limit: u64) -> (GpuDevice, ComBox<IRenderResourceGroupAbi>, ComArc<IRenderResourcesAbi>, Rc<Probe>) {
+fn fixture(target: ShaderTarget, fault: Fault, limit: u64) -> (GpuDevice, ComBox<IRenderResourceGroupAbi>, ComArc<IRenderResourcesAbi>, Rc<Probe>) {
     let probe = Rc::new(Probe {
         domain: RefCell::new(Weak::new()),
         fault,
@@ -322,9 +332,9 @@ fn fixture(fault: Fault, limit: u64) -> (GpuDevice, ComBox<IRenderResourceGroupA
         calls: Cell::new(0),
         release_bytes: Cell::new(0),
     });
-    let inner = ComArc::new(neocogi_platform::render::compiler::CompilerObject::new(neocogi_platform::render::shader::ShaderTarget::SpirV).unwrap());
+    let inner = ComArc::new(crate::render::compiler::CompilerObject::new(target).unwrap());
     let root = ComArc::new(CompilerProxy { inner, probe: probe.clone() });
-    let device = new_device(root);
+    let device = crate::gpu::testing::device_with_target(root, target);
     let domain = device
         .create_group(
             RenderGroupLimits { live_bytes: limit, ..Default::default() },
@@ -345,20 +355,23 @@ fn transfer_failures_reentry_and_release_close_are_atomic() {
         (Fault::Binary, NC_E_INVALID_ARG),
         (Fault::Stage, NC_E_INVALID_ARG),
         (Fault::Target, NC_E_INVALID_ARG),
-        (Fault::CodeCount, NC_E_INVALID_ARG),
+        (Fault::HeaderError, RENDER_E_BUSY),
+        (Fault::HeaderTag, neocogi_com_sdk::NC_E_INVALID_TAG),
+        (Fault::ChangedStage, NC_E_INVALID_ARG),
+        (Fault::ChangedTarget, NC_E_INVALID_ARG),
         (Fault::CloseGetter, NC_E_DROPPED),
         (Fault::CloseRelease, NC_E_DROPPED),
         (Fault::CloseExport, NC_E_DROPPED),
         (Fault::HugeLength, NC_E_OUT_OF_RANGE),
         (Fault::ChangingLength, NC_E_INVALID_ARG),
         (Fault::CopyError, NC_E_INVALID_ARG),
-        (Fault::Count, NC_E_INVALID_ARG),
+        (Fault::ChangedInputs, NC_E_INVALID_ARG),
         (Fault::LocationCount, NC_E_OUT_OF_RANGE),
         (Fault::LocationEnum, neocogi_com_sdk::NC_E_INVALID_TAG),
         (Fault::DuplicateLocation, NC_E_INVALID_ARG),
         (Fault::LocationDirection, NC_E_INVALID_ARG),
     ] {
-        let (device, _domain, factory, probe) = fixture(fault, 8 * 1024 * 1024);
+        let (device, _domain, factory, probe) = fixture(ShaderTarget::SpirV, fault, 8 * 1024 * 1024);
         let source = crate::gpu::source::Bytes::source(SOURCE.as_bytes().to_vec());
         assert_eq!(
             factory
@@ -377,32 +390,41 @@ fn transfer_failures_reentry_and_release_close_are_atomic() {
 /// remains charged until Release and no shader is partially registered.
 #[test]
 fn receiving_copy_headroom_and_final_retention_are_exact() {
-    let (device, domain, factory, probe) = fixture(Fault::None, 8 * 1024 * 1024);
-    let source = crate::gpu::source::Bytes::source(SOURCE.as_bytes().to_vec());
-    let shader = factory
-        .create_shader(GpuShaderStage::Vertex, source.as_com_ref(), NcCopyFromBufferOffset::new(0, b"vs"))
-        .unwrap();
-    let p = device.live_bytes(factory.as_com_ref()).unwrap();
-    assert_eq!(probe.release_bytes.get(), p * 2);
-    drop(shader);
-    assert_eq!(device.live_bytes(factory.as_com_ref()).unwrap(), 0);
-    drop(domain);
-    let (device, _domain, factory, probe) = fixture(Fault::None, p * 2 - 1);
-    assert_eq!(
-        factory
-            .create_shader(GpuShaderStage::Vertex, source.as_com_ref(), NcCopyFromBufferOffset::new(0, b"vs"))
-            .map_err(|error| error.status)
-            .err(),
-        Some(NC_E_OUT_OF_RANGE)
+    let large = format!(
+        "(module (vertex vs () (returns vec4 (builtin position)) (var n i32 7) {}(return (vec4 (f32 n)))))",
+        "(set n (% n 3)) ".repeat(3000)
     );
-    assert_eq!(probe.release_bytes.get(), p);
-    assert_eq!(device.live_bytes(factory.as_com_ref()).unwrap(), 0);
-    assert!(device.inner.shaders.borrow().is_empty());
+    for (target, input) in [(ShaderTarget::SpirV, SOURCE), (ShaderTarget::Wgsl, large.as_str())] {
+        let (device, domain, factory, probe) = fixture(target, Fault::None, 8 * 1024 * 1024);
+        let source = crate::gpu::source::Bytes::source(input.as_bytes().to_vec());
+        let shader = factory
+            .create_shader(GpuShaderStage::Vertex, source.as_com_ref(), NcCopyFromBufferOffset::new(0, b"vs"))
+            .unwrap();
+        let p = device.live_bytes(factory.as_com_ref()).unwrap();
+        if target == ShaderTarget::Wgsl {
+            assert!(p > 1024 * 1024);
+        }
+        assert_eq!(probe.release_bytes.get(), p * 2);
+        drop(shader);
+        assert_eq!(device.live_bytes(factory.as_com_ref()).unwrap(), 0);
+        drop(domain);
+        let (device, _domain, factory, probe) = fixture(target, Fault::None, p * 2 - 1);
+        assert_eq!(
+            factory
+                .create_shader(GpuShaderStage::Vertex, source.as_com_ref(), NcCopyFromBufferOffset::new(0, b"vs"))
+                .map_err(|error| error.status)
+                .err(),
+            Some(NC_E_OUT_OF_RANGE)
+        );
+        assert_eq!(probe.release_bytes.get(), p);
+        assert_eq!(device.live_bytes(factory.as_com_ref()).unwrap(), 0);
+        assert!(device.inner.shaders.borrow().is_empty());
+    }
 }
 /// Failure text remains owned after success, another failure, and final device destruction.
 #[test]
 fn shader_errors_outlive_success_and_device_destruction() {
-    let (device, domain, factory, _probe) = fixture(Fault::None, 8 * 1024 * 1024);
+    let (device, domain, factory, _probe) = fixture(ShaderTarget::SpirV, Fault::None, 8 * 1024 * 1024);
     let bad = crate::gpu::source::Bytes::source(b"invalid S-expression".to_vec());
     let error = factory
         .create_shader(GpuShaderStage::Vertex, bad.as_com_ref(), NcCopyFromBufferOffset::new(0, b"vs"))
@@ -427,7 +449,7 @@ fn shader_errors_outlive_success_and_device_destruction() {
 #[test]
 fn failed_diagnostic_exports_preserve_compilation_status() {
     for fault in [Fault::Diagnostic, Fault::LongDiagnostic] {
-        let (_device, _domain, factory, _probe) = fixture(fault, 8 * 1024 * 1024);
+        let (_device, _domain, factory, _probe) = fixture(ShaderTarget::SpirV, fault, 8 * 1024 * 1024);
         let bad = crate::gpu::source::Bytes::source(b"invalid S-expression".to_vec());
         let error = factory
             .create_shader(GpuShaderStage::Vertex, bad.as_com_ref(), NcCopyFromBufferOffset::new(0, b"vs"))

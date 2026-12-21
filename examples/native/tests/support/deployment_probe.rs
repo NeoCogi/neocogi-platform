@@ -34,7 +34,9 @@ fn main() {
                     neocogi_com_sdk::NcCopyFromBufferOffset::new(0, b"vs"),
                 )
                 .unwrap();
-            assert_eq!(report.target().into_result().unwrap(), target);
+            let header = report.header().into_result().unwrap();
+            assert_eq!(header.stage, GpuShaderStage::Vertex);
+            assert_eq!(header.target, target);
             supported += 1;
         }
         assert!(supported >= 1);

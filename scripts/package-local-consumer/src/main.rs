@@ -1,5 +1,5 @@
 //! Exercised on each qualified toolchain against the archived v4 provider.
-use neocogi_com_sdk::{ComInterface, ComArc};
+use neocogi_com_sdk::{ComInterface, ComArc, ComBytesExt, ComStringExt, NcCopyFromBufferOffset, NC_OK};
 
 extern crate self as local_projection;
 
@@ -34,7 +34,7 @@ mod second {
 }
 
 /// Loads only the trusted library supplied by the archive qualifier, then
-/// acquires the generated root and decodes data through its local audio ABI.
+/// exercises audio and shader compilation through the locally generated projection.
 fn main() {
     assert!(option_env!("IDL_SAMPLE_A_B").is_none());
     assert_eq!(first::MODULE_NAME, "sample.a_b");
@@ -59,4 +59,30 @@ fn main() {
         .unwrap();
     assert!(supported.as_slice().contains(&sound::PcmType::FixedPoint(32, 16)));
     assert!(supported.as_slice().contains(&sound::PcmType::UnsignedInteger(8)));
+    drop(audio);
+
+    let factory = platform.query::<graphics::ShaderCompilerFactoryAbi>().unwrap();
+    let compiler = factory.create(graphics::ShaderTarget::GlslEs300).into_result().unwrap();
+    let source = b"(module (vertex vs () (returns vec4 (builtin position)) (return (vec4 0.25 0.5 0.75 1.0))))";
+    let report = compiler
+        .compile_result(
+            graphics::ShaderCompileRequest {
+                stage: graphics::GpuShaderStage::Vertex,
+                max_output_bytes: 4 * 1024 * 1024,
+            },
+            NcCopyFromBufferOffset::new(0, source),
+            NcCopyFromBufferOffset::new(0, b"vs"),
+        )
+        .into_result()
+        .unwrap();
+    assert_eq!(report.status().into_result().unwrap(), NC_OK.code());
+    let header: graphics::ShaderHeader = report.header().into_result().unwrap();
+    assert_eq!(header.stage, graphics::GpuShaderStage::Vertex);
+    assert_eq!(header.target, graphics::ShaderTarget::GlslEs300);
+    let entry = report.entry_point().into_result().unwrap();
+    let code = report.code().into_result().unwrap();
+    drop((report, compiler, factory, platform));
+    assert_eq!(entry.to_string().unwrap(), "vs");
+    let text = String::from_utf8(code.to_vec().unwrap()).unwrap();
+    assert!(text.starts_with("#version 300 es") && text.contains("0.25"));
 }

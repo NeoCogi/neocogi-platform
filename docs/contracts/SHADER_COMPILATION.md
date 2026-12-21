@@ -37,14 +37,19 @@ WGSL source input has been removed. Requests cannot change a compiler's target.
 its original status and diagnostic. The Rust `compile` facade reads that same
 report and returns an owned `RenderError` on rejection.
 
-Each successful report owns one `INcBytes` code export, its entry name, typed
-input/output/uniform/texture collections, and an empty diagnostic. Code, collection
-items, and GL native names independently outlive the report and factory. An item
-retains no unrelated code. `info()` summarizes the same exports and is optional;
-`target()` independently authenticates the actual encoding. Rejection exposes no
-partial artifacts. Invalid source/configuration, unavailable targets, exhausted
-quotas, and fallible output reservations retain distinct statuses. Outer COM
-transport or report-allocation errors remain outer failures.
+Every successful report supplies a required `ShaderHeader` through `header()`.
+It carries the selected stage, even for a vertex with no user locations, and the
+target derived from the compiler's typed code. The report owns one `INcBytes`
+code export, its entry name, typed input/output/uniform/texture collections and
+an empty diagnostic. Code, entry, collections, items and GL native names can each
+outlive the report and factory. An item retains no unrelated code. Query each
+export for its own length or count. The report has no counts-only shortcut.
+Individual reflection items retain their typed `info()` getters.
+
+Rejection returns the original compiler status from the header and all artifact
+getters. Invalid source/configuration, unavailable targets, exhausted quotas and
+fallible output reservations retain distinct statuses. Outer COM transport or
+report-allocation errors remain outer failures.
 
 The reported entry name identifies the selected source declaration. A WGSL
 module emits one independently named entry for its stage, so WGPU selects the
@@ -413,12 +418,18 @@ The device operation gate encloses the complete transaction. Input bytes are
 charged before counted-source callbacks. A provider reservation C is admitted
 from actual remaining bytes before compile and passed as the compiler cap. Input
 allocations are released before their receipt after compile returns. The importer
-checks exported lengths/stage/entry, typed qualifiers, unique locations/slots,
-collection bounds and summary agreement, then shrinks C to actual code payload P.
+checks the report status and compares both header fields with the request and
+device before requesting code. It bounds the checked sum of the entry and code
+export lengths against both caps before narrowing it. It validates the collection
+bounds, stages, directions, qualifiers, unique locations and slots, and GL names,
+then shrinks C to actual code payload P.
 
 Receiving P is charged before code copying. If that admission fails, all foreign
 owners release before provider P is refunded; no resource is published. On success,
-the importer copies plain immutable data and rechecks lengths/metadata. It drops
+the importer checks the entry bytes against the requested name and decodes
+according to the admitted header. Text must be valid UTF-8. SPIR-V must contain
+at least five complete little-endian words and have the correct magic. The
+importer compares the header, reflection and retained lengths again. It drops
 all report/export owners outside registry borrows while provider P and the busy
 gate remain live, refunds provider P, then checks domain openness after the last
 foreign Release. Only then does it publish one complete shader retaining receiving
@@ -431,7 +442,8 @@ with no foreign compiler calls during drawing or destruction.
 Vulkan consumes aligned guarded SPIR-V and the selected source entry. WGPU selects
 the sole generated entry for the requested stage from emitted WGSL through its
 checked native module and pipeline path. Glow and WebGL consume ES300 with `main`
-and reflected native names. Native linking and resource
+and reflected native names. UTF-8 alone cannot prove that text is a valid
+program in the declared language. Native shader creation, linking and resource
 allocation remain fallible. An export failure never falls back to the input.
 
 Shader creation returns the exclusive shader or an owned `RenderError`. The

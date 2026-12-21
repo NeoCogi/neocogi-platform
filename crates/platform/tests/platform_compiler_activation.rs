@@ -46,7 +46,9 @@ fn platform_plugin_exposes_its_builtin_shader_factory() {
             neocogi_com_sdk::NcCopyFromBufferOffset::new(0, b"vs"),
         )
         .unwrap();
-    assert_eq!(result.target().into_result().unwrap(), target);
+    let header = result.header().into_result().unwrap();
+    assert_eq!(header.stage, neocogi_platform::render::abi::GpuShaderStage::Vertex);
+    assert_eq!(header.target, target);
     drop((first, second));
     assert!(
         runtime

@@ -244,7 +244,8 @@ program variant owns window/image coordinate, winding, depth and differential-ax
 S-expressions are the canonical source. The shader COM plugin validates and returns
 its configured format with typed portable reflection; requests contain no target:
 WGSL for WGPU, GLSL ES300 for GL/WebGL, or guarded SPIR-V for Vulkan.
-The renderer imports only that artifact, rejecting target disagreement. See
+The renderer checks the required report header against the expected stage and
+backend target before requesting that artifact. See
 [shader compilation](SHADER_COMPILATION.md) for the complete boundary. No public native binary bypasses the
 profile. Vertex and fragment stages support read-only uniform blocks and paired
 non-comparison sampled 2D float textures/samplers. Storage, atomics, compute,

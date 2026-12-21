@@ -57,11 +57,13 @@ fn compiled_formats_match_renderer_backends() {
         }
         let report = compile(target);
         assert_eq!(report.status().into_result().unwrap(), NC_OK.code());
-        let info = report.info().into_result().unwrap();
-        assert_eq!(report.target().into_result().unwrap(), target);
-        assert_eq!(info.target, target);
-        let prepared = PreparedShader::new(report.clone(), GpuShaderStage::Vertex, target, b"vs", 4194304).unwrap();
-        assert_eq!(prepared.byte_len() as u64, info.entry_point_byte_count + info.code_byte_count);
+        let header = report.header().into_result().unwrap();
+        assert_eq!(header.stage, GpuShaderStage::Vertex);
+        assert_eq!(header.target, target);
+        let entry_len = report.entry_point().into_result().unwrap().byte_len().unwrap();
+        let code_len = report.code().into_result().unwrap().len().unwrap();
+        let prepared = PreparedShader::new(report, GpuShaderStage::Vertex, target, b"vs", 4194304).unwrap();
+        assert_eq!(prepared.byte_len() as u64, entry_len + code_len);
         let snapshot = prepared.copy().unwrap();
         assert_eq!(snapshot.uniforms.len(), 1, "unused bindings are not selected reflection");
         assert_eq!(snapshot.uniforms[0].slot, 0);
@@ -108,12 +110,13 @@ fn repeated_requests_cannot_change_a_compilers_configured_output() {
                     .unwrap();
                 assert_eq!(report.status().into_result().unwrap(), status.code());
                 if status == NC_OK {
-                    assert_eq!(report.target().into_result().unwrap(), *target);
-                    assert_eq!(report.info().into_result().unwrap().target, *target);
+                    let header = report.header().into_result().unwrap();
+                    assert_eq!(header.stage, GpuShaderStage::Vertex);
+                    assert_eq!(header.target, *target);
                     let prepared = PreparedShader::new(report, GpuShaderStage::Vertex, *target, b"vs", cap as usize).unwrap();
                     assert_eq!(prepared.copy().unwrap().code.target(), *target);
                 } else {
-                    assert_eq!(report.target().into_result().unwrap_err(), status);
+                    assert_eq!(report.header().into_result().err(), Some(status));
                 }
             }
         }
@@ -135,11 +138,8 @@ impl IShaderCompilation for ReportProbe {
     fn diagnostic(&self) -> ComResult<ComArc<INcStringAbi>, NcStatus> {
         self.inner.diagnostic()
     }
-    fn info(&self) -> ComResult<ShaderInfo, NcStatus> {
-        self.inner.info()
-    }
-    fn target(&self) -> ComResult<ShaderTarget, NcStatus> {
-        self.inner.target()
+    fn header(&self) -> ComResult<ShaderHeader, NcStatus> {
+        self.inner.header()
     }
     fn entry_point(&self) -> ComResult<ComArc<INcStringAbi>, NcStatus> {
         self.inner.entry_point()
@@ -182,9 +182,30 @@ fn backend_code_is_acquired_and_getter_failures_propagate() {
     }
 }
 
-/// The backend authenticates the result tag before acquiring its shader payload.
+/// Reject empty exports and incomplete SPIR-V word sequences before receiving allocation.
 #[test]
-fn a_mismatched_target_rejects_before_the_code_getter_is_called() {
+fn actual_code_lengths_must_fit_the_selected_encoding() {
+    for target in [ShaderTarget::Wgsl, ShaderTarget::SpirV, ShaderTarget::GlslEs300] {
+        if !supported(target) {
+            continue;
+        }
+        let lengths: &[usize] = if target == ShaderTarget::SpirV { &[0, 16, 21] } else { &[0] };
+        for &len in lengths {
+            let report = ComArc::new(ReportProbe {
+                inner: compile(target),
+                code: Ok(NcBytes::from_vec(vec![0; len])),
+            });
+            assert!(matches!(
+                PreparedShader::new(report, GpuShaderStage::Vertex, target, b"vs", 4194304),
+                Err(NC_E_INVALID_ARG)
+            ));
+        }
+    }
+}
+
+/// The backend checks both header fields before acquiring the shader payload.
+#[test]
+fn a_mismatched_header_rejects_before_the_code_getter_is_called() {
     for target in [ShaderTarget::Wgsl, ShaderTarget::SpirV, ShaderTarget::GlslEs300] {
         if !supported(target) {
             continue;
@@ -200,6 +221,10 @@ fn a_mismatched_target_rejects_before_the_code_getter_is_called() {
         };
         assert!(matches!(
             PreparedShader::new(report.clone(), GpuShaderStage::Vertex, other, b"vs", 4194304),
+            Err(NC_E_INVALID_ARG)
+        ));
+        assert!(matches!(
+            PreparedShader::new(report.clone(), GpuShaderStage::Fragment, target, b"vs", 4194304),
             Err(NC_E_INVALID_ARG)
         ));
         assert!(matches!(
@@ -233,7 +258,7 @@ fn text_shader_bytes_require_utf8_without_losing_non_ascii_source() {
             inner,
             code: Ok(NcBytes::from_vec(malformed)),
         });
-        // Summary, length and reflection remain legitimate; only the wire encoding is invalid.
+        // The header, length and reflection remain legitimate. Only the wire encoding is invalid.
         let prepared = PreparedShader::new(report, GpuShaderStage::Vertex, target, b"vs", 4194304).unwrap();
         assert!(matches!(prepared.copy(), Err(NC_E_INVALID_ARG)));
     }
@@ -264,5 +289,43 @@ fn python_frontend_matches_its_explicit_cargo_feature() {
             );
         }
         assert_eq!(compile(target).status().into_result().unwrap(), NC_OK.code(), "S-expressions remain available");
+    }
+}
+
+/// Both text encodings share the same artifact ceiling. Use initialized exports
+/// so these boundaries are independent of compiler optimizations and spelling.
+#[test]
+fn text_artifact_limit_includes_the_entry() {
+    use neocogi_com_sdk::NC_E_OUT_OF_RANGE;
+    for target in [ShaderTarget::Wgsl, ShaderTarget::GlslEs300] {
+        if !supported(target) {
+            continue;
+        }
+        let stage = GpuShaderStage::Vertex;
+        let entry = b"vs";
+        let cap = shader::MAX_SHADER_ARTIFACT_BYTES;
+        let report = |payload: usize| -> ComArc<IShaderCompilationAbi> {
+            ComArc::new(ReportProbe {
+                inner: compile(target),
+                code: Ok(NcBytes::from_vec(vec![b' '; payload - entry.len()])),
+            })
+        };
+        for payload in [
+            shader::MAX_SHADER_SOURCE_BYTES + entry.len(),
+            shader::MAX_SHADER_SOURCE_BYTES + entry.len() + 1,
+            cap,
+        ] {
+            let export = report(payload);
+            assert!(matches!(
+                PreparedShader::new(export.clone(), stage, target, entry, payload - 1),
+                Err(NC_E_OUT_OF_RANGE)
+            ));
+            let prepared = PreparedShader::new(export, stage, target, entry, payload).unwrap();
+            assert_eq!(prepared.copy().unwrap().byte_len(), payload);
+        }
+        assert!(matches!(
+            PreparedShader::new(report(cap + 1), stage, target, entry, cap + 1),
+            Err(NC_E_OUT_OF_RANGE)
+        ));
     }
 }

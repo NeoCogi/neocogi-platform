@@ -5,6 +5,10 @@ rebuild hosts and providers together for ABI v4. Native plugins export
 `nc_get_plugin_descriptor`. Registration and loading return a plugin handle
 whose `acquire_root` method selects a typed root.
 
+Shader compilation reports now require `header()` for stage and target. The
+report signature changed while COM ABI v4 stayed in place. Rebuild providers
+and consumers together, including any locally generated bindings.
+
 Generated methods return `ComResult`. Use `.into_result()?` to propagate a
 transport error from Rust. Shared owners use `ComArc`, exclusive owners use
 `ComBox`, and borrowed results expire with the receiver borrow. In particular,
@@ -348,9 +352,9 @@ version 1 during alpha, so rebuild generated wrappers and providers together.
   are in [native staging](../contracts/NATIVE_LAYOUT.md) and the
   [native examples](../../examples/native/README.md).
 - Remove `ShaderCompileRequest.target`: output is fixed at compiler construction.
-  Replace the three code getters with `code() -> INcBytes`, and the three format
-  lengths with `ShaderInfo.target` and `code_byte_count`. Results retain `target()`
-  for backend validation. Rust snapshots use one `ShaderCode` enum;
+  Use `header()` for stage and target and `code() -> INcBytes` for the sole
+  selected artifact. Read sizes and counts directly from each export.
+  Rust snapshots use one `ShaderCode` enum;
   `PreparedShader::new` takes the expected target before entry bytes. Replace
   `GpuDevice::new(core, compiler)` with fallible `GpuDevice::new(core)`. Standalone
   CPU compilation uses `shader-compiler` plus selected output features; backends

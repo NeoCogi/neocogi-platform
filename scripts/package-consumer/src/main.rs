@@ -118,7 +118,9 @@ fn dynamic_platform_contract(runtime: RuntimeHandle, path: std::path::PathBuf) {
         .into_result()
         .unwrap();
     assert_eq!(report.status().into_result().unwrap(), NC_OK.code());
-    assert_eq!(report.target().into_result().unwrap(), gpu_contracts::ShaderTarget::GlslEs300);
+    let header = report.header().into_result().unwrap();
+    assert_eq!(header.stage, gpu_contracts::GpuShaderStage::Vertex);
+    assert_eq!(header.target, gpu_contracts::ShaderTarget::GlslEs300);
     let code = report.code().into_result().unwrap();
     drop(report);
     let error = compiler
@@ -126,6 +128,7 @@ fn dynamic_platform_contract(runtime: RuntimeHandle, path: std::path::PathBuf) {
         .into_result()
         .unwrap();
     assert_eq!(error.status().into_result().unwrap(), neocogi_com_sdk::NC_E_INVALID_ARG.code());
+    assert_eq!(error.header().into_result().err(), Some(neocogi_com_sdk::NC_E_INVALID_ARG));
     let diagnostic = error.diagnostic().into_result().unwrap();
     drop((error, compiler));
     let emitted = code.to_vec().unwrap();
@@ -167,8 +170,9 @@ fn main() {
         .into_result()
         .unwrap();
     assert_eq!(report.status().into_result().unwrap(), NC_OK.code());
-    assert_eq!(report.target().into_result().unwrap(), gpu_contracts::ShaderTarget::GlslEs300);
-    assert_eq!(report.info().into_result().unwrap().target, gpu_contracts::ShaderTarget::GlslEs300);
+    let header = report.header().into_result().unwrap();
+    assert_eq!(header.stage, gpu_contracts::GpuShaderStage::Vertex);
+    assert_eq!(header.target, gpu_contracts::ShaderTarget::GlslEs300);
     // A consumer generated from the merged renderer schema interoperates with
     // ordinary SDK readers by typed QI, including backend format validation.
     use neocogi_platform::render::{

@@ -60,24 +60,13 @@ struct ShaderCompileRequest {
     max_output_bytes: u64,
 }
 
-/// Optional immutable summary derived from the exported objects.
-struct ShaderInfo {
-    /// Selected graphics stage.
+/// Required identity of the selected artifact on a successful report.
+/// Lengths and counts come from the independently owned exports.
+struct ShaderHeader {
+    /// Selected graphics stage, including when there are no user locations.
     stage: GpuShaderStage,
-    /// Number of independently accessible input items.
-    input_count: u32,
-    /// Number of independently accessible output items.
-    output_count: u32,
-    /// Number of independently accessible uniform items.
-    uniform_count: u32,
-    /// Number of independently accessible sampled_texture items.
-    sampled_texture_count: u32,
-    /// Exact entry point byte count.
-    entry_point_byte_count: u64,
-    /// Selected target; must agree with the independent target getter.
+    /// Encoding derived from the compiler's selected code representation.
     target: ShaderTarget,
-    /// Exact selected code byte count, including SPIR-V's four bytes per word.
-    code_byte_count: u64,
 }
 
 /// One portable scalar/vector location.
@@ -134,16 +123,14 @@ interface IShaderCompilation {
     fn status(&self) -> ComResult<i32, Status>;
     /// Owned diagnostic capped at 4096 UTF-8 bytes.
     fn diagnostic(&self) -> ComResult<ComArc<INcString>, Status>;
-    /// Optional counts; not required to use exports.
-    fn info(&self) -> ComResult<ShaderInfo, Status>;
-    /// Selected target, independently accessible without the summary.
-    fn target(&self) -> ComResult<ShaderTarget, Status>;
+    /// Required stage and encoding on success. Returns the compiler status on rejection.
+    fn header(&self) -> ComResult<ShaderHeader, Status>;
     /// Selected entry, owned independently.
     fn entry_point(&self) -> ComResult<ComArc<INcString>, Status>;
     /// The sole backend shader payload, owned independently of this report.
     /// Wgsl/GlslEs300 use UTF-8 without a terminator; SpirV uses little-endian u32 words.
-    /// The backend validates target() before decoding. GLSL uses standard main;
-    /// its vertex clip output is (x,-y,2z-w,w). No alternative format is exported.
+    /// Validate the header stage and target before fetching code. GLSL uses main.
+    /// Its vertex clip output is (x,-y,2z-w,w). No alternative format is exported.
     fn code(&self) -> ComResult<ComArc<INcBytes>, Status>;
     /// Owned input location collection.
     fn inputs(&self) -> ComResult<ComArc<IShaderLocations>, Status>;

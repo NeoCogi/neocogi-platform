@@ -9,165 +9,105 @@ use neocogi_com_sdk::{ComArc, INcStringAbi, INcBytesAbi, ComStringExt, ComBytesE
 pub struct PreparedShader {
     /// Retains the immutable report until all post-copy agreement checks finish.
     report: ComArc<IShaderCompilationAbi>,
-    /// Initial immutable summary, checked against object results.
-    info: ShaderInfo,
-    /// Selected entry export.
+    /// Stage and encoding checked against the requested artifact.
+    header: ShaderHeader,
+    /// Selected entry name.
     entry: ComArc<INcStringAbi>,
-    /// Only the target selected by the actual device is acquired.
-    code: CodeExport,
-    /// Copied bounded metadata, with no remaining foreign item owners.
-    inputs: Vec<IoLocation>,
-    /// Copied bounded output metadata.
-    outputs: Vec<IoLocation>,
-    /// Copied bounded block names and layouts.
-    uniforms: Vec<Uniform>,
-    /// Copied bounded combined sampler names.
-    textures: Vec<SampledTexture>,
-    /// Expected entry kept in fixed scratch; no uncharged receiving code allocation.
+    /// The sole admitted code export, in the encoding specified by the header.
+    code: ComArc<INcBytesAbi>,
+    /// Bounded reflection for comparison after copying, with no foreign item owners.
+    metadata: Reflection,
+    /// Expected entry in fixed scratch to avoid an uncharged receiving allocation.
     expected_entry: [u8; 128],
-    /// Initialized entry scratch prefix.
+    /// Verified entry length and initialized scratch prefix.
     expected_len: usize,
-    /// Exact checked code-payload bytes.
-    bytes: usize,
-}
-/// One typed foreign export retained through receiving allocation and final validation.
-enum CodeExport {
-    /// Validated WGSL for WGPU.
-    Wgsl(ComArc<INcBytesAbi>),
-    /// Guarded Vulkan words in the SDK's byte ABI.
-    SpirV(ComArc<INcBytesAbi>),
-    /// Guarded GLSL for GLES3/WebGL2.
-    GlslEs300(ComArc<INcBytesAbi>),
-}
-impl CodeExport {
-    /// The authenticated format determines decoding of this single byte export.
-    fn bytes(&self) -> &ComArc<INcBytesAbi> {
-        match self {
-            Self::Wgsl(bytes) | Self::SpirV(bytes) | Self::GlslEs300(bytes) => bytes,
-        }
-    }
-
-    /// Length is queried again after copying to detect a foreign provider mutation.
-    fn byte_len(&self) -> Result<u64, NcStatus> {
-        self.bytes().len()
-    }
-    /// Copies only the previously admitted representation into owned typed storage.
-    fn copy(&self, bytes: usize) -> Result<ShaderCode, NcStatus> {
-        match self {
-            Self::Wgsl(text) => Ok(ShaderCode::Wgsl(code_text(text, bytes)?)),
-            Self::SpirV(words) => Ok(ShaderCode::SpirV(spirv_words(words, bytes / 4)?)),
-            Self::GlslEs300(text) => Ok(ShaderCode::GlslEs300(code_text(text, bytes)?)),
-        }
-    }
+    /// Verified size of the code export in bytes.
+    code_len: usize,
 }
 impl PreparedShader {
-    /// Acquires and bounds each export. Summary is checked, never used as authority
-    /// in place of a collection/object. Failure releases all acquired foreign owners.
+    /// Admits the selected artifact using actual export lengths and item collections.
+    /// Failure releases all acquired foreign owners.
     pub fn new(report: ComArc<IShaderCompilationAbi>, stage: GpuShaderStage, target: ShaderTarget, entry: &[u8], cap: usize) -> Result<Self, NcStatus> {
-        if entry.is_empty() || entry.len() > 128 {
+        if !matches!(stage, GpuShaderStage::Vertex | GpuShaderStage::Fragment)
+            || !matches!(target, ShaderTarget::Wgsl | ShaderTarget::SpirV | ShaderTarget::GlslEs300)
+            || entry.is_empty()
+            || entry.len() > 128
+        {
             return Err(NC_E_INVALID_ARG);
         }
         let status = NcStatus::from_code(report.status().into_result()?);
         if status != neocogi_com_sdk::NC_OK {
             return Err(if status.is_err() { status } else { NC_E_INVALID_ARG });
         }
-        let info = report.info().into_result()?;
-        let entry_object = report.entry_point().into_result()?;
-        if report.target().into_result()? != target {
+        let header = report.header().into_result()?;
+        if header.stage != stage || header.target != target {
             return Err(NC_E_INVALID_ARG);
         }
-        let bytes = report.code().into_result()?;
-        let code = match target {
-            ShaderTarget::Wgsl => CodeExport::Wgsl(bytes),
-            ShaderTarget::SpirV => CodeExport::SpirV(bytes),
-            ShaderTarget::GlslEs300 => CodeExport::GlslEs300(bytes),
-            _ => return Err(NC_E_INVALID_ARG),
-        };
+        let entry_object = report.entry_point().into_result()?;
+        let code = report.code().into_result()?;
         let entry_len = entry_object.byte_len()?;
-        let code_len = code.byte_len()?;
-        let bytes = entry_len
+        let code_len = code.len()?;
+        entry_len
             .checked_add(code_len)
             .filter(|bytes| *bytes <= cap.min(MAX_SHADER_ARTIFACT_BYTES) as u64)
-            .ok_or(NC_E_OUT_OF_RANGE)? as usize;
-        if info.stage != stage
-            || info.target != target
-            || entry_len != entry.len() as u64
-            || code_len == 0
-            || (target == ShaderTarget::SpirV && (code_len < 20 || code_len % 4 != 0))
-            || info.entry_point_byte_count != entry_len
-            || info.code_byte_count != code_len
-        {
+            .ok_or(NC_E_OUT_OF_RANGE)?;
+        if entry_len != entry.len() as u64 || code_len == 0 || (target == ShaderTarget::SpirV && (code_len < 20 || code_len % 4 != 0)) {
             return Err(NC_E_INVALID_ARG);
         }
-        let (inputs, outputs, uniforms, textures) = reflection(&report, stage, target, code_len as usize)?;
-        if info.input_count != inputs.len() as u32
-            || info.output_count != outputs.len() as u32
-            || info.uniform_count != uniforms.len() as u32
-            || info.sampled_texture_count != textures.len() as u32
-        {
-            return Err(NC_E_INVALID_ARG);
-        }
+        let code_len = code_len as usize;
+        let metadata = reflection(&report, stage, target, code_len)?;
         let mut expected_entry = [0; 128];
         expected_entry[..entry.len()].copy_from_slice(entry);
         Ok(Self {
             report,
-            info,
+            header,
             entry: entry_object,
+            code,
+            metadata,
+            expected_entry,
+            expected_len: entry.len(),
+            code_len,
+        })
+    }
+    /// Receiving code allocations may start only after the caller reserves this charge.
+    /// The sum was checked against both caps before narrowing the lengths.
+    pub fn byte_len(&self) -> usize {
+        self.expected_len + self.code_len
+    }
+    /// Copies a complete plain snapshot. Foreign exports never enter native caches.
+    /// The caller must drop this reader before refunding its provider reservation.
+    pub fn copy(&self) -> Result<Shader, NcStatus> {
+        let entry = string(&self.entry, self.expected_len)?;
+        if entry.as_bytes() != &self.expected_entry[..self.expected_len] {
+            return Err(NC_E_INVALID_ARG);
+        }
+        let code = match self.header.target {
+            ShaderTarget::Wgsl => ShaderCode::Wgsl(code_text(&self.code, self.code_len)?),
+            ShaderTarget::GlslEs300 => ShaderCode::GlslEs300(code_text(&self.code, self.code_len)?),
+            ShaderTarget::SpirV => ShaderCode::SpirV(spirv_words(&self.code, self.code_len / 4)?),
+            _ => return Err(NC_E_INVALID_ARG),
+        };
+        let metadata = reflection(&self.report, self.header.stage, self.header.target, self.code_len)?;
+        let header = self.report.header().into_result()?;
+        if header.stage != self.header.stage
+            || header.target != self.header.target
+            || metadata != self.metadata
+            || self.entry.byte_len()? != self.expected_len as u64
+            || self.code.len()? != self.code_len as u64
+        {
+            return Err(NC_E_INVALID_ARG);
+        }
+        let (inputs, outputs, uniforms, textures) = metadata;
+        Ok(Shader {
+            stage: self.header.stage,
+            entry,
             code,
             inputs,
             outputs,
             uniforms,
             textures,
-            expected_entry,
-            expected_len: entry.len(),
-            bytes,
         })
     }
-    /// Receiving code allocations may start only after the caller reserves this charge.
-    pub fn byte_len(&self) -> usize {
-        self.bytes
-    }
-    /// Copies a complete plain snapshot. Foreign exports never enter native caches.
-    /// The caller must drop this reader before refunding its provider reservation.
-    pub fn copy(&self) -> Result<Shader, NcStatus> {
-        let entry = string(&self.entry, self.info.entry_point_byte_count as usize)?;
-        if entry.as_bytes() != &self.expected_entry[..self.expected_len] {
-            return Err(NC_E_INVALID_ARG);
-        }
-        let code = self.code.copy(self.info.code_byte_count as usize)?;
-        let metadata = reflection(&self.report, self.info.stage, self.info.target, self.info.code_byte_count as usize)?;
-        if !same_info(self.info, self.report.info().into_result()?)
-            || self.report.target().into_result()? != self.info.target
-            || metadata.0 != self.inputs
-            || metadata.1 != self.outputs
-            || metadata.2 != self.uniforms
-            || metadata.3 != self.textures
-            || self.entry.byte_len()? != self.info.entry_point_byte_count
-            || self.code.byte_len()? != self.info.code_byte_count
-        {
-            return Err(NC_E_INVALID_ARG);
-        }
-        Ok(Shader {
-            stage: self.info.stage,
-            entry,
-            code,
-            inputs: metadata.0,
-            outputs: metadata.1,
-            uniforms: metadata.2,
-            textures: metadata.3,
-        })
-    }
-}
-/// Generated record has no Eq contract; compare every wire field explicitly.
-fn same_info(a: ShaderInfo, b: ShaderInfo) -> bool {
-    a.stage == b.stage
-        && a.input_count == b.input_count
-        && a.output_count == b.output_count
-        && a.uniform_count == b.uniform_count
-        && a.sampled_texture_count == b.sampled_texture_count
-        && a.entry_point_byte_count == b.entry_point_byte_count
-        && a.target == b.target
-        && a.code_byte_count == b.code_byte_count
 }
 /// Reads exactly the previously admitted immutable UTF-8 length and detects length changes.
 fn string(value: &ComArc<INcStringAbi>, len: usize) -> Result<String, NcStatus> {
@@ -307,7 +247,7 @@ fn native_name(value: &ComArc<INcStringAbi>, limit: usize, total: &mut usize) ->
     }
     Ok(name)
 }
-/// Checks each location independently of aggregate report counts.
+/// Checks the bounded collection and each location against its stage and direction.
 fn locations(list: ComArc<IShaderLocationsAbi>, stage: GpuShaderStage, direction: ShaderDirection) -> Result<Vec<IoLocation>, NcStatus> {
     let count = list.len().into_result()?;
     if count > 16 {
