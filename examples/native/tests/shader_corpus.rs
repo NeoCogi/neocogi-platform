@@ -1,5 +1,8 @@
 //! Qualify the exact production shader inventory and the general aggregate workloads.
-use neocogi_platform_examples::{sdk, shaders};
+use neocogi_platform_examples::sdk;
+#[allow(dead_code)]
+#[path = "../../viewer/implementation/src/shaders.rs"]
+mod shaders;
 use sdk::render::{
     abi::GpuShaderStage,
     compiler::{Compiler, CompileError},
@@ -86,7 +89,7 @@ fn export(directory: &Path, name: &str, stage: &str, target: &str, code: &Shader
 #[test]
 fn all_shader_sources_validate_and_keep_bounded_private_storage() {
     let mut sources = vec![
-        ("triangle", shaders::TRIANGLE.to_owned()),
+        ("triangle", neocogi_platform_examples::shaders::TRIANGLE.to_owned()),
         ("mesh", shaders::mesh()),
         ("skybox", shaders::skybox()),
     ];

@@ -1,0 +1,16 @@
+[package]
+name = "neocogi-viewer-dylib"
+version.workspace = true
+publish = false
+edition.workspace = true
+license.workspace = true
+repository.workspace = true
+description = "Private native viewer plugin for the example scene viewer"
+
+[lib]
+name = "nc_viewer"
+crate-type = ["cdylib"]
+
+[dependencies]
+neocogi-viewer = { path = "../implementation" }
+neocogi-com.workspace = true

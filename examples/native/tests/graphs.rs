@@ -23,6 +23,7 @@ fn cargo_declares_native_providers_as_shared_libraries() {
     for (package, provider) in [
         ("neocogi-example-plugins", "nc-serialization"),
         ("neocogi-platform-examples", "neocogi-gltf-dylib"),
+        ("neocogi-platform-examples", "neocogi-viewer-dylib"),
     ] {
         let consumer = packages.iter().find(|p| p["name"] == package).unwrap();
         let artifact = consumer["dependencies"].as_array().unwrap().iter().find(|dep| dep["name"] == provider).unwrap();
@@ -30,7 +31,15 @@ fn cargo_declares_native_providers_as_shared_libraries() {
         assert_eq!(artifact["artifact"]["kinds"], serde_json::json!(["cdylib"]));
         assert_eq!(artifact["artifact"]["lib"], false, "no Rust link edge into the viewer");
     }
-    for name in ["neocogi-example-stage", "neocogi-scene-contracts", "neocogi-gltf", "neocogi-gltf-dylib"] {
+    for name in [
+        "neocogi-viewer",
+        "neocogi-viewer-contracts",
+        "neocogi-viewer-dylib",
+        "neocogi-example-stage",
+        "neocogi-scene-contracts",
+        "neocogi-gltf",
+        "neocogi-gltf-dylib",
+    ] {
         let package = packages.iter().find(|p| p["name"] == name).unwrap();
         assert_eq!(package["publish"], serde_json::json!([]), "{name} must remain private");
         assert!(Path::new(package["manifest_path"].as_str().unwrap()).starts_with(Path::new(metadata["workspace_root"].as_str().unwrap()).join("examples")));
@@ -64,7 +73,15 @@ fn example_plugins_use_the_viewers_min_size_profile() {
     let units = graph["units"].as_array().unwrap();
     let viewer = &units[graph["roots"][0].as_u64().unwrap() as usize];
     assert_eq!(viewer["profile"]["opt_level"], "z");
-    for name in ["nc_serialization", "neocogi_com_serialization", "nc_gltf", "neocogi_gltf", "gltf"] {
+    for name in [
+        "nc_serialization",
+        "neocogi_com_serialization",
+        "nc_gltf",
+        "neocogi_gltf",
+        "gltf",
+        "neocogi_viewer",
+        "nc_viewer",
+    ] {
         let mut matches = units.iter().filter(|unit| unit["target"]["name"] == name);
         let plugin = matches.next().expect("target plugin unit");
         assert!(matches.next().is_none(), "unexpected second {name} build");
@@ -88,6 +105,8 @@ fn platform_and_scene_providers_do_not_link_the_com_host_or_codecs() {
             "neocogi-platform-dylib",
             "-p",
             "neocogi-gltf-dylib",
+            "-p",
+            "neocogi-viewer-dylib",
             "--all-features",
             "--target",
             "all",
@@ -128,7 +147,7 @@ fn graph(features: &[&str], edges: &str) -> HashSet<String> {
     if edges == "normal" {
         // Cargo tree includes artifact edges. Exclude only verified cdylibs
         // so an independent Rust dependency on an implementation still fails.
-        command.args(["--prune", "neocogi-gltf-dylib"]);
+        command.args(["--prune", "neocogi-gltf-dylib", "--prune", "neocogi-viewer-dylib"]);
         if features.contains(&"dynamic") {
             command.args(["--prune", "nc-serialization"]);
         }
@@ -178,10 +197,12 @@ fn scene_loading_is_dynamic_even_with_a_static_platform() {
     for features in [&["dynamic"][..], &["static", "glow"][..]] {
         let linked = graph(features, "normal");
         assert!(linked.contains("neocogi-scene-contracts"));
-        for implementation in ["neocogi-gltf", "gltf", "gltf-json", "gltf-derive"] {
+        assert!(linked.contains("neocogi-viewer-contracts"));
+        for implementation in ["neocogi-viewer", "image", "neocogi-gltf", "gltf", "gltf-json", "gltf-derive"] {
             assert!(!linked.contains(implementation), "viewer links {implementation}");
         }
         let full = graph(features, "normal,build");
+        assert!(full.contains("neocogi-viewer-dylib"));
         assert!(full.contains("neocogi-gltf-dylib") && full.contains("gltf"));
     }
 }
@@ -236,5 +257,40 @@ fn invalid_assembly_and_backend_subsets_report_only_selection_diagnostics() {
             "{diagnostic}"
         );
         assert!(!diagnostic.contains("error["), "{mask:05b}: {diagnostic}");
+    }
+}
+
+/// Presentation consumes only the typed interfaces provided by the host.
+#[test]
+fn viewer_has_no_host_importer_or_graphics_backend() {
+    let output = Command::new(env!("CARGO"))
+        .current_dir(env!("CARGO_MANIFEST_DIR"))
+        .args([
+            "tree",
+            "--locked",
+            "--offline",
+            "-p",
+            "neocogi-viewer-dylib",
+            "--edges",
+            "normal,build",
+            "--prefix",
+            "none",
+            "--format",
+            "{p}",
+        ])
+        .output()
+        .unwrap();
+    assert!(output.status.success(), "{}", String::from_utf8_lossy(&output.stderr));
+    let tree = String::from_utf8(output.stdout).unwrap();
+    for package in [
+        "neocogi-com-host",
+        "neocogi-gltf",
+        "gltf",
+        "neocogi-platform",
+        "sdl2",
+        "wgpu",
+        "nc-serialization",
+    ] {
+        assert!(!tree.lines().any(|line| line.split_whitespace().next() == Some(package)), "{tree}");
     }
 }

@@ -81,7 +81,7 @@ does not relicense these assets.
 
 ## Scene ownership and rendering
 
-Three private example crates separate file handling from rendering. The
+Private example crates separate file handling from rendering. The
 [NCIDL scene contract](../../scene-contracts/schemas/neocogi/scene/scene.ncidl)
 defines the CPU data, interface lifetimes and typed output ranges. The
 [glTF implementation](../../gltf/implementation/) owns parsing, scene hierarchy,
@@ -89,9 +89,12 @@ material and image decoding, animation and skin palettes. Its [cdylib](../../glt
 exports the COM descriptor for `neocogi.examples.gltf`.
 
 `ISceneLoader` accepts a local UTF-8 path. Each load owns its diagnostic or a
-shared `IScene`. Meshes, materials and images borrow from that scene. The viewer's
-`scene.rs` copies their typed data in bounded chunks, validates references and
-releases the scene. Each exclusive `IScenePose` retains only the animation rig
+shared `IScene`. Meshes, materials and images borrow from that scene. The
+[viewer contract](../../viewer/contracts/schemas/neocogi/viewer/viewer.ncidl)
+accepts a borrowed scene. The [viewer plugin](../../viewer/implementation/)
+copies typed data in bounded chunks and validates references. The host drops
+its scene before running the prepared session with a borrowed Platform. A
+session accepts one run and retains its diagnostic on failure. Each exclusive `IScenePose` retains only the animation rig
 and mesh bindings. The viewer releases its CPU snapshot after GPU upload and
 samples the pose into reusable palette storage each frame. Camera controls,
 lighting, GPU layout and rendering stay in the viewer.

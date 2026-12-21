@@ -1,5 +1,20 @@
 //! Real COM pipeline, camera and optional native-pixel acceptance for the glTF applications.
 #![cfg(not(target_arch = "wasm32"))]
 #![allow(dead_code)]
-#[path = "../gltf/viewer.rs"]
-mod viewer;
+#[path = "../../viewer/implementation/src/camera.rs"]
+mod camera;
+#[path = "../../viewer/implementation/src/environment.rs"]
+mod environment;
+#[path = "../src/launch.rs"]
+mod launch;
+#[path = "../../viewer/implementation/src/material.rs"]
+mod material;
+#[path = "../../viewer/implementation/src/scene.rs"]
+mod scene;
+#[path = "../../viewer/implementation/src/shaders.rs"]
+mod shaders;
+#[path = "support/snapshot.rs"]
+mod snapshot;
+include!("../../viewer/implementation/src/presentation.rs");
+#[path = "support/viewer_tests.rs"]
+mod tests;

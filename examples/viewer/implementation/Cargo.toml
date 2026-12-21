@@ -1,0 +1,20 @@
+[package]
+name = "neocogi-viewer"
+version.workspace = true
+publish = false
+edition.workspace = true
+license.workspace = true
+repository.workspace = true
+description = "Format-independent interactive scene presentation"
+
+[dependencies]
+neocogi-com-sdk = { workspace = true, features = ["std", "macros", "runtime"] }
+neocogi-platform-contracts.workspace = true
+neocogi-scene-contracts.workspace = true
+neocogi-viewer-contracts.workspace = true
+rs-math3d.workspace = true
+image = { version = "0.25.10", default-features = false, features = ["hdr"] }
+sha2 = "0.10"
+
+[dev-dependencies]
+tempfile.workspace = true

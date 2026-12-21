@@ -1,0 +1,40 @@
+extern neocogi.platform;
+use neocogi.platform::{Platform};
+extern neocogi.scene;
+use neocogi.scene::{IScene};
+
+/// Animation time source for a viewer session.
+enum Playback {
+    /// Measure elapsed seconds, with interactive pause and resume.
+    Live,
+    /// Sample at these finite nonnegative seconds on every frame.
+    Fixed(f32),
+}
+
+/// Display choices supplied by the application.
+struct ViewerOptions {
+    /// Zero runs interactively. A positive value counts completed frames.
+    frames: u64,
+    /// Positive finite linear exposure factor.
+    exposure: f32,
+    /// Initial background visibility, independent of material lighting.
+    skybox: bool,
+    /// Live playback or a fixed time.
+    playback: Playback,
+}
+
+/// One prepared scene, consumed by a single presentation attempt.
+interface IViewerSession {
+    /// Borrow the selected Platform for the blocking window loop. Title and
+    /// local HDR path are nonempty UTF-8 at offset zero. Return completed frames.
+    fn run(&mut self, platform: &Platform, title: &[u8], environment: &[u8], options: ViewerOptions) -> ComResult<u64, Status>;
+    /// Read the owned reason after a failed presentation, otherwise empty.
+    fn diagnostic(&self) -> ComResult<ComArc<INcString>, Status>;
+}
+
+/// Format-independent scene presentation. The host chooses both providers.
+interface IViewer {
+    /// Snapshot CPU upload data and retain the animation before returning.
+    /// The caller may release its scene before the window opens.
+    fn prepare(&self, scene: &IScene) -> ComResult<ComBox<IViewerSession>, Status>;
+}

@@ -1,26 +1,15 @@
-//! Native viewer using the example scene contract and public Platform graphics interfaces.
-//! The application owns its resource group and every GPU resource until the loop ends.
-
-#[path = "camera.rs"]
-mod camera;
-#[path = "environment.rs"]
-mod environment;
-#[path = "material.rs"]
-mod material;
-#[path = "scene.rs"]
-mod scene;
-
+// The same rendering loop drives the plugin and the native graphics fixtures.
+use neocogi_viewer_contracts::abi::{Playback, ViewerOptions};
 use camera::{Camera, FrameCamera};
 use environment::Environment;
 use material::{MaterialAtlas, Tile};
 use neocogi_com_sdk::{ComResult, ComBox, ComArc, NcCopyFromBufferOffset, NcStatus, com_object};
-use neocogi_platform_examples::sdk::render::{abi::*, platform::*};
-use neocogi_platform_examples::sdk::render::source::{Bytes, PipelineDesc};
-use neocogi_platform_examples::sdk::render::buffer::{TypedGpuBuffer, TypedGpuBufferDesc, TypedGpuBufferFactory};
+use neocogi_platform_contracts::render::{abi::*, platform::*};
+use neocogi_platform_contracts::render::source::{Bytes, PipelineDesc};
+use neocogi_platform_contracts::render::buffer::{TypedGpuBuffer, TypedGpuBufferDesc, TypedGpuBufferFactory};
 use scene::{MAX_JOINTS, Scene, VERTEX_STRIDE, floats, matrix_bytes};
 use std::{
     cell::RefCell,
-    path::PathBuf,
     rc::Rc,
     time::{Duration, Instant},
 };
@@ -149,7 +138,7 @@ impl Graphics {
         if materials.len() != scene.materials.len() {
             return Err(neocogi_com_sdk::NC_E_INVALID_ARG.into());
         }
-        let code = Bytes::source(neocogi_platform_examples::shaders::mesh().into_bytes());
+        let code = Bytes::source(shaders::mesh().into_bytes());
         let vs = resources.create_shader(GpuShaderStage::Vertex, code.as_com_ref(), NcCopyFromBufferOffset::new(0, b"vs"))?;
         let fs = resources.create_shader(GpuShaderStage::Fragment, code.as_com_ref(), NcCopyFromBufferOffset::new(0, b"fs"))?;
         let mut bindings = vec![
@@ -257,7 +246,7 @@ impl Graphics {
             environment.pixels.clone(),
         )?;
         let sampler = resources.create_sampler(GpuSamplerDesc::default()).into_result()?;
-        let sky_code = Bytes::source(neocogi_platform_examples::shaders::skybox().into_bytes());
+        let sky_code = Bytes::source(shaders::skybox().into_bytes());
         let sky_vs = resources.create_shader(GpuShaderStage::Vertex, sky_code.as_com_ref(), NcCopyFromBufferOffset::new(0, b"vs"))?;
         let sky_fs = resources.create_shader(GpuShaderStage::Fragment, sky_code.as_com_ref(), NcCopyFromBufferOffset::new(0, b"fs"))?;
         let sky_description = PipelineDesc {
@@ -515,95 +504,24 @@ impl Target {
     }
 }
 
-/// CLI values are parsed before host/window creation, including help and error handling.
-struct Options {
-    /// Optional expected backend; absent accepts the deployed platform library's compiled backend.
-    backend: Option<String>,
-    /// Default pinned model path, or an explicitly supplied local compatible glTF/GLB.
-    asset: PathBuf,
-    /// External floating-point HDR panorama; these sample model files contain no environment.
-    environment: PathBuf,
-    /// Positive linear exposure multiplier, applied after summing HDR radiance.
-    exposure: f32,
-    /// Background visibility; hiding it leaves material lighting enabled.
-    background: Background,
-    /// Optional bounded run for acceptance; absent keeps the interactive viewer open.
-    frames: Option<u64>,
-    /// Explicit fixed animation sample for reproducible inspection; absent uses elapsed seconds.
-    time: Option<f32>,
-}
-impl Options {
-    /// Parses the small native-only command line; malformed options never start graphics.
-    fn parse(model: &str, args: impl Iterator<Item = String>) -> scene::Result<Option<Self>> {
-        let launch = neocogi_platform_examples::LaunchArguments::parse(args).map_err(|error| error.to_string())?;
-        let assets = neocogi_platform_examples::assets_directory().map_err(|error| error.to_string())?;
-        let mut options = Self {
-            backend: launch.backend,
-            asset: assets.join(format!("{model}.glb")),
-            environment: assets.join("Cannon_Exterior.hdr"),
-            exposure: 1.0,
-            background: Background::Environment,
-            frames: None,
-            time: None,
-        };
-        let mut args = launch.arguments.into_iter();
-        while let Some(option) = args.next() {
-            if option == "--help" {
-                println!(
-                    "{model}: [--backend NAME] [--asset PATH] [--environment HDR] [--exposure MULTIPLIER] [--no-skybox] [--frames N] [--time SECONDS]\nLeft drag: arcball rotation. Right/middle drag: pan. Wheel: zoom. R: reset. B: skybox. Space: pause. Escape: close."
-                );
-                return Ok(None);
-            }
-            if option == "--no-skybox" {
-                options.background = Background::Hidden;
-                continue;
-            }
-            let value = args.next().ok_or_else(|| format!("missing value for {option}"))?;
-            match option.as_str() {
-                "--asset" => options.asset = PathBuf::from(value),
-                "--environment" => options.environment = PathBuf::from(value),
-                "--exposure" => {
-                    options.exposure = value
-                        .parse::<f32>()
-                        .ok()
-                        .filter(|v| v.is_finite() && *v > 0.0)
-                        .ok_or("--exposure requires a positive finite multiplier")?
-                }
-                "--frames" => options.frames = Some(value.parse().ok().filter(|v| *v > 0).ok_or("--frames requires a positive integer")?),
-                "--time" => {
-                    options.time = Some(
-                        value
-                            .parse::<f32>()
-                            .ok()
-                            .filter(|v| v.is_finite() && *v >= 0.)
-                            .ok_or("--time requires finite nonnegative seconds")?,
-                    )
-                }
-                _ => return Err(format!("unknown option {option}")),
-            }
-        }
-        Ok(Some(options))
-    }
-}
-
-/// Starts either requested example; all application errors retain readable scene/GPU context.
-pub fn run(model: &str) -> scene::Result<()> {
-    let Some(options) = Options::parse(model, std::env::args().skip(1))? else {
-        return Ok(());
-    };
-    // Resolve deployment before parsing models or baking HDR lighting. Help and
-    // option errors above still need neither plugins nor a graphics device.
-    let platform = neocogi_platform_examples::acquire_platform(options.backend.as_deref()).map_err(|error| format!("graphics setup: {error}"))?;
-    let scene = Scene::load(&options.asset)?;
+/// Present an already imported scene. The caller owns the Platform and receives
+/// the completed frame count or this operation's owned diagnostic.
+fn present(
+    scene: Scene,
+    platform: neocogi_com_sdk::ComRef<'_, PlatformAbi>,
+    title: &str,
+    environment: &std::path::Path,
+    options: ViewerOptions,
+) -> scene::Result<u64> {
     let materials = prepare_materials(&scene)?;
     let mut lighting = Lighting {
-        environment: Environment::load(&options.environment)?,
+        environment: Environment::load(environment)?,
         exposure: options.exposure,
         intensity: 1.0,
-        background: options.background,
+        background: if options.skybox { Background::Environment } else { Background::Hidden },
     };
-    let title = format!("NeoCogi glTF — {model}");
-    let result = (|| -> Result<(), RenderError> {
+
+    let result = (|| -> Result<u64, RenderError> {
         let window = platform.create_window(NcCopyFromBufferOffset::new(0, title.as_bytes()), SIZE)?;
         let target = Target::new(window)?;
         let window = &target.window;
@@ -661,23 +579,27 @@ pub fn run(model: &str) -> scene::Result<()> {
             let size = window.size().into_result()?;
             camera.resize(size);
             if size.width > 0 && size.height > 0 {
-                match target.render(&mut graphics, &camera, options.time.unwrap_or(seconds), &lighting, rendered + 1) {
+                match target.render(
+                    &mut graphics,
+                    &camera,
+                    match options.playback {
+                        Playback::Live => seconds,
+                        Playback::Fixed(time) => time,
+                    },
+                    &lighting,
+                    rendered + 1,
+                ) {
                     Ok(()) => rendered += 1,
                     Err(error) if error.status == RENDER_E_WINDOW_RETRY => {}
                     Err(error) => return Err(error),
                 }
-                if options.frames.is_some_and(|limit| rendered >= limit) {
+                if options.frames != 0 && rendered >= options.frames {
                     break;
                 }
             }
             std::thread::sleep(Duration::from_millis(8));
         }
-        println!("Rendered {rendered} {model} frames.");
-        Ok(())
+        Ok(rendered)
     })();
-    result.map_err(|error| format!("{model}: {error}"))
+    result.map_err(|error| error.to_string())
 }
-
-#[cfg(test)]
-#[path = "viewer_tests.rs"]
-mod tests;

@@ -16,7 +16,7 @@ use std::{
 };
 
 /// Lighting layout is shared with the exact shader sources qualified by the native corpus.
-pub use neocogi_platform_examples::shaders::{SPECULAR_LEVELS, DIFFUSE_REGION, BRDF_REGION, REGION_COUNT, UNIFORM_BYTES};
+pub use super::shaders::{SPECULAR_LEVELS, DIFFUSE_REGION, BRDF_REGION, REGION_COUNT, UNIFORM_BYTES};
 
 /// The renderer's portable RGBA8 image cap; cache validation uses this before allocation.
 const MAX_BYTES: usize = 64 * 1024 * 1024;

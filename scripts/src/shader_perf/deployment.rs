@@ -63,6 +63,8 @@ pub(super) struct Deployment {
     serialization: BuiltArtifact,
     /// Private glTF scene plugin shared by the two model viewers.
     scene: BuiltArtifact,
+    /// Format-independent presentation plugin used by both model workloads.
+    viewer: BuiltArtifact,
     /// One checked executable per measured workload, keyed by target name.
     applications: BTreeMap<&'static str, BuiltArtifact>,
     /// Required model, HDR and license files plus any authored cache staged before warmup.
@@ -255,6 +257,7 @@ pub(super) fn prepare(workspace: &Workspace, options: &Options, output: &Path, l
     require_gltf_downloads(&authored)?;
     let shim = workspace.member(SHIM, "crates/platform-dylib/Cargo.toml")?;
     let examples = workspace.member(EXAMPLES, "examples/native/Cargo.toml")?;
+    let viewer = workspace.member("neocogi-viewer-dylib", "examples/viewer/dylib/Cargo.toml")?;
     let gltf = workspace.member("neocogi-gltf-dylib", "examples/gltf/dylib/Cargo.toml")?;
     let artifacts = tempfile::Builder::new()
         .prefix(".cargo-")
@@ -342,11 +345,15 @@ pub(super) fn prepare(workspace: &Workspace, options: &Options, output: &Path, l
     let records = fs::read(apps_output)?;
     let apps = select(&records, examples, application_features, Kind::Application, &APPLICATIONS, &target)?;
     let intermediate = directories.build.canonicalize()?;
-    let importer = select(&records, gltf, "", Kind::Provider, &["nc_gltf"], &intermediate)?
-        .remove("nc_gltf")
-        .expect("validated glTF plugin receipt");
-    let importer_relative = Path::new("lib").join(importer.path.file_name().context("glTF plugin filename")?);
-    let scene = importer.verify(draft.path(), &importer_relative)?;
+    let plugin = |member, name: &str| -> Result<BuiltArtifact> {
+        let artifact = select(&records, member, "", Kind::Provider, &[name], &intermediate)?
+            .remove(name)
+            .expect("validated example plugin receipt");
+        let relative = Path::new("lib").join(artifact.path.file_name().context("example plugin filename")?);
+        artifact.verify(draft.path(), &relative)
+    };
+    let scene = plugin(gltf, "nc_gltf")?;
+    let viewer = plugin(viewer, "nc_viewer")?;
     let codec = serialization_artifact(&records, &intermediate)?;
     let codec_relative = Path::new("lib").join(codec.path.file_name().context("serialization filename")?);
     let serialization = codec.verify(draft.path(), &codec_relative)?;
@@ -391,6 +398,7 @@ pub(super) fn prepare(workspace: &Workspace, options: &Options, output: &Path, l
             provider,
             serialization,
             scene,
+            viewer,
             applications,
             assets,
         },

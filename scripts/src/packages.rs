@@ -41,6 +41,9 @@ const PRIVATE: &[&str] = &[
     "neocogi-scene-contracts",
     "neocogi-gltf",
     "neocogi-gltf-dylib",
+    "neocogi-viewer-contracts",
+    "neocogi-viewer",
+    "neocogi-viewer-dylib",
     "neocogi-browser-tests",
     "neocogi-platform-tools",
 ];

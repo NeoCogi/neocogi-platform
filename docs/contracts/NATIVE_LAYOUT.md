@@ -10,7 +10,8 @@ as a target artifact dependency with `artifact = "cdylib"`. Cargo builds the
 plugin with the application's profile and supplies only the file to the loader.
 On Linux these libraries are `libnc_platform.so` and `libnc_serialization.so`.
 The examples also declare the private `neocogi-gltf-dylib` as a target cdylib
-artifact (`libnc_gltf.so` on Linux) in both Platform modes. All three use the
+artifact (`libnc_gltf.so` on Linux) in both Platform modes. The same staging mechanism builds
+`nc_viewer` for scene presentation. All libraries use the
 target's prefix and extension. No build script invokes Cargo.
 
 Build dynamic applications with only `dynamic`. Static implementations select
@@ -25,11 +26,12 @@ that choice before native initialization or asset work. Neither library has
 a fallback. The compiler lives in Platform and emits the selected backend's
 required format.
 
-After Platform acquisition, each glTF viewer checks the executable-relative
-scene library, loads it through the same host, checks the `neocogi.examples.gltf`
-identity and acquires `ISceneLoader`. The plugin is required even with a static
-Platform. The viewer links only the private scene contract for this exchange.
-Triangle needs no scene library at runtime. See [scene ownership](../../examples/native/gltf/README.md#scene-ownership-and-rendering).
+After Platform acquisition the example host loads the executable-relative
+viewer and importer. It checks their identities and acquires typed roots.
+The viewer prepares a session from a borrowed scene. The host releases both
+the scene and the viewer root before running the session with its Platform.
+Both plugins are required even with a static Platform. Triangle uses neither.
+See [scene ownership](../../examples/native/gltf/README.md#scene-ownership-and-rendering).
 
 Resource staging and output policy live in `neocogi_platform_contracts::build::layout`,
 available through the contracts crate's `build-support` feature on a build dependency.

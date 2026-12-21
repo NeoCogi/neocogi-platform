@@ -97,16 +97,17 @@ cargo run --locked -p neocogi-platform-examples --bin gltf_brainstem
 ```
 
 Run these two commands separately for BrainStem with a linked COM host
-and dynamically loaded serialization, Glow Platform and glTF plugins.
+and dynamically loaded serialization, Glow Platform, glTF and viewer plugins.
 
 ~~~sh
 cargo build --locked -p neocogi-platform-dylib --no-default-features --features glow
 cargo run --locked -p neocogi-platform-examples --bin gltf_brainstem --no-default-features --features dynamic
 ~~~
 
-The application build stages all three libraries in `target/debug/lib/` on Linux.
+The application build stages all four libraries in `target/debug/lib/` on Linux.
 Cargo builds the published `nc-serialization` and private `nc_gltf` libraries
-with the viewer's target and profile. The same COM host loads all three. The
+with the application's target and profile. The linked host passes a scene and
+Platform to the [independent viewer plugin](examples/viewer/). The
 [scene contracts](examples/scene-contracts/) and [glTF provider](examples/gltf/)
 are unpublished examples. See [native assembly and relocation](examples/native/README.md).
 

@@ -69,8 +69,9 @@ The unpublished [scene contracts](../../examples/scene-contracts/) describe
 meshes, materials, images and sampled transforms independently of Platform.
 Both native viewers use these interfaces to load [the glTF provider](../../examples/gltf/)
 from `nc_gltf`, even with a linked Platform. Parsing, validation and pose
-evaluation stay in the plugin. The application owns lighting, GPU resource
-creation and rendering. The published packages have no scene dependency.
+evaluation stay in the plugin. The [viewer plugin](../../examples/viewer/) owns lighting, GPU resource
+creation and rendering. Its separate contract imports Platform and scene types.
+The application selects providers and parses the command line. The published packages have no scene dependency.
 
 `cargo build -p neocogi-platform-dylib --no-default-features --features glow`
 builds the normal platform library. The application build script stages it from

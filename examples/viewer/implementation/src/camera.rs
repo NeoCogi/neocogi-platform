@@ -1,6 +1,6 @@
 //! Example-owned virtual trackball. Pointer coordinates are physical drawable pixels.
 use neocogi_com_sdk::NC_E_OUT_OF_RANGE;
-use neocogi_platform_examples::sdk::render::{
+use neocogi_platform_contracts::render::{
     abi::{RenderError, Size},
     platform::{Point, UiInput},
 };

@@ -1,52 +1,14 @@
 //! Viewer-side scene snapshots. Scene loading and pose evaluation stay in the provider.
-use neocogi_com_sdk::{
-    ComArc, ComBox, ComInlineValue, ComResult, ComStringExt, NcCopyFromBufferOffset, NcOutput, NcOutputBuffer, NcStatus, NC_E_INVALID_ARG, NC_E_LOAD_FAILED,
-    NC_E_OUT_OF_RANGE,
-};
-use neocogi_platform_examples::sdk::render::abi::RenderError;
+use neocogi_com_sdk::{ComArc, ComBox, ComInlineValue, ComResult, ComRef, NcOutput, NcOutputBuffer, NcStatus, NC_E_INVALID_ARG, NC_E_OUT_OF_RANGE};
 pub use neocogi_scene_contracts::{
     MAX_JOINTS,
     abi::{ImageSlot, Material, Vertex},
 };
-use neocogi_scene_contracts::abi::{IAnimationAbi, ISceneLoaderAbi, ISceneAbi, IScenePoseAbi, Matrix, SceneInfo};
+use neocogi_scene_contracts::abi::{IAnimationAbi, ISceneAbi, IScenePoseAbi, Matrix, SceneInfo};
 use rs_math3d::{Mat4f, Vec4f};
-use std::path::Path;
 
 /// Viewer errors retain the plugin's per-operation diagnostic.
 pub type Result<T> = std::result::Result<T, String>;
-
-/// Load the trusted, separately staged scene provider through the process COM host.
-/// Only a scene viewer calls this. Triangle and --help require no scene plugin.
-pub(super) fn acquire_scene_loader() -> std::result::Result<ComArc<ISceneLoaderAbi>, RenderError> {
-    // Integration tests run in Cargo's hashed directory. Only those binaries
-    // use the build-time staging root. Deployed applications always relocate.
-    #[cfg(test)]
-    let directory = Path::new(env!("NEOCOGI_PLUGIN_STAGE_DIR")).join("lib");
-    #[cfg(not(test))]
-    let directory = std::env::current_exe()
-        .map_err(|_| NC_E_INVALID_ARG)?
-        .parent()
-        .ok_or(NC_E_INVALID_ARG)?
-        .join("lib");
-    let path = directory.join(neocogi_platform_examples::gltf_filename());
-    if !path.is_file() || std::fs::File::open(&path).is_err() {
-        return Err(RenderError::new(
-            NC_E_LOAD_FAILED,
-            format!(
-                "Missing or unreadable scene plugin {}. Rebuild the native examples and deploy their lib directory.",
-                path.display()
-            ),
-        ));
-    }
-    let runtime = neocogi_com_host::initialize_runtime();
-    // SAFETY: the viewer deploys this exact trusted Cargo artifact. The host
-    // validates its native descriptor and pins all callable code for process life.
-    let plugin = unsafe { runtime.load_plugin_library(path) };
-    if plugin.plugin_id() != neocogi_com_sdk::guid_from_qualified_name("neocogi.examples.gltf") {
-        return Err(RenderError::new(NC_E_INVALID_ARG, "Expected the neocogi.examples.gltf scene plugin"));
-    }
-    plugin.acquire_root().map_err(Into::into)
-}
 
 /// GPU layout belongs to this viewer. No Rust memory layout crosses the shared library.
 pub const VERTEX_STRIDE: u32 = 64;
@@ -126,29 +88,8 @@ pub struct Scene {
 }
 
 impl Scene {
-    /// Load through the plugin and detach all render inputs from the import outcome.
-    pub fn load(path: &Path) -> Result<Self> {
-        let loader = acquire_scene_loader().map_err(|error| error.to_string())?;
-        let path = path.to_str().ok_or("scene paths must be UTF-8")?;
-        let report = loader
-            .load(NcCopyFromBufferOffset::new(0, path.as_bytes()))
-            .into_result()
-            .map_err(|e| e.to_string())?;
-        drop(loader);
-        let scene: Option<ComArc<ISceneAbi>> = report.scene().into_result().map_err(|e| e.to_string())?.into();
-        let Some(scene) = scene else {
-            return Err(report
-                .diagnostic()
-                .into_result()
-                .and_then(|s| s.to_string_bounded(16 * 1024))
-                .unwrap_or_else(|e| format!("scene import failed ({e})")));
-        };
-        drop(report);
-        Self::snapshot(scene).map_err(|e| format!("invalid scene data ({e})"))
-    }
-
     /// Check every index used by CPU code and the GPU before publishing the snapshot.
-    fn snapshot(scene: ComArc<ISceneAbi>) -> std::result::Result<Self, NcStatus> {
+    pub(crate) fn snapshot(scene: ComRef<'_, ISceneAbi>) -> std::result::Result<Self, NcStatus> {
         let info = scene.info().into_result()?;
         if info.meshes == 0 || info.materials == 0 {
             return Err(NC_E_INVALID_ARG);
@@ -197,7 +138,7 @@ impl Scene {
             let bytes = (size.width as usize)
                 .checked_mul(size.height as usize)
                 .and_then(|pixels| pixels.checked_mul(4))
-                .filter(|&bytes| bytes > 0 && bytes <= neocogi_platform_examples::sdk::render::abi::MAX_IMAGE_BYTES)
+                .filter(|&bytes| bytes > 0 && bytes <= neocogi_platform_contracts::render::abi::MAX_IMAGE_BYTES)
                 .ok_or(NC_E_OUT_OF_RANGE)?;
             images.push(Image {
                 width: size.width,

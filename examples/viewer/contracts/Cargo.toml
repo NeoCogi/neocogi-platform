@@ -1,0 +1,16 @@
+[package]
+name = "neocogi-viewer-contracts"
+version.workspace = true
+publish = false
+edition.workspace = true
+license.workspace = true
+repository.workspace = true
+description = "Private format-independent scene viewer contract"
+
+[dependencies]
+neocogi-com-sdk = { workspace = true, features = ["std", "macros", "runtime"] }
+neocogi-platform-contracts.workspace = true
+neocogi-scene-contracts.workspace = true
+
+[build-dependencies]
+neocogi-platform-contracts = { workspace = true, features = ["build-support"] }

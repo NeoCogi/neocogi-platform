@@ -4,8 +4,8 @@ The native applications are triangle, gltf_damaged_helmet and gltf_brainstem.
 They share an example-owned typed platform bootstrap and the same graphics COM
 render loop in both assembly modes. Native platform-root/session behavior is
 unchanged. Each application acquires and retains one Platform root. The two viewers
-load the `neocogi.examples.gltf` COM plugin in both assembly modes. Triangle
-shares the Cargo package and stages that artifact but never loads it.
+load `nc_viewer` and the scene importer in both assembly modes. Triangle
+shares the Cargo package and stages these artifacts but never loads them.
 
 All examples use S-expressions by default. Opt into `shader-python` to select the
 SDK's [Python-like Triangle shader](../../crates/platform/examples/triangle.pysh);
@@ -54,8 +54,8 @@ cargo run --profile min-size -p neocogi-platform-examples --bin gltf_brainstem -
 ~~~
 
 Both commands must use the same profile and target. The first builds
-`nc_platform`. The second builds the published `nc-serialization` and private
-`nc_gltf` cdylibs and stages all three plugins under `lib/` beside the viewer.
+`nc_platform`. The second builds `nc_serialization`, `nc_gltf` and `nc_viewer` and stages
+all four shared libraries under `lib/` beside the application.
 The `min-size` profile applies `opt-level = "z"`, fat LTO and immediate abort
 to the viewer and its plugin artifacts. Cross-builds require the target linker
 for these cdylibs, even during `cargo check`. See
@@ -97,7 +97,8 @@ The serializer provides both NCB and JSON. Only the final shared libraries expor
 discovery. `cargo tree` includes artifact dependencies even when they provide
 only a shared library. The viewers link the [scene contracts](../scene-contracts/)
 and acquire `ISceneLoader` from `nc_gltf` for parsing and animation.
-The glTF importer and codecs stay in their respective libraries.
+The host passes a borrowed scene to the [viewer service](../viewer/contracts/).
+The viewer plugin owns all presentation code and the rendering loop.
 
 Both modes link `neocogi-com-host` as an `rlib`. The executable initializes
 one runtime and supplies its service tables to the plugins. Both sides use
@@ -116,11 +117,11 @@ To relocate a deployment, copy the executable, `lib/` and `assets/gltf/` from
 the same Cargo profile into a fresh application directory. Both directories
 are resolved relative to the executable, independently of the current directory.
 
-| Target | Dynamic serialization | Dynamic Platform | Both glTF viewer modes |
-| --- | --- | --- | --- |
-| Linux | `libnc_serialization.so` | `libnc_platform.so` | `libnc_gltf.so` |
-| macOS | `libnc_serialization.dylib` | `libnc_platform.dylib` | `libnc_gltf.dylib` |
-| Windows | `nc_serialization.dll` | `nc_platform.dll` | `nc_gltf.dll` |
+| Target | Dynamic serialization | Dynamic Platform | Scene importer | Viewer in both modes |
+| --- | --- | --- | --- | --- |
+| Linux | `libnc_serialization.so` | `libnc_platform.so` | `libnc_gltf.so` | `libnc_viewer.so` |
+| macOS | `libnc_serialization.dylib` | `libnc_platform.dylib` | `libnc_gltf.dylib` | `libnc_viewer.dylib` |
+| Windows | `nc_serialization.dll` | `nc_platform.dll` | `nc_gltf.dll` | `nc_viewer.dll` |
 
 The explicit asset download remains separate from compilation. When all pinned
 models/HDR are present, build stages their files and checked-in license notices

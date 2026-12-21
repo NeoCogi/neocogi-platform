@@ -1330,6 +1330,8 @@ dependencies = [
  "neocogi-platform",
  "neocogi-platform-contracts",
  "neocogi-scene-contracts",
+ "neocogi-viewer-contracts",
+ "neocogi-viewer-dylib",
  "rs-math3d",
  "serde_json",
  "sha2",
@@ -1373,6 +1375,37 @@ dependencies = [
  "neocogi-platform",
  "neocogi-platform-contracts",
  "syn 2.0.119",
+]
+
+[[package]]
+name = "neocogi-viewer"
+version = "0.5.0-wip"
+dependencies = [
+ "image",
+ "neocogi-com-sdk",
+ "neocogi-platform-contracts",
+ "neocogi-scene-contracts",
+ "neocogi-viewer-contracts",
+ "rs-math3d",
+ "sha2",
+ "tempfile",
+]
+
+[[package]]
+name = "neocogi-viewer-contracts"
+version = "0.5.0-wip"
+dependencies = [
+ "neocogi-com-sdk",
+ "neocogi-platform-contracts",
+ "neocogi-scene-contracts",
+]
+
+[[package]]
+name = "neocogi-viewer-dylib"
+version = "0.5.0-wip"
+dependencies = [
+ "neocogi-com",
+ "neocogi-viewer",
 ]
 
 [[package]]

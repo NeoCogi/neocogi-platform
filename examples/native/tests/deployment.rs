@@ -43,6 +43,7 @@ impl Deployment {
             neocogi_example_plugins::library_filename(),
             neocogi_example_plugins::serialization_filename(),
             neocogi_platform_examples::gltf_filename(),
+            &neocogi_platform_examples::viewer_filename(),
         ] {
             fs::copy(profile.join("lib").join(filename), before.join("lib").join(filename)).unwrap();
         }
@@ -280,5 +281,25 @@ fn relocated_dynamic_examples_render_triangle_helmet_and_animated_brainstem() {
             String::from_utf8_lossy(&output.stderr)
         );
         assert!(String::from_utf8_lossy(&output.stdout).contains("Rendered 3"), "{binary}");
+    }
+}
+
+/// Help and Platform-only applications need no viewer. A missing viewer is
+/// diagnosed before trying to open a model, even from another working directory.
+#[test]
+fn relocated_viewer_is_separate_from_scene_import() {
+    let app = Deployment::new(false);
+    let path = app.root.join("lib").join(neocogi_platform_examples::viewer_filename());
+    fs::remove_file(&path).unwrap();
+    assert!(app.run("deployment_probe", &[], false).status.success());
+    for viewer in ["gltf_damaged_helmet", "gltf_brainstem"] {
+        assert!(app.run(viewer, &["--help"], false).status.success());
+        let failure = app.run(viewer, &["--asset", "missing.glb"], false);
+        assert_eq!(failure.status.code(), Some(1));
+        let message = String::from_utf8_lossy(&failure.stderr);
+        assert!(
+            message.contains("NC_E_LOAD_FAILED") && message.contains(&path.display().to_string()),
+            "{message}"
+        );
     }
 }

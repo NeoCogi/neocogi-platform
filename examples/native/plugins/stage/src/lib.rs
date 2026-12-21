@@ -30,3 +30,9 @@ pub fn stage_serialization(_: TokenStream) -> TokenStream {
 pub fn stage_gltf(_: TokenStream) -> TokenStream {
     stage("CARGO_CDYLIB_FILE_NEOCOGI_GLTF_DYLIB_nc_gltf")
 }
+
+/// Stage the presentation plugin without linking it to either host assembly.
+#[proc_macro]
+pub fn stage_viewer(_: TokenStream) -> TokenStream {
+    stage("CARGO_CDYLIB_FILE_NEOCOGI_VIEWER_DYLIB_nc_viewer")
+}

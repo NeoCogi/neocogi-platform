@@ -4,6 +4,13 @@ use neocogi_com_sdk::ComArc;
 
 neocogi_example_stage::stage_gltf!();
 
+neocogi_example_stage::stage_viewer!();
+
+/// Private viewer plugin on the executable's target OS.
+pub fn viewer_filename() -> String {
+    format!("{}nc_viewer{}", std::env::consts::DLL_PREFIX, std::env::consts::DLL_SUFFIX)
+}
+
 /// Private glTF library name for the viewer's native target.
 pub fn gltf_filename() -> &'static str {
     if cfg!(windows) {

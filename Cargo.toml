@@ -8,6 +8,9 @@ members = [
     "tests/browser",
     "tests/typed-buffers",
     "examples/scene-contracts",
+    "examples/viewer/contracts",
+    "examples/viewer/implementation",
+    "examples/viewer/dylib",
     "examples/gltf/implementation",
     "examples/gltf/dylib",
     "examples/native",
@@ -25,6 +28,7 @@ license = "BSD-3-Clause AND MIT AND OFL-1.1 AND Apache-2.0 AND CC0-1.0"
 repository = "https://github.com/NeoCogi/neocogi-platform"
 
 [workspace.dependencies]
+neocogi-viewer-contracts = { path = "examples/viewer/contracts" }
 neocogi-scene-contracts = { path = "examples/scene-contracts" }
 neocogi-platform-contracts = { path = "crates/platform-contracts", version = "=0.5.0-wip", default-features = false }
 # Internal consumers choose one renderer explicitly instead of unifying default Glow into every build.

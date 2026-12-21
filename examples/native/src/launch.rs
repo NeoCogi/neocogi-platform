@@ -1,0 +1,212 @@
+//! Native sample host. Choose providers and transfer a typed scene into a viewer session.
+use neocogi_com_sdk::{ComArc, ComInterface, ComStringExt, NcCopyFromBufferOffset, NC_E_LOAD_FAILED, NC_E_INVALID_ARG};
+use neocogi_platform_examples::{gltf_filename, viewer_filename, sdk::render::abi::RenderError};
+use neocogi_scene_contracts::abi::{ISceneAbi, ISceneLoaderAbi};
+use neocogi_viewer_contracts::abi::{IViewerAbi, Playback, ViewerOptions};
+use std::path::{Path, PathBuf};
+
+/// Open only an executable-relative deployment artifact. Cargo runs integration
+/// binaries in a separate directory, so tests use the actual staging root.
+pub(crate) fn acquire<T: ComInterface>(filename: &str, identity: &str) -> Result<ComArc<T>, RenderError> {
+    #[cfg(test)]
+    let directory = Path::new(env!("NEOCOGI_PLUGIN_STAGE_DIR")).join("lib");
+    #[cfg(not(test))]
+    let directory = std::env::current_exe()
+        .map_err(|_| NC_E_INVALID_ARG)?
+        .parent()
+        .ok_or(NC_E_INVALID_ARG)?
+        .join("lib");
+    let path = directory.join(filename);
+    if !path.is_file() || std::fs::File::open(&path).is_err() {
+        return Err(RenderError::new(
+            NC_E_LOAD_FAILED,
+            format!(
+                "Missing or unreadable plugin {}. Rebuild the native examples and deploy their lib directory.",
+                path.display()
+            ),
+        ));
+    }
+    let runtime = neocogi_com_host::initialize_runtime();
+    // SAFETY: callers only select the trusted libraries staged with this
+    // executable. The host validates descriptors and pins their code.
+    let plugin = unsafe { runtime.load_plugin_library(path) };
+    if plugin.plugin_id() != neocogi_com_sdk::guid_from_qualified_name(identity) {
+        return Err(RenderError::new(NC_E_INVALID_ARG, format!("Expected the {identity} plugin")));
+    }
+    plugin.acquire_root().map_err(Into::into)
+}
+
+/// Acquire the selected file importer independently from presentation.
+pub(crate) fn acquire_scene_loader() -> Result<ComArc<ISceneLoaderAbi>, RenderError> {
+    acquire(gltf_filename(), "neocogi.examples.gltf")
+}
+
+/// Preserve the file diagnostic from this load even after releasing the loader.
+pub(crate) fn load_scene(path: &Path) -> Result<ComArc<ISceneAbi>, String> {
+    let loader = acquire_scene_loader().map_err(|error| error.to_string())?;
+    let path = path.to_str().ok_or("scene paths must be UTF-8")?;
+    let report = loader
+        .load(NcCopyFromBufferOffset::new(0, path.as_bytes()))
+        .into_result()
+        .map_err(|e| e.to_string())?;
+    drop(loader);
+    let scene: Option<ComArc<ISceneAbi>> = report.scene().into_result().map_err(|e| e.to_string())?.into();
+    scene.ok_or_else(|| {
+        report
+            .diagnostic()
+            .into_result()
+            .and_then(|s| s.to_string_bounded(16 * 1024))
+            .unwrap_or_else(|e| format!("scene import failed ({e})"))
+    })
+}
+
+/// CLI values are parsed before host/window creation, including help and error handling.
+struct Options {
+    /// Optional expected backend; absent accepts the deployed platform library's compiled backend.
+    backend: Option<String>,
+    /// Default pinned model path, or an explicitly supplied local compatible glTF/GLB.
+    asset: PathBuf,
+    /// External floating-point HDR panorama; these sample model files contain no environment.
+    environment: PathBuf,
+    /// Positive linear exposure multiplier, applied after summing HDR radiance.
+    exposure: f32,
+    /// Background visibility; hiding it leaves material lighting enabled.
+    skybox: bool,
+    /// Optional bounded run for acceptance; absent keeps the interactive viewer open.
+    frames: Option<u64>,
+    /// Explicit fixed animation sample for reproducible inspection; absent uses elapsed seconds.
+    time: Option<f32>,
+}
+impl Options {
+    /// Parses the small native-only command line; malformed options never start graphics.
+    fn parse(model: &str, args: impl Iterator<Item = String>) -> Result<Option<Self>, String> {
+        let launch = neocogi_platform_examples::LaunchArguments::parse(args).map_err(|error| error.to_string())?;
+        let assets = neocogi_platform_examples::assets_directory().map_err(|error| error.to_string())?;
+        let mut options = Self {
+            backend: launch.backend,
+            asset: assets.join(format!("{model}.glb")),
+            environment: assets.join("Cannon_Exterior.hdr"),
+            exposure: 1.0,
+            skybox: true,
+            frames: None,
+            time: None,
+        };
+        let mut args = launch.arguments.into_iter();
+        while let Some(option) = args.next() {
+            if option == "--help" {
+                println!(
+                    "{model}: [--backend NAME] [--asset PATH] [--environment HDR] [--exposure MULTIPLIER] [--no-skybox] [--frames N] [--time SECONDS]\nLeft drag: arcball rotation. Right/middle drag: pan. Wheel: zoom. R: reset. B: skybox. Space: pause. Escape: close."
+                );
+                return Ok(None);
+            }
+            if option == "--no-skybox" {
+                options.skybox = false;
+                continue;
+            }
+            let value = args.next().ok_or_else(|| format!("missing value for {option}"))?;
+            match option.as_str() {
+                "--asset" => options.asset = PathBuf::from(value),
+                "--environment" => options.environment = PathBuf::from(value),
+                "--exposure" => {
+                    options.exposure = value
+                        .parse::<f32>()
+                        .ok()
+                        .filter(|v| v.is_finite() && *v > 0.0)
+                        .ok_or("--exposure requires a positive finite multiplier")?
+                }
+                "--frames" => options.frames = Some(value.parse().ok().filter(|v| *v > 0).ok_or("--frames requires a positive integer")?),
+                "--time" => {
+                    options.time = Some(
+                        value
+                            .parse::<f32>()
+                            .ok()
+                            .filter(|v| v.is_finite() && *v >= 0.)
+                            .ok_or("--time requires finite nonnegative seconds")?,
+                    )
+                }
+                _ => return Err(format!("unknown option {option}")),
+            }
+        }
+        Ok(Some(options))
+    }
+}
+
+/// Start a single session. Release the source and viewer root before entering the display loop.
+pub fn run(model: &str) -> Result<(), String> {
+    let Some(options) = Options::parse(model, std::env::args().skip(1))? else {
+        return Ok(());
+    };
+    let platform = neocogi_platform_examples::acquire_platform(options.backend.as_deref()).map_err(|error| format!("graphics setup: {error}"))?;
+    let viewer = acquire::<IViewerAbi>(&viewer_filename(), "neocogi.examples.viewer").map_err(|e| e.to_string())?;
+    let scene = load_scene(&options.asset)?;
+    let mut session = viewer
+        .prepare(scene.as_com_ref())
+        .into_result()
+        .map_err(|e| format!("invalid scene data ({e})"))?;
+    drop(scene);
+    drop(viewer);
+    let title = format!("NeoCogi — {model}");
+    let environment = options.environment.to_str().ok_or("environment paths must be UTF-8")?;
+    let settings = ViewerOptions {
+        frames: options.frames.unwrap_or(0),
+        playback: options.time.map_or(Playback::Live, Playback::Fixed),
+        exposure: options.exposure,
+        skybox: options.skybox,
+    };
+    let rendered = session
+        .run(
+            platform.as_com_ref(),
+            NcCopyFromBufferOffset::new(0, title.as_bytes()),
+            NcCopyFromBufferOffset::new(0, environment.as_bytes()),
+            settings,
+        )
+        .into_result()
+        .map_err(|e| {
+            session
+                .diagnostic()
+                .into_result()
+                .and_then(|s| s.to_string_bounded(16 * 1024))
+                .ok()
+                .filter(|s| !s.is_empty())
+                .unwrap_or_else(|| format!("viewer failed ({e})"))
+        })?;
+    println!("Rendered {rendered} {model} frames.");
+    Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    /// Options reject malformed values before any display/host interaction.
+    #[test]
+    fn command_line_is_checked_before_window_creation() {
+        let parse = |args: &[&str]| Options::parse("BrainStem", args.iter().map(|v| v.to_string()));
+        assert!(parse(&["--help"]).unwrap().is_none());
+        for args in [
+            vec!["--frames"],
+            vec!["--frames", "0"],
+            vec!["--frames", "-1"],
+            vec!["--time", "NaN"],
+            vec!["--time", "-1"],
+            vec!["--unknown", "value"],
+            vec!["--exposure", "0"],
+            vec!["--exposure", "inf"],
+            vec!["--backend"],
+            vec!["--backend", "--frames", "3"],
+            vec!["--backend", "vulkan", "--backend", "glow"],
+        ] {
+            assert!(parse(&args).is_err());
+        }
+        let options = parse(&["--frames", "3", "--time", "1.25", "--asset", "custom.glb"]).unwrap().unwrap();
+        assert_eq!(options.frames, Some(3));
+        assert_eq!(options.time, Some(1.25));
+        assert_eq!(options.asset, PathBuf::from("custom.glb"));
+        let options = parse(&["--no-skybox", "--environment", "custom.hdr", "--exposure", "0.75"]).unwrap().unwrap();
+        assert_eq!(options.exposure, 0.75);
+        assert_eq!(options.environment, PathBuf::from("custom.hdr"));
+        assert!(!options.skybox);
+        let options = parse(&["--backend", "vulkan", "--frames", "3"]).unwrap().unwrap();
+        assert_eq!(options.backend.as_deref(), Some("vulkan"));
+        assert_eq!(options.frames, Some(3));
+    }
+}

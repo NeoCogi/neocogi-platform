@@ -1,5 +1,7 @@
 //! Viewer command-line and optional real software-GPU qualification.
 use super::*;
+#[cfg(all(feature = "test-support", feature = "glow"))]
+use std::path::PathBuf;
 #[cfg(feature = "test-support")]
 use neocogi_com_sdk::{ComResult, ComRef, NcOutputWriter, NC_E_OUT_OF_RANGE};
 
@@ -600,7 +602,10 @@ fn normals_preserve_rotation_mirroring_and_skin_interpolation() {
     let size = Size { width: 64, height: 64 };
     let native = neocogi_platform_examples::sdk::platform::testing::window("glTF normal transforms", size).unwrap();
     let target = Target::new(native.window).unwrap();
-    let vertex = include_str!("viewer.sexp").split_once("(struct Material").unwrap().0;
+    let vertex = include_str!("../../../viewer/implementation/src/viewer.sexp")
+        .split_once("(struct Material")
+        .unwrap()
+        .0;
     let source = Bytes::source(
         format!(
             "(module {vertex}
@@ -725,39 +730,6 @@ fn normals_preserve_rotation_mirroring_and_skin_interpolation() {
             "{label}: GPU {actual:?}, inverse-transpose reference {expected:?}"
         );
     }
-}
-
-/// Options reject malformed values before any display/host interaction.
-#[test]
-fn command_line_is_checked_before_window_creation() {
-    let parse = |args: &[&str]| Options::parse("BrainStem", args.iter().map(|v| v.to_string()));
-    assert!(parse(&["--help"]).unwrap().is_none());
-    for args in [
-        vec!["--frames"],
-        vec!["--frames", "0"],
-        vec!["--frames", "-1"],
-        vec!["--time", "NaN"],
-        vec!["--time", "-1"],
-        vec!["--unknown", "value"],
-        vec!["--exposure", "0"],
-        vec!["--exposure", "inf"],
-        vec!["--backend"],
-        vec!["--backend", "--frames", "3"],
-        vec!["--backend", "vulkan", "--backend", "glow"],
-    ] {
-        assert!(parse(&args).is_err());
-    }
-    let options = parse(&["--frames", "3", "--time", "1.25", "--asset", "custom.glb"]).unwrap().unwrap();
-    assert_eq!(options.frames, Some(3));
-    assert_eq!(options.time, Some(1.25));
-    assert_eq!(options.asset, PathBuf::from("custom.glb"));
-    let options = parse(&["--no-skybox", "--environment", "custom.hdr", "--exposure", "0.75"]).unwrap().unwrap();
-    assert_eq!(options.exposure, 0.75);
-    assert_eq!(options.environment, PathBuf::from("custom.hdr"));
-    assert!(options.background == Background::Hidden);
-    let options = parse(&["--backend", "vulkan", "--frames", "3"]).unwrap().unwrap();
-    assert_eq!(options.backend.as_deref(), Some("vulkan"));
-    assert_eq!(options.frames, Some(3));
 }
 
 /// Uses real uploaded meshes, palette uniforms, textures and native depth-tested indexed draws.
@@ -918,7 +890,7 @@ fn hdr_interpolation_probe() {
     };
     let image = texture(&target.resources, Size { width: 2, height: 1 }, data.pixels.clone()).unwrap();
     let sampler = target.resources.create_sampler(GpuSamplerDesc::default()).into_result().unwrap();
-    let shader = Bytes::source(neocogi_platform_examples::shaders::lighting(
+    let shader = Bytes::source(shaders::lighting(
         r#"
 (vertex vs ((index u32 (builtin vertex_index))) (returns vec4 (builtin position)) (let points ((array vec2 3) (vec2 (- 1.0) (- 1.0)) (vec2 3.0 (- 1.0)) (vec2 (- 1.0) 3.0))) (return (vec4 (index points index) 0.5 1.0)))
 (fragment fs () (returns vec4 (location 0)) (return (vec4 (/ (environment_tile 0u (vec2 0.5) true true) 8.0) 1.0)))
