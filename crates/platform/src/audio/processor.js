@@ -15,7 +15,7 @@ class NcPcmProcessor extends AudioWorkletProcessor {
         this.credit = this.capacity;
         this.dropped = 0;
         this.silent = 0;
-        this.pcm = new Float32Array(this.capacity * this.channels);
+        this.pcm = this.capture ? null : new Float32Array(this.capacity * this.channels);
         this.port.onmessage = event => this.command(event.data);
     }
 

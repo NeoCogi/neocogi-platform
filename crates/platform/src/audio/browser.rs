@@ -105,12 +105,10 @@ pub(super) fn open(direction: AudioDirection, config: AudioConfig) -> RequestSta
     spawn_local(async move {
         let result = create(direction, config, &weak, &cleanup).await;
         let remaining = cleanup.borrow_mut().take();
-        if result.is_err()
-            && let Some(remaining) = remaining
-        {
+        if let Some(remaining) = remaining {
             remaining.close();
         }
-        // Success transferred physical ownership into Stream; cleanup clones are disarmed.
+        // A connected stream has already taken the cleanup slot. Late results drop here.
         if let Some(completion) = weak.upgrade() {
             *completion.borrow_mut() = Some(result);
         }
@@ -203,7 +201,7 @@ fn integer(value: JsValue) -> Result<u64, AudioError> {
 }
 
 /// Validate the complete message shape and current generation before accessing a transferred sample array.
-fn decode(value: JsValue, epoch: u32, config: AudioConfig) -> Result<Option<Message>, AudioError> {
+fn decode(value: JsValue, epoch: u32, config: AudioConfig, direction: AudioDirection) -> Result<Option<Message>, AudioError> {
     if !Array::is_array(&value) {
         return Err(error("invalid PCM message".into()));
     }
@@ -230,13 +228,13 @@ fn decode(value: JsValue, epoch: u32, config: AudioConfig) -> Result<Option<Mess
     if payload.length() != 2 {
         return Err(error("invalid PCM payload length".into()));
     }
-    if tag == EventCode::Consumed as u64 {
+    if tag == EventCode::Consumed as u64 && direction == AudioDirection::Playback {
         let count = integer(payload.get(0))?;
         if count > config.capacity_frames as u64 {
             return Err(error("invalid PCM consumption".into()));
         }
         Ok(Some(Message::Consumed(count as u32, integer(payload.get(1))?)))
-    } else if tag == EventCode::Capture as u64 {
+    } else if tag == EventCode::Capture as u64 && direction == AudioDirection::Capture {
         let samples = payload.get(0).dyn_into::<Float32Array>().map_err(error)?;
         if samples.length() == 0 || samples.length() % config.channels.count() != 0 || samples.length() / config.channels.count() > config.capacity_frames {
             return Err(error("invalid PCM capture extent".into()));
@@ -262,6 +260,9 @@ struct Browser {
     state: AudioState,
     /// Exactly one private worklet node; capture output is silent.
     node: Option<AudioWorkletNode>,
+    /// Acquired once during setup. Teardown can unregister handlers even if
+    /// accessing the node's port property would subsequently throw.
+    port: Option<MessagePort>,
     /// A capture source is retained until close and never connected directly to speakers.
     source: Option<MediaStreamAudioSourceNode>,
     /// Main-realm event/promise mailbox, with short borrows that never span JS calls.
@@ -277,13 +278,39 @@ pub(super) struct Playback(Browser);
 /// Microphone queue cannot be converted by QI into a playback producer.
 pub(super) struct Capture(Browser);
 
+/// Read a method or constructor without invoking it. Missing properties
+/// normally return undefined even when the getter itself succeeds.
+fn require_function(object: &JsValue, name: &str) -> Result<(), AudioError> {
+    if Reflect::get(object, &name.into()).map_err(error)?.is_function() {
+        Ok(())
+    } else {
+        Err(error(format!("missing browser audio API {name}").into()))
+    }
+}
+
+/// Both directions need the worklet constructors before requesting any device.
+fn require_worklet() -> Result<(), AudioError> {
+    let global = js_sys::global();
+    require_function(&global, "AudioContext")?;
+    require_function(&global, "AudioWorkletNode")
+}
+
+/// Resolve the actual handle for this attempt. Playback never touches capture APIs.
+fn capture_devices() -> Result<web_sys::MediaDevices, AudioError> {
+    let navigator = Reflect::get(&js_sys::global(), &"navigator".into()).map_err(error)?;
+    let devices = Reflect::get(&navigator, &"mediaDevices".into())
+        .map_err(error)?
+        .dyn_into::<web_sys::MediaDevices>()
+        .map_err(|_| error("missing mediaDevices".into()))?;
+    require_function(&devices, "getUserMedia")?;
+    Ok(devices)
+}
+
 /// Observe browser API availability without creating a context or requesting microphone permission.
 pub(super) fn capabilities() -> AudioCapabilities {
     let mut capabilities = AudioCapabilities::portable(AudioBackend::WebAudio);
-    let global = js_sys::global();
-    let playback = Reflect::get(&global, &"AudioContext".into()).is_ok_and(|value| value.is_function())
-        && Reflect::get(&global, &"AudioWorkletNode".into()).is_ok_and(|value| value.is_function());
-    let capture = playback && web_sys::window().is_some_and(|window| window.navigator().media_devices().is_ok());
+    let playback = require_worklet().is_ok();
+    let capture = playback && capture_devices().is_ok();
     capabilities.playback = if playback {
         AudioSupport::Available {
             devices: AudioDeviceCount::Unknown,
@@ -338,15 +365,12 @@ async fn create(
     if destination.upgrade().is_none() {
         return Err(AUDIO_E_STATE.into());
     }
-    let media = if direction == AudioDirection::Capture {
+    require_worklet()?;
+    if direction == AudioDirection::Capture {
         let constraints = MediaStreamConstraints::new();
         constraints.set_audio_bool(true);
         constraints.set_video_bool(false);
-        let devices = web_sys::window()
-            .ok_or_else(|| error("no browser window".into()))?
-            .navigator()
-            .media_devices()
-            .map_err(error)?;
+        let devices = capture_devices()?;
         let value = JsFuture::from(devices.get_user_media_with_constraints(&constraints).map_err(error)?)
             .await
             .map_err(error)?;
@@ -356,54 +380,29 @@ async fn create(
                 track.set_enabled(false);
             }
         }
-        if destination.upgrade().is_none() {
+        let mut pending = cleanup.borrow_mut();
+        let Some(resources) = pending.as_mut() else {
+            drop(pending);
             stop_tracks(Some(&media));
             return Err(AUDIO_E_STATE.into());
-        }
-        if let Some(resources) = cleanup.borrow_mut().as_mut() {
-            resources.media = Some(media.clone());
-        }
-        Some(media)
-    } else {
-        None
-    };
+        };
+        resources.media = Some(media);
+    }
     let options = AudioContextOptions::new();
     options.set_sample_rate(config.sample_rate as f32);
     let context = AudioContext::new_with_context_options(&options).map_err(error)?;
-    if let Some(resources) = cleanup.borrow_mut().as_mut() {
+    {
+        let mut pending = cleanup.borrow_mut();
+        let Some(resources) = pending.as_mut() else {
+            drop(pending);
+            close_context(&context);
+            return Err(AUDIO_E_STATE.into());
+        };
         resources.context = Some(context.clone());
     }
     if context.sample_rate() != config.sample_rate as f32 {
         return Err(error("browser changed the requested PCM rate".into()));
     }
-    let mut samples = VecDeque::new();
-    samples
-        .try_reserve_exact(config.capacity_frames as usize * config.channels.count() as usize)
-        .map_err(|failure| AudioError::new(AUDIO_E_LIMIT, failure.to_string()))?;
-    let shared = Rc::new(Shared {
-        context,
-        mailbox: RefCell::new(Mailbox {
-            capture: samples,
-            playback: 0,
-            epoch: 0,
-            dropped: 0,
-            silent: 0,
-            stats_pending: false,
-            control: None,
-            reset: false,
-            graph: GraphState::Open(media.clone()),
-        }),
-    });
-    let mut browser = Browser {
-        config,
-        state: AudioState::Paused,
-        node: None,
-        source: None,
-        shared,
-        message: None,
-        processor_error: None,
-    };
-    let context = &browser.shared.context;
     JsFuture::from(context.suspend().map_err(error)?).await.map_err(error)?;
     if destination.upgrade().is_none() {
         return Err(AUDIO_E_STATE.into());
@@ -435,6 +434,46 @@ async fn create(
     if destination.upgrade().is_none() {
         return Err(AUDIO_E_STATE.into());
     }
+    // No reservation survives a stalled permission, suspend or module promise.
+    // Playback keeps its only PCM ring on the worklet thread.
+    let mut samples = VecDeque::new();
+    if direction == AudioDirection::Capture {
+        let count = (config.capacity_frames as usize)
+            .checked_mul(config.channels.count() as usize)
+            .ok_or(AUDIO_E_LIMIT)?;
+        samples
+            .try_reserve_exact(count)
+            .map_err(|failure| AudioError::new(AUDIO_E_LIMIT, failure.to_string()))?;
+    }
+    // No await or foreign call between taking the pending resources and
+    // establishing Browser's destructor as the sole physical cleanup owner.
+    let opening = cleanup.borrow_mut().take().ok_or(AUDIO_E_STATE)?;
+    let media = opening.media;
+    let shared = Rc::new(Shared {
+        context,
+        mailbox: RefCell::new(Mailbox {
+            capture: samples,
+            playback: 0,
+            epoch: 0,
+            dropped: 0,
+            silent: 0,
+            stats_pending: false,
+            control: None,
+            reset: false,
+            graph: GraphState::Open(media.clone()),
+        }),
+    });
+    let mut browser = Browser {
+        config,
+        state: AudioState::Paused,
+        node: None,
+        port: None,
+        source: None,
+        shared,
+        message: None,
+        processor_error: None,
+    };
+    let context = &browser.shared.context;
     let options = AudioWorkletNodeOptions::new();
     options.set_number_of_inputs(u32::from(direction == AudioDirection::Capture));
     options.set_number_of_outputs(1);
@@ -474,7 +513,7 @@ async fn create(
             }
             mailbox.epoch
         };
-        let decoded = decode(event.data(), epoch, config);
+        let decoded = decode(event.data(), epoch, config, direction);
         let outcome = (|| -> Result<(), AudioError> {
             let Some(message) = decoded? else {
                 return Ok(());
@@ -514,6 +553,7 @@ async fn create(
     let port = node.port().map_err(error)?;
     port.set_onmessage(Some(message.as_ref().unchecked_ref()));
     port.start();
+    browser.port = Some(port.clone());
     browser.message = Some(message);
     let weak = Rc::downgrade(&browser.shared);
     let processor_error = Closure::new(move |_: web_sys::Event| {
@@ -527,8 +567,8 @@ async fn create(
     browser.processor_error = Some(processor_error);
     if let Some(media) = &media {
         let source = context.create_media_stream_source(media).map_err(error)?;
+        browser.source = Some(source.clone());
         source.connect_with_audio_node(&node).map_err(error)?;
-        browser.source = Some(source);
     }
     node.connect_with_audio_node(&context.destination()).map_err(error)?;
     Ok(if direction == AudioDirection::Playback {
@@ -564,20 +604,29 @@ impl Browser {
             _ => Err(AUDIO_E_STATE),
         }
     }
-    /// Acquire the private communication port without exposing it through any public capability.
-    fn port(&self) -> Result<MessagePort, NcStatus> {
-        self.node.as_ref().ok_or(AUDIO_E_STATE)?.port().map_err(|_| AUDIO_E_BACKEND)
+    /// Send one packet. A thrown exception leaves delivery uncertain so no
+    /// command can be retried or committed. A synchronous fault has precedence.
+    fn post_at(&mut self, tag: Command, epoch: u32, payload: &JsValue, transfer: Option<&Array>) -> Result<(), NcStatus> {
+        let port = self.port.as_ref().ok_or(AUDIO_E_STATE)?;
+        let packet = command(tag, epoch, payload);
+        let sent = match transfer {
+            Some(list) => port.post_message_with_transferable(&packet, list),
+            None => port.post_message(&packet),
+        };
+        if let Err(reason) = sent {
+            self.shared.fail(error(reason));
+        }
+        self.refresh();
+        match &self.shared.mailbox.borrow().graph {
+            GraphState::Open(_) => Ok(()),
+            GraphState::Closed => Err(AUDIO_E_STATE),
+            GraphState::Failed(first) => Err(first.status),
+        }
     }
-    /// Post a control message, latching and cleaning up any backend transmission failure.
+    /// Ordinary credits and stats belong to the current generation.
     fn post(&mut self, tag: Command, payload: &JsValue) -> Result<(), NcStatus> {
         let epoch = self.shared.mailbox.borrow().epoch;
-        self.port()?.post_message(&command(tag, epoch, payload)).map_err(|value| {
-            let failure = error(value);
-            let status = failure.status;
-            self.shared.fail(failure);
-            self.refresh();
-            status
-        })
+        self.post_at(tag, epoch, payload, None)
     }
     /// Resume/suspend are serialized. Rejection retires the graph, while success is adopted on observation.
     fn control(&mut self, running: bool) -> Result<(), NcStatus> {
@@ -635,12 +684,12 @@ impl Browser {
             mailbox.reset = false;
             std::mem::replace(&mut mailbox.graph, GraphState::Closed)
         };
+        if let Some(port) = self.port.take() {
+            port.set_onmessage(None);
+            port.set_onmessageerror(None);
+            port.close();
+        }
         if let Some(node) = self.node.take() {
-            if let Ok(port) = node.port() {
-                port.set_onmessage(None);
-                port.set_onmessageerror(None);
-                port.close();
-            }
             node.set_onprocessorerror(None);
             let _ = node.disconnect();
         }
@@ -707,10 +756,7 @@ macro_rules! controls {
                     return Err(AUDIO_E_STATE);
                 }
                 let epoch = self.0.shared.mailbox.borrow().epoch.checked_add(1).ok_or(AUDIO_E_LIMIT)?;
-                self.0
-                    .port()?
-                    .post_message(&command(Command::Reset, epoch, &JsValue::NULL))
-                    .map_err(|_| AUDIO_E_BACKEND)?;
+                self.0.post_at(Command::Reset, epoch, &JsValue::NULL, None)?;
                 {
                     let mut shared = self.0.shared.mailbox.borrow_mut();
                     shared.epoch = epoch;
@@ -750,16 +796,7 @@ impl Playback {
         }
         let samples = Float32Array::from(samples);
         let epoch = self.0.shared.mailbox.borrow().epoch;
-        self.0
-            .port()?
-            .post_message_with_transferable(&command(Command::Write, epoch, &samples), &Array::of1(&samples.buffer()))
-            .map_err(|value| {
-                let failure = error(value);
-                let status = failure.status;
-                self.0.shared.fail(failure);
-                self.0.refresh();
-                status
-            })?;
+        self.0.post_at(Command::Write, epoch, &samples, Some(&Array::of1(&samples.buffer())))?;
         self.0.shared.mailbox.borrow_mut().playback += frames;
         Ok(())
     }

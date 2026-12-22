@@ -80,6 +80,18 @@ impl OpenRequest {
                 Err(error) => RequestState::Failed(error),
             };
         }
+        // A processor fault can arrive between Ready and a typed take. Snapshot
+        // the first error without requesting stats, then release the untaken graph.
+        let failure = match &self.state {
+            RequestState::Ready(Stream::Playback(driver)) => driver.failure(),
+            RequestState::Ready(Stream::Capture(driver)) => driver.failure(),
+            #[cfg(target_arch = "wasm32")]
+            RequestState::Pending(_) => None,
+            RequestState::Failed(_) | RequestState::Cancelled | RequestState::Taken => None,
+        };
+        if let Some(failure) = failure {
+            self.state = RequestState::Failed(failure);
+        }
     }
     /// Read the request discriminator without changing any capability ownership.
     fn phase(&self) -> AudioOpenState {
@@ -138,8 +150,12 @@ impl IAudioOpenRequest for OpenRequest {
         })
     }
     fn cancel(&mut self) -> ComResult<(), NcStatus> {
-        if !matches!(self.state, RequestState::Taken) {
-            self.state = RequestState::Cancelled;
+        self.refresh();
+        match self.state {
+            #[cfg(target_arch = "wasm32")]
+            RequestState::Pending(_) => self.state = RequestState::Cancelled,
+            RequestState::Ready(_) => self.state = RequestState::Cancelled,
+            RequestState::Failed(_) | RequestState::Taken | RequestState::Cancelled => {}
         }
         ComResult::Ok(())
     }

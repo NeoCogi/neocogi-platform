@@ -237,14 +237,14 @@ enum AudioOpenState {
 
 /// Exclusive opening transaction; dropping an untaken request closes/cancels its stream.
 interface IAudioOpenRequest {
-    /// Incorporates asynchronous completion into the request's owned state.
+    /// Adopt completion and any failure of an untaken stream. Both takes and cancel do this first.
     fn poll(&mut self) -> ComResult<AudioOpenState, Status>;
-    /// Independent bounded text for this opening failure; empty while pending or ready.
+    /// Independent bounded text of the last observed failure. Poll to observe new failures.
     fn message(&self) -> ComResult<ComArc<INcString>, Status>;
     /// Takes playback once; a wrong-direction NOINTERFACE leaves the ready stream owned by the request.
     fn take_playback(&mut self) -> ComResult<ComBox<IAudioPlayback>, Status>;
     /// Takes capture once; a wrong-direction NOINTERFACE leaves the ready stream owned by the request.
     fn take_capture(&mut self) -> ComResult<ComBox<IAudioCapture>, Status>;
-    /// Cancels Pending/Ready and closes owned devices; Taken remains terminal.
+    /// Cancel Pending or healthy Ready and close owned devices. Preserve Failed, Taken and Cancelled.
     fn cancel(&mut self) -> ComResult<(), Status>;
 }

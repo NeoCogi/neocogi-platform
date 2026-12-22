@@ -47,6 +47,12 @@ PCM, byte-order and layout variants. The header combines `AudioBackend`, typed
 carries an access policy and `AudioDeviceCount::{Unknown, Known(count), Failed(status)}`.
 Unsupported APIs report Unavailable; there are no masks or sentinel counts.
 
+Both browser directions require callable AudioContext and AudioWorkletNode
+constructors. Capture also requires mediaDevices and callable getUserMedia.
+A missing, non-callable or throwing prerequisite makes that direction
+unavailable. Each open checks again before requesting microphone permission.
+A failed check yields an owned backend failure. Prior snapshots stay unchanged.
+
 Queries never open a microphone/window or running context. SDL initializes only
 its audio subsystem for enumeration. Browser counts remain Unknown, with explicit
 microphone permission/secure-context and output user-activation policies.
@@ -63,7 +69,12 @@ browser permission/worklet initialization may remain Pending. Poll from the
 application event/async loop. Failed carries its status; message returns bounded,
 independently owned text. A matching typed take transfers one Ready stream once;
 a wrong-direction NOINTERFACE preserves it. Playback/capture QI cannot recover the
-opposite capability. Ready streams start Paused.
+opposite capability. Ready streams start Paused. Poll, either take and cancel
+first observe any completed opening and any untaken stream failure. Failure
+takes precedence over cancellation and preserves the first status and text.
+Cancel affects only Pending and healthy Ready requests. The message getter
+returns the last observed diagnostic without polling. After transfer a device
+failure belongs to the stream and the request remains Taken.
 
 Diagnostic normalization limits both UTF-8 length and retained `String` capacity
 to 4096 bytes. Oversized input storage is released after copying only a complete
@@ -81,7 +92,16 @@ Tracks from late permission are stopped without publication. Close is idempotent
 final release also stops tracks, disconnects nodes and unregisters callbacks before
 releasing their Rust closures. Partial construction owns cleanup across every await.
 The pending browser open owns the worklet module URL. It revokes that URL
-once the module settles or the request is cancelled or dropped.
+once the module settles or the request is cancelled or dropped. Pending opens
+retain no frame-sized queues. After the final await, cleanup transfers once to
+the paused graph, including partial connection failure. Capture reserves a
+Rust queue and playback allocates a worklet ring. Late promise handlers may
+retain JavaScript handles until settlement.
+
+Setup acquires the message port once. A port getter exception fails setup.
+A send exception on write, release, reset or stats immediately retires the
+graph because delivery is uncertain. No send is retried. Queue charges, output
+copies, stats flags and reset generations commit only after successful sends.
 
 Start/pause retain PCM and are idempotent in completed phases. Browser promises
 expose Starting/Pausing. A rejected browser control or terminal processor error

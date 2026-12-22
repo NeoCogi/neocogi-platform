@@ -83,6 +83,27 @@ export function probeWorklet(mode) {
     }
   };
 }
+// Save own descriptors so inherited methods and throwing getters are restored exactly.
+export function missingApi(name, mode) {
+  const devices = navigator.mediaDevices;
+  let calls = 0;
+  const saved = [];
+  function replace(object, key, descriptor) {
+    saved.push([object, key, Object.getOwnPropertyDescriptor(object, key)]);
+    Object.defineProperty(object, key, {configurable: true, ...descriptor});
+  }
+  replace(devices, 'getUserMedia', {value() { calls++; return Promise.reject(new Error('unexpected permission')); }});
+  const owner = name === 'mediaDevices' ? navigator : name === 'getUserMedia' ? devices : globalThis;
+  replace(owner, name, mode === 'throw' ? {get() {throw new Error('missing API');}} :
+    {value: mode === 'null' ? null : mode === 'object' ? {} : undefined});
+  return () => {
+    for (const [object, key, descriptor] of saved.reverse()) {
+      if (descriptor) Object.defineProperty(object, key, descriptor);
+      else delete object[key];
+    }
+    return calls;
+  };
+}
 export function probeControl() {
   const devices = navigator.mediaDevices;
   const getMedia = devices.getUserMedia;
@@ -90,7 +111,7 @@ export function probeControl() {
   const resume = AudioContext.prototype.resume;
   const suspend = AudioContext.prototype.suspend;
   const close = AudioContext.prototype.close;
-  let track, node, context, settle, closeAttempts = 0;
+  let track, node, context, settle, badPort = false, closeAttempts = 0;
   devices.getUserMedia = async function (...args) {
     const stream = await getMedia.apply(this, args);
     [track] = stream.getAudioTracks();
@@ -100,6 +121,7 @@ export function probeControl() {
     construct(target, args, newTarget) {
       node = Reflect.construct(target, args, newTarget);
       context = args[0];
+      if (badPort) Object.defineProperty(node, 'port', {get() { throw new Error('injected port getter'); }});
       return node;
     }
   });
@@ -118,6 +140,17 @@ export function probeControl() {
     finish(fail) {
       if (!settle) throw new Error('no pending control');
       const finish = settle; settle = undefined; finish(fail);
+    },
+    connected() { return !!node; },
+    failPort() { badPort = true; },
+    failDuringSend() {
+      node.port.postMessage = () => this.processorFailure();
+    },
+    failSend(release) {
+      const port = node.port;
+      // Seed one complete stereo frame without starting the microphone.
+      if (release) port.onmessage(new MessageEvent('message', {data: [12, 0, [new Float32Array(2), 0]]}));
+      port.postMessage = () => {throw new Error('injected send failure');};
     },
     processorFailure() { node.onprocessorerror.call(node, new Event('processorerror')); },
     trackState() { return track.readyState; },
@@ -165,6 +198,9 @@ extern "C" {
     /// Complete held permission using the browser's real fake-device implementation.
     #[wasm_bindgen(js_name = releaseMedia)]
     fn release_media(previous: &Function) -> Promise;
+    /// Install one missing prerequisite and return the restore function and permission counter.
+    #[wasm_bindgen(js_name = missingApi)]
+    fn missing_api(name: &str, mode: &str) -> Function;
     /// Records real graph/track cleanup while settling one intercepted browser control.
     type ControlProbe;
     #[wasm_bindgen(js_name = probeControl)]
@@ -173,6 +209,14 @@ extern "C" {
     fn hold(this: &ControlProbe, method: &str);
     #[wasm_bindgen(method)]
     fn finish(this: &ControlProbe, fail: bool);
+    #[wasm_bindgen(method)]
+    fn connected(this: &ControlProbe) -> bool;
+    #[wasm_bindgen(method, js_name = failPort)]
+    fn fail_port(this: &ControlProbe);
+    #[wasm_bindgen(method, js_name = failDuringSend)]
+    fn fail_during_send(this: &ControlProbe);
+    #[wasm_bindgen(method, js_name = failSend)]
+    fn fail_send(this: &ControlProbe, release: bool);
     #[wasm_bindgen(method, js_name = processorFailure)]
     fn processor_failure(this: &ControlProbe);
     #[wasm_bindgen(method, js_name = trackState)]
@@ -287,6 +331,159 @@ async fn worklet_module_cleanup(platform: &ComArc<PlatformAbi>, config: AudioCon
                 "late success reopened the request",
             )?;
         }
+    }
+    Ok(())
+}
+
+/// API snapshots are advisory. Every open must recheck prerequisites before permission.
+async fn unavailable_apis(platform: &ComArc<PlatformAbi>, config: AudioConfig) -> Result<(), JsValue> {
+    let original = platform.audio_capabilities().into_result().map_err(status)?;
+    for name in ["AudioContext", "AudioWorkletNode", "mediaDevices", "getUserMedia"] {
+        for mode in ["undefined", "null", "object", "throw"] {
+            let restore = missing_api(name, mode);
+            let result = async {
+                let snapshot = platform.audio_capabilities().into_result().map_err(status)?;
+                let info = snapshot.info().into_result().map_err(status)?;
+                let playback = matches!(name, "mediaDevices" | "getUserMedia");
+                ensure(
+                    matches!(info.playback, AudioSupport::Available { .. }) == playback,
+                    "wrong playback availability",
+                )?;
+                ensure(info.capture == AudioSupport::Unavailable, "missing API advertised capture")?;
+                let mut request = platform.open_audio(AudioDirection::Capture, config).into_result().map_err(status)?;
+                ensure(ready(&mut request).await.is_err(), "missing prerequisite allowed capture")?;
+                ensure(
+                    request.poll().into_result().map_err(status)? == AudioOpenState::Failed(AUDIO_E_BACKEND.code()),
+                    "wrong prerequisite failure",
+                )?;
+                Ok::<_, JsValue>(snapshot)
+            }
+            .await;
+            let calls = restore.call0(&JsValue::NULL)?;
+            ensure(calls.as_f64() == Some(0.), "unsupported capture requested permission")?;
+            ensure(
+                result?.info().into_result().map_err(status)?.capture == AudioSupport::Unavailable,
+                "snapshot changed after restoration",
+            )?;
+        }
+    }
+    ensure(
+        matches!(original.info().into_result().map_err(status)?.capture, AudioSupport::Available { .. }),
+        "snapshot lost capture",
+    )
+}
+
+/// A fault before transfer belongs to the request even between polls or during cancellation.
+async fn untaken_failures(platform: &ComArc<PlatformAbi>, config: AudioConfig) -> Result<(), JsValue> {
+    for direction in [AudioDirection::Capture, AudioDirection::Playback] {
+        for observe in ["cancel", "take", "poll"] {
+            let probe = ScopedControlProbe(probe_control());
+            let mut request = platform.open_audio(direction, config).into_result().map_err(status)?;
+            if observe != "cancel" {
+                ready(&mut request).await?;
+            } else {
+                for _ in 0..2000 {
+                    if probe.0.connected() {
+                        break;
+                    }
+                    tick().await?;
+                }
+                ensure(probe.0.connected(), "worklet never connected")?;
+            }
+            probe.0.processor_failure();
+            if observe == "cancel" {
+                request.cancel().into_result().map_err(status)?;
+            } else if observe == "poll" {
+                ensure(
+                    request.poll().into_result().map_err(status)? == AudioOpenState::Failed(AUDIO_E_BACKEND.code()),
+                    "poll returned a stale ready stream",
+                )?;
+            }
+            let failure = if direction == AudioDirection::Capture {
+                request.take_capture().into_result().err()
+            } else {
+                request.take_playback().into_result().err()
+            };
+            ensure(failure == Some(AUDIO_E_BACKEND), "faulted stream escaped through take")?;
+            request.cancel().into_result().map_err(status)?;
+            ensure(
+                request.poll().into_result().map_err(status)? == AudioOpenState::Failed(AUDIO_E_BACKEND.code()),
+                "failed request lost state",
+            )?;
+            ensure(
+                request.message().into_result().map_err(status)?.to_string().map_err(status)? == "audio worklet processing failed",
+                "lost request failure",
+            )?;
+            ensure(probe.0.close_attempts() == 1, "failed request retired twice")?;
+        }
+    }
+    Ok(())
+}
+
+/// Exercise every outbound transport path, including setup and a transferable write.
+async fn transport_failures(platform: &ComArc<PlatformAbi>, config: AudioConfig) -> Result<(), JsValue> {
+    {
+        let probe = ScopedControlProbe(probe_control());
+        probe.0.fail_port();
+        let mut request = platform.open_audio(AudioDirection::Capture, config).into_result().map_err(status)?;
+        ensure(ready(&mut request).await.is_err(), "port acquisition unexpectedly succeeded")?;
+        ensure(
+            request.message().into_result().map_err(status)?.to_string().map_err(status)? == "injected port getter",
+            "port failure reason",
+        )?;
+        ensure(probe.0.track_state() == "ended" && probe.0.close_attempts() == 1, "port failure leaked graph")?;
+    }
+    for command in ["reset", "release", "stats"] {
+        let probe = ScopedControlProbe(probe_control());
+        let mut request = platform.open_audio(AudioDirection::Capture, config).into_result().map_err(status)?;
+        ready(&mut request).await?;
+        let mut capture = request.take_capture().into_result().map_err(status)?;
+        probe.0.fail_send(command == "release");
+        let mut bytes = NcOutputBuffer::<u8>::new();
+        let failure = match command {
+            "reset" => capture.clear().into_result().err(),
+            "release" => capture.read(bytes.output(0, 8)).into_result().err(),
+            _ => capture.info().into_result().err(),
+        };
+        ensure(failure == Some(AUDIO_E_BACKEND) && bytes.is_empty(), "failed command committed")?;
+        ensure(
+            probe.0.track_state() == "ended" && probe.0.close_attempts() == 1,
+            "failed command left a live capture",
+        )?;
+        probe.0.processor_failure();
+        ensure(
+            capture.failure_message().into_result().map_err(status)?.to_string().map_err(status)? == "injected send failure",
+            "send reason changed",
+        )?;
+        ensure(
+            capture.info().into_result().map_err(status)?.state == AudioState::Failed(AUDIO_E_BACKEND.code()),
+            "send failure was not terminal",
+        )?;
+    }
+    for synchronous_fault in [false, true] {
+        let probe = ScopedControlProbe(probe_control());
+        let mut request = platform.open_audio(AudioDirection::Playback, config).into_result().map_err(status)?;
+        ready(&mut request).await?;
+        let mut playback = request.take_playback().into_result().map_err(status)?;
+        let expected = if synchronous_fault {
+            probe.0.fail_during_send();
+            "audio worklet processing failed"
+        } else {
+            probe.0.fail_send(false);
+            "injected send failure"
+        };
+        ensure(
+            playback.write(NcCopyFromBufferOffset::new(0, &[0; 8])).into_result().err() == Some(AUDIO_E_BACKEND),
+            "write exception ignored",
+        )?;
+        ensure(
+            probe.0.close_attempts() == 1 && playback.info().into_result().map_err(status)?.queued_frames() == 0,
+            "write charged on failure",
+        )?;
+        ensure(
+            playback.failure_message().into_result().map_err(status)?.to_string().map_err(status)? == expected,
+            "wrong first write failure",
+        )?;
     }
     Ok(())
 }
@@ -433,7 +630,10 @@ pub async fn run(platform: ComArc<PlatformAbi>) -> Result<(), JsValue> {
         ..AudioConfig::stereo()
     };
     ensure(capabilities.supports_config(config).map_err(status)?, "default audio config unsupported")?;
+    unavailable_apis(&platform, config).await?;
     worklet_module_cleanup(&platform, config).await?;
+    untaken_failures(&platform, config).await?;
+    transport_failures(&platform, config).await?;
     control_failure_cleanup(&platform, config).await?;
     let mut request = platform.open_audio(AudioDirection::Playback, config).into_result().map_err(status)?;
     {

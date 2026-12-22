@@ -202,6 +202,11 @@ fn native_playback_capture_and_owned_failures() {
     assert_eq!(invalid.poll().into_result().unwrap(), AudioOpenState::Failed(NC_E_INVALID_ARG.code()));
     let text = invalid.message().into_result().unwrap();
     assert_eq!(invalid.take_capture().into_result().err().unwrap(), NC_E_INVALID_ARG);
+    for _ in 0..2 {
+        invalid.cancel().into_result().unwrap();
+        assert_eq!(invalid.poll().into_result().unwrap(), AudioOpenState::Failed(NC_E_INVALID_ARG.code()));
+        assert_eq!(invalid.message().into_result().unwrap().to_string().unwrap(), text.to_string().unwrap());
+    }
     drop(invalid);
     assert!(text.to_string().unwrap().contains("invalid PCM"));
 }
