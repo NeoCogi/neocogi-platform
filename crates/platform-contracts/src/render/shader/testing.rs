@@ -16,6 +16,24 @@ const SELECTED: &str = "(vertex selected () (returns vec4 (builtin position)) (r
 pub fn cases() -> Vec<Case> {
     [
         (
+            "unused linear",
+            "(struct Dummy (v f32 (location 0) (interpolate linear)))",
+            GpuShaderStage::Vertex,
+        ),
+        (
+            "unused repeated location",
+            "(struct Dummy (a vec4 (location 0)) (b f32 (location 0)))",
+            GpuShaderStage::Vertex,
+        ),
+        (
+            "unused repeated builtin",
+            "(struct Dummy (a vec4 (builtin position)) (b vec4 (builtin position)))",
+            GpuShaderStage::Vertex,
+        ),
+        ("unused out of range", "(struct Dummy (a vec4 (location 16)))", GpuShaderStage::Vertex),
+        ("unused matrix", "(struct Dummy (a mat2 (location 0)))", GpuShaderStage::Vertex),
+        ("unused builtin shape", "(struct Dummy (a u32 (builtin position)))", GpuShaderStage::Vertex),
+        (
             "location sixteen",
             "(vertex outside ((p vec4 (location 16))) (returns vec4 (builtin position)) (return p))",
             GpuShaderStage::Vertex,

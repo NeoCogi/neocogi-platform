@@ -1,9 +1,6 @@
 //! Direct SPIR-V 1.0 emission for Vulkan. No other shader compiler is linked.
 use super::{CompileError, access, ir::*, text::reachable};
-use neocogi_platform_contracts::render::{
-    abi::GpuShaderStage,
-    shader::{ShaderInterpolation, ShaderSampling},
-};
+use neocogi_platform_contracts::render::{abi::GpuShaderStage, shader::ShaderQualifier};
 use spirv::{Op, StorageClass as Storage, Decoration as Dec, BuiltIn as Io, GlslStd450Op as Glsl};
 use std::collections::BTreeMap;
 
@@ -1152,13 +1149,15 @@ impl Writer<'_> {
         let variable = self.global(ty, if input { Storage::Input } else { Storage::Output });
         self.entry.push(variable);
         match field.binding.as_ref().unwrap() {
-            Binding::Location(n, i, s) => {
-                self.decorate(variable, Dec::Location, &[*n]);
-                if *i == ShaderInterpolation::Flat && ((self.stage == GpuShaderStage::Vertex && !input) || (self.stage == GpuShaderStage::Fragment && input)) {
-                    self.decorate(variable, Dec::Flat, &[]);
-                }
-                if *s == ShaderSampling::Centroid && ((self.stage == GpuShaderStage::Vertex && !input) || (self.stage == GpuShaderStage::Fragment && input)) {
-                    self.decorate(variable, Dec::Centroid, &[]);
+            Binding::Location(value) => {
+                self.decorate(variable, Dec::Location, &[value.location]);
+                if (self.stage == GpuShaderStage::Vertex && !input) || (self.stage == GpuShaderStage::Fragment && input) {
+                    match value.qualifier {
+                        ShaderQualifier::Flat => self.decorate(variable, Dec::Flat, &[]),
+                        ShaderQualifier::PerspectiveCentroid => self.decorate(variable, Dec::Centroid, &[]),
+                        ShaderQualifier::PerspectiveCenter => {}
+                        _ => unreachable!("validated qualifier"),
+                    }
                 }
             }
             Binding::Builtin(io) => self.decorate(

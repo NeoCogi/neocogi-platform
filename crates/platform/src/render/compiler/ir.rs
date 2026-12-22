@@ -6,7 +6,7 @@ use super::{
 };
 use neocogi_platform_contracts::render::{
     abi::GpuShaderStage,
-    shader::{IoLocation, IoShape, ShaderScalar, ShaderInterpolation, ShaderSampling},
+    shader::{IoLocation, IoShape, ShaderScalar, ShaderQualifier},
 };
 use std::collections::{BTreeMap, BTreeSet};
 
@@ -68,8 +68,8 @@ impl Ty {
 /// An explicit location or one of the supported graphics builtins.
 #[derive(Clone, Debug, Eq, PartialEq)]
 pub(crate) enum Binding {
-    /// Portable location with its explicit normalized interpolation and sampling.
-    Location(u32, ShaderInterpolation, ShaderSampling),
+    /// Normalized reflection validated when the location is declared.
+    Location(IoLocation),
     /// Stage/direction/type-checked graphics builtin.
     Builtin(BuiltinIo),
 }
@@ -350,6 +350,35 @@ pub(crate) enum Stmt {
     /// Resume the innermost while condition.
     Continue,
 }
+/// Count IR nodes and visit every expression, including store destinations,
+/// synthesized captures and conditional children. Shared by the optimizer
+/// and text writers so traversal stays exhaustive as the IR evolves.
+pub(super) fn visit_block(statements: &[Stmt], visit: &mut impl FnMut(&Expr)) -> usize {
+    /// Visit one expression tree without following references into callees.
+    fn walk(expr: &Expr, visit: &mut impl FnMut(&Expr)) -> usize {
+        visit(expr);
+        1 + match &expr.kind {
+            ExprKind::Literal(_) | ExprKind::Local(_) | ExprKind::Resource(_) => 0,
+            ExprKind::Field(base, _) | ExprKind::Swizzle(base, _) | ExprKind::Unary(_, base) => walk(base, visit),
+            ExprKind::Index(a, b, _) | ExprKind::Binary(_, a, b) => walk(a, visit) + walk(b, visit),
+            ExprKind::Call(_, args) | ExprKind::Construct(args) | ExprKind::Builtin(_, args) => args.iter().map(|arg| walk(arg, visit)).sum(),
+        }
+    }
+    statements
+        .iter()
+        .map(|stmt| {
+            1 + match stmt {
+                Stmt::Let(_, value) | Stmt::Return(value) => value.as_ref().map_or(0, |e| walk(e, visit)),
+                Stmt::Borrow(_, value) | Stmt::Capture(_, value) => walk(value, visit),
+                Stmt::Store(target, value) => walk(target, visit) + walk(value, visit),
+                Stmt::If(condition, yes, no) => walk(condition, visit) + visit_block(yes, visit) + visit_block(no, visit),
+                Stmt::While(condition, body) => walk(condition, visit) + visit_block(body, visit),
+                Stmt::Break | Stmt::Continue => 0,
+            }
+        })
+        .sum()
+}
+
 /// Function with complete transitive resource/call metadata derived during validation.
 #[derive(Clone, Debug)]
 pub(crate) struct Function {
@@ -592,6 +621,13 @@ impl Module {
                         if f.ty == Ty::Void || fields.iter().any(|old: &Field| old.name == f.name) {
                             return Err(field.error("duplicate field or void member"));
                         }
+                        if fields.iter().any(|old| match (&old.binding, &f.binding) {
+                            (Some(Binding::Location(a)), Some(Binding::Location(b))) => a.location == b.location,
+                            (Some(Binding::Builtin(a)), Some(Binding::Builtin(b))) => a == b,
+                            _ => false,
+                        }) {
+                            return Err(field.error("duplicate structure IO binding"));
+                        }
                         fields.push(f);
                     }
                     module.structures.push(Structure { name: id, fields });
@@ -739,10 +775,10 @@ impl Module {
     }
     /// Resolves field attributes in one place for members, parameters, and results.
     fn field(&self, node: &Node<'_>, id: &Node<'_>, ty: &Node<'_>, attrs: &[Node<'_>]) -> Result<Field, Diagnostic> {
-        let mut binding = None;
-        let mut interpolation = ShaderInterpolation::Perspective;
-        let mut sampling = ShaderSampling::Center;
-        let mut explicit_interpolation = false;
+        use ShaderQualifier as Q;
+        let mut location = None;
+        let mut builtin = None;
+        let mut qualifier = None;
         let ty = self.ty(ty)?;
         for attr in attrs {
             let a = attr.list()?;
@@ -752,73 +788,72 @@ impl Module {
             match a[0].atom()? {
                 "location" => {
                     arity(attr, a, 2)?;
-                    if binding.is_some() {
+                    if location.is_some() || builtin.is_some() {
                         return Err(attr.error("duplicate IO binding"));
                     }
-                    binding = Some(Binding::Location(a[1].number()?, interpolation, sampling));
+                    location = Some(a[1].number()?);
                 }
                 "builtin" => {
                     arity(attr, a, 2)?;
-                    if binding.is_some() {
+                    if location.is_some() || builtin.is_some() {
                         return Err(attr.error("duplicate IO binding"));
                     }
-                    binding = Some(Binding::Builtin(match a[1].atom()? {
+                    builtin = Some(match a[1].atom()? {
                         "position" => BuiltinIo::Position,
                         "vertex_index" => BuiltinIo::VertexIndex,
                         "instance_index" => BuiltinIo::InstanceIndex,
                         "front_facing" => BuiltinIo::FrontFacing,
                         _ => return Err(a[1].error("unsupported builtin")),
-                    }));
+                    });
                 }
                 "interpolate" => {
-                    if explicit_interpolation {
+                    if qualifier.is_some() {
                         return Err(attr.error("duplicate interpolation attribute"));
                     }
-                    explicit_interpolation = true;
-                    if a.len() < 2 || a.len() > 3 {
+                    if !(2..=3).contains(&a.len()) {
                         return Err(attr.error("expected (interpolate MODE [SAMPLING])"));
                     }
-                    interpolation = match a[1].atom()? {
-                        "perspective" => ShaderInterpolation::Perspective,
-                        "linear" => ShaderInterpolation::Linear,
-                        "flat" => ShaderInterpolation::Flat,
-                        _ => return Err(a[1].error("unsupported interpolation")),
-                    };
-                    if interpolation == ShaderInterpolation::Flat && a.len() == 3 {
-                        return Err(attr.error("flat interpolation cannot carry center or centroid sampling"));
-                    }
-                    sampling = if a.len() == 3 {
-                        match a[2].atom()? {
-                            "center" => ShaderSampling::Center,
-                            "centroid" => ShaderSampling::Centroid,
-                            _ => return Err(a[2].error("sampling must be center or centroid")),
-                        }
-                    } else if interpolation == ShaderInterpolation::Flat {
-                        ShaderSampling::None
-                    } else {
-                        ShaderSampling::Center
-                    };
+                    qualifier = Some(match (a[1].atom()?, a.get(2).map(Node::atom).transpose()?) {
+                        ("flat", None) => Q::Flat,
+                        ("perspective", None | Some("center")) => Q::PerspectiveCenter,
+                        ("perspective", Some("centroid")) => Q::PerspectiveCentroid,
+                        _ => return Err(attr.error("unsupported interpolation or sampling")),
+                    });
                 }
                 _ => return Err(attr.error("unknown IO attribute")),
             }
         }
-        if explicit_interpolation && !matches!(binding, Some(Binding::Location(..))) {
-            return Err(node.error("interpolation requires a location binding"));
-        }
-        if explicit_interpolation && ty.scalar() == Some(Scalar::Uint) && interpolation != ShaderInterpolation::Flat {
-            return Err(node.error("integer locations require flat interpolation"));
-        }
-        if let Some(Binding::Location(n, _, _)) = binding {
-            binding = Some(Binding::Location(
-                n,
-                if ty.scalar() == Some(Scalar::Uint) {
-                    ShaderInterpolation::Flat
-                } else {
-                    interpolation
-                },
-                if ty.scalar() == Some(Scalar::Uint) { ShaderSampling::None } else { sampling },
-            ));
-        }
+        let binding = if let Some(location) = location {
+            let (kind, default) = match ty {
+                Ty::Scalar(Scalar::Float) | Ty::Vector(Scalar::Float, _) => (ShaderScalar::Float32, Q::PerspectiveCenter),
+                Ty::Scalar(Scalar::Uint) | Ty::Vector(Scalar::Uint, _) => (ShaderScalar::Uint32, Q::Flat),
+                _ => return Err(node.error("graphics locations require f32/u32 scalar/vector values")),
+            };
+            let value = IoLocation {
+                location,
+                shape: IoShape { kind, components: ty.lanes() },
+                qualifier: qualifier.unwrap_or(default),
+            };
+            if !value.is_valid() {
+                return Err(node.error("locations must be below sixteen and integer locations must be flat"));
+            }
+            Some(Binding::Location(value))
+        } else {
+            if qualifier.is_some() {
+                return Err(node.error("interpolation requires a location binding"));
+            }
+            if let Some(builtin) = builtin {
+                let expected = match builtin {
+                    BuiltinIo::Position => Ty::Vector(Scalar::Float, 4),
+                    BuiltinIo::VertexIndex | BuiltinIo::InstanceIndex => Ty::Scalar(Scalar::Uint),
+                    BuiltinIo::FrontFacing => Ty::Scalar(Scalar::Bool),
+                };
+                if ty != expected {
+                    return Err(node.error("builtin has an invalid type"));
+                }
+            }
+            builtin.map(Binding::Builtin)
+        };
         Ok(Field {
             name: name(id)?,
             ty,
@@ -938,29 +973,11 @@ impl Module {
         while let Some(field) = pending.pop() {
             let error = |m: &str| Diagnostic { offset: field.offset, message: m.into() };
             match &field.binding {
-                Some(Binding::Location(location, interpolation, sampling)) => {
-                    if *location >= 16
-                        || locations.iter().any(|l: &IoLocation| l.location == *location)
-                        || !matches!(field.ty, Ty::Scalar(Scalar::Float | Scalar::Uint) | Ty::Vector(Scalar::Float | Scalar::Uint, _))
-                    {
-                        return Err(error("graphics locations require unique f32/u32 scalar/vector values below sixteen"));
+                Some(Binding::Location(value)) => {
+                    if locations.iter().any(|l: &IoLocation| l.location == value.location) {
+                        return Err(error("duplicate entry location"));
                     }
-                    if *interpolation == ShaderInterpolation::Linear {
-                        return Err(error("linear interpolation is unavailable in GLSL ES 3.00"));
-                    }
-                    locations.push(IoLocation {
-                        location: *location,
-                        shape: IoShape {
-                            kind: if field.ty.scalar() == Some(Scalar::Uint) {
-                                ShaderScalar::Uint32
-                            } else {
-                                ShaderScalar::Float32
-                            },
-                            components: field.ty.lanes(),
-                        },
-                        interpolation: *interpolation,
-                        sampling: *sampling,
-                    });
+                    locations.push(*value);
                 }
                 Some(Binding::Builtin(b)) => {
                     if !builtins.insert(*b as u8) {
@@ -969,14 +986,13 @@ impl Module {
                     let valid = match b {
                         BuiltinIo::Position => {
                             position = true;
-                            field.ty == Ty::Vector(Scalar::Float, 4)
-                                && ((stage == GpuShaderStage::Vertex && !input) || (stage == GpuShaderStage::Fragment && input))
+                            (stage == GpuShaderStage::Vertex && !input) || (stage == GpuShaderStage::Fragment && input)
                         }
-                        BuiltinIo::VertexIndex | BuiltinIo::InstanceIndex => stage == GpuShaderStage::Vertex && input && field.ty == Ty::Scalar(Scalar::Uint),
-                        BuiltinIo::FrontFacing => stage == GpuShaderStage::Fragment && input && field.ty == Ty::Scalar(Scalar::Bool),
+                        BuiltinIo::VertexIndex | BuiltinIo::InstanceIndex => stage == GpuShaderStage::Vertex && input,
+                        BuiltinIo::FrontFacing => stage == GpuShaderStage::Fragment && input,
                     };
                     if !valid {
-                        return Err(error("builtin has an invalid stage, direction, or type"));
+                        return Err(error("builtin has an invalid stage or direction"));
                     }
                 }
                 None => match field.ty {

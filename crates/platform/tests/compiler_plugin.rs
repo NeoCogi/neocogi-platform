@@ -109,7 +109,7 @@ fn dynamic_platform_plugin_exposes_its_builtin_compiler() {
         // The loaded library's features are independent of this test executable's.
         let python_enabled = std::env::var("NEOCOGI_TEST_SHADER_PYTHON").is_ok_and(|value| value == "1");
         for source in [
-            "(module (vertex vs () (returns vec4 (builtin position)) (return (vec4 0.25 0.5 0.75 1.0))))",
+            "(module (vertex vs ((p vec4 (location 0))) (returns vec4 (builtin position)) (return (+ p (vec4 0.25 0.5 0.75 1.0)))))",
             "@vertex\ndef vs() -> builtin[vec4, position]:\n    return vec4(0.25, 0.5, 0.75, 1.0)\n",
         ] {
             let result = compiler.compile(
@@ -134,6 +134,10 @@ fn dynamic_platform_plugin_exposes_its_builtin_compiler() {
                 .unwrap()
                 .copy()
                 .unwrap();
+            if source.starts_with('(') {
+                assert_eq!(shader.inputs.len(), 1);
+                assert_eq!(shader.inputs[0].qualifier, ShaderQualifier::PerspectiveCenter);
+            }
             match shader.code {
                 neocogi_platform_contracts::render::shader::ShaderCode::Wgsl(s) | neocogi_platform_contracts::render::shader::ShaderCode::GlslEs300(s) => {
                     assert!(s.contains("0.25"))

@@ -506,6 +506,88 @@ fn expanded_operands_remain_runtime_values() {
     }
 }
 
+/// A member can serve as a vertex attribute and fragment varying. Only
+/// varying declarations receive native GL and SPIR-V interpolation flags.
+const QUALIFIERS: &str = "(module
+    (struct Shared (a vec4 (interpolate perspective centroid) (location 0)) (b u32 (location 1)) (c f32 (location 2) (interpolate flat)))
+    (struct Output (position vec4 (builtin position)) (a vec4 (location 0) (interpolate perspective centroid)) (b u32 (location 1)) (c f32 (location 2) (interpolate flat)))
+    (vertex vs ((v Shared)) (returns Output) (return (Output (. v a) (. v a) (. v b) (. v c))))
+    (fragment fs ((v Shared)) (returns vec4 (location 0)) (return (. v a))))";
+
+/// Used types reach the writer via a resource array, an expanded helper and
+/// an immediate projection of a constructor with no named storage.
+const PROJECTED: &str = "(module
+    (struct Never (v vec4))
+    (struct Item (v vec4))
+    (struct Palette (a (array Item 2)))
+    (struct Temp (x vec4))
+    (uniform colors Palette fragment 0)
+    (fn pick ((p Palette)) (returns vec4) (return (. (index (. p a) 0) v)))
+    (fragment fs () (returns vec4 (location 0)) (return (. (Temp (pick colors)) x))))";
+
+/// The COM readback and native writer must agree on normalized metadata.
+#[test]
+fn normalized_qualifiers_link_across_stages() {
+    use neocogi_platform_contracts::render::shader::ShaderQualifier as Q;
+    for target in targets() {
+        let vertex = compile_report(target, GpuShaderStage::Vertex, "vs", QUALIFIERS);
+        let fragment = compile_report(target, GpuShaderStage::Fragment, "fs", QUALIFIERS);
+        assert_eq!(vertex.outputs, fragment.inputs);
+        assert_eq!(vertex.inputs, fragment.inputs);
+        assert_eq!(
+            fragment.inputs.iter().map(|l| l.qualifier).collect::<Vec<_>>(),
+            [Q::PerspectiveCentroid, Q::Flat, Q::Flat]
+        );
+        assert_eq!(fragment.outputs[0].qualifier, Q::PerspectiveCenter);
+        validate(&vertex);
+        validate(&fragment);
+    }
+}
+
+/// Source admission remains global, while text quota covers only the
+/// optimized entry and its dependencies, in original declaration order.
+#[test]
+fn unused_types_take_no_text_quota() {
+    let body = "(fragment fs () (returns vec4 (location 0)) (return (vec4 1.0)))";
+    let fields = (0..40).map(|i| format!("(f{i} vec4)")).collect::<String>();
+    let unused = (0..160).map(|i| format!("(struct S{i} {fields})")).collect::<String>();
+    for target in targets() {
+        let compiler = Compiler::new(target).unwrap();
+        let shader = compile_report(target, GpuShaderStage::Fragment, "fs", PROJECTED);
+        validate(&shader);
+        if let Some(text) = shader.code.wgsl().or_else(|| shader.code.glsl()) {
+            assert!(!text.contains("nc_s0"));
+            assert!(text.contains("nc_s1") && text.contains("nc_s2") && text.contains("nc_s3"), "{text}");
+        }
+        let small = |prefix: &str| {
+            compiler
+                .compile(GpuShaderStage::Fragment, &format!("(module {prefix} {body})"), "fs", 1024)
+                .unwrap()
+        };
+        let base = small("").code;
+        let actual = small(&unused).code;
+        assert_eq!(base.wgsl(), actual.wgsl());
+        assert_eq!(base.glsl(), actual.glsl());
+        assert_eq!(base.spirv(), actual.spirv());
+    }
+}
+
+/// The Python frontend also validates unselected declarations before projection.
+#[cfg(feature = "shader-python")]
+#[test]
+fn unused_python_locations_are_checked_then_pruned() {
+    let entry = "@fragment\ndef fs() -> location[vec4, 0]:\n    return vec4(1.0)\n";
+    let source = format!("class Extra:\n    value: location[vec4, 0, perspective, centroid]\n\n{entry}");
+    rejected_source(&source.replace("perspective, centroid", "linear"), "unsupported interpolation", None);
+    for target in targets() {
+        let shader = compile_report(target, GpuShaderStage::Fragment, "fs", &source);
+        let base = compile_report(target, GpuShaderStage::Fragment, "fs", entry);
+        assert_eq!(shader.code.wgsl(), base.code.wgsl());
+        assert_eq!(shader.code.glsl(), base.code.glsl());
+        validate(&shader);
+    }
+}
+
 /// Validates actual generated WGSL through WGPU's native checked module path.
 #[test]
 #[cfg(feature = "wgpu")]
@@ -528,7 +610,8 @@ fn generated_wgsl_passes_native_module_validation() {
         validate(source, shader.code.wgsl().unwrap());
     }
     let mut programs = operator_sources().into_iter().map(|s| (s, GpuShaderStage::Fragment, "fs")).collect::<Vec<_>>();
-    for source in [TRIANGLE, TEXTURED] {
+    programs.push((PROJECTED.into(), GpuShaderStage::Fragment, "fs"));
+    for source in [TRIANGLE, TEXTURED, QUALIFIERS] {
         programs.push((source.into(), GpuShaderStage::Vertex, "vs"));
         programs.push((source.into(), GpuShaderStage::Fragment, "fs"));
     }

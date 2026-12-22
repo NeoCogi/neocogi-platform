@@ -89,6 +89,31 @@ fn inactive_profile_violations_reject_through_the_resource_factory() {
         )
         .unwrap();
     let factory = controller.resources().into_result().unwrap();
+    // Input syntax is independent of the provider's output format.
+    for (code, accepted) in [
+        (SOURCE, true),
+        ("@vertex fn vs() -> @builtin(position) vec4<f32> { return vec4<f32>(0.0); }", false),
+        (
+            "@vertex\ndef vs() -> builtin[vec4, position]:\n    return vec4(0.0)\n",
+            cfg!(feature = "shader-python"),
+        ),
+    ] {
+        let source = crate::gpu::source::Bytes::source(code.as_bytes().to_vec());
+        let mut result = factory
+            .create_shader_result(GpuShaderStage::Vertex, source.as_com_ref(), NcCopyFromBufferOffset::new(0, b"vs"))
+            .into_result()
+            .unwrap();
+        let status = result.status().into_result().unwrap();
+        if accepted {
+            assert_eq!(status, 0);
+            drop(result.take_shader().into_result().unwrap());
+        } else {
+            use neocogi_com_sdk::ComStringExt;
+            assert_eq!(status, NC_E_INVALID_ARG.code());
+            assert!(!result.message().into_result().unwrap().to_string().unwrap().is_empty());
+        }
+        assert_eq!(gpu.live_bytes(factory.as_com_ref()).unwrap(), 0);
+    }
     for case in admission::cases() {
         let source = crate::gpu::source::Bytes::source(case.source.into_bytes());
         for (stage, entry) in [(GpuShaderStage::Vertex, "selected"), (case.stage, "outside")] {
@@ -157,6 +182,10 @@ enum Fault {
     LocationCount,
     /// Unknown scalar family crosses valid raw storage.
     LocationEnum,
+    /// Exercise each normalized qualifier with initialized wire storage.
+    Qualifier(ShaderScalar, ShaderQualifier),
+    /// Both reads are legal individually, but their interpolation differs.
+    ChangedQualifier,
     /// Repeated location does not gain authority through aggregate counts.
     DuplicateLocation,
     /// Item belongs to the wrong entry direction.
@@ -306,7 +335,7 @@ impl IShaderCompilation for ReportProxy {
     fn inputs(&self) -> ComResult<ComArc<IShaderLocationsAbi>, NcStatus> {
         if matches!(
             self.probe.fault,
-            Fault::LocationCount | Fault::LocationEnum | Fault::DuplicateLocation | Fault::LocationDirection
+            Fault::LocationCount | Fault::LocationEnum | Fault::DuplicateLocation | Fault::LocationDirection | Fault::Qualifier(..) | Fault::ChangedQualifier
         ) || (matches!(self.probe.fault, Fault::ChangedInputs) && self.inputs_seen.replace(true))
         {
             return ComArc::try_new(LocationsProbe { fault: self.probe.fault }).into();
@@ -368,6 +397,11 @@ fn transfer_failures_reentry_and_release_close_are_atomic() {
         (Fault::ChangedInputs, NC_E_INVALID_ARG),
         (Fault::LocationCount, NC_E_OUT_OF_RANGE),
         (Fault::LocationEnum, neocogi_com_sdk::NC_E_INVALID_TAG),
+        (
+            Fault::Qualifier(ShaderScalar::Float32, ShaderQualifier::from_raw(255)),
+            neocogi_com_sdk::NC_E_INVALID_TAG,
+        ),
+        (Fault::ChangedQualifier, NC_E_INVALID_ARG),
         (Fault::DuplicateLocation, NC_E_INVALID_ARG),
         (Fault::LocationDirection, NC_E_INVALID_ARG),
     ] {
@@ -573,13 +607,18 @@ impl IShaderLocations for LocationsProbe {
             if index >= self.len().into_result()? {
                 return Err(NC_E_OUT_OF_RANGE);
             }
-            ComArc::try_new(LocationProbe { fault: self.fault })
+            ComArc::try_new(LocationProbe {
+                fault: self.fault,
+                seen: Cell::new(false),
+            })
         })
     }
 }
 /// Independent item owns only numeric wire values, including open-enum unknown tags.
 #[com_object(persist = false, interfaces(neocogi_platform::render::abi::IShaderLocation))]
 struct LocationProbe {
+    /// The COM getter has a shared receiver. Only the instability test changes its second answer.
+    seen: Cell<bool>,
     /// One finite metadata intervention.
     fault: Fault,
 }
@@ -593,14 +632,38 @@ impl IShaderLocation for LocationProbe {
                 ShaderDirection::Input
             },
             location: 0,
-            scalar: if matches!(self.fault, Fault::LocationEnum) {
-                ShaderScalar::from_raw(255)
-            } else {
-                ShaderScalar::Float32
+            scalar: match self.fault {
+                Fault::LocationEnum => ShaderScalar::from_raw(255),
+                Fault::Qualifier(kind, _) => kind,
+                _ => ShaderScalar::Float32,
             },
             components: 2,
-            interpolation: ShaderInterpolation::None,
-            sampling: ShaderSampling::None,
+            qualifier: match self.fault {
+                Fault::Qualifier(_, q) => q,
+                Fault::ChangedQualifier if self.seen.replace(true) => ShaderQualifier::Flat,
+                _ => ShaderQualifier::PerspectiveCenter,
+            },
         })
+    }
+}
+
+/// A valid generated tag still has to agree with its scalar family.
+#[test]
+fn import_checks_each_location_qualifier() {
+    use ShaderQualifier as Q;
+    for scalar in [ShaderScalar::Float32, ShaderScalar::Uint32] {
+        for qualifier in [Q::Flat, Q::PerspectiveCenter, Q::PerspectiveCentroid] {
+            let (device, _domain, factory, _) = fixture(ShaderTarget::SpirV, Fault::Qualifier(scalar, qualifier), 8 * 1024 * 1024);
+            let source = crate::gpu::source::Bytes::source(SOURCE.as_bytes().to_vec());
+            let result = factory.create_shader(GpuShaderStage::Vertex, source.as_com_ref(), NcCopyFromBufferOffset::new(0, b"vs"));
+            if scalar == ShaderScalar::Uint32 && qualifier != Q::Flat {
+                assert_eq!(result.unwrap_err().status, NC_E_INVALID_ARG);
+            } else {
+                let shader = result.unwrap();
+                let snapshot = device.shader_snapshot(factory.as_com_ref(), shader.as_com_ref()).unwrap();
+                assert_eq!(snapshot.artifact.inputs[0].qualifier, qualifier);
+            }
+            assert_eq!(device.live_bytes(factory.as_com_ref()).unwrap(), 0);
+        }
     }
 }

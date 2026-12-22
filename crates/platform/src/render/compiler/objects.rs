@@ -119,8 +119,7 @@ impl Exports {
                             location: value.location,
                             scalar: value.shape.kind,
                             components: value.shape.components,
-                            interpolation: value.interpolation,
-                            sampling: value.sampling,
+                            qualifier: value.qualifier,
                         },
                     })
                 })

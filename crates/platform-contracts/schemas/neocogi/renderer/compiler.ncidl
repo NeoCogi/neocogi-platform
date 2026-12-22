@@ -14,32 +14,14 @@ enum ShaderDirection: u8 {
     Output,
 }
 
-/// Cross-stage interpolation, including absent qualifiers.
-enum ShaderInterpolation: u8 {
-    /// None interpolation.
-    None,
-    /// Perspective interpolation.
-    Perspective,
-    /// Linear interpolation.
-    Linear,
-    /// Flat interpolation.
+/// Normalized portable interpolation for one graphics location.
+enum ShaderQualifier: u8 {
+    /// Constant across the primitive. Required for unsigned integers.
     Flat,
-}
-
-/// Cross-stage sampling qualifier, including absent qualifiers.
-enum ShaderSampling: u8 {
-    /// None sampling.
-    None,
-    /// Center sampling.
-    Center,
-    /// Centroid sampling.
-    Centroid,
-    /// Sample sampling.
-    Sample,
-    /// First sampling.
-    First,
-    /// Either sampling.
-    Either,
+    /// Perspective-correct interpolation at the pixel center.
+    PerspectiveCenter,
+    /// Perspective-correct interpolation at a covered centroid.
+    PerspectiveCentroid,
 }
 
 /// Actual compiler output; the receiving backend validates this format.
@@ -81,10 +63,8 @@ struct ShaderLocationInfo {
     scalar: ShaderScalar,
     /// Scalar/vector width from one through four.
     components: u8,
-    /// Cross-stage interpolation.
-    interpolation: ShaderInterpolation,
-    /// Cross-stage sample qualification.
-    sampling: ShaderSampling,
+    /// Normalized interpolation shared by both ends of a varying.
+    qualifier: ShaderQualifier,
 }
 
 /// One active read-only uniform block.

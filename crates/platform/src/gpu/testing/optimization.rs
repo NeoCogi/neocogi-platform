@@ -291,7 +291,7 @@ pub fn cases() -> Vec<Case> {
             true,
         ),
     ];
-    let cases: Vec<_> = definitions
+    let mut cases: Vec<_> = definitions
         .into_iter()
         .map(|(name, helpers, body, row, uniform)| Case {
             name,
@@ -300,6 +300,19 @@ pub fn cases() -> Vec<Case> {
             uniform,
         })
         .collect();
+    // Link all three normalized modes in the same real pipeline. Endpoints
+    // have identical values at each vertex, independent of sample position.
+    cases.push(Case {
+        name: "normalized_varyings",
+        source: "(module
+          (struct V (p vec4 (builtin position)) (a f32 (location 0)) (b f32 (location 1) (interpolate perspective centroid)) (c f32 (location 2) (interpolate flat)))
+          (vertex vs ((i u32 (builtin vertex_index))) (returns V)
+            (let points ((array vec2 3) (vec2 -1.0 -1.0) (vec2 3.0 -1.0) (vec2 -1.0 3.0)))
+            (return (V (vec4 (index points i) 0.5 1.0) 1.0 0.0 1.0)))
+          (fragment fs ((v V)) (returns vec4 (location 0)) (return (vec4 (. v a) (. v b) (. v c) 1.0))))".into(),
+        row: [[255,0,255,255];8],
+        uniform:false,
+    });
     #[cfg(feature = "shader-python")]
     let cases = cases.into_iter().chain(python::cases()).collect();
     cases

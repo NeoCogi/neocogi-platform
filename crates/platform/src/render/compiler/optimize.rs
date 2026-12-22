@@ -5,7 +5,6 @@
 //! than copying a complete palette. Ordinary lets and returned snapshots keep
 //! their value semantics. Validation always precedes this pass.
 use super::{access, ir::*};
-use std::collections::BTreeSet;
 
 /// Limits additional IR work, independent of source size and helper-call fanout.
 const EXPANSION_BUDGET: usize = 65_536;
@@ -23,43 +22,13 @@ fn aggregate(module: &Module, ty: &Ty) -> bool {
     }
 }
 
-/// Account for each expression and optionally collect direct calls from rewritten IR.
-fn expression_cost(expression: &Expr, calls: &mut BTreeSet<usize>) -> usize {
-    1 + match &expression.kind {
-        ExprKind::Field(base, _) | ExprKind::Swizzle(base, _) | ExprKind::Unary(_, base) => expression_cost(base, calls),
-        ExprKind::Index(a, b, _) | ExprKind::Binary(_, a, b) => expression_cost(a, calls) + expression_cost(b, calls),
-        ExprKind::Call(index, args) => {
-            calls.insert(*index);
-            args.iter().map(|arg| expression_cost(arg, calls)).sum()
-        }
-        ExprKind::Construct(args) | ExprKind::Builtin(_, args) => args.iter().map(|arg| expression_cost(arg, calls)).sum(),
-        _ => 0,
-    }
-}
-/// Includes control flow and declarations; the same walk refreshes native helper reachability.
-fn block_cost(statements: &[Stmt], calls: &mut BTreeSet<usize>) -> usize {
-    statements
-        .iter()
-        .map(|statement| {
-            1 + match statement {
-                Stmt::Let(_, value) | Stmt::Return(value) => value.as_ref().map_or(0, |value| expression_cost(value, calls)),
-                Stmt::Borrow(_, value) | Stmt::Capture(_, value) => expression_cost(value, calls),
-                Stmt::Store(target, value) => expression_cost(target, calls) + expression_cost(value, calls),
-                Stmt::If(condition, yes, no) => expression_cost(condition, calls) + block_cost(yes, calls) + block_cost(no, calls),
-                Stmt::While(condition, body) => expression_cost(condition, calls) + block_cost(body, calls),
-                Stmt::Break | Stmt::Continue => 0,
-            }
-        })
-        .sum()
-}
-
 /// Whole-module admission metadata remains authoritative. Only call reachability
 /// changes; original reflection and derivative/stage validation are preserved.
 pub(super) fn run(module: &mut Module) {
     let originals = std::mem::take(&mut module.functions);
     let costs: Vec<_> = originals
         .iter()
-        .map(|function| block_cost(&function.body, &mut BTreeSet::new()) + function.locals.len() * 4 + 8)
+        .map(|function| visit_block(&function.body, &mut |_| {}) + function.locals.len() * 4 + 8)
         .collect();
     let mut remaining = EXPANSION_BUDGET;
     let mut functions = Vec::with_capacity(originals.len());
@@ -84,7 +53,11 @@ pub(super) fn run(module: &mut Module) {
         function.locals = rewrite.locals;
         function.body = body;
         function.calls.clear();
-        block_cost(&function.body, &mut function.calls);
+        visit_block(&function.body, &mut |e| {
+            if let ExprKind::Call(index, _) = e.kind {
+                function.calls.insert(index);
+            }
+        });
         functions.push(function);
     }
     module.functions = functions;

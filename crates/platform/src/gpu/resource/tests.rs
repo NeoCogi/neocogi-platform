@@ -693,12 +693,25 @@ fn independent_shader_stages_require_matching_interpolation() {
         neocogi_platform::render::compiler::CompilerObject::new(neocogi_platform::render::shader::ShaderTarget::Wgsl).unwrap(),
     ));
     let (_controller, factory) = resource_group(&device, RenderGroupLimits::default());
-    for (vertex_interpolation, expected) in [("(interpolate flat)", false), ("", true)] {
+    let flat = "(interpolate flat)";
+    let center = "(interpolate perspective center)";
+    let centroid = "(interpolate perspective centroid)";
+    for (vertex_interpolation, fragment_interpolation, expected) in [
+        ("", "", true),
+        ("", center, true),
+        (center, "", true),
+        (centroid, centroid, true),
+        (flat, flat, true),
+        (flat, "", false),
+        ("", centroid, false),
+        (centroid, center, false),
+        (flat, centroid, false),
+    ] {
         let code = format!(
             r#"(module
   (struct V (p vec4 (builtin position)) (color vec4 (location 0) {vertex_interpolation}))
   (vertex vs () (returns V) (return (V (vec4 0.0 0.0 0.5 1.0) (vec4 1.0))))
-  (fragment fs ((color vec4 (location 0))) (returns vec4 (location 0)) (return color)))"#
+  (fragment fs ((color vec4 (location 0) {fragment_interpolation})) (returns vec4 (location 0)) (return color)))"#
         );
         let input = crate::gpu::source::Bytes::source(code.into_bytes());
         let vertex = factory

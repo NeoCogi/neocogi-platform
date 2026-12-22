@@ -257,26 +257,12 @@ fn locations(list: ComArc<IShaderLocationsAbi>, stage: GpuShaderStage, direction
     for index in 0..count {
         let item = list.get(index).into_result()?;
         let v = item.info().into_result()?;
-        if v.stage != stage
-            || v.direction != direction
-            || v.location >= 16
-            || !(1..=4).contains(&v.components)
-            || values.iter().any(|old| old.location == v.location)
-            || !matches!(v.scalar, ShaderScalar::Float32 | ShaderScalar::Uint32)
-            || !matches!(
-                v.interpolation,
-                ShaderInterpolation::None | ShaderInterpolation::Perspective | ShaderInterpolation::Linear | ShaderInterpolation::Flat
-            )
-            || !matches!(
-                v.sampling,
-                ShaderSampling::None
-                    | ShaderSampling::Center
-                    | ShaderSampling::Centroid
-                    | ShaderSampling::Sample
-                    | ShaderSampling::First
-                    | ShaderSampling::Either
-            )
-        {
+        let location = IoLocation {
+            location: v.location,
+            shape: IoShape { kind: v.scalar, components: v.components },
+            qualifier: v.qualifier,
+        };
+        if v.stage != stage || v.direction != direction || !location.is_valid() || values.iter().any(|old| old.location == v.location) {
             return Err(NC_E_INVALID_ARG);
         }
         let again = item.info().into_result()?;
@@ -285,17 +271,11 @@ fn locations(list: ComArc<IShaderLocationsAbi>, stage: GpuShaderStage, direction
             || v.location != again.location
             || v.scalar != again.scalar
             || v.components != again.components
-            || v.interpolation != again.interpolation
-            || v.sampling != again.sampling
+            || v.qualifier != again.qualifier
         {
             return Err(NC_E_INVALID_ARG);
         }
-        values.push(IoLocation {
-            location: v.location,
-            shape: IoShape { kind: v.scalar, components: v.components },
-            interpolation: v.interpolation,
-            sampling: v.sampling,
-        });
+        values.push(location);
     }
     if list.len().into_result()? != count {
         return Err(NC_E_INVALID_ARG);

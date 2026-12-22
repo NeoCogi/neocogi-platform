@@ -1,7 +1,7 @@
 //! Immutable portable shader contracts, plain snapshots and bounded ABI import.
 #![deny(missing_docs)]
 use neocogi_platform_contracts::render::abi::GpuShaderStage;
-pub use abi::{ShaderScalar, ShaderInterpolation, ShaderSampling, ShaderTarget};
+pub use abi::{ShaderScalar, ShaderQualifier, ShaderTarget};
 // The renderer namespace owns the generated compiler contracts; this module owns
 // only Rust snapshots, reflection and bounded readers of those same ABI definitions.
 use crate::render::abi;
@@ -23,16 +23,29 @@ pub struct IoShape {
 }
 
 /// One user location in an entry point's input/output interface.
-#[derive(Clone, Debug, Eq, PartialEq)]
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub struct IoLocation {
     /// Portable location, below sixteen.
     pub location: u32,
     /// Required scalar/vector interpretation.
     pub shape: IoShape,
-    /// Cross-stage interpolation must agree even when scalar/vector shapes match.
-    pub interpolation: ShaderInterpolation,
-    /// Cross-stage sampling qualifier; matching names alone do not establish linkage.
-    pub sampling: ShaderSampling,
+    /// Normalized interpolation must agree at both ends of a varying.
+    pub qualifier: ShaderQualifier,
+}
+
+impl IoLocation {
+    /// Shared declaration and COM admission rule, including unknown raw tags.
+    /// Each containing interface checks uniqueness and direction separately.
+    pub fn is_valid(&self) -> bool {
+        use ShaderQualifier as Q;
+        self.location < 16
+            && (1..=4).contains(&self.shape.components)
+            && match self.shape.kind {
+                ShaderScalar::Float32 => matches!(self.qualifier, Q::Flat | Q::PerspectiveCenter | Q::PerspectiveCentroid),
+                ShaderScalar::Uint32 => self.qualifier == Q::Flat,
+                _ => false,
+            }
+    }
 }
 
 /// Uniform metadata copied out of compiler IR before publication.

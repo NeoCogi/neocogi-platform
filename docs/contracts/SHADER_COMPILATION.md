@@ -107,6 +107,17 @@ scalars or vectors only, with no duplicates and locations below sixteen.
 Entry structure members have direct builtin/location bindings; nested IO
 structures and IO attributes on helper signatures reject.
 
+Every declared structure checks the shape of each bound member and rejects
+duplicate locations or builtins, even when no entry uses that structure.
+Reflection carries one `ShaderQualifier` per location. Floating-point values
+default to `PerspectiveCenter` and also allow `PerspectiveCentroid` and
+`Flat`. Unsigned values always use `Flat`. An explicit `flat` takes no
+sampling argument. Both sides of a varying must agree on the normalized
+qualifier. Rebuild producers and consumers together for the changed
+`ShaderLocationInfo` signature. Generated text includes only structures
+needed by the selected optimized functions and their resources. Validation
+and source limits still cover the complete module.
+
 Types are `f32`, `i32`, `u32`, `bool`, `vec2`..`vec4`, `ivec2`..`ivec4`,
 `uvec2`..`uvec4`, `bvec2`..`bvec4`, `mat2`..`mat4`, rectangular `matCxR`,
 `(array TYPE COUNT)`, and named structures. Decimal/exponent literals are finite

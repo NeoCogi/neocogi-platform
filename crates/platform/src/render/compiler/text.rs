@@ -5,10 +5,7 @@ use super::access;
 #[cfg(any(test, feature = "wgpu", feature = "test-support", feature = "glow", feature = "webgl"))]
 use super::CompileError;
 #[cfg(any(test, feature = "wgpu", feature = "test-support", feature = "glow", feature = "webgl"))]
-use neocogi_platform_contracts::render::{
-    abi::GpuShaderStage,
-    shader::{ShaderInterpolation, ShaderSampling},
-};
+use neocogi_platform_contracts::render::{abi::GpuShaderStage, shader::ShaderQualifier};
 #[cfg(any(test, feature = "wgpu", feature = "test-support", feature = "glow", feature = "webgl", feature = "vulkan"))]
 use std::collections::BTreeSet;
 #[cfg(any(test, feature = "wgpu", feature = "test-support", feature = "glow", feature = "webgl"))]
@@ -292,26 +289,64 @@ impl Writer<'_> {
                     BuiltinIo::FrontFacing => "front_facing",
                 }
             ),
-            Some(Binding::Location(n, i, s)) => format!(
-                "@location({n}) {}",
-                if *i == ShaderInterpolation::Flat {
-                    "@interpolate(flat) ".into()
-                } else {
-                    format!(
-                        "@interpolate(perspective, {}) ",
-                        if *s == ShaderSampling::Centroid { "centroid" } else { "center" }
-                    )
-                }
-            ),
+            Some(Binding::Location(value)) => {
+                let qualifier = match value.qualifier {
+                    ShaderQualifier::Flat => "flat",
+                    ShaderQualifier::PerspectiveCenter => "perspective, center",
+                    ShaderQualifier::PerspectiveCentroid => "perspective, centroid",
+                    _ => unreachable!("validated qualifier"),
+                };
+                format!("@location({}) @interpolate({qualifier}) ", value.location)
+            }
             None => String::new(),
         }
     }
+    /// Mark the selected functions' concrete types, including expressions
+    /// without named storage. Parameters already occupy the initial locals.
+    /// Fields refer only to earlier structures, so one reverse pass closes
+    /// the set even for a deeply shared type graph.
+    fn referenced_structures(&self, functions: &[usize]) -> BTreeSet<usize> {
+        let mut used = BTreeSet::new();
+        /// Arrays can be the only reference to their element type.
+        fn mark_type(ty: &Ty, used: &mut BTreeSet<usize>) {
+            let mut ty = ty;
+            while let Ty::Array(element, _) = ty {
+                ty = element;
+            }
+            if let Ty::Struct(id) = ty {
+                used.insert(*id);
+            }
+        }
+        for &id in functions {
+            let mut mark = |ty: &Ty| mark_type(ty, &mut used);
+            let f = &self.m.functions[id];
+            mark(&f.result.ty);
+            for local in &f.locals {
+                mark(&local.ty);
+            }
+            for &resource in &f.resources {
+                mark(&self.m.resources[resource].ty);
+            }
+            visit_block(&f.body, &mut |e| mark(&e.ty));
+        }
+        for (id, structure) in self.m.structures.iter().enumerate().rev() {
+            if used.contains(&id) {
+                for field in &structure.fields {
+                    mark_type(&field.ty, &mut used);
+                }
+            }
+        }
+        used
+    }
+
     /// Emits structures, selected resources, reachable functions, and one native entry wrapper.
     fn module(&mut self, index: usize) {
         if self.gl {
             self.line("#version 300 es\nprecision highp float;\nprecision highp int;");
         }
-        for (i, s) in self.m.structures.iter().enumerate() {
+        let functions = reachable(self.m, index);
+        for i in self.referenced_structures(&functions) {
+            let s = &self.m.structures[i];
             self.line(format!("struct nc_s{i} {{"));
             for (j, f) in s.fields.iter().enumerate() {
                 let declaration = self.decl(&f.ty, &format!("m{j}"));
@@ -347,7 +382,7 @@ impl Writer<'_> {
         if self.gl {
             self.interface_declarations(index);
         }
-        for i in reachable(self.m, index) {
+        for i in functions {
             self.function(i, index);
         }
         if self.gl {
@@ -959,7 +994,8 @@ impl Writer<'_> {
                 self.leaves(field, String::new(), &mut leaves);
             }
             for (field, _) in leaves {
-                if let Some(Binding::Location(n, i, s)) = field.binding {
+                if let Some(Binding::Location(value)) = field.binding {
+                    let n = value.location;
                     let vertex_input = stage == GpuShaderStage::Vertex && input;
                     let fragment_output = stage == GpuShaderStage::Fragment && !input;
                     let name = if vertex_input {
@@ -976,9 +1012,9 @@ impl Writer<'_> {
                     };
                     let interpolation = if vertex_input || fragment_output {
                         ""
-                    } else if i == ShaderInterpolation::Flat {
+                    } else if value.qualifier == ShaderQualifier::Flat {
                         "flat "
-                    } else if s == ShaderSampling::Centroid {
+                    } else if value.qualifier == ShaderQualifier::PerspectiveCentroid {
                         "centroid "
                     } else {
                         ""
@@ -1001,7 +1037,8 @@ impl Writer<'_> {
                 BuiltinIo::InstanceIndex => "uint(gl_InstanceID)".into(),
                 BuiltinIo::FrontFacing => "gl_FrontFacing".into(),
             },
-            Binding::Location(n, ..) => {
+            Binding::Location(value) => {
+                let n = value.location;
                 if stage == GpuShaderStage::Vertex && input {
                     format!("nc_attribute{n}")
                 } else if stage == GpuShaderStage::Fragment && !input {
