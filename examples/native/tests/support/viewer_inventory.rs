@@ -5,6 +5,8 @@ use neocogi_scene_contracts::abi::{
     ISceneAbi, IScene, ISceneVtblFor, SceneInfo, IMeshAbi, IMaterialAbi, IImage, IImageAbi, IImageVtblFor, ImageSize, IAnimationAbi,
 };
 use neocogi_com_sdk::{ComRef, NcOutputWriter, NC_E_INVALID_ARG, NC_E_OUT_OF_RANGE};
+#[cfg(all(feature = "test-support", feature = "glow"))]
+use neocogi_platform_examples::sdk::gpu::testing::trace_uniform_uploads;
 
 /// Compare the complete indexed inventory before projecting either scene into viewer slots.
 fn compare_conversion(file: &std::path::Path) -> [ComArc<ISceneAbi>; 2] {
@@ -231,6 +233,68 @@ fn dense_slots_preserve_shared_images_and_original_pose_order() {
     }
 }
 
+/// With the sky hidden, lighting and camera precede the three selected material
+/// records and four mesh palettes. These lengths distinguish all four roles.
+#[cfg(all(feature = "test-support", feature = "glow"))]
+const SHARED_FRAME: [usize; 9] = {
+    let material = material::UNIFORM_BYTES as usize;
+    let palette = MAX_JOINTS * 64;
+    [
+        environment::UNIFORM_BYTES as usize,
+        64,
+        material,
+        material,
+        material,
+        palette,
+        palette,
+        palette,
+        palette,
+    ]
+};
+
+/// Observe the deployed viewer through the linked Platform's upload boundary.
+/// A second frame must refresh each selected material exactly once again.
+#[cfg(all(feature = "test-support", feature = "glow"))]
+#[test]
+#[ignore = "requires native SDL GLES and the fetched HDR panorama"]
+fn staged_viewer_shares_material_uploads_across_draws() {
+    use neocogi_com_sdk::{PluginOrigin, guid_from_qualified_name};
+    use neocogi_platform_examples::{Application, viewer_filename};
+    let _native = NATIVE_SESSION.lock().unwrap();
+    let mut host = crate::assembly::staged();
+    let dir = tempfile::tempdir().unwrap();
+    let sources = compare_conversion(&shared_scene(dir.path()));
+    let viewer = host.viewer().unwrap();
+    let info = host
+        .runtime()
+        .plugin_info(guid_from_qualified_name("neocogi.examples.viewer"))
+        .unwrap()
+        .unwrap();
+    let path = host.directory().join(viewer_filename());
+    assert_eq!(info.origin, PluginOrigin::Dynamic { path });
+    let environment = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("gltf/assets/Cannon_Exterior.hdr");
+    for (kind, source) in [Source::Gltf, Source::Ncb].into_iter().zip(sources) {
+        let platform = host.platform(None, Application::Viewer(kind)).unwrap();
+        let mut session = viewer.prepare(source.as_com_ref()).into_result().unwrap();
+        drop(source);
+        let (result, uploads) = trace_uniform_uploads(|| {
+            session.run(
+                platform.as_com_ref(),
+                NcCopyFromBufferOffset::new(0, b"staged material capture"),
+                NcCopyFromBufferOffset::new(0, environment.to_str().unwrap().as_bytes()),
+                ViewerOptions {
+                    frames: 2,
+                    exposure: 1.,
+                    skybox: false,
+                    playback: Playback::Fixed(0.),
+                },
+            )
+        });
+        assert_eq!(result.into_result(), Ok(2), "{kind:?}");
+        assert_eq!(uploads, SHARED_FRAME.repeat(2), "{kind:?}");
+    }
+}
+
 /// Real driver buffers capture three selected material records and four mesh palettes.
 #[cfg(all(feature = "test-support", feature = "glow"))]
 #[test]
@@ -260,9 +324,9 @@ fn shared_material_records_once_per_frame_with_real_buffers() {
             if frame == 1 {
                 camera.input(UiInput::Scroll(Point { x: 0, y: -160 }));
             }
-            graphics.upload_counts = UploadCounts::default();
-            target.render(&mut graphics, &camera, frame as f32, &lighting, frame as u64 + 1).unwrap();
-            assert_eq!(graphics.upload_counts, UploadCounts { materials: 3, skins: 4 });
+            let (result, uploads) = trace_uniform_uploads(|| target.render(&mut graphics, &camera, frame as f32, &lighting, frame as u64 + 1));
+            result.unwrap();
+            assert_eq!(uploads, SHARED_FRAME);
             native.probe.pixels().unwrap()
         });
         assert_ne!(pixels[0], pixels[1], "camera movement must change covered pixels");
@@ -305,10 +369,11 @@ fn failed_material_upload_stops_before_any_palette_capture() {
     }))
     .unwrap();
     let (center, radius) = scene.bounds();
-    let failure = target.render(&mut graphics, &Camera::new(center, radius, size), 0., &lighting, 1).unwrap_err();
+    let (result, uploads) = trace_uniform_uploads(|| target.render(&mut graphics, &Camera::new(center, radius, size), 0., &lighting, 1));
+    let failure = result.unwrap_err();
     assert_eq!(failure.status, NC_E_INVALID_ARG);
     assert_eq!(&*calls.borrow(), &["uniform upload"]);
-    assert_eq!(graphics.upload_counts, UploadCounts { materials: 1, skins: 0 });
+    assert_eq!(uploads, SHARED_FRAME[..3], "only lighting, camera and the first material succeeded");
 }
 
 /// A selected invalid reference or incomplete pixel read never produces a partial scene.

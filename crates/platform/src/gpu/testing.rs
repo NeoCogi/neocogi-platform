@@ -8,6 +8,35 @@ use crate::gpu::{
 use neocogi_platform::render::source::{DriverIdentity, new_driver_identity};
 use std::{cell::Cell, rc::Rc};
 
+thread_local! {
+    /// Generated calls from a staged client enter the linked driver on the
+    /// recording thread. Keep no borrow or client callback across that boundary.
+    static UNIFORM_UPLOADS: Cell<Option<Vec<usize>>> = const { Cell::new(None) };
+}
+
+/// Collect byte counts of successful, nonempty uniform uploads in call order.
+/// Only the innermost scope on this thread receives writes. No buffers are retained.
+pub fn trace_uniform_uploads<T>(run: impl FnOnce() -> T) -> (T, Vec<usize>) {
+    /// Restore the enclosing trace or disable collection even on unwind.
+    struct Restore(Option<Vec<usize>>);
+    impl Drop for Restore {
+        fn drop(&mut self) {
+            UNIFORM_UPLOADS.set(self.0.take());
+        }
+    }
+    let _restore = Restore(UNIFORM_UPLOADS.replace(Some(Vec::new())));
+    let result = run();
+    (result, UNIFORM_UPLOADS.take().unwrap())
+}
+
+/// Record only committed writes. The caller still has exclusive buffer access.
+pub(crate) fn uniform_uploaded(len: usize) {
+    if let Some(mut trace) = UNIFORM_UPLOADS.take() {
+        trace.push(len);
+        UNIFORM_UPLOADS.set(Some(trace));
+    }
+}
+
 /// Counter/fault state only: no resource owners, submissions, channel endpoints or UI authority.
 pub struct Core {
     /// Explicit immutable format for compiler transfer regressions.

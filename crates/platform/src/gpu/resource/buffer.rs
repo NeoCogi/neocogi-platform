@@ -264,6 +264,10 @@ impl<B: NativeResources> IGpuBuffer for BufferOwner<B> {
             bytes[range].copy_from_slice(data.as_slice());
             state.slots[slot].changed();
             state.current = slot;
+            #[cfg(any(test, feature = "test-support"))]
+            if matches!(state.info.desc, GpuBufferDesc::Uniform { .. }) {
+                crate::gpu::testing::uniform_uploaded(data.len());
+            }
             Ok(())
         })
     }

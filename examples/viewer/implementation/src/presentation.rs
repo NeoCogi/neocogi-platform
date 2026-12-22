@@ -124,16 +124,6 @@ struct GpuMaterial {
     parameters: TypedGpuBuffer<u8>,
 }
 
-/// Test-only counts after successful uploads against real driver-owned buffers.
-#[cfg(test)]
-#[derive(Clone, Copy, Default, Debug, PartialEq, Eq)]
-struct UploadCounts {
-    /// Material parameter versions uploaded this frame.
-    materials: usize,
-    /// Mesh palette versions uploaded this frame.
-    skins: usize,
-}
-
 /// Rendering state separate from imported scene semantics and camera interaction.
 struct Graphics {
     /// Animation is the only plugin state retained after GPU upload.
@@ -162,9 +152,6 @@ struct Graphics {
     sky: TypedGpuBuffer<u8>,
     /// Shared by all material draws and the optional background.
     lighting: TypedGpuBuffer<u8>,
-    /// Successful upload calls observed after each test recording.
-    #[cfg(test)]
-    upload_counts: UploadCounts,
 }
 
 /// Validate all selected materials without allocating packed pixels or opening the window.
@@ -356,8 +343,6 @@ impl Graphics {
             camera: uniform(64)?,
             sky: uniform(64)?,
             lighting: uniform(u64::from(environment::UNIFORM_BYTES))?,
-            #[cfg(test)]
-            upload_counts: UploadCounts::default(),
             mesh_ccw,
             mesh_cw,
             mesh_two_sided_ccw,
@@ -389,10 +374,6 @@ impl Graphics {
         // uniform versions at each draw, so shared slots cannot change mid-recording.
         for material in &mut self.materials {
             material.parameters.upload(0, &pack_parameters(material, eye))?;
-            #[cfg(test)]
-            {
-                self.upload_counts.materials += 1;
-            }
         }
         for (index, mesh) in self.meshes.iter_mut().enumerate() {
             let mut palette = self.pose.palette(index, mesh.joints)?.peekable();
@@ -411,10 +392,6 @@ impl Graphics {
                 matrix_bytes(&mut skin, palette.next().unwrap_or_else(rs_math3d::Mat4f::identity));
             }
             mesh.skin.upload(0, &skin)?;
-            #[cfg(test)]
-            {
-                self.upload_counts.skins += 1;
-            }
             view.bind_uniform_buffer(GpuShaderStage::Vertex, 1, mesh.skin.as_gpu_buffer(), 0, skin.len() as u64)
                 .into_result()?;
             view.bind_uniform_buffer(

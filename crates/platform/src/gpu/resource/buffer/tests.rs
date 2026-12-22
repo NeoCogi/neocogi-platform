@@ -19,6 +19,26 @@ fn setup() -> (GpuDevice<Backend>, ComBox<IRenderResourceGroupAbi>, ComArc<IRend
     (gpu, domain, resources)
 }
 
+/// The trace belongs to the active scope. Neither a rejected upload, an empty
+/// transfer nor a different resource role may inflate a frame's uniform counts.
+#[test]
+fn uniform_trace_observes_only_committed_writes_in_its_scope() {
+    let (_gpu, _domain, resources) = setup();
+    let mut uniform = resources.create_streamed_buffer(GpuBufferDesc::Uniform { byte_len: 16 }).into_result().unwrap();
+    let mut vertex = resources.create_dynamic_buffer(GpuBufferDesc::Vertex { byte_len: 16 }).into_result().unwrap();
+    let (inner, outer) = testing::trace_uniform_uploads(|| {
+        testing::write_buffer(uniform.as_com_mut(), 0, &[0; 16]).unwrap();
+        testing::write_buffer(vertex.as_com_mut(), 0, &[0; 16]).unwrap();
+        assert_eq!(testing::write_buffer(uniform.as_com_mut(), 0, &[0; 17]), Err(NC_E_OUT_OF_RANGE));
+        testing::write_buffer(uniform.as_com_mut(), 0, &[]).unwrap();
+        let ((), inner) = testing::trace_uniform_uploads(|| testing::write_buffer(uniform.as_com_mut(), 0, &[0; 8]).unwrap());
+        testing::write_buffer(uniform.as_com_mut(), 0, &[0; 4]).unwrap();
+        inner
+    });
+    assert_eq!(inner, [8]);
+    assert_eq!(outer, [16, 4]);
+}
+
 /// Byte offsets address the resource; input slice indices always begin at zero.
 #[test]
 fn copied_transfers_preserve_dynamic_bytes_and_publish_exact_read_prefixes() {
