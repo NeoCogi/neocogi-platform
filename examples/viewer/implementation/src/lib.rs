@@ -74,7 +74,7 @@ impl IViewerSession for Session {
                 return Err(NC_E_INVALID_ARG);
             }
             present(*scene, platform, text(&title)?, std::path::Path::new(text(&environment)?), options).map_err(|message| {
-                self.state = SessionState::Closed(message);
+                self.state = SessionState::Closed(neocogi_scene_contracts::failure(message));
                 NC_E_LOAD_FAILED
             })
         })

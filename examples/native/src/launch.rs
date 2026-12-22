@@ -17,7 +17,7 @@ pub(crate) fn load_scene(loader: &ComArc<ISceneLoaderAbi>, path: &Path) -> Resul
         report
             .diagnostic()
             .into_result()
-            .and_then(|s| s.to_string_bounded(16 * 1024))
+            .and_then(|s| s.to_string_bounded(neocogi_scene_contracts::MAX_DIAGNOSTIC_BYTES))
             .unwrap_or_else(|e| format!("scene import failed ({e})"))
     })
 }
@@ -150,7 +150,7 @@ pub fn run(model: &str) -> Result<(), String> {
             session
                 .diagnostic()
                 .into_result()
-                .and_then(|s| s.to_string_bounded(16 * 1024))
+                .and_then(|s| s.to_string_bounded(neocogi_scene_contracts::MAX_DIAGNOSTIC_BYTES))
                 .ok()
                 .filter(|s| !s.is_empty())
                 .unwrap_or_else(|| format!("viewer failed ({e})"))

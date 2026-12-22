@@ -1,7 +1,7 @@
 //! One bounded NCB document per scene. The dynamic format plugin controls the
 //! encoding. The scene schema stores actual components and complete animation.
 use super::scene::{Image, Primitive, Rig, Scene, ValidatedScene, MAX_IMAGE_BYTES};
-use neocogi_scene_contracts::abi::Material;
+use neocogi_scene_contracts::{abi::Material, diagnostic};
 use neocogi_com_sdk::{
     ComSerialize, ComDeserialize, RuntimeHandle, guid_from_qualified_name,
     serialization::{Format, ISerializationPluginAbi, Limits},
@@ -117,11 +117,11 @@ pub fn save(runtime: RuntimeHandle, scene: Scene, images: Vec<Vec<u8>>, path: &P
     };
     let bytes = format(runtime)?.serialize(&document).map_err(|e| format!("encode NCB: {e}"))?;
     drop(document);
-    let mut file = File::create_new(path).map_err(|e| format!("{}: {e}", path.display()))?;
+    let mut file = File::create_new(path).map_err(|e| diagnostic(format_args!("create NCB: {e} ({})", path.display())))?;
     if let Err(e) = file.write_all(&bytes).and_then(|_| file.flush()) {
         drop(file);
         let _ = std::fs::remove_file(path);
-        return Err(format!("{}: {e}", path.display()));
+        return Err(diagnostic(format_args!("write NCB: {e} ({})", path.display())));
     }
     Ok(())
 }
@@ -132,13 +132,13 @@ pub fn load(runtime: RuntimeHandle, path: &Path) -> Result<ValidatedScene, Strin
     let mut bytes = Vec::new();
     File::open(path)
         .and_then(|file| file.take(LIMITS.bytes as u64 + 1).read_to_end(&mut bytes))
-        .map_err(|e| format!("{}: {e}", path.display()))?;
+        .map_err(|e| diagnostic(format_args!("read NCB: {e} ({})", path.display())))?;
     if bytes.len() > LIMITS.bytes {
         return Err("NCB scene exceeds 128 MiB".into());
     }
     let doc = format(runtime)?
         .deserialize::<Document>(&bytes)
-        .map_err(|e| format!("{}: invalid NCB scene ({e})", path.display()))?;
+        .map_err(|e| diagnostic(format_args!("decode NCB: invalid NCB scene ({e}) ({})", path.display())))?;
     doc.unpack()
 }
 

@@ -57,7 +57,12 @@ fn rejected_imports_preserve_per_load_diagnostics() {
         assert!(scene.is_none());
         let diagnostic = report.diagnostic().into_result().unwrap();
         drop(report);
-        assert!(diagnostic.to_string_bounded(16384).unwrap().contains(file));
+        assert!(
+            diagnostic
+                .to_string_bounded(neocogi_scene_contracts::MAX_DIAGNOSTIC_BYTES)
+                .unwrap()
+                .contains(file)
+        );
     }
 }
 
@@ -83,19 +88,17 @@ fn animated_palettes_survive_scene_release() {
 /// The actual viewer plugin consumes a borrowed scene once. Its operation
 /// diagnostic survives root release and a rejected attempt to rerun it.
 #[test]
-#[ignore = "requires fetched BrainStem and a prepared Platform"]
+#[cfg_attr(feature = "dynamic", ignore = "requires a prepared Platform")]
 fn viewer_session_outlives_source_and_reports_a_single_run() {
     use neocogi_viewer_contracts::abi::{Playback, ViewerOptions};
     let mut host = assembly::staged();
     let platform = host.platform(assembly::backend().as_deref(), Application::Viewer(Source::Gltf)).unwrap();
     let viewer = host.viewer().unwrap();
     let dir = tempfile::tempdir().unwrap();
-    let missing = dir.path().join("missing.hdr");
-    let source = launch::load_scene(
-        &host.loader(Source::Gltf).unwrap(),
-        &Path::new(env!("CARGO_MANIFEST_DIR")).join("gltf/assets/BrainStem.glb"),
-    )
-    .unwrap();
+    let missing = dir.path().join(format!("{}.hdr", "x".repeat(18_000)));
+    let cause = std::fs::read(&missing).unwrap_err();
+    let asset = triangle_asset::write_triangle(dir.path(), None, None, |_, _, _| {});
+    let source = launch::load_scene(&host.loader(Source::Gltf).unwrap(), &asset).unwrap();
     let mut session = viewer.prepare(source.as_com_ref()).into_result().unwrap();
     drop(source);
     drop(viewer);
@@ -118,7 +121,9 @@ fn viewer_session_outlives_source_and_reports_a_single_run() {
     assert_eq!(run(&mut session), Err(NC_E_INVALID_ARG));
     let error = session.diagnostic().into_result().unwrap();
     drop(session);
-    assert!(error.to_string_bounded(4096).unwrap().contains("missing.hdr"));
+    let message = error.to_string_bounded(neocogi_scene_contracts::MAX_DIAGNOSTIC_BYTES).unwrap();
+    assert_eq!(message.len(), neocogi_scene_contracts::MAX_DIAGNOSTIC_BYTES);
+    assert!(message.starts_with(&format!("read HDR: {cause}")), "{message}");
 }
 
 /// Compare every material, pixel, vertex and index as well as several poses.
@@ -259,4 +264,75 @@ fn invalid_node_transforms_are_owned_file_errors() {
         assert!(scene.is_some());
         assert!(success.diagnostic().into_result().unwrap().to_string().unwrap().is_empty());
     }
+}
+
+/// Oversized URI diagnostics must preserve their cause through the bounded
+/// read at both application entry points, even after the provider is released.
+#[test]
+fn file_errors_keep_the_operation_and_cause_before_the_path() {
+    use std::process::Command;
+    for len in [18_000, 16] {
+        let directory = tempfile::tempdir().unwrap();
+        let leaf = "x".repeat(len);
+        let cause = std::fs::read(directory.path().join(&leaf)).unwrap_err().to_string();
+        let path = triangle_asset::write_triangle(directory.path(), None, None, |_, doc, _| {
+            doc["images"] = serde_json::json!([{"uri":leaf}]);
+        });
+        let loader = assembly::staged().files(Files::Convert).unwrap();
+        let converter = loader.query::<neocogi_scene_contracts::abi::ISceneConverterAbi>().unwrap();
+        let output = path.with_extension("ncb");
+        let reason: Option<neocogi_com_sdk::ComArc<neocogi_com_sdk::INcStringAbi>> = converter
+            .convert(
+                NcCopyFromBufferOffset::new(0, path.to_str().unwrap().as_bytes()),
+                NcCopyFromBufferOffset::new(0, output.to_str().unwrap().as_bytes()),
+            )
+            .into_result()
+            .unwrap()
+            .into();
+        drop(converter);
+        let report = loader
+            .load(NcCopyFromBufferOffset::new(0, path.to_str().unwrap().as_bytes()))
+            .into_result()
+            .unwrap();
+        drop(loader);
+        let diagnostic = report.diagnostic().into_result().unwrap();
+        drop(report);
+        let message = diagnostic.to_string_bounded(neocogi_scene_contracts::MAX_DIAGNOSTIC_BYTES).unwrap();
+        assert!(message.starts_with(&format!("read image: {cause}")), "{message}");
+        assert_eq!(
+            reason.unwrap().to_string_bounded(neocogi_scene_contracts::MAX_DIAGNOSTIC_BYTES).unwrap(),
+            message
+        );
+        if len > 16 {
+            assert_eq!(message.len(), neocogi_scene_contracts::MAX_DIAGNOSTIC_BYTES);
+        }
+        let mut commands = vec![Command::new(env!("CARGO_BIN_EXE_gltf_to_ncb"))];
+        if cfg!(feature = "static") || std::env::var_os("NEOCOGI_TEST_BACKEND").is_some() {
+            let mut viewer = Command::new(env!("CARGO_BIN_EXE_gltf_brainstem"));
+            viewer.args(["--frames", "1", "--asset"]);
+            commands.push(viewer);
+        }
+        for mut command in commands {
+            let output = command.arg(&path).output().unwrap();
+            assert_eq!(output.status.code(), Some(1));
+            assert!(String::from_utf8_lossy(&output.stderr).contains(&message));
+            assert!(!path.with_extension("ncb").exists());
+        }
+    }
+}
+
+/// A conforming archive error fits the reader. A foreign string one byte
+/// over the limit still fails import even with a conforming producer nearby.
+#[test]
+fn archive_errors_and_foreign_strings_obey_the_copy_limit() {
+    use neocogi_scene_contracts::MAX_DIAGNOSTIC_BYTES;
+    let dir = tempfile::tempdir().unwrap();
+    let missing = dir.path().join("x".repeat(18_000));
+    let cause = std::fs::read(&missing).unwrap_err();
+    let loader = assembly::staged().files(Files::Load(Source::Ncb)).unwrap();
+    let message = launch::load_scene(&loader, &missing).err().unwrap();
+    assert_eq!(message.len(), MAX_DIAGNOSTIC_BYTES);
+    assert!(message.starts_with(&format!("read NCB: {cause}")), "{message}");
+    let foreign = neocogi_com_sdk::NcString::from_utf8_str(&"x".repeat(MAX_DIAGNOSTIC_BYTES + 1));
+    assert_eq!(foreign.to_string_bounded(MAX_DIAGNOSTIC_BYTES), Err(neocogi_com_sdk::NC_E_OUT_OF_RANGE));
 }

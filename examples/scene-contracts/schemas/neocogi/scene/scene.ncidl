@@ -138,7 +138,7 @@ interface IScene {
 interface ISceneLoad {
     /// A successful load lends another shared owner of the immutable scene.
     fn scene(&self) -> ComResult<ComOption<ComArc<IScene>>, Status>;
-    /// Return the UTF-8 reason for a rejected load, empty on success.
+    /// Return an independently owned UTF-8 reason of at most 16384 bytes, empty on success.
     fn diagnostic(&self) -> ComResult<ComArc<INcString>, Status>;
 }
 
@@ -153,7 +153,8 @@ interface ISceneLoader {
 /// Optional import service for offline conversion. The viewer never needs it.
 interface ISceneConverter {
     /// Read the local source and create a new NCB scene file. Both paths must
-    /// be nonempty UTF-8 at offset zero. A file failure returns a diagnostic.
+    /// be nonempty UTF-8 at offset zero. A file failure returns an
+    /// independently owned UTF-8 diagnostic of at most 16384 bytes.
     /// Success returns no message. Existing output files are never replaced.
     fn convert(&self, source: &[u8], destination: &[u8]) -> ComResult<ComOption<ComArc<INcString>>, Status>;
 }

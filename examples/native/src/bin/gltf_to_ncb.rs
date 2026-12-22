@@ -34,7 +34,9 @@ fn convert() -> Result<(), String> {
         .map_err(|e| e.to_string())?
         .into();
     if let Some(error) = error {
-        return Err(error.to_string_bounded(16 * 1024).map_err(|e| e.to_string())?);
+        return Err(error
+            .to_string_bounded(neocogi_scene_contracts::MAX_DIAGNOSTIC_BYTES)
+            .map_err(|e| e.to_string())?);
     }
     println!("Wrote {destination}");
     Ok(())

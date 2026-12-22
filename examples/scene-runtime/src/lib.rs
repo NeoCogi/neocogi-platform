@@ -24,7 +24,7 @@ pub fn outcome(path: NcCopyFromBufferOffset<'_, u8>, load: impl FnOnce(&Path) ->
     ComResult::from_fn(|| {
         let result = match load(local_path(&path)?) {
             Ok(scene) => Ok(publish(scene)?),
-            Err(reason) => Err(reason),
+            Err(reason) => Err(neocogi_scene_contracts::failure(reason)),
         };
         ComBox::try_new(Load { result })
     })

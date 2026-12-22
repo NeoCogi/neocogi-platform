@@ -63,6 +63,9 @@ publishing a scene. Both loaders share the same pose evaluation code. Each
 loader validates the imported scene once and reports file errors, including
 invalid transforms, through an owned load diagnostic. Invalid path arguments
 fail the call directly. Conversion validates before creating the destination.
+Load, conversion and viewer failure messages retain at most 16 KiB of UTF-8.
+File errors put the operation and cause before the path, which may be shortened
+at a character boundary. The owned result survives release of the provider.
 
 Both cameras initially fit the model's world-space bounds. **R** resets
 orientation and pan and fits the model to the current drawable. A narrow

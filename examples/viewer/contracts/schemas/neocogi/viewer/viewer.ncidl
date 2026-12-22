@@ -28,7 +28,7 @@ interface IViewerSession {
     /// Borrow the selected Platform for the blocking window loop. Title and
     /// local HDR path are nonempty UTF-8 at offset zero. Return completed frames.
     fn run(&mut self, platform: &Platform, title: &[u8], environment: &[u8], options: ViewerOptions) -> ComResult<u64, Status>;
-    /// Read the owned reason after a failed presentation, otherwise empty.
+    /// Read an independently owned UTF-8 reason of at most 16384 bytes after failure, otherwise empty.
     fn diagnostic(&self) -> ComResult<ComArc<INcString>, Status>;
 }
 

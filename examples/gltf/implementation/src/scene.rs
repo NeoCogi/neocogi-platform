@@ -6,6 +6,7 @@
 
 mod accessors;
 use accessors::Field;
+use neocogi_scene_contracts::diagnostic;
 use std::path::Path;
 use neocogi_scene_runtime::scene::*;
 use neocogi_scene_contracts::{
@@ -36,7 +37,12 @@ pub fn load(path: &Path) -> Result<Scene> {
 /// retain the complete original compressed stream, including alpha in PNG.
 pub fn read(path: &Path) -> Result<(Scene, Vec<Vec<u8>>)> {
     let base = path.parent().unwrap_or_else(|| Path::new("."));
-    let problem = |error: gltf::Error| format!("{}: {error}; fetch samples with cargo tools fetch-gltf-examples", path.display());
+    let problem = |error: gltf::Error| {
+        diagnostic(format_args!(
+            "read glTF: {error} ({}) • fetch samples with cargo tools fetch-gltf-examples",
+            path.display()
+        ))
+    };
     let gltf::Gltf { document, blob } = gltf::Gltf::open(path).map_err(problem)?;
     let buffers = gltf::import_buffers(&document, Some(base), blob).map_err(problem)?;
     let sources = document
@@ -71,7 +77,7 @@ fn read_image_uri(base: &Path, uri: &str) -> Result<Vec<u8>> {
     } else {
         base.join(urlencoding::decode(uri).map_err(|e| e.to_string())?.as_ref())
     };
-    std::fs::read(&path).map_err(|error| format!("{}: {error}", path.display()))
+    std::fs::read(&path).map_err(|error| diagnostic(format_args!("read image: {error} ({})", path.display())))
 }
 
 /// Resolves supported file semantics into owned example data before GPU allocation.

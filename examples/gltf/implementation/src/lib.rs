@@ -31,7 +31,7 @@ impl ISceneConverter for Loader {
             let path = local_path(&source)?;
             let output = local_path(&destination)?;
             let result = scene::read(path).and_then(|(scene, images)| archive::save(self.0, scene, images, output));
-            Ok(result.err().map(|e| NcString::from_utf8_str(&e)).into())
+            Ok(result.err().map(neocogi_scene_contracts::failure).map(NcString::from_string).into())
         })
     }
 }
