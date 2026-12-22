@@ -109,3 +109,8 @@ impl NativeProbe {
 }
 #[cfg(target_arch = "wasm32")]
 pub use crate::platform::input::tests::run_platform_input_tests;
+
+#[cfg(target_arch = "wasm32")]
+mod clipboard_tests;
+#[cfg(target_arch = "wasm32")]
+pub use clipboard_tests::run_platform_clipboard_tests;

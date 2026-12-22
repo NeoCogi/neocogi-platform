@@ -84,6 +84,13 @@ A synchronous implementation borrows the callback for the call. Browser work
 retains its own `ComArc` before returning and releases it after delivery. The
 caller can release its owner as soon as the request returns.
 
+Browser input validation and fallible retention precede JavaScript access.
+A missing capability, throwing getter or call, non-callable method or non-Promise
+result returns `PLATFORM_E_BACKEND` immediately with no receipt. An accepted
+Promise delivers one receipt, including a backend failure with empty text on
+rejection. Never retry an uncertain write. A cut removes its source only on a
+successful receipt.
+
 A retained clipboard keeps its host service available according to the active
 driver's lifetime rules. Browser access follows the page's clipboard
 permissions. A successful read can contain empty text. A fresh SDL error,

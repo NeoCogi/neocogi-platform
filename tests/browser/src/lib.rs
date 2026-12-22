@@ -20,3 +20,11 @@ pub async fn run_platform_audio_tests() -> Result<(), wasm_bindgen::JsValue> {
     let platform = plugin.acquire_root().map_err(|status| wasm_bindgen::JsValue::from_str(&status.to_string()))?;
     neocogi_platform::audio::testing::run(platform).await
 }
+
+/// Exercise synchronous and asynchronous clipboard receipts independently of the page.
+#[cfg(target_arch = "wasm32")]
+#[wasm_bindgen::prelude::wasm_bindgen]
+pub async fn run_platform_clipboard_tests() {
+    let _runtime = neocogi_com_host::initialize_runtime();
+    neocogi_platform::platform::testing::run_platform_clipboard_tests().await;
+}

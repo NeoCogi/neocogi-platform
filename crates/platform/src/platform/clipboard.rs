@@ -174,56 +174,70 @@ impl ITextClipboard for Clipboard {
 }
 
 #[cfg(target_arch = "wasm32")]
-/// Resolves an available browser capability without invoking methods on an undefined property.
-fn browser_clipboard() -> Result<web_sys::Clipboard, NcStatus> {
-    use wasm_bindgen::JsCast;
-    let navigator = web_sys::window().ok_or(PLATFORM_E_BACKEND)?.navigator();
-    js_sys::Reflect::get(navigator.as_ref(), &"clipboard".into())
-        .map_err(|_| PLATFORM_E_BACKEND)?
-        .dyn_into::<web_sys::Clipboard>()
-        .map_err(|_| PLATFORM_E_BACKEND)
+/// Only the synchronous invocation may borrow application text.
+enum Operation<'a> {
+    /// Resolve one bounded UTF-8 string.
+    Read,
+    /// Copy this validated text into a JavaScript string.
+    Write(&'a str),
 }
 
 #[cfg(target_arch = "wasm32")]
-/// Owns only a completion capability while the browser obtains clipboard permission/data.
-fn await_result(promise: js_sys::Promise, completion: ComArc<IClipboardCompletionAbi>, read: bool) {
-    wasm_bindgen_futures::spawn_local(async move {
-        let result = match wasm_bindgen_futures::JsFuture::from(promise).await {
-            Ok(value) if read => {
-                use wasm_bindgen::JsCast;
-                match value.dyn_into::<js_sys::JsString>() {
-                    // UTF-16 length bounds conversion work before allocating a Rust UTF-8 copy.
-                    Ok(text) if text.length() as usize <= MAX_CLIPBOARD_BYTES => Ok(String::from(text)),
-                    Ok(_) => Err(neocogi_com_sdk::NC_E_OUT_OF_RANGE),
-                    Err(_) => Err(PLATFORM_E_BACKEND),
-                }
-            }
-            Ok(_) => Ok(String::new()),
-            Err(_) => Err(PLATFORM_E_BACKEND),
+impl Operation<'_> {
+    /// Reflect every fallible lookup, including navigator itself. A throwing
+    /// call can already have side effects, so never retry an uncertain write.
+    fn invoke(&self) -> Result<js_sys::Promise, wasm_bindgen::JsValue> {
+        use js_sys::{Function, Reflect};
+        use wasm_bindgen::{JsCast, JsValue};
+        let window = web_sys::window().ok_or(JsValue::UNDEFINED)?;
+        let navigator = Reflect::get(&window, &"navigator".into())?.dyn_into::<web_sys::Navigator>()?;
+        let clipboard = Reflect::get(&navigator, &"clipboard".into())?.dyn_into::<web_sys::Clipboard>()?;
+        let name = match self {
+            Self::Read => "readText",
+            Self::Write(_) => "writeText",
         };
-        // A retired editor may reject delivery; it owns no native resource requiring another retry.
-        let _ = complete(completion.as_com_ref(), result);
-    });
+        let method = Reflect::get(&clipboard, &name.into())?.dyn_into::<Function>()?;
+        let result = match self {
+            Self::Read => method.call0(&clipboard)?,
+            Self::Write(value) => method.call1(&clipboard, &JsValue::from_str(value))?,
+        };
+        result.dyn_into()
+    }
+
+    /// Only an actual Promise transfers the retained callback to the task.
+    /// Earlier failures release it here and owe no asynchronous receipt.
+    fn start(self, completion: SharedBorrow<'_, IClipboardCompletionAbi>) -> Result<(), NcStatus> {
+        let completion = completion.try_retain()?;
+        let promise = self.invoke().map_err(|_| PLATFORM_E_BACKEND)?;
+        let read = matches!(self, Self::Read);
+        wasm_bindgen_futures::spawn_local(async move {
+            let result = match wasm_bindgen_futures::JsFuture::from(promise).await {
+                Ok(value) if read => {
+                    use wasm_bindgen::JsCast;
+                    match value.dyn_into::<js_sys::JsString>() {
+                        // Bound conversion first. complete also checks the resulting UTF-8 byte count.
+                        Ok(text) if text.length() as usize <= MAX_CLIPBOARD_BYTES => Ok(String::from(text)),
+                        Ok(_) => Err(neocogi_com_sdk::NC_E_OUT_OF_RANGE),
+                        Err(_) => Err(PLATFORM_E_BACKEND),
+                    }
+                }
+                Ok(_) => Ok(String::new()),
+                Err(_) => Err(PLATFORM_E_BACKEND),
+            };
+            // A retired editor may reject delivery. No retry is owed.
+            let _ = complete(completion.as_com_ref(), result);
+        });
+        Ok(())
+    }
 }
 
 #[cfg(target_arch = "wasm32")]
 impl ITextClipboard for Clipboard {
-    /// Browser denial is an asynchronous failed receipt, never an empty successful paste.
     fn read(&self, completion: SharedBorrow<'_, IClipboardCompletionAbi>) -> ComResult<(), NcStatus> {
-        ComResult::from_fn(|| {
-            let completion = completion.try_retain()?;
-            await_result(browser_clipboard()?.read_text(), completion, true);
-            Ok(())
-        })
+        Operation::Read.start(completion).into()
     }
-    /// The promise resolves before the requesting editor may remove cut text.
     fn write(&self, input: NcCopyFromBufferOffset<'_, u8>, completion: SharedBorrow<'_, IClipboardCompletionAbi>) -> ComResult<(), NcStatus> {
-        ComResult::from_fn(|| {
-            let text = text(input)?;
-            let completion = completion.try_retain()?;
-            await_result(browser_clipboard()?.write_text(text), completion, false);
-            Ok(())
-        })
+        text(input).and_then(|value| Operation::Write(value).start(completion)).into()
     }
 }
 
