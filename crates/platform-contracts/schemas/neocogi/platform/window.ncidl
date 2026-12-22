@@ -65,6 +65,8 @@ interface ITextClipboard {
     fn read(&self, completion: &ComArc<IClipboardCompletion>) -> ComResult<(), Status>;
     /// Copies bounded UTF-8 text before returning. A successful completion means the platform
     /// accepted the write; callers must wait for that receipt before removing cut text.
+    /// On Windows, lone LF expands to CRLF. If the resulting UTF-8 exceeds 1 MiB excluding
+    /// NUL, completion reports NC_E_OUT_OF_RANGE with empty text before publication.
     /// SDL2 Wayland completes valid writes with PLATFORM_E_BACKEND and empty text.
     fn write(&self, text: &[u8], completion: &ComArc<IClipboardCompletion>) -> ComResult<(), Status>;
 }

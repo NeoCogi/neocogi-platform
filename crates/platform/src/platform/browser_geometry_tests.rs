@@ -97,8 +97,21 @@ pub(super) fn canvas_content_coordinates_through_com() {
             (UiInput::Down { position: press, buttons: 1 }, String::new())
         ]
     );
+    // Capture suppresses DOM leave. Two excursions between polls still
+    // require two ordered exits. Rounding can map either side to x = 200.
+    for x in [140., 229.875, 230., 150.] {
+        geometry_pointer(&canvas, "pointermove", x, 130., 1);
+    }
     geometry_pointer(&canvas, "pointermove", 125.0, 125.0, 1);
-    assert_eq!(poll(), [(UiInput::Pointer(outside), String::new())]);
+    let edge = Point { x: 200, y: 0 };
+    assert_eq!(poll(), [
+        (UiInput::Pointer(edge), String::new()),
+        (UiInput::Pointer(edge), String::new()),
+        (UiInput::PointerLeft, String::new()),
+        (UiInput::Pointer(Point { x: 40, y: 0 }), String::new()),
+        (UiInput::Pointer(outside), String::new()),
+        (UiInput::PointerLeft, String::new()),
+    ]);
     geometry_pointer(&canvas, "pointerup", 125.0, 125.0, 0);
     assert_eq!(
         poll(),
@@ -107,6 +120,30 @@ pub(super) fn canvas_content_coordinates_through_com() {
             (UiInput::Up { position: outside, buttons: 1 }, String::new())
         ]
     );
+
+    geometry_pointer(&canvas, "lostpointercapture", 125., 125., 0);
+    geometry_pointer(&canvas, "pointerleave", 125., 125., 0);
+    assert!(poll().is_empty());
+
+    // An up can itself be the first outside sample.
+    geometry_pointer(&canvas, "pointerdown", 133., 134., 1);
+    drop(poll());
+    geometry_pointer(&canvas, "pointerup", 125., 125., 0);
+    geometry_pointer(&canvas, "pointerleave", 125., 125., 0);
+    assert_eq!(poll(), [
+        (UiInput::Pointer(outside), String::new()),
+        (UiInput::PointerLeft, String::new()),
+        (UiInput::Up { position: outside, buttons: 1 }, String::new()),
+    ]);
+
+    // A release at an unmeasurable size cancels exactly once.
+    geometry_pointer(&canvas, "pointerdown", 133., 134., 1);
+    drop(poll());
+    canvas.style().set_property("width", "0px").unwrap();
+    geometry_pointer(&canvas, "pointerup", 133., 134., 0);
+    geometry_pointer(&canvas, "lostpointercapture", 133., 134., 0);
+    assert_eq!(poll(), [(UiInput::Cancel, String::new())]);
+    canvas.style().set_property("width", "100px").unwrap();
 
     let area = |x, y| TextInputArea::Area(Rect { x, y, width: 1, height: 8 });
     window.text_input(area(0, 0)).into_result().unwrap();

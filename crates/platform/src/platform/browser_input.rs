@@ -34,6 +34,18 @@ enum Composition {
     Discarding,
 }
 
+/// Primary pointer position relative to the drawable, independent of button capture.
+#[derive(Default, Clone, Copy, PartialEq, Eq)]
+enum Hover {
+    /// No observed entry or exit since the last cancellation or pointer change.
+    #[default]
+    Unknown,
+    /// Motion inside the content box arms an exit for this pointer.
+    Inside(i32),
+    /// Exit already delivered, including across ordinary capture release.
+    Outside(i32),
+}
+
 /// State shared only by DOM listeners and the host's frame drain.
 #[derive(Default)]
 struct InputQueue {
@@ -41,6 +53,8 @@ struct InputQueue {
     events: Backlog<PendingInput>,
     /// One primary pointer emulates the core's mouse; other contacts are ignored.
     pointer: Option<i32>,
+    /// Tracks crossings even when DOM capture suppresses pointerleave.
+    hover: Hover,
     /// DOM button mask used to recover chord changes delivered through pointermove.
     buttons: u16,
     /// Wheel fractions that have not yet accumulated to a physical pixel.
@@ -52,18 +66,50 @@ struct InputQueue {
 }
 
 impl InputQueue {
-    /// Reports admission. Adjacent pointer positions can share one slot within an uninterrupted run.
+    /// Admits one transition without crossing an ordered overflow marker.
     fn push(&mut self, event: UiInput) -> bool {
+        self.events.push(PendingInput::Event { event, text: Box::default() }, 0)
+    }
+
+    /// A real DOM exit can be the first observation. A captured crossing uses
+    /// the same marker so a late DOM event cannot deliver that exit twice.
+    fn leave(&mut self, id: i32) -> bool {
+        if self.hover != Hover::Outside(id) {
+            if !self.push(UiInput::PointerLeft) {
+                return false;
+            }
+            self.hover = Hover::Outside(id);
+        }
+        true
+    }
+
+    /// Preserve the last inside and first outside position on each crossing.
+    /// A first sample in the padding leaves a genuine DOM exit armed.
+    fn push_motion(&mut self, id: i32, point: Point, inside: bool) -> bool {
         if self.events.saturated() {
             return false;
         }
-        if matches!(event, UiInput::Pointer(_))
-            && let Some(PendingInput::Event { event: tail @ UiInput::Pointer(_), .. }) = self.events.tail_mut()
+        let next = if inside {
+            Hover::Inside(id)
+        } else if matches!(self.hover, Hover::Inside(old) | Hover::Outside(old) if old == id) {
+            Hover::Outside(id)
+        } else {
+            Hover::Unknown
+        };
+        if next == self.hover
+            && let Some(PendingInput::Event { event: UiInput::Pointer(tail), .. }) = self.events.tail_mut()
         {
-            *tail = event;
+            *tail = point;
             return true;
         }
-        self.events.push(PendingInput::Event { event, text: Box::default() }, 0)
+        if !self.push(UiInput::Pointer(point)) {
+            return false;
+        }
+        if next == Hover::Outside(id) {
+            return self.leave(id);
+        }
+        self.hover = next;
+        true
     }
 
     /// Admits logical key input and records a down only if it reached the queue.
@@ -90,6 +136,7 @@ impl InputQueue {
             return;
         }
         self.pointer = None;
+        self.hover = Hover::Unknown;
         self.buttons = 0;
         self.discard_composition();
         self.wheel = WheelAccumulator::default();
@@ -97,6 +144,7 @@ impl InputQueue {
 
     /// Reset local state before cancellation can reenter the host via the sink.
     fn reset_after_overflow(&mut self) -> Option<i32> {
+        self.hover = Hover::Unknown;
         self.buttons = 0;
         self.wheel = WheelAccumulator::default();
         self.keys.reset();
@@ -241,49 +289,43 @@ impl BrowserInputHost {
                 if !pointer.is_primary() {
                     return;
                 }
-                if queue.borrow().pointer.is_some_and(|id| id != pointer.pointer_id()) {
+                let id = pointer.pointer_id();
+                if queue.borrow().pointer.is_some_and(|owner| owner != id) {
                     return;
                 }
-                let Ok(Some(coordinates)) = CanvasCoordinates::observe(&canvas, &drawable) else {
+                let Some((position, inside)) = CanvasCoordinates::pointer(&canvas, &drawable, pointer) else {
+                    // A missing release cannot leave the core stuck in a drag.
+                    if name == "pointerup" && queue.borrow().pointer == Some(id) {
+                        queue.borrow_mut().cancel();
+                    }
                     return;
                 };
-                // The pinned stable web-sys getter narrows the browser's viewport doubles to i32.
-                let [Some(client_x), Some(client_y)] = ["clientX", "clientY"].map(|property| {
-                    js_sys::Reflect::get(pointer.as_ref(), &JsValue::from_str(property))
-                        .ok()?
-                        .as_f64()
-                        .filter(|coordinate| coordinate.is_finite())
-                }) else {
-                    return;
-                };
-                let x = ((client_x - coordinates.origin[0]) * coordinates.scale[0]).round() as i32;
-                let y = ((client_y - coordinates.origin[1]) * coordinates.scale[1]).round() as i32;
+                let buttons = pointer.buttons();
                 if name == "pointerdown" {
-                    if canvas.set_pointer_capture(pointer.pointer_id()).is_err() {
+                    if canvas.set_pointer_capture(id).is_err() {
                         queue.borrow_mut().cancel();
                         return;
                     }
-                    queue.borrow_mut().pointer = Some(pointer.pointer_id());
+                    queue.borrow_mut().pointer = Some(id);
                     let _ = canvas.focus();
                 }
+                event.prevent_default();
                 let mut queue = queue.borrow_mut();
-                queue.push(UiInput::Pointer(Point { x, y }));
-                let buttons = pointer.buttons();
+                if !queue.push_motion(id, position, inside) {
+                    return;
+                }
                 // Ignore held buttons from a gesture that began elsewhere; it has no local capture.
-                if queue.pointer.is_some() {
+                if queue.pointer == Some(id) {
                     for (mask, button) in [(1, 1), (2, 2), (4, 4)] {
                         if (buttons ^ queue.buttons) & mask != 0 {
-                            queue.push(if buttons & mask != 0 {
-                                UiInput::Down {
-                                    position: Point { x, y },
-                                    buttons: button,
-                                }
+                            let transition = if buttons & mask != 0 {
+                                UiInput::Down { position, buttons: button }
                             } else {
-                                UiInput::Up {
-                                    position: Point { x, y },
-                                    buttons: button,
-                                }
-                            });
+                                UiInput::Up { position, buttons: button }
+                            };
+                            if !queue.push(transition) {
+                                return;
+                            }
                         }
                     }
                     queue.buttons = buttons;
@@ -292,7 +334,6 @@ impl BrowserInputHost {
                         queue.pointer = None;
                     }
                 }
-                event.prevent_default();
             })?;
         }
         for name in ["pointercancel", "lostpointercapture"] {
@@ -300,9 +341,10 @@ impl BrowserInputHost {
             let text = host.text.clone();
             host.listen(canvas.unchecked_ref(), name, move |event| {
                 let Some(pointer) = event.dyn_ref::<PointerEvent>() else { return };
+                let id = pointer.pointer_id();
                 let captured = {
                     let mut queue = queue.borrow_mut();
-                    let captured = queue.pointer == Some(pointer.pointer_id());
+                    let captured = queue.pointer == Some(id);
                     if captured {
                         queue.cancel();
                     }
@@ -317,9 +359,12 @@ impl BrowserInputHost {
             let queue = host.queue.clone();
             host.listen(canvas.unchecked_ref(), "pointerleave", move |event| {
                 let Some(pointer) = event.dyn_ref::<PointerEvent>() else { return };
-                let mut queue = queue.borrow_mut();
-                if pointer.is_primary() && queue.pointer.is_none_or(|id| id == pointer.pointer_id()) {
-                    queue.push(UiInput::PointerLeft);
+                let id = pointer.pointer_id();
+                if pointer.is_primary() {
+                    let mut queue = queue.borrow_mut();
+                    if queue.pointer.is_none_or(|owner| owner == id) {
+                        queue.leave(id);
+                    }
                 }
             })?;
         }
@@ -534,6 +579,8 @@ struct CanvasCoordinates {
     origin: [f64; 2],
     /// Width and height in drawing-buffer pixels, also used for page scrolling.
     extent: [f64; 2],
+    /// Displayed CSS content size, excluding borders and padding.
+    css_extent: [f64; 2],
     /// Physical pixels per CSS pixel on the two axes.
     scale: [f64; 2],
 }
@@ -551,7 +598,19 @@ impl CanvasCoordinates {
             return Ok(None);
         };
         let scale = [extent[0] / content.extent[0], extent[1] / content.extent[1]];
-        Ok(Some(Self { origin: content.origin, extent, scale }))
+        Ok(Some(Self { origin: content.origin, extent, css_extent: content.extent, scale }))
+    }
+
+    /// Test the half-open content box before rounding to signed drawable pixels.
+    fn pointer(canvas: &HtmlCanvasElement, drawable: &gpu::Core, event: &PointerEvent) -> Option<(Point, bool)> {
+        let c = Self::observe(canvas, drawable).ok()??;
+        // The pinned stable web-sys getter narrows viewport doubles to i32.
+        let client = |key: &str| js_sys::Reflect::get(event.as_ref(), &JsValue::from_str(key))
+            .ok()?.as_f64().filter(|coordinate| coordinate.is_finite());
+        let x = client("clientX")? - c.origin[0];
+        let y = client("clientY")? - c.origin[1];
+        let inside = (0.0..c.css_extent[0]).contains(&x) && (0.0..c.css_extent[1]).contains(&y);
+        Some((Point { x: (x * c.scale[0]).round() as i32, y: (y * c.scale[1]).round() as i32 }, inside))
     }
 }
 

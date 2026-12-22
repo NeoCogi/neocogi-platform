@@ -522,6 +522,29 @@ fn windows_clipboard_native_write_failures() {
         outcomes: outcomes.clone(),
         source: Some(source.clone()),
     });
+    let read = ComArc::<IClipboardCompletionAbi>::new(Receipt { outcomes: outcomes.clone(), source: None });
+    // The second cut fits the raw COM limit. Normalizing it would exceed
+    // the read limit, so the first publication and the cut source survive.
+    let clipboard = ComArc::<ITextClipboardAbi>::new(Clipboard {
+        backend: Backend::Win32(Win32Clipboard { write_calls: tracked, ..Win32Clipboard::new(owner.clone()).unwrap() }),
+    });
+    let prefix = "a".repeat(MAX_CLIPBOARD_BYTES - 2);
+    for (suffix, status) in [("\n", 0), ("a\n", NC_E_OUT_OF_RANGE.code())] {
+        CALLS.set(empty);
+        source.set(Some(CUT));
+        clipboard.write(
+            NcCopyFromBufferOffset::new(0, format!("{prefix}{suffix}").as_bytes()),
+            neocogi_com_sdk::SharedBorrow::from_arc(&receipt),
+        ).into_result().unwrap();
+        assert_eq!(outcomes.take(), [(status, String::new())]);
+        assert_eq!(source.get(), (status != 0).then_some(CUT));
+        if status != 0 {
+            assert_eq!(CALLS.get(), empty);
+        }
+        assert_eq!(Peer::read(), Some(format!("{prefix}\r\n")));
+        clipboard.read(neocogi_com_sdk::SharedBorrow::from_arc(&read)).into_result().unwrap();
+        assert_eq!(outcomes.take(), [(0, format!("{prefix}\r\n"))]);
+    }
     for (calls, expected_calls, expected_text, success) in cases {
         normal
             .write(NcCopyFromBufferOffset::new(0, b"prior"), neocogi_com_sdk::SharedBorrow::from_arc(&receipt))
@@ -554,6 +577,12 @@ fn windows_clipboard_native_write_failures() {
 fn windows_text_conversion_boundaries() {
     assert_eq!(encode_text(CUT).unwrap(), PUBLISHED.encode_utf16().chain([0]).collect::<Vec<_>>());
     assert_eq!(encode_text("").unwrap(), [0]);
+    for (raw, published) in [("\n\n", "\r\n\r\n"), ("\r\n", "\r\n"), ("😀\n\r", "😀\r\n\r")] {
+        let prefix = "a".repeat(MAX_CLIPBOARD_BYTES - published.len());
+        let units = encode_text(&format!("{prefix}{raw}")).unwrap();
+        assert_eq!(decode_text(&units, false).unwrap(), format!("{prefix}{published}"));
+        assert_eq!(encode_text(&format!("a{prefix}{raw}")), Err(NC_E_OUT_OF_RANGE));
+    }
     assert_eq!(decode_text(&[0, 0xd800], false), Ok(String::new()));
     assert_eq!(decode_text(&[0xd800, 0], false), Err(PLATFORM_E_BACKEND));
     assert_eq!(decode_text(&[1, 2], false), Err(PLATFORM_E_BACKEND));

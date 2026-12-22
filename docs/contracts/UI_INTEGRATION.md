@@ -29,7 +29,12 @@ arrives separately through `UiInput::Text`, including IME and paste.
 `UiInput::PointerLeft` reports that the pointer left the native drawable or
 browser canvas. Clear hover while keeping the last position, held buttons,
 capture, and keyboard focus. The exit is ordered with motion and button
-transitions. Focus and capture loss still use `UiInput::Cancel`.
+transitions. The browser tests the live CSS content box before rounding
+to pixels. While captured, crossing the right or bottom edge or moving
+past the left or top queues motion, exit, then any button changes. A late
+DOM leave cannot repeat that exit. Reentry arms another exit. Focus loss,
+unexpected capture loss and release without measurable coordinates use
+`UiInput::Cancel`.
 
 Each text event atomically carries a complete UTF-8 payload of up to 4 MiB.
 Browser input can deliver a complete DOM insertion. SDL2 delivers individual
@@ -94,7 +99,10 @@ native text produces a failed receipt.
 
 A write prepares unlocked movable memory before emptying the clipboard. The
 payload converts lone LF to CRLF and retains existing CRLF. Win32 takes ownership
-of the memory when `SetClipboardData` succeeds. A failed publication can leave
+of the memory when `SetClipboardData` succeeds. The 1 MiB UTF-8 limit also
+applies after normalization, excluding the final NUL. Overflow at this step
+completes once with `NC_E_OUT_OF_RANGE` and empty text before the adapter
+opens the clipboard, preserving the prior selection. A failed publication can leave
 the clipboard empty after `EmptyClipboard`. The editor keeps its cut source
 on failure. Both operations release native locks and close the clipboard before
 invoking completion.

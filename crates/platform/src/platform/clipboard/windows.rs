@@ -132,11 +132,13 @@ impl WriteCalls {
 
 /// Encodes the payload and ensures lone LF is represented as CRLF in Win32.
 fn encode_text(text: &str) -> Result<Vec<u16>, NcStatus> {
+    // Bound the bytes a later read would return before making any native calls.
+    // A CR preceding LF is always a single byte in UTF-8 and a single UTF-16 unit.
+    let inserted = text.match_indices('\n').filter(|(at, _)| *at == 0 || text.as_bytes()[*at - 1] != b'\r').count();
+    let normalized = text.len().checked_add(inserted).filter(|n| *n <= MAX_CLIPBOARD_BYTES).ok_or(NC_E_OUT_OF_RANGE)?;
+    // The UTF-8 bound also bounds UTF-16 units. Only the terminator is extra.
     let mut units = Vec::new();
-    let line_feeds = text.bytes().filter(|byte| *byte == b'\n').count();
-    // The validated input is bounded and has no interior NUL. One UTF-8 byte
-    // needs at most one UTF-16 unit, plus at most one inserted CR per LF.
-    units.try_reserve_exact(text.len() + line_feeds + 1).map_err(|_| PLATFORM_E_BACKEND)?;
+    units.try_reserve_exact(normalized + 1).map_err(|_| PLATFORM_E_BACKEND)?;
     let mut previous = 0;
     for unit in text.encode_utf16() {
         if unit == u16::from(b'\n') && previous != u16::from(b'\r') {
