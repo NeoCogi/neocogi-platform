@@ -1,6 +1,6 @@
 //! Owns the single library copied from a Cargo profile into its development layout.
 use super::{
-    copy_candidate, files_equal,
+    copy_candidate, files_equal, Stamp,
     resources::{check_destination, lock_output},
 };
 use serde::{Deserialize, Serialize};
@@ -9,52 +9,10 @@ use std::{
     fs, io,
     io::Read,
     path::{Path, PathBuf},
-    time::SystemTime,
 };
 
 /// Only this storage format can authorize retirement.
 const RECEIPT_VERSION: u8 = 1;
-
-/// Identifies an installed regular file and its exact contents and mode.
-#[derive(Deserialize, Serialize, PartialEq)]
-struct Stamp {
-    /// SHA-256 of the bytes, including edits that restore a timestamp.
-    contents: [u8; 32],
-    /// Last write time helps distinguish manual replacement with identical bytes.
-    modified: SystemTime,
-    /// Creation time on filesystems that support it.
-    created: Option<SystemTime>,
-    /// The portable permission flag, stored even on systems without Unix modes.
-    readonly: bool,
-    /// Unix device, inode and mode distinguish renamed or chmod-ed manual copies.
-    #[cfg(unix)]
-    unix: (u64, u64, u32),
-}
-
-impl Stamp {
-    /// Reads bounded scratch chunks after identifying an ordinary file without following a link.
-    fn read(path: &Path) -> io::Result<Option<Self>> {
-        let metadata = match fs::symlink_metadata(path) {
-            Ok(metadata) if metadata.is_file() => metadata,
-            Ok(_) => return Ok(None),
-            Err(error) if error.kind() == io::ErrorKind::NotFound => return Ok(None),
-            Err(error) => return Err(error),
-        };
-        let mut digest = Sha256::new();
-        io::copy(&mut fs::File::open(path)?, &mut digest)?;
-        Ok(Some(Self {
-            contents: digest.finalize().into(),
-            modified: metadata.modified()?,
-            created: metadata.created().ok(),
-            readonly: metadata.permissions().readonly(),
-            #[cfg(unix)]
-            unix: {
-                use std::os::unix::fs::MetadataExt;
-                (metadata.dev(), metadata.ino(), metadata.mode())
-            },
-        }))
-    }
-}
 
 /// Receipts live in the Cargo profile and authorize no operations in exported layouts.
 #[derive(Deserialize, Serialize)]

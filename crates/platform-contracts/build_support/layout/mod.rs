@@ -8,7 +8,11 @@
 mod mirror;
 mod resources;
 pub use mirror::{mirror_library, observe_library};
-pub use resources::{Resource, StagedResources, stage_resources};
+pub use resources::{FileSlot, Resource, StagedResources, stage_file_slots, stage_resources};
+
+use serde::{Deserialize, Serialize};
+use sha2::{Digest, Sha256};
+use std::time::SystemTime;
 
 use std::{
     fs, io,
@@ -109,7 +113,52 @@ fn copy_candidate(source: &Path, destination: &Path) -> io::Result<tempfile::Nam
     fs::create_dir_all(directory)?;
     let temporary = tempfile::NamedTempFile::new_in(directory)?;
     fs::copy(source, temporary.path())?;
+    // Cargo checks watched files against the start of the build script.
+    // A new copy time would immediately invalidate both artwork and plugins.
+    temporary.as_file().set_modified(fs::metadata(source)?.modified()?)?;
     Ok(temporary)
+}
+
+/// Identifies an installed regular file and its exact contents and mode.
+#[derive(Deserialize, Serialize, PartialEq, Clone)]
+#[serde(deny_unknown_fields)]
+struct Stamp {
+    /// SHA-256 of the bytes, including edits that restore a timestamp.
+    contents: [u8; 32],
+    /// Last write time helps distinguish manual replacement with identical bytes.
+    modified: SystemTime,
+    /// Creation time on filesystems that support it.
+    created: Option<SystemTime>,
+    /// The portable permission flag, stored even on systems without Unix modes.
+    readonly: bool,
+    /// Unix device, inode and mode distinguish renamed or chmod-ed manual copies.
+    #[cfg(unix)]
+    unix: (u64, u64, u32),
+}
+
+impl Stamp {
+    /// Reads bounded scratch chunks after identifying an ordinary file without following a link.
+    fn read(path: &Path) -> io::Result<Option<Self>> {
+        let metadata = match fs::symlink_metadata(path) {
+            Ok(metadata) if metadata.is_file() => metadata,
+            Ok(_) => return Ok(None),
+            Err(error) if error.kind() == io::ErrorKind::NotFound => return Ok(None),
+            Err(error) => return Err(error),
+        };
+        let mut digest = Sha256::new();
+        io::copy(&mut fs::File::open(path)?, &mut digest)?;
+        Ok(Some(Self {
+            contents: digest.finalize().into(),
+            modified: metadata.modified()?,
+            created: metadata.created().ok(),
+            readonly: metadata.permissions().readonly(),
+            #[cfg(unix)]
+            unix: {
+                use std::os::unix::fs::MetadataExt;
+                (metadata.dev(), metadata.ino(), metadata.mode())
+            },
+        }))
+    }
 }
 
 /// Fixed scratch per comparison, independent of library or asset size.

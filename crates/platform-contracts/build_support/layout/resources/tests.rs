@@ -295,3 +295,179 @@ fn source_ancestors_are_checked_before_canonicalization() {
     .unwrap();
     assert_eq!(fs::read(f.output.join("new-assets/value.txt")).unwrap(), b"value");
 }
+
+/// One optional model sharing its directory with runtime-created files.
+fn slot(input: Option<PathBuf>) -> FileSlot {
+    FileSlot {
+        destination: "assets/model".into(),
+        source: input,
+    }
+}
+
+/// Missing, edited and unexpected outputs have intentionally different semantics.
+#[test]
+fn files_restore_missing_entries_but_never_adopt_manual_changes() {
+    let f = Fixture::new();
+    let layout = super::super::CargoLayout {
+        profile: Some(f.output.clone()),
+        destination: Some(f.output.clone()),
+    };
+    let path = f.output.join("assets/model");
+    let stage = |present: bool| stage_file_slots(&f.manifest, &layout, &[slot(present.then(|| f.source.join("keep")))]);
+    let none = stage(false).unwrap();
+    assert!(none.inputs.is_empty() && none.outputs.is_empty());
+    fs::create_dir_all(path.parent().unwrap()).unwrap();
+    fs::write(&path, b"manual").unwrap();
+    assert!(stage(false).is_err() && stage(true).is_err());
+    fs::remove_file(&path).unwrap();
+    // Exercise the copy time even on coarse filesystems. A new timestamp
+    // generated after Cargo started the build would invalidate the next run.
+    let input = fs::File::options().write(true).open(f.source.join("keep")).unwrap();
+    input
+        .set_modified(std::time::UNIX_EPOCH + std::time::Duration::from_secs(1_600_000_000))
+        .unwrap();
+    let first = stage(true).unwrap();
+    assert_eq!(fs::metadata(&path).unwrap().modified().unwrap(), input.metadata().unwrap().modified().unwrap());
+    assert_eq!(first.inputs, [f.source.join("keep").canonicalize().unwrap()]);
+    assert_eq!(first.outputs, [path.canonicalize().unwrap()]);
+    let installed = Stamp::read(&path).unwrap();
+    stage(true).unwrap();
+    assert!(installed == Stamp::read(&path).unwrap());
+    fs::remove_file(&path).unwrap();
+    stage(true).unwrap();
+    assert_eq!(fs::read(&path).unwrap(), b"one");
+    fs::write(&path, b"edited").unwrap();
+    assert!(stage(true).is_err() && stage(false).is_err());
+    assert_eq!(fs::read(&path).unwrap(), b"edited");
+    fs::remove_file(&path).unwrap();
+    fs::create_dir(&path).unwrap();
+    assert!(stage(false).is_err());
+    assert!(stage_file_slots(&f.manifest, &layout, &[slot(Some(f.source.clone()))]).is_err());
+}
+
+/// A later conflict must prevent earlier replacements even if already prepared.
+#[test]
+fn detached_and_split_outputs_cannot_retire_or_partially_update_files() {
+    for profile_known in [true, false] {
+        let f = Fixture::new();
+        let layout = super::super::CargoLayout {
+            profile: profile_known.then(|| f.manifest.clone()),
+            destination: Some(f.output.clone()),
+        };
+        let stage = |present: bool| {
+            stage_file_slots(
+                &f.manifest,
+                &layout,
+                &[
+                    FileSlot {
+                        destination: "shared".into(),
+                        source: Some(f.source.join("keep")),
+                    },
+                    slot(present.then(|| f.source.join("keep"))),
+                ],
+            )
+        };
+        stage(true).unwrap();
+        fs::write(f.source.join("keep"), b"two").unwrap();
+        assert!(stage(false).unwrap_err().to_string().contains("fresh export"));
+        assert_eq!(fs::read(f.output.join("shared")).unwrap(), b"one");
+        assert_eq!(fs::read(f.output.join("assets/model")).unwrap(), b"one");
+        fs::remove_file(f.output.join("assets/model")).unwrap();
+        stage(false).unwrap();
+        assert_eq!(fs::read(f.output.join("shared")).unwrap(), b"two");
+    }
+}
+
+/// No switch of owner, mapping kind or physical root grants deletion rights.
+#[test]
+fn managed_file_authority_is_exclusive_and_bound_to_the_profile() {
+    let f = Fixture::new();
+    let layout = super::super::CargoLayout {
+        profile: Some(f.output.clone()),
+        destination: Some(f.output.clone()),
+    };
+    let path = f.output.join("assets/model");
+    fs::create_dir_all(path.parent().unwrap()).unwrap();
+    fs::write(&path, b"manual").unwrap();
+    let absent = || stage_file_slots(&f.manifest, &layout, &[slot(None)]);
+    assert!(absent().is_err());
+    fs::remove_file(&path).unwrap();
+    stage_file_slots(&f.manifest, &layout, &[slot(Some(f.source.join("keep")))]).unwrap();
+    assert!(stage_file_slots(&f.source, &layout, &[slot(None)]).is_err());
+    assert!(stage_file_slots(&f.manifest, &layout, &[slot(None), slot(None)]).is_err());
+    assert!(f.stage().is_err());
+    assert!(stage_resources(&f.manifest, &f.output, &[f.mapping("assets/model")]).is_err());
+    stage_resources(&f.manifest, &f.output, &[f.mapping("tree")]).unwrap();
+    assert!(stage_file_slots(&f.manifest, &layout, &[FileSlot { destination: "tree".into(), source: None }]).is_err());
+    let moved = f.manifest.join("moved");
+    fs::rename(&f.output, &moved).unwrap();
+    let relocated = super::super::CargoLayout {
+        profile: Some(moved.clone()),
+        destination: Some(moved.clone()),
+    };
+    assert!(stage_file_slots(&f.manifest, &relocated, &[slot(None)]).is_err());
+    fs::rename(moved, &f.output).unwrap();
+    for invalid in [r#"{"version":1,"resources":[]}"#, "broken"] {
+        fs::write(f.output.join(".neocogi-layout.json"), invalid).unwrap();
+        assert!(absent().unwrap_err().to_string().contains("clean output"));
+        assert_eq!(fs::read(&path).unwrap(), b"one");
+    }
+}
+
+/// A profile alias has mirror semantics. A linked leaf is never an absent file.
+#[cfg(unix)]
+#[test]
+fn profile_alias_allows_withdrawal_without_touching_siblings_or_links() {
+    use std::os::unix::fs::symlink;
+    let f = Fixture::new();
+    fs::create_dir_all(&f.output).unwrap();
+    let alias = f.manifest.join("alias");
+    symlink(&f.output, &alias).unwrap();
+    let layout = super::super::CargoLayout {
+        profile: Some(f.output.clone()),
+        destination: Some(alias),
+    };
+    let stage = |present: bool| stage_file_slots(&f.manifest, &layout, &[slot(present.then(|| f.source.join("keep")))]);
+    stage(true).unwrap();
+    let cache = f.output.join("assets/cache");
+    let installed = f.output.join("assets/model");
+    fs::write(&cache, b"keep").unwrap();
+    stage(false).unwrap();
+    assert!(!installed.exists());
+    symlink(&cache, installed).unwrap();
+    assert!(stage(false).is_err());
+    assert_eq!(fs::read(cache).unwrap(), b"keep");
+}
+
+/// No output may double as another slot's input in the same invocation.
+/// A managed name may still name its own unchanged file.
+#[test]
+fn cross_slot_input_rejects_in_both_orders_before_any_publication() {
+    let f = Fixture::new();
+    let layout = super::super::CargoLayout {
+        profile: Some(f.output.clone()),
+        destination: Some(f.output.clone()),
+    };
+    let stage = |slots: &[FileSlot]| stage_file_slots(&f.manifest, &layout, slots);
+    let model = f.output.join("assets/model");
+    let receipt = f.output.join(".neocogi-layout.json");
+    stage(&[slot(Some(f.source.join("keep")))]).unwrap();
+    stage(&[slot(Some(model.clone()))]).unwrap();
+    let original = fs::read(&receipt).unwrap();
+    for reverse in [true, false] {
+        let mut slots = [
+            slot(None),
+            FileSlot {
+                destination: "backup".into(),
+                source: Some(model.clone()),
+            },
+        ];
+        if reverse {
+            slots.reverse();
+        }
+        assert!(stage(&slots).unwrap_err().to_string().contains("another staged output"));
+        assert_eq!(fs::read(&model).unwrap(), b"one");
+        assert_eq!(fs::read(&receipt).unwrap(), original);
+        assert!(!f.output.join("backup").exists());
+    }
+}

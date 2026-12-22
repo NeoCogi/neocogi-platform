@@ -113,7 +113,10 @@ migrating from the former additive copier.
 
 The tool serializes ownership checks and publication across build-script processes
 using a filesystem lock. Typed versioned receipts contain relative destinations
-and an opaque SHA-256 package-owner fingerprint, not private source paths.
+and opaque SHA-256 fingerprints of the canonical output and package directories.
+Use a clean output when migrating to resource receipt version 2. An older,
+malformed or relocated receipt fails the build. A deployed copy runs normally
+without receipts.
 Receipts belong to build output, not the runtime ABI or a plugin registry.
 
 Every candidate is prepared before any mapped output changes. Invalid mappings,
@@ -139,6 +142,30 @@ track source and output files/directories. Removing outputs or changing input
 membership reruns the build script and restores the exact snapshot. Removing a
 mapping entirely requires clean packaging; a build script that no longer invokes
 that mapping cannot retire its old slot automatically.
+
+### Optional file inventories
+
+`stage_file_slots(manifest, &layout, &[FileSlot { destination, source }])`
+shares the resource lock and overlap rules. Each name has a distinct owner
+even when absent. `Some(path)` requires a regular file. `None` explicitly
+withdraws it. Omission leaves a name alone. File claims and complete subtree
+claims cannot be interchanged. No claim covers unlisted siblings. A slot
+cannot read another slot's destination or the receipt as its source.
+
+Withdrawal of an installed file requires canonical equality between the
+destination root and a known Cargo profile. Aliases of that profile work.
+For detached exports and split builds with an unknown profile, choose a fresh
+export root when removing files. A missing file already satisfies withdrawal.
+
+Staging checks the installed file against its recorded contents, timestamps,
+permissions and available file identity before replacement or removal. Move
+unexpected manual files aside and rebuild. A missing required output is
+restored. Changed copies use the source modification time so watching
+the output does not immediately invalidate the build. An atomic receipt
+records the old and proposed stamps before publication. After interruption
+retry the build to finish from either endpoint or a missing file. Other
+versions fail closed. Staging assumes cooperating writers and provides
+per-file publication, with no rollback across the inventory.
 
 File equality compares size/permissions and streams bytes through fixed 8 KiB
 buffers per input. New candidates copy directly; unchanged outputs keep their

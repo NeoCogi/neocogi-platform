@@ -1,5 +1,8 @@
 //! Exclusive resource ownership and complete subtree replacement at build time.
+use super::Stamp;
 use serde::{Deserialize, Serialize};
+mod files;
+pub use files::{FileSlot, stage_file_slots};
 use sha2::{Digest, Sha256};
 use std::{
     fs::{self, OpenOptions},
@@ -26,7 +29,10 @@ pub struct StagedResources {
 
 /// Versioned build-only receipts; serialized paths are relative and reveal no checkout root.
 #[derive(Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
 struct Receipts {
+    /// Canonical output fingerprint. A copied layout grants no ownership in its new location.
+    root: [u8; 32],
     /// Reject incompatible metadata rather than guessing its deletion authority.
     version: u32,
     /// Each entry grants exactly one package ownership of one nonoverlapping subtree.
@@ -35,11 +41,127 @@ struct Receipts {
 
 /// A package's stable build slot. Rebuilding may change its source, never its deletion scope.
 #[derive(Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
 struct Ownership {
+    /// Only an exact file claim permits an explicit withdrawal.
+    claim: Claim,
     /// SHA-256 of the canonical consuming manifest path, not a runtime identity.
     owner: [u8; 32],
     /// Normalized application-relative destination owned by this slot.
     destination: PathBuf,
+}
+
+/// A tree and a managed file can never adopt each other's deletion authority.
+#[derive(Serialize, Deserialize, Clone, PartialEq)]
+enum Claim {
+    /// An ordinary snapshot may replace the complete subtree on each invocation.
+    Tree,
+    /// The exact installed file, or a reserved absent name.
+    File(Option<Stamp>),
+    /// Previous and proposed identities during rename or removal. Both positions
+    /// are required on disk even when an endpoint denotes absence.
+    Publishing(Option<Stamp>, Option<Stamp>),
+}
+
+/// Holds the lock across preflight, preparation, receipt writes and publication.
+struct Ledger {
+    /// The physical destination, including when the caller supplied an alias.
+    root: PathBuf,
+    /// Validated claims for every cooperating package.
+    receipts: Receipts,
+    /// Released when this operation ends, including all failure paths.
+    _lock: fs::File,
+}
+
+/// Opaque on-disk identity for an already canonicalized build path.
+fn fingerprint(path: &Path) -> [u8; 32] {
+    Sha256::digest(path.as_os_str().as_encoded_bytes()).into()
+}
+
+impl Ledger {
+    /// Never infer ownership from an old, moved, ambiguous or malformed record.
+    fn open(root: &Path) -> io::Result<Self> {
+        fs::create_dir_all(root)?;
+        let root = root.canonicalize()?;
+        let _lock = lock_output(&root)?;
+        let path = root.join(".neocogi-layout.json");
+        check_destination(&root, &path)?;
+        let invalid = || io::Error::other(format!("invalid or incompatible ownership receipt {}; use a clean output", path.display()));
+        let receipts: Receipts = match fs::symlink_metadata(&path) {
+            Ok(meta) if meta.is_file() => serde_json::from_slice(&fs::read(&path)?).map_err(|_| invalid())?,
+            Ok(_) => return Err(invalid()),
+            Err(error) if error.kind() == io::ErrorKind::NotFound => Receipts {
+                version: 2,
+                root: fingerprint(&root),
+                resources: Vec::new(),
+            },
+            Err(error) => return Err(error),
+        };
+        if receipts.version != 2 || receipts.root != fingerprint(&root) {
+            return Err(invalid());
+        }
+        for (i, entry) in receipts.resources.iter().enumerate() {
+            let name = &entry.destination;
+            if relative(name).map_err(|_| invalid())?.as_os_str() != name.as_os_str()
+                || receipts.resources[..i].iter().any(|prior| overlaps(&prior.destination, name))
+                || matches!(entry.claim, Claim::Publishing(None, None))
+            {
+                return Err(invalid());
+            }
+        }
+        Ok(Self { root, receipts, _lock })
+    }
+
+    /// Validate all requested names together. Return claim indices in caller
+    /// order, without writing new reservations until every input is prepared.
+    fn reserve<'a>(&mut self, manifest: &Path, names: impl Iterator<Item = &'a PathBuf>, initial: Claim) -> io::Result<Vec<usize>> {
+        let owner = fingerprint(&manifest.canonicalize()?);
+        let entries = &mut self.receipts.resources;
+        let mut indices = Vec::new();
+        for name in names {
+            let destination = relative(name)?;
+            let absolute = self.root.join(&destination);
+            check_destination(&self.root, &absolute)?;
+            let index = if let Some((index, entry)) = entries.iter().enumerate().find(|(_, entry)| overlaps(&entry.destination, &destination)) {
+                if indices.contains(&index)
+                    || entry.owner != owner
+                    || destination != entry.destination
+                    || matches!(entry.claim, Claim::Tree) != matches!(initial, Claim::Tree)
+                {
+                    return Err(io::Error::other(format!(
+                        "resource destination overlaps an owned subtree: {}",
+                        destination.display()
+                    )));
+                }
+                index
+            } else {
+                if absolute.try_exists()? {
+                    return Err(io::Error::other(format!(
+                        "resource destination already exists without ownership: {}; use a clean output",
+                        destination.display()
+                    )));
+                }
+                entries.push(Ownership {
+                    owner,
+                    destination,
+                    claim: initial.clone(),
+                });
+                entries.len() - 1
+            };
+            indices.push(index);
+        }
+        Ok(indices)
+    }
+
+    /// Flush a whole receipt to a temporary sibling before replacing the old one.
+    fn write(&self) -> io::Result<()> {
+        let mut metadata = tempfile::NamedTempFile::new_in(&self.root)?;
+        serde_json::to_writer(&mut metadata, &self.receipts).map_err(io::Error::other)?;
+        metadata.write_all(b"\n")?;
+        metadata.flush()?;
+        metadata.persist(self.root.join(".neocogi-layout.json")).map_err(|error| error.error)?;
+        Ok(())
+    }
 }
 
 /// Complete candidate built before any destination changes.
@@ -95,60 +217,15 @@ pub fn stage_resources(manifest: &Path, root: &Path, resources: &[Resource]) -> 
     // Resolve all sources before output setup can introduce new directories or files inside an input.
     // Inspect the supplied path first: canonicalization alone would conceal a symlink ancestor.
     let sources = resources.iter().map(|resource| source(&resource.source)).collect::<io::Result<Vec<_>>>()?;
-    fs::create_dir_all(root)?;
-    let root = root.canonicalize()?;
-    let owner: [u8; 32] = Sha256::digest(manifest.canonicalize()?.as_os_str().as_encoded_bytes()).into();
-    // Build scripts can run in several Cargo processes. File ownership must be
-    // checked and committed under this cross-process lock, with no foreign callbacks.
-    let _lock = lock_output(&root)?;
-    let path = root.join(".neocogi-layout.json");
-    check_destination(&root, &path)?;
-    let mut receipts: Receipts = match fs::read(&path) {
-        Ok(bytes) => serde_json::from_slice(&bytes).map_err(io::Error::other)?,
-        Err(error) if error.kind() == io::ErrorKind::NotFound => Receipts { version: 1, resources: Vec::new() },
-        Err(error) => return Err(error),
-    };
-    if receipts.version != 1 {
-        return Err(io::Error::other("unsupported native resource ownership receipts; use a clean output"));
-    }
-    let destinations = resources
-        .iter()
-        .map(|resource| relative(&resource.destination))
-        .collect::<io::Result<Vec<_>>>()?;
-    for (index, destination) in destinations.iter().enumerate() {
-        if destinations[..index].iter().any(|other| overlaps(other, destination)) {
-            return Err(io::Error::other("resource mappings in one invocation must not overlap"));
-        }
-        let mut claimed = false;
-        for receipt in &receipts.resources {
-            if overlaps(&receipt.destination, destination) {
-                if receipt.destination == *destination && receipt.owner == owner {
-                    claimed = true;
-                } else {
-                    return Err(io::Error::other(format!(
-                        "resource destination overlaps an owned subtree: {}",
-                        destination.display()
-                    )));
-                }
-            }
-        }
-        let absolute = root.join(destination);
-        check_destination(&root, &absolute)?;
-        if !claimed {
-            if absolute.exists() {
-                return Err(io::Error::other(format!(
-                    "resource destination already exists without ownership: {}; use a clean output",
-                    destination.display()
-                )));
-            }
-            receipts.resources.push(Ownership { owner, destination: destination.clone() });
-        }
-    }
-
+    let mut ledger = Ledger::open(root)?;
+    let indices = ledger.reserve(manifest, resources.iter().map(|r| &r.destination), Claim::Tree)?;
     let plans = sources
         .into_iter()
-        .zip(destinations)
-        .map(|(source, relative)| Plan { source, destination: root.join(relative) })
+        .zip(indices)
+        .map(|(source, index)| Plan {
+            source,
+            destination: ledger.root.join(&ledger.receipts.resources[index].destination),
+        })
         .collect::<Vec<_>>();
     for plan in &plans {
         for input in &plans {
@@ -177,10 +254,7 @@ pub fn stage_resources(manifest: &Path, root: &Path, resources: &[Resource]) -> 
     }
     // Reserve ownership before publication. A failed commit remains retryable by
     // this package; another package cannot adopt partially installed output.
-    let mut metadata = tempfile::NamedTempFile::new_in(&root)?;
-    serde_json::to_writer(&mut metadata, &receipts).map_err(io::Error::other)?;
-    metadata.write_all(b"\n")?;
-    metadata.persist(&path).map_err(|error| error.error)?;
+    ledger.write()?;
 
     for prepared in prepared {
         let candidate = prepared.temporary.path().join("payload");

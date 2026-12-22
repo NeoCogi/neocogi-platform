@@ -42,7 +42,14 @@ cargo run --locked -p neocogi-platform-examples --bin gltf_brainstem -- --ncb
 cargo run --locked -p neocogi-platform-examples --bin gltf_damaged_helmet -- --ncb
 ~~~
 
-The next example build stages available conversions with the pinned artwork.
+The next build stages available artwork and all notices if the three original
+downloads are complete or any conversion exists. Otherwise it withdraws the
+whole inventory from the Cargo profile. Removing a conversion and rebuilding
+also removes its staged copy, even when the originals remain. Local caches
+and unrelated files stay in place. An edited staged file stops the build.
+Move it aside before retrying. Use a clean output for older staging receipts
+and a fresh export directory for withdrawals outside the profile.
+See [optional file inventories](../../../docs/contracts/NATIVE_LAYOUT.md#optional-file-inventories).
 Without `--ncb`, each example defaults to the original GLB. An explicit
 `--asset PATH` selects the NCB loader for a `.ncb` suffix or when combined with
 `--ncb`. Other paths use the glTF loader. Selection never retries another loader.
