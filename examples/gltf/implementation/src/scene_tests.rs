@@ -51,7 +51,7 @@ fn fixture(change: impl FnOnce(&mut Value, &mut Vec<u8>)) -> Result<Scene> {
     });
     change(&mut document, &mut bytes);
     let parsed = gltf::Gltf::from_slice(&serde_json::to_vec(&document).unwrap()).map_err(|e| e.to_string())?;
-    import(parsed.document, vec![gltf::buffer::Data(bytes)], vec![])
+    import(parsed.document, vec![bytes], vec![])
 }
 
 /// Checks parent ordering, weight normalization, absent inverse binds and skin-space ownership.
@@ -377,8 +377,26 @@ fn invalid_scene_relationships_reject_before_sampling() {
 #[test]
 fn encoded_image_uri_is_exact_and_failures_are_owned() {
     let base = Path::new(".");
-    assert_eq!(read_image_uri(base, "data:image/png;base64,AAECAwQ=").unwrap(), [0, 1, 2, 3, 4]);
+    assert_eq!(read_uri(base, "data:image/png;base64,AAECAwQ=", "image").unwrap(), [0, 1, 2, 3, 4]);
     for invalid in ["data:malformed", "data:image/png;base64,***", "https://invalid.example/texture.jpg", "%ff.png"] {
-        assert!(read_image_uri(base, invalid).is_err());
+        assert!(read_uri(base, invalid, "image").is_err());
     }
+}
+
+/// Reject malformed envelopes before gltf subtracts its header length.
+#[test]
+fn binary_chunks_must_exhaust_the_container() {
+    let mut bytes = b"glTF\x02\0\0\0\x24\0\0\0\x04\0\0\0JSON{}  \x04\0\0\0BIN\0abc\0".to_vec();
+    check_container(&bytes).unwrap();
+    for end in 4..bytes.len() {
+        assert!(check_container(&bytes[..end]).is_err());
+    }
+    for (at, value) in [(8, 0u32), (8, 11), (12, 3), (12, u32::MAX - 3), (24, 8)] {
+        let mut bad = bytes.clone();
+        bad[at..at + 4].copy_from_slice(&value.to_le_bytes());
+        assert!(check_container(&bad).is_err());
+    }
+    bytes.extend([0; 8]);
+    bytes[8] = 44;
+    assert!(check_container(&bytes).is_err());
 }

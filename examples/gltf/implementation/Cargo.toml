@@ -16,7 +16,7 @@ neocogi-scene-runtime.workspace = true
 neocogi-scene-contracts.workspace = true
 neocogi-com-sdk = { workspace = true, features = ["std", "macros", "runtime"] }
 rs-math3d.workspace = true
-gltf = { version = "1.4.1", default-features = false, features = ["import", "utils"] }
+gltf = { version = "1.4.1", default-features = false, features = ["utils"] }
 
 [dev-dependencies]
 serde_json = "1"

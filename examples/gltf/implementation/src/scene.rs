@@ -43,49 +43,126 @@ pub fn read(path: &Path) -> Result<(Scene, Vec<Vec<u8>>)> {
             path.display()
         ))
     };
-    let gltf::Gltf { document, blob } = gltf::Gltf::open(path).map_err(problem)?;
-    let buffers = gltf::import_buffers(&document, Some(base), blob).map_err(problem)?;
+    let file = std::fs::read(path).map_err(|e| diagnostic(format_args!("read glTF: {e} ({})", path.display())))?;
+    check_container(&file)?;
+    let gltf::Gltf { document, mut blob } = gltf::Gltf::from_slice_without_validation(&file).map_err(problem)?;
+    drop(file); // Parsing owns the JSON and BIN chunk. Release the container before image decoding.
+    let root = document.into_json();
+    check_records(&root)?;
+    let document = gltf::Document::from_json(root).map_err(problem)?;
+    let buffers = document
+        .buffers()
+        .map(|buffer| {
+            let index = buffer.index();
+            let mut payload = match buffer.source() {
+                gltf::buffer::Source::Bin => blob.take().ok_or_else(|| format!("buffer {index}: missing binary chunk"))?,
+                gltf::buffer::Source::Uri(uri) => read_uri(base, uri, "buffer").map_err(|reason| diagnostic(format_args!("buffer {index}: {reason}")))?,
+            };
+            let length = buffer.length();
+            if payload.len() < length {
+                return Err(format!("buffer {index}: expected {length} bytes, got {}", payload.len()));
+            }
+            // Exclude trailing file contents and legal GLB alignment padding
+            // from every subsequent reader, including the dependency's iterators.
+            payload.truncate(length);
+            Ok(payload)
+        })
+        .collect::<Result<Vec<_>>>()?;
     let sources = document
         .images()
         .map(|image| match image.source() {
-            gltf::image::Source::View { view, .. } => {
-                let end = view.offset().checked_add(view.length()).ok_or("texture view overflow")?;
-                buffers
-                    .get(view.buffer().index())
-                    .and_then(|b| b.0.get(view.offset()..end))
-                    .map(<[u8]>::to_vec)
-                    .ok_or_else(|| "texture view exceeds source buffer".into())
-            }
-            gltf::image::Source::Uri { uri, .. } => read_image_uri(base, uri),
+            gltf::image::Source::View { view, .. } => accessors::view_bytes(&buffers, &view)
+                .map(<[u8]>::to_vec)
+                .map_err(|e| format!("image {}: {e}", image.index())),
+            gltf::image::Source::Uri { uri, .. } => read_uri(base, uri, "image"),
         })
         .collect::<Result<Vec<_>>>()?;
     let images = neocogi_scene_runtime::archive::decode_images(&sources)?;
     Ok((import(document, buffers, images)?, sources))
 }
 
-/// Match the local-file and base64 input forms supported by the glTF importer.
-/// Read each image once so the archive and validation always use identical data.
-fn read_image_uri(base: &Path, uri: &str) -> Result<Vec<u8>> {
-    if let Some(data) = uri.strip_prefix("data:") {
-        let (_, payload) = data.split_once(";base64,").ok_or("expected a base64 image data URI")?;
-        return base64::decode(payload).map_err(|error| error.to_string());
+/// The dependency subtracts the header before checking the length. Admit
+/// only complete GLB 2 containers with JSON and an optional aligned BIN chunk.
+fn check_container(bytes: &[u8]) -> Result<()> {
+    if !bytes.starts_with(b"glTF") {
+        return Ok(());
     }
-    let path = if let Some(file) = uri.strip_prefix("file://").or_else(|| uri.strip_prefix("file:")) {
-        std::path::PathBuf::from(file)
-    } else if uri.contains(':') {
-        return Err("unsupported image URI scheme".into());
+    let (header, mut chunks) = bytes.split_at_checked(12).ok_or("short GLB header")?;
+    let word = |field: &[u8]| u32::from_le_bytes(field.try_into().expect("four-byte header field"));
+    if word(&header[4..8]) != 2 || word(&header[8..12]) as usize != bytes.len() {
+        return Err("invalid GLB version or length".into());
+    }
+    for kind in [b"JSON", b"BIN\0"] {
+        let (header, rest) = chunks.split_at_checked(8).ok_or("short GLB chunk header")?;
+        let length = word(&header[..4]) as usize;
+        if &header[4..] != kind || !length.is_multiple_of(4) {
+            return Err("invalid GLB chunk type or alignment".into());
+        }
+        chunks = rest.get(length..).ok_or("short GLB chunk")?;
+        if chunks.is_empty() {
+            return Ok(());
+        }
+    }
+    Err("unexpected trailing GLB data".into())
+}
+
+/// Guard the assumptions of gltf-json's POSITION validation hook and typed
+/// image/animation helpers. Document::from_json still validates the whole root.
+fn check_records(root: &gltf::json::Root) -> Result<()> {
+    use gltf::json::validation::Checked::Valid;
+    for (mesh, record) in root.meshes.iter().enumerate() {
+        for (primitive, part) in record.primitives.iter().enumerate() {
+            if let Some(index) = part.attributes.get(&Valid(gltf::Semantic::Positions))
+                && root.accessors.get(index.value()).is_none()
+            {
+                return Err(format!("mesh {mesh} primitive {primitive}: invalid POSITION accessor {}", index.value()));
+            }
+        }
+    }
+    for (index, image) in root.images.iter().enumerate() {
+        match (&image.uri, &image.buffer_view) {
+            (Some(uri), None) if !uri.is_empty() => (),
+            (None, Some(view)) if root.buffer_views.get(view.value()).is_some() && image.mime_type.as_ref().is_some_and(|mime| !mime.0.is_empty()) => (),
+            _ => return Err(format!("image {index}: expected a URI or a valid buffer view with MIME type")),
+        }
+    }
+    for (index, animation) in root.animations.iter().enumerate() {
+        for (channel, record) in animation.channels.iter().enumerate() {
+            let target = &record.target;
+            if root.nodes.get(target.node.value()).is_none() || !matches!(target.path, Valid(_)) {
+                return Err(format!("animation {index} channel {channel}: invalid target node or path"));
+            }
+        }
+    }
+    Ok(())
+}
+
+/// Load local files and base64 data as authored. No alignment bytes are added.
+/// Image validation and conversion share exactly the same compressed stream.
+fn read_uri(base: &Path, uri: &str, kind: &str) -> Result<Vec<u8>> {
+    if let Some(data) = uri.strip_prefix("data:") {
+        let (_, payload) = data.split_once(";base64,").ok_or_else(|| format!("expected a base64 {kind} data URI"))?;
+        return base64::decode(payload).map_err(|e| format!("invalid {kind} data URI: {e}"));
+    }
+    let file = uri.strip_prefix("file://").or_else(|| uri.strip_prefix("file:"));
+    if file.is_none() && uri.contains(':') {
+        return Err(format!("unsupported {kind} URI scheme"));
+    }
+    let decoded = urlencoding::decode(file.unwrap_or(uri)).map_err(|e| format!("invalid {kind} URI: {e}"))?;
+    let path = if file.is_some() {
+        std::path::PathBuf::from(decoded.as_ref())
     } else {
-        base.join(urlencoding::decode(uri).map_err(|e| e.to_string())?.as_ref())
+        base.join(decoded.as_ref())
     };
-    std::fs::read(&path).map_err(|error| diagnostic(format_args!("read image: {error} ({})", path.display())))
+    std::fs::read(&path).map_err(|error| diagnostic(format_args!("read {kind}: {error} ({})", path.display())))
 }
 
 /// Resolves supported file semantics into owned example data before GPU allocation.
-fn import(document: gltf::Document, buffers: Vec<gltf::buffer::Data>, images: Vec<Image>) -> Result<Scene> {
+fn import(document: gltf::Document, buffers: Vec<Vec<u8>>, images: Vec<Image>) -> Result<Scene> {
     if document.extensions_required().next().is_some() {
         return Err("required glTF extensions are unsupported by these examples".into());
     }
-    let data = |buffer: gltf::Buffer<'_>| buffers.get(buffer.index()).map(|data| data.0.as_slice());
+    let data = |buffer: gltf::Buffer<'_>| buffers.get(buffer.index()).map(Vec::as_slice);
     let mut nodes: Vec<_> = document
         .nodes()
         .map(|node| {
@@ -261,7 +338,7 @@ fn import(document: gltf::Document, buffers: Vec<gltf::buffer::Data>, images: Ve
 
 /// Preserve authored vertex data or fail the entire load. Only absent optional
 /// declarations get defaults, and one pair of four influences fits the scene ABI.
-fn geometry(primitive: &gltf::Primitive<'_>, skin_joints: Option<usize>, buffers: &[gltf::buffer::Data]) -> Result<(Vec<Vertex>, Vec<u32>)> {
+fn geometry(primitive: &gltf::Primitive<'_>, skin_joints: Option<usize>, buffers: &[Vec<u8>]) -> Result<(Vec<Vertex>, Vec<u32>)> {
     use gltf::Semantic::{Joints, Normals, Positions, TexCoords, Weights};
     for (semantic, accessor) in primitive.attributes() {
         let (name, set) = match semantic {
@@ -271,7 +348,7 @@ fn geometry(primitive: &gltf::Primitive<'_>, skin_joints: Option<usize>, buffers
         };
         return Err(format!("{name}_{set} accessor {}: only JOINTS_0 and WEIGHTS_0 are supported", accessor.index()));
     }
-    let reader = primitive.reader(|buffer| buffers.get(buffer.index()).map(|data| data.0.as_slice()));
+    let reader = primitive.reader(|buffer| buffers.get(buffer.index()).map(Vec::as_slice));
     let positions = primitive.get(&Positions).ok_or("primitive lacks POSITION")?;
     let count = positions.count();
     let positions = Field::Position.read(positions, count, buffers, || reader.read_positions())?;

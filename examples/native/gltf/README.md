@@ -149,6 +149,11 @@ The application registers the serialization factory once when required.
 Conversion uses the same host and glTF importer without acquiring a viewer
 or Platform. Each document read or write acquires its own codec format.
 A failed document leaves the importer ready for another load.
+The loader and converter accept JSON glTF and length-checked GLB 2 with a JSON
+chunk and optional BIN chunk. Local relative paths, file URIs and base64 data
+URIs supply buffer or image bytes. A short buffer fails before decoding.
+Neither GLB padding nor extra file bytes extend the declared buffer. Image
+views require MIME information and cannot also name a URI.
 
 `ISceneLoader` accepts a local UTF-8 path. Each load owns its diagnostic or a
 shared `IScene`. Meshes, materials and images borrow from that scene. The

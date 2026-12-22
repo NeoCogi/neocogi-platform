@@ -2,7 +2,7 @@
 use gltf::{
     Accessor,
     accessor::{DataType, Dimensions},
-    buffer::{Data, View},
+    buffer::View,
 };
 
 /// The typed reader for each supported semantic assumes a specific shape and encoding.
@@ -39,7 +39,7 @@ impl Field {
         self,
         accessor: Accessor<'_>,
         count: usize,
-        buffers: &[Data],
+        buffers: &[Vec<u8>],
         reader: impl FnOnce() -> Option<I>,
     ) -> Result<Vec<I::Item>, String> {
         let name = self.check(&accessor, count, buffers)?;
@@ -53,7 +53,7 @@ impl Field {
 
     /// Check the declared meaning and every byte span without invoking a typed reader.
     /// Animation samplers require both declarations to pass before decoding either side.
-    pub(super) fn check(self, accessor: &Accessor<'_>, count: usize, buffers: &[Data]) -> Result<&'static str, String> {
+    pub(super) fn check(self, accessor: &Accessor<'_>, count: usize, buffers: &[Vec<u8>]) -> Result<&'static str, String> {
         use DataType::{F32, I8, I16, U8, U16, U32};
         use Dimensions::{Mat4, Scalar, Vec2, Vec3, Vec4};
         let component = accessor.data_type();
@@ -85,22 +85,27 @@ impl Field {
     }
 }
 
-/// Match the iterator's final unpadded element. Both the outer view and
-/// the strided subrange must be inside the loaded buffer.
-fn span<'a>(buffers: &'a [Data], view: View<'_>, offset: usize, count: usize, width: usize) -> Result<(&'a [u8], usize), &'static str> {
-    let stride = view.stride().unwrap_or(width);
-    if stride < width {
-        return Err("byte stride is smaller than one element");
-    }
+/// Bound normal, sparse and encoded image views to the same authored prefix.
+pub(super) fn view_bytes<'a>(buffers: &'a [Vec<u8>], view: &View<'_>) -> Result<&'a [u8], &'static str> {
     let end = view.offset().checked_add(view.length()).ok_or("view range overflow")?;
     let buffer = view.buffer();
     if end > buffer.length() {
         return Err("view exceeds the declared buffer length");
     }
-    let bytes = buffers
+    buffers
         .get(buffer.index())
-        .and_then(|data| data.0.get(view.offset()..end))
-        .ok_or("view exceeds the source buffer")?;
+        .and_then(|data| data.get(view.offset()..end))
+        .ok_or("view exceeds the source buffer")
+}
+
+/// Match the iterator's final unpadded element. Both the outer view and
+/// the strided subrange must be inside the loaded buffer.
+fn span<'a>(buffers: &'a [Vec<u8>], view: View<'_>, offset: usize, count: usize, width: usize) -> Result<(&'a [u8], usize), &'static str> {
+    let stride = view.stride().unwrap_or(width);
+    if stride < width {
+        return Err("byte stride is smaller than one element");
+    }
+    let bytes = view_bytes(buffers, &view)?;
     let end = count
         .checked_sub(1)
         .and_then(|last| last.checked_mul(stride))
@@ -112,7 +117,7 @@ fn span<'a>(buffers: &'a [Data], view: View<'_>, offset: usize, count: usize, wi
 
 /// Sparse accessors can have an implicit zero base. The glTF iterator assumes
 /// one value per index, consumes indices in order and silently skips stale ones.
-fn storage(accessor: &Accessor<'_>, buffers: &[Data]) -> Result<(), &'static str> {
+fn storage(accessor: &Accessor<'_>, buffers: &[Vec<u8>]) -> Result<(), &'static str> {
     let width = accessor.size();
     if let Some(view) = accessor.view() {
         span(buffers, view, accessor.offset(), accessor.count(), width)?;

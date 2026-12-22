@@ -336,3 +336,190 @@ fn archive_errors_and_foreign_strings_obey_the_copy_limit() {
     let foreign = neocogi_com_sdk::NcString::from_utf8_str(&"x".repeat(MAX_DIAGNOSTIC_BYTES + 1));
     assert_eq!(foreign.to_string_bounded(MAX_DIAGNOSTIC_BYTES), Err(neocogi_com_sdk::NC_E_OUT_OF_RANGE));
 }
+
+/// Run the same provider calls out of process in both unwind and abort builds.
+/// A dependency panic, signal or silent short read must fail the parent.
+#[test]
+fn checked_source_child() {
+    use neocogi_com_sdk::{ComArc, INcStringAbi, NcOutputBuffer};
+    use neocogi_scene_contracts::abi::{ISceneConverterAbi, ISceneAbi};
+    use serde_json::json;
+    const CHILD: &str = "NEOCOGI_SOURCE_CHILD";
+    let Ok(case) = std::env::var(CHILD) else {
+        for case in [
+            "image",
+            "mime",
+            "both",
+            "empty",
+            "uri",
+            "position",
+            "node",
+            "property",
+            "74",
+            "73",
+            "72",
+            "image-end",
+            "valid",
+        ] {
+            let output = std::process::Command::new(std::env::current_exe().unwrap())
+                .args(["--exact", "checked_source_child", "--nocapture"])
+                .env(CHILD, case)
+                .output()
+                .unwrap();
+            assert!(
+                output.status.success(),
+                "{case} {:?} {}{}",
+                output.status,
+                String::from_utf8_lossy(&output.stdout),
+                String::from_utf8_lossy(&output.stderr)
+            );
+            assert!(String::from_utf8_lossy(&output.stdout).contains("checked source complete"));
+        }
+        return;
+    };
+    let dir = tempfile::tempdir().unwrap();
+    let root = dir.path();
+    let write = |case: &str, last: u8| {
+        triangle_asset::write_triangle(root, None, None, |_, doc, bytes| {
+            bytes.truncate(72);
+            bytes.extend([0, 1, last]);
+            doc["bufferViews"][2]["byteLength"] = json!(3);
+            doc["accessors"][2]["componentType"] = json!(5121);
+            match case {
+                "image" => doc["images"] = json!([{}]),
+                "mime" => doc["images"] = json!([{"bufferView":1}]),
+                "both" => doc["images"] = json!([{"bufferView":1,"mimeType":"image/png","uri":"extra.png"}]),
+                "empty" => doc["images"] = json!([{"uri":""}]),
+                "uri" => doc["buffers"][0]["uri"] = json!("%FF.bin"),
+                "position" => doc["meshes"][0]["primitives"][0]["attributes"]["POSITION"] = json!(3),
+                "node" | "property" => {
+                    let (node, path) = if case == "node" { (1, "translation") } else { (0, "bad") };
+                    doc["animations"] = json!([{"channels":[{"sampler":0,"target":{"node":node,"path":path}}],"samplers":[{"input":2,"output":0}]}]);
+                }
+                "image-end" => {
+                    doc["bufferViews"]
+                        .as_array_mut()
+                        .unwrap()
+                        .push(json!({"buffer":0,"byteOffset":72,"byteLength":4}));
+                    doc["images"] = json!([{"bufferView":3,"mimeType":"image/png"}]);
+                }
+                "valid" | "74" | "73" | "72" => (),
+                _ => panic!("unexpected case"),
+            }
+        })
+    };
+    let path = write(&case, 2);
+    let external = root.join("mesh.bin");
+    if let Ok(length) = case.parse::<u64>() {
+        assert_eq!(std::fs::metadata(&external).unwrap().len(), 75);
+        std::fs::OpenOptions::new().write(true).open(&external).unwrap().set_len(length).unwrap();
+    } else if case == "image-end" {
+        // The file has a 76th byte but the buffer declaration does not.
+        use std::io::Write;
+        std::fs::OpenOptions::new().append(true).open(external).unwrap().write_all(&[0]).unwrap();
+    }
+    let destination = root.join("scene.ncb");
+    let mut host = assembly::staged();
+    let loader = host.files(Files::Convert).unwrap();
+    let converter = loader.query::<ISceneConverterAbi>().unwrap();
+    let load = || {
+        loader
+            .load(NcCopyFromBufferOffset::new(0, path.to_str().unwrap().as_bytes()))
+            .into_result()
+            .unwrap()
+    };
+    let convert = || -> Option<ComArc<INcStringAbi>> {
+        converter
+            .convert(
+                NcCopyFromBufferOffset::new(0, path.to_str().unwrap().as_bytes()),
+                NcCopyFromBufferOffset::new(0, destination.to_str().unwrap().as_bytes()),
+            )
+            .into_result()
+            .unwrap()
+            .into()
+    };
+    let failures = if case != "valid" {
+        let report = load();
+        let scene: Option<ComArc<ISceneAbi>> = report.scene().into_result().unwrap().into();
+        assert!(scene.is_none());
+        let reason = report.diagnostic().into_result().unwrap();
+        drop(report);
+        let first = convert().unwrap();
+        assert!(!destination.exists());
+        std::fs::write(&destination, b"prior").unwrap();
+        let second = convert().unwrap();
+        assert_eq!(std::fs::read(&destination).unwrap(), b"prior");
+        Some([reason, first, second])
+    } else {
+        None
+    };
+    for last in [2, 0] {
+        write("valid", last);
+        let scene = launch::load_scene(&loader, &path).unwrap();
+        let mesh = scene.mesh(0).into_result().unwrap();
+        let mut indices = NcOutputBuffer::<u32>::new();
+        mesh.indices(indices.output(0, 3)).into_result().unwrap();
+        assert_eq!(indices.as_slice(), [0, 1, u32::from(last)]);
+    }
+    let output = root.join("control.ncb");
+    let result: Option<ComArc<INcStringAbi>> = converter
+        .convert(
+            NcCopyFromBufferOffset::new(0, path.to_str().unwrap().as_bytes()),
+            NcCopyFromBufferOffset::new(0, output.to_str().unwrap().as_bytes()),
+        )
+        .into_result()
+        .unwrap()
+        .into();
+    assert!(result.is_none() && output.is_file());
+    drop((converter, loader));
+    if let Some(reasons) = failures {
+        let reasons = reasons.map(|s| s.to_string_bounded(neocogi_scene_contracts::MAX_DIAGNOSTIC_BYTES).unwrap());
+        let prefix = match case.as_str() {
+            "position" => "mesh 0 primitive 0: invalid POSITION",
+            "node" | "property" => "animation 0 channel 0:",
+            "uri" => "buffer 0: invalid buffer URI",
+            "74" | "73" | "72" => "buffer 0: expected 75 bytes",
+            _ => "image 0:",
+        };
+        assert!(reasons[0].starts_with(prefix), "{}", reasons[0]);
+        assert_eq!(reasons[0], reasons[1]);
+        assert_eq!(reasons[0], reasons[2]);
+    }
+    println!("checked source complete");
+}
+
+/// Three u8 indices fit a 75-byte declaration. Padding the physical GLB BIN
+/// chunk to 76 bytes cannot authorize an accessor through that extra byte.
+#[test]
+fn binary_padding_stays_outside_authored_views() {
+    use serde_json::json;
+    let directory = tempfile::tempdir().unwrap();
+    let path = triangle_asset::write_triangle(directory.path(), None, None, |_, doc, bytes| {
+        bytes.truncate(72);
+        bytes.extend([0, 1, 2]);
+        doc["bufferViews"][2]["byteLength"] = json!(3);
+        doc["accessors"][2]["componentType"] = json!(5121);
+    });
+    let mut doc: serde_json::Value = serde_json::from_slice(&std::fs::read(&path).unwrap()).unwrap();
+    doc["buffers"][0].as_object_mut().unwrap().remove("uri");
+    let mut bin = std::fs::read(directory.path().join("mesh.bin")).unwrap();
+    bin.push(0);
+    let file = path.with_extension("glb");
+    let write = |doc: &serde_json::Value| {
+        let mut json = serde_json::to_vec(doc).unwrap();
+        json.resize(json.len().next_multiple_of(4), b' ');
+        let mut glb = b"glTF\x02\0\0\0".to_vec();
+        glb.extend(((28 + json.len() + bin.len()) as u32).to_le_bytes());
+        for (kind, body) in [(b"JSON", &json), (b"BIN\0", &bin)] {
+            glb.extend((body.len() as u32).to_le_bytes());
+            glb.extend(kind);
+            glb.extend(body);
+        }
+        std::fs::write(&file, glb).unwrap();
+    };
+    write(&doc);
+    assert_eq!(scene::Scene::load(&file).unwrap().primitives[0].indices, [0, 1, 2]);
+    doc["bufferViews"][2]["byteLength"] = json!(4);
+    write(&doc);
+    assert!(scene::Scene::load(&file).err().unwrap().contains("declared buffer length"));
+}
