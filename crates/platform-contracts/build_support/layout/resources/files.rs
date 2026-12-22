@@ -35,15 +35,16 @@ pub fn stage_file_slots(manifest: &Path, layout: &CargoLayout, slots: &[FileSlot
     let mut ledger = Ledger::open(root)?;
     let mirror = layout.profile.as_deref().map(Path::canonicalize).transpose()?.as_ref() == Some(&ledger.root);
     let indices = ledger.reserve(manifest, slots.iter().map(|slot| &slot.destination), Claim::File(None))?;
-    // Never publish or withdraw a path that another slot still reports as an
-    // input. Otherwise a swap can oscillate or leave a missing Cargo dependency.
+    // Other packages and omitted slots may replace or withdraw their outputs
+    // later. Only an exact self-refresh can proceed to stamp verification.
     for (&own, input) in indices.iter().zip(&inputs) {
         if let Some(input) = input
             && let Ok(name) = input.strip_prefix(&ledger.root)
             && (name == Path::new(".neocogi-layout.json")
-                || indices
-                    .iter()
-                    .any(|&other| other != own && ledger.receipts.resources[other].destination == name))
+                || ledger.receipts.resources.iter().enumerate().any(|(index, entry)| match entry.claim {
+                    Claim::Tree => name.starts_with(&entry.destination),
+                    Claim::File(_) | Claim::Publishing(..) => index != own && name == entry.destination,
+                }))
         {
             return Err(io::Error::other(format!("resource input {} is another staged output", input.display())));
         }

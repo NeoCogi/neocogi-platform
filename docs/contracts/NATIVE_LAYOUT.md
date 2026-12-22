@@ -150,7 +150,10 @@ shares the resource lock and overlap rules. Each name has a distinct owner
 even when absent. `Some(path)` requires a regular file. `None` explicitly
 withdraws it. Omission leaves a name alone. File claims and complete subtree
 claims cannot be interchanged. No claim covers unlisted siblings. A slot
-cannot read another slot's destination or the receipt as its source.
+can refresh from its own verified installed file. It cannot read the receipt,
+another reserved file (including absent or pending claims), or any tree root
+or descendant. The locked check covers every package and omitted claim before
+candidate creation. Unclaimed authored siblings remain usable.
 
 Withdrawal of an installed file requires canonical equality between the
 destination root and a known Cargo profile. Aliases of that profile work.

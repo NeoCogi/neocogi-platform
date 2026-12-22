@@ -471,3 +471,66 @@ fn cross_slot_input_rejects_in_both_orders_before_any_publication() {
         assert!(!f.output.join("backup").exists());
     }
 }
+
+/// A different package or an omitted slot may still replace its output.
+#[test]
+fn omitted_claims_cannot_supply_file_slots() {
+    let f = Fixture::new();
+    let layout = super::super::CargoLayout {
+        profile: Some(f.output.clone()),
+        destination: Some(f.output.clone()),
+    };
+    f.stage().unwrap();
+    let file = Resource {
+        source: f.source.join("keep"),
+        destination: "tree-file".into(),
+    };
+    stage_resources(&f.manifest, &f.output, &[file]).unwrap();
+    let a = f.output.join("A");
+    let receipt = f.output.join(".neocogi-layout.json");
+    let put = |source| stage_file_slots(&f.manifest, &layout, &[FileSlot { destination: "A".into(), source }]);
+    let snapshot = |path: &Path| (fs::read(path).unwrap(), fs::metadata(path).unwrap().modified().unwrap());
+    let reject = |path: &Path| {
+        let before = (snapshot(path), snapshot(&receipt), fs::read_dir(&f.output).unwrap().count());
+        for manifest in [&f.manifest, &f.source] {
+            let b = FileSlot {
+                destination: "B".into(),
+                source: Some(path.into()),
+            };
+            assert!(
+                stage_file_slots(manifest, &layout, &[b])
+                    .unwrap_err()
+                    .to_string()
+                    .contains("another staged output")
+            );
+            assert_eq!((snapshot(path), snapshot(&receipt), fs::read_dir(&f.output).unwrap().count()), before);
+            assert!(!f.output.join("B").exists());
+        }
+    };
+    put(Some(f.source.join("keep"))).unwrap();
+    for path in [&a, &receipt, &f.output.join("assets/keep"), &f.output.join("tree-file")] {
+        reject(path);
+    }
+    let stamp = Stamp::read(&a).unwrap();
+    for claim in [Claim::Publishing(stamp.clone(), None), Claim::Publishing(None, stamp), Claim::File(None)] {
+        {
+            let mut ledger = Ledger::open(&f.output).unwrap();
+            ledger.receipts.resources.iter_mut().find(|e| e.destination == Path::new("A")).unwrap().claim = claim;
+            ledger.write().unwrap();
+        }
+        reject(&a);
+    }
+    assert!(put(Some(a)).is_err());
+    let sibling = f.output.join("assets-old");
+    fs::write(&sibling, b"authored").unwrap();
+    stage_file_slots(
+        &f.manifest,
+        &layout,
+        &[FileSlot {
+            destination: "B".into(),
+            source: Some(sibling),
+        }],
+    )
+    .unwrap();
+    assert_eq!(fs::read(f.output.join("B")).unwrap(), b"authored");
+}
