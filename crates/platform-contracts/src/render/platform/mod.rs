@@ -2,8 +2,8 @@
 //!
 //! The generated ABI exposes no SDL, DOM, raw-window-handle, graphics-device,
 //! widget, skin, or asset-catalog representation. Platform implementations
-//! translate native events into copied logical input and accept only a narrow
-//! RGBA image when constructing a window.
+//! translate native events into copied logical input. Window creation takes
+//! a title and size.
 
 #![deny(missing_docs)]
 

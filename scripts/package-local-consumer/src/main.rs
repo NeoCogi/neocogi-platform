@@ -86,3 +86,10 @@ fn main() {
     let text = String::from_utf8(code.to_vec().unwrap()).unwrap();
     assert!(text.starts_with("#version 300 es") && text.contains("0.25"));
 }
+
+/// Compile the local projection's window call without requiring a display.
+#[allow(dead_code)]
+fn local_window(platform: &ComArc<host::PlatformAbi>) {
+    let _: neocogi_com_sdk::ComResult<neocogi_com_sdk::ComBox<host::IWindowCreationResultAbi>, neocogi_com_sdk::NcStatus> =
+        platform.create_window_result(NcCopyFromBufferOffset::new(0, b"Preview"), graphics::Size { width: 64, height: 64 });
+}

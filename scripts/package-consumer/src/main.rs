@@ -200,3 +200,20 @@ fn main() {
     );
     println!("PASS: packaged sources, independent COM caller and retained shader exports");
 }
+
+/// Compile the mixed projection's window call without requiring a display.
+#[allow(dead_code)]
+fn mixed_window(platform: &ComArc<platform_contracts::PlatformAbi>) {
+    let _: neocogi_com_sdk::ComResult<neocogi_com_sdk::ComBox<platform_contracts::IWindowCreationResultAbi>, neocogi_com_sdk::NcStatus> =
+        platform.create_window_result(NcCopyFromBufferOffset::new(0, b"Preview"), gpu_contracts::Size { width: 64, height: 64 });
+}
+
+/// Compile the sdk projection's window call without requiring a display.
+#[allow(dead_code)]
+fn sdk_window(platform: &ComArc<neocogi_platform::render::platform::PlatformAbi>) {
+    let _: neocogi_com_sdk::ComResult<neocogi_com_sdk::ComBox<neocogi_platform::render::platform::IWindowCreationResultAbi>, neocogi_com_sdk::NcStatus> =
+        platform.create_window_result(
+            NcCopyFromBufferOffset::new(0, b"Preview"),
+            neocogi_platform::render::abi::Size { width: 64, height: 64 },
+        );
+}
