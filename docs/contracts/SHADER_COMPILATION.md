@@ -57,7 +57,10 @@ unique stage entry. SPIR-V uses the source entry name and GLSL uses `main`.
 
 Syntax and validation diagnostics include one-based line/column, a bounded source
 excerpt, and a caret. Raw COM diagnostics are capped at 4096 UTF-8 bytes without
-splitting a character. Allocation failures in infallible parser/IR/SDK allocations
+splitting a character. The same bound applies to retained string capacity,
+excluding object overhead and temporary formatting. Unknown identifiers in
+semantic errors show at most 80 characters to keep the caret visible.
+Allocation failures in infallible parser/IR/SDK allocations
 may abort; the quota is an exported-artifact bound, not a total scratch-memory or
 shader-execution-time guarantee.
 

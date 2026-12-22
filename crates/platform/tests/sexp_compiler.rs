@@ -685,3 +685,17 @@ fn conditional_derivatives_and_transitive_implicit_samples_reject() {
         );
     }
 }
+
+/// The renderer adapts signed window derivatives at the GLSL token boundary.
+#[test]
+fn es300_emits_standard_derivative_spelling() {
+    let target = ShaderTarget::GlslEs300;
+    if targets().contains(&target) {
+        let source = "(module (fragment fs ((uv vec2 (location 0))) (returns vec4 (location 0)) (return (vec4 (dpdy uv) 0.0 1.0))))";
+        let shader = compile(target, GpuShaderStage::Fragment, source, "fs");
+        let text = shader.code.glsl().unwrap();
+        assert_eq!(text.matches("dFdy(").count(), 1, "{text}");
+        assert!(!text.contains("dFdyFine") && !text.contains("dFdyCoarse"));
+        validate(&shader);
+    }
+}

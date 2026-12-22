@@ -1,6 +1,10 @@
 //! Real generated calls exercise independent permissions, selected targets and group lifetime.
 use super::*;
-use crate::gpu::{command::Command, target::SurfaceTarget, testing};
+use crate::gpu::{
+    command::Command,
+    target::{SurfaceTarget, SubmissionTarget},
+    testing,
+};
 
 type Device = GpuDevice<testing::Backend>;
 
@@ -212,9 +216,10 @@ fn target_identity_group_ownership_and_closure_are_independent() {
     let owner_block = session.take_block().into_result().unwrap();
     let block = device.block_snapshot(owner_block.as_com_ref()).unwrap();
     frame.finish().into_result().unwrap();
-    assert_eq!(block.admit_target(&image), Ok(()));
-    assert_eq!(block.admit_target(&other_image), Err(RENDER_E_OWNER));
-    assert_eq!(block.admit_framebuffer(), Err(RENDER_E_OWNER));
+    assert_eq!(block.admit(), Ok(()));
+    assert_eq!(SubmissionTarget::Exact(&image).check(block.target()), Ok(()));
+    assert_eq!(SubmissionTarget::Exact(&other_image).check(block.target()), Err(RENDER_E_OWNER));
+    assert_eq!(SubmissionTarget::Framebuffer.check(block.target()), Err(RENDER_E_OWNER));
     let foreign = testing::device(ComArc::new(
         neocogi_platform::render::compiler::CompilerObject::new(neocogi_platform::render::shader::ShaderTarget::Wgsl).unwrap(),
     ));
@@ -223,7 +228,7 @@ fn target_identity_group_ownership_and_closure_are_independent() {
         Err(RENDER_E_OWNER)
     ));
     owner.close().into_result().unwrap();
-    assert_eq!(block.admit_target(&image), Err(neocogi_com_sdk::NC_E_DROPPED));
+    assert_eq!(block.admit(), Err(neocogi_com_sdk::NC_E_DROPPED));
 }
 
 /// Existing native image import is explicitly delegated, regardless of which target was selected.

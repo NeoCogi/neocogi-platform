@@ -62,20 +62,40 @@ impl ShaderCompiler for CompilerObject {
                 Ok(shader) => Outcome::Succeeded(Exports::new(shader)?),
                 Err(error) => {
                     let status = error_status(&error);
-                    let mut detail = error.to_string();
-                    let mut end = detail.len().min(MAX_DIAGNOSTIC_BYTES);
-                    while !detail.is_char_boundary(end) {
-                        end -= 1;
-                    }
-                    detail.truncate(end);
                     Outcome::Rejected {
                         status,
-                        diagnostic: NcString::from_string(detail),
+                        diagnostic: NcString::from_string(diagnostic_text(error)),
                     }
                 }
             };
             ComArc::try_new(Report { outcome })
         })
+    }
+}
+
+/// An exported diagnostic can outlive the report. Truncating in place would
+/// retain the entire rejected token's allocation, even for a short UTF-8 prefix.
+fn diagnostic_text(error: CompileError) -> String {
+    let detail = match error {
+        CompileError::Invalid(text) => text,
+        other => other.to_string(),
+    };
+    if detail.capacity() <= MAX_DIAGNOSTIC_BYTES {
+        detail
+    } else {
+        detail[..detail.floor_char_boundary(MAX_DIAGNOSTIC_BYTES)].to_owned()
+    }
+}
+
+/// Capacity, visible length and the last complete scalar are independent.
+#[test]
+fn diagnostic_exports_drop_excess_capacity() {
+    for text in ["短".to_owned(), "x".repeat(MAX_DIAGNOSTIC_BYTES - 1) + "短", "é".repeat(MAX_DIAGNOSTIC_BYTES)] {
+        let mut spare = String::with_capacity(1 << 20);
+        spare.push_str(&text);
+        let actual = diagnostic_text(CompileError::Invalid(spare));
+        assert_eq!(actual, text[..text.floor_char_boundary(MAX_DIAGNOSTIC_BYTES)]);
+        assert!(actual.capacity() <= MAX_DIAGNOSTIC_BYTES);
     }
 }
 

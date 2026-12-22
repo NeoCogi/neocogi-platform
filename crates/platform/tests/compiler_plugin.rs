@@ -213,3 +213,33 @@ fn both_frontends_export_owned_source_diagnostics_through_com() {
         assert!(text.starts_with(prefix) && text.contains(detail) && text.contains('^'), "{text}");
     }
 }
+
+/// Keep location, token context and caret after releasing a near-limit source
+/// together with its report and compiler. The returned text is the only owner.
+#[cfg(feature = "test-support")]
+#[test]
+fn huge_declaration_keeps_useful_owned_diagnostic() {
+    let _runtime = neocogi_com_host::initialize_runtime();
+    let diagnostic = {
+        let source = format!("(module\n (unknown{} item))", "x".repeat(1_000_000));
+        let factory: ComArc<ShaderCompilerFactoryAbi> = ComArc::new(neocogi_platform::render::compiler::Factory);
+        let compiler = factory.create(ShaderTarget::Wgsl).into_result().unwrap();
+        let report = compiler
+            .compile_result(
+                ShaderCompileRequest {
+                    stage: GpuShaderStage::Vertex,
+                    max_output_bytes: 4096,
+                },
+                NcCopyFromBufferOffset::new(0, source.as_bytes()),
+                NcCopyFromBufferOffset::new(0, b"vs"),
+            )
+            .into_result()
+            .unwrap();
+        assert_eq!(report.status().into_result().unwrap(), NC_E_INVALID_ARG.code());
+        report.diagnostic().into_result().unwrap()
+    };
+    let text = diagnostic.to_string().unwrap();
+    assert!(text.starts_with("2:3: unsupported declaration 'unknownxxx"), "{text}");
+    assert!(text.ends_with("\n  ^"));
+    assert!(text.len() < 512);
+}

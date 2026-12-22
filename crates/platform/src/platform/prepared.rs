@@ -59,8 +59,9 @@ impl<B: NativeResources> PreparedFrame<B> {
         RenderError::from(status).context("frame preparation")
     }
 
-    /// Rechecks closure after the last callback and remembers the first target
-    /// failure until every contributing domain has passed that closure check.
+    /// Sole stream admission gate, before native acquisition. A final callback
+    /// can close an earlier group. Delay any target mismatch until every domain
+    /// passes its lifetime check so a closure wins in either block order.
     fn admit(&self, target: SubmissionTarget<'_, B>) -> Result<(), RenderError> {
         let mut target_status = Ok(());
         for block in &self.blocks {

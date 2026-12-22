@@ -95,7 +95,15 @@ fn prepared_blocks_preserve_order_and_release_resources_on_clear() {
     let first = block(&device, &resources, ROOT);
     let first_key = first.as_raw().object as usize;
     let second_root = Rect { x: 2, y: 3, width: 4, height: 5 };
-    let second = block(&device, &resources, second_root);
+    let second_domain = device
+        .create_group(
+            Default::default(),
+            device.surface_target(RenderSurfaceKind::Framebuffer).unwrap(),
+            RenderGroupPermissions::none(),
+        )
+        .unwrap();
+    let other = second_domain.resources().into_result().unwrap();
+    let second = block(&device, &other, second_root);
     let (stream, calls) = source(vec![first, second], None);
     let mut frame = PreparedFrame::default();
     frame
@@ -108,6 +116,13 @@ fn prepared_blocks_preserve_order_and_release_resources_on_clear() {
     assert!(device.recording_usage(resources.as_com_ref()).unwrap().0 > 0);
     frame.clear();
     assert_eq!(device.recording_usage(resources.as_com_ref()).unwrap(), (0, 0));
+    assert_eq!(device.recording_usage(other.as_com_ref()).unwrap(), (0, 0));
+    let (empty, calls) = source(Vec::new(), None);
+    frame
+        .read(info(0), empty.as_com_ref(), &Resolver(device), SubmissionTarget::Framebuffer)
+        .unwrap();
+    assert_eq!(calls.get(), 0);
+    assert!(frame.blocks().is_empty());
 }
 
 /// Invalid envelopes reject before the first callback or allocation driven by an unbounded count.
@@ -222,7 +237,7 @@ fn all_domains_are_rechecked_after_the_last_foreign_call() {
     assert!(frame.blocks().is_empty());
 }
 
-/// An early mismatch yields to a later group closure during the final accessor.
+/// A target mismatch yields to group closure in either contribution order.
 /// Both target selections keep the status, diagnostic phase, and full cleanup.
 #[test]
 fn callback_closed_group_takes_precedence_over_earlier_target_mismatch() {
@@ -230,7 +245,7 @@ fn callback_closed_group_takes_precedence_over_earlier_target_mismatch() {
         neocogi_platform::render::compiler::CompilerObject::new(neocogi_platform::render::shader::ShaderTarget::Wgsl).unwrap(),
     ));
     let resolver = Resolver(device.clone());
-    for image in [false, true] {
+    for (image, reverse) in [(false, false), (false, true), (true, false), (true, true)] {
         let kind = if image { RenderSurfaceKind::Image } else { RenderSurfaceKind::Framebuffer };
         let target = device.surface_target(kind).unwrap();
         let other = device.surface_target(RenderSurfaceKind::Image).unwrap();
@@ -245,15 +260,17 @@ fn callback_closed_group_takes_precedence_over_earlier_target_mismatch() {
         let wrong = group(other);
         let closing = group(target.clone());
         let open = group(target.clone());
+        let open_resources = open.resources().into_result().unwrap();
         let wrong_resources = wrong.resources().into_result().unwrap();
         let closing_resources = closing.resources().into_result().unwrap();
-        let open_resources = open.resources().into_result().unwrap();
+        let account = device.domain(closing_resources.as_com_ref()).unwrap().account.clone();
         let blocks = || {
-            vec![
-                block(&device, &wrong_resources, ROOT),
-                block(&device, &closing_resources, ROOT),
-                block(&device, &open_resources, ROOT),
-            ]
+            let wrong = block(&device, &wrong_resources, ROOT);
+            let closing = block(&device, &closing_resources, ROOT);
+            // Trigger closure only after both snapshots passed block_snapshot's
+            // own lifetime check. Only final stream admission can catch it now.
+            let last = block(&device, &open_resources, ROOT);
+            if reverse { vec![closing, wrong, last] } else { vec![wrong, closing, last] }
         };
         let mut frame = PreparedFrame::default();
         let (control, calls) = source(blocks(), None);
@@ -270,5 +287,9 @@ fn callback_closed_group_takes_precedence_over_earlier_target_mismatch() {
         assert!(error.message.contains("frame preparation"));
         assert_eq!(calls.get(), 3);
         assert!(frame.blocks().is_empty());
+        drop(mixed);
+        assert_eq!(device.recording_usage(wrong_resources.as_com_ref()).unwrap(), (0, 0));
+        assert_eq!(device.recording_usage(open_resources.as_com_ref()).unwrap(), (0, 0));
+        assert_eq!((account.pending_bytes(), account.live_views()), (0, 0));
     }
 }

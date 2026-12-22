@@ -242,7 +242,10 @@ compositor publishes a candidate asset revision.
 Canonical fragment/texture coordinates have their origin at the top left; signed
 Y derivatives increase downwards on both window and offscreen targets. GL/WebGL
 window adaptation normalizes `dFdy` independently of fragment-position use, including
-varying-only shaders. X derivatives and unsigned `fwidth` retain their native
+varying-only shaders. The ES300 writer emits `dFdy`. At program construction
+the adapter scans original identifiers once, preserving comments and quoted
+text. Its high-precision overloads call the native derivative directly.
+Only position reads require a height uniform. X derivatives and unsigned `fwidth` retain their native
 values. The device fixes its compiler's output format at construction, while the existing native
 program variant owns window/image coordinate, winding, depth and differential-axis adaptation.
 

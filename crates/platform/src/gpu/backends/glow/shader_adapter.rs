@@ -1,71 +1,60 @@
 //! Small GLSL token adapter shared by native Glow and its WebGL executor. It
 //! changes standard entry/builtin identifiers, never compiler-specific epilogues.
 
+use std::collections::HashSet;
+
 /// Identifier spans outside comments/quoted preprocessor text. Generated ES300
 /// identifiers are ASCII; untouched slices retain all whitespace and directives.
-fn identifiers(source: &str) -> Vec<(usize, usize)> {
+fn identifiers(source: &str) -> impl Iterator<Item = (usize, usize)> + '_ {
     let bytes = source.as_bytes();
     let mut i = 0;
-    let mut spans = Vec::new();
-    while i < bytes.len() {
-        if bytes[i..].starts_with(b"//") {
-            while i < bytes.len() && bytes[i] != b'\n' {
-                i += 1;
-            }
-        } else if bytes[i..].starts_with(b"/*") {
-            i += 2;
-            while i < bytes.len() && !bytes[i..].starts_with(b"*/") {
-                i += 1;
-            }
-            i = (i + 2).min(bytes.len());
-        } else if bytes[i] == b'"' {
-            i += 1;
-            while i < bytes.len() {
-                if bytes[i] == b'\\' {
-                    i = (i + 2).min(bytes.len());
-                } else if bytes[i] == b'"' {
-                    i += 1;
-                    break;
-                } else {
+    std::iter::from_fn(move || {
+        while i < bytes.len() {
+            if bytes[i..].starts_with(b"//") {
+                while i < bytes.len() && bytes[i] != b'\n' {
                     i += 1;
                 }
-            }
-        } else if bytes[i].is_ascii_alphabetic() || bytes[i] == b'_' {
-            let start = i;
-            i += 1;
-            while i < bytes.len() && (bytes[i].is_ascii_alphanumeric() || bytes[i] == b'_') {
+            } else if bytes[i..].starts_with(b"/*") {
+                i += 2;
+                while i < bytes.len() && !bytes[i..].starts_with(b"*/") {
+                    i += 1;
+                }
+                i = (i + 2).min(bytes.len());
+            } else if bytes[i] == b'"' {
+                i += 1;
+                while i < bytes.len() {
+                    if bytes[i] == b'\\' {
+                        i = (i + 2).min(bytes.len());
+                    } else if bytes[i] == b'"' {
+                        i += 1;
+                        break;
+                    } else {
+                        i += 1;
+                    }
+                }
+            } else if bytes[i].is_ascii_alphabetic() || bytes[i] == b'_' {
+                let start = i;
+                i += 1;
+                while i < bytes.len() && (bytes[i].is_ascii_alphanumeric() || bytes[i] == b'_') {
+                    i += 1;
+                }
+                return Some((start, i));
+            } else {
                 i += 1;
             }
-            spans.push((start, i));
-        } else {
-            i += 1;
         }
-    }
-    spans
+        None
+    })
 }
 /// Fresh renderer-private identifier, excluding every spelling in the input.
-fn fresh(source: &str, prefix: &str) -> Result<String, String> {
+fn fresh(names: &HashSet<&str>, prefix: &str) -> Result<String, String> {
     for ordinal in 0..=u32::MAX {
         let name = format!("{prefix}_{ordinal}");
-        if !source.contains(&name) {
+        if !names.contains(name.as_str()) {
             return Ok(name);
         }
     }
     Err("renderer shader identifier space exhausted".into())
-}
-/// Applies a complete-identifier replacement, preserving comments and substrings.
-fn replace(source: &str, spans: &[(usize, usize)], target: &str, replacement: &str) -> String {
-    let mut result = String::new();
-    let mut first = 0;
-    for &(start, end) in spans {
-        if &source[start..end] == target {
-            result.push_str(&source[first..start]);
-            result.push_str(replacement);
-            first = end;
-        }
-    }
-    result.push_str(&source[first..]);
-    result
 }
 /// Presentation restores Y after standard main returns. Offscreen preserves the
 /// compiler's (x,-y,2z-w,w) convention, without inspecting its generated spelling.
@@ -73,12 +62,27 @@ pub(super) fn vertex(source: &str, offscreen: bool) -> Result<String, String> {
     if offscreen {
         return Ok(source.into());
     }
-    let spans = identifiers(source);
-    if !spans.iter().any(|&(a, b)| &source[a..b] == "main") {
+    let mut names = HashSet::new();
+    let mut entries = Vec::new();
+    for (start, end) in identifiers(source) {
+        let token = &source[start..end];
+        names.insert(token);
+        if token == "main" {
+            entries.push((start, end));
+        }
+    }
+    if entries.is_empty() {
         return Err("compiled GLSL must expose standard main".into());
     }
-    let entry = fresh(source, "nc_vertex_entry")?;
-    let mut result = replace(source, &spans, "main", &entry);
+    let entry = fresh(&names, "nc_vertex_entry")?;
+    let mut result = String::with_capacity(source.len());
+    let mut first = 0;
+    for (start, end) in entries {
+        result.push_str(&source[first..start]);
+        result.push_str(&entry);
+        first = end;
+    }
+    result.push_str(&source[first..]);
     result.push_str(&format!("\nvoid main() {{ {entry}(); gl_Position.y = -gl_Position.y; }}\n"));
     Ok(result)
 }
@@ -152,46 +156,87 @@ fn is_call(source: &str, mut end: usize) -> bool {
 /// Normalizes window Y position and signed differential axes independently.
 /// Canonical fragment Y increases downwards. Raw window GL derivatives have the opposite
 /// axis, even when a shader uses only interpolated values and never reads gl_FragCoord.
-/// Helpers use explicit precision and are injected after rewriting application shader calls, so their
-/// native derivative calls cannot recursively rewrite themselves. Offscreen stays unchanged.
+/// Discover edits only in original tokens. Each builtin has its own private prefix,
+/// so fresh helper names cannot collide with one another. The shared ES300 writer
+/// emits dFdy. Keep fine/coarse for providers that retain those spellings.
 pub(super) fn fragment(source: &str, offscreen: bool) -> Result<(String, Option<String>), String> {
     if offscreen {
         return Ok((source.into(), None));
     }
-    let mut result = source.to_owned();
-    let mut declarations = String::new();
-    for builtin in ["dFdy", "dFdyFine", "dFdyCoarse"] {
-        let spans: Vec<_> = identifiers(&result)
-            .into_iter()
-            .filter(|&(a, b)| &result[a..b] == builtin && is_call(&result, b))
-            .collect();
-        if spans.is_empty() {
-            continue;
-        }
-        let helper = fresh(&result, &format!("nc_window_{builtin}"))?;
-        result = replace(&result, &spans, builtin, &helper);
-        // Only wrap spellings emitted by the provider. ES300 normally lowers fine/coarse to dFdy.
-        for ty in ["float", "vec2", "vec3", "vec4"] {
-            declarations.push_str(&format!("highp {ty} {helper}(highp {ty} value) {{ return -{builtin}(value); }}\n"));
+    let mut names = HashSet::new();
+    let mut edits = Vec::new();
+    for (start, end) in identifiers(source) {
+        let word = &source[start..end];
+        names.insert(word);
+        match word {
+            "gl_FragCoord" => edits.push((start, end)),
+            "dFdy" | "dFdyFine" | "dFdyCoarse" if is_call(source, end) => edits.push((start, end)),
+            _ => {}
         }
     }
-    let spans = identifiers(&result);
-    let height = if spans.iter().any(|&(a, b)| &result[a..b] == "gl_FragCoord") {
-        let name = fresh(&result, "nc_target_height")?;
-        let expression = format!("vec4(gl_FragCoord.x, {name} - gl_FragCoord.y, gl_FragCoord.zw)");
-        result = replace(&result, &spans, "gl_FragCoord", &expression);
-        declarations.push_str(&format!("uniform highp float {name};\n"));
-        Some(name)
-    } else {
-        None
-    };
-    let position = declarations_start(&result);
-    result.insert_str(position, &declarations);
+    if edits.is_empty() {
+        return Ok((source.into(), None));
+    }
+
+    // At most four substitutions. Emit each declaration exactly once. Keep
+    // original offsets even for edits in macros before the declaration point.
+    let position = declarations_start(source);
+    let mut height = None;
+    let mut declarations = String::new();
+    let mut replacements: Vec<(&str, String)> = Vec::new();
+    let mut result = String::with_capacity(source.len());
+    let mut first = 0;
+    let mut insertion = position;
+    for (start, end) in edits {
+        let token = &source[start..end];
+        let replacement = if let Some((_, text)) = replacements.iter().find(|(word, _)| *word == token) {
+            text
+        } else {
+            let text = if token == "gl_FragCoord" {
+                let name = fresh(&names, "nc_target_height")?;
+                declarations.push_str(&format!("uniform highp float {name};\n"));
+                let expression = format!("vec4(gl_FragCoord.x, {name} - gl_FragCoord.y, gl_FragCoord.zw)");
+                height = Some(name);
+                expression
+            } else {
+                let helper = fresh(&names, &format!("nc_window_{token}"))?;
+                for ty in ["float", "vec2", "vec3", "vec4"] {
+                    declarations.push_str(&format!("highp {ty} {helper}(highp {ty} value) {{ return -{token}(value); }}\n"));
+                }
+                helper
+            };
+            replacements.push((token, text));
+            &replacements.last().unwrap().1
+        };
+        result.push_str(&source[first..start]);
+        result.push_str(replacement);
+        first = end;
+        if end <= position {
+            insertion = result.len() + (position - end);
+        }
+    }
+    result.push_str(&source[first..]);
+    result.insert_str(insertion, &declarations);
     Ok((result, height))
 }
 #[cfg(test)]
 mod tests {
     use super::*;
+    /// Macro edits change the byte offset of declarations. Quotes, comments
+    /// and identifier substrings cannot reserve or trigger a substitution.
+    #[test]
+    fn mixed_edits_keep_original_directive_boundaries() {
+        let source = "#version 300 es\n#define DY(x) dFdy(x)\n#define TEXT \"gl_FragCoord nc_window_dFdy_0\"\nprecision highp float;\nvoid main(){vec4 x=dFdy(gl_FragCoord)+dFdyFine(gl_FragCoord);}";
+        let (adapted, height) = fragment(source, false).unwrap();
+        assert!(adapted.starts_with("#version 300 es\n#define DY(x) nc_window_dFdy_0(x)\n#define TEXT \"gl_FragCoord nc_window_dFdy_0\"\nhighp float"));
+        assert_eq!(adapted.matches("return -dFdy(value)").count(), 4);
+        assert_eq!(adapted.matches("return -dFdyFine(value)").count(), 4);
+        assert_eq!(adapted.matches("uniform highp float").count(), 1);
+        assert_eq!(adapted.matches(&format!("{} - gl_FragCoord.y", height.unwrap())).count(), 2);
+        let plain = "// gl_FragCoord dFdy(x)\nvoid main(){}";
+        assert_eq!(fragment(plain, false).unwrap(), (plain.into(), None));
+    }
+
     /// Signed derivatives require normalization without fragment position; comments and names stay intact.
     #[test]
     fn varying_only_derivatives_use_fresh_nonrecursive_overloads() {

@@ -491,7 +491,7 @@ impl Module {
                 .iter()
                 .position(|s| s.name == value)
                 .map(Ty::Struct)
-                .ok_or_else(|| node.error(format!("unknown type '{value}'")));
+                .ok_or_else(|| node.error(format!("unknown type '{value:.80}'")));
         }
         let list = node.list()?;
         if list.first().and_then(|n| n.atom().ok()) != Some("array") {
@@ -699,7 +699,7 @@ impl Module {
                     });
                     bodies.push((values[2].list()?, &values[4..]));
                 }
-                _ => return Err(values[0].error(format!("unsupported declaration '{kind}'"))),
+                _ => return Err(values[0].error(format!("unsupported declaration '{kind:.80}'"))),
             }
             if module.structures.len() + module.resources.len() + module.functions.len() > 256 {
                 return Err(node.error("module declaration limit is 256"));
@@ -1210,7 +1210,7 @@ impl<'a> Checker<'a> {
                     }
                     if v[0].atom()? == "break" { Stmt::Break } else { Stmt::Continue }
                 }
-                other => return Err(v[0].error(format!("unsupported statement '{other}'"))),
+                other => return Err(v[0].error(format!("unsupported statement '{other:.80}'"))),
             };
             body.push(statement);
         }
@@ -1280,7 +1280,7 @@ impl<'a> Checker<'a> {
                 self.resources.insert(i);
                 return Ok((Expr::new(self.module.resources[i].ty.clone(), ExprKind::Resource(i)), UNKNOWN));
             }
-            return Err(node.error(format!("unknown value '{value}'")));
+            return Err(node.error(format!("unknown value '{value:.80}'")));
         }
         let v = node.list()?;
         if v.is_empty() {
@@ -1473,7 +1473,7 @@ impl<'a> Checker<'a> {
             self.calls.insert(i);
             return Ok((Expr::new(f.result.ty.clone(), ExprKind::Call(i, args)), UNKNOWN));
         }
-        Err(node.error(format!("unknown operation '{}'", op.unwrap_or("<list>"))))
+        Err(node.error(format!("unknown operation '{:.80}'", op.unwrap_or("<list>"))))
     }
 }
 /// Maps syntax operators once, before backend selection.
