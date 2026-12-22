@@ -487,6 +487,14 @@ staging or image before uncertain use has retired. An uncertain submit or wait
 result makes that executor terminal and retains commands, staging, destination and
 accounting until proven idle or device loss at teardown. A failure status alone
 never permits releasing potentially queued storage or reusing that executor.
+
+Each GL/WebGL frame owns one private vertex array, including clear-only frames.
+Draws share it until finish, abandonment or the next maintenance after a forgotten
+frame. Uploads use the neutral array and unbind their targets. Before polling
+fences and draining retirements, each executor deletes its array while its draws
+still own all referenced buffers. A timeout retains the work and charges but
+allows a new frame. Executors sharing one context retire independently.
+
 GL/WebGL likewise fences preparatory uploads even when no frame is acquired.
 Frame abandonment never requires a later successful frame to retain that storage.
 

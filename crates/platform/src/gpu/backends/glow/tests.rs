@@ -1133,3 +1133,159 @@ fn exact_texel_reads_keep_coordinate_bounds_on_both_targets() {
         }
     }
 }
+
+/// Exercise real VAO deletion on a shared context, including the safe
+/// forgotten-frame path. Fences retain charges independently of VAO state.
+#[test]
+#[ignore = "requires SDL GL; run with SDL_VIDEODRIVER=offscreen"]
+fn frame_arrays_end_before_indexed_buffer_retirement() {
+    let _session = NATIVE_SESSION.lock().unwrap_or_else(|error| error.into_inner());
+    let sdl = sdl2::init().unwrap();
+    let video = sdl.video().unwrap();
+    video.gl_attr().set_context_profile(sdl2::video::GLProfile::GLES);
+    video.gl_attr().set_context_version(3, 0);
+    let window = video.window("canonical derivatives", 8, 8).opengl().hidden().build().unwrap();
+    let _context = window.gl_create_context().unwrap();
+    // SAFETY: SDL's current live context owns every GL operation and resource below.
+    let gl = Rc::new(unsafe { glow::Context::from_loader_function(|name| video.gl_get_proc_address(name).cast()) });
+    let mut renderer = GLRenderer::new(
+        // SAFETY: The loader belongs to this live SDL context; transfer its unique physical owner.
+        unsafe { Core::from_sdl(gl.clone(), window.clone(), _context) }.unwrap(),
+        8,
+        8,
+    )
+    .unwrap();
+    let gpu = crate::gpu::GpuDevice::new(renderer.core()).unwrap();
+    let domain = gpu
+        .create_group(
+            Default::default(),
+            gpu.surface_target(neocogi_platform::render::abi::RenderSurfaceKind::Framebuffer).unwrap(),
+            neocogi_platform::render::abi::RenderGroupPermissions {
+                clear_color: true,
+                write_color: true,
+                write_resources: true,
+                import_images: true,
+                ..neocogi_platform::render::abi::RenderGroupPermissions::none()
+            },
+        )
+        .unwrap();
+    let resources = domain.resources().into_result().unwrap();
+
+    let info = FrameInfo::try_new(Dimensioni::new(8, 8), color(0, 0, 0, 255)).unwrap();
+    let proc = video.gl_get_proc_address("glIsVertexArray");
+    assert!(!proc.is_null());
+    // SAFETY: This GLES3 context exports the core GLboolean(GLuint) query.
+    let is_array: unsafe extern "system" fn(u32) -> u8 = unsafe { std::mem::transmute(proc) };
+    let live = |array: glow::VertexArray| {
+        // SAFETY: Both executors use the same current context. Deleted names
+        // are legal inputs and must return false before any name reuse.
+        unsafe { is_array(array.0.get()) != 0 }
+    };
+    let name = |frame: &GlFrame<'_>| frame.backend.as_ref().unwrap().generic.frame_array().unwrap();
+    renderer.fail_begin = true;
+    assert!(renderer.frame(info).is_err());
+    assert!(renderer.generic.frame_array().is_none());
+    let mut peer = GLRenderer::new(renderer.core(), 8, 8).unwrap();
+    let prepare = |renderer: &mut GLRenderer| {
+        let owner = crate::gpu::testing::sampled::zero_storage_block(&gpu, &resources);
+        let block = gpu.block_snapshot(owner.as_com_ref()).unwrap();
+        renderer.prepare_block(&block, false).unwrap()
+    };
+    let mut broken = prepare(&mut renderer);
+    broken.remove_last_vertices();
+    let mut frame = renderer.frame(info).unwrap();
+    frame.execute_block(&broken);
+    let failed = name(&frame);
+    assert!(live(failed));
+    // SAFETY: The executor has returned from a failed command on this context.
+    unsafe {
+        for binding in [
+            glow::VERTEX_ARRAY_BINDING,
+            glow::ELEMENT_ARRAY_BUFFER_BINDING,
+            glow::ARRAY_BUFFER_BINDING,
+            glow::CURRENT_PROGRAM,
+        ] {
+            assert_eq!(gl.get_parameter_i32(binding), 0);
+        }
+    }
+    assert!(frame.finish().err().unwrap().to_string().contains("prepared vertex slot missing"));
+    assert!(!live(failed));
+    drop(broken);
+    let prepared = prepare(&mut renderer);
+    let buffers = prepared.last_buffers();
+    let procedural = {
+        let case = crate::gpu::testing::optimization::cases()
+            .into_iter()
+            .find(|case| case.name == "subscript_white")
+            .unwrap();
+        let owner = crate::gpu::testing::optimization::block(&gpu, &resources, &case);
+        renderer.prepare_block(&gpu.block_snapshot(owner.as_com_ref()).unwrap(), false).unwrap()
+    };
+    let mut first = renderer.frame(info).unwrap();
+    first.execute_block(&prepared);
+    let a = name(&first);
+    let mut second = peer.frame(info).unwrap();
+    second.execute_block(&prepared);
+    second.execute_block(&prepared);
+    let b = name(&second);
+    assert_ne!(a, b);
+    assert!(live(a) && live(b));
+    assert_eq!(pixel(&gl, 6, 4), [255, 0, 0, 255]);
+    // Narrow to zero attributes without replacing the frame array.
+    second.execute_block(&procedural);
+    assert_eq!(name(&second), b);
+    assert_eq!(pixel(&gl, 6, 4), [255; 4]);
+    drop((prepared, procedural));
+    first.finish().unwrap();
+    assert!(!live(a) && live(b));
+    std::mem::forget(second);
+    let timeout = WaitOverride::first(glow::TIMEOUT_EXPIRED);
+    peer.maintain().unwrap();
+    assert_eq!(timeout.calls(), 1);
+    assert!(!live(b));
+    drop(timeout);
+    renderer.maintain().unwrap();
+    assert!(gpu.live_bytes(resources.as_com_ref()).unwrap() > 0);
+    let timeout = WaitOverride::first(glow::TIMEOUT_EXPIRED);
+    let next = peer.frame(info).unwrap();
+    assert_eq!(timeout.calls(), 1);
+    drop(timeout);
+    // SAFETY: Only query names on their own current context.
+    assert!(buffers.iter().all(|&buffer| unsafe { gl.is_buffer(buffer) }));
+    next.finish().unwrap();
+    // SAFETY: All draws and fences belong to this current context.
+    unsafe { gl.finish() };
+    peer.maintain().unwrap();
+    renderer.maintain().unwrap();
+    assert_eq!(gpu.live_bytes(resources.as_com_ref()).unwrap(), 0);
+    // SAFETY: GL permits querying previously deleted names on this context.
+    assert!(buffers.iter().all(|&buffer| !unsafe { gl.is_buffer(buffer) }));
+    let abandoned = renderer.frame(info).unwrap();
+    let stale = name(&abandoned);
+    // SAFETY: Instantiate a clear-only name for glIsVertexArray.
+    unsafe { gl.bind_vertex_array(Some(stale)) };
+    std::mem::forget(abandoned);
+    let next = renderer.frame(info).unwrap();
+    assert!(!live(stale));
+    drop(next);
+    let started = std::time::Instant::now();
+    for _ in 0..256 {
+        let frame = renderer.frame(info).unwrap();
+        assert!(frame.backend.as_ref().unwrap().generic.frame_array().is_some());
+        frame.finish().unwrap();
+    }
+    eprintln!("clear-only frame including array lifecycle: {:?} average", started.elapsed() / 256);
+}
+
+/// Create and drop a hidden GLES context without a renderer for leak comparisons.
+#[test]
+#[ignore = "requires SDL GL; run with SDL_VIDEODRIVER=offscreen"]
+fn sdl_context_memory_control() {
+    let _session = NATIVE_SESSION.lock().unwrap_or_else(|error| error.into_inner());
+    let sdl = sdl2::init().unwrap();
+    let video = sdl.video().unwrap();
+    video.gl_attr().set_context_profile(sdl2::video::GLProfile::GLES);
+    video.gl_attr().set_context_version(3, 0);
+    let window = video.window("SDL memory control", 8, 8).opengl().hidden().build().unwrap();
+    let _context = window.gl_create_context().unwrap();
+}

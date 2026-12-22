@@ -30,6 +30,30 @@ fn uniform_extent(logical_bytes: u64) -> Result<i32, String> {
         .ok_or_else(|| "native uniform extent exceeds GL limits".into())
 }
 
+/// Select a legal target, usage and native allocation size before any
+/// binding changes. Refresh and initial upload use the same admission.
+fn buffer_layout(source: &BufferVersion) -> Result<(u32, u32, i32), String> {
+    let target = match source.desc().role() {
+        GpuBufferRole::Vertex => glow::ARRAY_BUFFER,
+        GpuBufferRole::Index => glow::ELEMENT_ARRAY_BUFFER,
+        GpuBufferRole::Uniform => glow::UNIFORM_BUFFER,
+        _ => return Err("invalid linear role".into()),
+    };
+    let hint = match source.usage() {
+        GpuBufferUsage::Static => glow::STATIC_DRAW,
+        GpuBufferUsage::Dynamic => glow::DYNAMIC_DRAW,
+        GpuBufferUsage::Streamed => glow::STREAM_DRAW,
+        _ => return Err("invalid buffer usage".into()),
+    };
+    let len = source.bytes().as_slice().len();
+    let native_len = if target == glow::UNIFORM_BUFFER {
+        uniform_extent(len as u64)?
+    } else {
+        i32::try_from(len).map_err(|_| "native buffer capacity exceeds GL limits")?
+    };
+    Ok((target, hint, native_len))
+}
+
 /// Statically selected resource family; its native objects are never Rust trait objects over COM.
 pub struct Backend;
 /// Exclusive native construction capability; only this backend owns an executor reference.
@@ -75,21 +99,16 @@ impl NativeResources for Backend {
         let executor = &mut preparation.executor;
         executor.core.current()?;
         executor.uploads.try_reserve(1).map_err(|error| error.to_string())?;
+        let (target, _, _) = buffer_layout(source)?;
         executor.uploads.push(Upload::Buffer { _resource: native.clone() });
-        let target = match source.desc().role() {
-            GpuBufferRole::Vertex => glow::ARRAY_BUFFER,
-            GpuBufferRole::Index => glow::ELEMENT_ARRAY_BUFFER,
-            GpuBufferRole::Uniform => glow::UNIFORM_BUFFER,
-            _ => return Err("invalid linear role".into()),
-        };
         let bytes = source.bytes().as_slice();
         // SAFETY: The owning context is current and common admission ended all
         // older logical/native use before these fixed-range writes.
         unsafe {
-            executor.gl.bind_vertex_array(Some(executor.array));
+            executor.gl.bind_vertex_array(None);
             executor.gl.bind_buffer(target, Some(native.raw));
             executor.gl.buffer_sub_data_u8_slice(target, 0, bytes);
-            executor.gl.bind_vertex_array(None);
+            executor.gl.bind_buffer(target, None);
         }
         executor.check()
     }
@@ -283,6 +302,23 @@ pub struct PreparedBlock {
 }
 #[cfg(test)]
 impl PreparedBlock {
+    /// Copy names without extending storage lifetime.
+    pub(super) fn last_buffers(&self) -> [glow::Buffer; 2] {
+        let PreparedCommand::Draw(draw) = self.data.commands.last().unwrap() else {
+            panic!("expected draw")
+        };
+        [draw.vertices[0].1.raw, draw.index.as_ref().unwrap().0.raw]
+    }
+    /// Strip the final vertex slot to force a lookup failure after earlier
+    /// commands have issued. This fixture must still own its data exclusively.
+    pub(super) fn remove_last_vertices(&mut self) {
+        let data = Rc::get_mut(&mut self.data).unwrap();
+        let PreparedCommand::Draw(last) = data.commands.last_mut().unwrap() else {
+            panic!("expected draw")
+        };
+        last.vertices.clear();
+    }
+
     /// Native test observation checks actual warm program reuse without an instrumentation cache.
     pub(super) fn first_pipeline(&self) -> Rc<Pipeline> {
         let PreparedCommand::Draw(draw) = &self.data.commands[0] else {
@@ -356,8 +392,9 @@ pub(in crate::gpu::backends::glow) struct Executor {
     gl: Rc<glow::Context>,
     /// Hardware-only shared lifetime, with neither channel endpoint nor submitted work.
     core: Rc<Core>,
-    /// Private vertex layout is driver state, not a group resource.
-    array: glow::VertexArray,
+    /// Only an executing frame may retain attribute references. Closed
+    /// before any pending block can retire, including on forgotten frames.
+    active_array: Option<glow::VertexArray>,
     /// Supplies clones only when concrete native backings are realized.
     retired_tx: Sender<Retirement>,
     /// Sole receiver for this existing driver state.
@@ -378,13 +415,11 @@ impl Executor {
     pub(in crate::gpu::backends::glow) fn new(core: Rc<Core>) -> Result<Self, String> {
         core.current()?;
         let gl = core.dispatch().clone();
-        // SAFETY: The owning physical context is current.
-        let array = unsafe { gl.create_vertex_array()? };
         let (retired_tx, retired_rx) = mpsc::channel();
         Ok(Self {
             gl,
             core,
-            array,
+            active_array: None,
             retired_tx,
             retired_rx,
             pending: Vec::new(),
@@ -394,6 +429,12 @@ impl Executor {
             upload_capacity: Vec::new(),
         })
     }
+    /// Observe the name without extending any ownership.
+    #[cfg(test)]
+    pub(super) fn frame_array(&self) -> Option<glow::VertexArray> {
+        self.active_array
+    }
+
     /// Only concrete native creation receives a producer clone.
     pub(in crate::gpu::backends::glow) fn sender(&self) -> Sender<Retirement> {
         self.retired_tx.clone()
@@ -404,11 +445,37 @@ impl Executor {
             discard(retired);
         }
     }
-    /// Polls completion then drains, preserving useful first-error reporting.
+    /// Collection has closed the previous frame and selected this context.
+    pub(super) fn begin_array(&mut self) -> Result<(), String> {
+        debug_assert!(self.active_array.is_none());
+        // SAFETY: The current context owns this new name until close_array.
+        self.active_array = Some(unsafe { self.gl.create_vertex_array()? });
+        self.check()
+    }
+
+    /// Delete references while every executed block still owns its buffers.
+    /// On terminal loss the whole context is gone and GL calls are illegal.
+    fn close_array(&mut self) -> Result<(), String> {
+        if let Some(array) = self.active_array.take() {
+            self.core.current()?;
+            // SAFETY: This frame exclusively owns the live VAO, even when
+            // other executors have arrays on the same physical context.
+            unsafe {
+                self.gl.bind_vertex_array(None);
+                self.gl.delete_vertex_array(array);
+            }
+            self.check()?;
+        }
+        Ok(())
+    }
+
+    /// Close forgotten or abandoned frames too. Always poll and drain,
+    /// reporting the first error even if several stages fail.
     pub(in crate::gpu::backends::glow) fn maintain(&mut self) -> Result<(), String> {
-        let result = self.poll();
+        let closed = self.close_array();
+        let completion = self.poll();
         self.drain();
-        result
+        closed.and(completion)
     }
     /// Reclaims previous work before subsequent preparation, even when the next frame is empty.
     pub(in crate::gpu::backends::glow) fn collect(&mut self) -> Result<(), String> {
@@ -566,13 +633,7 @@ impl Executor {
     /// Creates actual storage and installs initialization ownership before issuing any write.
     fn create_buffer(&mut self, source: &BufferVersion) -> Result<Rc<Buffer>, String> {
         let bytes = source.bytes().as_slice();
-        // Only uniform storage has native block-end rounding. Public capacity,
-        // CPU contents and quota admission continue to describe exact logical bytes.
-        let native_len = if source.desc().role() == GpuBufferRole::Uniform {
-            uniform_extent(bytes.len() as u64)?
-        } else {
-            i32::try_from(bytes.len()).map_err(|_| "native buffer capacity exceeds GL limits")?
-        };
+        let (target, hint, native_len) = buffer_layout(source)?;
         let padding = native_len as usize - bytes.len();
         self.uploads.try_reserve(1).map_err(|error| error.to_string())?;
         // SAFETY: The checked owning preparation core is current.
@@ -586,20 +647,10 @@ impl Executor {
                 retired: self.sender(),
             });
             self.uploads.push(Upload::Buffer { _resource: value.clone() });
-            self.gl.bind_vertex_array(Some(self.array));
-            let target = match source.desc().role() {
-                GpuBufferRole::Vertex => glow::ARRAY_BUFFER,
-                GpuBufferRole::Index => glow::ELEMENT_ARRAY_BUFFER,
-                GpuBufferRole::Uniform => glow::UNIFORM_BUFFER,
-                _ => return Err("texture role cannot allocate a native linear buffer".into()),
-            };
+            // Work on the neutral VAO. Clear its element association before
+            // checking GL errors so a failed upload retains no hidden binding.
+            self.gl.bind_vertex_array(None);
             self.gl.bind_buffer(target, Some(value.raw));
-            let hint = match source.usage() {
-                GpuBufferUsage::Static => glow::STATIC_DRAW,
-                GpuBufferUsage::Dynamic => glow::DYNAMIC_DRAW,
-                GpuBufferUsage::Streamed => glow::STREAM_DRAW,
-                _ => return Err("invalid buffer usage".into()),
-            };
             if padding == 0 {
                 self.gl.buffer_data_u8_slice(target, bytes, hint);
             } else {
@@ -609,7 +660,7 @@ impl Executor {
                 self.gl.buffer_sub_data_u8_slice(target, 0, bytes);
                 self.gl.buffer_sub_data_u8_slice(target, bytes.len() as i32, &[0; 15][..padding]);
             }
-            self.gl.bind_vertex_array(None);
+            self.gl.bind_buffer(target, None);
             self.check()?;
             Ok(value)
         }
@@ -793,6 +844,23 @@ impl Executor {
         // Retain before the first native command, including partial failure after an earlier draw.
         self.pending.try_reserve(1).map_err(|error| error.to_string())?;
         self.pending.push(block.clone());
+        let array = self.active_array.ok_or("no active GL frame")?;
+        // SAFETY: The live frame owns its private vertex state. Keep all
+        // fallible work inside commands so cleanup also covers partial draws.
+        unsafe { self.gl.bind_vertex_array(Some(array)) };
+        let result = self.commands(block, logical, physical, offscreen);
+        // SAFETY: No command changes the VAO. Clear its index binding first.
+        unsafe {
+            self.gl.bind_buffer(glow::ELEMENT_ARRAY_BUFFER, None);
+            self.gl.bind_vertex_array(None);
+            self.gl.bind_buffer(glow::ARRAY_BUFFER, None);
+            self.gl.use_program(None);
+        }
+        result.and(self.check())
+    }
+
+    /// Issue the commands under the active frame VAO in painter order.
+    fn commands(&self, block: &PreparedBlock, logical: Size, physical: Size, offscreen: bool) -> Result<(), String> {
         let gl = &self.gl;
         for command in &block.data.commands {
             let clip = match command {
@@ -829,12 +897,7 @@ impl Executor {
                 }
             }
         }
-        // SAFETY: Unbind only this executor's private layout/program, while the context is current.
-        unsafe {
-            gl.bind_vertex_array(None);
-            gl.use_program(None);
-        }
-        self.check()
+        Ok(())
     }
 
     /// Establishes complete fixed/binding state and issues one checked direct triangle command.
@@ -883,7 +946,6 @@ impl Executor {
             gl.front_face(if ccw { glow::CCW } else { glow::CW });
             gl.use_program(Some(draw.pipeline.raw));
             gl.uniform_1_f32(draw.pipeline.target_height.as_ref(), physical.height as f32);
-            gl.bind_vertex_array(Some(self.array));
             for location in 0..16 {
                 gl.disable_vertex_attrib_array(location);
                 gl.vertex_attrib_divisor(location, 0);
@@ -930,6 +992,7 @@ impl Executor {
                     };
                     gl.bind_buffer(glow::ELEMENT_ARRAY_BUFFER, Some(buffer.raw));
                     gl.draw_elements_instanced(glow::TRIANGLES, count as i32, kind, (offset + u64::from(first) * size) as i32, instances as i32);
+                    gl.bind_buffer(glow::ELEMENT_ARRAY_BUFFER, None);
                 }
             }
         }
@@ -940,6 +1003,7 @@ impl Executor {
 impl Drop for Executor {
     /// Settle actual work before dropping tracked owners and disconnecting the receiver.
     fn drop(&mut self) {
+        let _ = self.close_array();
         if self.core.for_drop() {
             // SAFETY: Owning context selected; finish precedes every final issued-work owner release.
             unsafe {
@@ -947,7 +1011,6 @@ impl Drop for Executor {
                 for batch in self.submitted.drain(..) {
                     self.gl.delete_sync(batch.fence);
                 }
-                self.gl.delete_vertex_array(self.array);
             }
         }
         self.pending.clear();

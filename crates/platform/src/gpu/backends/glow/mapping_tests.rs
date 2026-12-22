@@ -27,6 +27,31 @@ fn uploaded_resource_slots_keep_native_names_across_uploads() {
         .unwrap();
     let resources = domain.resources().into_result().unwrap();
     let foreign = super::super::tests::ForeignState::new(gl.clone());
+    // Both upload paths must detach the target from neutral state. Exercise
+    // the second write only after the first backing is reusable.
+    for desc in [GpuBufferDesc::Vertex { byte_len: 16 }, GpuBufferDesc::Index { byte_len: 16 }] {
+        let mut buffer = resources.create_dynamic_buffer(desc).into_result().unwrap();
+        let mut first = None;
+        for fill in [1, 2] {
+            crate::gpu::testing::write_buffer(buffer.as_com_mut(), 0, &[fill; 16]).unwrap();
+            let source = gpu.buffer_snapshot(resources.as_com_ref(), buffer.as_com_ref()).unwrap();
+            foreign.bind();
+            let backing = source.native(&mut Preparation { executor: &mut executor }).unwrap();
+            assert_eq!(*first.get_or_insert(backing.raw), backing.raw);
+            // SAFETY: The preparation context owns the current bindings.
+            unsafe {
+                for binding in [glow::VERTEX_ARRAY_BINDING, glow::ELEMENT_ARRAY_BUFFER_BINDING, glow::ARRAY_BUFFER_BINDING] {
+                    assert_eq!(gl.get_parameter_i32(binding), 0);
+                }
+            }
+            drop((source, backing));
+            executor.complete().unwrap();
+            // SAFETY: Finish on the same context before the next refresh.
+            unsafe { gl.finish() };
+            executor.collect().unwrap();
+        }
+    }
+    executor.collect().unwrap();
     for usage in [GpuBufferUsage::Dynamic, GpuBufferUsage::Streamed] {
         let create = |desc| {
             if usage == GpuBufferUsage::Dynamic {

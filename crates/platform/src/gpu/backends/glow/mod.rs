@@ -156,6 +156,9 @@ pub struct GLRenderer {
     /// Real incomplete-FBO injection exercises actual construction rollback.
     #[cfg(test)]
     incomplete_output: bool,
+    /// Exercise begin rollback after the array has been acquired.
+    #[cfg(test)]
+    fail_begin: bool,
     /// Exclusive current target; only this native implementation constructs it.
     target: DrawTarget,
     /// Prepared/completed work plus the one retirement receiver belong to this existing driver.
@@ -174,6 +177,8 @@ impl GLRenderer {
             height,
             #[cfg(test)]
             incomplete_output: false,
+            #[cfg(test)]
+            fail_begin: false,
             target: DrawTarget::Window,
             generic,
         })
@@ -270,6 +275,11 @@ impl GLRenderer {
 
     /// Complete host-owned output clear. The caller installs target work ownership before issuing it.
     fn begin(&mut self, info: FrameInfo) -> Result<(), FrameError> {
+        self.generic.begin_array().map_err(FrameError::new)?;
+        #[cfg(test)]
+        if std::mem::take(&mut self.fail_begin) {
+            return Err(FrameError::new("injected frame setup failure"));
+        }
         let size = info.dimensions();
         self.width = size.width as u32;
         self.height = size.height as u32;
