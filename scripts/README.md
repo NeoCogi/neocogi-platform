@@ -100,6 +100,11 @@ The shim is resolved as a nonmember registry dependency, built as a normal
 library, then loaded through its real COM export by both consumers. The stable
 option builds and runs the library and both callers on stable.
 
+After Cargo succeeds, the runner reads every JSON message. It checks the unique
+browser cdylib receipt against the selected workspace package and manifest,
+requires `shader-python` and uses its single existing Wasm file even with a
+relocated target directory. Sidecars are ignored.
+
 The browser runner requires exactly one `<pre id="result">PASS</pre>` in the
 captured DOM. Missing/stuck/failed or duplicate results, mismatched binding tools,
 failed processes and a 90-second browser deadline all fail. Its loopback server,

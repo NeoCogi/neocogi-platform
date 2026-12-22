@@ -1,7 +1,6 @@
 //! Build the real Wasm artifact, serve its web bindings and require an exact completed browser result.
 use crate::workspace::Workspace;
 use anyhow::{Context, Result, ensure};
-use serde::Deserialize;
 use std::{
     fs,
     net::SocketAddr,
@@ -11,30 +10,6 @@ use std::{
     thread,
     time::Duration,
 };
-
-/// Only compiler artifacts carry filenames; other Cargo JSON messages are deliberately ignored.
-#[derive(Deserialize)]
-#[serde(tag = "reason")]
-enum CargoMessage {
-    /// Emitted output from one actual compiled Cargo target.
-    #[serde(rename = "compiler-artifact")]
-    Artifact {
-        /// Target identity, independent of output layout.
-        target: Target,
-        /// Concrete emitted paths reported by Cargo.
-        filenames: Vec<PathBuf>,
-    },
-    /// Diagnostics, build-script events and final completion contain no artifact to select.
-    #[serde(other)]
-    Other,
-}
-
-/// Minimal target metadata needed to distinguish the browser fixture from dependencies.
-#[derive(Deserialize)]
-struct Target {
-    /// Rust target name reported by Cargo.
-    name: String,
-}
 
 /// Read the result node through an HTML parser; source text and duplicate results cannot report success.
 fn require_pass(document: &str) -> Result<()> {
@@ -63,20 +38,29 @@ fn build_artifact(workspace: &Workspace) -> Result<PathBuf> {
         "wasm32-unknown-unknown",
         "--message-format=json-render-diagnostics",
     ]))?;
-    artifact(&bytes)
+    let member = workspace.member("neocogi-browser-tests", "tests/browser/Cargo.toml")?;
+    artifact(&bytes, &member.id, &member.manifest_path.canonicalize()?)
 }
 
-/// Discover the fixture's emitted Wasm path rather than assuming Cargo's target directory layout.
-fn artifact(bytes: &[u8]) -> Result<PathBuf> {
-    for line in bytes.split(|byte| *byte == b'\n').filter(|line| !line.is_empty()) {
-        if let CargoMessage::Artifact { target, filenames } = serde_json::from_slice(line)?
-            && target.name == "neocogi_browser_tests"
-            && let Some(path) = filenames.into_iter().find(|path| path.extension().is_some_and(|extension| extension == "wasm"))
-        {
-            return Ok(path);
-        }
+/// Check every receipt, including later duplicates, before trusting Cargo's
+/// configured output path. The expected manifest is already canonical.
+fn artifact(bytes: &[u8], id: &str, manifest: &Path) -> Result<PathBuf> {
+    let all = crate::cargo_artifacts::receipts(bytes)?;
+    let mut fixtures = all.iter().filter(|r| r.target.name == "neocogi_browser_tests");
+    let fixture = fixtures.next().context("missing browser fixture")?;
+    if let Some(other) = fixtures.next() {
+        anyhow::bail!("ambiguous browser fixtures {:?} and {:?}", fixture.filenames, other.filenames);
     }
-    anyhow::bail!("Cargo did not report the browser regression Wasm artifact")
+    fixture.require_source(id, manifest)?;
+    ensure!(fixture.target.kind.iter().any(|kind| kind == "cdylib"), "browser fixture must be a cdylib");
+    ensure!(fixture.features.contains("shader-python"), "browser fixture missing shader-python");
+    let mut files = fixture.filenames.iter().filter(|p| p.extension().is_some_and(|ext| ext == "wasm"));
+    let file = files.next().with_context(|| format!("no Wasm among {:?}", fixture.filenames))?;
+    if let Some(other) = files.next() {
+        anyhow::bail!("ambiguous browser Wasm files {} and {}", file.display(), other.display());
+    }
+    ensure!(file.is_file(), "missing or non-file browser Wasm {}", file.display());
+    Ok(file.clone())
 }
 
 /// Resolve explicit tools from the caller, otherwise search PATH including Windows executable extensions.
@@ -300,13 +284,45 @@ mod tests {
         }
     }
 
-    /// Cargo may put the fixture anywhere and emits unrelated artifacts and diagnostic records.
+    /// Accept a relocated regular output with sidecars only after consuming
+    /// the entire stream and proving its unique workspace identity.
     #[test]
     fn discovers_actual_wasm_output() {
-        let bytes = b"{\"reason\":\"build-finished\",\"success\":true}\n{\"reason\":\"compiler-artifact\",\"target\":{\"name\":\"dependency\"},\"filenames\":[\"wrong.wasm\"]}\n{\"reason\":\"compiler-artifact\",\"target\":{\"name\":\"neocogi_browser_tests\"},\"filenames\":[\"custom/path with spaces/input.wasm\"]}\n";
-        assert_eq!(artifact(bytes).unwrap(), PathBuf::from("custom/path with spaces/input.wasm"));
-        assert!(artifact(b"{\"reason\":\"build-finished\",\"success\":true}\n").is_err());
-        assert!(artifact(b"invalid JSON").is_err());
+        use serde_json::json;
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path().canonicalize().unwrap();
+        let manifest = root.join("Cargo.toml");
+        let wasm = root.join("custom name.wasm");
+        let folder = root.join("folder.wasm");
+        fs::create_dir(&folder).unwrap();
+        fs::write(&manifest, "").unwrap();
+        fs::write(&wasm, b"wasm").unwrap();
+        let valid = json!({"reason":"compiler-artifact","package_id":"fixture","manifest_path":manifest,
+            "target":{"name":"neocogi_browser_tests","kind":["cdylib"]},"features":["shader-python"],
+            "filenames":[wasm,"trim.dSYM"],"executable":null});
+        let parse = |s: &str| artifact(s.as_bytes(), "fixture", &manifest);
+        let mut dep = valid.clone();
+        dep["target"]["name"] = json!("dependency");
+        let noise = format!("{dep}\n{}", json!({"reason":"build-finished","success":true}));
+        assert_eq!(parse(&format!("{noise}\n{valid}\n{noise}")).unwrap(), wasm);
+        for invalid in [noise, format!("{valid}\n{valid}"), format!("{valid}\ninvalid JSON")] {
+            assert!(parse(&invalid).is_err());
+        }
+        for (field, value) in [
+            ("/package_id", json!("other")),
+            ("/manifest_path", json!(wasm)),
+            ("/target/kind", json!(["rlib"])),
+            ("/features", json!([])),
+            ("/filenames", json!([])),
+            ("/filenames", json!([folder])),
+            ("/filenames", json!([wasm, wasm])),
+            ("/filenames", json!([wasm, root.join("missing.wasm")])),
+            ("/filenames", json!([root.join("missing.wasm")])),
+        ] {
+            let mut bad = valid.clone();
+            *bad.pointer_mut(field).unwrap() = value;
+            assert!(parse(&bad.to_string()).is_err(), "{bad}");
+        }
     }
 
     /// Actual loopback serving gives Wasm the right content type and rejects paths outside the fixture.
