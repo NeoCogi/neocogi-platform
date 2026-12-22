@@ -90,6 +90,24 @@ fn prune(root: &Path, directory: &Path) -> Result<(), BuildError> {
     Ok(())
 }
 
+/// Publish a complete sibling in place of a changed entry. The previous
+/// inode may also belong to another path, even when it is a regular file.
+fn publish(path: &Path, contents: &[u8]) -> std::io::Result<()> {
+    use std::io::{ErrorKind, Write};
+    match fs::read(path) {
+        Ok(bytes) if bytes == contents => return Ok(()),
+        Ok(_) => {}
+        Err(error) if error.kind() == ErrorKind::NotFound => {}
+        Err(error) => return Err(error),
+    }
+    let parent = path.parent().expect("fixed source name has a parent");
+    let mut file = tempfile::NamedTempFile::new_in(parent)?;
+    file.write_all(contents)?;
+    file.flush()?;
+    file.persist(path).map_err(|error| error.error)?;
+    Ok(())
+}
+
 /// Materializes derived inputs in this consumer's own output, preserving unchanged
 /// mtimes and pruning removed declarations so old files cannot reenter resolution.
 fn materialize(output: &Path) -> Result<PathBuf, BuildError> {
@@ -114,9 +132,7 @@ fn materialize(output: &Path) -> Result<PathBuf, BuildError> {
         let path = root.join(name);
         let parent = path.parent().expect("fixed source name has a parent");
         fs::create_dir_all(parent).map_err(|error| io_error("create generated namespace", parent, error))?;
-        if fs::read(&path).ok().as_deref() != Some(*contents) {
-            fs::write(&path, contents).map_err(|error| io_error("write generated source", &path, error))?;
-        }
+        publish(&path, contents).map_err(|error| io_error("publish generated source", &path, error))?;
     }
     Ok(root)
 }
@@ -135,7 +151,10 @@ fn materialize(output: &Path) -> Result<PathBuf, BuildError> {
 /// missing environment or filesystem failures return before generation. Cached
 /// helpers never depend on their original downloaded source path remaining live.
 /// The caller may select an aliased OUT_DIR. The reserved `neocogi-shared-sources`
-/// entry must be a real directory whenever it already exists.
+/// entry must be a real directory whenever it already exists. A changed schema
+/// replaces its own directory entry without writing through other hard links.
+/// Unchanged bytes retain their timestamps. The caller owns this tree exclusively
+/// while generating. Publication is per file and does not guarantee crash durability.
 pub fn sources(local: &[(Module, &str)]) -> Result<SharedSources, BuildError> {
     let output = std::env::var_os("OUT_DIR").ok_or(BuildError::MissingEnvironment("OUT_DIR"))?;
     let mut request = SharedSources::new(materialize(Path::new(&output))?);
@@ -222,6 +241,39 @@ mod tests {
         assert!(root.join("neocogi/audio/audio.ncidl").is_file());
         assert_eq!(fs::metadata(keep).unwrap().modified().unwrap(), unchanged);
         assert_eq!(fs::read(changed).unwrap(), SOURCES[1].1);
+    }
+
+    /// A generated name may share storage with a caller-owned file. Refreshing
+    /// that name must leave the other link intact even if its contents differ.
+    #[test]
+    fn changed_schema_replaces_only_the_generated_name() {
+        let output = tempfile::tempdir().unwrap();
+        let sentinel = output.path().join("caller-data");
+        fs::write(&sentinel, b"do not touch").unwrap();
+        let root = materialize(output.path()).unwrap();
+        let name = "neocogi/renderer/gpu.ncidl";
+        let path = root.join(name);
+        let expected = fs::read(&path).unwrap();
+        fs::remove_file(&path).unwrap();
+        fs::hard_link(&sentinel, &path).unwrap();
+        materialize(output.path()).unwrap();
+        assert_eq!(fs::read(&sentinel).unwrap(), b"do not touch");
+        assert_eq!(fs::read(&path).unwrap(), expected);
+        let modified = fs::metadata(&path).unwrap().modified().unwrap();
+        materialize(output.path()).unwrap();
+        assert_eq!(fs::metadata(path).unwrap().modified().unwrap(), modified);
+    }
+
+    /// A failed comparison cannot authorize removing the existing directory.
+    #[test]
+    fn invalid_schema_destination_preserves_its_contents() {
+        let output = tempfile::tempdir().unwrap();
+        let path = output.path().join("occupied");
+        fs::create_dir(&path).unwrap();
+        fs::write(path.join("keep"), b"sentinel").unwrap();
+        assert!(publish(&path, b"schema").is_err());
+        assert_eq!(fs::read(path.join("keep")).unwrap(), b"sentinel");
+        assert_eq!(fs::read_dir(output.path()).unwrap().count(), 1);
     }
 
     /// A second consumer gets its own inputs without depending on the first consumer's files.
