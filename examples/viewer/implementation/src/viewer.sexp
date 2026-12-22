@@ -116,6 +116,19 @@
   (let d (material_texel tile (+ first (vec2 1.0 1.0)) color))
   (return (mix (mix a b (vec3 (. weight x))) (mix c d (vec3 (. weight x))) (vec3 (. weight y)))))
 
+; Scale before normalizing to avoid overflow or underflow in squared lengths.
+(fn mapped_normal_or_fallback ((n vec3) (tx vec3) (by vec3) (sample_normal vec3) (scale f32)) (returns vec3)
+  (let ts (normal_component_max tx))
+  (let bs (normal_component_max by))
+  (if (&& (&& (>= ts 1.17549435e-38) (<= ts 3.4028235e38)) (&& (>= bs 1.17549435e-38) (<= bs 3.4028235e38)))
+    (then
+       (let t (normalize (/ tx ts)))
+       (let b (normalize (/ by bs)))
+       (let m (+ (+ (* (* t (. sample_normal x)) scale) (* (* b (. sample_normal y)) scale)) (* n (. sample_normal z))))
+       (let ms (normal_component_max m))
+       (if (&& (>= ms 1.17549435e-38) (<= ms 3.4028235e38)) (then (return (normalize (/ m ms)))))))
+  (return n))
+
 (fragment fs ((surface Surface) (front bool (builtin front_facing))) (returns vec4 (location 0))
   (let base (* (material_sample 0u (. surface uv) true) (. (. material base) rgb)))
   (let mr (material_sample 1u (. surface uv) false))
@@ -127,20 +140,22 @@
   (let py (dpdy (. surface position)))
   (let ux (dpdx (. surface uv)))
   (let uy (dpdy (. surface uv)))
-  (let determinant (- (* (. ux x) (. uy y)) (* (. ux y) (. uy x))))
-  (if
-    (> (abs determinant) 0.0000001)
+  ; Test conditioning after removing the common UV scale. The magnitude
+  ; of the determinant cancels under normalization, but its sign survives.
+  (let ax (abs ux))
+  (let ay (abs uy))
+  (let s (max (max (. ax x) (. ax y)) (max (. ay x) (. ay y))))
+  (if (&& (>= s 1.17549435e-38) (<= s 3.4028235e38))
     (then
-      (let t (normalize (/ (- (* px (. uy y)) (* py (. ux y))) determinant)))
-      (let b (normalize (/ (- (* py (. ux x)) (* px (. uy x))) determinant)))
-      (set
-        n
-        (normalize
-          (+
-            (+
-              (* (* t (. sample_normal x)) (. (. material parameters) z))
-              (* (* b (. sample_normal y)) (. (. material parameters) z)))
-            (* n (. sample_normal z)))))))
+      (let a (/ ux s))
+      (let b (/ uy s))
+      (let det (- (* (. a x) (. b y)) (* (. a y) (. b x))))
+      (if (> (abs det) 0.0000001)
+        (then
+          (let sign_det (select -1.0 1.0 (> det 0.0)))
+          (let tx (* sign_det (- (* px (. b y)) (* py (. a y)))))
+          (let by (* sign_det (- (* py (. a x)) (* px (. b x)))))
+          (set n (mapped_normal_or_fallback n tx by sample_normal (. (. material parameters) z)))))))
   ; parameters.w denotes an opaque two-sided material. Reverse the full mapped normal
   ; after the unconditional derivatives, preserving both tangent-space contributions.
   (if (&& (> (. (. material parameters) w) 0.0) (! front)) (then (set n (- n))))

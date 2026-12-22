@@ -212,7 +212,11 @@ Matrices are explicitly encoded column-major, 64 bytes each; Rust struct layout
 never defines a GPU payload.
 
 The viewer owns the domain controller and immutable GPU buffers/textures for the
-entire loop. Per-frame draws copy only camera, material and palette uniforms.
+entire loop. Setup moves the lighting atlas into a single upload and retains
+only its region layout and settings for lighting. Each frame uploads the
+lighting uniforms once for both passes, along with camera, material and
+palette uniforms. Each window poll can deliver one input. The viewer applies
+that input after the callback returns and before handling close.
 The shader applies inverse-transpose normals, base color, metallic/roughness,
 derivative-based normal maps, occlusion and emissive maps. It conditions the
 blended linear transform so the singularity test is independent of uniform model
@@ -220,8 +224,13 @@ scale. The signed inverse transpose preserves mirrored directions and per-vertex
 magnitude until fragment normalization. Singular or ill-conditioned transforms
 fall back to the authored object-space normal. The same fallback applies if the
 transformed vector would overflow or have no normal-range `f32` component.
-Materials retain full
-image resolution. A missing emissive image contributes white, preserving an
+The normal map uses the original texture coordinates. To distinguish a
+small UV scale from a degenerate basis, the shader divides both UV derivatives
+by their largest absolute component before testing the determinant. Its sign
+preserves mirrored UVs. A collapsed or nearly collinear basis, a subnormal
+scale, or an unusable mapped direction keeps the geometric normal.
+
+Materials retain full image resolution. A missing emissive image contributes white, preserving an
 authored emissive factor; an absent factor remains black and produces no emission.
 An authored emissive image is decoded from sRGB and multiplied by its linear factor.
 Materials use a four-tile atlas; occlusion occupies metallic/roughness's

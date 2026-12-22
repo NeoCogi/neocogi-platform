@@ -9,7 +9,7 @@ use neocogi_platform_contracts::render::source::{Bytes, PipelineDesc};
 use neocogi_platform_contracts::render::buffer::{TypedGpuBuffer, TypedGpuBufferDesc, TypedGpuBufferFactory};
 use scene::{MAX_JOINTS, Scene, VERTEX_STRIDE, floats, matrix_bytes};
 use std::{
-    cell::RefCell,
+    cell::Cell,
     rc::Rc,
     time::{Duration, Instant},
 };
@@ -36,16 +36,30 @@ impl IRenderStream for Stream {
 #[com_object(persist = false, interfaces(IInputSink))]
 /// Synchronous platform callback adapter; it never mutates the camera or renders reentrantly.
 struct InputSink {
-    /// Interior mutability is required by IInputSink::input(&self). The application drains
-    /// these owned events only after window.poll returns, with no borrow across COM calls.
-    events: Rc<RefCell<Vec<UiInput>>>,
+    /// One callback per synchronous poll. The shared COM receiver must
+    /// publish without borrowing the camera or the window across dispatch.
+    event: Rc<Cell<Option<UiInput>>>,
 }
 impl IInputSink for InputSink {
     /// Copies normalized nontext input; this viewer has no text-editing state.
     fn input(&self, event: UiInput, _: NcCopyFromBufferOffset<'_, u8>) -> ComResult<(), NcStatus> {
-        self.events.borrow_mut().push(event);
+        if self.event.get().is_some() {
+            return ComResult::Err(neocogi_com_sdk::NC_E_INVALID_ARG);
+        }
+        self.event.set(Some(event));
         ComResult::Ok(())
     }
+}
+
+/// Empty the callback slot even when polling fails. An oversized text
+/// event is consumed without a callback, just like a non-input transition.
+fn finish_poll(slot: &Cell<Option<UiInput>>, result: ComResult<PollStatus, NcStatus>) -> Result<(PollStatus, Option<UiInput>), NcStatus> {
+    let event = slot.take();
+    let status = match result {
+        ComResult::Err(PLATFORM_E_INPUT_LIMIT) if event.is_none() => PollStatus::Event,
+        other => other.into_result()?,
+    };
+    Ok((status, event))
 }
 
 /// Exclusive GPU owners for a primitive; geometry remains immutable during animation.
@@ -73,14 +87,27 @@ enum Background {
 
 /// Application-owned environment and view settings, shared by mesh and skybox programs.
 struct Lighting {
-    /// Validated CPU atlas and its authoritative region/uniform layout.
-    environment: Environment,
+    /// Uniform rectangles survive the single texture upload. No pixels are retained here.
+    regions: [environment::Region; environment::REGION_COUNT],
     /// Linear exposure multiplier; one matches the reference viewer's default.
     exposure: f32,
     /// HDR radiance multiplier; one matches the reference viewer's default.
     intensity: f32,
     /// Optional skybox visibility, independent of the material illumination.
     background: Background,
+}
+
+impl Lighting {
+    /// Separate the frame settings from the validated atlas's unique upload.
+    /// The checked cache and bake dimensions fit the drawable size type.
+    fn prepare(environment: Environment, exposure: f32, intensity: f32, background: Background) -> (Self, Size, Vec<u8>) {
+        let Environment { width, height, pixels, regions } = environment;
+        let size = Size {
+            width: width as i32,
+            height: height as i32,
+        };
+        (Self { regions, exposure, intensity, background }, size, pixels)
+    }
 }
 
 /// Immutable texture and region metadata for one imported material.
@@ -154,7 +181,13 @@ fn upload_materials(layouts: Vec<AtlasLayout<'_>>, resources: &ComArc<IRenderRes
 
 impl Graphics {
     /// Uploads all immutable scene data once and validates the shader's exact byte contract.
-    fn new(scene: &Scene, materials: Vec<AtlasLayout<'_>>, environment: &Environment, resources: &ComArc<IRenderResourcesAbi>) -> Result<Self, RenderError> {
+    fn new(
+        scene: &Scene,
+        materials: Vec<AtlasLayout<'_>>,
+        atlas_size: Size,
+        pixels: Vec<u8>,
+        resources: &ComArc<IRenderResourcesAbi>,
+    ) -> Result<Self, RenderError> {
         if materials.len() != scene.materials.len() {
             return Err(neocogi_com_sdk::NC_E_INVALID_ARG.into());
         }
@@ -243,14 +276,7 @@ impl Graphics {
             });
         }
         let gpu_materials = upload_materials(materials, resources)?;
-        let environment_texture = texture(
-            resources,
-            Size {
-                width: environment.width as i32,
-                height: environment.height as i32,
-            },
-            environment.pixels.clone(),
-        )?;
+        let environment_texture = texture(resources, atlas_size, pixels)?;
         let sampler = resources.create_sampler(GpuSamplerDesc::default()).into_result()?;
         let sky_code = Bytes::source(shaders::skybox().into_bytes());
         let sky_vs = resources.create_shader(GpuShaderStage::Vertex, sky_code.as_com_ref(), NcCopyFromBufferOffset::new(0, b"vs"))?;
@@ -308,13 +334,13 @@ impl Graphics {
 
     /// Copies this frame's camera/material/palette uniforms and records indexed depth-tested draws.
     fn record(&mut self, camera: &FrameCamera, seconds: f32, lighting: &Lighting, view: &mut ComBox<IRenderViewAbi>) -> Result<(), NcStatus> {
+        self.lighting
+            .upload(0, &Environment::uniforms(&lighting.regions, lighting.exposure, lighting.intensity))?;
         if lighting.background == Background::Environment {
-            self.record_sky(camera, lighting, view)?;
-        } else {
-            self.lighting.upload(0, &lighting.environment.uniforms(lighting.exposure, lighting.intensity))?;
+            self.record_sky(camera, view)?;
         }
         self.pose.sample(seconds)?;
-        self.bind_environment(lighting, view)?;
+        self.bind_environment(view)?;
         let mut frame = Vec::with_capacity(64);
         matrix_bytes(&mut frame, camera.view_projection());
         self.camera.upload(0, &frame)?;
@@ -388,7 +414,7 @@ fn mirrored_basis(world: &rs_math3d::Mat4f) -> bool {
 
 impl Graphics {
     /// Binds the same environment and uniform settings for mesh and background rendering.
-    fn bind_environment(&self, _lighting: &Lighting, view: &mut ComBox<IRenderViewAbi>) -> Result<(), NcStatus> {
+    fn bind_environment(&self, view: &mut ComBox<IRenderViewAbi>) -> Result<(), NcStatus> {
         view.bind_uniform_buffer(
             GpuShaderStage::Fragment,
             1,
@@ -402,13 +428,12 @@ impl Graphics {
     }
 
     /// Draws a depth-preserving full-screen environment at infinity, before mesh geometry.
-    fn record_sky(&mut self, camera: &FrameCamera, lighting: &Lighting, view: &mut ComBox<IRenderViewAbi>) -> Result<(), NcStatus> {
-        self.lighting.upload(0, &lighting.environment.uniforms(lighting.exposure, lighting.intensity))?;
+    fn record_sky(&mut self, camera: &FrameCamera, view: &mut ComBox<IRenderViewAbi>) -> Result<(), NcStatus> {
         let mut rays = Vec::with_capacity(64);
         matrix_bytes(&mut rays, camera.sky_basis());
         self.sky.upload(0, &rays)?;
         view.bind_pipeline(self.sky_pipeline.as_com_ref()).into_result()?;
-        self.bind_environment(lighting, view)?;
+        self.bind_environment(view)?;
         view.bind_uniform_buffer(GpuShaderStage::Vertex, 0, self.sky.as_gpu_buffer(), 0, 64)
             .into_result()?;
         view.draw(3, 1, 0).into_result()
@@ -520,19 +545,19 @@ fn present(
     options: ViewerOptions,
 ) -> scene::Result<u64> {
     let materials = prepare_materials(&scene)?;
-    let mut lighting = Lighting {
-        environment: Environment::load(environment)?,
-        exposure: options.exposure,
-        intensity: 1.0,
-        background: if options.skybox { Background::Environment } else { Background::Hidden },
-    };
+    let (mut lighting, atlas_size, pixels) = Lighting::prepare(
+        Environment::load(environment)?,
+        options.exposure,
+        1.0,
+        if options.skybox { Background::Environment } else { Background::Hidden },
+    );
 
     // Keep the scene alive through layout consumption. Only the independent pose,
     // GPU owners, material factors and bounds are needed for the render loop.
     let (target, mut graphics) = (|| -> Result<_, RenderError> {
         let window = platform.create_window(NcCopyFromBufferOffset::new(0, title.as_bytes()), SIZE)?;
         let target = Target::new(window)?;
-        let graphics = Graphics::new(&scene, materials, &lighting.environment, &target.resources)?;
+        let graphics = Graphics::new(&scene, materials, atlas_size, pixels, &target.resources)?;
         Ok((target, graphics))
     })()
     .map_err(|error| error.to_string())?;
@@ -542,8 +567,8 @@ fn present(
     let result = (|| -> Result<u64, RenderError> {
         let window = &target.window;
         let mut camera = Camera::new(center, radius, window.size().into_result()?);
-        let events = Rc::new(RefCell::new(Vec::new()));
-        let sink: ComArc<IInputSinkAbi> = ComArc::try_new(InputSink { events: events.clone() })?;
+        let slot = Rc::new(Cell::new(None));
+        let sink: ComArc<IInputSinkAbi> = ComArc::try_new(InputSink { event: slot.clone() })?;
         let mut previous = Instant::now();
         let mut seconds = 0.;
         let mut paused = false;
@@ -556,13 +581,8 @@ fn present(
             previous = tick;
             camera.resize(window.size().into_result()?);
             loop {
-                let status = match window.poll(sink.as_com_ref()) {
-                    ComResult::Err(PLATFORM_E_INPUT_LIMIT) => continue,
-                    result => result.into_result()?,
-                };
-                // End the callback's borrow before changing camera/application state.
-                let batch = std::mem::take(&mut *events.borrow_mut());
-                for event in batch {
+                let (status, event) = finish_poll(&slot, window.poll(sink.as_com_ref()))?;
+                if let Some(event) = event {
                     if let UiInput::Key(key) = &event
                         && matches!(key.action, KeyAction::Pressed { repeat: false })
                     {

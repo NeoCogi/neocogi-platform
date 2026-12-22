@@ -47,7 +47,7 @@ fn unused_materials_do_not_change_visible_resources_or_pixels() {
         assert_eq!(source.mesh(0).into_result().unwrap().info().into_result().unwrap().material, 1024);
     }
 
-    let lighting = camera_lighting(Background::Hidden);
+    let (lighting, atlas_size, atlas_pixels) = camera_lighting(Background::Hidden);
     let native = neocogi_platform_examples::sdk::platform::testing::window("viewer atlas inventory", Size { width: 64, height: 64 }).unwrap();
     let target = Target::new(native.window).unwrap();
     let size = target.window.size().into_result().unwrap();
@@ -55,7 +55,7 @@ fn unused_materials_do_not_change_visible_resources_or_pixels() {
         let scene = Scene::snapshot(source.as_com_ref()).unwrap();
         drop(source);
         let (center, radius) = scene.bounds();
-        let mut graphics = Graphics::new(&scene, prepare_materials(&scene).unwrap(), &lighting.environment, &target.resources).unwrap();
+        let mut graphics = Graphics::new(&scene, prepare_materials(&scene).unwrap(), atlas_size, atlas_pixels.clone(), &target.resources).unwrap();
         assert_eq!(scene.materials.len(), 1);
         assert_eq!(scene.primitives[0].material, 0);
         assert_eq!(graphics.materials.len(), 1);
@@ -302,6 +302,33 @@ fn late_atlas_upload_failure_refunds_every_completed_owner() {
     assert_eq!(device.live_bytes(resources.as_com_ref()).unwrap(), 0);
 }
 
+/// A truncated environment fails after the scene textures have uploaded.
+/// The entire setup must release its charges and permit a subsequent retry.
+#[cfg(feature = "test-support")]
+#[test]
+#[ignore = "requires a native SDL display, Glow also permits SDL_VIDEODRIVER=offscreen"]
+fn failed_environment_upload_releases_scene_owners() {
+    let _native = NATIVE_SESSION.lock().unwrap();
+    let _runtime = neocogi_com_host::initialize_runtime();
+    let scene = camera_triangle(1.);
+    let native = neocogi_platform_examples::sdk::platform::testing::window("environment upload", Size { width: 64, height: 64 }).unwrap();
+    let device = native.probe.logical().unwrap();
+    let target = Target::new(native.window).unwrap();
+    for short in [true, false] {
+        let (_, size, mut pixels) = camera_lighting(Background::Hidden);
+        if short {
+            pixels.pop();
+        }
+        let result = Graphics::new(&scene, prepare_materials(&scene).unwrap(), size, pixels, &target.resources);
+        if short {
+            assert_eq!(result.err().unwrap().status, NC_E_INVALID_ARG);
+        } else {
+            drop(result.unwrap());
+        }
+        assert_eq!(device.live_bytes(target.resources.as_com_ref()).unwrap(), 0);
+    }
+}
+
 /// Each selected mesh still needs two geometry buffers even if every instance shares one material.
 #[cfg(feature = "test-support")]
 #[test]
@@ -319,8 +346,8 @@ fn visible_geometry_still_obeys_the_normal_resource_limit() {
     let native = neocogi_platform_examples::sdk::platform::testing::window("bounded viewer geometry", Size { width: 64, height: 64 }).unwrap();
     let device = native.probe.logical().unwrap();
     let target = Target::new(native.window).unwrap();
-    let lighting = camera_lighting(Background::Hidden);
-    let result = Graphics::new(&scene, prepare_materials(&scene).unwrap(), &lighting.environment, &target.resources);
+    let (_, atlas_size, atlas_pixels) = camera_lighting(Background::Hidden);
+    let result = Graphics::new(&scene, prepare_materials(&scene).unwrap(), atlas_size, atlas_pixels, &target.resources);
     assert_eq!(result.err().unwrap().status, NC_E_OUT_OF_RANGE);
     assert_eq!(device.live_bytes(target.resources.as_com_ref()).unwrap(), 0);
 }

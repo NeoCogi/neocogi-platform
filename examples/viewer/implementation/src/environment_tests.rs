@@ -72,7 +72,16 @@ fn constant_environment_is_preserved_at_all_roughnesses() {
             }
         }
     }
-    assert_eq!(atlas.uniforms(1., 1.).len(), UNIFORM_BYTES as usize);
+    for exposure in [0.5, 1.0] {
+        let bytes = Environment::uniforms(&atlas.regions, exposure, 1.);
+        let mut expected = Vec::new();
+        for region in atlas.regions {
+            expected.extend([region.x, region.y, region.width, region.height].map(|n| n as f32));
+        }
+        expected.extend([exposure, 1.0, 0., 0.]);
+        assert_eq!(bytes.len(), 192);
+        assert_eq!(bytes, expected.into_iter().flat_map(f32::to_le_bytes).collect::<Vec<_>>());
+    }
 }
 
 /// Longitude repeats while polar rows clamp; standard axes agree with the shader mapping.

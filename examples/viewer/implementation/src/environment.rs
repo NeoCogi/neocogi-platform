@@ -104,9 +104,9 @@ impl Environment {
     }
 
     /// Serializes only explicit std140 vec4 scalars; Rust struct padding never reaches the GPU.
-    pub fn uniforms(&self, exposure: f32, intensity: f32) -> Vec<u8> {
+    pub fn uniforms(regions: &[Region; REGION_COUNT], exposure: f32, intensity: f32) -> Vec<u8> {
         let mut bytes = Vec::with_capacity(UNIFORM_BYTES as usize);
-        for region in self.regions {
+        for region in regions {
             for value in [region.x, region.y, region.width, region.height] {
                 bytes.extend((value as f32).to_le_bytes());
             }

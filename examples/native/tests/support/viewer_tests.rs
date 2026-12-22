@@ -1,5 +1,6 @@
 //! Viewer command-line and optional real software-GPU qualification.
 use super::*;
+use std::cell::RefCell;
 use crate::triangle_asset::write_triangle;
 #[path = "viewer_inventory.rs"]
 mod inventory;
@@ -40,19 +41,19 @@ fn camera_triangle(scale: f32) -> Scene {
 
 /// Emission isolates rasterized coverage from lighting at very large coordinates.
 #[cfg(feature = "test-support")]
-fn camera_lighting(background: Background) -> Lighting {
+fn camera_lighting(background: Background) -> (Lighting, Size, Vec<u8>) {
     let region = environment::Region { x: 0, y: 0, width: 1, height: 1 };
-    Lighting {
-        environment: Environment {
+    Lighting::prepare(
+        Environment {
             width: 1,
             height: 1,
             pixels: vec![128, 0, 0, 129],
             regions: [region; environment::REGION_COUNT],
         },
-        exposure: 1.,
-        intensity: 0.,
+        1.,
+        0.,
         background,
-    }
+    )
 }
 
 /// The same finite silhouette reaches native pixels even when its far plane exceeds f32.
@@ -62,7 +63,7 @@ fn camera_lighting(background: Background) -> Lighting {
 fn large_finite_camera_frame_retains_native_triangle_coverage() {
     let _native = NATIVE_SESSION.lock().unwrap();
     let _runtime = neocogi_com_host::initialize_runtime();
-    let lighting = camera_lighting(Background::Hidden);
+    let (lighting, atlas_size, atlas_pixels) = camera_lighting(Background::Hidden);
     let native = neocogi_platform_examples::sdk::platform::testing::window("finite glTF camera", Size { width: 64, height: 64 }).unwrap();
     let target = Target::new(native.window).unwrap();
     let size = target.window.size().into_result().unwrap();
@@ -72,7 +73,7 @@ fn large_finite_camera_frame_retains_native_triangle_coverage() {
         let (center, radius) = scene.bounds();
         assert!(radius.is_finite() && center.iter().all(|value| value.is_finite()));
         let camera = Camera::new(center, radius, size);
-        let mut graphics = Graphics::new(&scene, prepare_materials(&scene).unwrap(), &lighting.environment, &target.resources).unwrap();
+        let mut graphics = Graphics::new(&scene, prepare_materials(&scene).unwrap(), atlas_size, atlas_pixels.clone(), &target.resources).unwrap();
         target.render(&mut graphics, &camera, 0., &lighting, invocation).unwrap();
         let pixels = native.probe.pixels().unwrap();
         assert_eq!(pixels.len(), (size.width * size.height * 4) as usize);
@@ -91,7 +92,7 @@ fn large_finite_camera_frame_retains_native_triangle_coverage() {
 fn indexed_camera_reset_keeps_the_mesh_visible() {
     let _native = NATIVE_SESSION.lock().unwrap();
     let _runtime = neocogi_com_host::initialize_runtime();
-    let lighting = camera_lighting(Background::Hidden);
+    let (lighting, atlas_size, atlas_pixels) = camera_lighting(Background::Hidden);
     for requested in [Size { width: 960, height: 720 }, Size { width: 8, height: 1024 }] {
         let native = neocogi_platform_examples::sdk::platform::testing::window("indexed glTF camera", requested).unwrap();
         let target = Target::new(native.window).unwrap();
@@ -104,7 +105,7 @@ fn indexed_camera_reset_keeps_the_mesh_visible() {
         }
         let scene = triangle_scene(Some([1., 0., 0.]), None, |_, doc, bytes| crate::triangle_asset::append_outlier(doc, bytes));
         let (center, radius) = scene.bounds();
-        let mut graphics = Graphics::new(&scene, prepare_materials(&scene).unwrap(), &lighting.environment, &target.resources).unwrap();
+        let mut graphics = Graphics::new(&scene, prepare_materials(&scene).unwrap(), atlas_size, atlas_pixels.clone(), &target.resources).unwrap();
         let mut camera = Camera::new(center, radius, size);
         let mut draw = |camera: &Camera, invocation| {
             target.render(&mut graphics, camera, 0., &lighting, invocation).unwrap();
@@ -232,13 +233,13 @@ fn unrepresentable_camera_frame_returns_owned_error_before_frame_entry() {
         let scene = camera_triangle(1e38);
         let (center, radius) = scene.bounds();
         assert!(radius.is_finite() && center.iter().all(|value| value.is_finite()));
-        let lighting = camera_lighting(Background::Environment);
+        let (lighting, atlas_size, atlas_pixels) = camera_lighting(Background::Environment);
         let native = neocogi_platform_examples::sdk::platform::testing::window("out of range glTF camera", Size { width: 64, height: 64 }).unwrap();
         let mut target = Target::new(native.window).unwrap();
         let size = target.window.size().into_result().unwrap();
         assert_eq!(size.width, size.height);
         let camera = Camera::new(center, radius, size);
-        let mut graphics = Graphics::new(&scene, prepare_materials(&scene).unwrap(), &lighting.environment, &target.resources).unwrap();
+        let mut graphics = Graphics::new(&scene, prepare_materials(&scene).unwrap(), atlas_size, atlas_pixels, &target.resources).unwrap();
         let probe = ComArc::<neocogi_com_sdk::IUnknown>::new(FrameEntryProbe { entries: entries.clone() });
         target.host = probe.query().unwrap();
         target.renderer = probe.query().unwrap();
@@ -273,17 +274,17 @@ fn rigid_mesh_facing_follows_sampled_world_orientation() {
     let _native = NATIVE_SESSION.lock().unwrap();
     let _runtime = neocogi_com_host::initialize_runtime();
     let region = environment::Region { x: 0, y: 0, width: 1, height: 1 };
-    let lighting = Lighting {
-        environment: Environment {
+    let (lighting, atlas_size, atlas_pixels) = Lighting::prepare(
+        Environment {
             width: 1,
             height: 1,
             pixels: vec![128, 0, 0, 129],
             regions: [region; environment::REGION_COUNT],
         },
-        exposure: 1.,
-        intensity: 0.,
-        background: Background::Hidden,
-    };
+        1.,
+        0.,
+        Background::Hidden,
+    );
     let size = Size { width: 64, height: 64 };
     let native = neocogi_platform_examples::sdk::platform::testing::window("rigid glTF facing", size).unwrap();
     let target = Target::new(native.window).unwrap();
@@ -327,7 +328,7 @@ fn rigid_mesh_facing_follows_sampled_world_orientation() {
                 }]);
             }
         });
-        let mut graphics = Graphics::new(&scene, prepare_materials(&scene).unwrap(), &lighting.environment, &target.resources).unwrap();
+        let mut graphics = Graphics::new(&scene, prepare_materials(&scene).unwrap(), atlas_size, atlas_pixels.clone(), &target.resources).unwrap();
         let (center, radius) = scene.bounds();
         let camera = Camera::new(center, radius, size);
         for (frame, seconds) in [0.25, 1.25].into_iter().take(if animated { 2 } else { 1 }).enumerate() {
@@ -358,8 +359,8 @@ fn double_sided_materials_reverse_the_mapped_back_face_normal() {
     let dark = environment::Region { x: 0, y: 1, width: 1, height: 1 };
     let mut regions = [dark; environment::REGION_COUNT];
     regions[environment::DIFFUSE_REGION] = environment::Region { x: 0, y: 0, width: 4, height: 1 };
-    let lighting = Lighting {
-        environment: Environment {
+    let (lighting, atlas_size, atlas_pixels) = Lighting::prepare(
+        Environment {
             width: 4,
             height: 2,
             // Longitude centers from left to right are green, red, white and blue.
@@ -368,19 +369,14 @@ fn double_sided_materials_reverse_the_mapped_back_face_normal() {
             ],
             regions,
         },
-        exposure: 1.,
-        intensity: 1.,
-        background: Background::Hidden,
-    };
+        1.,
+        1.,
+        Background::Hidden,
+    );
     let size = Size { width: 64, height: 64 };
     let native = neocogi_platform_examples::sdk::platform::testing::window("two-sided glTF material", size).unwrap();
     let target = Target::new(native.window).unwrap();
-    for (mirror, reverse, two_sided, dominant) in [
-        (false, false, true, Some(0)),
-        (false, true, true, Some(2)),
-        (true, true, true, Some(1)),
-        (false, true, false, None),
-    ] {
+    let render = |mirror: bool, reverse: bool, two_sided: bool, u: f32, v: f32, mapped: bool| {
         let scene = triangle_scene(None, None, |root, document, bytes| {
             if reverse {
                 bytes[74..78].copy_from_slice(&[2, 0, 1, 0]);
@@ -388,7 +384,7 @@ fn double_sided_materials_reverse_the_mapped_back_face_normal() {
             let x = if mirror { -1.0 } else { 1.0 };
             document["nodes"][0]["scale"] = json!([x, 1.0, 1.0]);
             bytes.resize(80, 0);
-            floats(bytes, [0., 0., 1., 0., 0.5, 1.]);
+            floats(bytes, [0., 0., u, 0., 0.5 * u, v]);
             document["bufferViews"]
                 .as_array_mut()
                 .unwrap()
@@ -407,15 +403,29 @@ fn double_sided_materials_reverse_the_mapped_back_face_normal() {
                 "doubleSided":two_sided, "normalTexture":{"index":0},
                 "pbrMetallicRoughness":{"metallicFactor":0.0}
             });
+            if !mapped {
+                document["materials"][0].as_object_mut().unwrap().remove("normalTexture");
+            }
         });
         assert_eq!(scene.materials[0].double_sided, two_sided);
         let (center, radius) = scene.bounds();
         let camera = Camera::new(center, radius, size);
-        let mut graphics = Graphics::new(&scene, prepare_materials(&scene).unwrap(), &lighting.environment, &target.resources).unwrap();
+        let mut graphics = Graphics::new(&scene, prepare_materials(&scene).unwrap(), atlas_size, atlas_pixels.clone(), &target.resources).unwrap();
         target.render(&mut graphics, &camera, 0., &lighting, 1).unwrap();
-        let pixels = native.probe.pixels().unwrap();
-        let offset = ((size.height / 2 * size.width + size.width / 2) * 4) as usize;
-        let center = &pixels[offset..offset + 4];
+        native.probe.pixels().unwrap()
+    };
+    let center = |pixels: &[u8]| {
+        let start = ((size.height / 2 * size.width + size.width / 2) * 4) as usize;
+        <[u8; 4]>::try_from(&pixels[start..start + 4]).unwrap()
+    };
+    for (mirror, reverse, two_sided, dominant) in [
+        (false, false, true, Some(0)),
+        (false, true, true, Some(2)),
+        (true, true, true, Some(1)),
+        (false, true, false, None),
+    ] {
+        let pixels = render(mirror, reverse, two_sided, 1., 1., true);
+        let center = center(&pixels);
         if let Some(dominant) = dominant {
             assert!(
                 center[dominant] > 150
@@ -426,9 +436,34 @@ fn double_sided_materials_reverse_the_mapped_back_face_normal() {
                 "mirror={mirror}, reverse={reverse} expected color channel {dominant}: {center:?}",
             );
         } else {
-            assert_eq!(center, &pixels[..4], "reversed one-sided mesh must remain culled");
+            assert_eq!(center, pixels[..4], "reversed one-sided mesh must remain culled");
         }
     }
+
+    // Compare every covered pixel (and untouched background) within two
+    // byte levels. The constant texture isolates tangent orientation.
+    let reference = render(false, false, true, 1., 1., true);
+    let fallback = render(false, false, true, 1., 1., false);
+    assert!(center(&reference).iter().zip(center(&fallback)).any(|(a, b)| a.abs_diff(b) > 40));
+    let compare = |actual: Vec<u8>, expected: &[u8]| {
+        assert_eq!(actual.len(), expected.len());
+        assert!(
+            actual.iter().zip(expected).all(|(a, b)| a.abs_diff(*b) <= 2),
+            "center {:?} vs {:?}",
+            center(&actual),
+            center(expected)
+        );
+    };
+    for scale in [0.001, 1e-12, 1e-25] {
+        compare(render(false, false, true, scale, scale, true), &reference);
+    }
+    let mirrored = render(false, false, true, -1., 1., true);
+    // Negative U points to the white texel, distinct from the unmapped
+    // halfway sample and the red positive-U sample.
+    assert!(center(&mirrored)[..3].iter().all(|&value| value > 220), "{:?}", center(&mirrored));
+    compare(render(false, false, true, -0.001, 0.001, true), &mirrored);
+    compare(render(false, false, true, 0., 0., true), &fallback);
+    compare(render(false, false, true, 1., 0., true), &fallback);
 }
 
 /// Actual glTF defaults and image decoding must reach the atlas without erasing an authored emissive factor.
@@ -459,17 +494,17 @@ fn emissive_materials_render_their_factor_and_texture_independently_of_environme
     let _native = NATIVE_SESSION.lock().expect("previous native viewer case panicked");
     let _runtime = neocogi_com_host::initialize_runtime();
     let region = environment::Region { x: 0, y: 0, width: 1, height: 1 };
-    let lighting = Lighting {
-        environment: Environment {
+    let (lighting, atlas_size, atlas_pixels) = Lighting::prepare(
+        Environment {
             width: 1,
             height: 1,
             pixels: vec![128, 0, 0, 129],
             regions: [region; environment::REGION_COUNT],
         },
-        exposure: 1.,
-        intensity: 0.,
-        background: Background::Hidden,
-    };
+        1.,
+        0.,
+        Background::Hidden,
+    );
     let size = Size { width: 64, height: 64 };
     let mut results = Vec::new();
     for (factor, pixel) in [
@@ -483,7 +518,7 @@ fn emissive_materials_render_their_factor_and_texture_independently_of_environme
         let scene = emissive_scene(factor, pixel);
         let native = neocogi_platform_examples::sdk::platform::testing::window("emissive material regression", size).unwrap();
         let target = Target::new(native.window).unwrap();
-        let mut graphics = Graphics::new(&scene, prepare_materials(&scene).unwrap(), &lighting.environment, &target.resources).unwrap();
+        let mut graphics = Graphics::new(&scene, prepare_materials(&scene).unwrap(), atlas_size, atlas_pixels.clone(), &target.resources).unwrap();
         let (center, radius) = scene.bounds();
         let camera = Camera::new(center, radius, size);
         target.render(&mut graphics, &camera, 0., &lighting, 1).unwrap();
@@ -758,19 +793,19 @@ fn models_render_animate_and_respond_to_arcball_pan_zoom() {
     let _runtime = neocogi_com_host::initialize_runtime();
     // Keep all native probes in this one test so SDL's event/context owner is never concurrent.
     hdr_interpolation_probe();
-    let mut lighting = Lighting {
-        environment: Environment::load(&PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("gltf/assets/Cannon_Exterior.hdr")).unwrap(),
-        exposure: 1.0,
-        intensity: 1.0,
-        background: Background::Hidden,
-    };
+    let (mut lighting, atlas_size, atlas_pixels) = Lighting::prepare(
+        Environment::load(&PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("gltf/assets/Cannon_Exterior.hdr")).unwrap(),
+        1.0,
+        1.0,
+        Background::Hidden,
+    );
     for model in ["DamagedHelmet", "BrainStem"] {
         let scene = Scene::load(&PathBuf::from(env!("CARGO_MANIFEST_DIR")).join(format!("gltf/assets/{model}.glb"))).unwrap();
         let native = neocogi_platform_examples::sdk::platform::testing::window(model, SIZE).unwrap();
         let target = Target::new(native.window).unwrap();
         let window = &target.window;
         let mut graphics =
-            Graphics::new(&scene, prepare_materials(&scene).unwrap(), &lighting.environment, &target.resources).expect("validated sample pipeline");
+            Graphics::new(&scene, prepare_materials(&scene).unwrap(), atlas_size, atlas_pixels.clone(), &target.resources).expect("validated sample pipeline");
         let (center, radius) = scene.bounds();
         let mut camera = Camera::new(center, radius, window.size().into_result().unwrap());
         let mut invocation = 0;
@@ -869,7 +904,12 @@ fn models_render_animate_and_respond_to_arcball_pan_zoom() {
             invocation += 1;
             let camera = camera.frame().unwrap();
             target
-                .submit(camera.drawable_size(), invocation, |view| graphics.record_sky(&camera, &lighting, view))
+                .submit(camera.drawable_size(), invocation, |view| {
+                    graphics
+                        .lighting
+                        .upload(0, &Environment::uniforms(&lighting.regions, lighting.exposure, lighting.intensity))?;
+                    graphics.record_sky(&camera, view)
+                })
                 .unwrap();
             native.probe.pixels().unwrap()
         };
@@ -949,7 +989,7 @@ fn hdr_interpolation_probe() {
                 TypedGpuBufferDesc::Uniform {
                     element_count: u64::from(environment::UNIFORM_BYTES),
                 },
-                &data.uniforms(1., 1.),
+                &Environment::uniforms(&data.regions, 1., 1.),
             )?;
             view.bind_uniform_buffer(GpuShaderStage::Fragment, 1, uniform.as_gpu_buffer(), 0, u64::from(environment::UNIFORM_BYTES))
                 .into_result()?;
@@ -984,20 +1024,20 @@ fn scene_render_failure_keeps_native_texture_reason_after_target_destruction() {
             pixels: vec![255; 32769 * 4],
         };
         let region = environment::Region { x: 0, y: 0, width: 1, height: 1 };
-        let lighting = Lighting {
-            environment: Environment {
+        let (lighting, atlas_size, atlas_pixels) = Lighting::prepare(
+            Environment {
                 width: 1,
                 height: 1,
                 pixels: vec![128, 0, 0, 129],
                 regions: [region; environment::REGION_COUNT],
             },
-            exposure: 1.,
-            intensity: 0.,
-            background: Background::Hidden,
-        };
+            1.,
+            0.,
+            Background::Hidden,
+        );
         let native = neocogi_platform_examples::sdk::platform::testing::window("retained scene error", SIZE).unwrap();
         let target = Target::new(native.window).unwrap();
-        let mut graphics = Graphics::new(&scene, prepare_materials(&scene).unwrap(), &lighting.environment, &target.resources).unwrap();
+        let mut graphics = Graphics::new(&scene, prepare_materials(&scene).unwrap(), atlas_size, atlas_pixels, &target.resources).unwrap();
         let (center, radius) = scene.bounds();
         let camera = Camera::new(center, radius, SIZE);
         target.render(&mut graphics, &camera, 0., &lighting, 1).unwrap_err()
@@ -1084,4 +1124,28 @@ fn headless_conversion_is_self_contained_and_rejects_corruption() {
     let second = launch::load_scene(&loader, &path).unwrap();
     let second = Scene::snapshot(second.as_com_ref()).unwrap();
     assert_eq!(second.images[0].pixels, snapshot.images[0].pixels);
+}
+
+/// A poll with no callback cannot replay the preceding event. A duplicate
+/// callback must leave the original value intact, even on error paths.
+#[test]
+fn viewer_drains_exactly_one_input_per_poll() {
+    let slot = Rc::new(Cell::new(None));
+    let sink: ComArc<IInputSinkAbi> = ComArc::new(InputSink { event: slot.clone() });
+    let send = |event| sink.input(event, NcCopyFromBufferOffset::new(0, b"")).into_result();
+    let motion = UiInput::Pointer(Point { x: 3, y: 4 });
+    send(motion).unwrap();
+    assert_eq!(send(UiInput::Cancel), Err(neocogi_com_sdk::NC_E_INVALID_ARG));
+    assert_eq!(finish_poll(&slot, ComResult::Ok(PollStatus::Event)), Ok((PollStatus::Event, Some(motion))));
+    for result in [ComResult::Ok(PollStatus::Event), ComResult::Err(PLATFORM_E_INPUT_LIMIT)] {
+        assert_eq!(finish_poll(&slot, result), Ok((PollStatus::Event, None)));
+    }
+    send(UiInput::PointerLeft).unwrap();
+    assert_eq!(
+        finish_poll(&slot, ComResult::Ok(PollStatus::Close)),
+        Ok((PollStatus::Close, Some(UiInput::PointerLeft)))
+    );
+    send(motion).unwrap();
+    assert_eq!(finish_poll(&slot, ComResult::Err(PLATFORM_E_INPUT_LIMIT)), Err(PLATFORM_E_INPUT_LIMIT));
+    assert_eq!(slot.get(), None);
 }
