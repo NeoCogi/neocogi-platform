@@ -752,12 +752,6 @@ impl Writer<'_> {
             ExprKind::Binary(op, a, b) => {
                 let mut left = self.operand(a, 0, e.runtime_operand);
                 let mut right = self.operand(b, 1, e.runtime_operand);
-                if self.gl && *op == Binary::Remainder && a.ty.scalar() == Some(Scalar::Float) {
-                    // GLSL ES lacks floating remainder. Its expansion reuses both
-                    // operands, so helper/texture expressions must be captured once.
-                    left = self.snapshot(&a.ty, &left);
-                    right = self.snapshot(&b.ty, &right);
-                }
                 if !self.gl
                     && *op == Binary::Divide
                     && let Ty::Matrix(columns, _) = e.ty
@@ -790,8 +784,6 @@ impl Writer<'_> {
                             _ => unreachable!(),
                         }
                     )
-                } else if self.gl && *op == Binary::Remainder && a.ty.scalar() == Some(Scalar::Float) {
-                    format!("({left} - {right} * trunc({left} / {right}))")
                 } else {
                     format!(
                         "({left} {} {right})",

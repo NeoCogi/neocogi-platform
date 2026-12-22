@@ -283,6 +283,13 @@ pub fn cases() -> Vec<Case> {
             false,
         ),
         (
+            "unsigned_remainder",
+            "",
+            "(let a (% (uvec2 7u 8u) (uvec2 4u 3u))) (return (vec4 (select 0.0 1.0 (&& (== (% 7u 4u) 3u) (all (== a (uvec2 3u 2u)))))))",
+            [[255; 4]; 8],
+            false,
+        ),
+        (
             "signed_remainder",
             "(fn remainder ((a i32) (b i32)) (returns i32) (return (% a b)))",
             r#"(let one (i32 (. (index (. data colors) 0) x)))

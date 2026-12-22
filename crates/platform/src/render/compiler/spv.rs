@@ -968,12 +968,12 @@ impl Writer<'_> {
                 _ => Op::UDiv,
             },
             Remainder => match family {
-                Float => Op::FRem,
                 Sint => {
                     c = self.remainder_divisor(b, result, c);
                     Op::SRem
                 }
-                _ => Op::UMod,
+                Uint => Op::UMod,
+                Float | Bool => unreachable!(),
             },
             Equal => match family {
                 Float => Op::FOrdEqual,

@@ -433,6 +433,40 @@ fn ambiguous_values_reject_at_the_binding() {
     }
 }
 
+/// Check the type before optimizing helpers or looking for zero divisors.
+#[test]
+fn remainder_requires_compatible_integer_lanes() {
+    for op in [
+        "(% 1.0 0.1)",
+        "(% 16777228.0 3.0)",
+        "(% 2.0 -0.0)",
+        "(% x 0.1)",
+        "(% (vec2 x) (vec2 1.0))",
+        "(% (. u v) x)",
+        "(% (mat2 (vec2 x) (vec2 x)) x)",
+    ] {
+        let source = format!(
+            "(module (struct Data (v f32)) (uniform u Data fragment 0) (fn inactive ((x f32)) (returns f32) (if false (then (let bad {op}))) (return x)) (fragment fs () (returns vec4 (location 0)) (return (vec4 1.0))))"
+        );
+        rejected_source(&source, "remainder requires integer", Some(op));
+    }
+    for op in ["(% (uvec2 7u) 4u)", "(% 7u (uvec2 4u))", "(% 7 4u)"] {
+        rejected_source(
+            &format!("(module (fragment fs () (returns vec4 (location 0)) (let bad {op}) (return (vec4 1.0))))"),
+            "binary operand",
+            Some(op),
+        );
+    }
+    #[cfg(feature = "shader-python")]
+    for stmt in ["x %= 0.1", "y = 16777228.0 % 3.0", "y = vec2(x) % vec2(0.1)"] {
+        rejected_source(
+            &format!("@fragment\ndef fs() -> location[vec4, 0]:\n    x = 1.0\n    {stmt}\n    return vec4(x)\n"),
+            "remainder requires integer",
+            None,
+        );
+    }
+}
+
 /// Ill-defined operations fail even inside inactive helpers and untaken branches.
 #[test]
 fn invalid_arithmetic_rejects_at_the_operation() {
@@ -444,7 +478,6 @@ fn invalid_arithmetic_rejects_at_the_operation() {
         "(/ x zero)",
         "(/ (ivec2 x 1) (ivec2 0 2))",
         "(/ (vec2 2.0) (. (vec3 1.0 -0.0 2.0) zy))",
-        "(% 2.0 -0.0)",
         "(* 3e38 2.0)",
         "(+ 3e38 3e38)",
         "(/ 3e38 0.1)",

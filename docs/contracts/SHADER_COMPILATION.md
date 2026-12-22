@@ -171,7 +171,7 @@ Both frontends check numeric operations in every function before optimization,
 including inactive entries and untaken branches. Facts propagate lane by lane
 through literals, immutable locals, signs, arithmetic, bit operations, shifts,
 scalar and vector constructors, conversions and swizzles. A known zero divisor
-rejects division and unsigned or floating remainder, even with an unknown
+rejects division and unsigned remainder, even with an unknown
 dividend. Signed minimum divided by −1 and nonfinite f32 results reject.
 Integer addition, subtraction, multiplication and negation wrap to 32 bits.
 Float-to-integer conversion truncates toward zero and checks the truncated
@@ -185,6 +185,10 @@ helper expansion. This preserves evaluation order and leaves dynamic
 domain errors unspecified. For example, an invalid constant quotient in
 a helper body rejects at the division, while a parameter supplied by a
 caller remains a runtime value.
+
+Both frontends restrict `%` to matching 32-bit integer families. Only signed
+remainder broadcasts a scalar against a vector. Floating remainder is rejected
+because intermediate rounding in GLES can change the result even for constants.
 
 Signed 32-bit remainder uses a quotient truncated toward zero. A nonzero
 remainder carries the dividend's sign. A zero divisor yields zero, as does

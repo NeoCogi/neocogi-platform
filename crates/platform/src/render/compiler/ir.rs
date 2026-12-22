@@ -155,7 +155,7 @@ pub(crate) enum Binary {
     Multiply,
     /// Numeric quotient, with matrix/scalar division lowered by columns.
     Divide,
-    /// Numeric remainder using truncation. Signed lanes return zero for a zero
+    /// Integer remainder using truncation. Signed lanes return zero for a zero
     /// divisor and for the minimum signed value with divisor minus one.
     Remainder,
     /// Componentwise equality, producing the corresponding boolean shape.
@@ -1409,7 +1409,13 @@ impl<'a> Checker<'a> {
             if op == Some("@") && !matches!(a.ty, Ty::Matrix(..)) && !matches!(b.ty, Ty::Matrix(..)) {
                 return Err(node.error("@ requires a matrix operand"));
             }
-            let ty = binary_type(operator, &a.ty, &b.ty).ok_or_else(|| node.error("binary operand types do not match the operator"))?;
+            let ty = binary_type(operator, &a.ty, &b.ty).ok_or_else(|| {
+                if operator == Binary::Remainder && [a.ty.scalar(), b.ty.scalar()].contains(&Some(Scalar::Float)) {
+                    node.error("remainder requires integer operands")
+                } else {
+                    node.error("binary operand types do not match the operator")
+                }
+            })?;
             let (facts, runtime_operand) = arithmetic::binary(operator, &ty, inputs[0], inputs[1]).map_err(|m| node.error(m))?;
             return Ok((
                 Expr {
@@ -1519,6 +1525,9 @@ fn binary_type(op: Binary, a: &Ty, b: &Ty) -> Option<Ty> {
         return (a == b && matches!(a.scalar(), Some(Sint | Uint)) && !matches!(a, Ty::Matrix(..))).then(|| a.clone());
     }
     if !matches!(a.scalar(), Some(Float | Sint | Uint)) || a.scalar() != b.scalar() {
+        return None;
+    }
+    if op == Remainder && !matches!(a.scalar(), Some(Sint | Uint)) {
         return None;
     }
     if let (Ty::Matrix(ac, ar), Ty::Matrix(bc, br)) = (a, b) {

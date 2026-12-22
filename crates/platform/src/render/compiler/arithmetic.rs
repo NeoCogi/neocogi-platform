@@ -75,7 +75,7 @@ fn lane(op: Binary, a: Option<Literal>, b: Option<Literal>) -> Result<Option<Lit
     use Binary::*;
     use Literal::*;
     match (op, b) {
-        (Divide, Some(Sint(0))) | (Divide | Remainder, Some(Uint(0) | Float(0.0))) => return Err("constant zero divisor"),
+        (Divide, Some(Sint(0) | Float(0.0))) | (Divide | Remainder, Some(Uint(0))) => return Err("constant zero divisor"),
         _ => {}
     }
     let (Some(a), Some(b)) = (a, b) else { return Ok(None) };
@@ -115,7 +115,6 @@ fn lane(op: Binary, a: Option<Literal>, b: Option<Literal>) -> Result<Option<Lit
                 Subtract => x - y,
                 Multiply => x * y,
                 Divide => x / y,
-                Remainder => x % y,
                 _ => return Ok(None),
             };
             if !value.is_finite() {
@@ -139,7 +138,7 @@ pub(super) fn binary(op: Binary, ty: &Ty, a: Facts, b: Facts) -> Result<(Facts, 
         if result[i].is_none() {
             runtime = match (ty.scalar(), op) {
                 (Some(Float), Add | Subtract | Multiply) => Some(0),
-                (Some(Float), Divide | Remainder) => Some(1),
+                (Some(Float), Divide) => Some(1),
                 (Some(Sint), Divide) if b[i].is_none() || matches!(b[i], Some(Literal::Sint(-1))) => Some(1),
                 (Some(Uint), Divide | Remainder) if b[i].is_none() => Some(1),
                 _ => runtime,

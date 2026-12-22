@@ -165,6 +165,13 @@ def modify(item: Value) -> vec4:
             false,
         ),
         (
+            "python_unsigned_remainder",
+            "",
+            "    a = uvec2(u32(7), u32(8)) % uvec2(u32(4), u32(3))\n    return vec4(select(0.0, 1.0, u32(7) % u32(4) == u32(3) and all(a == uvec2(u32(3), u32(2)))))\n",
+            [[255; 4]; 8],
+            false,
+        ),
+        (
             "python_signed_remainder",
             "def remainder(a: i32, b: i32) -> i32:\n    return a % b\n",
             r#"    one = i32(data.colors[0].x)

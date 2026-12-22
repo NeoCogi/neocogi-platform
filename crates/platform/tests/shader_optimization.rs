@@ -57,8 +57,8 @@ fn wgsl_shift_helpers_follow_the_entry_and_quota() {
 
 /// Every emitted remainder lowering is charged to its selected artifact's byte limit.
 #[test]
-fn signed_remainder_charges_the_selected_artifact_quota() {
-    for case in optimization::cases().into_iter().filter(|case| case.name.ends_with("signed_remainder")) {
+fn integer_remainder_charges_the_selected_artifact_quota() {
+    for case in optimization::cases().into_iter().filter(|case| case.name.ends_with("_remainder")) {
         for target in targets() {
             let stage = GpuShaderStage::Fragment;
             let shader = compile(target, stage, &case.source, "fs");
