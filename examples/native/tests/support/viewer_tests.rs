@@ -84,41 +84,47 @@ fn large_finite_camera_frame_retains_native_triangle_coverage() {
     assert_eq!(coverage[0], coverage[1]);
 }
 
-/// A fixed-time emissive triangle must reach the depth-tested framebuffer even at a narrow fit.
+/// Unreferenced vertices cannot shrink the fitted silhouette at startup or after a suspended reset.
 #[cfg(all(feature = "test-support", feature = "glow"))]
 #[test]
 #[ignore = "requires a native SDL GL driver, SDL_VIDEODRIVER=offscreen is sufficient"]
-fn narrow_camera_reset_keeps_the_mesh_visible() {
+fn indexed_camera_reset_keeps_the_mesh_visible() {
     let _native = NATIVE_SESSION.lock().unwrap();
     let _runtime = neocogi_com_host::initialize_runtime();
     let lighting = camera_lighting(Background::Hidden);
-    let native = neocogi_platform_examples::sdk::platform::testing::window("narrow glTF camera", Size { width: 8, height: 1024 }).unwrap();
-    let target = Target::new(native.window).unwrap();
-    let size = target.window.size().into_result().unwrap();
-    // A window manager can widen the request enough to hide the old 250-radius far-plane failure.
-    assert!(size.width > 0 && size.height / size.width >= 100, "expected a narrow drawable, got {size:?}");
-    let scene = camera_triangle(1.);
-    let (center, radius) = scene.bounds();
-    let mut graphics = Graphics::new(&scene, prepare_materials(&scene).unwrap(), &lighting.environment, &target.resources).unwrap();
-    let mut camera = Camera::new(center, radius, size);
-    let mut draw = |camera: &Camera, invocation| {
-        target.render(&mut graphics, camera, 0., &lighting, invocation).unwrap();
-        let pixels = native.probe.pixels().unwrap();
-        assert_eq!(pixels.len(), (size.width * size.height * 4) as usize);
-        let offset = ((size.height / 2 * size.width + size.width / 2) * 4) as usize;
-        let center = &pixels[offset..offset + 4];
-        assert!(
-            center[0] > 180 && center[1] < 80 && center[2] < 80,
-            "expected emissive mesh at {size:?}, found {center:?}"
-        );
-        assert_ne!(center, &pixels[..4]);
-        pixels
-    };
-    let initial = draw(&camera, 1);
-    camera.resize(Size { width: 0, height: size.height });
-    camera.reset();
-    camera.resize(size);
-    assert!(draw(&camera, 2) == initial, "a suspended reset must restore the fitted silhouette");
+    for requested in [Size { width: 960, height: 720 }, Size { width: 8, height: 1024 }] {
+        let native = neocogi_platform_examples::sdk::platform::testing::window("indexed glTF camera", requested).unwrap();
+        let target = Target::new(native.window).unwrap();
+        let size = target.window.size().into_result().unwrap();
+        // A window manager can widen the request enough to hide the old 250-radius far-plane failure.
+        if requested.width == 8 {
+            assert!(size.width > 0 && size.height / size.width >= 100, "expected a narrow drawable, got {size:?}");
+        } else {
+            assert_eq!(size, requested);
+        }
+        let scene = triangle_scene(Some([1., 0., 0.]), None, |_, doc, bytes| crate::triangle_asset::append_outlier(doc, bytes));
+        let (center, radius) = scene.bounds();
+        let mut graphics = Graphics::new(&scene, prepare_materials(&scene).unwrap(), &lighting.environment, &target.resources).unwrap();
+        let mut camera = Camera::new(center, radius, size);
+        let mut draw = |camera: &Camera, invocation| {
+            target.render(&mut graphics, camera, 0., &lighting, invocation).unwrap();
+            let pixels = native.probe.pixels().unwrap();
+            assert_eq!(pixels.len(), (size.width * size.height * 4) as usize);
+            let offset = ((size.height / 2 * size.width + size.width / 2) * 4) as usize;
+            let center = &pixels[offset..offset + 4];
+            assert!(
+                center[0] > 180 && center[1] < 80 && center[2] < 80,
+                "expected emissive mesh at {size:?}, found {center:?}"
+            );
+            assert_ne!(center, &pixels[..4]);
+            pixels
+        };
+        let initial = draw(&camera, 1);
+        camera.resize(Size { width: 0, height: size.height });
+        camera.reset();
+        camera.resize(size);
+        assert!(draw(&camera, 2) == initial, "a suspended reset must restore the fitted silhouette");
+    }
 }
 
 /// Records any attempted frame-side effect through the generated COM calls.

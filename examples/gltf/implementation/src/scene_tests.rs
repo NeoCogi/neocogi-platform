@@ -57,7 +57,8 @@ fn fixture(change: impl FnOnce(&mut Value, &mut Vec<u8>)) -> Result<Scene> {
 /// Checks parent ordering, weight normalization, absent inverse binds and skin-space ownership.
 #[test]
 fn samples_hierarchy_and_skin_without_double_mesh_transform() {
-    let scene = fixture(|_, _| {}).unwrap();
+    let mut scene = fixture(|_, _| {}).unwrap();
+    scene.primitives[0].indices.extend([2, 1, 0]);
     assert_eq!(scene.primitives.len(), 1);
     assert_eq!(scene.primitives[0].vertices[0].weights, [1., 0., 0., 0.]);
     let pose = scene.rig.pose(1.0);
@@ -66,7 +67,7 @@ fn samples_hierarchy_and_skin_without_double_mesh_transform() {
     assert_eq!(palette[0].col[3].y, 3.0);
     assert_eq!(scene.rig.pose(3.0)[1].col[3].x, 2.0);
     assert_eq!(scene.rig.pose(2.0)[1].col[3].x, 0.0);
-    let (center, radius) = scene.bounds();
+    let (center, radius) = ValidatedScene::new(scene).unwrap().bounds();
     assert_eq!(center, [0.5, 3.5, 0.0]);
     assert!((radius - 0.5_f32.sqrt()).abs() < 1e-6);
 }
@@ -224,11 +225,11 @@ fn large_scene_bounds_use_a_representable_radius() {
     for vertex in &mut scene.primitives[0].vertices {
         vertex.position = [1e30 + vertex.position[0] * 1e25, -1e30 + vertex.position[1] * 1e25, 0.];
     }
-    let (center, radius) = scene.bounds();
+    let positions: Vec<_> = scene.primitives[0].vertices.iter().map(|v| v.position).collect();
+    let (center, radius) = ValidatedScene::new(scene).unwrap().bounds();
     assert!(center.iter().all(|v| v.is_finite()) && radius.is_finite() && radius > 1e24);
-    for vertex in &scene.primitives[0].vertices {
-        let distance = vertex
-            .position
+    for position in positions {
+        let distance = position
             .into_iter()
             .zip(center)
             .map(|(v, c)| (f64::from(v) - f64::from(c)).powi(2))
@@ -247,11 +248,11 @@ fn adjacent_large_coordinates_remain_inside_the_camera_sphere() {
     for (vertex, [x, y]) in scene.primitives[0].vertices.iter_mut().zip([[low, low], [high, low], [low, high]]) {
         vertex.position = [x, y, 0.];
     }
-    let (center, radius) = scene.bounds();
+    let positions: Vec<_> = scene.primitives[0].vertices.iter().map(|v| v.position).collect();
+    let (center, radius) = ValidatedScene::new(scene).unwrap().bounds();
     assert!(radius.is_finite() && radius >= (high - low) * 1.4);
-    for vertex in &scene.primitives[0].vertices {
-        let distance = vertex
-            .position
+    for position in positions {
+        let distance = position
             .into_iter()
             .zip(center)
             .map(|(v, c)| (f64::from(v) - f64::from(c)).powi(2))
@@ -355,7 +356,11 @@ fn invalid_scene_relationships_reject_before_sampling() {
     reject(|s| s.primitives[0].binding.skin = Some(usize::MAX));
     reject(|s| s.primitives[0].binding.node = usize::MAX);
     reject(|s| s.primitives[0].indices[0] = u32::MAX);
-    reject(|s| s.primitives[0].vertices[0].weights = [0.; 4]);
+    // Even a vertex excluded from the draw must pass numeric validation.
+    reject(|s| {
+        s.primitives[0].indices[0] = 1;
+        s.primitives[0].vertices[0].weights = [0.; 4];
+    });
     reject(|s| s.primitives[0].vertices[0].joints[0] = u32::MAX);
     reject(|s| s.primitives[0].material = usize::MAX);
     reject(|s| s.materials[0].images[0] = ImageSlot::Image(0));

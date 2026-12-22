@@ -192,8 +192,8 @@ struct LoadedScene {
 /// Move validated buffers into their final owners. Drop all intermediate
 /// owners if any object fails construction before the scene is published.
 pub fn publish(scene: ValidatedScene) -> Result<ComArc<ISceneAbi>, NcStatus> {
-    let scene = scene.into_inner();
     let (center, radius) = scene.bounds();
+    let scene = scene.into_inner();
     let info = SceneInfo {
         meshes: count(scene.primitives.len())?,
         materials: count(scene.materials.len())?,

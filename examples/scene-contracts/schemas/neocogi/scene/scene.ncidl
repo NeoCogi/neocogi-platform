@@ -68,7 +68,7 @@ struct SceneInfo {
     materials: u32,
     /// Number of image objects shared across all materials.
     images: u32,
-    /// World-space center of the initial bounding sphere.
+    /// World-space center of the sphere enclosing indexed vertices at time zero.
     center: [f32; 3],
     /// Initial sphere radius, possibly infinite for an unrepresentable camera fit.
     radius: f32,

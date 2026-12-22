@@ -105,6 +105,26 @@ pub struct Channel {
     pub step: bool,
 }
 
+impl Channel {
+    /// Validate decoded keys independently of their file representation. Return
+    /// the last key time for clip duration calculation or consistency checking.
+    pub fn validate_keys(&self) -> Result<f32, &'static str> {
+        let times = &self.times;
+        let last = times.last().copied().ok_or("empty animation input")?;
+        if times.iter().any(|&t| !t.is_finite() || t < 0.) || times.windows(2).any(|pair| pair[0] >= pair[1]) {
+            return Err("animation times must be finite, nonnegative and strictly increasing");
+        }
+        let valid = match &self.values {
+            Values::Translation(v) | Values::Scale(v) => v.len() == times.len() && v.iter().flatten().all(|x| x.is_finite()),
+            Values::Rotation(v) => v.len() == times.len() && v.iter().copied().all(valid_rotation),
+        };
+        if !valid {
+            return Err("invalid animation keys");
+        }
+        Ok(last)
+    }
+}
+
 /// Complete owned sample scene; mutable pose is produced separately for each frame.
 pub struct Scene {
     /// Primitive instances in the selected default (or first) scene.
@@ -222,15 +242,18 @@ impl Rig {
     }
 }
 
-impl Scene {
-    /// Computes initial animated world-space bounds, including weighted bind matrices.
+impl ValidatedScene {
+    /// Fit only the indexed draw at time zero. Scene validation has checked all
+    /// references, including those in the unused portion of each vertex buffer.
     pub fn bounds(&self) -> ([f32; 3], f32) {
-        let pose = self.rig.pose(0.0);
+        let scene = &self.0;
+        let pose = scene.rig.pose(0.0);
         let mut min = Vec3f::from_array([f32::INFINITY; 3]);
         let mut max = Vec3f::from_array([f32::NEG_INFINITY; 3]);
-        for primitive in &self.primitives {
-            let palette = self.rig.palette(primitive.binding, &pose);
-            for vertex in &primitive.vertices {
+        for primitive in &scene.primitives {
+            let palette = scene.rig.palette(primitive.binding, &pose);
+            for &index in &primitive.indices {
+                let vertex = &primitive.vertices[index as usize];
                 let mut position = Vec4f::new(0.0, 0.0, 0.0, 0.0);
                 for i in 0..4 {
                     position = position
@@ -291,22 +314,10 @@ impl Scene {
         }
         let mut duration = 0_f32;
         for channel in &rig.channels {
-            let times = &channel.times;
-            if !matches!(rig.nodes.get(channel.node), Some(Node { matrix: None, .. }))
-                || times.is_empty()
-                || times.iter().any(|&t| !t.is_finite() || t < 0.)
-                || times.windows(2).any(|pair| pair[0] >= pair[1])
-            {
-                return Err("invalid animation target or time");
+            if !matches!(rig.nodes.get(channel.node), Some(Node { matrix: None, .. })) {
+                return Err("invalid animation target");
             }
-            let valid = match &channel.values {
-                Values::Translation(v) | Values::Scale(v) => v.len() == times.len() && v.iter().flatten().all(|x| x.is_finite()),
-                Values::Rotation(v) => v.len() == times.len() && v.iter().copied().all(valid_rotation),
-            };
-            if !valid {
-                return Err("invalid animation keys");
-            }
-            duration = duration.max(times[times.len() - 1]);
+            duration = duration.max(channel.validate_keys()?);
         }
         if duration != rig.duration {
             return Err("inconsistent animation duration");

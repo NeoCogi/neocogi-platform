@@ -216,27 +216,33 @@ fn import(document: gltf::Document, buffers: Vec<gltf::buffer::Data>, images: Ve
                 gltf::animation::Interpolation::Step => true,
                 gltf::animation::Interpolation::CubicSpline => return Err("CUBICSPLINE animation is unsupported".into()),
             };
+            use gltf::animation::{Property, util::ReadOutputs};
+            let output = match channel.target().property() {
+                Property::Translation => Field::Translation,
+                Property::Rotation => Field::Rotation,
+                Property::Scale => Field::Scale,
+                Property::MorphTargetWeights => return Err("morph animation is unsupported".into()),
+            };
+            // The glTF reader assumes legal encodings, including dispatch on rotation
+            // component type. Equal byte widths alone do not distinguish integers from floats.
+            let sampler = channel.sampler();
+            let count = sampler.input().count();
+            Field::Time.check(&sampler.input(), count, &buffers)?;
+            output.check(&sampler.output(), count, &buffers)?;
             let reader = channel.reader(data);
             let times: Vec<_> = reader.read_inputs().ok_or("animation lacks input keys")?.collect();
-            if times.is_empty() || times.iter().any(|t| !t.is_finite() || *t < 0.0) || times.windows(2).any(|v| v[0] >= v[1]) {
-                return Err("animation times must be finite and strictly increasing".into());
+            if times.len() != count {
+                return Err("decoded animation input count differs from declaration".into());
             }
-            use gltf::animation::util::ReadOutputs;
             let values = match reader.read_outputs().ok_or("animation lacks output keys")? {
                 ReadOutputs::Translations(v) => Values::Translation(v.collect()),
                 ReadOutputs::Rotations(v) => Values::Rotation(v.into_f32().collect()),
                 ReadOutputs::Scales(v) => Values::Scale(v.collect()),
                 ReadOutputs::MorphTargetWeights(_) => return Err("morph animation is unsupported".into()),
             };
-            let valid = match &values {
-                Values::Translation(v) | Values::Scale(v) => v.len() == times.len() && v.iter().flatten().all(|v| v.is_finite()),
-                Values::Rotation(v) => v.len() == times.len() && v.iter().all(|q| rotation(*q).checked_length().is_ok_and(|length| length > 1e-6)),
-            };
-            if !valid {
-                return Err("invalid animation output keys".into());
-            }
-            duration = duration.max(*times.last().unwrap());
-            channels.push(Channel { node, times, values, step });
+            let decoded = Channel { node, times, values, step };
+            duration = duration.max(decoded.validate_keys()?);
+            channels.push(decoded);
         }
     }
     Ok(Scene {

@@ -1,4 +1,4 @@
-//! Validate the subset used by skin and geometry readers before constructing their iterators.
+//! Validate the subset used by animation, skin and geometry readers before constructing their iterators.
 use gltf::{
     Accessor,
     accessor::{DataType, Dimensions},
@@ -22,6 +22,14 @@ pub(super) enum Field {
     InverseBind,
     /// Unsigned scalar mesh indices.
     Indices,
+    /// Seconds in the first animation clip.
+    Time,
+    /// Three-component floating point translation keys.
+    Translation,
+    /// Three-component floating point scale keys.
+    Scale,
+    /// XYZW quaternions, optionally encoded as normalized integers.
+    Rotation,
 }
 
 impl Field {
@@ -34,13 +42,29 @@ impl Field {
         buffers: &[Data],
         reader: impl FnOnce() -> Option<I>,
     ) -> Result<Vec<I::Item>, String> {
-        use DataType::{F32, U8, U16, U32};
+        let name = self.check(&accessor, count, buffers)?;
+        let error = |reason: &str| format!("{name} accessor {}: {reason}", accessor.index());
+        let values: Vec<_> = reader().ok_or_else(|| error("unreadable data"))?.collect();
+        if values.len() != count {
+            return Err(error("decoded element count differs from declaration"));
+        }
+        Ok(values)
+    }
+
+    /// Check the declared meaning and every byte span without invoking a typed reader.
+    /// Animation samplers require both declarations to pass before decoding either side.
+    pub(super) fn check(self, accessor: &Accessor<'_>, count: usize, buffers: &[Data]) -> Result<&'static str, String> {
+        use DataType::{F32, I8, I16, U8, U16, U32};
         use Dimensions::{Mat4, Scalar, Vec2, Vec3, Vec4};
         let component = accessor.data_type();
         let float = component == F32 && !accessor.normalized();
         let unsigned = matches!(component, U8 | U16);
         let fraction = float || (unsigned && accessor.normalized());
         let (name, shape, supported) = match self {
+            Self::Time => ("animation input", Scalar, float),
+            Self::Translation => ("translation", Vec3, float),
+            Self::Scale => ("scale", Vec3, float),
+            Self::Rotation => ("rotation", Vec4, float || (accessor.normalized() && matches!(component, I8 | U8 | I16 | U16))),
             Self::Position => ("POSITION", Vec3, float),
             Self::Normal => ("NORMAL", Vec3, float),
             Self::Uv => ("TEXCOORD_0", Vec2, fraction),
@@ -56,12 +80,8 @@ impl Field {
         if count == 0 || count != accessor.count() || u32::try_from(count).is_err() {
             return Err(error("invalid or mismatched element count"));
         }
-        storage(&accessor, buffers).map_err(error)?;
-        let values: Vec<_> = reader().ok_or_else(|| error("unreadable data"))?.collect();
-        if values.len() != count {
-            return Err(error("decoded element count differs from declaration"));
-        }
-        Ok(values)
+        storage(accessor, buffers).map_err(error)?;
+        Ok(name)
     }
 }
 

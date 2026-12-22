@@ -38,3 +38,17 @@ pub(crate) fn write_triangle(
     std::fs::write(&path, serde_json::to_vec(&document).unwrap()).unwrap();
     path
 }
+
+/// Keep the original triangle and index view while extending both attribute arrays.
+pub(crate) fn append_outlier(doc: &mut serde_json::Value, bytes: &mut Vec<u8>) {
+    use serde_json::json;
+    for (slot, extra) in [(0, [1e6, 0., 0.]), (1, [0., 0., 1.])] {
+        bytes.resize(bytes.len().next_multiple_of(4), 0);
+        doc["bufferViews"][slot]["byteOffset"] = json!(bytes.len());
+        doc["bufferViews"][slot]["byteLength"] = json!(48);
+        doc["accessors"][slot]["count"] = json!(4);
+        bytes.extend_from_within(slot * 36..slot * 36 + 36);
+        bytes.extend(extra.into_iter().flat_map(f32::to_le_bytes));
+    }
+    doc["accessors"][0]["max"] = json!([1000000, 1, 0]);
+}

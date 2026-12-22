@@ -271,3 +271,180 @@ fn preserves_defaults_interleaving_and_sparse_attributes() {
         );
     }
 }
+
+/// Two keys at zero and two seconds. Integer keys have the same width as f32.
+fn animation(doc: &mut Value, bytes: &mut Vec<u8>, property: &str, component: u32) {
+    let times = view(doc, bytes, &[0., 2.].into_iter().flat_map(f32::to_le_bytes).collect::<Vec<_>>());
+    let rotation = property == "rotation";
+    let keys = if rotation { vec![0, 0, 0, 1, 0, 0, 1, 0] } else { vec![0, 0, 0, 2, 0, 0] };
+    let data: Vec<_> = keys
+        .into_iter()
+        .flat_map(|key: u32| if component == 5126 { (key as f32).to_le_bytes() } else { key.to_le_bytes() })
+        .collect();
+    let values = view(doc, bytes, &data);
+    let input = accessor(doc, json!({"bufferView":times,"count":2,"type":"SCALAR","componentType":5126}));
+    let output = accessor(
+        doc,
+        json!({"bufferView":values,"count":2,"type":if rotation {"VEC4"} else {"VEC3"},"componentType":component}),
+    );
+    doc["animations"] = json!([{"channels":[{"sampler":0,"target":{"node":0,"path":property}}],"samplers":[{"input":input,"output":output}]}]);
+}
+
+/// Exercise both host processes before calling the importer in this process.
+#[test]
+fn unsupported_animation_encodings_are_owned_errors() {
+    use neocogi_scene_contracts::abi::ISceneConverterAbi;
+    use neocogi_com_sdk::INcStringAbi;
+    for property in ["translation", "rotation", "scale"] {
+        let temp = tempfile::tempdir().unwrap();
+        let path = write_triangle(temp.path(), None, None, |_, doc, bytes| animation(doc, bytes, property, 5125));
+        let destination = path.with_extension("ncb");
+        let expected = format!("{property} accessor 4");
+        let convert = || Command::new(env!("CARGO_BIN_EXE_gltf_to_ncb")).arg(&path).output().unwrap();
+        let result = convert();
+        assert_eq!(result.status.code(), Some(1), "{result:?}");
+        assert!(String::from_utf8_lossy(&result.stderr).contains(&expected));
+        assert!(!destination.exists());
+        std::fs::write(&destination, b"keep").unwrap();
+        assert_eq!(convert().status.code(), Some(1));
+        assert_eq!(std::fs::read(&destination).unwrap(), b"keep");
+        // A dynamic viewer requires a separately installed Platform even for file errors.
+        if cfg!(feature = "static") || std::env::var_os("NEOCOGI_TEST_BACKEND").is_some() {
+            let result = Command::new(env!("CARGO_BIN_EXE_gltf_brainstem"))
+                .arg("--asset")
+                .arg(&path)
+                .args(["--frames", "1"])
+                .output()
+                .unwrap();
+            assert_eq!(result.status.code(), Some(1), "{result:?}");
+            assert!(String::from_utf8_lossy(&result.stderr).contains(&expected), "{result:?}");
+        }
+        let loader = assembly::staged().files(Files::Convert).unwrap();
+        let source = || NcCopyFromBufferOffset::new(0, path.to_str().unwrap().as_bytes());
+        let load = loader.load(source()).into_result().unwrap();
+        let converter = loader.query::<ISceneConverterAbi>().unwrap();
+        let error: Option<ComArc<INcStringAbi>> = converter
+            .convert(source(), NcCopyFromBufferOffset::new(0, destination.to_str().unwrap().as_bytes()))
+            .into_result()
+            .unwrap()
+            .into();
+        drop(converter);
+        drop(loader);
+        let scene: Option<ComArc<ISceneAbi>> = load.scene().into_result().unwrap().into();
+        assert!(scene.is_none());
+        let reason = load.diagnostic().into_result().unwrap().to_string().unwrap();
+        assert!(reason.contains(&expected));
+        assert_eq!(reason, error.unwrap().to_string().unwrap());
+        assert_eq!(std::fs::read(destination).unwrap(), b"keep");
+    }
+}
+
+/// A far unused vertex remains in the inventory but does not affect the published camera.
+#[test]
+fn fitted_bounds_follow_indices_and_animation_survives_conversion() {
+    for referenced in [false, true] {
+        accepted(
+            |doc, bytes| {
+                crate::triangle_asset::append_outlier(doc, bytes);
+                if referenced {
+                    bytes[76..78].copy_from_slice(&3_u16.to_le_bytes());
+                }
+                animation(doc, bytes, "translation", 5126);
+            },
+            |scene| {
+                let info = scene.info().into_result().unwrap();
+                assert_eq!(scene.mesh(0).into_result().unwrap().info().into_result().unwrap().vertices, 4);
+                if referenced {
+                    assert!(info.radius >= 500000.);
+                } else {
+                    assert_eq!(info.center, [0.; 3]);
+                    assert!((info.radius - std::f32::consts::SQRT_2).abs() < 1e-6);
+                }
+                let mut pose = scene.animation().into_result().unwrap().create_pose().into_result().unwrap();
+                pose.sample(1.).into_result().unwrap();
+                let mut palette = NcOutputBuffer::new();
+                pose.palette(0, palette.output(0, 1)).into_result().unwrap();
+                assert_eq!(palette.as_slice()[0].columns[3], [1., 0., 0., 1.]);
+            },
+        );
+    }
+}
+
+/// Scalar time, target shape, normalization, counts and storage are independent requirements.
+#[test]
+fn animation_declarations_precede_both_readers() {
+    for (index, field, value) in [
+        (3, "type", json!("VEC2")),
+        (3, "normalized", json!(true)),
+        (3, "count", json!(0)),
+        (3, "componentType", json!(5125)),
+        (4, "count", json!(1)),
+        (4, "type", json!("VEC4")),
+        (4, "normalized", json!(true)),
+        (4, "byteOffset", json!(4)),
+    ] {
+        rejected(if index == 3 { "animation input accessor" } else { "translation accessor" }, |doc, bytes| {
+            animation(doc, bytes, "translation", 5126);
+            doc["accessors"][index][field] = value;
+        });
+    }
+    for (component, width) in [(5120, 1), (5121, 1), (5122, 2), (5123, 2)] {
+        let change = |doc: &mut Value, bytes: &mut Vec<u8>| {
+            animation(doc, bytes, "rotation", component);
+            let mut data = vec![0; 8 * width];
+            for end in [4 * width, 8 * width] {
+                data[end - 1] = 127;
+            }
+            let storage = view(doc, bytes, &data);
+            doc["accessors"][4]["bufferView"] = json!(storage);
+        };
+        rejected("rotation accessor", change);
+        accepted(
+            |doc, bytes| {
+                change(doc, bytes);
+                doc["accessors"][4]["normalized"] = json!(true);
+            },
+            |scene| assert_eq!(scene.animation().into_result().unwrap().duration().into_result().unwrap(), 2.),
+        );
+    }
+}
+
+/// A sparse output can use an implicit zero base. A repeated index cannot silently lose a key.
+#[test]
+fn sparse_animation_keys_are_checked_and_sampled() {
+    let sparse = |doc: &mut Value, bytes: &mut Vec<u8>, indices: &[u8]| {
+        animation(doc, bytes, "translation", 5126);
+        let data = view(doc, bytes, &[2., 0., 0., 4., 0., 0.].into_iter().flat_map(f32::to_le_bytes).collect::<Vec<_>>());
+        let storage = view(doc, bytes, indices);
+        doc["accessors"][4].as_object_mut().unwrap().remove("bufferView");
+        doc["accessors"][4]["sparse"] = json!({"count":indices.len(),"indices":{"bufferView":storage,"componentType":5121},"values":{"bufferView":data}});
+    };
+    rejected("sparse indices", |doc, bytes| sparse(doc, bytes, &[1, 1]));
+    accepted(
+        |doc, bytes| sparse(doc, bytes, &[1]),
+        |scene| {
+            let mut pose = scene.animation().into_result().unwrap().create_pose().into_result().unwrap();
+            pose.sample(1.).into_result().unwrap();
+            let mut palette = NcOutputBuffer::new();
+            pose.palette(0, palette.output(0, 1)).into_result().unwrap();
+            assert_eq!(palette.as_slice()[0].columns[3], [1., 0., 0., 1.]);
+        },
+    );
+}
+
+/// Halfway from identity to a half turn about Z, the X axis points along Y.
+#[test]
+fn float_rotation_preserves_the_interpolated_pose() {
+    accepted(
+        |doc, bytes| animation(doc, bytes, "rotation", 5126),
+        |scene| {
+            let mut pose = scene.animation().into_result().unwrap().create_pose().into_result().unwrap();
+            pose.sample(1.).into_result().unwrap();
+            let mut palette = NcOutputBuffer::new();
+            pose.palette(0, palette.output(0, 1)).into_result().unwrap();
+            for (value, want) in palette.as_slice()[0].columns[0].into_iter().zip([0., 1., 0., 0.]) {
+                assert!((value - want).abs() < 1e-6);
+            }
+        },
+    );
+}

@@ -165,7 +165,16 @@ The default scene, or the first scene if none is selected, supplies indexed
 triangle primitives with positions and normals. An absent `TEXCOORD_0` gives
 zero UVs. Absent inverse bind matrices give one identity per joint. A declared
 accessor must have a supported type, the expected count and readable storage.
-Interleaved and sparse data are supported.
+Interleaved and sparse data are supported. The initial camera and reset fit the
+indexed vertices at time zero after skinning. Unreferenced vertices are still
+validated and preserved in both file formats.
+
+The importer checks both animation accessors before reading either one. Each
+LINEAR or STEP sampler needs a positive, matching key count. Use unnormalized
+FLOAT scalars for time and FLOAT VEC3 for translation and scale. Rotation
+accepts FLOAT VEC4 or normalized signed or unsigned byte or short VEC4.
+Reconvert older archives from corrected originals if a sampler declared an
+unsupported encoding. NCB stores decoded values and cannot recover its type.
 
 Each skin has 1–64 joints. A skinned primitive must supply one four-component
 pair of `JOINTS_0` and `WEIGHTS_0`. Rigid primitives may omit both. Joint indices
