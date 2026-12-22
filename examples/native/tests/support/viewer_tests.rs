@@ -255,8 +255,8 @@ fn unrepresentable_camera_frame_returns_owned_error_before_frame_entry() {
         target.renderer = probe.query().unwrap();
         for uniform in [&mut graphics.camera, &mut graphics.sky, &mut graphics.lighting]
             .into_iter()
-            .chain(&mut graphics.skins)
-            .chain(&mut graphics.parameters)
+            .chain(graphics.meshes.iter_mut().map(|mesh| &mut mesh.skin))
+            .chain(graphics.materials.iter_mut().map(|material| &mut material.parameters))
         {
             let buffer = ComBox::new(UploadEntryProbe {
                 entries: entries.clone(),
@@ -1215,9 +1215,14 @@ fn small_models_keep_the_same_pixel_coverage_after_reset_and_zoom() {
                     let pixels = native.probe.pixels().unwrap();
                     let coverage = pixels.as_chunks::<4>().0.iter().filter(|pixel| pixel[0] > 180 && pixel[1] < 80).count();
                     assert!(coverage > 0, "{scale:e} {source:?} {size:?} {state}");
-                    if state == 0 { startup = Some(coverage); }
+                    if state == 0 {
+                        startup = Some(coverage);
+                    }
                     if state == 1 {
-                        assert!((coverage as isize - startup.unwrap() as isize).abs() <= 4, "reset must restore startup coverage");
+                        assert!(
+                            (coverage as isize - startup.unwrap() as isize).abs() <= 4,
+                            "reset must restore startup coverage"
+                        );
                     }
                     if state == 2 {
                         assert!(coverage > baseline[0].unwrap(), "maximum zoom should enlarge the mesh");

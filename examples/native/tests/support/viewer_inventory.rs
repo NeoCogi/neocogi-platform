@@ -231,6 +231,86 @@ fn dense_slots_preserve_shared_images_and_original_pose_order() {
     }
 }
 
+/// Real driver buffers capture three selected material records and four mesh palettes.
+#[cfg(all(feature = "test-support", feature = "glow"))]
+#[test]
+#[ignore = "requires native SDL GLES"]
+fn shared_material_records_once_per_frame_with_real_buffers() {
+    let _native = NATIVE_SESSION.lock().unwrap();
+    let _runtime = neocogi_com_host::initialize_runtime();
+    let dir = tempfile::tempdir().unwrap();
+    let sources = compare_conversion(&shared_scene(dir.path()));
+    let (lighting, atlas_size, atlas_pixels) = camera_lighting(Background::Hidden);
+    let native = neocogi_platform_examples::sdk::platform::testing::window("material capture", Size { width: 96, height: 64 }).unwrap();
+    let target = Target::new(native.window).unwrap();
+    let size = target.window.size().into_result().unwrap();
+    let mut reference: Option<[Vec<u8>; 2]> = None;
+    for source in sources {
+        let mut scene = Scene::snapshot(source.as_com_ref()).unwrap();
+        assert_eq!(scene.primitives.iter().map(|mesh| mesh.material).collect::<Vec<_>>(), [0, 0, 1, 2]);
+        for (material, color) in scene.materials.iter_mut().zip([[1., 0., 0.], [0., 1., 0.], [0., 0., 1.]]) {
+            material.emissive = color;
+            material.images[3] = scene::ImageSlot::Empty;
+        }
+        let (center, radius) = scene.bounds();
+        let mut camera = Camera::new(center, radius, size);
+        let mut graphics = Graphics::new(&scene, prepare_materials(&scene).unwrap(), atlas_size, atlas_pixels.clone(), &target.resources).unwrap();
+        assert_eq!((graphics.materials.len(), graphics.meshes.len()), (3, 4));
+        let pixels = std::array::from_fn(|frame| {
+            if frame == 1 {
+                camera.input(UiInput::Scroll(Point { x: 0, y: -160 }));
+            }
+            graphics.upload_counts = UploadCounts::default();
+            target.render(&mut graphics, &camera, frame as f32, &lighting, frame as u64 + 1).unwrap();
+            assert_eq!(graphics.upload_counts, UploadCounts { materials: 3, skins: 4 });
+            native.probe.pixels().unwrap()
+        });
+        assert_ne!(pixels[0], pixels[1], "camera movement must change covered pixels");
+        for channel in 0..3 {
+            let dominant = pixels[0]
+                .as_chunks::<4>()
+                .0
+                .iter()
+                .filter(|pixel| pixel[channel] > 100 && (0..3).all(|other| other == channel || pixel[channel] > pixel[other].saturating_mul(2)))
+                .count();
+            assert!(dominant > 0, "selected material channel {channel} was absent");
+        }
+        if let Some(expected) = &reference {
+            assert_eq!(&pixels, expected, "glTF and NCB changed material capture");
+        } else {
+            reference = Some(pixels);
+        }
+    }
+}
+
+/// A failed second parameter upload never begins mesh capture or loses the first failure.
+#[cfg(all(feature = "test-support", feature = "glow"))]
+#[test]
+#[ignore = "requires native SDL GLES"]
+fn failed_material_upload_stops_before_any_palette_capture() {
+    let _native = NATIVE_SESSION.lock().unwrap();
+    let _runtime = neocogi_com_host::initialize_runtime();
+    let dir = tempfile::tempdir().unwrap();
+    let scene = Scene::load(&shared_scene(dir.path())).unwrap();
+    let (lighting, atlas_size, atlas_pixels) = camera_lighting(Background::Hidden);
+    let native = neocogi_platform_examples::sdk::platform::testing::window("material upload failure", Size { width: 64, height: 64 }).unwrap();
+    let target = Target::new(native.window).unwrap();
+    let size = target.window.size().into_result().unwrap();
+    let mut graphics = Graphics::new(&scene, prepare_materials(&scene).unwrap(), atlas_size, atlas_pixels, &target.resources).unwrap();
+    let calls = Rc::new(RefCell::new(Vec::new()));
+    let failed = &mut graphics.materials[1].parameters;
+    *failed = TypedGpuBuffer::wrap(ComBox::new(UploadEntryProbe {
+        info: failed.info(),
+        entries: calls.clone(),
+    }))
+    .unwrap();
+    let (center, radius) = scene.bounds();
+    let failure = target.render(&mut graphics, &Camera::new(center, radius, size), 0., &lighting, 1).unwrap_err();
+    assert_eq!(failure.status, NC_E_INVALID_ARG);
+    assert_eq!(&*calls.borrow(), &["uniform upload"]);
+    assert_eq!(graphics.upload_counts, UploadCounts { materials: 1, skins: 0 });
+}
+
 /// A selected invalid reference or incomplete pixel read never produces a partial scene.
 #[test]
 fn malformed_selected_dependencies_fail_before_publication() {
@@ -263,7 +343,8 @@ fn malformed_selected_dependencies_fail_before_publication() {
     }
 }
 
-/// A one-texture group admits the first layout and rejects the second. The same
+/// A one-material group admits its atlas and parameter stream, then rejects the
+/// next atlas. The same
 /// factory must then admit a fresh upload and report zero retained bytes after drop.
 #[cfg(feature = "test-support")]
 #[test]
@@ -285,7 +366,7 @@ fn late_atlas_upload_failure_refunds_every_completed_owner() {
         .unwrap();
     let domain = groups
         .create_group(
-            RenderGroupLimits { resources: 1, ..Default::default() },
+            RenderGroupLimits { resources: 2, ..Default::default() },
             surface.as_com_ref(),
             RenderGroupPermissions::default(),
         )

@@ -40,6 +40,12 @@ After Platform acquisition the example host loads the executable-relative
 viewer and importer. It checks their identities and acquires typed roots.
 The viewer prepares a session from a borrowed scene. The host releases both
 the scene and the viewer root before running the session with its Platform.
+The session keeps the first attempt's bounded diagnostic after an argument or
+presentation failure. A repeat run is rejected without changing that result.
+During presentation, each mesh owns its sampled palette stream and each
+selected dense material owns one parameter stream. The viewer uploads every
+selected material's factors, atlas tiles and frame eye before recording draws.
+Each draw captures its mesh palette and its material's parameter version.
 Both modes require `nc_viewer` and the selected importer. NCB playback uses
 `nc_scene_ncb` and `nc_serialization` independently of `nc_gltf`. Conversion
 requires only `nc_gltf` and `nc_serialization`. Triangle uses no scene or viewer plugins.

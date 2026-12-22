@@ -68,6 +68,8 @@ struct Mesh {
     material: usize,
     /// Zero denotes a rigid instance with one world matrix.
     joints: usize,
+    /// This instance's sampled palette is captured by its own draw.
+    skin: TypedGpuBuffer<u8>,
     /// Packed 64-byte mesh-local vertex stream.
     vertices: ComBox<IGpuBufferAbi>,
     /// Explicit little-endian U32 triangle list.
@@ -116,8 +118,20 @@ struct GpuMaterial {
     description: scene::Material,
     /// Exclusive owner of its four full-resolution map tiles (including packed AO).
     texture: ComBox<IGpuBufferAbi>,
-    /// Explicit pixel rectangles, copied with each primitive's material parameters.
+    /// Explicit pixel rectangles, copied into this material's parameter record.
     tiles: [Tile; 4],
+    /// One parameter version per selected material and frame, shared by its draws.
+    parameters: TypedGpuBuffer<u8>,
+}
+
+/// Test-only counts after successful uploads against real driver-owned buffers.
+#[cfg(test)]
+#[derive(Clone, Copy, Default, Debug, PartialEq, Eq)]
+struct UploadCounts {
+    /// Material parameter versions uploaded this frame.
+    materials: usize,
+    /// Mesh palette versions uploaded this frame.
+    skins: usize,
 }
 
 /// Rendering state separate from imported scene semantics and camera interaction.
@@ -148,10 +162,9 @@ struct Graphics {
     sky: TypedGpuBuffer<u8>,
     /// Shared by all material draws and the optional background.
     lighting: TypedGpuBuffer<u8>,
-    /// Each primitive is updated once per frame, never between its own captures.
-    skins: Vec<TypedGpuBuffer<u8>>,
-    /// Per-primitive material/camera packing, independent of the backend driver.
-    parameters: Vec<TypedGpuBuffer<u8>>,
+    /// Successful upload calls observed after each test recording.
+    #[cfg(test)]
+    upload_counts: UploadCounts,
 }
 
 /// Validate all selected materials without allocating packed pixels or opening the window.
@@ -164,6 +177,7 @@ fn prepare_materials(scene: &Scene) -> scene::Result<Vec<AtlasLayout<'_>>> {
 fn upload_materials(layouts: Vec<AtlasLayout<'_>>, resources: &ComArc<IRenderResourcesAbi>) -> Result<Vec<GpuMaterial>, NcStatus> {
     let mut materials = Vec::new();
     materials.try_reserve_exact(layouts.len()).map_err(|_| neocogi_com_sdk::NC_E_OUT_OF_MEMORY)?;
+    let factory = TypedGpuBufferFactory::new(resources.clone());
     for layout in layouts {
         let atlas = layout.pack()?;
         let size = Size {
@@ -174,9 +188,38 @@ fn upload_materials(layouts: Vec<AtlasLayout<'_>>, resources: &ComArc<IRenderRes
             description: atlas.description,
             texture: texture(resources, size, atlas.pixels)?,
             tiles: atlas.tiles,
+            parameters: factory.create_streamed(TypedGpuBufferDesc::Uniform {
+                element_count: u64::from(material::UNIFORM_BYTES),
+            })?,
         });
     }
     Ok(materials)
+}
+
+/// Pack one selected material with this frame's common eye into the shader layout.
+fn pack_parameters(gpu: &GpuMaterial, eye: [f32; 3]) -> Vec<u8> {
+    let material = &gpu.description;
+    let mut parameters = Vec::with_capacity(material::UNIFORM_BYTES as usize);
+    floats(&mut parameters, material.base);
+    floats(&mut parameters, material.emissive.into_iter().chain([0.]));
+    floats(
+        &mut parameters,
+        [
+            material.metal_rough[0],
+            material.metal_rough[1],
+            if matches!(material.images[2], scene::ImageSlot::Image(_)) {
+                material.normal_scale
+            } else {
+                0.
+            },
+            if material.double_sided { 1.0 } else { 0. },
+        ],
+    );
+    floats(&mut parameters, eye.into_iter().chain([0.]));
+    for tile in gpu.tiles {
+        floats(&mut parameters, [tile.x as f32, tile.y as f32, tile.width as f32, tile.height as f32]);
+    }
+    parameters
 }
 
 impl Graphics {
@@ -262,6 +305,8 @@ impl Graphics {
         let mesh_cw = pipeline(GpuFrontFace::Cw, GpuCullMode::Back)?;
         let mesh_two_sided_ccw = pipeline(GpuFrontFace::Ccw, GpuCullMode::None)?;
         let mesh_two_sided_cw = pipeline(GpuFrontFace::Cw, GpuCullMode::None)?;
+        let factory = TypedGpuBufferFactory::new(resources.clone());
+        let uniform = |size| factory.create_streamed(TypedGpuBufferDesc::Uniform { element_count: size });
         let mut meshes = Vec::new();
         for primitive in &scene.primitives {
             let mut vertices = Vec::with_capacity(primitive.vertices.len() * VERTEX_STRIDE as usize);
@@ -270,6 +315,7 @@ impl Graphics {
             meshes.push(Mesh {
                 material: primitive.material,
                 joints: primitive.joints,
+                skin: uniform((MAX_JOINTS * 64) as u64)?,
                 vertices: buffer(resources, GpuBufferRole::Vertex, vertices)?,
                 indices: buffer(resources, GpuBufferRole::Index, indices)?,
                 count: primitive.indices.len().try_into().map_err(|_| neocogi_com_sdk::NC_E_OUT_OF_RANGE)?,
@@ -305,21 +351,13 @@ impl Graphics {
         let sky_pipeline = resources
             .create_pipeline(sky_description.as_com_ref(), sky_vs.as_com_ref(), sky_fs.as_com_ref())
             .into_result()?;
-        let factory = TypedGpuBufferFactory::new(resources.clone());
-        let uniform = |size| factory.create_streamed(TypedGpuBufferDesc::Uniform { element_count: size });
-        let skins = (0..scene.primitives.len())
-            .map(|_| uniform((MAX_JOINTS * 64) as u64))
-            .collect::<Result<_, _>>()?;
-        let parameters = (0..scene.primitives.len())
-            .map(|_| uniform(u64::from(material::UNIFORM_BYTES)))
-            .collect::<Result<_, _>>()?;
         Ok(Self {
             pose: scene.sampler()?,
             camera: uniform(64)?,
             sky: uniform(64)?,
             lighting: uniform(u64::from(environment::UNIFORM_BYTES))?,
-            skins,
-            parameters,
+            #[cfg(test)]
+            upload_counts: UploadCounts::default(),
             mesh_ccw,
             mesh_cw,
             mesh_two_sided_ccw,
@@ -347,7 +385,16 @@ impl Graphics {
         view.bind_uniform_buffer(GpuShaderStage::Vertex, 0, self.camera.as_gpu_buffer(), 0, 64)
             .into_result()?;
         let eye = camera.eye();
-        for (index, mesh) in self.meshes.iter().enumerate() {
+        // Upload all selected materials before recording draws. The renderer captures
+        // uniform versions at each draw, so shared slots cannot change mid-recording.
+        for material in &mut self.materials {
+            material.parameters.upload(0, &pack_parameters(material, eye))?;
+            #[cfg(test)]
+            {
+                self.upload_counts.materials += 1;
+            }
+        }
+        for (index, mesh) in self.meshes.iter_mut().enumerate() {
             let mut palette = self.pose.palette(index, mesh.joints)?.peekable();
             let mirrored = mesh.joints == 0 && palette.peek().is_some_and(mirrored_basis);
             let gpu_material = &self.materials[mesh.material];
@@ -363,32 +410,21 @@ impl Graphics {
             for _ in 0..MAX_JOINTS {
                 matrix_bytes(&mut skin, palette.next().unwrap_or_else(rs_math3d::Mat4f::identity));
             }
-            self.skins[index].upload(0, &skin)?;
-            view.bind_uniform_buffer(GpuShaderStage::Vertex, 1, self.skins[index].as_gpu_buffer(), 0, skin.len() as u64)
-                .into_result()?;
-            let mut parameters = Vec::with_capacity(material::UNIFORM_BYTES as usize);
-            floats(&mut parameters, material.base);
-            floats(&mut parameters, material.emissive.into_iter().chain([0.]));
-            floats(
-                &mut parameters,
-                [
-                    material.metal_rough[0],
-                    material.metal_rough[1],
-                    if matches!(material.images[2], scene::ImageSlot::Image(_)) {
-                        material.normal_scale
-                    } else {
-                        0.
-                    },
-                    if material.double_sided { 1.0 } else { 0.0 },
-                ],
-            );
-            floats(&mut parameters, eye.into_iter().chain([0.]));
-            for tile in gpu_material.tiles {
-                floats(&mut parameters, [tile.x as f32, tile.y as f32, tile.width as f32, tile.height as f32]);
+            mesh.skin.upload(0, &skin)?;
+            #[cfg(test)]
+            {
+                self.upload_counts.skins += 1;
             }
-            self.parameters[index].upload(0, &parameters)?;
-            view.bind_uniform_buffer(GpuShaderStage::Fragment, 0, self.parameters[index].as_gpu_buffer(), 0, parameters.len() as u64)
+            view.bind_uniform_buffer(GpuShaderStage::Vertex, 1, mesh.skin.as_gpu_buffer(), 0, skin.len() as u64)
                 .into_result()?;
+            view.bind_uniform_buffer(
+                GpuShaderStage::Fragment,
+                0,
+                gpu_material.parameters.as_gpu_buffer(),
+                0,
+                u64::from(material::UNIFORM_BYTES),
+            )
+            .into_result()?;
             view.bind_texture(GpuShaderStage::Fragment, 0, gpu_material.texture.as_com_ref(), self.sampler.as_com_ref())
                 .into_result()?;
             view.bind_vertex_buffer(0, mesh.vertices.as_com_ref(), 0).into_result()?;
