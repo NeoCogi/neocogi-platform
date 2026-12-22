@@ -339,6 +339,27 @@ fn unsupported_animation_encodings_are_owned_errors() {
     }
 }
 
+/// Only an indexed point needs the fallback. Including a second vertex just
+/// 2e-8 away must preserve its positive radius through both file providers.
+#[test]
+fn only_zero_extent_uses_the_camera_fallback() {
+    for point in [true, false] {
+        accepted(
+            |doc, bytes| {
+                doc["nodes"][0]["scale"] = json!([1e-8, 1., 1.]);
+                // Draw [1, 1, 1] or [0, 1, 1]. Vertex 2 is far away and unused.
+                bytes[72..74].copy_from_slice(&u16::from(point).to_le_bytes());
+                bytes[76..78].copy_from_slice(&1_u16.to_le_bytes());
+            },
+            |scene| {
+                let info = scene.info().into_result().unwrap();
+                assert_eq!(info.center, [if point { 1e-8 } else { 0. }, -1., 0.]);
+                assert_eq!(info.radius, if point { 0.001 } else { 1e-8 });
+            },
+        );
+    }
+}
+
 /// A far unused vertex remains in the inventory but does not affect the published camera.
 #[test]
 fn fitted_bounds_follow_indices_and_animation_survives_conversion() {

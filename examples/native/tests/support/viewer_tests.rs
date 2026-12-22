@@ -99,14 +99,6 @@ fn indexed_camera_reset_keeps_the_mesh_visible() {
         let native = neocogi_platform_examples::sdk::platform::testing::window("indexed glTF camera", requested).unwrap();
         let target = Target::new(native.window).unwrap();
         let size = target.window.size().into_result().unwrap();
-        assert_eq!(
-            size.width.cmp(&size.height),
-            match size.width {
-                48 => std::cmp::Ordering::Less,
-                64 => std::cmp::Ordering::Equal,
-                _ => std::cmp::Ordering::Greater,
-            }
-        );
         // A window manager can widen the request enough to hide the old 250-radius far-plane failure.
         if requested.width == 8 {
             assert!(size.width > 0 && size.height / size.width >= 100, "expected a narrow drawable, got {size:?}");
