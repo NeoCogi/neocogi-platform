@@ -89,6 +89,58 @@ fn constant_indices_do_not_generate_bounds_branches() {
     }
 }
 
+/// Exercise folded and dynamic subscripts at both use sites. A skipped branch
+/// must contain a legal native operation even if the original index folds to -1 or 4.
+fn indexed_sources() -> Vec<String> {
+    let mut programs = Vec::new();
+    for (value, replacement, read) in [
+        ("(vec4 2.0)", "1.0", "(vec4 result)"),
+        ("(mat4 (vec4 2.0) (vec4 2.0) (vec4 2.0) (vec4 2.0))", "(vec4 1.0)", "result"),
+        ("((array f32 4) 1.0 2.0 3.0 4.0)", "1.0", "(vec4 result)"),
+    ] {
+        for index in ["end", "(+ 3 1)", "(- 0 1)", "4", "(+ 1u 2u)", "(. values i)"] {
+            for statement in [
+                format!("(let result (index pos {index})) (return {read})"),
+                format!("(set (index pos {index}) {replacement}) (return (vec4 0.0))"),
+            ] {
+                programs.push(format!(
+                    "(module (struct Values (i i32)) (uniform values Values fragment 0)
+                    (fragment fs () (returns vec4 (location 0)) (let end 4) (var pos {value}) {statement}))"
+                ));
+            }
+        }
+    }
+    programs.push("(module (fragment fs () (returns vec4 (location 0)) (return (vec4 (index (vec4 2.0) (+ 3u 1u))))))".into());
+    #[cfg(feature = "shader-python")]
+    programs.push("@fragment\ndef fs() -> location[vec4, 0]:\n    pos = vec4(2.0)\n    return vec4(pos[3 + 1])\n".into());
+    programs
+}
+
+/// Exact limits include the subscript expression as well as the original access test.
+#[test]
+fn computed_indices_preserve_artifact_limits() {
+    if !targets().contains(&ShaderTarget::Wgsl) {
+        return;
+    }
+    let compiler = Compiler::new(ShaderTarget::Wgsl).unwrap();
+    for source in indexed_sources() {
+        let size = store_artifact(ShaderTarget::Wgsl, &source).byte_len();
+        assert!(compiler.compile(GpuShaderStage::Fragment, &source, "fs", size).is_ok());
+        assert!(matches!(
+            compiler.compile(GpuShaderStage::Fragment, &source, "fs", size - 1),
+            Err(CompileError::Limit)
+        ));
+    }
+}
+
+/// Exercise generated COM exports with a real checked GPU module.
+#[cfg(feature = "wgpu")]
+#[test]
+#[ignore = "requires a native WGPU adapter"]
+fn computed_indices_pass_native_wgsl_validation() {
+    validate_native_wgsl(indexed_sources().iter().map(|source| store_artifact(ShaderTarget::Wgsl, source)));
+}
+
 /// RHS evaluation categories with distinct emitted operations.
 #[derive(Clone, Copy, Debug)]
 enum StoreValue {

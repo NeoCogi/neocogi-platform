@@ -146,6 +146,18 @@ pub fn cases() -> Vec<Case> {
             true,
         ),
         (
+            "folded_index_controls",
+            "",
+            r#"(var bank (vec4 1.0))
+              (let past (+ 3 1))
+              (let before (- 0 1))
+              (set (index bank past) 0.0)
+              (set (index bank before) 0.0)
+              (return (vec4 (index bank 0) (index bank past) (index bank before) (index bank 3)))"#,
+            [COLORS[0]; 8],
+            false,
+        ),
+        (
             "indexed_store_derivative",
             "",
             r#"(var slots (array vec4 1))

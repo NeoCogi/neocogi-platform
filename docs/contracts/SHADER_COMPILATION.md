@@ -325,7 +325,10 @@ passed. The local evidence is in `/tmp/neocogi-builtin-platform/`.
 All writers consume the same validated typed IR. Generated shaders return
 zero for out-of-range array/vector/matrix/image reads; local writes outside the
 index range are skipped. Guards execute before an indexed pointer or texel fetch
-is formed. WGSL uses the same explicit checks, in addition to native validation.
+is formed. In WGSL the original captured index controls the guard. Inside
+the guard, a dynamic subscript also has a legal upper bound so native constant
+folding can validate a skipped branch. An out-of-range access never reads or
+changes the nearest element.
 GL exports reflected block and combined-sampler names; other outputs return
 `NC_E_NOINTERFACE` for these getters.
 

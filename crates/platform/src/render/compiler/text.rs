@@ -530,7 +530,17 @@ impl Writer<'_> {
         let value = self.expr(index);
         let value = if snapshot { self.snapshot(&index.ty, &value) } else { value };
         let cast = if self.gl { "uint" } else { "u32" };
-        (value.clone(), Bounds::Dynamic(format!("{cast}({value}) < {count}u")))
+        let bounds = Bounds::Dynamic(format!("{cast}({value}) < {count}u"));
+        // WGSL validates folded subscripts even in a branch that cannot run.
+        // Only the native operand is bounded. The original capture still decides
+        // whether to load or store, so out-of-range accesses never hit an edge.
+        let subscript = if self.gl {
+            value
+        } else {
+            // All indexable IR shapes have at least one element.
+            format!("min(u32({value}), {}u)", count - 1)
+        };
+        (subscript, bounds)
     }
     /// Bounds compose without branches or comparisons for static projections.
     fn and_bounds(a: Bounds, b: Bounds) -> Bounds {
