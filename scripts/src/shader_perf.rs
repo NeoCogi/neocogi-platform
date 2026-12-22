@@ -82,11 +82,9 @@ struct Application {
     /// Every native shader compiled for the candidate application, when requested.
     shaders: Vec<MachineShader>,
 }
-/// Durable, versioned qualification report; failures still retain measured evidence.
+/// Measured workloads and provenance, also retained on qualification failure.
 #[derive(Serialize)]
-struct Report {
-    /// Schema discriminator for external regression tooling.
-    version: u32,
+struct Measurements {
     /// Build-selected backend under test.
     backend: String,
     /// Whether the optional Python parser and its example/corpus sources were included.
@@ -164,36 +162,80 @@ fn execute(options: &Options, root: &Path, name: &str, frames: u32, log: &Path, 
     );
     Ok(elapsed)
 }
-/// Installed Intel drivers report every SIMD compilation variant on one summary line.
-fn machine_shaders(text: &str) -> Vec<MachineShader> {
+/// Persist all measurements and reasons before applying the same decision
+/// to the command. The payload contains only workload and deployment fields.
+fn publish(path: &Path, measurements: &impl Serialize, failures: &[String]) -> Result<()> {
+    #[derive(Serialize)]
+    struct Report<'a, T> {
+        /// Schema discriminator for external regression tooling.
+        version: u32,
+        /// Empty exactly when qualification passed.
+        failures: &'a [String],
+        /// Retain the established top-level workload fields.
+        #[serde(flatten)]
+        measurements: &'a T,
+    }
+    fs::write(path, serde_json::to_vec_pretty(&Report { version: 3, failures, measurements })?)?;
+    ensure!(
+        failures.is_empty(),
+        "shader qualification failed: {} (see {})",
+        failures.join("; "),
+        path.display()
+    );
+    Ok(())
+}
+
+/// Interpret the required numeric fields of one recognized record. Driver
+/// details may occur between the instruction count and the spill/fill pair.
+fn variant(stage: &str, width: &str, summary: &str) -> Option<MachineShader> {
+    let number = |s: &str| s.bytes().all(|b| b.is_ascii_digit()).then(|| s.parse::<u32>().ok()).flatten();
+    let (instructions, details) = summary.trim_start().split_once(" instructions.")?;
+    let (before, after) = details.split_once(" spills:fills")?;
+    if !after.is_empty() && !after.starts_with([',', ' ', '\t']) {
+        return None;
+    }
+    let (spills, fills) = before.split_whitespace().last()?.split_once(':')?;
+    Some(MachineShader {
+        stage: stage.into(),
+        simd: number(width)?,
+        instructions: number(instructions)?,
+        spills: number(spills)?,
+        fills: number(fills)?,
+    })
+}
+
+/// Produce either a measured cost or a located issue for every recognized
+/// summary. Neither a valid neighbor nor an absent stage can hide an issue.
+fn machine_shaders(text: &str, name: &str, log: &Path, failures: &mut Vec<String>) -> Vec<MachineShader> {
     let mut result = Vec::new();
     let mut stage = "unknown";
-    for line in text.lines() {
-        if line.starts_with("NIR (") && line.contains("vertex shader") {
-            stage = "vertex";
+    for (index, line) in text.lines().enumerate() {
+        let line = line.trim_start();
+        if line.starts_with("NIR (") {
+            stage = if line.contains("vertex shader") {
+                "vertex"
+            } else if line.contains("fragment shader") {
+                "fragment"
+            } else {
+                "unknown"
+            };
         }
-        if line.starts_with("NIR (") && line.contains("fragment shader") {
-            stage = "fragment";
-        }
-        let Some((simd, rest)) = line.strip_prefix("SIMD").and_then(|value| value.split_once(" shader: ")) else {
+        let Some((width, summary)) = line.strip_prefix("SIMD").and_then(|s| s.split_once(" shader:")) else {
             continue;
         };
-        let Some((instructions, _)) = rest.split_once(" instructions.") else {
-            continue;
-        };
-        let Some(spills) = rest.split_once(" spills:fills").and_then(|(before, _)| before.split_whitespace().last()) else {
-            continue;
-        };
-        let Some((spills, fills)) = spills.split_once(':') else { continue };
-        if let (Ok(simd), Ok(instructions), Ok(spills), Ok(fills)) = (simd.parse(), instructions.parse(), spills.parse(), fills.parse()) {
-            result.push(MachineShader {
-                stage: stage.into(),
-                simd,
-                instructions,
-                spills,
-                fills,
-            });
+        let location = || format!("{name} {stage} {}:{}", log.display(), index + 1);
+        match variant(stage, width, summary) {
+            None => failures.push(format!("{} incomplete Intel shader summary", location())),
+            Some(shader) => {
+                if shader.spills > 0 || shader.fills > 0 || shader.instructions > 4096 {
+                    failures.push(format!("{} excessive native shader cost: {shader:?}", location()));
+                }
+                result.push(shader);
+            }
         }
+    }
+    if result.is_empty() {
+        failures.push(format!("{name}: no complete Intel shader diagnostics in {}", log.display()));
     }
     result
 }
@@ -229,8 +271,7 @@ pub(crate) fn run(workspace: &Workspace, options: Options) -> Result<()> {
     // Claim the directory even if another process concurrently observed an empty report.
     fs::create_dir(&logs).with_context(|| format!("claim shader qualification report {}", output.display()))?;
     let deployment::Prepared { candidate, rustc, deployment } = deployment::prepare(workspace, &options, &output, &logs)?;
-    let mut report = Report {
-        version: 2,
+    let mut report = Measurements {
         backend: options.backend.name().into(),
         shader_python: options.shader_python,
         rustc,
@@ -314,15 +355,7 @@ pub(crate) fn run(workspace: &Workspace, options: Options) -> Result<()> {
         if options.intel_stats {
             let log = output.join(format!("{name}-intel.log"));
             execute(&options, &candidate, name, 1, &log, false, true)?;
-            shaders = machine_shaders(&fs::read_to_string(log)?);
-            if shaders.is_empty() {
-                failures.push(format!("{name}: selected driver supplied no Intel shader diagnostics"));
-            }
-            for shader in &shaders {
-                if shader.spills > 0 || shader.fills > 0 || shader.instructions > 4096 {
-                    failures.push(format!("{name}: excessive native shader cost: {shader:?}"));
-                }
-            }
+            shaders = machine_shaders(&fs::read_to_string(&log)?, name, &log, &mut failures);
         }
         println!(
             "{name}: {:.1} FPS including startup{}",
@@ -337,13 +370,7 @@ pub(crate) fn run(workspace: &Workspace, options: Options) -> Result<()> {
             shaders,
         });
     }
-    fs::write(output.join("report.json"), serde_json::to_vec_pretty(&report)?)?;
-    ensure!(
-        failures.is_empty(),
-        "shader qualification failed: {} (see {})",
-        failures.join("; "),
-        output.join("report.json").display()
-    );
+    publish(&output.join("report.json"), &report, &failures)?;
     println!(
         "PASS: all production shaders, three native applications and requested cost checks; {}",
         output.join("report.json").display()
@@ -358,12 +385,59 @@ mod tests {
     #[test]
     fn intel_costs_keep_spills_and_every_simd_variant() {
         let text = "NIR (SSA form) for vertex shader:\nSIMD8 shader: 20215 instructions. 0 loops. 128837 cycles. 4181:298 spills:fills, 36 sends\nNIR (final form) for fragment shader:\nSIMD16 shader: 1234 instructions. 0 loops. 2 cycles. 0:0 spills:fills, 5 sends\nSIMD32 shader: partial diagnostics\n";
-        let shaders = machine_shaders(text);
+        let mut failures = Vec::new();
+        let shaders = machine_shaders(text, "triangle", Path::new("raw.log"), &mut failures);
+        assert_eq!(failures.len(), 2);
+        assert!(failures[0].contains("excessive"));
+        assert!(failures[1].contains("triangle fragment raw.log:5 incomplete"));
         assert_eq!(shaders.len(), 2);
         assert_eq!(shaders[0].spills, 4181);
         assert_eq!(shaders[0].fills, 298);
         assert_eq!(shaders[1].stage, "fragment");
-        assert!(machine_shaders("Rendered 3 frames").is_empty());
+    }
+
+    /// The cost gate and the serialized reasons must retain malformed variants
+    /// even when every other measured shader passes.
+    #[test]
+    fn partial_summary_cannot_qualify() {
+        let good = "  SIMD8 shader: 4096 instructions. 0:0 spills:fills, 5 sends";
+        for bad in [
+            "SIMD32 shader: 5000 instructions. partial diagnostics",
+            "SIMDx shader: 1 instructions. 0:0 spills:fills",
+            "SIMD shader:",
+            "SIMD8 shader: 4294967296 instructions. 0:0 spills:fills",
+            "SIMD8 shader: 1 instructions. 4294967296:0 spills:fills",
+            "SIMD8 shader: 1 instructions. 0:-1 spills:fills",
+        ] {
+            for (text, line) in [(format!("{good}\n{bad}"), 2), (format!("{bad}\n{good}"), 1)] {
+                let mut failures = Vec::new();
+                let shaders = machine_shaders(&text, "app", Path::new("raw.log"), &mut failures);
+                assert_eq!(shaders.len(), 1);
+                let directory = tempfile::tempdir().unwrap();
+                let path = directory.path().join("report.json");
+                assert!(publish(&path, &serde_json::json!({"shaders":shaders}), &failures).is_err());
+                let report: serde_json::Value = serde_json::from_slice(&fs::read(path).unwrap()).unwrap();
+                assert_eq!(report["version"], 3);
+                assert_eq!(report["shaders"][0]["instructions"], 4096);
+                let persisted = report["failures"].clone();
+                assert_eq!(
+                    persisted,
+                    serde_json::json!([format!("app unknown raw.log:{line} incomplete Intel shader summary")])
+                );
+            }
+        }
+        for (text, expected) in [
+            ("noise\nSIMD output", 1),
+            ("SIMD8 shader:", 2),
+            (good, 0),
+            ("SIMD16 shader: 4097 instructions. 0:0 spills:fills", 1),
+            ("SIMD16 shader: 9 instructions. 0:1 spills:fills", 1),
+            ("SIMD16 shader: 9 instructions. 1:0 spills:fills", 1),
+        ] {
+            let mut failures = Vec::new();
+            machine_shaders(text, "app", Path::new("log"), &mut failures);
+            assert_eq!(failures.len(), expected, "{text}");
+        }
     }
     /// Both sample-count parities use the central measured values rather than a favorable extreme.
     #[test]

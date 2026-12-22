@@ -568,7 +568,11 @@ selected renderer's writer. Runs alternate reference/candidate samples after war
 uses a fixed pose, requires all requested frames to render, and retains every raw
 sample. Timings include process startup, presentation and teardown. Frame pacing
 can limit throughput, so separate driver diagnostics check every reported SIMD
-variant for zero spills/fills and at most 4096 instructions. A supplied reference
+variant for zero spills/fills and at most 4096 instructions. Report version 3 stores timing and shader failures in
+`failures` before deciding exit status. A requested Intel log needs a complete
+record. Each `SIMD… shader:` summary must give unsigned 32-bit width,
+instruction count and `spills:fills` values. Incomplete summaries fail with
+application, stage, raw log path and line, even alongside valid records. A supplied reference
 also enforces a configurable median elapsed-time ratio, default 1.2. See
 [the tools guide](../../scripts/README.md) for requirements and report layout.
 

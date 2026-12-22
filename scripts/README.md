@@ -80,8 +80,11 @@ shader artifacts and individual samples survive developer `cargo clean`.
 `--perf` requires Linux perf permissions and records task-clock/context switches
 for each timed run. `--intel-stats` requires an Intel Mesa driver providing
 `INTEL_DEBUG=vs,fs` diagnostics; a separate uncached run checks every reported SIMD
-variant for zero spills/fills and at most 4096 native instructions. Missing driver
-diagnostics fail this option. These are qualification gates for the shipped
+variant for zero spills/fills and at most 4096 native instructions. Report version 3 stores timing and shader failures in
+`failures` before deciding exit status. A requested Intel log needs a complete
+record. Each `SIMD… shader:` summary must give unsigned 32-bit width,
+instruction count and `spills:fills` values. Incomplete summaries fail with
+application, stage, raw log path and line, even alongside valid records. These are qualification gates for the shipped
 workloads, not universal limits on accepted user shaders. The complete Vulkan
 library must remain below 524288 bytes. Other vendors should use their native
 shader profiler and retain equivalent evidence.
