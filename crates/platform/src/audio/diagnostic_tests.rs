@@ -2,7 +2,7 @@
 use super::*;
 use neocogi_com_sdk::ComStringExt;
 
-/// Failed direction takes preserve the error; cancellation/drop release the request, not its text snapshot.
+/// Failed takes and cancellation retain the first failure. The snapshot outlives the request.
 #[test]
 fn failed_opening_retains_bounded_owned_diagnostics_through_real_com() {
     for cancel in [false, true] {
@@ -18,8 +18,11 @@ fn failed_opening_retains_bounded_owned_diagnostics_through_real_com() {
         assert_eq!(request.poll().into_result().unwrap(), AudioOpenState::Failed(AUDIO_E_BACKEND.code()));
         if cancel {
             request.cancel().into_result().unwrap();
-            assert_eq!(request.poll().into_result().unwrap(), AudioOpenState::Cancelled);
-            assert_eq!(request.message().into_result().unwrap().to_string_bounded(MAX_AUDIO_ERROR_BYTES).unwrap(), "");
+            assert_eq!(request.poll().into_result().unwrap(), AudioOpenState::Failed(AUDIO_E_BACKEND.code()));
+            assert_eq!(
+                request.message().into_result().unwrap().to_string_bounded(MAX_AUDIO_ERROR_BYTES).unwrap(),
+                "é".repeat(MAX_AUDIO_ERROR_BYTES / 2)
+            );
         }
         drop(request);
         let retained = text.to_string_bounded(MAX_AUDIO_ERROR_BYTES).unwrap();
