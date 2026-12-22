@@ -118,14 +118,14 @@ pub(super) fn cases() -> Vec<Case> {
             false,
         ),
         (
-            "python_type_name_shadow",
+            "python_parameter_snapshot",
             r#"class Value:
     color: vec4
 
-def modify(Value: Value) -> vec4:
-    local = Value
+def modify(item: Value) -> vec4:
+    local = item
     local.color += vec4(0.25, 0.0, 0.0, 0.0)
-    Value.color += vec4(0.5, 0.0, 0.0, 0.0)
+    item.color += vec4(0.5, 0.0, 0.0, 0.0)
     return local.color
 "#,
             r#"    value = Value(vec4(0.25, 0.0, 0.0, 1.0))

@@ -1,6 +1,7 @@
 //! Typed graphics IR. Validation finishes for every declaration before any writer runs.
 use super::{
     Diagnostic,
+    arithmetic::{self, Facts, UNKNOWN},
     syntax::{Node, Value},
 };
 use neocogi_platform_contracts::render::{
@@ -119,7 +120,7 @@ pub(crate) struct Resource {
     pub offset: usize,
 }
 /// Literal bits avoid host Debug formatting and retain exact scalar type.
-#[derive(Clone, Debug)]
+#[derive(Clone, Copy, Debug)]
 pub(crate) enum Literal {
     /// Finite f32 value, emitted with Display or exact binary bits.
     Float(f32),
@@ -275,6 +276,16 @@ pub(crate) struct Expr {
     pub ty: Ty,
     /// Resolved operation and owned operand tree.
     pub kind: ExprKind,
+    /// Operand whose validity depends on runtime data. Keep this at the
+    /// operation so substituting or capturing its arguments preserves it.
+    pub runtime_operand: Option<u8>,
+}
+
+impl Expr {
+    /// Most expressions need no protection from native constant evaluation.
+    pub fn new(ty: Ty, kind: ExprKind) -> Self {
+        Self { ty, kind, runtime_operand: None }
+    }
 }
 /// Expressions cannot carry writes or untyped payloads.
 #[derive(Clone, Debug)]
@@ -429,6 +440,16 @@ pub(crate) fn type_name(value: &str) -> Option<Ty> {
     })
 }
 impl Module {
+    /// A value read as an atom must be distinguishable from a literal
+    /// and from the type in a three-element zero-initialized declaration.
+    fn check_value_name(&self, node: &Node<'_>) -> Result<(), Diagnostic> {
+        let id = node.atom()?;
+        if matches!(id, "true" | "false") || type_name(id).is_some() || self.structures.iter().any(|s| s.name == id) {
+            return Err(node.error("reserved value name"));
+        }
+        Ok(())
+    }
+
     /// Resolves a type, with bounded fixed-size arrays and no recursive structures.
     pub fn ty(&self, node: &Node<'_>) -> Result<Ty, Diagnostic> {
         if let Value::Atom(value) = &node.value {
@@ -553,6 +574,11 @@ impl Module {
             }
             match kind {
                 "struct" => {
+                    // Otherwise (var copied true) would resolve the type
+                    // ahead of the boolean initializer.
+                    if matches!(id.as_str(), "true" | "false") {
+                        return Err(values[1].error("reserved value name"));
+                    }
                     if values.len() < 3 || values.len() > 66 {
                         return Err(node.error("structures require 1..64 fields"));
                     }
@@ -574,6 +600,7 @@ impl Module {
                     }
                 }
                 "uniform" | "texture" => {
+                    module.check_value_name(&values[1])?;
                     let uniform = kind == "uniform";
                     arity(node, values, if uniform { 5 } else { 4 })?;
                     let ty = if uniform { module.ty(&values[2])? } else { Ty::Texture };
@@ -634,7 +661,7 @@ impl Module {
                         sampled: BTreeSet::new(),
                         offset: node.offset,
                     });
-                    bodies.push(&values[4..]);
+                    bodies.push((values[2].list()?, &values[4..]));
                 }
                 _ => return Err(values[0].error(format!("unsupported declaration '{kind}'"))),
             }
@@ -642,7 +669,11 @@ impl Module {
                 return Err(node.error("module declaration limit is 256"));
             }
         }
-        for (i, body) in bodies.into_iter().enumerate() {
+        for (i, (parameters, body)) in bodies.into_iter().enumerate() {
+            // Later structures also reserve names, without permitting forward type references.
+            for parameter in parameters {
+                module.check_value_name(&parameter.list()?[0])?;
+            }
             let mut checker = Checker::new(&module, i);
             let (statements, returned) = checker.block(body)?;
             if module.functions[i].result.ty != Ty::Void && !returned {
@@ -1010,6 +1041,8 @@ struct Checker<'a> {
     scopes: Vec<BTreeMap<String, usize>>,
     /// Stable local declarations accumulated across lexical scopes.
     locals: Vec<Local>,
+    /// One fixed set per resolved local. Parameters and mutable locals remain unknown.
+    facts: Vec<Facts>,
     /// Direct resources read while validating this body.
     resources: BTreeSet<usize>,
     /// Direct helper calls, resolved to module indices.
@@ -1039,6 +1072,7 @@ impl<'a> Checker<'a> {
             module,
             function,
             scopes: vec![scope],
+            facts: vec![UNKNOWN; locals.len()],
             locals,
             resources: BTreeSet::new(),
             calls: BTreeSet::new(),
@@ -1071,11 +1105,14 @@ impl<'a> Checker<'a> {
                         return Err(node.error("expected (let NAME VALUE) or (var NAME TYPE [VALUE])"));
                     }
                     let id = name(&v[1])?;
+                    self.module.check_value_name(&v[1])?;
                     let typed = v.len() == 4 || (v[0].atom()? == "var" && self.module.ty(&v[2]).is_ok());
-                    let value = if typed {
-                        v.get(3).map(|n| self.expr(n)).transpose()?
+                    let initializer = if typed { v.get(3) } else { Some(&v[2]) };
+                    let (value, facts) = if let Some(initializer) = initializer {
+                        let (expr, facts) = self.checked(initializer)?;
+                        (Some(expr), facts)
                     } else {
-                        Some(self.expr(&v[2])?)
+                        (None, UNKNOWN)
                     };
                     let ty = if typed { self.module.ty(&v[2])? } else { value.as_ref().unwrap().ty.clone() };
                     if matches!(ty, Ty::Void | Ty::Texture) || value.as_ref().is_some_and(|e| e.ty != ty) {
@@ -1089,6 +1126,7 @@ impl<'a> Checker<'a> {
                     }
                     let index = self.locals.len();
                     self.locals.push(Local { name: id.clone(), ty, mutable });
+                    self.facts.push(if mutable { UNKNOWN } else { facts });
                     self.scopes.last_mut().unwrap().insert(id, index);
                     Stmt::Let(index, value)
                 }
@@ -1182,6 +1220,12 @@ impl<'a> Checker<'a> {
     }
     /// Resolves and type-checks expressions; unsupported operators fail here for all targets.
     fn expr(&mut self, node: &Node<'_>) -> Result<Expr, Diagnostic> {
+        self.checked(node).map(|(expr, _)| expr)
+    }
+
+    /// Keep temporary lane facts only while checking an operation and its
+    /// direct children. Diagnose failures at the original syntax node.
+    fn checked(&mut self, node: &Node<'_>) -> Result<(Expr, Facts), Diagnostic> {
         use Scalar::*;
         if let Value::Atom(value) = &node.value {
             let value = value.as_ref();
@@ -1209,22 +1253,16 @@ impl<'a> Checker<'a> {
                     Literal::Uint(_) => Uint,
                     Literal::Bool(_) => Bool,
                 });
-                return Ok(Expr { ty, kind: ExprKind::Literal(literal) });
+                return Ok((Expr::new(ty, ExprKind::Literal(literal)), [Some(literal); 4]));
             }
             for scope in self.scopes.iter().rev() {
                 if let Some(&i) = scope.get(value) {
-                    return Ok(Expr {
-                        ty: self.locals[i].ty.clone(),
-                        kind: ExprKind::Local(i),
-                    });
+                    return Ok((Expr::new(self.locals[i].ty.clone(), ExprKind::Local(i)), self.facts[i]));
                 }
             }
             if let Some(i) = self.module.resources.iter().position(|r| r.name == value) {
                 self.resources.insert(i);
-                return Ok(Expr {
-                    ty: self.module.resources[i].ty.clone(),
-                    kind: ExprKind::Resource(i),
-                });
+                return Ok((Expr::new(self.module.resources[i].ty.clone(), ExprKind::Resource(i)), UNKNOWN));
             }
             return Err(node.error(format!("unknown value '{value}'")));
         }
@@ -1243,7 +1281,7 @@ impl<'a> Checker<'a> {
         let op = head.atom().ok();
         if !explicit_call && op == Some(".") {
             arity(node, v, 3)?;
-            let base = self.expr(&v[1])?;
+            let (base, input) = self.checked(&v[1])?;
             let field = v[2].atom()?;
             let (ty, kind) = match base.ty {
                 Ty::Struct(i) => {
@@ -1275,7 +1313,16 @@ impl<'a> Checker<'a> {
                 }
                 _ => return Err(v[1].error("member access requires a structure or vector")),
             };
-            return Ok(Expr { ty, kind });
+            let mut facts = UNKNOWN;
+            if let ExprKind::Swizzle(_, lanes) = &kind {
+                for (lane, &index) in facts.iter_mut().zip(lanes) {
+                    *lane = input[usize::from(index)];
+                }
+                if lanes.len() == 1 {
+                    facts = [facts[0]; 4];
+                }
+            }
+            return Ok((Expr::new(ty, kind), facts));
         }
         if !explicit_call && op == Some("index") {
             arity(node, v, 3)?;
@@ -1290,12 +1337,19 @@ impl<'a> Checker<'a> {
                 Ty::Matrix(c, r) => (Ty::Vector(Float, *r), u32::from(*c)),
                 _ => return Err(v[1].error("index requires an array, vector, or matrix")),
             };
-            return Ok(Expr {
-                ty,
-                kind: ExprKind::Index(Box::new(base), Box::new(index), count),
-            });
+            return Ok((Expr::new(ty, ExprKind::Index(Box::new(base), Box::new(index), count)), UNKNOWN));
         }
-        let args = v[1..].iter().map(|n| self.expr(n)).collect::<Result<Vec<_>, _>>()?;
+        // No operation in the numeric domain consumes more than four
+        // arguments. Still check every child of larger aggregates and calls.
+        let mut inputs = [UNKNOWN; 4];
+        let mut args = Vec::with_capacity(v.len() - 1);
+        for (i, arg) in v[1..].iter().enumerate() {
+            let (expr, facts) = self.checked(arg)?;
+            if let Some(input) = inputs.get_mut(i) {
+                *input = facts;
+            }
+            args.push(expr);
+        }
         if !explicit_call && op == Some("$plus") {
             if args.len() != 1
                 || !matches!(
@@ -1305,7 +1359,7 @@ impl<'a> Checker<'a> {
             {
                 return Err(node.error("unary + requires a numeric scalar, vector or matrix"));
             }
-            return Ok(args.into_iter().next().unwrap());
+            return Ok((args.into_iter().next().unwrap(), inputs[0]));
         }
         if !explicit_call && matches!(op, Some("-" | "!" | "~")) && args.len() == 1 {
             let arg = args.into_iter().next().unwrap();
@@ -1315,10 +1369,8 @@ impl<'a> Checker<'a> {
                 "~" if matches!(arg.ty.scalar(), Some(Sint | Uint)) => Unary::Complement,
                 _ => return Err(node.error("invalid unary operand type")),
             };
-            return Ok(Expr {
-                ty: arg.ty.clone(),
-                kind: ExprKind::Unary(operator, Box::new(arg)),
-            });
+            let expr = Expr::new(arg.ty.clone(), ExprKind::Unary(operator, Box::new(arg)));
+            return Ok((expr, arithmetic::unary(operator, inputs[0])));
         }
         if op == Some("$array") {
             let Some(first) = args.first() else {
@@ -1329,7 +1381,7 @@ impl<'a> Checker<'a> {
                 return Err(node.error("array literal exceeds the portable element or value-size limits"));
             }
             validate_constructor(self.module, &ty, &args).map_err(|m| node.error(m))?;
-            return Ok(Expr { ty, kind: ExprKind::Construct(args) });
+            return Ok((Expr::new(ty, ExprKind::Construct(args)), UNKNOWN));
         }
         if let Some(operator) = op.filter(|_| !explicit_call).and_then(binary) {
             if args.len() != 2 {
@@ -1342,10 +1394,15 @@ impl<'a> Checker<'a> {
                 return Err(node.error("@ requires a matrix operand"));
             }
             let ty = binary_type(operator, &a.ty, &b.ty).ok_or_else(|| node.error("binary operand types do not match the operator"))?;
-            return Ok(Expr {
-                ty,
-                kind: ExprKind::Binary(operator, Box::new(a), Box::new(b)),
-            });
+            let (facts, runtime_operand) = arithmetic::binary(operator, &ty, inputs[0], inputs[1]).map_err(|m| node.error(m))?;
+            return Ok((
+                Expr {
+                    ty,
+                    kind: ExprKind::Binary(operator, Box::new(a), Box::new(b)),
+                    runtime_operand,
+                },
+                facts,
+            ));
         }
         let construct = if matches!(v[0].value, Value::List(_)) {
             Some(self.module.ty(&v[0])?)
@@ -1355,7 +1412,15 @@ impl<'a> Checker<'a> {
         };
         if let Some(ty) = construct {
             validate_constructor(self.module, &ty, &args).map_err(|m| node.error(m))?;
-            return Ok(Expr { ty, kind: ExprKind::Construct(args) });
+            let (facts, runtime_operand) = arithmetic::construct(&ty, &args, &inputs).map_err(|m| node.error(m))?;
+            return Ok((
+                Expr {
+                    ty,
+                    kind: ExprKind::Construct(args),
+                    runtime_operand,
+                },
+                facts,
+            ));
         }
         if let Some(intrinsic) = op.and_then(builtin) {
             let ty = intrinsic_type(intrinsic, &args).ok_or_else(|| node.error(format!("invalid arguments to '{}'", op.unwrap())))?;
@@ -1371,10 +1436,15 @@ impl<'a> Checker<'a> {
                     self.sampled.insert(resource);
                 }
             }
-            return Ok(Expr {
-                ty,
-                kind: ExprKind::Builtin(intrinsic, args),
-            });
+            let runtime_operand = arithmetic::intrinsic(intrinsic, &ty, &inputs);
+            return Ok((
+                Expr {
+                    ty,
+                    kind: ExprKind::Builtin(intrinsic, args),
+                    runtime_operand,
+                },
+                UNKNOWN,
+            ));
         }
         if let Some(i) = self.module.functions.iter().position(|f| Some(f.name.as_str()) == op) {
             let f = &self.module.functions[i];
@@ -1385,10 +1455,7 @@ impl<'a> Checker<'a> {
                 return Err(node.error("void function cannot be used as a value"));
             }
             self.calls.insert(i);
-            return Ok(Expr {
-                ty: f.result.ty.clone(),
-                kind: ExprKind::Call(i, args),
-            });
+            return Ok((Expr::new(f.result.ty.clone(), ExprKind::Call(i, args)), UNKNOWN));
         }
         Err(node.error(format!("unknown operation '{}'", op.unwrap_or("<list>"))))
     }

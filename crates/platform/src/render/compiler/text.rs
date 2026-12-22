@@ -85,6 +85,8 @@ struct Writer<'a> {
     aliases: Vec<Option<ReadPath>>,
     /// WGSL shift operators and types used by the selected functions, in deterministic order.
     shift_helpers: BTreeSet<(Binary, Ty)>,
+    /// Typed WGSL identities required after expansion of selected functions.
+    runtime_helpers: BTreeSet<Ty>,
 }
 /// Proven bounds are shared by text reads and writes; constant cases emit no branch.
 #[cfg(any(test, feature = "wgpu", feature = "test-support", feature = "glow", feature = "webgl"))]
@@ -119,6 +121,7 @@ pub(crate) fn emit(m: &Module, index: usize, gl: bool, limit: usize) -> Result<S
         function: index,
         aliases: Vec::new(),
         shift_helpers: BTreeSet::new(),
+        runtime_helpers: BTreeSet::new(),
     };
     w.module(index);
     if let Some(error) = w.out.error { Err(error) } else { Ok(w.out.text) }
@@ -350,6 +353,11 @@ impl Writer<'_> {
         if self.gl {
             self.wrapper(index);
         }
+        for value in std::mem::take(&mut self.runtime_helpers) {
+            let ty = self.ty(&value);
+            let name = self.runtime_name(&value);
+            self.line(format!("fn {name}(x: {ty}) -> {ty} {{ return x; }}"));
+        }
         for (op, value) in std::mem::take(&mut self.shift_helpers) {
             let name = self.shift_name(op, &value);
             let count = match value {
@@ -372,6 +380,24 @@ impl Writer<'_> {
         let scalar = self.scalar(value.scalar().unwrap());
         format!("nc_shift_{direction}_{scalar}_{}", value.lanes())
     }
+    /// Scalar, vector and matrix type spellings are distinct after stripping
+    /// WGSL generic delimiters. No aggregate can require a runtime operand.
+    fn runtime_name(&self, ty: &Ty) -> String {
+        format!("nc_runtime_{}", self.ty(ty).replace(['<', '>'], ""))
+    }
+
+    /// A WGSL function argument crosses a runtime boundary even if an
+    /// expanded helper supplies a literal. Preserve order and evaluate once.
+    fn operand(&mut self, arg: &Expr, index: usize, runtime: Option<u8>) -> String {
+        let value = self.expr(arg);
+        if !self.gl && runtime.map(usize::from) == Some(index) {
+            self.runtime_helpers.insert(arg.ty.clone());
+            format!("{}({value})", self.runtime_name(&arg.ty))
+        } else {
+            value
+        }
+    }
+
     /// GLSL ES and WGSL use the same shift tokens.
     fn shift_operator(op: Binary) -> &'static str {
         match op {
@@ -689,8 +715,8 @@ impl Writer<'_> {
                 }
             }
             ExprKind::Binary(op, a, b) => {
-                let mut left = self.expr(a);
-                let mut right = self.expr(b);
+                let mut left = self.operand(a, 0, e.runtime_operand);
+                let mut right = self.operand(b, 1, e.runtime_operand);
                 if self.gl && *op == Binary::Remainder && a.ty.scalar() == Some(Scalar::Float) {
                     // GLSL ES lacks floating remainder. Its expansion reuses both
                     // operands, so helper/texture expressions must be captured once.
@@ -757,20 +783,24 @@ impl Writer<'_> {
                 }
             }
             ExprKind::Construct(args) => {
-                let args = args.iter().map(|e| self.expr(e)).collect::<Vec<_>>();
+                let args = args
+                    .iter()
+                    .enumerate()
+                    .map(|(i, arg)| self.operand(arg, i, e.runtime_operand))
+                    .collect::<Vec<_>>();
                 format!("{}({})", self.ty(&e.ty), args.join(", "))
             }
             ExprKind::Call(i, args) => {
                 let args = args.iter().map(|e| self.expr(e)).collect::<Vec<_>>();
                 format!("nc_f{i}({})", args.join(", "))
             }
-            ExprKind::Builtin(op, args) => self.intrinsic(*op, args, &e.ty),
+            ExprKind::Builtin(op, args) => self.intrinsic(*op, args, &e.ty, e.runtime_operand),
         }
     }
     /// Image operations use explicit mip zero and correct paired resource names.
-    fn intrinsic(&mut self, op: Builtin, args: &[Expr], ty: &Ty) -> String {
+    fn intrinsic(&mut self, op: Builtin, args: &[Expr], ty: &Ty, runtime: Option<u8>) -> String {
         use Builtin::*;
-        let mut a = args.iter().map(|e| self.expr(e)).collect::<Vec<_>>();
+        let mut a = args.iter().enumerate().map(|(i, arg)| self.operand(arg, i, runtime)).collect::<Vec<_>>();
         if matches!(op, Sample | SampleLevel | Load | Dimensions) {
             let i = match args[0].kind {
                 ExprKind::Resource(i) => i,

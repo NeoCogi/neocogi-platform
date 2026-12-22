@@ -9,6 +9,7 @@
 )]
 
 mod access;
+mod arithmetic;
 mod ir;
 mod objects;
 mod optimize;

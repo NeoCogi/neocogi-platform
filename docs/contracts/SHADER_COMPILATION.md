@@ -125,7 +125,11 @@ Statements are `(let NAME VALUE)`, `(let NAME TYPE VALUE)`, `(var NAME VALUE)`,
 `(var NAME TYPE [VALUE])`, `(set LVALUE VALUE)`,
 `(if CONDITION (then BODY...) [(else BODY...)])`, `(while CONDITION BODY...)`,
 `(break)`, `(continue)`, and `(return [VALUE])`. Typed variables without an
-initializer start at zero. Assignment requires a mutable local or its member,
+initializer start at zero. In `(var copied vec4)`, `vec4` always denotes the
+type. Parameter, local and resource names cannot be `true`, `false`, a built-in
+type or any structure name in the module. A structure name also cannot
+be a boolean literal. Structure members use explicit
+member selection and can use those names. Assignment requires a mutable local or its member,
 single component, or indexed element. Resource writes and mutable globals are
 absent. Conditions are bool; every path of a value-returning function must return.
 
@@ -143,6 +147,25 @@ are restricted to unconditional fragment control flow, including transitive
 helpers and paths following a possibly divergent return. Use explicit mip-zero
 sampling in conditional helpers. This conservative rule is deliberate, not a claim
 of a general uniformity analysis.
+
+Both frontends check numeric operations in every function before optimization,
+including inactive entries and untaken branches. Facts propagate lane by lane
+through literals, immutable locals, signs, arithmetic, bit operations, shifts,
+scalar and vector constructors, conversions and swizzles. A known zero divisor
+rejects division and unsigned or floating remainder, even with an unknown
+dividend. Signed minimum divided by −1 and nonfinite f32 results reject.
+Integer addition, subtraction, multiplication and negation wrap to 32 bits.
+Float-to-integer conversion truncates toward zero and checks the truncated
+value against the exact destination range. Integer casts preserve bits.
+
+Parameters, calls, mutable reads, aggregate projections, matrices and
+intrinsics leave their result unknown. The checker still visits each child
+and checks scalar divisors of matrix division. WGSL uses typed identity
+calls where native constant evaluation could reject an operation after
+helper expansion. This preserves evaluation order and leaves dynamic
+domain errors unspecified. For example, an invalid constant quotient in
+a helper body rejects at the division, while a parameter supplied by a
+caller remains a runtime value.
 
 Signed 32-bit remainder uses a quotient truncated toward zero. A nonzero
 remainder carries the dividend's sign. A zero divisor yields zero, as does

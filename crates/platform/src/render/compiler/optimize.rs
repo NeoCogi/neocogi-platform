@@ -126,24 +126,15 @@ struct Rewrite<'a> {
 }
 /// Typed local reference; generated names are diagnostic-only, writers use indices.
 fn local(index: usize, ty: &Ty) -> Expr {
-    Expr {
-        ty: ty.clone(),
-        kind: ExprKind::Local(index),
-    }
+    Expr::new(ty.clone(), ExprKind::Local(index))
 }
 /// Boolean control constants never require host floating-point folding.
 fn boolean(value: bool) -> Expr {
-    Expr {
-        ty: Ty::Scalar(Scalar::Bool),
-        kind: ExprKind::Literal(Literal::Bool(value)),
-    }
+    Expr::new(Ty::Scalar(Scalar::Bool), ExprKind::Literal(Literal::Bool(value)))
 }
 /// Negation retains scalar-bool typing established for generated control locals.
 fn not(value: Expr) -> Expr {
-    Expr {
-        ty: value.ty.clone(),
-        kind: ExprKind::Unary(Unary::Not, Box::new(value)),
-    }
+    Expr::new(value.ty.clone(), ExprKind::Unary(Unary::Not, Box::new(value)))
 }
 /// A source statement may exit from any nested branch or loop.
 fn returns(statement: &Stmt) -> bool {
@@ -195,7 +186,7 @@ impl Rewrite<'_> {
     fn expression(&mut self, value: &Expr, scope: &Scope<'_>) -> (Vec<Stmt>, Expr) {
         let mut prefix = Vec::new();
         let kind = match &value.kind {
-            ExprKind::Literal(value) => ExprKind::Literal(value.clone()),
+            ExprKind::Literal(value) => ExprKind::Literal(*value),
             ExprKind::Local(index) => ExprKind::Local(scope.ids[*index]),
             ExprKind::Resource(index) => ExprKind::Resource(*index),
             ExprKind::Field(base, index) => {
@@ -272,7 +263,14 @@ impl Rewrite<'_> {
                 ExprKind::Call(*index, args)
             }
         };
-        (prefix, Expr { ty: value.ty.clone(), kind })
+        (
+            prefix,
+            Expr {
+                ty: value.ty.clone(),
+                kind,
+                runtime_operand: value.runtime_operand,
+            },
+        )
     }
     /// Aggregate parameters borrow only while the caller is suspended. Scalar
     /// arguments still capture eagerly, including unused derivative/sample results.
@@ -352,7 +350,11 @@ impl Rewrite<'_> {
             }
             _ => unreachable!("validated mutable declaration path"),
         };
-        Expr { ty: value.ty.clone(), kind }
+        Expr {
+            ty: value.ty.clone(),
+            kind,
+            runtime_operand: value.runtime_operand,
+        }
     }
     /// Keep lexical suffixes together after an early return. Loop conditions and
     /// their expanded calls remain inside the loop, including across continue.

@@ -334,6 +334,178 @@ fn concrete_literals_validate_through_generated_com() {
     }
 }
 
+/// Require a located source diagnostic and no partial artifact through generated COM.
+fn rejected_source(source: &str, reason: &str, location: Option<&str>) {
+    for target in targets() {
+        let compiler: ComArc<ShaderCompilerAbi> = ComArc::new(CompilerObject::new(target).unwrap());
+        let report = compiler
+            .compile_result(
+                ShaderCompileRequest {
+                    stage: GpuShaderStage::Fragment,
+                    max_output_bytes: MAX_SHADER_ARTIFACT_BYTES as u64,
+                },
+                NcCopyFromBufferOffset::new(0, source.as_bytes()),
+                NcCopyFromBufferOffset::new(0, b"fs"),
+            )
+            .into_result()
+            .unwrap();
+        assert_ne!(report.status().into_result().unwrap(), NC_OK.code(), "{source}");
+        assert!(report.code().into_result().is_err());
+        assert!(report.header().into_result().is_err());
+        let text = report.diagnostic().into_result().unwrap().to_string().unwrap();
+        assert!(text.contains(reason), "{source}\n{text}");
+        if let Some(location) = location {
+            let column = source.find(location).unwrap() + 1;
+            assert!(text.starts_with(&format!("1:{column}:")), "{source}\n{text}");
+        }
+    }
+}
+
+/// Names that would read as literals or zero-initialized types cannot declare values.
+#[test]
+fn ambiguous_values_reject_at_the_binding() {
+    for (declaration, name) in [
+        ("(fn id ((true bool)) (returns bool) (return true))", "true"),
+        ("(fn id ((Later bool)) (returns bool) (return Later)) (struct Later (x i32))", "Later"),
+        ("(texture false fragment 0)", "false"),
+        ("(struct true (x i32))", "true"),
+        ("(struct false (x i32))", "false"),
+        (
+            "(fn id () (returns vec4) (let vec4 (vec4 1.0)) (var copied vec4) (return copied))",
+            "vec4 (vec4",
+        ),
+        ("(fn id () (returns bool) (var false true) (return false))", "false"),
+    ] {
+        rejected_source(
+            &format!("(module {declaration} (fragment fs () (returns vec4 (location 0)) (return (vec4 1.0))))"),
+            "reserved value",
+            Some(name),
+        );
+    }
+    #[cfg(feature = "shader-python")]
+    rejected_source(
+        "@fragment\ndef fs() -> location[vec4, 0]:\n    vec4 = 1.0\n    return vec4(vec4)\n",
+        "reserved value",
+        None,
+    );
+    #[cfg(feature = "shader-python")]
+    rejected_source(
+        "class Value:\n    color: vec4\n\ndef modify(Value: Value) -> vec4:\n    return Value.color\n",
+        "reserved value",
+        None,
+    );
+    let legal = "(module (struct Data (true bool)) (fn id ((flag bool)) (returns bool) (return flag))
+        (fragment fs () (returns vec4 (location 0)) (var copied vec4) (let v (Data (id false)))
+        (return (select copied (vec4 1.0) (. v true)))))";
+    for target in targets() {
+        validate(&compile_report(target, GpuShaderStage::Fragment, "fs", legal));
+    }
+}
+
+/// Ill-defined operations fail even inside inactive helpers and untaken branches.
+#[test]
+fn invalid_arithmetic_rejects_at_the_operation() {
+    for op in [
+        "(/ 0 0)",
+        "(/ -2147483648 -1)",
+        "(/ (+ 2147483647 1) -1)",
+        "(% 1u 0u)",
+        "(/ x zero)",
+        "(/ (ivec2 x 1) (ivec2 0 2))",
+        "(/ (vec2 2.0) (. (vec3 1.0 -0.0 2.0) zy))",
+        "(% 2.0 -0.0)",
+        "(* 3e38 2.0)",
+        "(+ 3e38 3e38)",
+        "(/ 3e38 0.1)",
+        "(/ 1u (<< 0u 33u))",
+        "(u32 -1.0)",
+        "(u32 4294967296.0)",
+        "(i32 2147483648.0)",
+        "(ivec2 (vec2 0.0 -3e38))",
+        "(/ (mat2 (vec2 0.0) (vec2 1.0)) 0.0)",
+        "(/ 1 (& 6 1))",
+        "(/ 1 (~ -1))",
+    ] {
+        let source = format!(
+            "(module (fn unused ((x i32)) (returns i32) (let zero (- 4 4)) (if false (then (let bad {op}))) (return x)) (fragment fs () (returns vec4 (location 0)) (return (vec4 1.0))))"
+        );
+        rejected_source(&source, "constant", Some(op));
+    }
+    #[cfg(feature = "shader-python")]
+    for op in ["1 / zero", "-2147483648 / -1", "u32(2) % u32(0)", "3e38 * 2.0", "f32(3.0) / -0.0"] {
+        rejected_source(
+            &format!("@fragment\ndef fs() -> location[vec4, 0]:\n    zero = 1 - 1\n    bad = {op}\n    return vec4(1.0)\n"),
+            "constant",
+            None,
+        );
+    }
+}
+
+/// Long immutable chains use resolved local indices. Wrapping, splats
+/// and swizzles preserve exactly the lane known at the final use.
+#[test]
+fn arithmetic_facts_follow_immutable_locals() {
+    let mut prefix = String::from("(module (fragment fs () (returns vec4 (location 0)) (let n0 (+ 4294967295u 1u)) ");
+    for i in 1..900 {
+        prefix.push_str(&format!("(let n{i} n{}) ", i - 1));
+    }
+    let bad = "(/ 1u (. (uvec2 n899) y))";
+    rejected_source(&format!("{prefix}(return (vec4 (f32 {bad})))))"), "constant", Some(bad));
+    let good = format!(
+        "{prefix}(let q (/ 1u (+ n899 1u))) (let r (% -2147483648 -1))
+        (return (vec4 (f32 q) (f32 r) (f32 (i32 -2147483648.0)) (f32 (u32 4294967040.0))))))"
+    );
+    for target in targets() {
+        let shader = compile_report(target, GpuShaderStage::Fragment, "fs", &good);
+        if let Some(text) = shader.code.wgsl() {
+            assert!(!text.contains("nc_runtime_"));
+        }
+        validate(&shader);
+    }
+}
+
+/// Substitution can expose unsupported native constant operations. These
+/// programs qualify module creation only, without evaluating invalid domains.
+fn runtime_sources() -> [&'static str; 3] {
+    [
+        "(module (fn divide ((m mat2) (d i32)) (returns i32) (return (/ 1 d)))
+         (fragment fs () (returns vec4 (location 0))
+         (let q (divide (mat2 (vec2 1.0) (vec2 0.0)) 0)) (return (vec4 (f32 q)))))",
+        "(module (fragment fs () (returns vec4 (location 0))
+         (let a (sqrt -1.0)) (let b (inverseSqrt 0.0)) (let c (asin 2.0)) (let d (acos 2.0))
+         (let e (log -1.0)) (let f (exp 1000.0)) (let g (pow -1.0 0.5))
+         (let h (normalize (vec2 0.0))) (let j (dot (vec2 3e38) (vec2 3e38)))
+         (let k (clamp 1.0 2.0 0.0)) (let l (cross (vec3 3e38) (vec3 3e38)))
+         (let m (mix 3e38 -3e38 3e38)) (let n (distance (vec3 3e38) (vec3 -3e38)))
+         (let o (length (vec4 3e38))) (let p (reflect (vec3 3e38) (vec3 3e38)))
+         (let q (tan 1.0)) (let r (log2 -1.0)) (let s (exp2 1000.0))
+         (return (vec4 a b c d))))",
+        "(module (fragment fs () (returns vec4 (location 0))
+         (let q (select 0 0 true)) (let u (% 1u (u32 q))) (let v (/ 1.0 (f32 q)))
+         (let f (i32 (select 3e38 3e38 false))) (let g (* (mat2 (vec2 3e38) (vec2 0.0)) 3e38))
+         (return (vec4 (f32 u) v (f32 f) (f32 (u32 -0.75))))))",
+    ]
+}
+
+/// The marked operand and its typed identity helper both consume output quota.
+#[test]
+fn expanded_operands_remain_runtime_values() {
+    for source in runtime_sources() {
+        for target in targets() {
+            let shader = compile_report(target, GpuShaderStage::Fragment, "fs", source);
+            validate(&shader);
+            if let Some(text) = shader.code.wgsl() {
+                assert!(text.contains("fn nc_runtime_"), "{text}");
+                let compiler = Compiler::new(target).unwrap();
+                assert!(matches!(
+                    compiler.compile(GpuShaderStage::Fragment, source, "fs", shader.byte_len() - 1),
+                    Err(CompileError::Limit)
+                ));
+            }
+        }
+    }
+}
+
 /// Validates actual generated WGSL through WGPU's native checked module path.
 #[test]
 #[cfg(feature = "wgpu")]
@@ -351,7 +523,7 @@ fn generated_wgsl_passes_native_module_validation() {
         let error = pollster::block_on(scope.pop());
         assert!(error.is_none(), "invalid WGSL for {source}:\n{text}\n{error:?}");
     };
-    for source in literal_sources() {
+    for source in literal_sources().chain(runtime_sources()) {
         let shader = compile_report(ShaderTarget::Wgsl, GpuShaderStage::Fragment, "fs", source);
         validate(source, shader.code.wgsl().unwrap());
     }
