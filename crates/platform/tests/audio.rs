@@ -86,7 +86,11 @@ fn native_playback_capture_and_owned_failures() {
         capacity_frames: 128,
         ..AudioConfig::stereo()
     };
-    check_device_teardown(config);
+    for capacity_frames in [128, 256, 511, 512, AudioConfig::stereo().capacity_frames] {
+        for channels in [AudioChannels::Mono, AudioChannels::Stereo] {
+            check_device_teardown(AudioConfig { capacity_frames, channels, ..config });
+        }
+    }
     let capabilities = neocogi_platform::audio::capabilities().unwrap();
     let info = capabilities.info().into_result().unwrap();
     assert_eq!(info.backend, AudioBackend::Sdl);

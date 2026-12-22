@@ -135,6 +135,12 @@ frames. Invalid requests write/consume nothing. Playback commits all or returns
 Limit without waiting for space. Capture returns available complete frames,
 including zero, initializing only that prefix. Excess newest capture frames drop.
 
+SDL requests the largest power of two up to 512 frames that fits the queue.
+Before Ready, both directions require the requested rate and channel count and
+a positive obtained callback length within capacity. A mismatch closes the
+paused device and reports `AUDIO_E_BACKEND`. Smaller queues can require more
+frequent scheduling. Late producers and consumers can still lose frames.
+
 SDL callbacks reserve queues before opening, allocate no Rust storage and invoke
 no application/COM code. Application copies use SDL's required short device lock.
 The bundled private AudioWorklet uses bounded output storage and capture credits

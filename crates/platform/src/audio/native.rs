@@ -81,6 +81,20 @@ struct Native<C: AudioCallback> {
 }
 
 impl<C: AudioCallback> Native<C> {
+    /// Assume ownership before inspecting the negotiated format. A failed
+    /// admission follows the same ordered shutdown as an untaken request.
+    fn new(device: AudioDevice<C>, config: AudioConfig) -> Result<Self, AudioError> {
+        let native = Self {
+            device: Some(device),
+            config,
+            state: AudioState::Paused,
+            counters: (0, 0),
+        };
+        let obtained = native.device.as_ref().expect("just opened").spec();
+        check_spec(config, obtained)?;
+        Ok(native)
+    }
+
     /// Close the device while its SDL audio subsystem guard is still live.
     /// In sdl2 0.38 ordinary field destruction drops the guard first, which can
     /// shut down the last device before its ID is closed. The consuming API
@@ -128,6 +142,37 @@ pub(super) fn capabilities() -> AudioCapabilities {
     capabilities
 }
 
+/// A validated queue has at least 128 frames. SDL requests a power of two
+/// and holds the callback lock for the entire transfer in either direction.
+fn callback_frames(capacity: u32) -> u16 {
+    (1_u32 << capacity.min(512).ilog2()) as u16
+}
+
+/// An alternate quantum is usable if a single callback still fits. The
+/// application PCM layout and time base cannot change during negotiation.
+fn check_spec(config: AudioConfig, spec: &sdl2::audio::AudioSpec) -> Result<(), AudioError> {
+    if spec.samples == 0
+        || u32::from(spec.samples) > config.capacity_frames
+        || spec.freq != config.sample_rate as i32
+        || spec.channels != config.channels.count() as u8
+    {
+        return Err(AudioError::new(
+            AUDIO_E_BACKEND,
+            format!(
+                "SDL requested {} Hz, {} channels, {} frames (capacity {}), obtained {} Hz, {} channels, {} frames",
+                config.sample_rate,
+                config.channels.count(),
+                callback_frames(config.capacity_frames),
+                config.capacity_frames,
+                spec.freq,
+                spec.channels,
+                spec.samples
+            ),
+        ));
+    }
+    Ok(())
+}
+
 /// Open SDL audio alone: no video subsystem, event pump, native window or graphics API is initialized.
 pub(super) fn open(direction: AudioDirection, config: AudioConfig) -> RequestState {
     let result = (|| -> Result<Stream, AudioError> {
@@ -137,28 +182,18 @@ pub(super) fn open(direction: AudioDirection, config: AudioConfig) -> RequestSta
         let desired = AudioSpecDesired {
             freq: Some(config.sample_rate as i32),
             channels: Some(config.channels.count() as u8),
-            samples: Some(512),
+            samples: Some(callback_frames(config.capacity_frames)),
         };
         if direction == AudioDirection::Playback {
             let device = audio
                 .open_playback(None, &desired, |_| Output(pcm))
                 .map_err(|error| AudioError::new(AUDIO_E_BACKEND, error))?;
-            Ok(Stream::Playback(Playback(Native {
-                device: Some(device),
-                config,
-                state: AudioState::Paused,
-                counters: (0, 0),
-            })))
+            Ok(Stream::Playback(Playback(Native::new(device, config)?)))
         } else {
             let device = audio
                 .open_capture(None, &desired, |_| Input(pcm))
                 .map_err(|error| AudioError::new(AUDIO_E_BACKEND, error))?;
-            Ok(Stream::Capture(Capture(Native {
-                device: Some(device),
-                config,
-                state: AudioState::Paused,
-                counters: (0, 0),
-            })))
+            Ok(Stream::Capture(Capture(Native::new(device, config)?)))
         }
     })();
     match result {
@@ -253,6 +288,81 @@ impl Capture {
 #[cfg(test)]
 mod tests {
     use super::*;
+    /// The first transfer fits even when no producer or consumer can run
+    /// during the callback. A genuinely empty/full queue still counts loss.
+    #[test]
+    fn one_callback_fits_each_queue() {
+        for (capacity_frames, count) in [(128, 128), (256, 256), (511, 256), (512, 512), (AudioConfig::stereo().capacity_frames, 512)] {
+            assert_eq!(callback_frames(capacity_frames), count);
+            for channels in [AudioChannels::Mono, AudioChannels::Stereo] {
+                let config = AudioConfig {
+                    capacity_frames,
+                    channels,
+                    ..AudioConfig::stereo()
+                };
+                let mut output = Output(Pcm::new(config).unwrap());
+                let mut input = Input(Pcm::new(config).unwrap());
+                let capacity = capacity_frames as usize * channels.count() as usize;
+                output.0.samples.resize(capacity, 0.25);
+                let mut samples = vec![f32::NAN; usize::from(count) * channels.count() as usize];
+                output.callback(&mut samples);
+                input.callback(&mut samples);
+                assert!(samples.iter().all(|s| *s == 0.25));
+                assert!(input.0.samples.iter().eq(&samples));
+                assert_eq!(output.0.frames(), capacity_frames as usize - usize::from(count));
+                assert_eq!(input.0.frames(), usize::from(count));
+                assert_eq!((output.0.silent, input.0.dropped), (0, 0));
+                output.0.samples.clear();
+                input.0.samples.resize(capacity, 1.);
+                input.callback(&mut samples);
+                output.callback(&mut samples);
+                assert_eq!((output.0.silent, input.0.dropped), (u64::from(count), u64::from(count)));
+                assert!(samples.iter().all(|s| *s == 0.));
+            }
+        }
+    }
+
+    /// Open an actual device with a larger callback than a second request
+    /// admits. Reopening immediately checks that rejection closed the ID.
+    #[test]
+    #[ignore = "requires isolated SDL_AUDIODRIVER=dummy"]
+    fn negotiated_callback_admission_and_shutdown() {
+        let sdl = sdl2::init().unwrap();
+        let config = AudioConfig {
+            capacity_frames: 511,
+            ..AudioConfig::stereo()
+        };
+        let desired = AudioSpecDesired {
+            freq: Some(48000),
+            channels: Some(2),
+            samples: Some(256),
+        };
+        let open_device = || {
+            sdl.audio()
+                .unwrap()
+                .open_playback(None, &desired, |_| Output(Pcm::new(config).unwrap()))
+                .unwrap()
+        };
+        let device = open_device();
+        let spec = *device.spec();
+        assert_eq!(spec.samples, 256);
+        check_spec(config, &sdl2::audio::AudioSpec { samples: 128, ..spec }).unwrap();
+        for bad in [
+            sdl2::audio::AudioSpec { samples: 0, ..spec },
+            sdl2::audio::AudioSpec { samples: 512, ..spec },
+            sdl2::audio::AudioSpec { freq: 44100, ..spec },
+            sdl2::audio::AudioSpec { channels: 1, ..spec },
+        ] {
+            assert_eq!(check_spec(config, &bad).unwrap_err().status, AUDIO_E_BACKEND);
+        }
+        sdl2::clear_error();
+        let error = Native::new(device, AudioConfig { capacity_frames: 128, ..config }).err().unwrap();
+        assert_eq!(error.status, AUDIO_E_BACKEND);
+        assert!(error.message.contains("128") && error.message.contains("256"));
+        assert_eq!(sdl2::get_error(), "");
+        drop(Native::new(open_device(), config).unwrap());
+    }
+
     /// Callbacks preserve channel ordering, initialize starvation output, drop newest overflow and allocate once.
     #[test]
     fn bounded_pcm_callbacks() {
