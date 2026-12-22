@@ -44,7 +44,15 @@ struct Options {
 impl Options {
     /// Parses the small native-only command line; malformed options never start graphics.
     fn parse(model: &str, args: impl Iterator<Item = String>) -> Result<Option<Self>, String> {
-        let launch = neocogi_platform_examples::LaunchArguments::parse(args).map_err(|error| error.to_string())?;
+        let args: Vec<_> = args.collect();
+        // The shared backend parser removes its option before application parsing.
+        // Admit path values first so a missing path cannot acquire a later token.
+        for (index, option) in args.iter().enumerate() {
+            if matches!(option.as_str(), "--asset" | "--environment") && args.get(index + 1).is_none_or(|value| value.is_empty() || value.starts_with("--")) {
+                return Err(format!("{option} requires one local path"));
+            }
+        }
+        let launch = neocogi_platform_examples::LaunchArguments::parse(args.into_iter()).map_err(|error| error.to_string())?;
         let assets = neocogi_platform_examples::assets_directory().map_err(|error| error.to_string())?;
         let mut options = Self {
             backend: launch.backend,
@@ -80,7 +88,8 @@ impl Options {
             match option.as_str() {
                 "--asset" if explicit_path.is_none() && !value.is_empty() && !value.starts_with("--") => explicit_path = Some(PathBuf::from(value)),
                 "--asset" => return Err("--asset requires one local path".into()),
-                "--environment" => options.environment = PathBuf::from(value),
+                "--environment" if !value.is_empty() && !value.starts_with("--") => options.environment = PathBuf::from(value),
+                "--environment" => return Err("--environment requires one local path".into()),
                 "--exposure" => {
                     options.exposure = value
                         .parse::<f32>()
@@ -183,7 +192,11 @@ mod tests {
             vec!["--frames"],
             vec!["--ncb", "--ncb"],
             vec!["--asset", "--ncb"],
+            vec!["--asset", "--backend", "vulkan", "later.glb"],
             vec!["--asset", "first", "--asset", "second"],
+            vec!["--environment"],
+            vec!["--environment", ""],
+            vec!["--environment", "--backend", "vulkan", "later.hdr"],
             vec!["--frames", "0"],
             vec!["--frames", "-1"],
             vec!["--time", "NaN"],

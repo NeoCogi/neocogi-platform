@@ -18,6 +18,31 @@ mod triangle_asset;
 use neocogi_com_sdk::{ComStringExt, NC_E_INVALID_ARG, NcCopyFromBufferOffset, PluginOrigin, guid_from_qualified_name};
 use std::path::Path;
 
+/// Rejecting root records any window request made before argument validation.
+#[neocogi_com_sdk::com_object(persist = false, interfaces(Platform))]
+struct WindowProbe {
+    /// Shared result observable after COM drops its temporary root.
+    calls: std::rc::Rc<std::cell::Cell<usize>>,
+}
+
+use neocogi_platform_contracts::render::{abi::*, platform::*};
+use neocogi_com_sdk::{ComArc, ComBox, ComResult, NcStatus};
+impl Platform for WindowProbe {
+    /// Audio is unrelated to viewer presentation.
+    fn audio_capabilities(&self) -> ComResult<ComArc<IAudioCapabilitiesAbi>, NcStatus> {
+        ComResult::Err(NC_E_INVALID_ARG)
+    }
+    /// Audio is unrelated to viewer presentation.
+    fn open_audio(&self, _: AudioDirection, _: AudioConfig) -> ComResult<ComBox<IAudioOpenRequestAbi>, NcStatus> {
+        ComResult::Err(NC_E_INVALID_ARG)
+    }
+    /// A valid path would attempt a window and fail through this probe.
+    fn create_window_result(&self, _: NcCopyFromBufferOffset<'_, u8>, _: Size) -> ComResult<ComBox<IWindowCreationResultAbi>, NcStatus> {
+        self.calls.set(self.calls.get() + 1);
+        ComResult::Err(NC_E_INVALID_ARG)
+    }
+}
+
 /// The loader uses the application's COM registry in both Platform assemblies.
 /// Invalid wire arguments never reach filesystem import.
 #[test]
@@ -124,6 +149,159 @@ fn viewer_session_outlives_source_and_reports_a_single_run() {
     let message = error.to_string_bounded(neocogi_scene_contracts::MAX_DIAGNOSTIC_BYTES).unwrap();
     assert_eq!(message.len(), neocogi_scene_contracts::MAX_DIAGNOSTIC_BYTES);
     assert!(message.starts_with(&format!("read HDR: {cause}")), "{message}");
+}
+
+/// Each malformed first attempt owns its reason and releases the prepared scene.
+#[test]
+fn viewer_first_attempt_validation_is_durable() {
+    use neocogi_viewer_contracts::abi::{Playback, ViewerOptions};
+    let mut host = assembly::staged();
+    let calls = std::rc::Rc::new(std::cell::Cell::new(0));
+    let platform: ComArc<PlatformAbi> = ComArc::new(WindowProbe { calls: calls.clone() });
+    let viewer = host.viewer().unwrap();
+    let dir = tempfile::tempdir().unwrap();
+    let asset = triangle_asset::write_triangle(dir.path(), None, None, |_, _, _| {});
+    let source = launch::load_scene(&host.loader(Source::Gltf).unwrap(), &asset).unwrap();
+    let defaults = ViewerOptions {
+        frames: 0,
+        playback: Playback::Live,
+        exposure: 1.,
+        skybox: false,
+    };
+    let cases = [
+        (1, &b"title"[..], 0, &b"missing.hdr"[..], defaults, "title"),
+        (0, &b""[..], 0, &b"missing.hdr"[..], defaults, "title"),
+        (0, &b"a\0b"[..], 0, &b"missing.hdr"[..], defaults, "title"),
+        (0, &b"\xff"[..], 0, &b"missing.hdr"[..], defaults, "title"),
+        (0, &b"Viewer"[..], 1, &b"missing.hdr"[..], defaults, "environment"),
+        (0, &b"Viewer"[..], 0, &b""[..], defaults, "environment"),
+        (0, &b"Viewer"[..], 0, &b"bad\0hdr"[..], defaults, "environment"),
+        (0, &b"Viewer"[..], 0, &b"\xff"[..], defaults, "environment"),
+        (0, &b"Viewer"[..], 0, &b"missing.hdr"[..], ViewerOptions { exposure: 0., ..defaults }, "options"),
+        (
+            0,
+            &b"Viewer"[..],
+            0,
+            &b"missing.hdr"[..],
+            ViewerOptions { exposure: f32::NAN, ..defaults },
+            "options",
+        ),
+        (
+            0,
+            &b"Viewer"[..],
+            0,
+            &b"missing.hdr"[..],
+            ViewerOptions {
+                playback: Playback::Fixed(f32::INFINITY),
+                ..defaults
+            },
+            "options",
+        ),
+        (
+            0,
+            &b"Viewer"[..],
+            0,
+            &b"missing.hdr"[..],
+            ViewerOptions {
+                playback: Playback::Fixed(-1.),
+                ..defaults
+            },
+            "options",
+        ),
+    ];
+    let mut reasons = Vec::new();
+    for (title_offset, title, environment_offset, environment, options, field) in cases {
+        let mut session = viewer.prepare(source.as_com_ref()).into_result().unwrap();
+        assert!(session.diagnostic().into_result().unwrap().to_string().unwrap().is_empty());
+        assert_eq!(
+            session
+                .run(
+                    platform.as_com_ref(),
+                    NcCopyFromBufferOffset::new(title_offset, title),
+                    NcCopyFromBufferOffset::new(environment_offset, environment),
+                    options
+                )
+                .into_result(),
+            Err(NC_E_INVALID_ARG)
+        );
+        let first = session.diagnostic().into_result().unwrap();
+        assert_eq!(
+            session
+                .run(
+                    platform.as_com_ref(),
+                    NcCopyFromBufferOffset::new(0, b"valid title"),
+                    NcCopyFromBufferOffset::new(0, b"missing.hdr"),
+                    defaults
+                )
+                .into_result(),
+            Err(NC_E_INVALID_ARG)
+        );
+        let second = session.diagnostic().into_result().unwrap();
+        drop(session);
+        reasons.push((first, second, field));
+    }
+    assert_eq!(calls.get(), 0, "invalid arguments reached Platform");
+    drop(source);
+    drop(viewer);
+    for (first, second, field) in reasons {
+        let first = first.to_string_bounded(neocogi_scene_contracts::MAX_DIAGNOSTIC_BYTES).unwrap();
+        let second = second.to_string_bounded(neocogi_scene_contracts::MAX_DIAGNOSTIC_BYTES).unwrap();
+        assert!(first.contains(field), "{first}");
+        assert_eq!(first, second, "a repeat changed the first reason");
+    }
+}
+
+/// A successful generated COM run keeps an empty first-attempt diagnostic.
+#[test]
+#[cfg(feature = "glow")]
+#[ignore = "requires native SDL GLES and the fetched HDR panorama"]
+fn viewer_success_keeps_an_empty_diagnostic_after_release() {
+    use neocogi_viewer_contracts::abi::{Playback, ViewerOptions};
+    let mut host = assembly::staged();
+    let platform = host.platform(assembly::backend().as_deref(), Application::Viewer(Source::Gltf)).unwrap();
+    let viewer = host.viewer().unwrap();
+    let dir = tempfile::tempdir().unwrap();
+    let asset = triangle_asset::write_triangle(dir.path(), None, None, |_, _, _| {});
+    let source = launch::load_scene(&host.loader(Source::Gltf).unwrap(), &asset).unwrap();
+    let mut session = viewer.prepare(source.as_com_ref()).into_result().unwrap();
+    drop(source);
+    drop(viewer);
+    let environment = Path::new(env!("CARGO_MANIFEST_DIR")).join("gltf/assets/Cannon_Exterior.hdr");
+    assert_eq!(
+        session
+            .run(
+                platform.as_com_ref(),
+                NcCopyFromBufferOffset::new(0, b"viewer success"),
+                NcCopyFromBufferOffset::new(0, environment.to_str().unwrap().as_bytes()),
+                ViewerOptions {
+                    frames: 1,
+                    exposure: 1.,
+                    skybox: false,
+                    playback: Playback::Fixed(0.)
+                }
+            )
+            .into_result(),
+        Ok(1)
+    );
+    assert_eq!(
+        session
+            .run(
+                platform.as_com_ref(),
+                NcCopyFromBufferOffset::new(0, b"repeat"),
+                NcCopyFromBufferOffset::new(0, b"missing.hdr"),
+                ViewerOptions {
+                    frames: 1,
+                    exposure: 1.,
+                    skybox: false,
+                    playback: Playback::Live
+                }
+            )
+            .into_result(),
+        Err(NC_E_INVALID_ARG)
+    );
+    let reason = session.diagnostic().into_result().unwrap();
+    drop(session);
+    assert!(reason.to_string().unwrap().is_empty());
 }
 
 /// Compare every material, pixel, vertex and index as well as several poses.

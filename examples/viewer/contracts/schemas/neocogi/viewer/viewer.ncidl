@@ -26,9 +26,13 @@ struct ViewerOptions {
 /// One prepared scene, consumed by a single presentation attempt.
 interface IViewerSession {
     /// Borrow the selected Platform for the blocking window loop. Title and
-    /// local HDR path are nonempty UTF-8 at offset zero. Return completed frames.
+    /// local HDR path are nonempty UTF-8 at offset zero. Invalid first-attempt
+    /// arguments return NC_E_INVALID_ARG before Platform calls. Presentation
+    /// failures return NC_E_LOAD_FAILED. A second run returns NC_E_INVALID_ARG
+    /// without changing the first attempt's diagnostic. Return completed frames.
     fn run(&mut self, platform: &Platform, title: &[u8], environment: &[u8], options: ViewerOptions) -> ComResult<u64, Status>;
-    /// Read an independently owned UTF-8 reason of at most 16384 bytes after failure, otherwise empty.
+    /// Read an independently owned UTF-8 reason of at most 16384 bytes after
+    /// first-attempt failure, including invalid arguments. Success leaves it empty.
     fn diagnostic(&self) -> ComResult<ComArc<INcString>, Status>;
 }
 

@@ -47,11 +47,42 @@ struct Session {
 }
 
 /// Accept a complete UTF-8 string without embedded terminators.
-fn text<'a>(value: &'a NcCopyFromBufferOffset<'_, u8>) -> Result<&'a str, NcStatus> {
+fn text<'a>(value: &'a NcCopyFromBufferOffset<'_, u8>, field: &'static str) -> Result<&'a str, RunError> {
     if value.offset() != 0 || value.as_slice().is_empty() || value.as_slice().contains(&0) {
-        return Err(NC_E_INVALID_ARG);
+        return Err(RunError {
+            status: NC_E_INVALID_ARG,
+            reason: format!("{field} requires nonempty UTF-8 at offset zero without embedded NUL"),
+        });
     }
-    std::str::from_utf8(value.as_slice()).map_err(|_| NC_E_INVALID_ARG)
+    std::str::from_utf8(value.as_slice()).map_err(|_| RunError {
+        status: NC_E_INVALID_ARG,
+        reason: format!("{field} requires nonempty UTF-8 at offset zero without embedded NUL"),
+    })
+}
+
+/// First-attempt failure preserved independently of both scene and Platform.
+struct RunError {
+    /// Argument errors are distinct from presentation failures.
+    status: NcStatus,
+    /// Bounded when the one-shot result is committed.
+    reason: String,
+}
+
+/// Validate every caller-controlled value before touching Platform.
+fn arguments<'a>(
+    title: &'a NcCopyFromBufferOffset<'_, u8>,
+    environment: &'a NcCopyFromBufferOffset<'_, u8>,
+    options: ViewerOptions,
+) -> Result<(&'a str, &'a std::path::Path), RunError> {
+    let title = text(title, "title")?;
+    let environment = text(environment, "environment")?;
+    if !options.exposure.is_finite() || options.exposure <= 0.0 || matches!(options.playback, Playback::Fixed(t) if !t.is_finite() || t < 0.) {
+        return Err(RunError {
+            status: NC_E_INVALID_ARG,
+            reason: "viewer options require positive finite exposure and finite nonnegative time".into(),
+        });
+    }
+    Ok((title, std::path::Path::new(environment)))
 }
 
 impl IViewerSession for Session {
@@ -70,13 +101,19 @@ impl IViewerSession for Session {
                     return Err(NC_E_INVALID_ARG);
                 }
             };
-            if !options.exposure.is_finite() || options.exposure <= 0.0 || matches!(options.playback, Playback::Fixed(t) if !t.is_finite() || t < 0.) {
-                return Err(NC_E_INVALID_ARG);
+            let outcome = arguments(&title, &environment, options).and_then(|(title, environment)| {
+                present(*scene, platform, title, environment, options).map_err(|reason| RunError { status: NC_E_LOAD_FAILED, reason })
+            });
+            match outcome {
+                Ok(frames) => {
+                    self.state = SessionState::Closed(String::new());
+                    Ok(frames)
+                }
+                Err(error) => {
+                    self.state = SessionState::Closed(neocogi_scene_contracts::failure(error.reason));
+                    Err(error.status)
+                }
             }
-            present(*scene, platform, text(&title)?, std::path::Path::new(text(&environment)?), options).map_err(|message| {
-                self.state = SessionState::Closed(neocogi_scene_contracts::failure(message));
-                NC_E_LOAD_FAILED
-            })
         })
     }
 
