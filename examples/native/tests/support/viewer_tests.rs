@@ -2,6 +2,8 @@
 use super::*;
 use std::cell::RefCell;
 use crate::triangle_asset::write_triangle;
+#[cfg(feature = "test-support")]
+use neocogi_platform_examples::Source;
 #[path = "viewer_inventory.rs"]
 mod inventory;
 #[cfg(all(feature = "test-support", feature = "glow"))]
@@ -97,6 +99,14 @@ fn indexed_camera_reset_keeps_the_mesh_visible() {
         let native = neocogi_platform_examples::sdk::platform::testing::window("indexed glTF camera", requested).unwrap();
         let target = Target::new(native.window).unwrap();
         let size = target.window.size().into_result().unwrap();
+        assert_eq!(
+            size.width.cmp(&size.height),
+            match size.width {
+                48 => std::cmp::Ordering::Less,
+                64 => std::cmp::Ordering::Equal,
+                _ => std::cmp::Ordering::Greater,
+            }
+        );
         // A window manager can widen the request enough to hide the old 250-radius far-plane failure.
         if requested.width == 8 {
             assert!(size.width > 0 && size.height / size.width >= 100, "expected a narrow drawable, got {size:?}");
@@ -1148,4 +1158,79 @@ fn viewer_drains_exactly_one_input_per_poll() {
     send(motion).unwrap();
     assert_eq!(finish_poll(&slot, ComResult::Err(PLATFORM_E_INPUT_LIMIT)), Err(PLATFORM_E_INPUT_LIMIT));
     assert_eq!(slot.get(), None);
+}
+
+/// Both providers must fit the same triangle independently of authored scale.
+#[cfg(all(feature = "test-support", feature = "glow"))]
+#[test]
+#[ignore = "requires native SDL GLES"]
+fn small_models_keep_the_same_pixel_coverage_after_reset_and_zoom() {
+    let _native = NATIVE_SESSION.lock().unwrap();
+    let _runtime = neocogi_com_host::initialize_runtime();
+    let (lighting, atlas_size, atlas_pixels) = camera_lighting(Background::Hidden);
+    for requested in [Size { width: 48, height: 96 }, Size { width: 64, height: 64 }, Size { width: 96, height: 48 }] {
+        let native = neocogi_platform_examples::sdk::platform::testing::window("scale fit", requested).unwrap();
+        let target = Target::new(native.window).unwrap();
+        let size = target.window.size().into_result().unwrap();
+        assert_eq!(size.width.cmp(&size.height), requested.width.cmp(&requested.height));
+        let mut baseline = [None, None, None];
+        for scale in [1e-8f32, 1., 1e20] {
+            let dir = tempfile::tempdir().unwrap();
+            let file = write_triangle(dir.path(), Some([1., 0., 0.]), None, |_, doc, bytes| {
+                let mut positions = Vec::new();
+                floats(&mut positions, [-scale, -scale, 0., scale, -scale, 0., 0., scale, 0.]);
+                bytes[..36].copy_from_slice(&positions);
+                doc["accessors"][0]["min"] = serde_json::json!([-scale, -scale, 0.]);
+                doc["accessors"][0]["max"] = serde_json::json!([scale, scale, 0.]);
+            });
+            let converted = file.with_extension("ncb");
+            let result = std::process::Command::new(env!("CARGO_BIN_EXE_gltf_to_ncb"))
+                .arg(&file)
+                .arg(&converted)
+                .output()
+                .unwrap();
+            assert!(result.status.success(), "{}", String::from_utf8_lossy(&result.stderr));
+            for source in [Source::Gltf, Source::Ncb] {
+                let scene = Scene::snapshot(
+                    snapshot::load(source, if source == Source::Gltf { &file } else { &converted })
+                        .unwrap()
+                        .as_com_ref(),
+                )
+                .unwrap();
+                let (center, radius) = scene.bounds();
+                assert!(radius > 0. && radius.is_finite(), "{scale:e} {source:?}");
+                let mut camera = Camera::new(center, radius, size);
+                let mut graphics = Graphics::new(&scene, prepare_materials(&scene).unwrap(), atlas_size, atlas_pixels.clone(), &target.resources).unwrap();
+                let mut startup = None;
+                for state in 0..3 {
+                    if state == 1 {
+                        camera.input(UiInput::Scroll(Point { x: 0, y: -120 }));
+                        camera.reset()
+                    }
+                    if state == 2 {
+                        camera.input(UiInput::Scroll(Point { x: 0, y: i32::MIN }))
+                    }
+                    assert!(camera.frame().is_ok());
+                    target.render(&mut graphics, &camera, 0., &lighting, (state + 1) as u64).unwrap();
+                    let pixels = native.probe.pixels().unwrap();
+                    let coverage = pixels.as_chunks::<4>().0.iter().filter(|pixel| pixel[0] > 180 && pixel[1] < 80).count();
+                    assert!(coverage > 0, "{scale:e} {source:?} {size:?} {state}");
+                    if state == 0 { startup = Some(coverage); }
+                    if state == 1 {
+                        assert!((coverage as isize - startup.unwrap() as isize).abs() <= 4, "reset must restore startup coverage");
+                    }
+                    if state == 2 {
+                        assert!(coverage > baseline[0].unwrap(), "maximum zoom should enlarge the mesh");
+                    }
+                    match baseline[state] {
+                        None => baseline[state] = Some(coverage),
+                        Some(expected) => assert!(
+                            (coverage as isize - expected as isize).abs() <= 4,
+                            "{scale:e} {source:?} {size:?} {state}: {coverage} versus {expected}"
+                        ),
+                    }
+                }
+            }
+        }
+    }
 }

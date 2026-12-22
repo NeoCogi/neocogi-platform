@@ -273,7 +273,9 @@ impl ValidatedScene {
         // Scale-aware length keeps a representable radius even when squaring its components
         // would overflow. An unrepresentable or nonfinite radius is reported as infinity.
         let radius = extent.checked_length().unwrap_or(f32::INFINITY);
-        (center.to_array(), radius.max(0.001))
+        // A point scene needs a finite fit. Preserve every positive scale,
+        // including values smaller than the historical floor.
+        (center.to_array(), if radius == 0.0 { 0.001 } else { radius })
     }
 }
 
