@@ -1,5 +1,5 @@
 //! Lexical assignment resolution and inferred mutability, before shared type validation.
-use super::{Diagnostic, Node, Value, form};
+use super::{Diagnostic, Node, Value, SUBSCRIPT, form};
 use std::collections::{BTreeMap, BTreeSet};
 
 /// Parameter writes get a private local copy; ordinary locals identify their original declaration.
@@ -52,7 +52,7 @@ fn root<'a, 'b>(node: &'b Node<'a>) -> Option<&'b str> {
         return Some(name);
     }
     let values = node.list().ok()?;
-    if values.len() == 3 && matches!(values[0].atom().ok(), Some("." | "index")) {
+    if values.len() == 3 && matches!(values[0].atom().ok(), Some("." | SUBSCRIPT)) {
         root(&values[1])
     } else {
         None

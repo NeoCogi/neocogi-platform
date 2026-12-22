@@ -3,6 +3,9 @@
 use super::Diagnostic;
 use std::borrow::Cow;
 
+/// Both frontends lower a subscript to this operator. Python calls carry a separate tag.
+pub(super) const SUBSCRIPT: &str = "index";
+
 /// An atom or parenthesized sequence with its original source position.
 #[derive(Clone, Debug)]
 pub(crate) struct Node<'a> {
@@ -111,6 +114,16 @@ fn sexp(source: &str) -> Result<Node<'_>, Diagnostic> {
     if values.first().and_then(|node| node.atom().ok()) != Some("module") {
         return Err(root.error("expected (module ...)"));
     }
+    // Only this dialect conflates calls and operators. Leave other declarations
+    // and binding rules to the shared validator, including non-callable names.
+    for declaration in &values[1..] {
+        if let Ok([head, name, ..]) = declaration.list()
+            && matches!(head.atom().ok(), Some("fn" | "struct"))
+            && name.atom().ok() == Some(SUBSCRIPT)
+        {
+            return Err(name.error("index is reserved for subscripting"));
+        }
+    }
     Ok(root)
 }
 
@@ -169,6 +182,7 @@ impl<'a> Reader<'a> {
                 Node::form(offset, children)
             }
             Some(b')') => Err(error("unexpected closing parenthesis")),
+            Some(b'$') => Err(error("private frontend atom")),
             None => Err(error("expected a form")),
             _ => {
                 while let Some(&byte) = bytes.get(self.cursor) {

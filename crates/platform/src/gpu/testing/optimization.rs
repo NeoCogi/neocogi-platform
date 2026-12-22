@@ -53,6 +53,21 @@ pub struct Case {
 pub fn cases() -> Vec<Case> {
     let definitions = [
         (
+            "helper_black",
+            "(fn pick ((v vec4) (i i32)) (returns f32) (return 0.0))",
+            "(return (vec4 (pick (vec4 1.0) 0)))",
+            [[0; 4]; 8],
+            false,
+        ),
+        (
+            "helper_gray",
+            "(fn pick ((v vec4) (i i32)) (returns f32) (return 0.5))",
+            "(return (vec4 (pick (vec4 1.0) 0)))",
+            [[128; 4]; 8],
+            false,
+        ),
+        ("subscript_white", "", "(return (vec4 (index (vec4 1.0) 0)))", [[255; 4]; 8], false),
+        (
             "uniform_nested_fields",
             "",
             r#"(let i (- (i32 (. p x)) 1))

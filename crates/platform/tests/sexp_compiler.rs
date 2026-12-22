@@ -361,6 +361,37 @@ fn rejected_source(source: &str, reason: &str, location: Option<&str>) {
     }
 }
 
+/// S-expression operators take precedence, so no public declaration may hide a call.
+#[test]
+fn subscript_and_private_spellings_reject_at_the_source_token() {
+    for value in ["0.0", "0.5"] {
+        let source = format!(
+            "(module (fn index ((v vec4) (i i32)) (returns f32) (return {value})) (fragment fs () (returns vec4 (location 0)) (return (vec4 (index (vec4 1.0) 0)))))"
+        );
+        rejected_source(&source, "reserved for subscripting", Some("index"));
+    }
+    for declaration in ["(struct index (v vec4))", "(fn index () (returns f32) (return 0.0))"] {
+        rejected_source(
+            &format!("(module {declaration} (fragment fs () (returns vec4 (location 0)) (return (vec4 1.0))))"),
+            "reserved for subscripting",
+            Some("index"),
+        );
+    }
+    for form in ["($pass)", "(let x ($call pick))", "(let x ($array 1))", "(let x $private)"] {
+        rejected_source(
+            &format!("(module (fragment fs () (returns vec4 (location 0)) {form} (return (vec4 1.0))))"),
+            "private",
+            Some("$"),
+        );
+    }
+    for target in targets() {
+        let source = "(module ; $call
+          (struct Data (index f32)) (fn pick ((index Data)) (returns f32) (return (. index index)))
+          (fragment fs () (returns vec4 (location 0)) (let index (Data 1.0)) (return (vec4 (pick index)))))";
+        validate(&compile_report(target, GpuShaderStage::Fragment, "fs", source));
+    }
+}
+
 /// Names that would read as literals or zero-initialized types cannot declare values.
 #[test]
 fn ambiguous_values_reject_at_the_binding() {

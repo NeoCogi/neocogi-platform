@@ -4,7 +4,7 @@ mod lex;
 mod locals;
 use super::{
     Diagnostic,
-    syntax::{Node, Value},
+    syntax::{Node, Value, SUBSCRIPT},
 };
 use lex::{Kind, Token};
 use std::collections::BTreeSet;
@@ -112,7 +112,7 @@ fn writable_path(node: &Node<'_>) -> bool {
     let Ok(values) = node.list() else {
         return false;
     };
-    values.len() == 3 && matches!(values[0].atom().ok(), Some("." | "index")) && writable_path(&values[1])
+    values.len() == 3 && matches!(values[0].atom().ok(), Some("." | SUBSCRIPT)) && writable_path(&values[1])
 }
 /// Python precedence, with right-associative power above unary signs.
 fn infix(kind: Kind<'_>) -> Option<(&'static str, u8, u8)> {
@@ -495,7 +495,7 @@ impl<'a> Parser<'a> {
     /// Capture only writable-path indices, preserving the original root and projection order.
     fn capture_indices(&mut self, mut target: Node<'a>, prefix: &mut Vec<Node<'a>>) -> Result<Node<'a>, Diagnostic> {
         if let Value::List(values) = &mut target.value {
-            let index = values.first().and_then(|node| node.atom().ok()) == Some("index");
+            let index = values.first().and_then(|node| node.atom().ok()) == Some(SUBSCRIPT);
             let field = values.first().and_then(|node| node.atom().ok()) == Some(".");
             if (index || field) && values.len() == 3 {
                 values[1] = self.capture_indices(values[1].clone(), prefix)?;
@@ -573,7 +573,7 @@ impl<'a> Parser<'a> {
                     let offset = self.next().offset;
                     let index = self.expression(0)?;
                     self.expect(Kind::Symbol("]"), "expected ']' after index")?;
-                    left = form(offset, "index", vec![left, index])?;
+                    left = form(offset, SUBSCRIPT, vec![left, index])?;
                     continue;
                 }
                 Kind::Symbol("(") => {

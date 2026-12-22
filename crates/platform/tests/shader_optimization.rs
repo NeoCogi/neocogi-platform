@@ -16,7 +16,11 @@ fn aggregate_corpus_validates_for_every_enabled_output() {
     for case in optimization::cases() {
         for target in targets() {
             for (stage, entry) in [(GpuShaderStage::Vertex, "vs"), (GpuShaderStage::Fragment, "fs")] {
-                let shader = compile(target, stage, &case.source, entry);
+                let shader = if stage == GpuShaderStage::Fragment {
+                    fragment_artifact(target, &case.source)
+                } else {
+                    compile(target, stage, &case.source, entry)
+                };
                 validate(&shader);
                 assert_eq!(
                     shader.uniforms.len(),
@@ -124,7 +128,7 @@ fn computed_indices_preserve_artifact_limits() {
     }
     let compiler = Compiler::new(ShaderTarget::Wgsl).unwrap();
     for source in indexed_sources() {
-        let size = store_artifact(ShaderTarget::Wgsl, &source).byte_len();
+        let size = fragment_artifact(ShaderTarget::Wgsl, &source).byte_len();
         assert!(compiler.compile(GpuShaderStage::Fragment, &source, "fs", size).is_ok());
         assert!(matches!(
             compiler.compile(GpuShaderStage::Fragment, &source, "fs", size - 1),
@@ -138,7 +142,7 @@ fn computed_indices_preserve_artifact_limits() {
 #[test]
 #[ignore = "requires a native WGPU adapter"]
 fn computed_indices_pass_native_wgsl_validation() {
-    validate_native_wgsl(indexed_sources().iter().map(|source| store_artifact(ShaderTarget::Wgsl, source)));
+    validate_native_wgsl(indexed_sources().iter().map(|source| fragment_artifact(ShaderTarget::Wgsl, source)));
 }
 
 /// RHS evaluation categories with distinct emitted operations.
@@ -248,7 +252,7 @@ const STORE_CASES: [(StoreValue, StoreTarget); 8] = [
 ];
 
 /// Exercises the generated application boundary and preserves the COM result on source failure.
-fn compile_store(target: ShaderTarget, source: &str) -> ComArc<IShaderCompilationAbi> {
+fn compile_fragment(target: ShaderTarget, source: &str) -> ComArc<IShaderCompilationAbi> {
     let factory: ComArc<ShaderCompilerFactoryAbi> = ComArc::new(Factory);
     factory
         .create(target)
@@ -267,8 +271,8 @@ fn compile_store(target: ShaderTarget, source: &str) -> ComArc<IShaderCompilatio
 }
 
 /// Copies one successful fragment artifact through the generated COM result getters.
-fn store_artifact(target: ShaderTarget, source: &str) -> Shader {
-    let report = compile_store(target, source);
+fn fragment_artifact(target: ShaderTarget, source: &str) -> Shader {
+    let report = compile_fragment(target, source);
     assert_eq!(
         report.status().into_result().unwrap(),
         NC_OK.code(),
@@ -327,7 +331,7 @@ fn assert_text_store_order(text: &str, gl: bool, value: StoreValue, target: Stor
 fn indexed_stores_prepare_all_operands_in_source_order() {
     for target in targets() {
         for (value, path) in STORE_CASES {
-            let shader = store_artifact(target, &store_source(value, path, false));
+            let shader = fragment_artifact(target, &store_source(value, path, false));
             validate(&shader);
             match shader.code {
                 ShaderCode::Wgsl(text) => assert_text_store_order(&text, false, value, path),
@@ -337,7 +341,7 @@ fn indexed_stores_prepare_all_operands_in_source_order() {
                 #[cfg(not(feature = "vulkan"))]
                 ShaderCode::SpirV(_) => unreachable!(),
             }
-            let rejected = compile_store(target, &store_source(value, path, true));
+            let rejected = compile_fragment(target, &store_source(value, path, true));
             assert_eq!(rejected.status().into_result().unwrap(), NC_E_INVALID_ARG.code());
             assert!(
                 rejected
@@ -441,7 +445,7 @@ fn indexed_stores_pass_native_wgsl_validation() {
     validate_native_wgsl(
         STORE_CASES
             .into_iter()
-            .map(|(value, path)| store_artifact(ShaderTarget::Wgsl, &store_source(value, path, false))),
+            .map(|(value, path)| fragment_artifact(ShaderTarget::Wgsl, &store_source(value, path, false))),
     );
 }
 

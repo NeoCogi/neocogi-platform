@@ -147,6 +147,11 @@ member selection and can use those names. Assignment requires a mutable local or
 single component, or indexed element. Resource writes and mutable globals are
 absent. Conditions are bool; every path of a value-returning function must return.
 
+In S-expressions, `index` in operator position always selects a subscript.
+It cannot name a helper or structure, even an unused one. It can name fields,
+parameters, locals, resources and entries. Atoms starting with `$` are private
+to frontend lowering. Python-like `index(v, i)` calls a helper and `v[i]` subscripts.
+
 Expressions include `(. VALUE MEMBER_OR_SWIZZLE)`, `(index VALUE INDEX)`, typed
 constructors, helper calls, unary `- ! ~`, arithmetic `+ - * / %`, comparisons,
 integer bit operations/shifts, and scalar `&& ||`. Shifts use the low five bits

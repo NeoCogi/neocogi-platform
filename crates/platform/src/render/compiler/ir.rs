@@ -2,7 +2,7 @@
 use super::{
     Diagnostic,
     arithmetic::{self, Facts, UNKNOWN},
-    syntax::{Node, Value},
+    syntax::{Node, Value, SUBSCRIPT},
 };
 use neocogi_platform_contracts::render::{
     abi::GpuShaderStage,
@@ -1340,7 +1340,7 @@ impl<'a> Checker<'a> {
             }
             return Ok((Expr::new(ty, kind), facts));
         }
-        if !explicit_call && op == Some("index") {
+        if !explicit_call && op == Some(SUBSCRIPT) {
             arity(node, v, 3)?;
             let base = self.expr(&v[1])?;
             let index = self.expr(&v[2])?;

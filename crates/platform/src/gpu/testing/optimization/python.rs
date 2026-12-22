@@ -22,6 +22,21 @@ def vs(i: builtin[u32, vertex_index]) -> builtin[vec4, position]:
 pub(super) fn cases() -> Vec<Case> {
     let definitions = [
         (
+            "python_helper_black",
+            "def index(v: vec4, i: i32) -> f32:\n    return 0.0\n",
+            "    return vec4(index(vec4(1.0), 0))\n",
+            [[0; 4]; 8],
+            false,
+        ),
+        (
+            "python_helper_gray",
+            "def index(v: vec4, i: i32) -> f32:\n    return 0.5\n",
+            "    return vec4(index(vec4(1.0), 0))\n",
+            [[128; 4]; 8],
+            false,
+        ),
+        ("python_subscript_white", "", "    return vec4(vec4(1.0)[0])\n", [[255; 4]; 8], false),
+        (
             "python_index_snapshot",
             "",
             r#"    i = i32(p.x) - 1
