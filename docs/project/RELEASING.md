@@ -37,7 +37,9 @@ also include `docs/images`, screenshot credits/license notices and the saved
 limited shader benchmark in `docs/benchmarks`. Their READMEs contain standalone
 static/dynamic setup, feature selection and repository example commands. Release
 inspection rejects either archive if any required documentation asset is missing.
-The SDK's copies are canonical; the shim ships byte-identical documentation assets.
+Before building either consumer, qualification compares all eight shared files
+in the extracted SDK and shim byte for byte. If one differs, update the shim
+from the canonical SDK copy and rebuild both archives.
 The root README links directly to the SDK's images and measurement report.
 
 Other repository guides remain outside crate archives; each package's README is

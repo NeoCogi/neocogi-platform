@@ -14,12 +14,14 @@ use std::{
 
 /// Canonical source owner must be published before its implementation consumers.
 const CONTRACTS: &str = "neocogi-platform-contracts";
+/// Canonical documentation owner in the extracted release set.
+const SDK: &str = "neocogi-platform";
 /// The normal native provider selected by the extracted consumers.
 const SHIM: &str = "neocogi-platform-dylib";
 /// Complete authored declarations, including platform PCM services.
 const SCHEMA_COUNT: usize = 10;
 /// The complete release set; adding a workspace tool must not add a published crate.
-const RELEASE_ORDER: &[&str] = &[CONTRACTS, "neocogi-platform", SHIM];
+const RELEASE_ORDER: &[&str] = &[CONTRACTS, SDK, SHIM];
 /// Files needed by each implementation package's self-contained README.
 /// The SDK owns the canonical screenshots/report; the final shim packages matching copies.
 const DOCUMENTATION_FILES: &[&str] = &[
@@ -171,7 +173,7 @@ fn inspect_archive(bytes: &[u8], package: &Package) -> Result<String> {
     for required in ["Cargo.toml", "README.md", "LICENSE"] {
         ensure!(files.contains(&format!("{prefix}/{required}")), "missing regular {required} in {prefix}");
     }
-    if matches!(package.name.as_str(), "neocogi-platform" | "neocogi-platform-dylib") {
+    if matches!(package.name.as_str(), SDK | SHIM) {
         for required in DOCUMENTATION_FILES {
             ensure!(
                 files.contains(&format!("{prefix}/{required}")),
@@ -200,6 +202,21 @@ fn inspect_and_unpack_archive(bytes: &[u8], package: &Package, destination: &Pat
     let prefix = inspect_archive(bytes, package)?;
     tar::Archive::new(GzDecoder::new(bytes)).unpack(destination)?;
     Ok(prefix)
+}
+
+/// Compare one pair at a time after archive membership and regular-file
+/// checks. Package-specific READMEs and manifests intentionally differ.
+fn compare_documentation(manifests: &BTreeMap<&str, PathBuf>) -> Result<()> {
+    let sdk = manifests[SDK].parent().context("SDK manifest has no parent")?;
+    let shim = manifests[SHIM].parent().context("shim manifest has no parent")?;
+    for file in DOCUMENTATION_FILES {
+        let read = |root: &Path| {
+            let path = root.join(file);
+            fs::read(&path).with_context(|| format!("read packaged documentation {}", path.display()))
+        };
+        ensure!(read(sdk)? == read(shim)?, "packaged {SDK} and {SHIM} differ at {file}");
+    }
+    Ok(())
 }
 
 /// Copy the authored consumer fixture without retaining a checkout dependency or target cache.
@@ -387,6 +404,7 @@ pub(crate) fn qualify(source: &Workspace, allow_dirty: bool, offline: bool, stab
         dependency.insert("path".into(), toml::Value::String(path));
         patches.insert((*name).to_owned(), toml::Value::Table(dependency));
     }
+    compare_documentation(&expected)?;
     manifest
         .get_mut("workspace")
         .and_then(toml::Value::as_table_mut)
@@ -442,7 +460,7 @@ pub(crate) fn qualify(source: &Workspace, allow_dirty: bool, offline: bool, stab
             "--test",
             "shader_optimization",
             "-p",
-            "neocogi-platform",
+            SDK,
             "--features",
             "test-support,glow",
         ],
@@ -454,7 +472,7 @@ pub(crate) fn qualify(source: &Workspace, allow_dirty: bool, offline: bool, stab
         &[
             "test",
             "-p",
-            "neocogi-platform",
+            SDK,
             "--features",
             "test-support,shader-python,glow",
             "--test",

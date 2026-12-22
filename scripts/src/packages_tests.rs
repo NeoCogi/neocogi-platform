@@ -210,7 +210,7 @@ fn archive(directory: &Path, owner: &str, omitted: &[&str], dependency: &str, ex
             files.insert(format!("schemas/{index}.ncidl"), "declaration".into());
         }
     }
-    if matches!(owner, "neocogi-platform" | "neocogi-platform-dylib") {
+    if matches!(owner, SDK | SHIM) {
         for name in DOCUMENTATION_FILES {
             files.insert((*name).to_owned(), "Packaged documentation fixture".into());
         }
@@ -248,6 +248,35 @@ fn normalized_registry_inputs() {
     let directory = tempfile::tempdir().unwrap();
     let archive = archive(directory.path(), "library", &[], "[dependencies.helper]\nversion='=0.1.0-alpha.1'\n", None);
     assert_eq!(inspect_archive(&archive, &package("library")).unwrap(), "library-0.1.0-alpha.2");
+}
+
+/// Compare the actual unpacked pair. Equal lengths, names and archive
+/// admission cannot establish that the packaged documentation matches.
+#[test]
+fn extracted_documentation_requires_byte_identity() {
+    let directory = tempfile::tempdir().unwrap();
+    let mut manifests = BTreeMap::new();
+    for name in [SDK, SHIM] {
+        let bytes = archive(directory.path(), name, &[], "", None);
+        let prefix = inspect_and_unpack_archive(&bytes, &package(name), directory.path()).unwrap();
+        manifests.insert(name, directory.path().join(prefix).join("Cargo.toml"));
+    }
+    let shim = manifests[SHIM].parent().unwrap();
+    fs::write(shim.join("README.md"), b"shim-specific instructions").unwrap();
+    compare_documentation(&manifests).unwrap();
+    for file in DOCUMENTATION_FILES {
+        let path = shim.join(file);
+        let mut contents = fs::read(&path).unwrap();
+        contents[0] ^= 1;
+        fs::write(&path, &contents).unwrap();
+        let error = compare_documentation(&manifests).unwrap_err().to_string();
+        assert!(error.contains(SDK) && error.contains(SHIM) && error.contains(file), "{error}");
+        fs::remove_file(&path).unwrap();
+        assert!(compare_documentation(&manifests).unwrap_err().to_string().contains(file));
+        contents[0] ^= 1;
+        fs::write(path, contents).unwrap();
+    }
+    compare_documentation(&manifests).unwrap();
 }
 
 /// Replacing the original path after intake cannot change the archive admitted or unpacked.

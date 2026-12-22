@@ -143,8 +143,8 @@ before output. This replaces the former Python debugger import hook.
 `package-local-consumer/` generates all three canonical namespaces with Contracts
 as a build-only dependency and includes two additional namespaces under explicit
 aliases. Qualification copies both fixtures outside the checkout
-before invoking Cargo there. `com_dependencies.rs` remains a Rust
-source helper for repository fixtures.
+before invoking Cargo there. It compares the eight shared screenshots,
+benchmark and license files byte for byte in the extracted SDK and shim.
 
 ## Using local sources in a consumer workspace
 
