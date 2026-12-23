@@ -1,0 +1,38 @@
+# Linux debug builds with Rust v0 symbols. Use --num-callers=40 and -s.
+# Only possible losses are eligible. Retain the unsuppressed controls and
+# compare each named block count and size as described in scripts/README.md.
+
+# libtest's main thread waits for a CompletedTest. Its first receive creates
+# the current thread handle even when the test itself never touches a GPU.
+{
+   libtest-completion-thread
+   Memcheck:Leak
+   match-leak-kinds: possible
+   fun:malloc
+   ...
+   fun:_R*3Arc*3std6thread6thread5Inner*13new_uninit_in*
+   fun:_R*3std6thread6thread*6Thread3new
+   fun:_R*3std6thread6thread*6Thread11new_current
+   fun:_R*3std6thread7current12init_current
+   fun:_R*3std6thread7current18current_or_unnamed
+   fun:_R*3std4sync4mpmc7context*7Context3new
+   ...
+   fun:_R*3std4sync4mpsc*8Receiver*4test5event13CompletedTestE4recv*
+   fun:_R*4test9run_tests*
+}
+
+# neocogi-com-host retains its registration index in the process-wide
+# RuntimeState. Match only reservation of this map during native publication.
+{
+   com-host-native-registration-index
+   Memcheck:Leak
+   match-leak-kinds: possible
+   fun:malloc
+   ...
+   fun:_R*9hashbrown3raw*8RawTable*6NcGuid*20NcPluginRegistrationEE11try_reserve*16neocogi_com_host
+   fun:_R*9hashbrown3map*7HashMap*6NcGuid*20NcPluginRegistration*11try_reserve*16neocogi_com_host
+   fun:_R*3std11collections4hash3map*7HashMap*6NcGuid*20NcPluginRegistrationE11try_reserve*16neocogi_com_host
+   fun:_R*16neocogi_com_host15plugin_registry*14PluginRegistry17reserve_additions
+   fun:_R*16neocogi_com_host6loader5batch*14PluginRegistry20publish_native_batch
+   fun:_R*16neocogi_com_host6loader5batch*12RuntimeState21load_plugin_libraries
+}

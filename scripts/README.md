@@ -154,6 +154,53 @@ aliases. Qualification copies both fixtures outside the checkout
 before invoking Cargo there. It compares the eight shared screenshots,
 benchmark and license files byte for byte in the extracted SDK and shim.
 
+## Checking native GL and glTF ownership on Linux
+
+Run memory tools outside the sandbox. Build ordinary debug tests with
+`cargo test --locked --no-run` and use the exact executables Cargo reports.
+Run each case in its own process with `--test-threads=1`. Keep the first
+Memcheck log without project suppressions.
+
+```sh
+cargo test --locked -p neocogi-platform --features test-support --lib --no-run
+cargo test --locked -p neocogi-platform-examples --lib --test gltf_scene --no-run
+
+# Set PLATFORM_TEST to the first build's library test executable.
+export SDL_VIDEODRIVER=offscreen
+valgrind --tool=memcheck --leak-check=full --num-callers=40 -s \
+  --errors-for-leak-kinds=definite,possible --error-exitcode=97 \
+  "$PLATFORM_TEST" sdl_context_memory_control --include-ignored --test-threads=1
+```
+
+Compare the SDL-only control with `frame_arrays_end_before_indexed_buffer_retirement`
+and `native_completion_owns_resource_and_command_charges`. Use the same SDL
+and driver for all three. For an isolated offscreen comparison, build the SDL
+sources bundled with the locked `sdl2-sys` using CMake with
+`-DSDL_SHARED=ON -DSDL_OFFSCREEN=ON -DSDL_DBUS=OFF -DSDL_IBUS=OFF`.
+Set `LD_LIBRARY_PATH` for just those runs and verify SDL selection with `ldd`.
+Keep any installed SDL leaks visible in the original logs.
+
+For glTF, compare the examples library test
+`file_operations_prepare_only_their_declared_libraries` with `gltf_to_ncb`
+and the `gltf_scene` test `--exact checked_source_child --nocapture`. Set
+`NEOCOGI_SOURCE_CHILD` to a single case such as `valid`, `position` or `74`
+so Memcheck runs the importer itself. A rejected input exits the converter
+with status 1 and an owned diagnostic. Memcheck errors exit with 97.
+
+After verifying the control stacks, repeat with
+`--suppressions=scripts/native-tests.supp` before the executable. These
+opt-in rules match only possible losses in two external Rust stacks.
+Check each named `-s` entry against the control, including bytes and blocks.
+
+| Rule | Origin | Observed on x86-64 debug builds |
+| --- | --- | --- |
+| `libtest-completion-thread` | Rust test runner initializes its current thread while receiving a completed test | One 64-byte block in test executables |
+| `com-host-native-registration-index` | The process-wide COM host reserves its native plugin identity map before loading a scene | One 116-byte block in the registration control, importer child and converter |
+
+Investigate any change in counts or stacks before accepting a run. Compiler
+or dependency changes can invalidate the Rust symbol patterns. Neither rule
+matches definite leaks, invalid accesses or SDL allocations.
+
 ## Using local sources in a consumer workspace
 
 Use an overlay in a consumer that already targets the current contracts, SDK and
