@@ -188,6 +188,10 @@ The importer checks both animation accessors before reading either one. Each
 LINEAR or STEP sampler needs a positive, matching key count. Use unnormalized
 FLOAT scalars for time and FLOAT VEC3 for translation and scale. Rotation
 accepts FLOAT VEC4 or normalized signed or unsigned byte or short VEC4.
+Integer decoding scales individual components. Both providers normalize the
+selected keys to unit orientations before shortest-arc interpolation, so
+different key lengths cannot bias the pose. STEP uses the selected orientation.
+The archive retains decoded components and needs no migration for this change.
 Reconvert older archives from corrected originals if a sampler declared an
 unsupported encoding. NCB stores decoded values and cannot recover its type.
 

@@ -192,7 +192,8 @@ impl Rig {
     }
 
     /// Reuse both buffers across frames. A nonfinite clock samples the first frame.
-    /// Static scenes keep their exact authored transforms.
+    /// Static scenes keep their exact authored transforms. Direct callers must
+    /// supply a validated rig, including finite nonzero rotation keys.
     pub fn sample(&self, seconds: f32, sample: &mut Sample) {
         let time = if self.duration > 0.0 && seconds.is_finite() {
             seconds.rem_euclid(self.duration)
@@ -403,7 +404,17 @@ fn blend(a: [f32; 3], b: [f32; 3], factor: f32) -> [f32; 3] {
 }
 
 /// Normalized shortest-path quaternion interpolation, including antipodal equivalent keys.
-fn slerp(a: Quatf, mut b: Quatf, t: f32) -> Quatf {
+fn slerp(a: Quatf, b: Quatf, t: f32) -> Quatf {
+    // Component decoding need not preserve unit length. Scale before squaring
+    // so even a large finite validated key yields a usable orientation.
+    let a = Quatf::checked_normalize(&a, 0.).expect("validated rotation key");
+    if t == 0. {
+        return a;
+    }
+    let mut b = Quatf::checked_normalize(&b, 0.).expect("validated rotation key");
+    if t == 1. {
+        return b;
+    }
     let dot = Quatf::dot(&a, &b);
     if dot < 0.0 {
         b = Quatf::neg(&b);
@@ -431,6 +442,20 @@ pub fn rotation([x, y, z, w]: [f32; 4]) -> Quatf {
 #[cfg(test)]
 mod tests {
     use super::*;
+    /// A finite key can overflow a raw f32 dot product. Its sign still selects the short arc.
+    #[test]
+    fn scaled_rotation_endpoints_keep_the_same_arc() {
+        let a = Quatf::new(0., 0., 0., 1e20);
+        for s in [1e19, -1e19] {
+            let b = Quatf::new(0., 0., s, s);
+            for t in [0., 0.25, 0.5, 1.] {
+                let q = slerp(a, b, t);
+                let axis = q.mat4() * Vec4f::new(1., 0., 0., 0.);
+                assert!((axis.y.atan2(axis.x).to_degrees() - 90. * t).abs() < 0.01);
+            }
+        }
+    }
+
     /// Exact key boundaries, clamping and antipodal quaternions avoid jumps and NaNs.
     #[test]
     fn interpolation_boundaries_and_shortest_arc() {

@@ -485,6 +485,52 @@ fn sparse_animation_keys_are_checked_and_sampled() {
     );
 }
 
+/// Use three keys so time 2 is an exact interior sample, then wrap at time 4.
+#[test]
+fn rotation_speed_depends_on_orientation_only() {
+    for (component, pair, angle) in [
+        (5120, vec![0, 0, 0, 127, 0, 0, 90, 90], 90.0_f32),
+        (5121, vec![0, 0, 0, 127, 0, 0, 255, 0], 180.),
+        (5121, vec![0, 0, 0, 255, 0, 0, 255, 0], 180.),
+        (
+            5126,
+            [0., 0., 0., 1e20, 0., 0., -1e19, -1e19].into_iter().flat_map(f32::to_le_bytes).collect(),
+            90.,
+        ),
+    ] {
+        for interpolation in ["LINEAR", "STEP"] {
+            accepted(
+                |doc, bytes| {
+                    let times = view(doc, bytes, &[0., 2., 4.].into_iter().flat_map(f32::to_le_bytes).collect::<Vec<_>>());
+                    let values = view(doc, bytes, &[&pair[..], &pair[pair.len() / 2..]].concat());
+                    let input = accessor(doc, json!({"bufferView":times,"count":3,"type":"SCALAR","componentType":5126}));
+                    let output = accessor(
+                        doc,
+                        json!({"bufferView":values,"count":3,"type":"VEC4","componentType":component,"normalized":component != 5126}),
+                    );
+                    doc["animations"] = json!([{"channels":[{"sampler":0,"target":{"node":0,"path":"rotation"}}],"samplers":[{"input":input,"output":output,"interpolation":interpolation}]}]);
+                },
+                |scene| {
+                    let mut pose = scene.animation().into_result().unwrap().create_pose().into_result().unwrap();
+                    for time in [0., 0.5, 1., 2., 4.] {
+                        pose.sample(time).into_result().unwrap();
+                        let mut palette = NcOutputBuffer::new();
+                        pose.palette(0, palette.output(0, 1)).into_result().unwrap();
+                        let [x, y, _, _] = palette.as_slice()[0].columns[0];
+                        let expected = if time == 4. || (interpolation == "STEP" && time < 2.) {
+                            0.
+                        } else {
+                            angle * time / 2.
+                        };
+                        let error = (y.atan2(x).to_degrees() - expected + 180.).rem_euclid(360.) - 180.;
+                        assert!(error.abs() < 0.01, "{component} {interpolation} at {time}: error {error} degrees");
+                    }
+                },
+            );
+        }
+    }
+}
+
 /// Halfway from identity to a half turn about Z, the X axis points along Y.
 #[test]
 fn float_rotation_preserves_the_interpolated_pose() {
