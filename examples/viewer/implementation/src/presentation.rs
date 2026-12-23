@@ -119,7 +119,7 @@ impl Lighting {
 struct GpuMaterial {
     /// Scene factors retained independently of the decoded source images.
     description: scene::Material,
-    /// Exclusive owner of its four full-resolution map tiles (including packed AO).
+    /// Exclusive owner of four tiles, including AO packed at metallic/roughness size when present.
     texture: ComBox<IGpuBufferAbi>,
     /// Explicit pixel rectangles, copied into this material's parameter record.
     tiles: [Tile; 4],

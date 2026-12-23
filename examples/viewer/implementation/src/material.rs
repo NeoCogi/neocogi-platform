@@ -1,6 +1,7 @@
 //! Material packing belongs to the example, preserving the renderer's four sampled-slot limit.
-//! Four full-resolution tiles share one atlas; AO occupies the unused metallic/roughness red
-//! channel. Shader-side bilinear sampling repeats within each tile, preventing cross-tile bleed.
+//! Four tiles share one atlas. AO alone keeps its resolution. With metallic/roughness,
+//! AO fills that map's red channel, using bilinear resampling in linear space only when sizes differ.
+//! Shader-side bilinear sampling repeats within each tile, preventing cross-tile bleed.
 use super::scene::{Image, ImageSlot, Material};
 use neocogi_com_sdk::{NcStatus, NC_E_OUT_OF_MEMORY};
 

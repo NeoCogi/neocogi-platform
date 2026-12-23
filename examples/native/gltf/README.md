@@ -259,12 +259,19 @@ by their largest absolute component before testing the determinant. Its sign
 preserves mirrored UVs. A collapsed or nearly collinear basis, a subnormal
 scale, or an unusable mapped direction keeps the geometric normal.
 
-Materials retain full image resolution. A missing emissive image contributes white, preserving an
-authored emissive factor; an absent factor remains black and produces no emission.
+A missing emissive image contributes white, preserving an authored emissive
+factor. An absent factor remains black and produces no emission.
 An authored emissive image is decoded from sRGB and multiplied by its linear factor.
-Materials use a four-tile atlas; occlusion occupies metallic/roughness's
-unused red channel. Color texels are decoded from sRGB before interpolation;
-data maps remain linear. HDR diffuse convolution and GGX prefiltering supply
+
+The material atlas contains four tiles. Ambient occlusion
+(AO) occupies the red channel of the metallic/roughness tile. AO alone keeps
+its own dimensions. When both maps exist, metallic/roughness determines the
+tile size. Equal dimensions allow a direct lookup of AO red. When dimensions
+differ, bilinear resampling in linear space can lose detail from a larger
+AO map. The packer applies occlusion strength after sampling. Color texels
+are decoded from sRGB before interpolation and data maps remain linear.
+
+HDR diffuse convolution and GGX prefiltering supply
 illumination and reflections, with split-sum BRDF integration and compensation
 for multiple scattering. Radiance remains HDR until exposure and PBR Neutral tone
 mapping are applied once. The same atlas and orientation supply the skybox, which
