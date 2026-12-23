@@ -2,7 +2,7 @@
 use super::*;
 use std::cell::RefCell;
 use crate::triangle_asset::write_triangle;
-#[cfg(feature = "test-support")]
+#[cfg(all(feature = "test-support", feature = "glow"))]
 use neocogi_platform_examples::Source;
 #[path = "viewer_inventory.rs"]
 mod inventory;
@@ -663,7 +663,7 @@ fn normals_preserve_rotation_mirroring_and_skin_interpolation() {
         format!(
             "(module {vertex}
          (fragment fs ((surface Surface)) (returns vec4 (location 0))
-           (return (vec4 (+ (* (surface_normal (. surface normal)) 0.5) (vec3 0.5)) 1.0))))"
+           (return (vec4 (+ (* (direction_or (. surface normal) (vec3 0.0 0.0 1.0)) 0.5) (vec3 0.5)) 1.0))))"
         )
         .into_bytes(),
     );

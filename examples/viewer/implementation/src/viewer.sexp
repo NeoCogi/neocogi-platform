@@ -62,10 +62,11 @@
   (return normal))
 
 ; Normalize only after interpolation, with scaling to avoid overflow or underflow in the dot product.
-(fn surface_normal ((normal vec3)) (returns vec3)
-  (let scale (normal_component_max normal))
-  (if (>= scale 1.17549435e-38) (then (return (normalize (/ normal scale)))))
-  (return (vec3 0.0 0.0 1.0)))
+(fn direction_or ((value vec3) (fallback vec3)) (returns vec3)
+  (let scale (normal_component_max value))
+  (if (&& (>= scale 1.17549435e-38) (<= scale 3.4028235e38))
+    (then (return (normalize (/ value scale)))))
+  (return fallback))
 
 (vertex vs ((vertex Vertex)) (returns Surface)
   (let
@@ -79,7 +80,11 @@
       (* (index (. skin joints) (. (. vertex joints) w)) (. (. vertex weights) w))))
   (let position (* transform (vec4 (. vertex position) 1.0)))
   (var output Surface)
-  (set (. output clip) (* (. frame view_projection) position))
+  ; Keep reciprocal-w interpolation away from the subnormal range on large fitted scenes.
+  ; Use the same power of two (2^-64) for every vertex to preserve clip ratios and perspective weights.
+  (let clip (* (. frame view_projection) position))
+  (let large (> (abs (. (index (. frame view_projection) 3) w)) 1.0e30))
+  (set (. output clip) (* clip (select 1.0 5.42101086e-20 large)))
   (set (. output position) (. position xyz))
   (set (. output normal) (skin_normal transform (. vertex normal)))
   (set (. output uv) (. vertex uv))
@@ -125,8 +130,7 @@
        (let t (normalize (/ tx ts)))
        (let b (normalize (/ by bs)))
        (let m (+ (+ (* (* t (. sample_normal x)) scale) (* (* b (. sample_normal y)) scale)) (* n (. sample_normal z))))
-       (let ms (normal_component_max m))
-       (if (&& (>= ms 1.17549435e-38) (<= ms 3.4028235e38)) (then (return (normalize (/ m ms)))))))
+       (return (direction_or m n))))
   (return n))
 
 (fragment fs ((surface Surface) (front bool (builtin front_facing))) (returns vec4 (location 0))
@@ -135,7 +139,7 @@
   (let metallic (clamp (* (. mr b) (. (. material parameters) x)) 0.0 1.0))
   (let roughness (clamp (* (. mr g) (. (. material parameters) y)) 0.045 1.0))
   (let sample_normal (- (* (material_sample 2u (. surface uv) false) 2.0) (vec3 1.0)))
-  (var n (surface_normal (. surface normal)))
+  (var n (direction_or (. surface normal) (vec3 0.0 0.0 1.0)))
   (let px (dpdx (. surface position)))
   (let py (dpdy (. surface position)))
   (let ux (dpdx (. surface uv)))
@@ -159,7 +163,7 @@
   ; parameters.w denotes an opaque two-sided material. Reverse the full mapped normal
   ; after the unconditional derivatives, preserving both tangent-space contributions.
   (if (&& (> (. (. material parameters) w) 0.0) (! front)) (then (set n (- n))))
-  (let v (normalize (- (. (. material eye) xyz) (. surface position))))
+  (let v (direction_or (- (. (. material eye) xyz) (. surface position)) n))
   (let nv (max (dot n v) 0.001))
   (let response (brdf_response nv roughness))
   (let f0 (mix (vec3 0.04) base (vec3 metallic)))

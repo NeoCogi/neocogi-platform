@@ -162,3 +162,74 @@ fn session_rejects_independent_invalid_escape() {
         }
     }
 }
+
+/// Render both deployed scene providers at the same fitted size with real lighting.
+#[cfg(feature = "test-support")]
+#[test]
+#[ignore = "requires a native graphics adapter and pinned HDR"]
+fn lit_view_is_independent_of_scene_units() {
+    let _native = tests::NATIVE_SESSION.lock().unwrap();
+    let _runtime = neocogi_com_host::initialize_runtime();
+    #[cfg(feature = "glow")]
+    let mut reference = None;
+    for scale in [1.0_f32, 1e-8, 1e16, 1e20, 2e36, 1e-23] {
+        let dir = tempfile::tempdir().unwrap();
+        let asset = triangle_asset::write_triangle(dir.path(), None, None, |_, doc, bytes| {
+            let mut positions = Vec::new();
+            floats(&mut positions, [-scale, -scale, 0., scale, -scale, 0., 0., scale, 0.]);
+            bytes[..36].copy_from_slice(&positions);
+            doc["accessors"][0]["min"] = serde_json::json!([-scale, -scale, 0.]);
+            doc["accessors"][0]["max"] = serde_json::json!([scale, scale, 0.]);
+            doc["materials"][0]["pbrMetallicRoughness"] = serde_json::json!({"metallicFactor":1.0,"roughnessFactor":0.1});
+        });
+        let converted = std::process::Command::new(env!("CARGO_BIN_EXE_gltf_to_ncb")).arg(&asset).output().unwrap();
+        assert!(converted.status.success(), "{}", String::from_utf8_lossy(&converted.stderr));
+        for (provider, path) in [(Source::Gltf, asset.clone()), (Source::Ncb, asset.with_extension("ncb"))] {
+            let native = neocogi_platform_examples::sdk::platform::testing::window("lit scale", Size { width: 64, height: 64 }).unwrap();
+            assert_eq!(run(native.window.clone(), provider, &path), Ok(1));
+            #[cfg(feature = "glow")]
+            {
+                let pixels = native.probe.pixels().unwrap();
+                let width = native.window.size().into_result().unwrap().width as usize;
+                let baseline = reference.get_or_insert_with(|| pixels.clone());
+                compare_lighting(baseline, &pixels, width, scale);
+            }
+        }
+    }
+}
+
+/// Compare masks exactly. Interior samples exclude the four-neighbor silhouette boundary.
+#[cfg(all(feature = "test-support", feature = "glow"))]
+fn compare_lighting(reference: &[u8], pixels: &[u8], width: usize, scale: f32) {
+    let (reference, pixels) = (reference.as_chunks::<4>().0, pixels.as_chunks::<4>().0);
+    assert_eq!(reference.len(), pixels.len());
+    let mut colors = std::collections::BTreeSet::new();
+    let mut difference = [0usize; 3];
+    let mut interior = 0;
+    let mut lit = false;
+    for (i, pixel) in pixels.iter().enumerate() {
+        assert_eq!(*pixel != pixels[0], reference[i] != reference[0], "coverage {scale:e} at {i}");
+        if *pixel == pixels[0] {
+            continue;
+        }
+        colors.insert(*pixel);
+        if i < width
+            || i + width >= pixels.len()
+            || i.is_multiple_of(width)
+            || i % width == width - 1
+            || [i - 1, i + 1, i - width, i + width].iter().any(|&j| pixels[j] == pixels[0])
+        {
+            continue;
+        }
+        interior += 1;
+        for c in 0..3 {
+            lit |= pixel[c] != 0;
+            difference[c] += pixel[c].abs_diff(reference[i][c]) as usize;
+        }
+    }
+    eprintln!(
+        "scale {scale:e}: {} colors, {interior} interior pixels, RGB difference sums {difference:?}",
+        colors.len()
+    );
+    assert!(lit && colors.len() >= 50 && difference.iter().all(|d| *d <= interior * 8));
+}

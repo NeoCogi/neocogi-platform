@@ -98,6 +98,17 @@ loads a local compatible asset, and `--help` lists options without creating a wi
 sets a positive linear exposure factor (default 1); `--no-skybox` hides the
 background while retaining HDR reflections and material illumination.
 
+Before normalization the fragment shader divides the eye ray and geometric
+normal by their largest absolute component. This keeps lighting stable when
+the fitted scene changes units. For very large fitted views (absolute clip-w
+translation above 1e30), all vertices also scale their clip coordinates by
+2⁻⁶⁴ to keep reciprocal-w interpolation in range without changing the image
+projection. An unusable ray falls back to the conditioned
+surface normal, and an unusable geometric normal falls back to +Z. The GLES
+regression compares a lit metallic triangle against a unit-scale render on
+the same device. It requires equal coverage, at least 50 covered colors and
+a mean absolute interior difference of at most 8 byte levels per RGB channel.
+
 GL is the default. To select Vulkan or WGPU, add
 `--no-default-features --features static,vulkan` or `static,wgpu` **before** the `--` separator:
 
