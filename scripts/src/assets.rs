@@ -41,13 +41,30 @@ pub(crate) fn gltf_download_directory(root: &Path) -> PathBuf {
     root.join("examples/native/gltf/assets")
 }
 
+/// Return true for a regular file and false for a missing leaf. Inspect links
+/// themselves so even a matching target cannot pass as a staged download.
+fn regular_leaf(path: &Path) -> Result<bool> {
+    match path.symlink_metadata() {
+        Ok(meta) => {
+            ensure!(
+                meta.is_file(),
+                "expected a regular file at {}. Move the existing entry before fetching",
+                path.display()
+            );
+            Ok(true)
+        }
+        Err(error) if error.kind() == io::ErrorKind::NotFound => Ok(false),
+        Err(error) => Err(error).with_context(|| format!("inspect {}", path.display())),
+    }
+}
+
 /// Require the authored downloads needed by native staging before starting qualification.
 pub(crate) fn require_gltf_downloads(directory: &Path) -> Result<()> {
     for asset in ASSETS {
         let path = directory.join(asset.name);
         ensure!(
-            path.symlink_metadata().is_ok_and(|metadata| metadata.is_file()),
-            "required glTF input is missing or not a regular file: {}; run cargo tools fetch-gltf-examples first",
+            regular_leaf(&path)?,
+            "required glTF input is missing: {}; run cargo tools fetch-gltf-examples first",
             path.display()
         );
     }
@@ -63,15 +80,9 @@ pub(crate) fn digest(reader: impl io::Read) -> Result<String> {
 
 /// Verify caching first, then stage in the destination filesystem and atomically replace on success.
 fn verified_download(path: &Path, asset: &Asset<'_>, download: impl FnOnce(&mut fs::File) -> Result<()>) -> Result<()> {
-    match fs::File::open(path) {
-        Ok(file) => {
-            if digest(file)? == asset.digest {
-                println!("Verified {}", path.display());
-                return Ok(());
-            }
-        }
-        Err(error) if error.kind() == io::ErrorKind::NotFound => (),
-        Err(error) => return Err(error).with_context(|| format!("read {}", path.display())),
+    if regular_leaf(path)? && digest(fs::File::open(path).with_context(|| format!("read {}", path.display()))?)? == asset.digest {
+        println!("Verified {}", path.display());
+        return Ok(());
     }
     let mut temporary = tempfile::NamedTempFile::new_in(path.parent().context("asset has no parent directory")?)?;
     download(temporary.as_file_mut()).with_context(|| format!("download {}", asset.url))?;
@@ -87,13 +98,22 @@ fn verified_download(path: &Path, asset: &Asset<'_>, download: impl FnOnce(&mut 
 
 /// Fetch only missing/corrupt assets using Rust HTTPS, with a bounded network deadline.
 pub(crate) fn fetch(destination: &Path) -> Result<()> {
-    fs::create_dir_all(destination)?;
+    preflight(destination)?;
     let agent: ureq::Agent = ureq::Agent::config_builder().timeout_global(Some(Duration::from_secs(60))).build().into();
     for asset in ASSETS {
         verified_download(&destination.join(asset.name), asset, |file| {
             io::copy(&mut agent.get(asset.url).call()?.body_mut().as_reader(), file)?;
             Ok(())
         })?;
+    }
+    Ok(())
+}
+
+/// Inspect all leaves before constructing a transport, even on a cold cache.
+fn preflight(destination: &Path) -> Result<()> {
+    fs::create_dir_all(destination)?;
+    for asset in ASSETS {
+        regular_leaf(&destination.join(asset.name))?;
     }
     Ok(())
 }
@@ -138,6 +158,58 @@ mod tests {
         assert_eq!(fs::read(&path).unwrap(), b"valid");
         verified_download(&path, &asset, |_| panic!("verified cache must not access the network")).unwrap();
         assert_eq!(fs::read_dir(directory.path()).unwrap().count(), 1);
+    }
+
+    /// Only an absent leaf admits a cold download. Bad directory shapes remain errors.
+    #[test]
+    fn cold_download_and_metadata_errors() {
+        let dir = tempfile::tempdir().unwrap();
+        let digest = digest(&b"model"[..]).unwrap();
+        let asset = Asset {
+            name: "model.glb",
+            url: "unused",
+            digest: &digest,
+        };
+        let leaf = dir.path().join(asset.name);
+        preflight(dir.path()).unwrap();
+        verified_download(&leaf, &asset, |file| Ok(file.write_all(b"model")?)).unwrap();
+        assert_eq!(fs::read(&leaf).unwrap(), b"model");
+        assert!(regular_leaf(dir.path()).is_err());
+        assert!(regular_leaf(&dir.path().join("invalid\0name")).unwrap_err().to_string().contains("inspect"));
+    }
+
+    /// A matching digest cannot make a linked target usable by native staging.
+    #[cfg(unix)]
+    #[test]
+    fn links_never_count_as_downloads() {
+        use std::os::unix::fs::symlink;
+        let dir = tempfile::tempdir().unwrap();
+        let target = dir.path().join("target");
+        let leaf = dir.path().join(crate::artwork::CANNON_EXTERIOR);
+        symlink(&target, &leaf).unwrap();
+        let expected = digest(&b"valid"[..]).unwrap();
+        let asset = Asset {
+            name: crate::artwork::CANNON_EXTERIOR,
+            url: "unused",
+            digest: &expected,
+        };
+        for contents in [Some("valid"), Some("stale"), None] {
+            if let Some(contents) = contents {
+                fs::write(&target, contents).unwrap();
+            } else {
+                fs::remove_file(&target).unwrap();
+            }
+            let error = verified_download(&leaf, &asset, |_| panic!("linked leaf reached transport")).unwrap_err();
+            assert!(error.to_string().contains(asset.name));
+            // A missing first model must not start network work before the last leaf is checked.
+            assert!(preflight(dir.path()).unwrap_err().to_string().contains(asset.name));
+            assert_eq!(fs::read_link(&leaf).unwrap(), target);
+            assert_eq!(fs::read_to_string(&target).ok().as_deref(), contents);
+        }
+        for model in &ASSETS[..2] {
+            fs::write(dir.path().join(model.name), b"model").unwrap();
+        }
+        assert!(require_gltf_downloads(dir.path()).unwrap_err().to_string().contains(asset.name));
     }
 
     /// A retained staged HDR cannot satisfy the authored download prerequisite.
