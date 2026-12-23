@@ -206,7 +206,9 @@ wide intermediates to blend LINEAR translation and scale, and interpolates
 rotations along the shortest quaternion arc. A nonfinite clock samples time
 zero. The importer walks the complete node forest in linear time. Pose sampling
 evaluates each parent before its children. Shared children and cycles reject even outside the
-selected scene. Unsupported topology, morphing, required extensions, nonopaque
+selected scene. Every scene lists each root at most once and each root must
+be parentless. Scenes may reuse a root and distinct nodes may instance the
+same mesh. Unsupported topology, morphing, required extensions, nonopaque
 materials, alternate UV sets and CUBICSPLINE animation fail with a diagnostic.
 This is a sample viewer for the pinned core assets, not a complete glTF importer.
 

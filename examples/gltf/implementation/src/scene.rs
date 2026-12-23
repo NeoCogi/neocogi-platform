@@ -199,6 +199,21 @@ fn import(document: gltf::Document, buffers: Vec<Vec<u8>>, images: Vec<Image>) -
     if order.len() != nodes.len() {
         return Err("cyclic node hierarchy".into());
     }
+    // A root may be shared across scenes. Stamp its last scene to catch
+    // repetitions in linear time without rescanning a subtree or clearing a set.
+    let mut last_scene = vec![None; nodes.len()];
+    for scene in document.scenes() {
+        let index = scene.index();
+        for root in scene.nodes() {
+            let node = root.index();
+            if nodes[node].parent.is_some() {
+                return Err(format!("scene {index} root node {node} has a parent"));
+            }
+            if last_scene[node].replace(index) == Some(index) {
+                return Err(format!("scene {index} repeats root node {node}"));
+            }
+        }
+    }
     let skins: Vec<_> = document
         .skins()
         .map(|skin| {

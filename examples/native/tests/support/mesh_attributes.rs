@@ -87,6 +87,9 @@ fn rejected(reason: &str, change: impl FnOnce(&mut Value, &mut Vec<u8>)) {
     let error = String::from_utf8_lossy(&conversion.stderr);
     assert!(!conversion.status.success() && error.contains(&diagnostic), "{error}");
     assert!(!output.exists(), "published archive for {reason}");
+    std::fs::write(&output, b"previous").unwrap();
+    assert!(!Command::new(env!("CARGO_BIN_EXE_gltf_to_ncb")).arg(&path).output().unwrap().status.success());
+    assert_eq!(std::fs::read(output).unwrap(), b"previous");
 }
 
 /// A real fifth influence or a later declaration across a gap must never disappear on import.
@@ -204,6 +207,35 @@ fn accepted(change: impl FnOnce(&mut Value, &mut Vec<u8>), check: impl Fn(&ComAr
     assert!(conversion.status.success(), "{}", String::from_utf8_lossy(&conversion.stderr));
     let ncb = assembly::staged().files(Files::Load(Source::Ncb)).unwrap();
     check(&launch::load_scene(&ncb, &path.with_extension("ncb")).unwrap());
+}
+
+/// Parentage applies to every scene. Uniqueness applies within one root list.
+#[test]
+fn scene_roots_agree_with_the_node_forest() {
+    let nodes = json!([{"translation":[4,0,0],"children":[1]},{"mesh":0},{"mesh":0}]);
+    for (scenes, reason) in [
+        (json!([{"nodes":[1]}]), "scene 0 root node 1 has a parent"),
+        (json!([{"nodes":[0,1]}]), "scene 0 root node 1 has a parent"),
+        (json!([{"nodes":[0,0]}]), "scene 0 repeats root node 0"),
+        (json!([{"nodes":[0]},{"nodes":[1]}]), "scene 1 root node 1 has a parent"),
+    ] {
+        rejected(reason, |doc, _| {
+            doc["nodes"] = nodes.clone();
+            doc["scenes"] = scenes;
+        });
+    }
+    for (roots, count, x) in [(json!([0]), 1, 4.), (json!([0, 2]), 2, 2.)] {
+        accepted(
+            |doc, _| {
+                doc["nodes"] = nodes.clone();
+                doc["scenes"] = json!([{"nodes":roots},{"nodes":[0]}]);
+            },
+            |scene| {
+                let info = scene.info().into_result().unwrap();
+                assert_eq!((info.meshes, info.center), (count, [x, 0., 0.]));
+            },
+        );
+    }
 }
 
 /// Both defaulted and declared data survive including legal strided and sparse encodings.
