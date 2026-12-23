@@ -158,7 +158,11 @@ cargo test --locked -p neocogi-platform --test gpu_backend_features
 cargo tools test-browser --browser /path/to/chrome
 ```
 
-Native qualification uses isolated SDL dummy devices and invalid video. The
+Native qualification uses isolated SDL dummy devices and invalid video.
+The ignored library test for callback negotiation selects both drivers in
+its own child process before SDL starts. The parent bounds shutdown and
+requires completion after the device closes and reopens. An ambient audio
+driver is unnecessary for the renderer acceptance commands. The
 additional capture test requires SDL's optional disk driver. It reads known
 float32 samples from a temporary file through COM and verifies the unsigned
 bytes without a physical microphone. Browser acceptance uses fake devices/permission in a fresh

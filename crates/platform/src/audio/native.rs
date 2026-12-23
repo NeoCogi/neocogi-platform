@@ -325,8 +325,41 @@ mod tests {
     /// Open an actual device with a larger callback than a second request
     /// admits. Reopening immediately checks that rejection closed the ID.
     #[test]
-    #[ignore = "requires isolated SDL_AUDIODRIVER=dummy"]
+    #[ignore = "requires SDL dummy audio support"]
     fn negotiated_callback_admission_and_shutdown() {
+        use std::time::{Duration, Instant};
+        const CHILD: &str = "NEOCOGI_AUDIO_NEGOTIATION_CHILD";
+        if std::env::var_os(CHILD).is_none() {
+            // SDL chooses a process-wide driver. Never change the other tests' environment.
+            let dir = tempfile::tempdir().unwrap();
+            let mut child = std::process::Command::new(std::env::current_exe().unwrap())
+                .args([
+                    "--exact",
+                    "audio::native::tests::negotiated_callback_admission_and_shutdown",
+                    "--include-ignored",
+                    "--nocapture",
+                ])
+                .env(CHILD, "1")
+                .env("SDL_AUDIODRIVER", "dummy")
+                .env("SDL_VIDEODRIVER", "neocogi-no-video-for-audio")
+                .current_dir(dir.path())
+                .spawn()
+                .unwrap();
+            let deadline = Instant::now() + Duration::from_secs(10);
+            loop {
+                if let Some(status) = child.try_wait().unwrap() {
+                    assert!(status.success(), "callback negotiation exited with {status}");
+                    assert!(dir.path().join("completed").is_file(), "child did not finish negotiation");
+                    return;
+                }
+                if Instant::now() >= deadline {
+                    let _ = child.kill();
+                    let _ = child.wait();
+                    panic!("SDL callback negotiation timed out");
+                }
+                std::thread::sleep(Duration::from_millis(10));
+            }
+        }
         let sdl = sdl2::init().unwrap();
         let config = AudioConfig {
             capacity_frames: 511,
@@ -344,6 +377,7 @@ mod tests {
                 .unwrap()
         };
         let device = open_device();
+        assert_eq!(device.subsystem().current_audio_driver(), "dummy");
         let spec = *device.spec();
         assert_eq!(spec.samples, 256);
         check_spec(config, &sdl2::audio::AudioSpec { samples: 128, ..spec }).unwrap();
@@ -361,6 +395,8 @@ mod tests {
         assert!(error.message.contains("128") && error.message.contains("256"));
         assert_eq!(sdl2::get_error(), "");
         drop(Native::new(open_device(), config).unwrap());
+        drop(sdl);
+        std::fs::File::create_new("completed").unwrap();
     }
 
     /// Callbacks preserve channel ordering, initialize starvation output, drop newest overflow and allocate once.
