@@ -728,7 +728,7 @@ fn partial_preparation_failure_keeps_resource_versions_charged_through_upload_co
     }
 }
 
-/// Trusted native image is captured directly, without a public COM image lease or identity map.
+/// Import the native image directly without creating an `ITexture` handle or looking up its identity.
 fn import_native_image(
     gpu: &GpuDevice,
     resources: &ComArc<IRenderResourcesAbi>,

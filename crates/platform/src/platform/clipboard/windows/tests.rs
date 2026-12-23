@@ -367,7 +367,7 @@ fn windows_clipboard_native_receipts() {
     // SAFETY: The second projection keeps this exact owner alive until it is dropped.
     assert_ne!(unsafe { IsWindow(private_hwnd.as_ptr()) }, 0);
     drop(second);
-    // SAFETY: The SDL video guard remains alive after the last private window lease dropped.
+    // SAFETY: `_video` keeps SDL video alive after the last `Rc` owning the private window is dropped.
     assert_eq!(unsafe { IsWindow(private_hwnd.as_ptr()) }, 0);
 }
 

@@ -449,7 +449,7 @@ pub struct TextureVersion<B: NativeResources> {
 enum TextureContents<B: NativeResources> {
     /// Complete initialized pixels; writes require exclusive idle-slot ownership.
     Pixels(VersionBytes),
-    /// Construction-proven same-core image; no public image lease or facade back-edge.
+    /// Import checks that the image belongs to this core. Only the native image is retained.
     Imported {
         /// Actual independently owned native pixels.
         image: Rc<B::Image>,

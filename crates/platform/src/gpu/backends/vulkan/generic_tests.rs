@@ -1037,7 +1037,7 @@ fn logical_images_exceeding_native_dimensions_reject_before_native_allocation() 
     assert_eq!(core.memory_count.get(), 0);
 }
 
-/// Initialize ordinary native pixels and capture the actual shared image without a public lease.
+/// Initialize the native image and import it directly without creating a public `ITexture` handle.
 fn import_native_image(
     gpu: &GpuDevice,
     resources: &ComArc<IRenderResourcesAbi>,

@@ -1,8 +1,8 @@
 //! Persistent public buffers and fixed reusable upload slots.
 //!
 //! A slot can be rewritten only when neither a recorded snapshot nor a concrete
-//! prepared/submitted native owner retains it. Transfers copy synchronously; no
-//! storage pointer, mapping session or lease escapes the public buffer.
+//! prepared/submitted native owner retains it. Transfers copy bytes synchronously.
+//! Callers never receive a pointer, borrow or mapping into the buffer's storage.
 use neocogi_com_sdk::ComResult;
 use super::*;
 use neocogi_com_sdk::NcOutputWriter;

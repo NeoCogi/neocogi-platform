@@ -494,7 +494,7 @@ interface IRenderResources: IRenderDriverBound {
     fn create_pipeline(&self, desc: &IGpuPipelineSource, vertex: &IGpuShader, fragment: &IGpuShader) -> ComResult<ComBox<IGpuPipeline>, Status>;
 }
 
-/// Invocation-bound exclusive graphics recorder; every operation checks its private lease.
+/// Exclusive graphics recorder for one invocation. Recording commands require an active session.
 interface IRenderView {
     /// Report root, projection mapping and visible clip separately.
     fn info(&self) -> ComResult<RenderViewInfo, Status>;

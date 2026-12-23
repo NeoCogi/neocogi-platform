@@ -66,7 +66,7 @@ fn copied_transfers_preserve_dynamic_bytes_and_publish_exact_read_prefixes() {
     assert_eq!(output.as_slice(), &[0, 0, 1, 2, 3, 4, 0, 0]);
 }
 
-/// Read results belong to the caller, with no resource/core/lease retention.
+/// The caller owns the copied bytes, which keep neither the buffer nor the device alive.
 #[test]
 fn copied_output_survives_owner_domain_and_driver_drop_without_retaining_storage() {
     let (gpu, domain, resources) = setup();

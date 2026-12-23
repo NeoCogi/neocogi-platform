@@ -2,7 +2,7 @@
 //!
 //! The shared state cell exists because host expiry and an externally retained
 //! exclusive view must retire the same payload. Mutations take the payload out,
-//! work on owned data and reinstall only while the private lease remains live.
+//! work on owned data and restore it only if the recording session is still active.
 use crate::gpu::{
     abi::*,
     budget::{Account, PendingCharge, ViewCharge},
@@ -144,7 +144,7 @@ impl<B: crate::gpu::native::NativeResources> Frame<B> {
         Ok(())
     }
 
-    /// Closes the broker lease once and expires only this frame's remaining sessions.
+    /// Clear the broker's active flag once and expire only this frame's remaining sessions.
     fn stop(&self) {
         if !self.alive.replace(false) {
             return;
@@ -690,7 +690,7 @@ impl<B: crate::gpu::native::NativeResources> Recorder<B> {
 /// Client facade cannot keep a session, domain, native renderer or command buffer alive.
 /// Its destruction refunds only the shell; the host session owns and judges unfinished work.
 struct View<B: crate::gpu::native::NativeResources> {
-    /// Private lease identity cannot be rebound or forged through a public number.
+    /// A weak reference ties this view to its original session without keeping the session alive.
     core: Weak<SessionCore<B>>,
     /// Small retained value charge survives expiry without retaining device authority.
     _shell: ViewCharge,
