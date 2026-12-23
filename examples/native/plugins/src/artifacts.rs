@@ -1,15 +1,5 @@
-//! Target library naming and build-selected backend identities for staging and loading.
+//! Target library naming shared with the staging build script.
 
-/// Known build-selected platform identities; an optional runtime request verifies the deployed one.
-#[derive(Clone, Copy, Debug, Eq, PartialEq)]
-pub enum Backend {
-    /// GLES3 provider and its GLSL compiler.
-    Glow,
-    /// Vulkan provider and its SPIR-V compiler.
-    Vulkan,
-    /// WGPU provider and its WGSL compiler.
-    Wgpu,
-}
 /// Library filename convention follows the application target, not its build-script host.
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub enum System {
@@ -19,30 +9,6 @@ pub enum System {
     Macos,
     /// Other supported native targets use the lib prefix and so suffix.
     Unix,
-}
-impl Backend {
-    /// Every recognized native platform descriptor.
-    pub const ALL: [Self; 3] = [Self::Glow, Self::Vulkan, Self::Wgpu];
-    /// Exact public CLI value, also used by the platform build command.
-    pub const fn name(self) -> &'static str {
-        match self {
-            Self::Glow => "glow",
-            Self::Vulkan => "vulkan",
-            Self::Wgpu => "wgpu",
-        }
-    }
-    /// Parse user configuration without registering plugins or touching a native subsystem.
-    pub fn parse(name: &str) -> Option<Self> {
-        Self::ALL.into_iter().find(|backend| backend.name() == name)
-    }
-    /// Expected descriptor identity; the deployed library must match an explicit request.
-    pub const fn plugin_name(self) -> &'static str {
-        match self {
-            Self::Glow => "neocogi.platform.glow",
-            Self::Vulkan => "neocogi.platform.vulkan",
-            Self::Wgpu => "neocogi.platform.wgpu",
-        }
-    }
 }
 impl System {
     /// Uses the application target's OS, which may differ from the build-script host.

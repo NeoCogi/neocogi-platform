@@ -7,23 +7,31 @@ mod triangle;
 #[cfg(not(target_arch = "wasm32"))]
 fn main() -> Result<(), neocogi_platform_examples::sdk::render::abi::RenderError> {
     use neocogi_com_sdk::NcCopyFromBufferOffset;
-    let launch = neocogi_platform_examples::LaunchArguments::parse(std::env::args().skip(1))?;
-    if launch.arguments == ["--help"] {
+    use neocogi_platform_examples::{Backend, parse_backend};
+    let mut backend = None;
+    /// Help and a positional count are mutually exclusive in either order.
+    enum Command {
+        /// Print usage without creating a Platform.
+        Help,
+        /// Request a fixed number of submissions, including zero.
+        Draw(u32),
+    }
+    let mut command = None;
+    let mut args = std::env::args().skip(1);
+    while let Some(option) = args.next() {
+        match option.as_str() {
+            "--backend" => parse_backend(&mut backend, &mut args)?,
+            "--help" if command.is_none() => command = Some(Command::Help),
+            _ if command.is_none() => command = Some(Command::Draw(option.parse().map_err(|_| neocogi_com_sdk::NC_E_INVALID_ARG)?)),
+            _ => return Err(neocogi_com_sdk::NC_E_INVALID_ARG.into()),
+        }
+    }
+    let Command::Draw(frames) = command.unwrap_or(Command::Draw(3)) else {
         println!("triangle: [--backend NAME] [FRAME_COUNT]");
         return Ok(());
-    }
-    if launch.arguments.len() > 1 {
-        return Err(neocogi_com_sdk::NC_E_INVALID_ARG.into());
-    }
-    let frames = launch
-        .arguments
-        .first()
-        .map(|value| value.parse::<u32>())
-        .transpose()
-        .map_err(|_| neocogi_com_sdk::NC_E_INVALID_ARG)?
-        .unwrap_or(3);
+    };
     let mut assembly = neocogi_platform_examples::Assembly::installed()?;
-    let platform = assembly.platform(launch.backend.as_deref(), neocogi_platform_examples::Application::Standalone)?;
+    let platform = assembly.platform(backend.map(Backend::name), neocogi_platform_examples::Application::Standalone)?;
     let window = platform.create_window(NcCopyFromBufferOffset::new(0, b"NeoCogi Platform triangle"), triangle::INITIAL_SIZE)?;
     triangle::render_frames(window, frames)?;
     println!("Rendered {frames} platform frames.");

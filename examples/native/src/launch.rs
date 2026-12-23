@@ -1,6 +1,6 @@
 //! Native sample host. Choose providers and transfer a typed scene into a viewer session.
 use neocogi_com_sdk::{ComArc, ComStringExt, NcCopyFromBufferOffset};
-use neocogi_platform_examples::{Application, Assembly, Source};
+use neocogi_platform_examples::{Application, Assembly, Backend, Source, parse_backend};
 use neocogi_scene_contracts::abi::{ISceneAbi, ISceneLoaderAbi};
 use neocogi_viewer_contracts::abi::{Playback, ViewerOptions};
 use std::path::{Path, PathBuf};
@@ -25,7 +25,7 @@ pub(crate) fn load_scene(loader: &ComArc<ISceneLoaderAbi>, path: &Path) -> Resul
 /// CLI values are parsed before host/window creation, including help and error handling.
 struct Options {
     /// Optional expected backend; absent accepts the deployed platform library's compiled backend.
-    backend: Option<String>,
+    backend: Option<Backend>,
     /// The selected importer, independent of the presentation settings.
     source: Source,
     /// Default pinned model path, or an explicitly supplied local scene.
@@ -44,62 +44,52 @@ struct Options {
 impl Options {
     /// Parses the small native-only command line; malformed options never start graphics.
     fn parse(model: &str, args: impl Iterator<Item = String>) -> Result<Option<Self>, String> {
-        let args: Vec<_> = args.collect();
-        // The shared backend parser removes its option before application parsing.
-        // Admit path values first so a missing path cannot acquire a later token.
-        for (index, option) in args.iter().enumerate() {
-            if matches!(option.as_str(), "--asset" | "--environment") && args.get(index + 1).is_none_or(|value| value.is_empty() || value.starts_with("--")) {
-                return Err(format!("{option} requires one local path"));
-            }
-        }
-        let launch = neocogi_platform_examples::LaunchArguments::parse(args.into_iter()).map_err(|error| error.to_string())?;
-        let assets = neocogi_platform_examples::assets_directory().map_err(|error| error.to_string())?;
-        let mut options = Self {
-            backend: launch.backend,
-            source: Source::Gltf,
-            asset: assets.join(format!("{model}.glb")),
-            environment: assets.join("Cannon_Exterior.hdr"),
-            exposure: 1.0,
-            skybox: true,
-            frames: None,
-            time: None,
-        };
+        let mut args = args;
+        let mut help = false;
+        let mut backend = None;
+        let mut source = Source::Gltf;
         let mut explicit_path = None;
-        let mut args = launch.arguments.into_iter();
+        let mut environment = None;
+        let mut exposure = 1.0;
+        let mut skybox = true;
+        let mut frames = None;
+        let mut time = None;
         while let Some(option) = args.next() {
             if option == "--help" {
-                println!(
-                    "{model}: [--backend NAME] [--ncb] [--asset PATH] [--environment HDR] [--exposure MULTIPLIER] [--no-skybox] [--frames N] [--time SECONDS]\nLeft drag: arcball rotation. Right/middle drag: pan. Wheel: zoom. R: reset. B: skybox. Space: pause. Escape: close."
-                );
-                return Ok(None);
+                help = true;
+                continue;
+            }
+            if option == "--backend" {
+                parse_backend(&mut backend, &mut args).map_err(|error| error.to_string())?;
+                continue;
             }
             if option == "--ncb" {
-                if options.source == Source::Ncb {
+                if source == Source::Ncb {
                     return Err("--ncb may be specified only once".into());
                 }
-                options.source = Source::Ncb;
+                source = Source::Ncb;
                 continue;
             }
             if option == "--no-skybox" {
-                options.skybox = false;
+                skybox = false;
                 continue;
             }
             let value = args.next().ok_or_else(|| format!("missing value for {option}"))?;
             match option.as_str() {
                 "--asset" if explicit_path.is_none() && !value.is_empty() && !value.starts_with("--") => explicit_path = Some(PathBuf::from(value)),
                 "--asset" => return Err("--asset requires one local path".into()),
-                "--environment" if !value.is_empty() && !value.starts_with("--") => options.environment = PathBuf::from(value),
+                "--environment" if !value.is_empty() && !value.starts_with("--") => environment = Some(PathBuf::from(value)),
                 "--environment" => return Err("--environment requires one local path".into()),
                 "--exposure" => {
-                    options.exposure = value
+                    exposure = value
                         .parse::<f32>()
                         .ok()
                         .filter(|v| v.is_finite() && *v > 0.0)
                         .ok_or("--exposure requires a positive finite multiplier")?
                 }
-                "--frames" => options.frames = Some(value.parse().ok().filter(|v| *v > 0).ok_or("--frames requires a positive integer")?),
+                "--frames" => frames = Some(value.parse().ok().filter(|v| *v > 0).ok_or("--frames requires a positive integer")?),
                 "--time" => {
-                    options.time = Some(
+                    time = Some(
                         value
                             .parse::<f32>()
                             .ok()
@@ -110,15 +100,32 @@ impl Options {
                 _ => return Err(format!("unknown option {option}")),
             }
         }
-        if let Some(path) = explicit_path {
-            if path.extension().is_some_and(|ext| ext.eq_ignore_ascii_case("ncb")) {
-                options.source = Source::Ncb;
-            }
-            options.asset = path;
-        } else if options.source == Source::Ncb {
-            options.asset.set_extension("ncb");
+        if help {
+            println!(
+                "{model}: [--backend NAME] [--ncb] [--asset PATH] [--environment HDR] [--exposure MULTIPLIER] [--no-skybox] [--frames N] [--time SECONDS]\nLeft drag: arcball rotation. Right/middle drag: pan. Wheel: zoom. R: reset. B: skybox. Space: pause. Escape: close."
+            );
+            return Ok(None);
         }
-        Ok(Some(options))
+        let assets = neocogi_platform_examples::assets_directory().map_err(|error| error.to_string())?;
+        let asset = if let Some(path) = explicit_path {
+            if path.extension().is_some_and(|ext| ext.eq_ignore_ascii_case("ncb")) {
+                source = Source::Ncb;
+            }
+            path
+        } else {
+            let extension = if source == Source::Ncb { "ncb" } else { "glb" };
+            assets.join(format!("{model}.{extension}"))
+        };
+        Ok(Some(Self {
+            backend,
+            source,
+            asset,
+            environment: environment.unwrap_or_else(|| assets.join("Cannon_Exterior.hdr")),
+            exposure,
+            skybox,
+            frames,
+            time,
+        }))
     }
 }
 
@@ -129,7 +136,7 @@ pub fn run(model: &str) -> Result<(), String> {
     };
     let mut assembly = Assembly::installed().map_err(|e| e.to_string())?;
     let platform = assembly
-        .platform(options.backend.as_deref(), Application::Viewer(options.source))
+        .platform(options.backend.map(Backend::name), Application::Viewer(options.source))
         .map_err(|error| format!("graphics setup: {error}"))?;
     let viewer = assembly.viewer().map_err(|e| e.to_string())?;
     let scene = load_scene(&assembly.loader(options.source).map_err(|e| e.to_string())?, &options.asset)?;
@@ -189,6 +196,8 @@ mod tests {
         }
         assert!(parse(&["--help"]).unwrap().is_none());
         for args in [
+            vec!["--help", "--backend"],
+            vec!["--help", "--frames", "0"],
             vec!["--frames"],
             vec!["--ncb", "--ncb"],
             vec!["--asset", "--ncb"],
@@ -204,11 +213,15 @@ mod tests {
             vec!["--unknown", "value"],
             vec!["--exposure", "0"],
             vec!["--exposure", "inf"],
+            vec!["--frames", "--backend", "glow", "1"],
+            vec!["--exposure", "--backend", "glow", "1"],
+            vec!["--time", "--backend", "glow", "1"],
+            vec!["--backend", "metal"],
             vec!["--backend"],
             vec!["--backend", "--frames", "3"],
             vec!["--backend", "vulkan", "--backend", "glow"],
         ] {
-            assert!(parse(&args).is_err());
+            assert!(parse(&args).is_err(), "accepted {args:?}");
         }
         let options = parse(&["--frames", "3", "--time", "1.25", "--asset", "custom.glb"]).unwrap().unwrap();
         assert_eq!(options.frames, Some(3));
@@ -218,8 +231,17 @@ mod tests {
         assert_eq!(options.exposure, 0.75);
         assert_eq!(options.environment, PathBuf::from("custom.hdr"));
         assert!(!options.skybox);
+        for args in [
+            vec!["--frames", "3", "--backend", "glow", "--time", "0"],
+            vec!["--frames", "3", "--time", "0", "--backend", "glow"],
+        ] {
+            let options = parse(&args).unwrap().unwrap();
+            assert_eq!(options.frames, Some(3));
+            assert_eq!(options.time, Some(0.));
+            assert_eq!(options.backend, Some(Backend::Glow));
+        }
         let options = parse(&["--backend", "vulkan", "--frames", "3"]).unwrap().unwrap();
-        assert_eq!(options.backend.as_deref(), Some("vulkan"));
+        assert_eq!(options.backend.map(Backend::name), Some("vulkan"));
         assert_eq!(options.frames, Some(3));
     }
 }

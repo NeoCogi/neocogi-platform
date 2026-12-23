@@ -68,7 +68,13 @@ to the viewer and its plugin artifacts. Cross-builds require the target linker
 for these cdylibs, even during `cargo check`. See
 [cross-build staging](../../docs/contracts/NATIVE_LAYOUT.md#cross-builds).
 
-Optional `-- --backend vulkan` verifies the Platform descriptor. To change
+Optional `-- --backend vulkan` verifies the Platform descriptor. Use one
+`--backend NAME` pair anywhere between complete options, including before
+or after Triangle's positional frame count. Each value must immediately
+follow its own flag. The deployment probe accepts the same placement
+around `--audio` or `--serialization`. Help validates all arguments and skips
+provider startup. For Triangle and the probe, combine `--help` only with
+an optional backend pair. To change
 backends or restore a deleted Platform, repeat `cargo tools stage-platform`
 with the desired backend and profile. Raw library builds leave the deployment
 unchanged. A plain application build never installs a Platform library.

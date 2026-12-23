@@ -168,6 +168,33 @@ fn relocated_platform_owns_compilation_and_missing_library_reports_setup() {
     let held = app.root.join(filename);
     fs::rename(&source, &held).unwrap();
     app.expect_library_admission_error(&source);
+    for key in ["--frames", "--time", "--exposure", "--asset", "--environment"] {
+        let result = app.run("gltf_brainstem", &[key, "--backend", app.backend.name(), "1"], false);
+        let error = String::from_utf8_lossy(&result.stderr);
+        assert_eq!(result.status.code(), Some(1));
+        assert!(error.contains(key) && !error.contains("stage-platform"), "{error}");
+    }
+    for (binary, code) in [("triangle", 1), ("deployment_probe", 24)] {
+        let result = app.run(binary, &["--backend", "metal"], false);
+        assert_eq!(result.status.code(), Some(code));
+        assert!(String::from_utf8_lossy(&result.stderr).contains("Unknown backend"));
+    }
+    // Help skips deployment only after validation, wherever the backend pair appears.
+    for (binary, code) in [("gltf_brainstem", 1), ("triangle", 1), ("deployment_probe", 24)] {
+        for args in [["--help", "--backend", "glow"], ["--backend", "glow", "--help"]] {
+            assert!(app.run(binary, &args, false).status.success());
+        }
+        for args in [&["--help", "--backend"][..], &["--help", "--backend", "glow", "--backend", "vulkan"]] {
+            let output = app.run(binary, args, false);
+            assert_eq!(output.status.code(), Some(code), "{binary} {args:?}");
+            assert!(String::from_utf8_lossy(&output.stderr).contains("--backend"));
+        }
+    }
+    for (binary, code, mode) in [("triangle", 1, "1"), ("deployment_probe", 24, "--audio")] {
+        for args in [["--help", mode], [mode, "--help"]] {
+            assert_eq!(app.run(binary, &args, false).status.code(), Some(code), "{binary} {args:?}");
+        }
+    }
     for binary in ["triangle", "deployment_probe", "gltf_damaged_helmet", "gltf_brainstem", "gltf_to_ncb"] {
         assert!(app.run(binary, &["--help"], false).status.success(), "help needs no provider or artwork");
     }
@@ -279,6 +306,11 @@ fn relocated_readable_corrupt_library_fails_in_sdk_validation() {
 #[ignore = "requires fetched glTF/HDR assets and a native display/driver; GL permits SDL offscreen"]
 fn relocated_dynamic_examples_render_triangle_helmet_and_animated_brainstem() {
     let app = Deployment::new(true);
+    for args in [["0", "--backend", app.backend.name()], ["--backend", app.backend.name(), "0"]] {
+        let output = app.run("triangle", &args, true);
+        assert!(output.status.success(), "{}", String::from_utf8_lossy(&output.stderr));
+        assert!(String::from_utf8_lossy(&output.stdout).contains("Rendered 0 platform frames."));
+    }
     for (binary, args) in [
         ("triangle", vec!["3"]),
         ("gltf_damaged_helmet", vec!["--frames", "3"]),

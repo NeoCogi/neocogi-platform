@@ -109,6 +109,11 @@ regression compares a lit metallic triangle against a unit-scale render on
 the same device. It requires equal coverage, at least 50 covered colors and
 a mean absolute interior difference of at most 8 byte levels per RGB channel.
 
+Every option with a value consumes the next argument. Place `--backend NAME`
+before, between or after complete options. For example,
+`--frames 3 --backend glow` runs three frames and
+`--frames --backend glow 3` fails before loading plugins.
+
 GL is the default. To select Vulkan or WGPU, add
 `--no-default-features --features static,vulkan` or `static,wgpu` **before** the `--` separator:
 

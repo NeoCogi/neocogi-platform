@@ -6,7 +6,21 @@ pub use neocogi_platform_contracts as sdk;
 mod artifacts;
 
 /// Recognized platform identities; runtime requests verify the library's compiled backend.
-pub use artifacts::Backend;
+pub use backend::Backend;
+#[path = "../../backend.rs"]
+mod backend;
+
+impl Backend {
+    /// Expected descriptor identity; the deployed library must match an explicit request.
+    pub const fn plugin_name(self) -> &'static str {
+        match self {
+            Self::Glow => "neocogi.platform.glow",
+            Self::Vulkan => "neocogi.platform.vulkan",
+            Self::Wgpu => "neocogi.platform.wgpu",
+        }
+    }
+}
+
 use sdk::render::abi::RenderError;
 use std::{
     fs::File,

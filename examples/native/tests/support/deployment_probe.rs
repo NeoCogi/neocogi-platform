@@ -11,14 +11,38 @@ fn startup<T>(result: Result<T, neocogi_platform_examples::sdk::render::abi::Ren
 /// Acquires the selected Platform with its built-in shader compiler.
 #[cfg(not(target_arch = "wasm32"))]
 fn main() {
-    use neocogi_platform_examples::{Application, Assembly, LaunchArguments};
-    let launch = startup(LaunchArguments::parse(std::env::args().skip(1)));
-    if launch.arguments == ["--help"] {
+    use neocogi_platform_examples::{Application, Assembly, Backend, parse_backend};
+    /// Optional capability exercised after compiler admission. The legacy valid argument
+    /// is an explicit request for the ordinary startup check.
+    enum Probe {
+        /// Print usage without loading plugins.
+        Help,
+        /// Only exercise default startup and plugin registration.
+        Startup,
+        /// Verify playback and capture.
+        Audio,
+        /// Verify the shared serialization service.
+        Serialization,
+    }
+    let mut backend = None;
+    let mut mode = None;
+    let mut args = std::env::args().skip(1);
+    while let Some(option) = args.next() {
+        match option.as_str() {
+            "--backend" => startup(parse_backend(&mut backend, &mut args)),
+            "--help" if mode.is_none() => mode = Some(Probe::Help),
+            "--audio" if mode.is_none() => mode = Some(Probe::Audio),
+            "--serialization" if mode.is_none() => mode = Some(Probe::Serialization),
+            "valid" if mode.is_none() => mode = Some(Probe::Startup),
+            _ => startup(Err(neocogi_com_sdk::NC_E_INVALID_ARG.into())),
+        }
+    }
+    if matches!(mode, Some(Probe::Help)) {
         println!("deployment_probe [--backend NAME] [--audio|--serialization]");
         return;
     }
     let mut assembly = startup(Assembly::installed());
-    let platform = startup(assembly.platform(launch.backend.as_deref(), Application::Standalone));
+    let platform = startup(assembly.platform(backend.map(Backend::name), Application::Standalone));
     // The compiler is a COM capability of this same platform root and requires no second library.
     {
         use neocogi_example_plugins::sdk::render::abi::*;
@@ -50,7 +74,7 @@ fn main() {
         }
         assert!(supported >= 1);
     }
-    if launch.arguments == ["--audio"] {
+    if matches!(mode, Some(Probe::Audio)) {
         use neocogi_example_plugins::sdk::audio::{AudioConfig, AudioDirection, AudioOpenState};
         use neocogi_com_sdk::{NcCopyFromBufferOffset, NcOutputBuffer};
         let capabilities = platform.audio_capabilities().into_result().unwrap();
@@ -99,7 +123,7 @@ fn main() {
         let info = runtime.plugin_info(neocogi_com_sdk::guid_from_qualified_name(plugin)).unwrap().unwrap();
         assert_eq!(info.origin, neocogi_com_sdk::PluginOrigin::Dynamic { path: directory.join(filename) });
     }
-    if launch.arguments == ["--serialization"] {
+    if matches!(mode, Some(Probe::Serialization)) {
         serialization_round_trips(runtime);
     }
     assert!(

@@ -86,34 +86,27 @@ pub enum Files {
     Convert,
 }
 
-/// Runtime backend request separated from each application's remaining arguments.
-pub struct LaunchArguments {
-    /// User spelling is resolved to the loader's typed backend before any plugin/native work.
-    pub backend: Option<String>,
-    /// Model, rendering or triangle arguments, kept in their original order.
-    pub arguments: Vec<String>,
-}
-impl LaunchArguments {
-    /// Remove one --backend NAME option; duplicate/missing values are ordinary input errors.
-    pub fn parse(args: impl Iterator<Item = String>) -> Result<Self, RenderError> {
-        let mut args = args;
-        let mut result = Self { backend: None, arguments: Vec::new() };
-        while let Some(argument) = args.next() {
-            if argument == "--backend" {
-                if result.backend.is_some() {
-                    return Err(RenderError::new(neocogi_com_sdk::NC_E_INVALID_ARG, "--backend may be specified only once"));
-                }
-                let value = args
-                    .next()
-                    .filter(|value| !value.is_empty() && !value.starts_with("--"))
-                    .ok_or_else(|| RenderError::new(neocogi_com_sdk::NC_E_INVALID_ARG, "--backend requires a name: glow, vulkan or wgpu"))?;
-                result.backend = Some(value);
-            } else {
-                result.arguments.push(argument);
-            }
-        }
-        Ok(result)
+#[cfg(feature = "static")]
+#[path = "../backend.rs"]
+mod backend;
+#[cfg(feature = "static")]
+pub use backend::Backend;
+#[cfg(feature = "dynamic")]
+pub use neocogi_example_plugins::Backend;
+
+/// Consume only the value immediately after a recognized backend option.
+/// The application parser owns every other token and decides where options are legal.
+pub fn parse_backend(request: &mut Option<Backend>, args: &mut impl Iterator<Item = String>) -> Result<(), RenderError> {
+    use neocogi_com_sdk::NC_E_INVALID_ARG;
+    if request.is_some() {
+        return Err(RenderError::new(NC_E_INVALID_ARG, "--backend may be specified only once"));
     }
+    let name = args
+        .next()
+        .filter(|name| !name.is_empty() && !name.starts_with("--"))
+        .ok_or_else(|| RenderError::new(NC_E_INVALID_ARG, "--backend requires a name (glow, vulkan or wgpu)"))?;
+    *request = Some(Backend::parse(&name).ok_or_else(|| RenderError::new(NC_E_INVALID_ARG, format!("Unknown backend '{name}'")))?);
+    Ok(())
 }
 
 /// One launch shares the process host and a single resolved trusted directory.
@@ -291,23 +284,17 @@ impl Assembly {
 mod tests {
     use super::*;
 
-    /// Runtime selection may appear before or after application flags without reordering their values.
+    /// Backend consumption stops at its own value, including in a larger argument stream.
     #[test]
-    fn backend_arguments_preserve_application_options_and_reject_missing_or_duplicate_values() {
-        for args in [vec!["--backend", "vulkan", "--frames", "3"], vec!["--frames", "3", "--backend", "vulkan"]] {
-            let parsed = LaunchArguments::parse(args.into_iter().map(str::to_owned)).unwrap();
-            assert_eq!(parsed.backend.as_deref(), Some("vulkan"));
-            assert_eq!(parsed.arguments, ["--frames", "3"]);
-        }
-        let empty = LaunchArguments::parse(std::iter::empty()).unwrap();
-        assert!(empty.backend.is_none() && empty.arguments.is_empty());
-        for args in [
-            vec!["--backend"],
-            vec!["--backend", ""],
-            vec!["--backend", "--frames", "3"],
-            vec!["--backend", "glow", "--backend", "vulkan"],
-        ] {
-            assert!(LaunchArguments::parse(args.into_iter().map(str::to_owned)).is_err());
+    fn backend_values_are_immediate_and_unique() {
+        let mut request = None;
+        let mut args = ["vulkan", "--frames", "3"].into_iter().map(str::to_owned);
+        parse_backend(&mut request, &mut args).unwrap();
+        assert_eq!(request, Some(Backend::Vulkan));
+        assert!(args.eq(["--frames", "3"]));
+        assert!(parse_backend(&mut request, &mut std::iter::once("glow".into())).is_err());
+        for name in [None, Some(""), Some("--frames"), Some("metal")] {
+            assert!(parse_backend(&mut None, &mut name.into_iter().map(str::to_owned)).is_err());
         }
     }
 
