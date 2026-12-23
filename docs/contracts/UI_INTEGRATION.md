@@ -90,6 +90,12 @@ A synchronous implementation borrows the callback for the call. Browser work
 retains its own `ComArc` before returning and releases it after delivery. The
 caller can release its owner as soon as the request returns.
 
+For both operations an outer error means no completion will arrive. Native
+acceptance follows validation and receiver acquisition. Browser acceptance
+requires the Promise below. Accepted requests return outer success even if
+the receiver rejects the single delivery attempt. Only the receipt reports
+the backend result. Never repeat a write because a receiver retired.
+
 Browser input validation and fallible retention precede JavaScript access.
 A missing capability, throwing getter or call, non-callable method or non-Promise
 result returns `PLATFORM_E_BACKEND` immediately with no receipt. An accepted

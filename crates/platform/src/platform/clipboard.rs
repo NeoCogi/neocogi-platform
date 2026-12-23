@@ -12,6 +12,9 @@ pub(super) use x11::X11Clipboard;
 /// The driver selects clipboard capabilities independently of the renderer backend.
 #[cfg(not(target_arch = "wasm32"))]
 enum Backend {
+    /// Isolated native test service for observable publication and synchronous reentry.
+    #[cfg(test)]
+    Fixture(Rc<RefCell<admission::Service>>),
     /// SDL video lifetime for desktop drivers using SDL's native clipboard receipts.
     Sdl(sdl2::clipboard::ClipboardUtil),
     /// SDL2 Wayland reads depend on a focused public input route. Writes are unavailable.
@@ -74,8 +77,9 @@ fn text(input: NcCopyFromBufferOffset<'_, u8>) -> Result<&str, NcStatus> {
     Ok(text)
 }
 
-/// Delivers one bounded result; write success and every failure carry no text.
-fn complete(completion: ComRef<'_, IClipboardCompletionAbi>, result: Result<String, NcStatus>) -> Result<(), NcStatus> {
+/// Attempt one delivery after admission. A receiver can retire or reenter during
+/// dispatch. Its return cannot undo publication or make a retry appropriate.
+fn complete(completion: ComRef<'_, IClipboardCompletionAbi>, result: Result<String, NcStatus>) {
     let result = result.and_then(|text| {
         if text.len() > MAX_CLIPBOARD_BYTES {
             Err(neocogi_com_sdk::NC_E_OUT_OF_RANGE)
@@ -83,10 +87,11 @@ fn complete(completion: ComRef<'_, IClipboardCompletionAbi>, result: Result<Stri
             Ok(text)
         }
     });
-    match result {
-        Ok(text) => completion.complete(0, NcCopyFromBufferOffset::new(0, text.as_bytes())).into_result(),
-        Err(error) => completion.complete(error.code(), NcCopyFromBufferOffset::new(0, &[])).into_result(),
-    }
+    let (status, bytes) = match &result {
+        Ok(text) => (0, text.as_bytes()),
+        Err(error) => (error.code(), &[][..]),
+    };
+    let _ = completion.complete(status, NcCopyFromBufferOffset::new(0, bytes));
 }
 
 /// One SDL-owned clipboard result. Every non-null return must be released with SDL_free.
@@ -144,6 +149,8 @@ impl ITextClipboard for Clipboard {
         ComResult::from_fn(|| {
             let completion = completion.query_ref()?;
             let result = match &self.backend {
+                #[cfg(test)]
+                Backend::Fixture(service) => service.borrow_mut().read(),
                 Backend::Sdl(service) => read_sdl_text(service),
                 Backend::Wayland { service, host } => read_wayland_text(service, host),
                 #[cfg(windows)]
@@ -151,7 +158,8 @@ impl ITextClipboard for Clipboard {
                 #[cfg(target_os = "linux")]
                 Backend::X11(service) => service.read(),
             };
-            complete(completion, result)
+            complete(completion, result);
+            Ok(())
         })
     }
     /// Never acknowledge a cut until the OS accepted the entire validated selection.
@@ -160,6 +168,8 @@ impl ITextClipboard for Clipboard {
             let text = text(input)?;
             let completion = completion.query_ref()?;
             let result = match &self.backend {
+                #[cfg(test)]
+                Backend::Fixture(service) => service.borrow_mut().write(text),
                 Backend::Sdl(service) => service.set_clipboard_text(text).map_err(|_| PLATFORM_E_BACKEND),
                 // SDL2 cannot acknowledge compositor ownership. Avoid even a deferred SDL offer.
                 Backend::Wayland { .. } => Err(PLATFORM_E_BACKEND),
@@ -168,7 +178,8 @@ impl ITextClipboard for Clipboard {
                 #[cfg(target_os = "linux")]
                 Backend::X11(service) => service.write(text),
             };
-            complete(completion, result.map(|()| String::new()))
+            complete(completion, result.map(|()| String::new()));
+            Ok(())
         })
     }
 }
@@ -225,7 +236,7 @@ impl Operation<'_> {
                 Err(_) => Err(PLATFORM_E_BACKEND),
             };
             // A retired editor may reject delivery. No retry is owed.
-            let _ = complete(completion.as_com_ref(), result);
+            complete(completion.as_com_ref(), result);
         });
         Ok(())
     }
@@ -240,6 +251,9 @@ impl ITextClipboard for Clipboard {
         text(input).and_then(|value| Operation::Write(value).start(completion)).into()
     }
 }
+
+#[cfg(all(test, not(target_arch = "wasm32")))]
+mod admission;
 
 #[cfg(test)]
 mod tests {
