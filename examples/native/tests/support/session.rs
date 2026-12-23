@@ -1,0 +1,164 @@
+//! An independent Platform feeds a staged viewer while retaining real graphics and file providers.
+use super::*;
+use neocogi_com_sdk::{ComRef, ComStringExt, NC_E_INVALID_ARG, NC_E_LOAD_FAILED};
+use neocogi_platform_examples::{Application, Files, Source};
+use std::path::Path;
+
+#[com_object(persist = false, interfaces(Platform))]
+/// A fixed real window issued through the normal one-shot creation report.
+struct FixturePlatform {
+    /// The test retains its own reference for observations after session teardown.
+    window: ComArc<IPlatformWindowAbi>,
+}
+impl Platform for FixturePlatform {
+    /// The viewer must not require audio services.
+    fn audio_capabilities(&self) -> ComResult<ComArc<IAudioCapabilitiesAbi>, NcStatus> {
+        ComResult::Err(NC_E_INVALID_ARG)
+    }
+    /// Audio is unavailable on this fixture.
+    fn open_audio(&self, _: AudioDirection, _: AudioConfig) -> ComResult<ComBox<IAudioOpenRequestAbi>, NcStatus> {
+        ComResult::Err(NC_E_INVALID_ARG)
+    }
+    /// The host chooses the actual drawable size independently of the request.
+    fn create_window_result(&self, _: NcCopyFromBufferOffset<'_, u8>, _: Size) -> ComResult<ComBox<IWindowCreationResultAbi>, NcStatus> {
+        ComResult::Ok(window_creation_result(Ok(self.window.clone())))
+    }
+}
+
+/// Run the deployed viewer and keep its diagnostic after releasing the session.
+fn run(window: ComArc<IPlatformWindowAbi>, source: Source, asset: &Path) -> Result<u64, (NcStatus, String)> {
+    let mut host = assembly::staged();
+    let platform: ComArc<PlatformAbi> = ComArc::new(FixturePlatform { window });
+    let scene = launch::load_scene(&host.files(Files::Load(source)).unwrap(), asset).unwrap();
+    let mut session = host.viewer().unwrap().prepare(scene.as_com_ref()).into_result().unwrap();
+    let hdr = Path::new(env!("CARGO_MANIFEST_DIR")).join("gltf/assets/Cannon_Exterior.hdr");
+    let result = session
+        .run(
+            platform.as_com_ref(),
+            NcCopyFromBufferOffset::new(0, b"session"),
+            NcCopyFromBufferOffset::new(0, hdr.to_str().unwrap().as_bytes()),
+            ViewerOptions {
+                frames: 1,
+                playback: Playback::Fixed(0.),
+                exposure: 1.,
+                skybox: false,
+            },
+        )
+        .into_result();
+    result.map_err(|status| {
+        let message = session.diagnostic().into_result().unwrap();
+        drop(session);
+        (status, message.to_string_bounded(neocogi_scene_contracts::MAX_DIAGNOSTIC_BYTES).unwrap())
+    })
+}
+
+#[com_object(persist = false, interfaces(IPlatformWindow, IRenderer, IRenderResourceGroupFactory, IRenderSurfaceFactory))]
+/// Replace input only. Every rendering operation belongs to the same real device.
+struct InputWindow {
+    /// Retains all forwarded graphics capabilities.
+    real: ComArc<IPlatformWindowAbi>,
+    /// Whether to consume the first rejection locally and continue polling.
+    recover: bool,
+    /// Shared COM callbacks report progress to the test without holding a borrow across delivery.
+    polls: Rc<Cell<u32>>,
+}
+impl IPlatformWindow for InputWindow {
+    /// Forward the trusted recording capability.
+    fn graphics_host(&self) -> ComResult<ComArc<IRenderHostAbi>, NcStatus> {
+        self.real.graphics_host()
+    }
+    /// Keep the original clipboard service.
+    fn clipboard(&self) -> ComResult<ComArc<ITextClipboardAbi>, NcStatus> {
+        self.real.clipboard()
+    }
+    /// Report actual physical pixels.
+    fn size(&self) -> ComResult<Size, NcStatus> {
+        self.real.size()
+    }
+    /// Preserve text placement.
+    fn text_input(&self, area: TextInputArea) -> ComResult<(), NcStatus> {
+        self.real.text_input(area)
+    }
+    /// A malformed Escape must not close the viewer. A subsequent valid key must be accepted.
+    fn poll(&self, sink: ComRef<'_, IInputSinkAbi>) -> ComResult<PollStatus, NcStatus> {
+        let poll = self.polls.get();
+        self.polls.set(poll + 1);
+        if poll >= 2 {
+            return ComResult::Ok(PollStatus::Idle);
+        }
+        let key = KeyStroke {
+            key: if poll == 0 { KeyCode::Escape } else { KeyCode::Space },
+            modifiers: if poll == 0 { 16 } else { 0 },
+            action: KeyAction::Pressed { repeat: false },
+        };
+        match sink.input(UiInput::Key(key), NcCopyFromBufferOffset::new(0, &[])) {
+            ComResult::Err(NC_E_INVALID_ARG) if poll == 0 && self.recover => ComResult::Ok(PollStatus::Event),
+            ComResult::Err(status) => ComResult::Err(status),
+            ComResult::Ok(()) => ComResult::Ok(PollStatus::Event),
+        }
+    }
+}
+impl IRenderDriverBound for InputWindow {
+    /// Keep provider compatibility checks intact.
+    fn driver_identity(&self) -> ComResult<ComArc<IRenderDriverIdentityAbi>, NcStatus> {
+        ComResult::from_fn(|| self.real.query::<IRendererAbi>()?.driver_identity().into_result())
+    }
+}
+impl IRenderer for InputWindow {
+    /// Real submission proves a rejected Escape was never acted on.
+    fn render_result(&self, info: RenderInfo, stream: ComRef<'_, IRenderStreamAbi>) -> ComResult<ComArc<IRenderOutcomeAbi>, NcStatus> {
+        ComResult::from_fn(|| self.real.query::<IRendererAbi>()?.render_result(info, stream).into_result())
+    }
+}
+impl IRenderSurfaceFactory for InputWindow {
+    /// Obtain the real framebuffer surface.
+    fn create_surface(&self, desc: RenderSurfaceDesc) -> ComResult<ComArc<IRenderSurfaceAbi>, NcStatus> {
+        ComResult::from_fn(|| self.real.query::<IRenderSurfaceFactoryAbi>()?.create_surface(desc).into_result())
+    }
+}
+impl IRenderResourceGroupFactory for InputWindow {
+    /// Pass all limits and permissions through to the provider.
+    fn create_group(
+        &self,
+        limits: RenderGroupLimits,
+        surface: ComRef<'_, IRenderSurfaceAbi>,
+        permissions: RenderGroupPermissions,
+    ) -> ComResult<ComBox<IRenderResourceGroupAbi>, NcStatus> {
+        ComResult::from_fn(|| {
+            self.real
+                .query::<IRenderResourceGroupFactoryAbi>()?
+                .create_group(limits, surface, permissions)
+                .into_result()
+        })
+    }
+}
+
+/// Both propagation and recovery cross the deployed viewer's generated COM boundary.
+#[test]
+#[ignore = "requires native graphics, staged viewer and pinned HDR"]
+fn session_rejects_independent_invalid_escape() {
+    #[cfg(feature = "test-support")]
+    let _native = tests::NATIVE_SESSION.lock().unwrap();
+    let mut host = assembly::staged();
+    let platform = host.platform(assembly::backend().as_deref(), Application::Viewer(Source::Gltf)).unwrap();
+    let dir = tempfile::tempdir().unwrap();
+    let asset = triangle_asset::write_triangle(dir.path(), None, None, |_, _, _| {});
+    for recover in [false, true] {
+        let real = platform
+            .create_window(NcCopyFromBufferOffset::new(0, b"input"), Size { width: 64, height: 64 })
+            .unwrap();
+        let polls = Rc::new(Cell::new(0));
+        let window = ComArc::new(InputWindow { real, recover, polls: polls.clone() });
+        let result = run(window, Source::Gltf, &asset);
+        if recover {
+            assert_eq!(result, Ok(1));
+            // A suspended or retried frame may poll Idle again.
+            assert!(polls.get() >= 3);
+        } else {
+            let (status, message) = result.unwrap_err();
+            assert_eq!(status, NC_E_LOAD_FAILED);
+            assert!(message.contains(&NC_E_INVALID_ARG.to_string()), "{message}");
+            assert_eq!(polls.get(), 1);
+        }
+    }
+}

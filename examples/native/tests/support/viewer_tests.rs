@@ -14,7 +14,7 @@ use neocogi_com_sdk::{ComResult, ComRef, NcOutputWriter, NC_E_OUT_OF_RANGE};
 /// SDL permits one event-pump owner per process. Native cases hold this permit until
 /// every window/context/resource drops, while CPU-only scene tests remain independent.
 #[cfg(feature = "test-support")]
-static NATIVE_SESSION: std::sync::Mutex<()> = std::sync::Mutex::new(());
+pub(super) static NATIVE_SESSION: std::sync::Mutex<()> = std::sync::Mutex::new(());
 
 /// Writes and loads an actual tiny glTF with external mesh bytes and an optional PNG.
 /// The returned scene owns every imported byte, so temporary files can retire before atlas/GPU use.
@@ -1126,6 +1126,42 @@ fn headless_conversion_is_self_contained_and_rejects_corruption() {
     let second = launch::load_scene(&loader, &path).unwrap();
     let second = Scene::snapshot(second.as_com_ref()).unwrap();
     assert_eq!(second.images[0].pixels, snapshot.images[0].pixels);
+}
+
+/// Rejected calls from an independent producer cannot occupy the slot or replace pending input.
+#[test]
+fn viewer_rejects_malformed_input_before_delivery() {
+    use neocogi_com_sdk::NC_E_INVALID_ARG;
+    let slot = Rc::new(Cell::new(None));
+    let sink: ComArc<IInputSinkAbi> = ComArc::new(InputSink { event: slot.clone() });
+    let key = |key, modifiers| {
+        UiInput::Key(KeyStroke {
+            key,
+            action: KeyAction::Pressed { repeat: false },
+            modifiers,
+        })
+    };
+    let escape = key(KeyCode::Escape, 0);
+    let send = |event, offset, text: &[u8]| sink.input(event, NcCopyFromBufferOffset::new(offset, text)).into_result();
+    let bytes = vec![b'x'; MAX_TEXT_INPUT_BYTES + 1];
+    for (event, offset, text) in [
+        (key(KeyCode::Escape, 16), 0, &b""[..]),
+        (key(KeyCode::Function(25), 0), 0, b""),
+        (key(KeyCode::Character(0xd800), 0), 0, b""),
+        (escape, 1, b""),
+        (escape, 0, b"x"),
+        (UiInput::Text, 1, b"x"),
+        (UiInput::Text, 0, b"\xff"),
+        (UiInput::Text, 0, bytes.as_slice()),
+    ] {
+        assert_eq!(send(event, offset, text), Err(NC_E_INVALID_ARG));
+        assert_eq!(finish_poll(&slot, ComResult::Ok(PollStatus::Event)), Ok((PollStatus::Event, None)));
+        send(escape, 0, b"").unwrap();
+        assert_eq!(send(event, offset, text), Err(NC_E_INVALID_ARG));
+        assert_eq!(slot.take(), Some(escape));
+    }
+    send(UiInput::Text, 0, &bytes[..MAX_TEXT_INPUT_BYTES]).unwrap();
+    assert_eq!(slot.take(), Some(UiInput::Text));
 }
 
 /// A poll with no callback cannot replay the preceding event. A duplicate

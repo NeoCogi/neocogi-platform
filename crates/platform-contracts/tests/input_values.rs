@@ -15,13 +15,9 @@ impl IInputSink for ExpectedInput {
     /// Check semantic key bounds before comparing the transition decoded by the generated server.
     fn input(&self, event: UiInput, text: NcCopyFromBufferOffset<'_, u8>) -> ComResult<(), NcStatus> {
         ComResult::from_fn(|| {
+            event.validate(text)?;
             let UiInput::Key(key) = event else { return Err(NC_E_INVALID_ARG) };
-            key.validate()?;
-            if key == self.expected && text.offset() == 0 && text.as_slice().is_empty() {
-                Ok(())
-            } else {
-                Err(NC_E_INVALID_ARG)
-            }
+            if key == self.expected { Ok(()) } else { Err(NC_E_INVALID_ARG) }
         })
     }
 }

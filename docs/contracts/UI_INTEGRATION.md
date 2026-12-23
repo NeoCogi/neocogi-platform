@@ -36,6 +36,12 @@ DOM leave cannot repeat that exit. Reentry arms another exit. Focus loss,
 unexpected capture loss and release without measurable coordinates use
 `UiInput::Cancel`.
 
+Platform producers must supply conforming keys and buffers. A sink calls
+`UiInput::validate` on the decoded event and borrowed buffer before changing
+state. Every buffer starts at offset zero and only Text may carry bytes.
+Invalid keys, malformed UTF-8 and oversized direct calls return
+`NC_E_INVALID_ARG` without displacing any pending event.
+
 Each text event atomically carries a complete UTF-8 payload of up to 4 MiB.
 Browser input can deliver a complete DOM insertion. SDL2 delivers individual
 text packets of at most 31 bytes, with no grouping for an original native IME

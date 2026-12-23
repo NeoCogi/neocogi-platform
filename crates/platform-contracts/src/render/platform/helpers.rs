@@ -1,7 +1,7 @@
 //! Rust validation conveniences layered over the generated platform ABI.
 
 use crate::render::platform::*;
-use neocogi_com_sdk::{NC_E_INVALID_ARG, NcStatus};
+use neocogi_com_sdk::{NC_E_INVALID_ARG, NcCopyFromBufferOffset, NcStatus};
 
 impl Default for Point {
     /// Returns the coordinate-system origin.
@@ -42,6 +42,25 @@ impl KeyStroke {
             Ok(())
         } else {
             Err(NC_E_INVALID_ARG)
+        }
+    }
+}
+
+impl UiInput {
+    /// Validate a decoded callback before the sink publishes the event.
+    /// The complete buffer is borrowed for this call only. The producer reports its
+    /// own over-limit events through poll without reaching this boundary.
+    pub fn validate(self, text: NcCopyFromBufferOffset<'_, u8>) -> Result<(), NcStatus> {
+        if text.offset() != 0 {
+            return Err(NC_E_INVALID_ARG);
+        }
+        let bytes = text.as_slice();
+        match self {
+            Self::Text if bytes.len() <= MAX_TEXT_INPUT_BYTES => core::str::from_utf8(bytes).map(|_| ()).map_err(|_| NC_E_INVALID_ARG),
+            Self::Text => Err(NC_E_INVALID_ARG),
+            _ if !bytes.is_empty() => Err(NC_E_INVALID_ARG),
+            Self::Key(key) => key.validate(),
+            _ => Ok(()),
         }
     }
 }

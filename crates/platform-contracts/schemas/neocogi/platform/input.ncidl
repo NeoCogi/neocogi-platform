@@ -111,7 +111,9 @@ enum UiInput: u8 {
 /// Synchronous normalized-input destination implemented by a UI runtime or application adapter.
 interface IInputSink {
     /// Copies one ordered event. Text carries at most 4 MiB of complete UTF-8 at offset zero. Every other event
-    /// requires an empty text argument. The platform borrows this interface only during polling.
+    /// requires empty text at offset zero. Producers must supply valid key values and buffers.
+    /// Sinks reject invalid keys or text with NC_E_INVALID_ARG before publishing any event.
+    /// The platform borrows this interface only during polling.
     fn input(&self, event: UiInput, text: &[u8]) -> ComResult<(), Status>;
 }
 

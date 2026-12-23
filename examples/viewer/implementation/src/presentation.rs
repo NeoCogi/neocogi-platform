@@ -41,8 +41,11 @@ struct InputSink {
     event: Rc<Cell<Option<UiInput>>>,
 }
 impl IInputSink for InputSink {
-    /// Copies normalized nontext input; this viewer has no text-editing state.
-    fn input(&self, event: UiInput, _: NcCopyFromBufferOffset<'_, u8>) -> ComResult<(), NcStatus> {
+    /// Validate before publishing even when the viewer will ignore the text payload.
+    fn input(&self, event: UiInput, text: NcCopyFromBufferOffset<'_, u8>) -> ComResult<(), NcStatus> {
+        if let Err(status) = event.validate(text) {
+            return ComResult::Err(status);
+        }
         if self.event.get().is_some() {
             return ComResult::Err(neocogi_com_sdk::NC_E_INVALID_ARG);
         }
