@@ -1,7 +1,7 @@
 //! Application-owned triangle recording shared by the executable and native consumer regressions.
 use neocogi_com_sdk::{ComResult, ComBox, ComArc, NcCopyFromBufferOffset, NcStatus, com_object};
 use neocogi_platform_examples::sdk::render::abi::*;
-use neocogi_platform_examples::sdk::render::platform::IPlatformWindowAbi;
+use neocogi_platform_examples::sdk::render::platform::*;
 
 /// Initial OS window request; actual drawable pixels may differ through scaling or later resize.
 pub const INITIAL_SIZE: Size = Size { width: 320, height: 240 };
@@ -23,11 +23,32 @@ impl IRenderStream for Stream {
     }
 }
 
+#[com_object(persist = false, interfaces(IInputSink))]
+/// Triangle has no interactive controls. Validate each transition before discarding it.
+struct Input {}
+impl IInputSink for Input {
+    /// Consume one borrowed event without retaining text or reentering the window.
+    fn input(&self, event: UiInput, text: NcCopyFromBufferOffset<'_, u8>) -> ComResult<(), NcStatus> {
+        event.validate(text).into()
+    }
+}
+
+/// Keep rendering responsive even if a producer never becomes idle.
+const POLL_BUDGET: usize = 256;
+
+/// Print the accepted count for both normal completion and early user closure.
+pub fn run(window: ComArc<IPlatformWindowAbi>, frames: u32) -> Result<(), RenderError> {
+    let actual = render_frames(window, frames)?;
+    println!("Rendered {actual} platform frames.");
+    Ok(())
+}
+
 /// Draws into an existing window using the same public COM path for linked and shared-library assembly.
 /// The caller retains application bootstrap ownership; this function owns the resource group and sealed work.
 /// Query physical pixels before each recording, using that one value for both view bounds and submission.
-/// Zero dimensions suspend without consuming a requested frame; negative dimensions reject as invalid metadata.
-pub fn render_frames(window: ComArc<IPlatformWindowAbi>, frames: u32) -> Result<(), RenderError> {
+/// Zero dimensions suspend the loop without counting a frame. Negative dimensions are invalid.
+/// Close ends the run successfully with the number of accepted submissions.
+pub fn render_frames(window: ComArc<IPlatformWindowAbi>, frames: u32) -> Result<u32, RenderError> {
     use neocogi_platform_examples::sdk::render::source::{Bytes, PipelineDesc};
     let renderer: ComArc<IRendererAbi> = window.query()?;
     let groups: ComArc<IRenderResourceGroupFactoryAbi> = window.query()?;
@@ -50,8 +71,20 @@ pub fn render_frames(window: ComArc<IPlatformWindowAbi>, frames: u32) -> Result<
     let pipeline = resources
         .create_pipeline(description.as_com_ref(), vertex.as_com_ref(), fragment.as_com_ref())
         .into_result()?;
+    let input: ComArc<IInputSinkAbi> = ComArc::try_new(Input {})?;
     let mut rendered = 0;
     while rendered < frames {
+        // Resume draining in order after each submission, suspension or retry.
+        // An over-limit transition was consumed and costs one poll too.
+        for _ in 0..POLL_BUDGET {
+            match window.poll(input.as_com_ref()).into_result() {
+                Ok(PollStatus::Close) => return Ok(rendered),
+                Ok(PollStatus::Idle) => break,
+                Ok(PollStatus::Event) | Err(PLATFORM_E_INPUT_LIMIT) => {}
+                Ok(_) => return Err(neocogi_com_sdk::NC_E_INVALID_ARG.into()),
+                Err(status) => return Err(status.into()),
+            }
+        }
         let size = window.size().into_result()?;
         if size.width < 0 || size.height < 0 {
             return Err(neocogi_com_sdk::NC_E_INVALID_ARG.into());
@@ -93,5 +126,5 @@ pub fn render_frames(window: ComArc<IPlatformWindowAbi>, frames: u32) -> Result<
             Err(error) => return Err(error),
         }
     }
-    Ok(())
+    Ok(rendered)
 }

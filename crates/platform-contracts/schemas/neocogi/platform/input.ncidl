@@ -121,7 +121,8 @@ interface IInputSink {
 enum PollStatus: u8 {
     /// No relevant transition remains; update and render the accumulated input.
     Idle = 0,
-    /// Input was delivered or drawable/window state changed; poll again before rendering.
+    /// Input was delivered or drawable/window state changed. Poll again before rendering
+    /// unless a bounded polling budget is exhausted. Resume in order on the next iteration.
     Event = 1,
     /// Application quit or this native window's close was requested.
     Close = 2,

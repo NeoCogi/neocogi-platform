@@ -33,9 +33,7 @@ fn main() -> Result<(), neocogi_platform_examples::sdk::render::abi::RenderError
     let mut assembly = neocogi_platform_examples::Assembly::installed()?;
     let platform = assembly.platform(backend.map(Backend::name), neocogi_platform_examples::Application::Standalone)?;
     let window = platform.create_window(NcCopyFromBufferOffset::new(0, b"NeoCogi Platform triangle"), triangle::INITIAL_SIZE)?;
-    triangle::render_frames(window, frames)?;
-    println!("Rendered {frames} platform frames.");
-    Ok(())
+    triangle::run(window, frames)
 }
 
 /// Browser builds have no native example entry point.

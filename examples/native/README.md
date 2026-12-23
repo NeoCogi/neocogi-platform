@@ -98,8 +98,13 @@ SDL offscreen works for Glow. Vulkan/WGPU require a native display/adapter.
 The triangle's 320×240 size is an initial window request. Each frame queries the
 window's actual physical pixel size and uses it for both recording bounds and
 submission, including when scaling or resize changes that size. Zero dimensions
-suspend without consuming the requested frame count. Its application-owned loop
-is shared by the executable and the real linked/shared-library regression test.
+suspend without consuming the requested frame count. Triangle polls before
+every size query, including during suspension or retry. After 256 polls it
+may yield to drawing and resume draining in order on the next iteration.
+A close ends the run successfully and prints the actual completed count.
+The optional positional count defaults to three and accepts zero. Shader
+qualification checks for the full requested count and rejects a short run.
+The executable and the linked and dynamic tests share this loop.
 
 ## Ownership and deployment
 

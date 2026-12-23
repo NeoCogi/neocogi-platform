@@ -1333,6 +1333,7 @@ dependencies = [
  "neocogi-viewer-contracts",
  "neocogi-viewer-dylib",
  "rs-math3d",
+ "sdl2",
  "serde_json",
  "sha2",
  "tempfile",

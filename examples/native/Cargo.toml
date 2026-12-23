@@ -34,6 +34,10 @@ neocogi-scene-ncb = { path = "../scene-ncb", artifact = "cdylib" }
 neocogi-gltf-dylib = { path = "../gltf/dylib", artifact = "cdylib" }
 neocogi-viewer-dylib = { path = "../viewer/dylib", artifact = "cdylib" }
 
+[target.'cfg(not(target_arch = "wasm32"))'.dev-dependencies]
+# Inject a process-local SDL Quit in native loop tests.
+sdl2.workspace = true
+
 [dev-dependencies]
 # The native pixel harness exercises the same presentation code and synthetic PNGs.
 neocogi-platform-contracts.workspace = true

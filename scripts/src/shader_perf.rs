@@ -128,6 +128,11 @@ fn arguments(command: &mut Command, name: &str, backend: Backend, frames: u32) {
         command.args(["--frames", &frames.to_string(), "--time", &GLTF_TIME.to_string()]);
     }
 }
+/// A successful interactive close may have produced fewer than the requested frames.
+fn completed_frames(stdout: &[u8], frames: u32) -> bool {
+    String::from_utf8_lossy(stdout).contains(&format!("Rendered {frames} "))
+}
+
 /// Return the exact executable in a trusted prepared deployment, without searching PATH.
 fn executable(root: &Path, name: &str) -> PathBuf {
     root.join(format!("{name}{}", std::env::consts::EXE_SUFFIX))
@@ -156,7 +161,7 @@ fn execute(options: &Options, root: &Path, name: &str, frames: u32, log: &Path, 
     fs::write(log, [result.stdout.as_slice(), result.stderr.as_slice()].concat())?;
     ensure!(result.status.success(), "{name} failed; see {}", log.display());
     ensure!(
-        String::from_utf8_lossy(&result.stdout).contains(&format!("Rendered {frames} ")),
+        completed_frames(&result.stdout, frames),
         "{name} stopped before all requested frames; see {}",
         log.display()
     );
@@ -381,6 +386,14 @@ pub(crate) fn run(workspace: &Workspace, options: Options) -> Result<()> {
 #[cfg(test)]
 mod tests {
     use super::*;
+    /// Interactive success alone cannot qualify a short workload.
+    #[test]
+    fn qualification_requires_every_requested_frame() {
+        assert!(!completed_frames(b"Rendered 1 platform frames.", 3));
+        assert!(!completed_frames(b"Rendered 30 platform frames.", 3));
+        assert!(completed_frames(b"Rendered 3 platform frames.", 3));
+    }
+
     /// Missing/partial diagnostics cannot accidentally become zero-cost successful shaders.
     #[test]
     fn intel_costs_keep_spills_and_every_simd_variant() {
