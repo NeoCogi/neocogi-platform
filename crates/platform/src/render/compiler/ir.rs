@@ -711,6 +711,9 @@ impl Module {
                 module.check_value_name(&parameter.list()?[0])?;
             }
             let mut checker = Checker::new(&module, i);
+            #[cfg(feature = "shader-python")]
+            let (statements, returned) = checker.function_body(body)?;
+            #[cfg(not(feature = "shader-python"))]
             let (statements, returned) = checker.block(body)?;
             if module.functions[i].result.ty != Ty::Void && !returned {
                 return Err(Diagnostic {
@@ -1070,6 +1073,12 @@ struct Checker<'a> {
     /// Enclosing while depth; break/continue require a positive value.
     loops: usize,
 }
+/// Only the Python resolver may generate these prefix forms.
+#[cfg(feature = "shader-python")]
+fn is_parameter_copy(node: &Node<'_>) -> bool {
+    node.list().ok().and_then(|items| items.first()).and_then(|word| word.atom().ok()) == Some("$copy")
+}
+
 impl<'a> Checker<'a> {
     /// Parameters start in the outer immutable scope.
     fn new(module: &'a Module, function: usize) -> Self {
@@ -1097,6 +1106,48 @@ impl<'a> Checker<'a> {
             loops: 0,
         }
     }
+    /// The Python frontend prefixes written parameter indices. Resolve them in a
+    /// private outer scope before checking user declarations. The emitted sequence
+    /// stays flat and uses the same local numbering as ordinary declarations.
+    #[cfg(feature = "shader-python")]
+    fn function_body(&mut self, mut nodes: &[Node<'_>]) -> Result<(Vec<Stmt>, bool), Diagnostic> {
+        if nodes.first().is_some_and(is_parameter_copy) {
+            let mut statements = Vec::new();
+            self.scopes.push(BTreeMap::new());
+            while let Some(node) = nodes.first().filter(|node| is_parameter_copy(node)) {
+                let copy = node.list()?;
+                arity(node, copy, 2)?;
+                let index = copy[1].number()? as usize;
+                let param = self.module.functions[self.function]
+                    .params
+                    .get(index)
+                    .ok_or_else(|| node.error("invalid parameter copy"))?;
+                let value = Expr::new(param.ty.clone(), ExprKind::Local(index));
+                let local = self.declare(&copy[1], param.name.clone(), param.ty.clone(), true, UNKNOWN)?;
+                statements.push(Stmt::Let(local, Some(value)));
+                nodes = &nodes[1..];
+            }
+            let (body, returned) = self.block(nodes)?;
+            self.scopes.pop();
+            statements.extend(body);
+            return Ok((statements, returned));
+        }
+        self.block(nodes)
+    }
+    /// Publish only after initializer resolution so shadowing reads the outer value.
+    fn declare(&mut self, node: &Node<'_>, id: String, ty: Ty, mutable: bool, facts: Facts) -> Result<usize, Diagnostic> {
+        if self.scopes.last().unwrap().contains_key(&id) || self.module.resources.iter().any(|r| r.name == id) {
+            return Err(node.error("duplicate local or resource name"));
+        }
+        if self.locals.len() >= 1024 {
+            return Err(node.error("local variable limit exceeded"));
+        }
+        let index = self.locals.len();
+        self.locals.push(Local { name: id.clone(), ty, mutable });
+        self.facts.push(if mutable { UNKNOWN } else { facts });
+        self.scopes.last_mut().unwrap().insert(id, index);
+        Ok(index)
+    }
     /// A lexical block returns whether every live path exits this function.
     fn block(&mut self, nodes: &[Node<'_>]) -> Result<(Vec<Stmt>, bool), Diagnostic> {
         self.scopes.push(BTreeMap::new());
@@ -1115,35 +1166,31 @@ impl<'a> Checker<'a> {
                     arity(node, v, 1)?;
                     continue;
                 }
-                "let" | "var" | "$var" => {
+                "let" | "var" | "$var" | "$typed-zero" => {
                     let mutable = v[0].atom()? != "let";
                     if !(3..=4).contains(&v.len()) {
                         return Err(node.error("expected (let NAME VALUE) or (var NAME TYPE [VALUE])"));
                     }
                     let id = name(&v[1])?;
                     self.module.check_value_name(&v[1])?;
-                    let typed = v.len() == 4 || (v[0].atom()? == "var" && self.module.ty(&v[2]).is_ok());
-                    let initializer = if typed { v.get(3) } else { Some(&v[2]) };
+                    // Only public three-element S-expression var permits inference after a type miss.
+                    let declared = match (v[0].atom()?, v.len()) {
+                        ("$typed-zero", _) | (_, 4) => Some(self.module.ty(&v[2])?),
+                        ("var", 3) => self.module.ty(&v[2]).ok(),
+                        _ => None,
+                    };
+                    let initializer = if declared.is_some() { v.get(3) } else { Some(&v[2]) };
                     let (value, facts) = if let Some(initializer) = initializer {
                         let (expr, facts) = self.checked(initializer)?;
                         (Some(expr), facts)
                     } else {
                         (None, UNKNOWN)
                     };
-                    let ty = if typed { self.module.ty(&v[2])? } else { value.as_ref().unwrap().ty.clone() };
+                    let ty = declared.unwrap_or_else(|| value.as_ref().unwrap().ty.clone());
                     if matches!(ty, Ty::Void | Ty::Texture) || value.as_ref().is_some_and(|e| e.ty != ty) {
                         return Err(node.error("local initializer type differs from declared type"));
                     }
-                    if self.scopes.last().unwrap().contains_key(&id) || self.module.resources.iter().any(|r| r.name == id) {
-                        return Err(v[1].error("duplicate local or resource name"));
-                    }
-                    if self.locals.len() >= 1024 {
-                        return Err(node.error("local variable limit exceeded"));
-                    }
-                    let index = self.locals.len();
-                    self.locals.push(Local { name: id.clone(), ty, mutable });
-                    self.facts.push(if mutable { UNKNOWN } else { facts });
-                    self.scopes.last_mut().unwrap().insert(id, index);
+                    let index = self.declare(&v[1], id, ty, mutable, facts)?;
                     Stmt::Let(index, value)
                 }
                 "set" => {

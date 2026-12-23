@@ -21,6 +21,14 @@ def vs(i: builtin[u32, vertex_index]) -> builtin[vec4, position]:
 /// Complete modules use ordinary Python-like assignment; mutability is inferred by the frontend.
 pub(super) fn cases() -> Vec<Case> {
     let definitions = [
+        // Both shadow initializers read the enclosing parameter, including earlier writes.
+        (
+            "python_parameter_shadow",
+            "def original(x: f32) -> f32:\n    x: f32 = x\n    return x\ndef changed(x: f32) -> f32:\n    x *= 0.5\n    x: f32 = x\n    return x\n",
+            "    values: array[vec4, 2]\n    return vec4(changed(1.0), original(1.0), values[0].z, 1.0)\n",
+            [[128, 255, 0, 255]; 8],
+            false,
+        ),
         (
             "python_helper_black",
             "def index(v: vec4, i: i32) -> f32:\n    return 0.0\n",

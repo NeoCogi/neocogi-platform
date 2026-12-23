@@ -34,12 +34,12 @@ pub(super) fn resolve<'a>(body: &mut Vec<Node<'a>>, parameters: &[Node<'a>]) -> 
     resolver.block(body)?;
     mark(body, &resolver.written)?;
     let mut copies = Vec::new();
-    for parameter in parameters {
+    for (index, parameter) in parameters.iter().enumerate() {
         let name = &parameter.list()?[0];
         if resolver.parameters.contains(name.atom()?) {
-            // Shared validation resolves the initializer to the outer parameter,
-            // then publishes this same-named local in the body's inner scope.
-            copies.push(form(parameter.offset, "var", vec![name.clone(), parameter.list()?[1].clone(), name.clone()])?);
+            // A prefix copy refers to the already checked parameter by position.
+            // Its name must remain outside the first handwritten declaration scope.
+            copies.push(form(parameter.offset, "$copy", vec![Node::word(name.offset, index.to_string())])?);
         }
     }
     copies.append(body);
@@ -98,7 +98,7 @@ impl Resolver {
                 }
                 "$declare" => {
                     self.declare(&values[1], offset)?;
-                    values[0] = Node::word(offset, if values.len() == 3 { "var" } else { "let" });
+                    values[0] = Node::word(offset, if values.len() == 3 { "$typed-zero" } else { "let" });
                 }
                 "let" => self.declare(&values[1], offset)?, // Compiler-generated eager snapshots.
                 "if" => {

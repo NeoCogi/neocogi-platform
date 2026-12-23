@@ -84,6 +84,63 @@ fn exactly_one_owned_format_and_target_specific_names() {
     }
 }
 
+/// Explicit annotations cannot be reinterpreted as inferred values by the shared checker.
+#[cfg(feature = "shader-python")]
+#[test]
+fn python_annotations_are_type_only_even_in_unused_helpers() {
+    let source = "@fragment\ndef fs() -> location[vec4, 0]:\n    color = vec4(0.75)\n    result: TYPE\n    return result\n";
+    for target in targets() {
+        let compile_fragment = |source: &str| compile(GpuShaderStage::Fragment, target, source, "fs", 4194304);
+        for annotation in ["color", "color = vec4(0.5)", "false", "Missing"] {
+            let report = compile_fragment(&source.replace("TYPE", annotation));
+            assert_eq!(report.status().into_result().unwrap(), NC_E_INVALID_ARG.code(), "{annotation} {target:?}");
+            let diagnostic = report.diagnostic().into_result().unwrap().to_string().unwrap();
+            assert!(diagnostic.starts_with("4:13:") && diagnostic.contains("unknown type"), "{diagnostic}");
+            assert_eq!(report.header().into_result().err(), Some(NC_E_INVALID_ARG));
+            assert_eq!(report.entry_point().into_result().err(), Some(NC_E_INVALID_ARG));
+            assert_eq!(report.code().into_result().err(), Some(NC_E_INVALID_ARG));
+            assert_eq!(report.inputs().into_result().err(), Some(NC_E_INVALID_ARG));
+            assert_eq!(report.outputs().into_result().err(), Some(NC_E_INVALID_ARG));
+            assert_eq!(report.uniforms().into_result().err(), Some(NC_E_INVALID_ARG));
+            assert_eq!(report.sampled_textures().into_result().err(), Some(NC_E_INVALID_ARG));
+        }
+        let valid = source.replace("TYPE", "vec4");
+        assert_eq!(compile_fragment(&valid).status().into_result().unwrap(), NC_OK.code());
+        for body in ["y: x", "y: Missing", "y: f32\n    y: f32"] {
+            let module = format!("def unused(x: f32):\n    {body}\n\n{valid}");
+            assert_eq!(compile_fragment(&module).status().into_result().unwrap(), NC_E_INVALID_ARG.code());
+        }
+        let inferred = "(module (fragment fs () (returns vec4 (location 0)) (let y (vec4 1.0)) (var x y) (return x)))";
+        assert_eq!(compile_fragment(inferred).status().into_result().unwrap(), NC_OK.code());
+    }
+}
+
+/// Parameter copies share the local limit and remain outside all source declaration scopes.
+#[cfg(feature = "shader-python")]
+#[test]
+fn parameter_copies_count_as_locals_and_allow_nested_shadows() {
+    let entry = "@fragment\ndef fs() -> location[vec4, 0]:\n    return vec4(f(1.0))\n";
+    let prefix = "def f(x: f32) -> f32:\n    x = 0.5\n";
+    let nested = format!("{prefix}    x: f32 = x\n    if x > 0.0:\n        x: f32 = x\n        return x\n    return x\n{entry}");
+    let locals: String = (0..1022).map(|i| format!("    z{i}: f32\n")).collect();
+    let boundary = format!("{prefix}{locals}    return x\n{entry}");
+    let excess = format!("{prefix}{locals}    extra: f32\n    return x\n{entry}");
+    for target in targets() {
+        for source in [&nested, &boundary] {
+            let report = compile(GpuShaderStage::Fragment, target, source, "fs", 4194304);
+            assert_eq!(
+                report.status().into_result().unwrap(),
+                NC_OK.code(),
+                "{}",
+                report.diagnostic().into_result().unwrap().to_string().unwrap()
+            );
+        }
+        let report = compile(GpuShaderStage::Fragment, target, &excess, "fs", 4194304);
+        assert_eq!(report.status().into_result().unwrap(), NC_E_INVALID_ARG.code());
+        assert!(report.diagnostic().into_result().unwrap().to_string().unwrap().contains("local variable limit"));
+    }
+}
+
 /// A nominal report IID paired with a different generated signature fails before dispatch.
 #[test]
 fn report_requires_the_current_generated_signature() {

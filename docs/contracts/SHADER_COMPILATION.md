@@ -290,8 +290,11 @@ Unicode; CRLF and an omitted final newline are supported.
 A first local assignment declares a value. A later assignment or member/index
 write makes its declaration mutable; otherwise it retains immutable SSA/view
 optimizations. `name: TYPE = value` provides an explicit type, and `name: TYPE`
-starts at typed zero. Blocks have lexical scope: names first declared in a branch
-or loop do not escape it. Explicit typed declarations may shadow outer locals.
+starts at typed zero. A colon always requires a type. A value with that name
+cannot supply an inferred initializer. Names declared in a branch or loop stay
+inside it. Explicit typed declarations may shadow outer locals and parameters.
+The initializer reads the current outer value, including earlier writes to
+a parameter. A second declaration in the same block is invalid.
 Writing a parameter creates a private mutable value copy at function entry,
 including when an aggregate member is modified; it cannot mutate caller storage.
 Augmented assignment captures every target index and its previous value once,

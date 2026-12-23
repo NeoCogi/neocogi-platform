@@ -56,7 +56,7 @@ jobs:
           cargo fmt --all -- --check
           for backend in glow vulkan wgpu; do
             NEOCOGI_SHADER_VALIDATORS=1 cargo test --locked -p neocogi-platform --no-default-features --features "$backend,test-support" --test compiler --test sexp_compiler --test compiler_plugin --test shader_optimization
-            NEOCOGI_SHADER_VALIDATORS=1 cargo test --locked -p neocogi-platform --no-default-features --features "$backend,test-support,shader-python" --test python_compiler --test shader_targets --test compiler_plugin
+            NEOCOGI_SHADER_VALIDATORS=1 cargo test --locked -p neocogi-platform --no-default-features --features "$backend,test-support,shader-python" --test compiler --test shader_optimization --test python_compiler --test shader_targets --test compiler_plugin
           done
           cargo test --locked -p neocogi-platform --features test-support --test gpu_shader_budget
           NEOCOGI_SHADER_VALIDATORS=1 cargo test --locked -p neocogi-platform-examples --no-default-features --features static,vulkan,test-support,shader-python --test shader_corpus
