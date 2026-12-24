@@ -371,6 +371,21 @@ Disabling defaults requires one explicit renderer. Zero or multiple renderers
 reject at build time; each compiler instance returns only its configured target. The internal virtual renderer used by unit
 tests and `test-support` supplies WGSL fixtures alongside the selected renderer.
 
+[Registered activation](../../crates/platform/src/platform/binding.rs)
+binds the exact compiled backend through a private `IPlatformAssembly`.
+The drawable requirement and writer target and revision must match the
+build. The same backend identity must also supply an independently checked
+`IShaderWriterV1` projection. A mismatch rejects the one-shot binding.
+A failed profile call propagates its outer status. Successful activation
+takes the root once, before exposing it to the runtime.
+
+Direct `PlatformObject::new()` defers this fallible selection until a
+service needs it. Neither path needs video initialization to provide
+audio or a compiler. Before a window opens, assembly builds a fixed
+compiler from the selected writer. Device admission checks that profile
+against the actual native family and checks each incoming artifact again.
+The extra WGSL test writer cannot select a different device family.
+
 Compilation is CPU work and needs no open window. The SPIR-V writer uses the small
 `spirv` opcode/enumeration crate, selected by Vulkan. No Naga frontend, Naga writer,
 external compiler process or temporary cross-language round trip is used by the

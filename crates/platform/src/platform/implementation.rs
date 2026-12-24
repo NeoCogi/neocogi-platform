@@ -11,6 +11,7 @@ use std::{
     collections::HashMap,
     rc::{Rc, Weak},
 };
+mod binding;
 mod clipboard;
 mod gpu;
 #[cfg(not(target_arch = "wasm32"))]
@@ -40,6 +41,8 @@ type Prepared = PreparedFrame<gpu::Backend>;
 )]
 /// Native bootstrap; initialization is fallible and no native subsystem crosses the COM boundary.
 pub struct PlatformObject {
+    /// Direct selection or the checked writer projection of the registered backend.
+    selection: binding::Selection,
     /// One SDL event pump shared by this platform's windows.
     #[cfg(not(target_arch = "wasm32"))]
     host: RefCell<Option<Rc<NativeHost>>>,
@@ -48,7 +51,13 @@ pub struct PlatformObject {
 impl PlatformObject {
     /// Creates a native-free platform; each device later owns its backend-bound compiler.
     pub fn new() -> Self {
+        Self::selected(binding::Selection::Direct)
+    }
+
+    /// Construct without initializing a native video, audio or event subsystem.
+    fn selected(selection: binding::Selection) -> Self {
         Self {
+            selection,
             #[cfg(not(target_arch = "wasm32"))]
             host: RefCell::new(None),
         }
@@ -66,6 +75,10 @@ impl Default for PlatformObject {
 /// Each returned compiler owns its fixed target and independently owned result graphs.
 impl ShaderCompilerFactory for PlatformObject {
     fn create(&self, target: ShaderTarget) -> ComResult<ComArc<ShaderCompilerAbi>, NcStatus> {
+        if target == binding::profile().writer.target {
+            return self.selection.compiler().into();
+        }
+        // Keep offline target errors and the optional WGSL test writer.
         ShaderCompilerFactory::create(&crate::render::compiler::Factory, target)
     }
 }
@@ -370,25 +383,25 @@ fn identity<I: ComInterface>(interface: &ComArc<I>) -> usize {
 /// Acquires one owned root; object construction remains on its typed methods.
 #[neocogi_com_sdk::plugin(name = "neocogi.platform.glow")]
 fn acquire_root(_runtime: RuntimeHandle) -> Result<ComArc<PlatformAbi>, NcStatus> {
-    ComArc::try_new(PlatformObject::new())
+    binding::activate()
 }
 #[cfg(feature = "vulkan")]
 /// Acquires one owned root; object construction remains on its typed methods.
 #[neocogi_com_sdk::plugin(name = "neocogi.platform.vulkan")]
 fn acquire_root(_runtime: RuntimeHandle) -> Result<ComArc<PlatformAbi>, NcStatus> {
-    ComArc::try_new(PlatformObject::new())
+    binding::activate()
 }
 #[cfg(feature = "wgpu")]
 /// Acquires one owned root; object construction remains on its typed methods.
 #[neocogi_com_sdk::plugin(name = "neocogi.platform.wgpu")]
 fn acquire_root(_runtime: RuntimeHandle) -> Result<ComArc<PlatformAbi>, NcStatus> {
-    ComArc::try_new(PlatformObject::new())
+    binding::activate()
 }
 #[cfg(feature = "webgl")]
 /// Acquires one owned root; object construction remains on its typed methods.
 #[neocogi_com_sdk::plugin(name = "neocogi.platform.webgl")]
 fn acquire_root(_runtime: RuntimeHandle) -> Result<ComArc<PlatformAbi>, NcStatus> {
-    ComArc::try_new(PlatformObject::new())
+    binding::activate()
 }
 // Only the native assembly owns the dynamic entrypoint; browser assembly uses static descriptors.
 

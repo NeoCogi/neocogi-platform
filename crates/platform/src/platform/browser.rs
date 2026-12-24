@@ -8,11 +8,12 @@ impl PlatformObject {
     /// Allocates an independent canvas for each COM window; no two devices accidentally share
     /// one WebGL context. Applications style canvas elements using ordinary page CSS.
     pub(super) fn window(&self, title: &str, size: Size) -> Result<WindowObject, RenderError> {
-        self.canvas(title, size).map_err(|error| RenderError::new(PLATFORM_E_BACKEND, error))
+        self.canvas(title, size, self.selection.compiler()?)
+            .map_err(|error| RenderError::new(PLATFORM_E_BACKEND, error))
     }
 
     /// Owns partial DOM construction so listener or GPU failures leave no orphan canvas in the page.
-    fn canvas(&self, title: &str, size: Size) -> Result<WindowObject, String> {
+    fn canvas(&self, title: &str, size: Size, compiler: ComArc<ShaderCompilerAbi>) -> Result<WindowObject, String> {
         let document = web_sys::window().and_then(|window| window.document()).ok_or("browser document unavailable")?;
         let canvas = document
             .create_element("canvas")
@@ -32,7 +33,8 @@ impl PlatformObject {
         let window = gpu.window();
         let device = Rc::new(Device {
             success: operation_result(Ok(())),
-            logical: neocogi_platform::gpu::GpuDevice::new(gpu.core()).map_err(|status| RenderError::from(status).to_string())?,
+            logical: neocogi_platform::gpu::GpuDevice::from_fixed(gpu.core(), binding::profile().writer.target, compiler)
+                .map_err(|status| RenderError::from(status).to_string())?,
             render: RefCell::new(Some(RenderState { gpu, prepared: Prepared::default() })),
             textures: Rc::default(),
             surfaces: RefCell::default(),

@@ -15,16 +15,18 @@ use neocogi_platform_contracts::render::{
 /// A backend-owned fixed CPU profile. Stateless emitters can be acquired
 /// even if the selected video driver cannot create a drawable.
 #[com_object(persist = false, interfaces(IShaderWriterV1))]
-struct Provider {
+pub(crate) struct Provider {
     /// Immutable native output format.
     target: ShaderTarget,
     /// Selected algorithm, shared with the direct constructor.
     emit: Emit,
 }
 
-/// Construct a fresh writer without retaining the requesting compiler.
-pub(crate) fn create(target: ShaderTarget, emit: Emit) -> Result<ComArc<IShaderWriterV1Abi>, NcStatus> {
-    ComArc::try_new(Provider { target, emit })
+impl Provider {
+    /// The same stateless provider supports standalone and backend-owned writers.
+    pub(crate) fn new(target: ShaderTarget, emit: Emit) -> Self {
+        Self { target, emit }
+    }
 }
 
 /// Successful exports own their storage independently of the writer.

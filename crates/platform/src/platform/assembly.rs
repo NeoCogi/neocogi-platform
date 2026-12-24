@@ -29,8 +29,13 @@ use neocogi_platform_contracts::render::shader::ir::IShaderWriterV1Abi;
 
 /// Construct the selected CPU implementation without touching the video driver.
 pub(crate) fn cpu_writer(target: ShaderTarget) -> Result<ComArc<IShaderWriterV1Abi>, NcStatus> {
+    ComArc::try_new(provider(target)?)
+}
+
+/// One mapping supplies both CPU-only compilers and renderer projections.
+pub(crate) fn provider(target: ShaderTarget) -> Result<crate::gpu::backends::writer::abi::Provider, NcStatus> {
     let emit = writer(target).map_err(|e| error_status(&e))?;
-    crate::gpu::backends::writer::abi::create(target, emit)
+    Ok(crate::gpu::backends::writer::abi::Provider::new(target, emit))
 }
 impl CompilerObject {
     /// Bind a compatible writer once, before any request or native initialization.

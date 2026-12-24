@@ -247,6 +247,7 @@ fn x11_display_name(window: &gpu::Window) -> Result<String, NcStatus> {
 impl PlatformObject {
     /// Constructs the concrete native owner used by COM activation and native lifetime acceptance tests.
     pub(super) fn window(&self, title: &str, size: Size) -> Result<WindowObject, RenderError> {
+        let compiler = self.selection.compiler()?;
         let mut owner = self.host.try_borrow_mut().map_err(|_| PLATFORM_E_BUSY)?;
         if owner.is_none() {
             *owner = Some(NativeHost::new().map_err(|error| RenderError::new(PLATFORM_E_BACKEND, error))?);
@@ -256,7 +257,7 @@ impl PlatformObject {
         let gpu = gpu::Gpu::new(&host.video, title, size).map_err(|error| RenderError::new(PLATFORM_E_BACKEND, error))?;
         let window = gpu.window();
         // Compiler composition must succeed before this window gains an input route.
-        let logical = neocogi_platform::gpu::GpuDevice::new(gpu.core())?;
+        let logical = neocogi_platform::gpu::GpuDevice::from_fixed(gpu.core(), binding::profile().writer.target, compiler)?;
         host.queues.try_borrow_mut().map_err(|_| PLATFORM_E_BUSY)?.register(window.id())?;
         let device = Rc::new(Device {
             success: operation_result(Ok(())),

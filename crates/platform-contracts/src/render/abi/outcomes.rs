@@ -5,6 +5,10 @@
 //! report before returning Err(RenderError); its text then outlives every COM
 //! object involved. Creation reports exclusively own unpublished result handles.
 use crate::render::abi::*;
+use crate::render::platform::{
+    PlatformAbi,
+    assembly::{IPlatformBindingResult, IPlatformBindingResultAbi, IPlatformBindingResultVtblFor},
+};
 use crate::render::platform::{IPlatformWindowAbi, IWindowCreationResult, IWindowCreationResultAbi, IWindowCreationResultVtblFor};
 use neocogi_com_sdk::{ComResult, com_object, ComBox, ComArc, INcStringAbi, ComStringExt, NcStatus, NcString, NC_E_INVALID_ARG, NC_OK};
 
@@ -277,6 +281,34 @@ impl IWindowCreationResult for WindowCreation {
 /// Packages native/browser window construction as an owned per-call result.
 pub fn window_creation_result(result: Result<ComArc<IPlatformWindowAbi>, RenderError>) -> ComBox<IWindowCreationResultAbi> {
     ComBox::new(WindowCreation { outcome: Outcome::new(result) })
+}
+
+#[com_object(persist = false, interfaces(IPlatformBindingResult), ownership = exclusive)]
+/// A ready activation owns its configured root until the first successful transfer.
+struct Binding {
+    /// Rejection retains only bounded diagnostic data.
+    outcome: Outcome<ComArc<PlatformAbi>>,
+}
+impl IRenderOutcome for Binding {
+    /// Expose activation status without transferring ownership.
+    fn status(&self) -> ComResult<i32, NcStatus> {
+        self.outcome.status().into()
+    }
+    /// Return an independently owned diagnostic.
+    fn message(&self) -> ComResult<ComArc<INcStringAbi>, NcStatus> {
+        self.outcome.message().into()
+    }
+}
+impl IPlatformBindingResult for Binding {
+    /// Rejections remain readable and a second take fails with RENDER_E_STATE.
+    fn take_platform(&mut self) -> ComResult<ComArc<PlatformAbi>, NcStatus> {
+        self.outcome.take().into()
+    }
+}
+/// Package a registered activation or its original rejection. Allocation
+/// failure is an outer call failure and drops any provisional root.
+pub fn platform_binding_result(result: Result<ComArc<PlatformAbi>, RenderError>) -> Result<ComBox<IPlatformBindingResultAbi>, NcStatus> {
+    ComBox::try_new(Binding { outcome: Outcome::new(result) })
 }
 
 impl crate::render::platform::PlatformWrapper {

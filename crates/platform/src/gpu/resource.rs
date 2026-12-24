@@ -157,7 +157,22 @@ impl<B: crate::gpu::native::NativeResources> GpuDevice<B> {
     /// Owns a compiler fixed to this backend; callers cannot choose output per request.
     pub fn new(core: Rc<B::Core>) -> Result<Self, NcStatus> {
         use crate::render::compiler::CompilerObject;
-        let compiler = ComArc::try_new(CompilerObject::new(B::shader_target(&core))?)?;
+        let target = B::shader_target(&core);
+        let compiler = ComArc::try_new(CompilerObject::new(target)?)?;
+        Self::from_fixed(core, target, compiler)
+    }
+
+    /// Assembly has already bound this compiler to the profiled writer.
+    /// Independently check the actual device domain before publishing it.
+    /// Imported artifacts still undergo their own target and quota checks.
+    pub(crate) fn from_fixed(
+        core: Rc<B::Core>,
+        target: crate::render::shader::ShaderTarget,
+        compiler: ComArc<neocogi_platform::render::abi::ShaderCompilerAbi>,
+    ) -> Result<Self, NcStatus> {
+        if B::shader_target(&core) != target {
+            return Err(neocogi_com_sdk::NC_E_INVALID_ARG);
+        }
         Ok(Self::from_compiler(core, compiler))
     }
 
