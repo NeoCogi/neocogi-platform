@@ -1013,7 +1013,7 @@ impl<'a, 'b> Checker<'a, 'b> {
                 Some(if let Some(v) = value.strip_suffix('u') {
                     Literal::Uint(v.parse().map_err(|_| node.error("invalid u32 literal"))?)
                 } else if value.contains(['.', 'e', 'E']) {
-                    let v = value.parse::<f32>().map_err(|_| node.error("invalid f32 literal"))?;
+                    let v = decimal(value).ok_or_else(|| node.error("invalid f32 literal"))?;
                     if !v.is_finite() {
                         return Err(node.error("f32 literal must be finite").into());
                     }
@@ -1194,7 +1194,7 @@ impl<'a, 'b> Checker<'a, 'b> {
             if op == Some("@") && !matches!(a.ty, Ty::Matrix(..)) && !matches!(b.ty, Ty::Matrix(..)) {
                 return Err(node.error("@ requires a matrix operand").into());
             }
-            let ty = binary_type(operator, &a.ty, &b.ty).ok_or_else(|| {
+            let ty = binary_type(&self.arena.rows, operator, a.id, b.id).ok_or_else(|| {
                 if operator == Binary::Remainder && [a.ty.scalar(), b.ty.scalar()].contains(&Some(Scalar::Float)) {
                     node.error("remainder requires integer operands")
                 } else {
@@ -1299,60 +1299,14 @@ fn binary(value: &str) -> Option<Binary> {
     })
 }
 /// Component and matrix arithmetic has one authoritative signature checker.
-fn binary_type(op: Binary, a: &Ty, b: &Ty) -> Option<Ty> {
-    use Binary::*;
-    use Scalar::*;
-    if matches!(op, And | Or) {
-        return (a == &Ty::Scalar(Bool) && a == b).then(|| a.clone());
-    }
-    if matches!(op, Equal | NotEqual | Less | LessEqual | Greater | GreaterEqual) {
-        return (a == b && matches!(a, Ty::Scalar(_) | Ty::Vector(..)) && (!matches!(a.scalar(), Some(Bool)) || matches!(op, Equal | NotEqual)))
-            .then(|| a.boolean());
-    }
-    if matches!(op, ShiftLeft | ShiftRight) {
-        return (matches!(a.scalar(), Some(Sint | Uint)) && b.scalar() == Some(Uint) && a.lanes() == b.lanes()).then(|| a.clone());
-    }
-    if matches!(op, BitAnd | BitOr | Xor) {
-        return (a == b && matches!(a.scalar(), Some(Sint | Uint)) && !matches!(a, Ty::Matrix(..))).then(|| a.clone());
-    }
-    if !matches!(a.scalar(), Some(Float | Sint | Uint)) || a.scalar() != b.scalar() {
-        return None;
-    }
-    if op == Remainder && !matches!(a.scalar(), Some(Sint | Uint)) {
-        return None;
-    }
-    if let (Ty::Matrix(ac, ar), Ty::Matrix(bc, br)) = (a, b) {
-        return if op == Multiply && ac == br {
-            Some(Ty::Matrix(*bc, *ar))
-        } else if a == b && matches!(op, Add | Subtract) {
-            Some(a.clone())
-        } else {
-            None
-        };
-    }
-    if let (Ty::Matrix(c, r), Ty::Vector(Float, n)) = (a, b) {
-        return (op == Multiply && c == n).then_some(Ty::Vector(Float, *r));
-    }
-    if let (Ty::Vector(Float, n), Ty::Matrix(c, r)) = (a, b) {
-        return (op == Multiply && n == r).then_some(Ty::Vector(Float, *c));
-    }
-    if a == b {
-        return Some(a.clone());
-    }
-    if matches!(a, Ty::Matrix(..)) && matches!(b, Ty::Scalar(Float)) {
-        return matches!(op, Multiply | Divide).then(|| a.clone());
-    }
-    if matches!(a, Ty::Scalar(Float)) && matches!(b, Ty::Matrix(..)) {
-        return (op == Multiply).then(|| b.clone());
-    }
-    if matches!(op, Add | Subtract | Multiply | Divide) || (op == Remainder && a.scalar() == Some(Sint)) {
-        return match (a, b) {
-            (Ty::Vector(..), Ty::Scalar(_)) => Some(a.clone()),
-            (Ty::Scalar(_), Ty::Vector(..)) => Some(b.clone()),
-            _ => None,
-        };
-    }
-    None
+fn binary_type(rows: &ProgramTables, op: Binary, a: ExprId, b: ExprId) -> Option<Ty> {
+    let result = neocogi_platform_contracts::render::shader::ast::binary_type(op.into(), rows.result(a), rows.result(b))?;
+    Some(match result {
+        ProgramType::Scalar(s) => Ty::Scalar(Scalar::from_tag(s)),
+        ProgramType::Vector { scalar, lanes } => Ty::Vector(Scalar::from_tag(scalar), lanes),
+        ProgramType::Matrix { columns, rows, .. } => Ty::Matrix(columns, rows),
+        _ => unreachable!("binary operation on non-numeric aggregate"),
+    })
 }
 /// Constructors include explicit numeric conversions and aggregate initialization.
 fn validate_constructor(module: &Module, ty: &Ty, args: &[Operand]) -> Result<(), &'static str> {
@@ -1471,4 +1425,88 @@ fn intrinsic_type(op: Builtin, a: &[Operand], rows: &ProgramTables) -> Option<Ty
         Dimensions => Ty::Vector(Uint, 2),
         _ => t.clone(),
     })
+}
+/// Parse the entire decimal token into a single-precision value. The compact
+/// implementation avoids linking the standard parser's full exponent table.
+/// The source checker distinguishes malformed and non-finite literals.
+fn decimal(value: &str) -> Option<f32> {
+    let mut bytes = value.as_bytes();
+    // The original Rust parser stops accumulating once the magnitude
+    // reaches 65536. This is observable when a long mantissa cancels a
+    // large exponent. Validate every remaining byte before shortening it.
+    if bytes.len() >= 8
+        && let Some(e) = bytes.iter().position(|b| matches!(b, b'e' | b'E'))
+    {
+        let first = e + 1 + usize::from(matches!(bytes.get(e + 1), Some(b'+' | b'-')));
+        let mut exponent = 0u32;
+        for (i, &digit) in bytes[first..].iter().enumerate() {
+            if !digit.is_ascii_digit() {
+                return None;
+            }
+            if exponent < 65536 {
+                exponent = 10 * exponent + u32::from(digit - b'0');
+                if exponent >= 65536 {
+                    bytes = &bytes[..first + i + 1];
+                }
+            }
+        }
+    }
+    <f32 as lexical_parse_float::FromLexical>::from_lexical(bytes).ok()
+}
+
+/// Preserve Rust's accepted decimal syntax and bit-exact rounding, including
+/// signed zero, halfway cases, long mantissas and extreme exponents.
+#[test]
+fn compact_decimal_matches_source_literal_contract() {
+    fn check(s: &str) {
+        let expected = s.parse::<f32>().ok().map(f32::to_bits);
+        let actual = decimal(s).map(f32::to_bits);
+        assert_eq!(actual, expected, "token prefix {:?}", s.get(..80).unwrap_or(s));
+    }
+    fn forms(s: &mut String, remaining: usize) {
+        if s.contains(['.', 'E', 'e']) {
+            check(s);
+        }
+        if remaining == 0 {
+            return;
+        }
+        for c in ['+', '-', '.', '0', '1', '9', 'e', 'E', '_', 'x'] {
+            s.push(c);
+            forms(s, remaining - 1);
+            s.pop();
+        }
+    }
+    forms(&mut String::new(), 5);
+    for token in [
+        "-0.0",
+        "+.12e-5",
+        "1.000000059604644775390625",
+        "1.000000059604644775390626",
+        "1.000000178813934326171875",
+        "1.1754943508222875e-38",
+        "3.40282356779733661637539395458142568448e38",
+        "7.00649232162408535461864791644958065640130970938257885878534141944895541342930300743319094181060791015625e-46",
+        "1.0e-999999999999999999",
+        "-1.e999999999999999999",
+        "1.0f",
+        "1.0é",
+    ] {
+        check(token);
+    }
+    for n in [100, 65535, 65536, 655_350, 655_360, 999_980] {
+        check(&format!("1.000000059604644775390625{}1", "0".repeat(n)));
+        check(&format!("0.{}1e{n}", "0".repeat(n)));
+        check(&format!("1{}e-{n}", "0".repeat(n)));
+        check(&format!("1{}E-000{n}x", "0".repeat(n)));
+    }
+    // Every exponent, both signs, and several mantissas per binade.
+    for e in 0..255 {
+        for m in [0, 1, 2, 0x212345, 0x400000, 0x7ffffe, 0x7fffff] {
+            for sign in [0, 1u32 << 31] {
+                let value = f32::from_bits(sign | (e << 23) | m);
+                check(&format!("{value:e}"));
+                check(&format!("{value:.20}"));
+            }
+        }
+    }
 }

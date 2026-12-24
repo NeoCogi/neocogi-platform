@@ -135,6 +135,19 @@ strides must agree with std140; incompatible layouts reject before emission.
 Uniform reflection retains exact WGSL bytes, with native trailing padding private
 to the backend.
 
+Both frontends use the compact `lexical-parse-float` decimal parser to
+avoid a large static exponent table in the deployed library. The checker
+preserves the previous Rust parser's handling of extreme exponents. It
+accumulates the magnitude up to and including the first digit that takes
+it to 65,536 or above, then validates the remaining digits without changing
+the value. This matters for long fractions with compensating exponents.
+Tests compare accepted spellings and exact single-precision bits with
+Rust, including halfway rounding, subnormals and signed zero.
+
+The checker and the frozen program reader resolve binary operator
+signatures with the same `render::shader::ast::binary_type` function.
+Constant evaluation and source diagnostics remain in the checker.
+
 Statements are `(let NAME VALUE)`, `(let NAME TYPE VALUE)`, `(var NAME VALUE)`,
 `(var NAME TYPE [VALUE])`, `(set LVALUE VALUE)`,
 `(if CONDITION (then BODY...) [(else BODY...)])`, `(while CONDITION BODY...)`,
