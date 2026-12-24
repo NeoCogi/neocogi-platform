@@ -9,12 +9,20 @@
 )]
 
 mod access;
+#[cfg(any(test, feature = "test-support"))]
+mod arena;
 mod arithmetic;
 mod ir;
 mod objects;
 mod optimize;
+#[cfg(any(test, feature = "test-support"))]
+mod program;
 #[cfg(feature = "shader-python")]
 mod python;
+#[cfg(any(test, feature = "test-support"))]
+mod reflection;
+#[cfg(any(test, feature = "test-support", feature = "glow", feature = "webgl", feature = "wgpu", feature = "vulkan"))]
+mod select;
 #[cfg(feature = "vulkan")]
 mod spv;
 mod syntax;
@@ -128,6 +136,10 @@ impl Compiler {
                 .render(source),
             )
         })?;
+        // During migration, gate every fixture on admission of the same
+        // selected declarations the existing writers are about to consume.
+        #[cfg(any(test, feature = "test-support"))]
+        let selected = reflection::Reflection::read(arena::freeze(&module, index)?.view()?)?;
         let function = &module.functions[index];
         let inputs = module.io(&function.params, stage, true).map_err(|d| CompileError::Invalid(d.render(source)))?.0;
         let outputs = module
@@ -153,6 +165,19 @@ impl Compiler {
         }
         uniforms.sort_by_key(|r| r.slot);
         textures.sort_by_key(|r| r.slot);
+        #[cfg(any(test, feature = "test-support"))]
+        {
+            assert_eq!(selected.inputs, inputs);
+            assert_eq!(selected.outputs, outputs);
+            assert!(
+                selected
+                    .uniforms
+                    .iter()
+                    .map(|v| (v.slot, v.byte_len))
+                    .eq(uniforms.iter().map(|v| (v.slot, v.byte_len)))
+            );
+            assert!(selected.textures.iter().map(|v| v.slot).eq(textures.iter().map(|v| v.slot)));
+        }
         let code = match self.target {
             #[cfg(any(test, feature = "wgpu", feature = "test-support"))]
             ShaderTarget::Wgsl => ShaderCode::Wgsl(text::emit(&module, index, false, available)?),

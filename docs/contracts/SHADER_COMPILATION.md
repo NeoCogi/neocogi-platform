@@ -709,3 +709,12 @@ An out-of-range constant still requires the value capture. Only the write
 may be skipped. A malformed snapshot returns `NC_E_INVALID_ARG`, exceeded limits
 return `NC_E_OUT_OF_RANGE` and failed reservations return `NC_E_OUT_OF_MEMORY`.
 Codec and transport errors propagate unchanged.
+
+During the compiler migration, unit tests and `test-support` also freeze
+the optimized program before emission. The three existing writers and the
+arena builder share callee-first selection, including the original order of
+sibling calls. Selected IDs are dense, while original symbol ordinals remain
+available for naming and SPIR-V reservations. The compiler compares portable
+locations, qualifiers, resources and byte lengths from the admitted arena
+against existing reflection. The native writers still emit from the previous
+representation at this stage. Normal builds incur no dual compilation.

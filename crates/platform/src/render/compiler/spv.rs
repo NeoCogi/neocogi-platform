@@ -1,5 +1,5 @@
 //! Direct SPIR-V 1.0 emission for Vulkan. No other shader compiler is linked.
-use super::{CompileError, access, ir::*, text::reachable};
+use super::{CompileError, access, ir::*, select::reachable};
 use neocogi_platform_contracts::render::{abi::GpuShaderStage, shader::ShaderQualifier};
 use spirv::{Op, StorageClass as Storage, Decoration as Dec, BuiltIn as Io, GlslStd450Op as Glsl};
 use std::collections::BTreeMap;
@@ -346,7 +346,7 @@ impl Writer<'_> {
             self.resources.insert(i, pair);
         }
         self.function_ids = (0..self.m.functions.len()).map(|_| self.id()).collect();
-        for i in reachable(self.m, index) {
+        for i in reachable(self.m, index)? {
             self.function(i);
             self.check_limit(0)?;
         }

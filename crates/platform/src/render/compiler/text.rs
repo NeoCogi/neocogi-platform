@@ -6,7 +6,7 @@ use super::access;
 use super::CompileError;
 #[cfg(any(test, feature = "wgpu", feature = "test-support", feature = "glow", feature = "webgl"))]
 use neocogi_platform_contracts::render::{abi::GpuShaderStage, shader::ShaderQualifier};
-#[cfg(any(test, feature = "wgpu", feature = "test-support", feature = "glow", feature = "webgl", feature = "vulkan"))]
+#[cfg(any(test, feature = "wgpu", feature = "test-support", feature = "glow", feature = "webgl"))]
 use std::collections::BTreeSet;
 #[cfg(any(test, feature = "wgpu", feature = "test-support", feature = "glow", feature = "webgl"))]
 use std::fmt::Write;
@@ -18,21 +18,6 @@ pub(crate) fn block_name(r: &Resource) -> String {
 /// Texture and implicit sampler become one native ES300 sampler.
 pub(crate) fn texture_name(r: &Resource) -> String {
     format!("nc_texture_{}_{}", r.stage.raw(), r.slot)
-}
-/// Function closure in callee-before-caller order, independent of authored declaration order.
-#[cfg(any(test, feature = "wgpu", feature = "test-support", feature = "glow", feature = "webgl", feature = "vulkan"))]
-pub(crate) fn reachable(m: &Module, index: usize) -> Vec<usize> {
-    fn visit(m: &Module, i: usize, seen: &mut BTreeSet<usize>, out: &mut Vec<usize>) {
-        if seen.insert(i) {
-            for &c in &m.functions[i].calls {
-                visit(m, c, seen, out);
-            }
-            out.push(i);
-        }
-    }
-    let mut out = Vec::new();
-    visit(m, index, &mut BTreeSet::new(), &mut out);
-    out
 }
 /// Bounded output owns the first failure; formatting never silently truncates successful code.
 #[cfg(any(test, feature = "wgpu", feature = "test-support", feature = "glow", feature = "webgl"))]
@@ -120,7 +105,7 @@ pub(crate) fn emit(m: &Module, index: usize, gl: bool, limit: usize) -> Result<S
         shift_helpers: BTreeSet::new(),
         runtime_helpers: BTreeSet::new(),
     };
-    w.module(index);
+    w.module(index)?;
     if let Some(error) = w.out.error { Err(error) } else { Ok(w.out.text) }
 }
 #[cfg(any(test, feature = "wgpu", feature = "test-support", feature = "glow", feature = "webgl"))]
@@ -301,51 +286,13 @@ impl Writer<'_> {
             None => String::new(),
         }
     }
-    /// Mark the selected functions' concrete types, including expressions
-    /// without named storage. Parameters already occupy the initial locals.
-    /// Fields refer only to earlier structures, so one reverse pass closes
-    /// the set even for a deeply shared type graph.
-    fn referenced_structures(&self, functions: &[usize]) -> BTreeSet<usize> {
-        let mut used = BTreeSet::new();
-        /// Arrays can be the only reference to their element type.
-        fn mark_type(ty: &Ty, used: &mut BTreeSet<usize>) {
-            let mut ty = ty;
-            while let Ty::Array(element, _) = ty {
-                ty = element;
-            }
-            if let Ty::Struct(id) = ty {
-                used.insert(*id);
-            }
-        }
-        for &id in functions {
-            let mut mark = |ty: &Ty| mark_type(ty, &mut used);
-            let f = &self.m.functions[id];
-            mark(&f.result.ty);
-            for local in &f.locals {
-                mark(&local.ty);
-            }
-            for &resource in &f.resources {
-                mark(&self.m.resources[resource].ty);
-            }
-            visit_block(&f.body, &mut |e| mark(&e.ty));
-        }
-        for (id, structure) in self.m.structures.iter().enumerate().rev() {
-            if used.contains(&id) {
-                for field in &structure.fields {
-                    mark_type(&field.ty, &mut used);
-                }
-            }
-        }
-        used
-    }
-
     /// Emits structures, selected resources, reachable functions, and one native entry wrapper.
-    fn module(&mut self, index: usize) {
+    fn module(&mut self, index: usize) -> Result<(), CompileError> {
         if self.gl {
             self.line("#version 300 es\nprecision highp float;\nprecision highp int;");
         }
-        let functions = reachable(self.m, index);
-        for i in self.referenced_structures(&functions) {
+        let functions = super::select::reachable(self.m, index)?;
+        for i in super::select::referenced_structures(self.m, &functions) {
             let s = &self.m.structures[i];
             self.line(format!("struct nc_s{i} {{"));
             for (j, f) in s.fields.iter().enumerate() {
@@ -408,6 +355,7 @@ impl Writer<'_> {
                 "fn {name}(value: {value}, count: {count_type}) -> {value} {{ return value {operator} (count & {mask}); }}"
             ));
         }
+        Ok(())
     }
     /// A private helper name is keyed by direction, integer signedness and lane width.
     fn shift_name(&self, op: Binary, value: &Ty) -> String {

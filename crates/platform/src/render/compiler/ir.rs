@@ -10,8 +10,11 @@ use neocogi_platform_contracts::render::{
 };
 use std::collections::{BTreeMap, BTreeSet};
 
+/// Shared upper bound for declaration-indexed maps after source validation.
+pub(super) const MAX_DECLARATIONS: usize = 256;
+
 /// Scalar families are deliberately limited to portable 32-bit values and booleans.
-#[derive(Clone, Copy, Debug, Eq, PartialEq, Ord, PartialOrd)]
+#[derive(Clone, Copy, Debug, Eq, PartialEq, Ord, PartialOrd, Hash)]
 pub(crate) enum Scalar {
     /// IEEE 32-bit floating-point components; source literals must be finite.
     Float,
@@ -23,7 +26,7 @@ pub(crate) enum Scalar {
     Bool,
 }
 /// Concrete, finite value types; structures refer to prior declarations only.
-#[derive(Clone, Debug, Eq, PartialEq, Ord, PartialOrd)]
+#[derive(Clone, Debug, Eq, PartialEq, Ord, PartialOrd, Hash)]
 pub(crate) enum Ty {
     /// One portable scalar value.
     Scalar(Scalar),
@@ -701,7 +704,7 @@ impl Module {
                 }
                 _ => return Err(values[0].error(format!("unsupported declaration '{kind:.80}'"))),
             }
-            if module.structures.len() + module.resources.len() + module.functions.len() > 256 {
+            if module.structures.len() + module.resources.len() + module.functions.len() > MAX_DECLARATIONS {
                 return Err(node.error("module declaration limit is 256"));
             }
         }
