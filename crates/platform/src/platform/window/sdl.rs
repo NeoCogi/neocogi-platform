@@ -38,7 +38,7 @@ pub(crate) fn create(video: &sdl2::VideoSubsystem, title: &str, size: Size, requ
 }
 
 #[cfg(any(feature = "vulkan", feature = "wgpu"))]
-mod native;
+pub(crate) mod native;
 
 #[cfg(feature = "vulkan")]
 impl crate::gpu::backends::vulkan::VulkanRenderer {
@@ -62,7 +62,7 @@ impl crate::gpu::backends::wgpu::WgpuRenderer {
 }
 
 /// SDL 2.26+ provides physical pixel dimensions independently of the selected native graphics API.
-#[cfg(not(target_arch = "wasm32"))]
+#[cfg(any(not(feature="vulkan"),target_os="macos"))]
 pub(crate) fn pixel_size(window: &Window) -> Size {
     let (mut width, mut height) = (0, 0);
     // SAFETY: This owned live window and both writable outputs remain valid for the synchronous SDL call.

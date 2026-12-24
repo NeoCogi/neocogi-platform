@@ -44,6 +44,20 @@ fn push_sdl_text(window_id: u32, value: &str) {
     assert_eq!(unsafe { sdl2::sys::SDL_PushEvent(&mut event) }, 1);
 }
 
+/// Application-facing identities cannot recover construction authority.
+fn assert_no_bootstrap(owner: &ComArc<IUnknown>) {
+    use crate::render::{backend::abi::*, platform::assembly::*, shader::ir::IShaderWriterV1Abi};
+    assert!(owner.query::<IRenderBackendAbi>().is_err());
+    assert!(owner.query::<IDrawableAbi>().is_err());
+    assert!(owner.query::<IDrawableSourceAbi>().is_err());
+    assert!(owner.query::<INativeWindowTargetAbi>().is_err());
+    assert!(owner.query::<IGlesContextAbi>().is_err());
+    assert!(owner.query::<IPlatformAssemblyAbi>().is_err());
+    assert!(owner.query::<IWindowAttachmentFactoryAbi>().is_err());
+    assert!(owner.query::<IHostWindowAbi>().is_err());
+    assert!(owner.query::<IShaderWriterV1Abi>().is_err());
+}
+
 /// Shared ordered stream fixture can inject native reentry and release a resource during block access.
 struct Input {
     /// A harmless empty stream supplies nested calls without creating a self-owning COM cycle.
@@ -185,11 +199,23 @@ fn native_order_ownership_reentry_and_final_release() {
     let platform = PlatformObject::new();
     let native = platform.window("COM GPU acceptance", SIZE).unwrap();
     let device = Rc::downgrade(&native.device);
+    let endpoint = &native.attached.endpoint;
+    assert_no_bootstrap(&endpoint.query().unwrap());
+    assert!(endpoint.query::<IPlatformWindowAbi>().is_err());
+    let backend_key = identity(endpoint);
+    let input_route = (native.window.clone(), native.host.clone());
     let unknown = ComArc::<neocogi_com_sdk::IUnknown>::new(native);
     {
         let window: ComArc<IPlatformWindowAbi> = unknown.query().unwrap();
+        assert_no_bootstrap(&unknown);
+        assert_ne!(identity(&window), backend_key);
+        assert!(window.query::<crate::render::backend::abi::IRenderEndpointAbi>().is_err());
         assert!(unknown.query::<IRenderHostAbi>().is_err());
         let graphics = window.graphics_host().into_result().unwrap();
+        assert_no_bootstrap(&graphics.query().unwrap());
+        let recording = graphics.recording_broker().into_result().unwrap();
+        assert_no_bootstrap(&recording.query().unwrap());
+        assert!(recording.query::<IRendererAbi>().is_err());
         assert!(graphics.query::<IPlatformWindowAbi>().is_err());
         assert!(graphics.query::<IRendererAbi>().is_err());
         assert!(graphics.query::<ITextureFactoryAbi>().is_err());
@@ -210,6 +236,7 @@ fn native_order_ownership_reentry_and_final_release() {
         assert!(private_ui.resources().into_result().unwrap().query::<IRenderHostAbi>().is_err());
         assert!(unknown.query::<ITextClipboardAbi>().is_err());
         let clipboard = window.clipboard().into_result().unwrap();
+        assert_no_bootstrap(&clipboard.query().unwrap());
         assert!(clipboard.query::<IRendererAbi>().is_err());
         assert!(clipboard.query::<IPlatformWindowAbi>().is_err());
         assert!(clipboard.query::<ITextureFactoryAbi>().is_err());
@@ -217,10 +244,13 @@ fn native_order_ownership_reentry_and_final_release() {
         assert!(clipboard.query::<IRenderResourceGroupFactoryAbi>().is_err());
         assert!(clipboard.query::<IRenderHostAbi>().is_err());
     }
-    input_delivery(&unknown, &device);
+    input_delivery(&unknown, input_route);
     let renderer: ComArc<IRendererAbi> = unknown.query().unwrap();
     let factory: ComArc<ITextureFactoryAbi> = unknown.query().unwrap();
     let groups: ComArc<IRenderResourceGroupFactoryAbi> = unknown.query().unwrap();
+    for key in [identity(&renderer), identity(&groups), identity(&factory)] {
+        assert_eq!(key, identity(&unknown));
+    }
     let controller = framebuffer_group(&groups, RenderGroupLimits::default(), RenderGroupPermissions::default());
     let resources = controller.resources().into_result().unwrap();
     let driver = renderer.driver_identity().into_result().unwrap();
@@ -276,7 +306,7 @@ fn native_order_ownership_reentry_and_final_release() {
     {
         let owner = device.upgrade().unwrap();
         assert!(!owner.textures.borrow().contains_key(&spare_key));
-        assert!(owner.render.borrow().as_ref().unwrap().prepared.blocks().is_empty());
+        assert!(owner.prepared_is_empty());
         #[cfg(feature = "glow")]
         {
             let mut access = owner.access().unwrap();
@@ -385,7 +415,7 @@ impl IInputSink for InputProbe {
     }
 }
 /// Runs inside the existing single SDL/GPU test thread; no parallel native event pump is constructed.
-fn input_delivery(unknown: &ComArc<IUnknown>, device: &Weak<Device>) {
+fn input_delivery(unknown: &ComArc<IUnknown>, (native, host): (sdl2::video::Window, Rc<NativeHost>)) {
     let window: ComArc<IPlatformWindowAbi> = unknown.query().unwrap();
     let received = Rc::new(RefCell::new(Vec::new()));
     let empty: ComArc<IInputSinkAbi> = ComArc::new(InputProbe {
@@ -397,8 +427,7 @@ fn input_delivery(unknown: &ComArc<IUnknown>, device: &Weak<Device>) {
     // Drain construction/focus events before inserting a deterministic pair of Unicode commits.
     while window.poll(empty.as_com_ref()).into_result().unwrap() == PollStatus::Event {}
     received.borrow_mut().clear();
-    let owner = device.upgrade().unwrap();
-    let id = owner.window.id();
+    let id = native.id();
     for event in [
         sdl2::event::Event::TextInput {
             timestamp: 0,
@@ -411,7 +440,7 @@ fn input_delivery(unknown: &ComArc<IUnknown>, device: &Weak<Device>) {
             text: "second ☃".to_owned(),
         },
     ] {
-        owner.host.queues.borrow_mut().get_mut(&id).unwrap().push(event);
+        host.queues.borrow_mut().get_mut(&id).unwrap().push(event);
     }
     let sink: ComArc<IInputSinkAbi> = ComArc::new(InputProbe {
         window: Some(window.clone()),
@@ -452,7 +481,7 @@ fn input_delivery(unknown: &ComArc<IUnknown>, device: &Weak<Device>) {
     }
     while window.poll(sink.as_com_ref()).into_result().unwrap() == PollStatus::Event {}
     let physical = window.size().into_result().unwrap();
-    let logical = owner.window.size();
+    let logical = native.size();
     let pixels = (30. * f64::from(physical.width) / f64::from(logical.0.max(1))).trunc() as i32;
     assert_eq!(
         &*received.borrow(),

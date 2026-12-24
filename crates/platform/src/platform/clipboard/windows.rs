@@ -45,7 +45,7 @@ union WindowInfoPayload {
 /// Owns the private SDL window for every transaction on this thread.
 pub(super) struct Win32Clipboard {
     /// Keeps the HWND and SDL video service alive independently of public routes.
-    _owner: Rc<gpu::Window>,
+    _owner: Rc<sdl2::video::Window>,
     /// Nonnull HWND extracted from SDL's Win32 window-info record.
     hwnd: NonNull<c_void>,
     /// Replaces only the write operations needed to observe injected failures at the COM boundary.
@@ -55,7 +55,7 @@ pub(super) struct Win32Clipboard {
 
 impl Win32Clipboard {
     /// Borrows the live Win32 handle without the SDL Rust wrapper's panic path.
-    pub(super) fn new(owner: Rc<gpu::Window>) -> Result<Self, NcStatus> {
+    pub(super) fn new(owner: Rc<sdl2::video::Window>) -> Result<Self, NcStatus> {
         let mut info = WindowInfo {
             version: sys::SDL_version {
                 major: sys::SDL_MAJOR_VERSION as u8,

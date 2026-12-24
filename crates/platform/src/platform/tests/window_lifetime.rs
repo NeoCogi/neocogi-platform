@@ -41,9 +41,9 @@ fn retained_clipboard_survives_application_window_destruction() {
     let _session = native_session();
     let platform = PlatformObject::new();
     let native = platform.window("clipboard-only lifetime", SIZE).unwrap();
-    let id = native.device.window.id();
+    let id = native.window.id();
     let device = Rc::downgrade(&native.device);
-    let host = Rc::downgrade(&native.device.host);
+    let host = Rc::downgrade(&native.host);
     let window = ComArc::<IPlatformWindowAbi>::new(native);
     let clipboard = window.clipboard().into_result().unwrap();
     assert!(clipboard.query::<IPlatformWindowAbi>().is_err());
@@ -113,8 +113,8 @@ fn retained_x11_clipboard_serves_an_external_client_without_application_pumping(
     let _session = native_session();
     let platform = PlatformObject::new();
     let native = platform.window("clipboard responder lifetime", SIZE).unwrap();
-    assert_eq!(native.device.host.video.current_video_driver(), "x11");
-    let host = Rc::downgrade(&native.device.host);
+    assert_eq!(native.host.video.current_video_driver(), "x11");
+    let host = Rc::downgrade(&native.host);
     let gpu = Rc::downgrade(&native.device);
     let window = ComArc::<IPlatformWindowAbi>::new(native);
     let writer = window.clipboard().into_result().unwrap();
@@ -194,7 +194,7 @@ fn external_clipboard_timeout_returns_one_failed_receipt() {
     let _session = native_session();
     let platform = PlatformObject::new();
     let native = platform.window("clipboard reader", SIZE).unwrap();
-    assert_eq!(native.device.host.video.current_video_driver(), "x11");
+    assert_eq!(native.host.video.current_video_driver(), "x11");
     let window = ComArc::<IPlatformWindowAbi>::new(native);
     let clipboard = window.clipboard().into_result().unwrap();
     let directory = tempfile::tempdir().unwrap();
@@ -227,13 +227,13 @@ fn retained_graphics_release_public_window_input_routes() {
     let _session = native_session();
     let platform = PlatformObject::new();
     let native = platform.window("graphics-only lifetime", SIZE).unwrap();
-    let id = native.device.window.id();
+    let id = native.window.id();
     let weak = Rc::downgrade(&native.device);
-    let host = native.device.host.clone();
+    let host = native.host.clone();
     let window = ComArc::<neocogi_com_sdk::IUnknown>::new(native);
     let graphics = window.query::<IPlatformWindowAbi>().unwrap().graphics_host().into_result().unwrap();
     let native_b = platform.window("live input lifetime", SIZE).unwrap();
-    let id_b = native_b.device.window.id();
+    let id_b = native_b.window.id();
     let window_b = ComArc::<neocogi_com_sdk::IUnknown>::new(native_b);
     let platform_b = window_b.query::<IPlatformWindowAbi>().unwrap();
     drop(window);
@@ -249,6 +249,10 @@ fn retained_graphics_release_public_window_input_routes() {
     while platform_b.poll(sink.as_com_ref()).into_result().unwrap() == PollStatus::Event {}
     assert_eq!(&*text.borrow(), &["live B"]);
     assert!(!host.queues.borrow().contains_key(&id));
+    let pump = Rc::downgrade(&host);
+    drop((platform_b, window_b, platform, host));
+    assert!(pump.upgrade().is_none(), "graphics cannot retain the SDL event pump");
+    graphics.maintain().unwrap();
     drop(graphics);
     assert!(weak.upgrade().is_none(), "graphics release must still retire the native device");
 }

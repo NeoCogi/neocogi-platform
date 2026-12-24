@@ -11,6 +11,15 @@ use crate::gpu::testing::{derivatives as derivative_fixture, sampled as sampled_
 
 pub mod backends;
 
+// Only one legal native family may instantiate the endpoint.
+#[cfg(any(
+    all(not(target_arch = "wasm32"), feature = "glow", not(any(feature = "vulkan", feature = "wgpu", feature = "webgl"))),
+    all(not(target_arch = "wasm32"), feature = "vulkan", not(any(feature = "glow", feature = "wgpu", feature = "webgl"))),
+    all(not(target_arch = "wasm32"), feature = "wgpu", not(any(feature = "glow", feature = "vulkan", feature = "webgl"))),
+    all(target_arch = "wasm32", feature = "webgl", not(any(feature = "glow", feature = "vulkan", feature = "wgpu"))),
+))]
+pub(crate) mod endpoint;
+
 mod budget;
 pub mod command;
 pub mod native;

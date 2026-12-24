@@ -43,7 +43,7 @@ pub(super) struct Clipboard {
 impl Clipboard {
     /// Retains clipboard services independently of the application window and graphics objects.
     #[cfg(not(target_arch = "wasm32"))]
-    pub(super) fn for_host(host: &Rc<NativeHost>, _window: &gpu::Window) -> Result<ComArc<ITextClipboardAbi>, NcStatus> {
+    pub(super) fn for_host(host: &Rc<NativeHost>, _window: &sdl2::video::Window) -> Result<ComArc<ITextClipboardAbi>, NcStatus> {
         let backend = match host.video.current_video_driver() {
             #[cfg(target_os = "linux")]
             "x11" => Backend::X11(host.x11_clipboard(_window)?),

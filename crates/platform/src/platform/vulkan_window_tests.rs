@@ -27,13 +27,13 @@ impl IInputSink for InputSink {
 }
 
 /// A terminal drawable failure does not consume later non-positional events.
-fn check_surface_loss_input(device: &Device, window: &ComArc<IPlatformWindowAbi>) {
+fn check_surface_loss_input(device: &Device, host: &NativeHost, window_id: u32, window: &ComArc<IPlatformWindowAbi>) {
     device.drawable.inject_surface_loss();
     assert_eq!(window.size(), ComResult::Err(PLATFORM_E_BACKEND));
-    let window_id = device.window.id();
+
     let event = |win_event| Event::Window { timestamp: 0, window_id, win_event };
     {
-        let mut queues = device.host.queues.borrow_mut();
+        let mut queues = host.queues.borrow_mut();
         let queue = queues.get_mut(&window_id).unwrap();
         *queue = Default::default();
         for event in [
@@ -77,7 +77,7 @@ fn check_surface_loss_input(device: &Device, window: &ComArc<IPlatformWindowAbi>
 /// Resize the actual SDL window from a stream callback and query it through COM.
 struct Resize {
     /// SDL needs mutable window access for this test's native resize.
-    native: RefCell<gpu::Window>,
+    native: RefCell<sdl2::video::Window>,
     /// Invokes the normal size query while renderer state is detached.
     window: ComArc<IPlatformWindowAbi>,
     /// Retains the reentrant observation outside the callback.
@@ -117,6 +117,8 @@ fn vulkan_com_window_prepares_the_selected_generation_and_retries_rejected_prese
     let object = PlatformObject::new()
         .window("Vulkan COM presentation generations", Size { width: 64, height: 64 })
         .unwrap();
+    let native = object.window.clone();
+    let events = object.host.clone();
     let device = object.device.clone();
     let window: ComArc<IPlatformWindowAbi> = ComArc::new(object);
     let renderer: ComArc<IRendererAbi> = window.query().unwrap();
@@ -166,7 +168,7 @@ fn vulkan_com_window_prepares_the_selected_generation_and_retries_rejected_prese
     });
 
     let resize = Rc::new(Resize {
-        native: RefCell::new(device.window.clone()),
+        native: RefCell::new(native.clone()),
         window: window.clone(),
         observed: Cell::new(None),
     });
@@ -263,5 +265,5 @@ fn vulkan_com_window_prepares_the_selected_generation_and_retries_rejected_prese
         assert_eq!(probe.acquires, acquires + 2);
         assert_eq!(probe.retirement_errors, 2);
     });
-    check_surface_loss_input(&device, &window);
+    check_surface_loss_input(&device, &events, native.id(), &window);
 }

@@ -43,7 +43,7 @@ impl INativeWindowTarget for Target {
 }
 
 /// Pin the SDL window and construct its backend-facing projections.
-pub(super) fn drawable(window: &Window) -> Result<ComArc<IDrawableAbi>, NcStatus> {
+pub(crate) fn drawable(window: &Window) -> Result<ComArc<IDrawableAbi>, NcStatus> {
     #[cfg(not(target_os = "macos"))]
     let pair = handles(window)?;
     #[cfg(target_os = "macos")]

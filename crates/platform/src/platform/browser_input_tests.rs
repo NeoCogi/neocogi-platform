@@ -67,7 +67,7 @@ fn browser_surface_targets() {
     let size = Size { width: 8, height: 8 };
     let platform = PlatformObject::new();
     let object = platform.window("browser target contract", size).unwrap();
-    object.device.window.style().set_css_text("width:8px;height:8px");
+    object.window.style().set_css_text("width:8px;height:8px");
     let gl = object.device.access().unwrap().state().gpu.core().dispatch().clone();
     let window: ComArc<IPlatformWindowAbi> = ComArc::new(object);
     let drawable = window.size().into_result().unwrap();
@@ -173,7 +173,7 @@ fn browser_surface_targets() {
 fn clamped_drawing_buffer_uses_physical_coordinates() {
     use glow::HasContext;
     let object = PlatformObject::new().window("clamped drawing buffer", Size { width: 64, height: 64 }).unwrap();
-    let canvas = object.device.window.clone();
+    let canvas = object.window.clone();
     let text = object.input.text.clone();
     let core = object.device.drawable.clone();
     let gl = core.dispatch();
@@ -285,9 +285,8 @@ impl IRenderStream for LosingStream {
 /// Context loss reaches both final admission and preflight as an owned renderer error.
 fn drawable_loss_keeps_render_diagnostics() {
     let object = PlatformObject::new().window("lost drawing buffer", Size { width: 8, height: 8 }).unwrap();
-    object.device.window.style().set_css_text("width:8px;height:8px");
+    object.window.style().set_css_text("width:8px;height:8px");
     let context = object
-        .device
         .window
         .get_context("webgl2")
         .unwrap()
@@ -333,7 +332,7 @@ fn drawable_loss_keeps_render_diagnostics() {
 /// A native restoration between SDK calls ends the old COM driver's authority.
 async fn restoration_requires_a_fresh_driver() {
     let object = PlatformObject::new().window("WebGL generation", Size { width: 8, height: 8 }).unwrap();
-    let canvas = object.device.window.clone();
+    let canvas = object.window.clone();
     canvas.style().set_css_text("width:8px;height:8px");
     let window: ComArc<IPlatformWindowAbi> = ComArc::new(object);
     let renderer: ComArc<IRendererAbi> = window.query().unwrap();
@@ -460,7 +459,7 @@ fn buffer_publication_requires_live_storage() {
     let size = Size { width: 1, height: 1 };
     let object = PlatformObject::new().window("WebGL buffer publication", size).unwrap();
     let device = object.device.clone();
-    let context = device
+    let context = object
         .window
         .get_context("webgl2")
         .unwrap()
@@ -1011,7 +1010,7 @@ impl IInputSink for ShortcutSink {
 /// Synthetic location/code values cover logical normalization, not trusted physical keyboard input.
 fn browser_shortcuts_through_com() {
     let native = PlatformObject::new().window("browser shortcut contract", Size { width: 8, height: 8 }).unwrap();
-    let canvas = native.device.window.clone();
+    let canvas = native.window.clone();
     let window: ComArc<IPlatformWindowAbi> = ComArc::new(native);
     let received = Rc::new(RefCell::new(Vec::new()));
     let sink: ComArc<IInputSinkAbi> = ComArc::new(ShortcutSink { received: received.clone() });
@@ -1106,10 +1105,10 @@ fn browser_text_backlog_recovers_through_com() {
     let platform = PlatformObject::new();
     let object = platform.window("bounded browser input", Size { width: 8, height: 8 }).unwrap();
     let sibling = platform.window("unaffected browser input", Size { width: 8, height: 8 }).unwrap();
-    let sibling_canvas = sibling.device.window.clone();
+    let sibling_canvas = sibling.window.clone();
     let sibling = ComArc::<IPlatformWindowAbi>::new(sibling);
     let text = object.input.text.clone();
-    let canvas = object.device.window.clone();
+    let canvas = object.window.clone();
     let window = ComArc::<IPlatformWindowAbi>::new(object);
     window
         .text_input(TextInputArea::Area(Rect { x: 0, y: 0, width: 1, height: 1 }))

@@ -200,17 +200,17 @@ fn modifiers(value: Mod) -> u8 {
 impl IPlatformWindow for WindowObject {
     /// Trusted assembly receives only the separate graphics identity, without input registrations.
     fn graphics_host(&self) -> ComResult<ComArc<IRenderHostAbi>, NcStatus> {
-        GraphicsHost::for_device(self.device.clone()).into()
+        ComResult::Ok(self.attached.host.clone())
     }
 
     /// Returns only the separate delegable clipboard identity.
     fn clipboard(&self) -> ComResult<ComArc<ITextClipboardAbi>, NcStatus> {
-        clipboard::Clipboard::for_host(&self.device.host, &self.device.window).into()
+        clipboard::Clipboard::for_host(&self.host, &self.window).into()
     }
 
     /// Reports drawable pixels, which are also the coordinates used by every delivered pointer.
     fn size(&self) -> ComResult<Size, NcStatus> {
-        self.device.drawable_size_status().into()
+        self.attached.endpoint.drawable_size()
     }
 
     /// Removes only the attempted event; foreign delivery cannot retain any SDL or queue borrow.
@@ -220,12 +220,9 @@ impl IPlatformWindow for WindowObject {
                 return Err(PLATFORM_E_BUSY);
             }
             let _polling = Polling { active: &self.polling };
-            while let Some(event) = self.device.host.poll(self.device.window.id())? {
+            while let Some(event) = self.host.poll(self.window.id())? {
                 let transition = match event {
-                    RoutedInput::Event(event) => self
-                        .input
-                        .borrow_mut()
-                        .translate(event, self.device.window.size(), || self.size().into_result())?,
+                    RoutedInput::Event(event) => self.input.borrow_mut().translate(event, self.window.size(), || self.size().into_result())?,
                     RoutedInput::Cancel => self.input.borrow_mut().recover(),
                     RoutedInput::Close => return Ok(PollStatus::Close),
                 };
@@ -250,10 +247,10 @@ impl IPlatformWindow for WindowObject {
             }
             // SDL's IME service is process-wide. An unfocused window must not stop or reposition the
             // focused window's composition when applications synchronize several windows each frame.
-            if !self.device.window.has_input_focus() {
+            if !self.window.has_input_focus() {
                 return Ok(());
             }
-            let ime = self.device.host.video.text_input();
+            let ime = self.host.video.text_input();
             match area {
                 TextInputArea::None => {
                     if ime.is_active() {
@@ -261,7 +258,7 @@ impl IPlatformWindow for WindowObject {
                     }
                 }
                 TextInputArea::Area(area) => {
-                    let logical = self.device.window.size();
+                    let logical = self.window.size();
                     let drawable = self.size().into_result()?;
                     let rect = sdl2::rect::Rect::new(
                         scale(area.x, logical.0, drawable.width as u32),

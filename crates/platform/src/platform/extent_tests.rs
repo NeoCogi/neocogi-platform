@@ -21,10 +21,10 @@ struct ResizingStream {
     /// Test-only native mutation requires &mut Window, but the COM stream receiver is shared.
     /// This short borrow ends before the public window query or any other foreign call.
     #[cfg(not(target_arch = "wasm32"))]
-    native: RefCell<gpu::Window>,
+    native: RefCell<sdl2::video::Window>,
     /// Application CSS changes are ordinary page operations on the production canvas.
     #[cfg(target_arch = "wasm32")]
-    canvas: gpu::Window,
+    canvas: web_sys::HtmlCanvasElement,
     /// Requested logical/CSS dimensions, converted by the actual window query to physical pixels.
     requested: Size,
     /// Concrete context owner makes a resized native drawable current before the sentinel clear.
@@ -133,7 +133,7 @@ pub(super) fn run() {
         let object = PlatformObject::new()
             .window("drawable callback admission", Size { width: from.0, height: from.1 })
             .unwrap();
-        let native = object.device.window.clone();
+        let native = object.window.clone();
         let device = Rc::downgrade(&object.device);
         #[cfg(target_arch = "wasm32")]
         native.style().set_css_text(&format!("width:{}px;height:{}px", from.0, from.1));
@@ -328,7 +328,7 @@ pub(super) fn run_window_depth() {
         .window("window depth initialization", Size { width: 8, height: 8 })
         .unwrap();
     #[cfg(target_arch = "wasm32")]
-    object.device.window.style().set_css_text("width:8px;height:8px");
+    object.window.style().set_css_text("width:8px;height:8px");
     let device = Rc::downgrade(&object.device);
     let window: ComArc<IPlatformWindowAbi> = ComArc::new(object);
     let size = window.size().into_result().unwrap();

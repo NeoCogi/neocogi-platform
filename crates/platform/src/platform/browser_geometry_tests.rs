@@ -56,7 +56,7 @@ pub(super) fn canvas_content_coordinates_through_com() {
     let object = PlatformObject::new()
         .window("canvas content geometry", Size { width: 100, height: 80 })
         .unwrap();
-    let canvas = object.device.window.clone();
+    let canvas = object.window.clone();
     let text = object.input.text.clone();
     let window: ComArc<IPlatformWindowAbi> = ComArc::new(object);
     let received = Rc::new(RefCell::new(Vec::new()));

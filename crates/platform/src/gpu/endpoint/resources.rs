@@ -3,9 +3,9 @@ use neocogi_com_sdk::ComResult;
 use super::*;
 
 /// Native allocation retained independently of its public COM editing/ownership object.
-pub(super) struct TextureRecord {
+pub(crate) struct TextureRecord {
     /// Exact initialized native allocation, without a facade, public COM image, or CPU version.
-    pub(super) image: gpu::Image,
+    pub(crate) image: gpu::Image,
     /// Weak provenance table; retaining pixels cannot retain the renderer or event host.
     registry: Weak<RefCell<HashMap<usize, Weak<TextureRecord>>>>,
     /// Registered canonical COM identity, installed before publication and removed on COM final release.
@@ -31,7 +31,7 @@ impl Drop for Texture {
         }
     }
 }
-impl ITextureFactory for WindowObject {
+impl ITextureFactory for Endpoint {
     /// Validates exact RGBA length through the common image policy, uploads, then publishes one capability.
     fn create_texture_result(&self, size: Size, pixels: InitialGpuData<'_>) -> ComResult<neocogi_com_sdk::ComBox<ITextureCreationResultAbi>, NcStatus> {
         let result = (|| -> Result<_, RenderError> {
@@ -77,7 +77,7 @@ impl Resources for Device {
 
 impl Device {
     /// Resolve ordinary immutable image identity only at trusted UI import, never during native execution.
-    pub(super) fn texture(&self, texture: ComRef<'_, ITextureAbi>) -> Result<Rc<TextureRecord>, NcStatus> {
+    pub(crate) fn texture(&self, texture: ComRef<'_, ITextureAbi>) -> Result<Rc<TextureRecord>, NcStatus> {
         let key = texture.as_raw().object as usize;
         let registry = self.textures.try_borrow().map_err(|_| RENDER_E_BUSY)?;
         let resolved = registry.get(&key).and_then(Weak::upgrade);

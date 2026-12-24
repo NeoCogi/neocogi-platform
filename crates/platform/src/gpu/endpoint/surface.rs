@@ -73,7 +73,7 @@ fn validate_size(size: Size) -> Result<(), NcStatus> {
 /// Construction-proven target metadata. The public capability alone owns its registry entry.
 /// The device holds only a weak record, avoiding a surface/device cycle. Groups retain `target`
 /// separately so releasing a surface retires its canonical address even while recorded groups live.
-pub(super) struct SurfaceRecord {
+pub(crate) struct SurfaceRecord {
     /// Native facade retained while the surface can independently submit or observe its framebuffer.
     device: Rc<Device>,
     /// Resource groups retain only this device/target identity, not this public surface object.
@@ -154,7 +154,7 @@ pub(super) fn create(device: &Rc<Device>, desc: RenderSurfaceDesc) -> Result<Com
     Ok(surface)
 }
 
-impl IRenderSurfaceFactory for WindowObject {
+impl IRenderSurfaceFactory for Endpoint {
     /// Publishes target metadata on this window's device, without acquiring a frame.
     fn create_surface(&self, desc: RenderSurfaceDesc) -> ComResult<ComArc<IRenderSurfaceAbi>, NcStatus> {
         create(&self.device, desc).into()

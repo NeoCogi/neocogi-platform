@@ -7,6 +7,24 @@ and its separate graphics host expose the surface and group factories. COM
 compatibility uses derived contract signatures. This pre-release change replaces
 the old constructors without compatibility aliases.
 
+## Window and endpoint identity
+
+The public window exposes rendering and resource factories on one COM
+identity. [Forwarding](../../crates/platform/src/platform/forward.rs)
+retains the corresponding projections of an independently allocated
+[endpoint](../../crates/platform/src/gpu/endpoint/mod.rs). Before input
+registration the window checks the shared endpoint identity, its separate
+graphics host, and the canonical driver of every renderer and factory.
+Transport statuses and owned outcomes pass through unchanged. A window
+query cannot recover the endpoint, a drawable or its backend constructor.
+
+The device owns reusable preparation storage, native execution and the
+weak texture and surface registries. Input delivery and the SDL event pump
+stay outside that ownership graph. Metadata queries observe the same
+physical generation even when rendering has detached mutable state for
+a callback. The endpoint retires prepared work before restoring ownership,
+preserving the primary failure unless a recoverable retry depends on cleanup.
+
 ## Select the target before creating a group
 
 Call `IRenderSurfaceFactory::create_surface(RenderSurfaceDesc)`, then

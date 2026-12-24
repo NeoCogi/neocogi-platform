@@ -25,57 +25,47 @@ impl PlatformObject {
         canvas.set_height(size.height as u32);
         canvas.style().set_css_text("display:block;width:100%;height:100%;outline:none");
         document.body().ok_or("browser body unavailable")?.append_child(&canvas).map_err(js_error)?;
-        let mut pending = CanvasConstruction { canvas, committed: false };
-        resize(&pending.canvas);
-        let gpu = gpu::Gpu::from_canvas(pending.canvas.clone())?;
+        let window = MountedCanvas(canvas);
+        resize(&window);
+        let gpu = gpu::Gpu::from_canvas(window.clone())?;
         let drawable = gpu.core();
-        let input = input::BrowserInputHost::new(&pending.canvas, drawable.clone())?;
-        let window = gpu.window();
-        let device = Rc::new(Device {
-            success: operation_result(Ok(())),
-            logical: neocogi_platform::gpu::GpuDevice::from_fixed(gpu.core(), binding::profile().writer.target, compiler)
-                .map_err(|status| RenderError::from(status).to_string())?,
-            render: RefCell::new(Some(RenderState { gpu, prepared: Prepared::default() })),
-            textures: Rc::default(),
-            surfaces: RefCell::default(),
+        let device = endpoint::assemble(gpu, binding::profile().writer.target, compiler).map_err(|s| s.to_string())?;
+        let attached = endpoint::export(device.clone()).and_then(Attached::bind).map_err(|s| s.to_string())?;
+        let input = input::BrowserInputHost::new(&window, drawable)?;
+        let window = WindowObject {
             window,
-            drawable,
-        });
-        let window = WindowObject { device, input, polling: Cell::new(false) };
-        let _ = window.device.window.focus();
-        // The complete COM object now owns DOM removal; disarm partial-construction cleanup.
-        pending.committed = true;
+            attached,
+            #[cfg(any(test, feature = "test-support"))]
+            device,
+            input,
+            polling: Cell::new(false),
+        };
+        let _ = window.window.focus();
         Ok(window)
     }
 }
 
-/// Removes a canvas if any fallible initialization step exits before COM publication.
-struct CanvasConstruction {
-    /// Newly appended element has not yet transferred lifecycle ownership to WindowObject.
-    canvas: HtmlCanvasElement,
-    /// Successful publication transfers DOM removal to the COM window.
-    committed: bool,
-}
-impl Drop for CanvasConstruction {
-    /// DOM removal is independent of GPU/resource destruction and does not submit a frame.
-    fn drop(&mut self) {
-        if !self.committed {
-            self.canvas.remove();
-        }
+/// Owns removal of the appended element during construction and after
+/// publication. Window fields drop input listeners and endpoint projections
+/// first. Retained textures still own the detached canvas's GL generation.
+pub(super) struct MountedCanvas(HtmlCanvasElement);
+
+impl std::ops::Deref for MountedCanvas {
+    type Target = HtmlCanvasElement;
+    fn deref(&self) -> &Self::Target {
+        &self.0
     }
 }
-
-impl Drop for WindowObject {
-    /// Retained GPU resources keep their context alive, but the closed public window leaves the page.
+impl Drop for MountedCanvas {
     fn drop(&mut self) {
-        self.device.window.remove();
+        self.0.remove();
     }
 }
 
 impl IPlatformWindow for WindowObject {
     /// Retaining graphics assembly does not retain this canvas object's DOM registrations.
     fn graphics_host(&self) -> ComResult<ComArc<IRenderHostAbi>, NcStatus> {
-        GraphicsHost::for_device(self.device.clone()).into()
+        ComResult::Ok(self.attached.host.clone())
     }
 
     /// Returns only the separate delegable clipboard identity.
@@ -85,7 +75,7 @@ impl IPlatformWindow for WindowObject {
 
     /// Synchronizes CSS/device scaling before returning the physical drawable allocation.
     fn size(&self) -> ComResult<Size, NcStatus> {
-        self.device.synchronized_drawable_size().map_err(|_| PLATFORM_E_BACKEND).into()
+        self.attached.endpoint.drawable_size()
     }
     /// Borrows one destination during delivery and rejects callback-driven recursive polling.
     fn poll(&self, destination: ComRef<'_, IInputSinkAbi>) -> ComResult<PollStatus, NcStatus> {
@@ -105,7 +95,7 @@ impl IPlatformWindow for WindowObject {
                 TextInputArea::Area(area) if area.width >= 0 && area.height >= 0 => Some(area),
                 _ => return Err(NC_E_INVALID_ARG),
             };
-            self.input.synchronize(&self.device.window, area)
+            self.input.synchronize(&self.window, area)
         })
     }
 }
@@ -162,7 +152,7 @@ fn css_pixels(style: &CssStyleDeclaration, property: &str) -> Option<f64> {
 
 /// Requests a backing from the displayed content and device scale. The WebGL
 /// context independently reports the drawing-buffer size it could allocate.
-pub(super) fn resize(canvas: &HtmlCanvasElement) {
+pub(crate) fn resize(canvas: &HtmlCanvasElement) {
     let Some(content) = CanvasContent::measure(canvas) else { return };
     let scale = web_sys::window().map(|window| window.device_pixel_ratio()).unwrap_or(1.0);
     let [width, height] = content.extent.map(|extent| (extent * scale).round().clamp(1.0, f64::from(i32::MAX)) as u32);

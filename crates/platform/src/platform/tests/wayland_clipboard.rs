@@ -248,11 +248,11 @@ fn wayland_receipts_follow_the_focused_public_route() {
 fn exercise_empty_route() {
     let platform = PlatformObject::new();
     let native = platform.window("NeoCogi empty clipboard", SIZE).unwrap();
-    let id = native.device.window.id();
-    let keyboard = native.device.host.video.sdl().keyboard();
+    let id = native.window.id();
+    let keyboard = native.host.video.sdl().keyboard();
     let received = Rc::new(RefCell::new(Vec::new()));
     let receipt = ComArc::<IClipboardCompletionAbi>::new(Receipt {
-        host: Rc::downgrade(&native.device.host),
+        host: Rc::downgrade(&native.host),
         cut: Rc::new(RefCell::new(None)),
         received: received.clone(),
     });
@@ -273,11 +273,11 @@ fn exercise_empty_route() {
 fn exercise_platform(directory: &Path) {
     let platform = PlatformObject::new();
     let native = platform.window("NeoCogi clipboard", SIZE).unwrap();
-    let host = Rc::downgrade(&native.device.host);
+    let host = Rc::downgrade(&native.host);
     let device = Rc::downgrade(&native.device);
-    let id = native.device.window.id();
-    let keyboard = native.device.host.video.sdl().keyboard();
-    assert_eq!(native.device.host.video.current_video_driver(), "wayland");
+    let id = native.window.id();
+    let keyboard = native.host.video.sdl().keyboard();
+    assert_eq!(native.host.video.current_video_driver(), "wayland");
     let window = ComArc::<IPlatformWindowAbi>::new(native);
     let clipboard = window.clipboard().into_result().unwrap();
     let graphics = window.graphics_host().into_result().unwrap();

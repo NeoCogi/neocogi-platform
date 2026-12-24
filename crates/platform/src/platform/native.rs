@@ -137,7 +137,7 @@ pub(super) struct NativeHost {
     pump: RefCell<sdl2::EventPump>,
     /// Windows clipboard projections share one lazy private owner while any projection is live.
     #[cfg(windows)]
-    clipboard_window: RefCell<Weak<gpu::Window>>,
+    clipboard_window: RefCell<Weak<sdl2::video::Window>>,
     /// The host shares one selection service while retaining no clipboard projection itself.
     #[cfg(target_os = "linux")]
     x11_clipboard: RefCell<Weak<clipboard::X11Clipboard>>,
@@ -167,7 +167,7 @@ impl NativeHost {
 
     /// Shares clipboard authority for the captured X11 display without retaining the SDL host.
     #[cfg(target_os = "linux")]
-    pub(super) fn x11_clipboard(&self, window: &gpu::Window) -> Result<Rc<clipboard::X11Clipboard>, NcStatus> {
+    pub(super) fn x11_clipboard(&self, window: &sdl2::video::Window) -> Result<Rc<clipboard::X11Clipboard>, NcStatus> {
         if let Some(service) = self.x11_clipboard.borrow().upgrade() {
             return Ok(service);
         }
@@ -179,7 +179,7 @@ impl NativeHost {
     /// The Win32 clipboard uses this hidden SDL window as its owner. It contains
     /// no graphics and remains live independently of application input routes.
     #[cfg(windows)]
-    pub(super) fn clipboard_window(&self) -> Result<Rc<gpu::Window>, NcStatus> {
+    pub(super) fn clipboard_window(&self) -> Result<Rc<sdl2::video::Window>, NcStatus> {
         if let Some(owner) = self.clipboard_window.borrow().upgrade() {
             return Ok(owner);
         }
@@ -205,7 +205,7 @@ impl NativeHost {
 /// Copy the display name of SDL's actual X11 connection. SDL video may have already
 /// been opened by the embedding application before its current DISPLAY was set.
 #[cfg(target_os = "linux")]
-fn x11_display_name(window: &gpu::Window) -> Result<String, NcStatus> {
+fn x11_display_name(window: &sdl2::video::Window) -> Result<String, NcStatus> {
     use sdl2::sys;
     use std::{
         ffi::{CStr, c_char},
@@ -254,23 +254,23 @@ impl PlatformObject {
         }
         let host = owner.as_ref().expect("host initialized").clone();
         drop(owner);
-        let gpu = gpu::Gpu::new(&host.video, title, size).map_err(|error| RenderError::new(PLATFORM_E_BACKEND, error))?;
-        let window = gpu.window();
-        // Compiler composition must succeed before this window gains an input route.
-        let logical = neocogi_platform::gpu::GpuDevice::from_fixed(gpu.core(), binding::profile().writer.target, compiler)?;
+        let profile = binding::profile();
+        let failure = |error: String| RenderError::new(PLATFORM_E_BACKEND, error);
+        let window = window::sdl::create(&host.video, title, size, profile.drawable).map_err(failure)?;
+        #[cfg(feature = "glow")]
+        let drawable = window::sdl::gles::drawable(&window).map_err(failure)?;
+        #[cfg(any(feature = "vulkan", feature = "wgpu"))]
+        let drawable = window::sdl::native::drawable(&window)?;
+        // SAFETY: only the private SDL adapter creates this generation.
+        let gpu = unsafe { endpoint::execute::Gpu::open(drawable, profile.drawable) }.map_err(failure)?;
+        let device = endpoint::assemble(gpu, profile.writer.target, compiler)?;
+        let attached = Attached::bind(endpoint::export(device.clone())?)?;
         host.queues.try_borrow_mut().map_err(|_| PLATFORM_E_BUSY)?.register(window.id())?;
-        let device = Rc::new(Device {
-            success: operation_result(Ok(())),
-            logical,
-            #[cfg(feature = "vulkan")]
-            drawable: gpu.drawable(),
-            render: RefCell::new(Some(RenderState { gpu, prepared: Prepared::default() })),
-            textures: Rc::default(),
-            surfaces: RefCell::default(),
-            window,
-            host,
-        });
         Ok(WindowObject {
+            attached,
+            host,
+            window,
+            #[cfg(any(test, feature = "test-support"))]
             device,
             input: RefCell::default(),
             polling: Cell::new(false),
@@ -280,7 +280,7 @@ impl PlatformObject {
 impl Drop for WindowObject {
     /// Input routing ends with the public window; graphics-only owners retain just native lifetime.
     fn drop(&mut self) {
-        self.device.host.queues.borrow_mut().remove(&self.device.window.id());
+        self.host.queues.borrow_mut().remove(&self.window.id());
     }
 }
 
