@@ -57,7 +57,7 @@ pub(super) fn run(checked: Checked) -> Module {
     for (function, (body, temps)) in module.functions.iter_mut().zip(rewritten) {
         function.locals.extend(temps);
         function.body = body;
-        function.calls.clear();
+        function.calls = Declarations::default();
         visit_block(&function.body, &mut |e| {
             if let ExprKind::Call(index, _) = e.kind {
                 function.calls.insert(index);
@@ -457,6 +457,6 @@ fn expanded_sample_keeps_opaque_resource_out_of_locals() {
     let original = checked.module.functions[1].locals.len();
     let module = run(checked);
     let entry = &module.functions[1];
-    assert!(entry.calls.is_empty() && entry.locals.len() > original);
+    assert!(entry.calls.indices().next().is_none() && entry.locals.len() > original);
     assert!(entry.locals.iter().all(|local| local.ty != Ty::Texture));
 }

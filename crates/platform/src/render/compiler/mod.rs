@@ -165,7 +165,7 @@ impl Compiler {
             .0;
         let mut uniforms = Vec::new();
         let mut textures = Vec::new();
-        for &i in &function.resources {
+        for i in function.resources.indices() {
             let resource = &module.resources[i];
             if resource.ty == ir::Ty::Texture {
                 textures.push(SampledTexture {

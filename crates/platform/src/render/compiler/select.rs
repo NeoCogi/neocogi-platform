@@ -6,7 +6,7 @@ use super::CompileError;
 pub(super) fn reachable(m: &Module, index: usize) -> Result<Vec<usize>, CompileError> {
     fn visit(m: &Module, i: usize, seen: &mut [bool; MAX_DECLARATIONS], out: &mut Vec<usize>) {
         if !std::mem::replace(&mut seen[i], true) {
-            for &c in &m.functions[i].calls {
+            for c in m.functions[i].calls.indices() {
                 visit(m, c, seen, out);
             }
             out.push(i);
@@ -42,7 +42,7 @@ pub(super) fn referenced_structures(m: &Module, functions: &[usize]) -> impl Ite
         for local in &f.locals {
             mark(&local.ty);
         }
-        for &resource in &f.resources {
+        for resource in f.resources.indices() {
             mark(&m.resources[resource].ty);
         }
         visit_block(&f.body, &mut |e| mark(&e.ty));

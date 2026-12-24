@@ -4,7 +4,6 @@ use super::{CompileError, ir::*};
 #[cfg(any(test, feature = "test-support"))]
 use super::{program::Program, select};
 use neocogi_platform_contracts::render::shader::{ast::ProgramTables, ir::*};
-use std::collections::HashMap;
 
 /// No partially built arena escapes on an error.
 type Result<T> = std::result::Result<T, CompileError>;
@@ -143,6 +142,7 @@ pub(super) fn append<T>(rows: &mut Vec<T>, mut children: Vec<T>) -> Result<u32> 
 
 /// A missing mapping is a compiler inconsistency, never an implicit reference
 /// to the first selected declaration.
+#[cfg(any(test, feature = "test-support"))]
 fn mapped<T: Copy>(map: &[Option<T>], i: usize) -> Result<T> {
     map.get(i)
         .copied()
@@ -163,16 +163,26 @@ pub(super) struct Start {
     o: u32,
 }
 
+/// Array elements cannot be arrays. Keep at most one row per plain shape
+/// (27 builtin shapes plus structures) and intern lengths within that shape.
+/// Each ordered list has at most 4096 entries. No recursive key is cloned.
+struct Shape {
+    /// A non-array semantic type, independent of the arena's type numbering.
+    key: Ty,
+    /// The unique definition of this scalar, vector, matrix or nominal type.
+    id: TypeId,
+    /// Array length to type ID, sorted for logarithmic lookup.
+    arrays: Vec<(u32, TypeId)>,
+}
+
 /// All source borrows end when the completed rows move into the immutable owner.
 pub(super) struct Builder<'a> {
     /// Source of the checked layout rules during migration.
     source: &'a Module,
     /// Generation under construction, discarded on any failure.
     pub(super) rows: ProgramTables,
-    /// Non-nominal types keyed structurally, never iterated for output order.
-    types: HashMap<Ty, TypeId>,
-    /// Structure ordinal to selected type. No forward type references.
-    structures: [Option<TypeId>; MAX_DECLARATIONS],
+    /// Sorted non-array shapes, including nominal structure identities.
+    shapes: Vec<Shape>,
     #[cfg(any(test, feature = "test-support"))]
     /// Resource ordinal to selected resource.
     resources: [Option<ResourceId>; 16],
@@ -182,39 +192,65 @@ pub(super) struct Builder<'a> {
 }
 
 impl<'a> Builder<'a> {
-    /// Intern one semantic type after any array element dependency.
+    /// Intern one semantic type after its element dependency. Select the
+    /// bucket by semantic type before looking up the optional array length.
     pub(super) fn ty(&mut self, ty: &Ty) -> Result<TypeId> {
-        if let Ty::Struct(i) = ty {
-            return mapped(&self.structures, *i);
-        }
-        if let Some(&id) = self.types.get(ty) {
-            return Ok(id);
-        }
-        use ProgramType as T;
-        let (alignment, byte_len) = self.source.layout(ty);
-        let kind = match *ty {
-            Ty::Struct(_) => unreachable!(),
-            Ty::Void => T::Void,
-            Ty::Texture => T::Texture,
-            Ty::Scalar(s) => T::Scalar(s.into()),
-            Ty::Vector(s, lanes) => T::Vector { scalar: s.into(), lanes },
-            Ty::Matrix(columns, rows) => T::Matrix {
-                columns,
-                rows,
-                column_stride: byte_len / u32::from(columns),
-            },
-            Ty::Array(ref el, count) => T::Array {
-                element_type: self.ty(el)?,
-                count,
-                stride: byte_len / count,
-            },
+        let (element, length) = match ty {
+            Ty::Array(element, length) => (element.as_ref(), Some(*length)),
+            other => (other, None),
         };
-        let id = TypeId {
-            index: push(&mut self.rows.types, ProgramTypeInfo { kind, alignment, byte_len })?,
+        let slot = match self.shapes.binary_search_by(|s| s.key.cmp(element)) {
+            Ok(slot) => slot,
+            Err(slot) => {
+                use ProgramType as T;
+                let (alignment, byte_len) = self.source.layout(element);
+                let kind = match *element {
+                    Ty::Void => T::Void,
+                    Ty::Texture => T::Texture,
+                    Ty::Scalar(s) => T::Scalar(s.into()),
+                    Ty::Vector(s, lanes) => T::Vector { scalar: s.into(), lanes },
+                    Ty::Matrix(columns, rows) => T::Matrix {
+                        columns,
+                        rows,
+                        column_stride: byte_len / u32::from(columns),
+                    },
+                    Ty::Array(..) | Ty::Struct(_) => return Err(CompileError::Invalid("missing element declaration".into())),
+                };
+                let id = TypeId {
+                    index: push(&mut self.rows.types, ProgramTypeInfo { kind, alignment, byte_len })?,
+                };
+                reserve(&mut self.shapes, 1)?;
+                self.shapes.insert(
+                    slot,
+                    Shape {
+                        key: element.clone(),
+                        id,
+                        arrays: Vec::new(),
+                    },
+                );
+                slot
+            }
         };
-        self.types.try_reserve(1).map_err(|_| CompileError::Allocation)?;
-        self.types.insert(ty.clone(), id);
-        Ok(id)
+        let shape = &mut self.shapes[slot];
+        let Some(count) = length else {
+            return Ok(shape.id);
+        };
+        match shape.arrays.binary_search_by_key(&count, |v| v.0) {
+            Ok(i) => Ok(shape.arrays[i].1),
+            Err(i) => {
+                let info = self.rows.types[shape.id.index as usize];
+                let alignment = info.alignment;
+                let stride = info.byte_len.div_ceil(alignment) * alignment;
+                let kind = ProgramType::Array { element_type: shape.id, count, stride };
+                let byte_len = stride.checked_mul(count).ok_or(CompileError::Limit)?;
+                let id = TypeId {
+                    index: push(&mut self.rows.types, ProgramTypeInfo { kind, alignment, byte_len })?,
+                };
+                reserve(&mut shape.arrays, 1)?;
+                shape.arrays.insert(i, (count, id));
+                Ok(id)
+            }
+        }
     }
 
     /// Structures preserve ordinal order and nominal identity even if two
@@ -240,9 +276,13 @@ impl<'a> Builder<'a> {
         };
         let kind = ProgramType::Struct { fields, symbol_ordinal: count(i)? };
         let byte_len = end.div_ceil(alignment) * alignment;
-        self.structures[i] = Some(TypeId {
+        let id = TypeId {
             index: push(&mut self.rows.types, ProgramTypeInfo { kind, alignment, byte_len })?,
-        });
+        };
+        let key = Ty::Struct(i);
+        let slot = self.shapes.partition_point(|s| s.key < key);
+        reserve(&mut self.shapes, 1)?;
+        self.shapes.insert(slot, Shape { key, id, arrays: Vec::new() });
         Ok(())
     }
 
@@ -271,8 +311,7 @@ impl<'a> Builder<'a> {
         Self {
             source: m,
             rows: ProgramTables::default(),
-            types: HashMap::new(),
-            structures: [None; MAX_DECLARATIONS],
+            shapes: Vec::new(),
             #[cfg(any(test, feature = "test-support"))]
             resources: [None; 16],
             #[cfg(any(test, feature = "test-support"))]
@@ -515,7 +554,7 @@ pub(super) fn freeze(m: &Module, index: usize) -> Result<Program> {
     for i in select::referenced_structures(m, &functions) {
         b.structure(i, &m.structures[i])?;
     }
-    for &i in &f.resources {
+    for i in f.resources.indices() {
         let r = &m.resources[i];
         let type_id = b.ty(&r.ty)?;
         let row = ProgramResource {

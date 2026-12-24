@@ -715,6 +715,11 @@ directly in source order for all configurations. Its module includes
 unselected declarations, several possible stages, forward helper calls and
 stores awaiting capture. Only the selected generation can be admitted as a
 writer input. Lexical maps and arithmetic facts are private to checking.
+Each scope indexes a sorted list of local IDs by the name stored in its
+declaration. A fixed 256-bit set tracks each function’s call, resource and
+sample dependencies. Type interning keeps the array lengths of each distinct
+element type in a separate sorted list. Array lengths and element identities
+jointly determine the type. A new length never changes earlier IDs.
 The optimizer reads the checked rows immutably and charges each helper one
 unit per expression and statement, four per local and eight per function.
 An operand slot is an edge and has no separate charge. Bounds checks use

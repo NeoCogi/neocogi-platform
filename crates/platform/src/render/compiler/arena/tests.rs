@@ -185,3 +185,44 @@ fn inactive_work_and_exact_helper_limits() {
         assert_eq!(view.header().original_function_count, 3);
     }
 }
+
+/// The declaration ceiling includes the final bit of each word. Merging
+/// transitive dependencies is idempotent and independent of insertion order.
+#[test]
+fn sparse_declarations_cover_every_word() {
+    let mut left = super::Declarations::default();
+    let mut right = super::Declarations::default();
+    for i in [255, 191, 127, 63] {
+        left.insert(i);
+    }
+    for i in [192, 128, 64, 0, 63] {
+        right.insert(i);
+    }
+    left.include(right);
+    assert_eq!(left.indices().collect::<Vec<_>>(), [0, 63, 64, 127, 128, 191, 192, 255]);
+    assert_eq!(right.indices().collect::<Vec<_>>(), [0, 63, 64, 128, 192]);
+}
+
+/// Inserting a shorter length or a new element shape must never move an
+/// existing ID. Nominally distinct elements with equal layout stay distinct.
+#[test]
+fn array_interning_preserves_element_identity() {
+    use super::{Builder, Ty, Scalar};
+    let source = "(module (struct A (x vec4))(struct B (x vec4))
+         (fragment shade () (returns vec4 (location 0)) (return (vec4 0.0))))";
+    let checked = Module::validate(&syntax::parse(source).unwrap()).unwrap();
+    let mut b = Builder::all(&checked.module).unwrap();
+    let array = |ty, n| Ty::Array(Box::new(ty), n);
+    let a = array(Ty::Struct(0), 4096);
+    let id = b.ty(&a).unwrap();
+    let short = b.ty(&array(Ty::Struct(0), 1)).unwrap();
+    let other = b.ty(&array(Ty::Struct(1), 4096)).unwrap();
+    let scalar = b.ty(&array(Ty::Scalar(Scalar::Float), 4096)).unwrap();
+    assert_ne!(short, id);
+    assert_ne!(other, id);
+    assert_ne!(scalar, id);
+    let n = b.rows.types.len();
+    assert_eq!(b.ty(&a).unwrap(), id);
+    assert_eq!(b.rows.types.len(), n);
+    assert_eq!(b.rows.types[id.index as usize].byte_len, 65536);
+}

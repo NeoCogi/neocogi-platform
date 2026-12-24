@@ -306,7 +306,7 @@ impl Writer<'_> {
             self.line(if self.gl { "};" } else { "}" });
         }
         let f = &self.m.functions[index];
-        for &i in &f.resources {
+        for i in f.resources.indices() {
             let r = &self.m.resources[i];
             let name = self.resource_name(i);
             let group = if r.stage == GpuShaderStage::Vertex { 0 } else { 2 };

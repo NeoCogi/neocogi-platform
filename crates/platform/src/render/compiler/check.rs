@@ -10,7 +10,6 @@ use neocogi_platform_contracts::render::{
     shader::{ast::ProgramTables, ir::*},
     shader::{IoLocation, IoShape, ShaderScalar, ShaderQualifier},
 };
-use std::collections::{BTreeMap, BTreeSet};
 
 /// Reject nonportable or colliding source names before backend-specific escaping.
 fn name(node: &Node<'_>) -> Result<String, Diagnostic> {
@@ -184,9 +183,9 @@ impl Module {
     /// Parses declarations and validates all functions, including inactive entries/helpers.
     pub(super) fn validate(root: &Node<'_>) -> Result<Checked, CheckError> {
         let mut module = Self::default();
-        let mut names = BTreeSet::new();
+
         let mut bodies = Vec::new();
-        let mut slots = BTreeSet::new();
+        let mut slots = [[[false; 4]; 2]; 2];
         for node in &root.list()?[1..] {
             let values = node.list()?;
             if values.len() < 2 {
@@ -194,7 +193,12 @@ impl Module {
             }
             let kind = values[0].atom()?;
             let id = name(&values[1])?;
-            if !names.insert(id.clone()) || type_name(&id).is_some() || builtin(&id).is_some() {
+            if module.structures.iter().any(|s| s.name == id)
+                || module.resources.iter().any(|r| r.name == id)
+                || module.functions.iter().any(|f| f.name == id)
+                || type_name(&id).is_some()
+                || builtin(&id).is_some()
+            {
                 return Err(values[1].error("duplicate or reserved declaration name").into());
             }
             match kind {
@@ -238,7 +242,12 @@ impl Module {
                     let ty = if uniform { module.ty(&values[2])? } else { Ty::Texture };
                     let stage = parse_stage(&values[if uniform { 3 } else { 2 }])?;
                     let slot = values[if uniform { 4 } else { 3 }].number()?;
-                    if slot >= 4 || !slots.insert((stage.raw(), uniform, slot)) {
+                    if slot >= 4
+                        || std::mem::replace(
+                            &mut slots[usize::from(stage == GpuShaderStage::Vertex)][usize::from(uniform)][slot as usize],
+                            true,
+                        )
+                    {
                         return Err(node.error("duplicate resource binding or slot outside 0..4").into());
                     }
                     if uniform && (!matches!(ty, Ty::Struct(_)) || !module.uniform_type(&ty, true) || module.layout(&ty).1 > 16384) {
@@ -289,10 +298,10 @@ impl Module {
                         stage,
                         locals: Vec::new(),
                         body: Vec::new(),
-                        resources: BTreeSet::new(),
-                        calls: BTreeSet::new(),
+                        resources: Declarations::default(),
+                        calls: Declarations::default(),
                         fragment_only: false,
-                        sampled: BTreeSet::new(),
+                        sampled: Declarations::default(),
                         offset: node.offset,
                     });
                     bodies.push((values[2].list()?, &values[4..]));
@@ -368,7 +377,7 @@ impl Module {
                     }
                     .into());
                 }
-                for &resource in &function.resources {
+                for resource in function.resources.indices() {
                     let r = &module.resources[resource];
                     if r.stage != stage {
                         return Err(Diagnostic {
@@ -377,7 +386,7 @@ impl Module {
                         }
                         .into());
                     }
-                    if r.ty == Ty::Texture && !function.sampled.contains(&resource) {
+                    if r.ty == Ty::Texture && !function.sampled.contains(resource) {
                         return Err(Diagnostic {
                             offset: r.offset,
                             message: "graphics profile requires a paired sampler operation for each used texture".into(),
@@ -489,8 +498,7 @@ impl Module {
             });
         }
         state[i] = 1;
-        let calls = self.functions[i].calls.clone();
-        for c in calls {
+        for c in self.functions[i].calls.indices() {
             if self.functions[c].stage.is_some() {
                 return Err(Diagnostic {
                     offset: self.functions[i].offset,
@@ -498,11 +506,11 @@ impl Module {
                 });
             }
             self.resolve_calls(c, state)?;
-            let resources = self.functions[c].resources.clone();
-            let sampled = self.functions[c].sampled.clone();
+            let resources = self.functions[c].resources;
+            let sampled = self.functions[c].sampled;
             let fragment_only = self.functions[c].fragment_only;
-            self.functions[i].resources.extend(resources);
-            self.functions[i].sampled.extend(sampled);
+            self.functions[i].resources.include(resources);
+            self.functions[i].sampled.include(sampled);
             self.functions[i].fragment_only |= fragment_only;
         }
         state[i] = 2;
@@ -511,7 +519,7 @@ impl Module {
     /// Reflects flattened interface locations and enforces builtin direction/type rules.
     pub fn io(&self, fields: &[Field], stage: GpuShaderStage, input: bool) -> Result<(Vec<IoLocation>, bool), Diagnostic> {
         let mut locations = Vec::new();
-        let mut builtins = BTreeSet::new();
+        let mut builtins = [false; 4];
         let mut position = false;
         let mut pending: Vec<_> = fields.iter().collect();
         while let Some(field) = pending.pop() {
@@ -524,7 +532,7 @@ impl Module {
                     locations.push(*value);
                 }
                 Some(Binding::Builtin(b)) => {
-                    if !builtins.insert(*b as u8) {
+                    if std::mem::replace(&mut builtins[*b as usize], true) {
                         return Err(error("duplicate builtin"));
                     }
                     let valid = match b {
@@ -711,18 +719,19 @@ struct Checker<'a, 'b> {
     module: &'a Module,
     /// Index of the function currently being checked.
     function: usize,
-    /// Lexical name maps; no inner binding survives its block.
-    scopes: Vec<BTreeMap<String, usize>>,
+    /// One sorted list of declaration indices per scope. The original
+    /// name lives in the local table only and shadowing stays lexical.
+    scopes: Vec<Vec<usize>>,
     /// Stable local declarations accumulated across lexical scopes.
     locals: Vec<Local>,
     /// One fixed set per resolved local. Parameters and mutable locals remain unknown.
     facts: Vec<Facts>,
     /// Direct resources read while validating this body.
-    resources: BTreeSet<usize>,
+    resources: Declarations,
     /// Direct helper calls, resolved to module indices.
-    calls: BTreeSet<usize>,
+    calls: Declarations,
     /// Textures actually sampled by this body, before call propagation.
-    sampled: BTreeSet<usize>,
+    sampled: Declarations,
     /// Whether this body directly uses fragment-only operations.
     fragment_only: bool,
     /// Enclosing while depth; break/continue require a positive value.
@@ -772,7 +781,8 @@ impl<'a, 'b> Checker<'a, 'b> {
                 mutable: false,
             })
             .collect();
-        let scope = locals.iter().enumerate().map(|(i, l)| (l.name.clone(), i)).collect();
+        let mut scope: Vec<_> = (0..locals.len()).collect();
+        scope.sort_unstable_by_key(|&i| locals[i].name.as_str());
         Self {
             module,
             arena,
@@ -781,9 +791,9 @@ impl<'a, 'b> Checker<'a, 'b> {
             scopes: vec![scope],
             facts: vec![UNKNOWN; locals.len()],
             locals,
-            resources: BTreeSet::new(),
-            calls: BTreeSet::new(),
-            sampled: BTreeSet::new(),
+            resources: Declarations::default(),
+            calls: Declarations::default(),
+            sampled: Declarations::default(),
             fragment_only: false,
             loops: 0,
         }
@@ -796,7 +806,7 @@ impl<'a, 'b> Checker<'a, 'b> {
         if nodes.first().is_some_and(is_parameter_copy) {
             let mut statements = Vec::new();
             arena::reserve(&mut statements, nodes.len())?;
-            self.scopes.push(BTreeMap::new());
+            self.scopes.push(Vec::new());
             while let Some(node) = nodes.first().filter(|node| is_parameter_copy(node)) {
                 let copy = node.list()?;
                 arity(node, copy, 2)?;
@@ -822,21 +832,26 @@ impl<'a, 'b> Checker<'a, 'b> {
     }
     /// Publish only after initializer resolution so shadowing reads the outer value.
     fn declare(&mut self, node: &Node<'_>, id: String, ty: Ty, mutable: bool, facts: Facts) -> Result<usize, CheckError> {
-        if self.scopes.last().unwrap().contains_key(&id) || self.module.resources.iter().any(|r| r.name == id) {
+        let scope = self.scopes.last_mut().unwrap();
+        let position = scope.binary_search_by(|&i| self.locals[i].name.cmp(&id));
+        if position.is_ok() || self.module.resources.iter().any(|r| r.name == id) {
             return Err(node.error("duplicate local or resource name").into());
         }
         if self.locals.len() >= 1024 {
             return Err(node.error("local variable limit exceeded").into());
         }
         let index = self.locals.len();
-        self.locals.push(Local { name: id.clone(), ty, mutable });
+        arena::reserve(scope, 1)?;
+        arena::reserve(&mut self.locals, 1)?;
+        arena::reserve(&mut self.facts, 1)?;
+        self.locals.push(Local { name: id, ty, mutable });
         self.facts.push(if mutable { UNKNOWN } else { facts });
-        self.scopes.last_mut().unwrap().insert(id, index);
+        scope.insert(position.unwrap_err(), index);
         Ok(index)
     }
     /// A lexical block returns whether every live path exits this function.
     fn block(&mut self, nodes: &[Node<'_>]) -> Result<(Vec<ProgramStatement>, bool), CheckError> {
-        self.scopes.push(BTreeMap::new());
+        self.scopes.push(Vec::new());
         let mut body = Vec::new();
         arena::reserve(&mut body, nodes.len())?;
         let mut returned = false;
@@ -1022,7 +1037,8 @@ impl<'a, 'b> Checker<'a, 'b> {
                 return Ok((self.emit(ty, ProgramExprKind::Literal(literal.into()), None)?, [Some(literal); 4]));
             }
             for scope in self.scopes.iter().rev() {
-                if let Some(&i) = scope.get(value) {
+                if let Ok(pos) = scope.binary_search_by(|&i| self.locals[i].name.as_str().cmp(value)) {
+                    let i = scope[pos];
                     return Ok((
                         self.emit(self.locals[i].ty.clone(), ProgramExprKind::Local(self.local(i)), None)?,
                         self.facts[i],

@@ -1,12 +1,12 @@
 //! Lexical assignment resolution and inferred mutability, before shared type validation.
 use super::{Diagnostic, Node, Value, SUBSCRIPT, form};
-use std::collections::{BTreeMap, BTreeSet};
+use std::collections::BTreeMap;
 
 /// Parameter writes get a private local copy; ordinary locals identify their original declaration.
 #[derive(Clone, Copy)]
 enum Binding {
     /// Immutable incoming value, copied into a mutable local only when assigned in this frontend.
-    Parameter,
+    Parameter(bool),
     /// Declaration byte position, unique among handwritten binding statements.
     Local(usize),
 }
@@ -15,9 +15,7 @@ struct Resolver {
     /// Innermost scope is last. Names declared in a suite do not escape it.
     scopes: Vec<BTreeMap<String, Binding>>,
     /// Original declarations requiring mutable storage.
-    written: BTreeSet<usize>,
-    /// Incoming parameters requiring private value copies before the body executes.
-    parameters: BTreeSet<String>,
+    written: Vec<usize>,
 }
 /// Lower ordinary assignments to declarations or stores, then mark only written locals mutable.
 pub(super) fn resolve<'a>(body: &mut Vec<Node<'a>>, parameters: &[Node<'a>]) -> Result<(), Diagnostic> {
@@ -25,18 +23,24 @@ pub(super) fn resolve<'a>(body: &mut Vec<Node<'a>>, parameters: &[Node<'a>]) -> 
         scopes: vec![
             parameters
                 .iter()
-                .map(|p| Ok((p.list()?[0].atom()?.to_owned(), Binding::Parameter)))
+                .map(|p| Ok((p.list()?[0].atom()?.to_owned(), Binding::Parameter(false))))
                 .collect::<Result<_, Diagnostic>>()?,
         ],
-        written: BTreeSet::new(),
-        parameters: BTreeSet::new(),
+        written: Vec::new(),
     };
     resolver.block(body)?;
+    // Marking is a single read-only pass after resolution. Sort once to
+    // retain logarithmic membership checks without a second name map.
+    resolver.written.sort_unstable();
+    resolver.written.dedup();
     mark(body, &resolver.written)?;
     let mut copies = Vec::new();
     for (index, parameter) in parameters.iter().enumerate() {
         let name = &parameter.list()?[0];
-        if resolver.parameters.contains(name.atom()?) {
+        // Syntax limits precede signature validation. Each parameter with
+        // the written name contributes a copy, including duplicate names
+        // which the later checker will reject in a small enough program.
+        if matches!(resolver.scopes[0].get(name.atom()?), Some(Binding::Parameter(true))) {
             // A prefix copy refers to the already checked parameter by position.
             // Its name must remain outside the first handwritten declaration scope.
             copies.push(form(parameter.offset, "$copy", vec![Node::word(name.offset, index.to_string())])?);
@@ -79,17 +83,17 @@ impl Resolver {
             match values[0].atom()? {
                 "$assign" => {
                     let plain = values[1].atom().is_ok();
-                    let binding = root(&values[1]).and_then(|name| self.scopes.iter().rev().find_map(|scope| scope.get(name).copied()));
+                    let binding = root(&values[1]).and_then(|name| self.scopes.iter_mut().rev().find_map(|scope| scope.get_mut(name)));
                     if binding.is_none() && plain {
                         self.declare(&values[1], offset)?;
                         values[0] = Node::word(offset, "let");
                     } else {
                         match binding {
                             Some(Binding::Local(offset)) => {
-                                self.written.insert(offset);
+                                self.written.push(*offset);
                             }
-                            Some(Binding::Parameter) => {
-                                self.parameters.insert(root(&values[1]).unwrap().to_owned());
+                            Some(Binding::Parameter(written)) => {
+                                *written = true;
                             }
                             None => {}
                         }
@@ -116,11 +120,13 @@ impl Resolver {
     }
 }
 /// Update declaration storage only after all writes, including later nested writes, are known.
-fn mark(statements: &mut [Node<'_>], written: &BTreeSet<usize>) -> Result<(), Diagnostic> {
+fn mark(statements: &mut [Node<'_>], written: &[usize]) -> Result<(), Diagnostic> {
     for statement in statements {
         let Value::List(values) = &mut statement.value else { unreachable!() };
         match values[0].atom()? {
-            "let" if written.contains(&statement.offset) => values[0] = Node::word(statement.offset, if values.len() == 3 { "$var" } else { "var" }),
+            "let" if written.binary_search(&statement.offset).is_ok() => {
+                values[0] = Node::word(statement.offset, if values.len() == 3 { "$var" } else { "var" })
+            }
             "if" => {
                 for branch in &mut values[2..] {
                     let Value::List(block) = &mut branch.value else { unreachable!() };
@@ -132,4 +138,24 @@ fn mark(statements: &mut [Node<'_>], written: &BTreeSet<usize>) -> Result<(), Di
         }
     }
     Ok(())
+}
+
+/// Diagnostics must retain the ordering of syntax admission and signature
+/// checks. A write to a duplicate name contributes one copy per position.
+#[test]
+fn generated_copies_count_before_duplicate_parameter_diagnostics() {
+    let parameter = Node::form(0, vec![Node::word(0, "x"), Node::word(2, "f32")]).unwrap();
+    let mut body = vec![form(8, "$assign", vec![Node::word(8, "x"), Node::word(12, "1.0")]).unwrap()];
+    resolve(&mut body, &[parameter.clone(), parameter]).unwrap();
+    assert_eq!(body.len(), 3);
+    for (i, copy) in body[..2].iter().enumerate() {
+        let nodes = copy.list().unwrap();
+        assert_eq!(nodes[0].atom().unwrap(), "$copy");
+        assert_eq!(nodes[1].number().unwrap() as usize, i);
+    }
+    let source = format!("def f({}):\n    x = 1.0\n", "x:f32,".repeat(20_000));
+    let Err(d) = super::parse(&source) else {
+        panic!("generated copies must exceed the syntax limit")
+    };
+    assert_eq!(d.message, "syntax complexity limit exceeded");
 }

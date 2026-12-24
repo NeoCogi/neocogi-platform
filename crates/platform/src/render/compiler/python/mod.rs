@@ -7,15 +7,18 @@ use super::{
     syntax::{Node, Value, SUBSCRIPT},
 };
 use lex::{Kind, Token};
-use std::collections::BTreeSet;
 
 /// Parse both handwritten and generated syntax under the shared tree budget.
 pub(super) fn parse(source: &str) -> Result<Node<'_>, Diagnostic> {
     let tokens = lex::tokens(source)?;
-    let names = tokens
+    let mut names: Vec<_> = tokens
         .iter()
         .filter_map(|token| if let Kind::Word(name) = token.kind { Some(name) } else { None })
         .collect();
+    // All handwritten words are known before generating any snapshots.
+    // Exact binary search keeps collision checks independent of token order.
+    names.sort_unstable();
+    names.dedup();
     let mut reader = Parser {
         tokens,
         cursor: 0,
@@ -46,7 +49,7 @@ struct Parser<'a> {
     /// Recursive expression/control parsing depth, independent of bracket/indent limits.
     depth: usize,
     /// Every written word, used to avoid collisions with compiler-generated locals.
-    names: BTreeSet<&'a str>,
+    names: Vec<&'a str>,
     /// Monotonic fresh-local sequence within this module.
     temporary: usize,
 }
@@ -487,7 +490,7 @@ impl<'a> Parser<'a> {
         loop {
             let name = format!("__shader{}", self.temporary);
             self.temporary += 1;
-            if !self.names.contains(name.as_str()) {
+            if self.names.binary_search(&name.as_str()).is_err() {
                 return Node::word(offset, name);
             }
         }

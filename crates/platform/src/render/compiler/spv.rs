@@ -321,7 +321,7 @@ impl Writer<'_> {
         instruction(&mut self.declarations, Op::TypeSampler, &[self.sampler]);
         self.sampled_image = self.id();
         instruction(&mut self.declarations, Op::TypeSampledImage, &[self.sampled_image, self.image]);
-        for &i in &f.resources {
+        for i in f.resources.indices() {
             let r = &self.m.resources[i];
             let group = if r.stage == GpuShaderStage::Vertex { 0 } else { 2 };
             let pair = if r.ty == Ty::Texture {

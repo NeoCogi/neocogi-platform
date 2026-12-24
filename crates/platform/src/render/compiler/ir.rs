@@ -1,13 +1,12 @@
 //! Resolved source symbols, semantic type keys and transitional writer values.
 //! Checked statement and expression bodies live in the generated arena.
 use neocogi_platform_contracts::render::{abi::GpuShaderStage, shader::IoLocation};
-use std::collections::BTreeSet;
 
 /// Shared upper bound for declaration-indexed maps after source validation.
 pub(super) const MAX_DECLARATIONS: usize = 256;
 
 /// Scalar families are deliberately limited to portable 32-bit values and booleans.
-#[derive(Clone, Copy, Debug, Eq, PartialEq, Ord, PartialOrd, Hash)]
+#[derive(Clone, Copy, Debug, Eq, PartialEq, Ord, PartialOrd)]
 pub(crate) enum Scalar {
     /// IEEE 32-bit floating-point components; source literals must be finite.
     Float,
@@ -19,7 +18,7 @@ pub(crate) enum Scalar {
     Bool,
 }
 /// Concrete, finite value types; structures refer to prior declarations only.
-#[derive(Clone, Debug, Eq, PartialEq, Ord, PartialOrd, Hash)]
+#[derive(Clone, Debug, Eq, PartialEq, Ord, PartialOrd)]
 pub(crate) enum Ty {
     /// One portable scalar value.
     Scalar(Scalar),
@@ -81,6 +80,40 @@ pub(crate) enum BuiltinIo {
     /// Fragment input bool with the renderer's canonical winding.
     FrontFacing,
 }
+/// Source declarations are capped at 256. A fixed bit set records sparse
+/// references without allocating per edge or cloning trees during propagation.
+#[derive(Debug, Clone, Copy, Default)]
+pub(crate) struct Declarations([u64; MAX_DECLARATIONS / 64]);
+impl Declarations {
+    /// Mark an already resolved source ordinal.
+    pub(super) fn insert(&mut self, id: usize) {
+        self.0[id / 64] |= 1u64 << (id % 64);
+    }
+    /// Query one declaration without scanning unrelated slots.
+    pub(super) fn contains(&self, id: usize) -> bool {
+        self.0[id / 64] & (1u64 << (id % 64)) != 0
+    }
+    /// Propagate a resolved callee's complete set at once.
+    pub(super) fn include(&mut self, other: Self) {
+        for (dst, bits) in self.0.iter_mut().zip(other.0) {
+            *dst |= bits;
+        }
+    }
+    /// Enumerate in source order regardless of the order of first use.
+    pub(super) fn indices(self) -> impl Iterator<Item = usize> {
+        self.0.into_iter().enumerate().flat_map(|(i, mut bits)| {
+            std::iter::from_fn(move || {
+                if bits == 0 {
+                    return None;
+                }
+                let index = bits.trailing_zeros() as usize;
+                bits &= bits - 1;
+                Some(i * 64 + index)
+            })
+        })
+    }
+}
+
 /// Named typed field, parameter, or return value with optional interface binding.
 #[derive(Clone, Debug)]
 pub(crate) struct Field {
@@ -393,13 +426,13 @@ pub(crate) struct Function {
     /// Structured statements with validated types and return paths.
     pub body: Vec<Stmt>,
     /// Transitive module resource indices read by this function.
-    pub resources: BTreeSet<usize>,
+    pub resources: Declarations,
     /// Direct module function indices, with recursion and entry calls excluded.
-    pub calls: BTreeSet<usize>,
+    pub calls: Declarations,
     /// Transitive derivatives or implicit samples require fragment execution.
     pub fragment_only: bool,
     /// Transitive texture indices participating in actual sample operations.
-    pub sampled: BTreeSet<usize>,
+    pub sampled: Declarations,
     /// Function declaration offset for control-flow and entry diagnostics.
     pub offset: usize,
 }
