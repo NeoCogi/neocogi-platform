@@ -45,7 +45,7 @@ fn push_sdl_text(window_id: u32, value: &str) {
 }
 
 /// Application-facing identities cannot recover construction authority.
-fn assert_no_bootstrap(owner: &ComArc<IUnknown>) {
+pub(super) fn assert_no_bootstrap(owner: &ComArc<IUnknown>) {
     use crate::render::{backend::abi::*, platform::assembly::*, shader::ir::IShaderWriterV1Abi};
     assert!(owner.query::<IRenderBackendAbi>().is_err());
     assert!(owner.query::<IDrawableAbi>().is_err());
@@ -199,11 +199,15 @@ fn native_order_ownership_reentry_and_final_release() {
     let platform = PlatformObject::new();
     let native = platform.window("COM GPU acceptance", SIZE).unwrap();
     let device = Rc::downgrade(&native.device);
+    assert_no_bootstrap(&native.extent.query().unwrap());
+    assert!(native.extent.query::<IRendererAbi>().is_err());
+    assert!(native.extent.query::<IPlatformWindowAbi>().is_err());
+    assert!(native.extent.query::<crate::render::backend::abi::IRenderEndpointAbi>().is_err());
     let endpoint = &native.attached.endpoint;
     assert_no_bootstrap(&endpoint.query().unwrap());
     assert!(endpoint.query::<IPlatformWindowAbi>().is_err());
     let backend_key = identity(endpoint);
-    let input_route = (native.window.clone(), native.host.clone());
+    let input_route = (native.sdl().window.clone(), native.sdl().host.clone());
     let unknown = ComArc::<neocogi_com_sdk::IUnknown>::new(native);
     {
         let window: ComArc<IPlatformWindowAbi> = unknown.query().unwrap();

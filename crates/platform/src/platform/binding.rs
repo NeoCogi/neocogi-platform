@@ -3,6 +3,8 @@
 use super::*;
 mod open;
 use open::Gate;
+#[cfg(not(target_arch = "wasm32"))]
+pub(super) use open::Services;
 
 use neocogi_com_sdk::{ComBox, SharedBorrow, NC_E_NOINTERFACE};
 use crate::render::{

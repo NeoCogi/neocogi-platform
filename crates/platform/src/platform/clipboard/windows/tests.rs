@@ -292,9 +292,9 @@ fn windows_clipboard_native_receipts() {
     let _session = crate::platform::tests::native_session();
     let platform = PlatformObject::new();
     let native = platform.window("Win32 clipboard qualification", Size { width: 64, height: 64 }).unwrap();
-    let host = Rc::downgrade(&native.host);
-    let public_id = native.window.id();
-    assert_eq!(native.host.video.current_video_driver(), "windows");
+    let host = Rc::downgrade(&native.sdl().host);
+    let public_id = native.sdl().window.id();
+    assert_eq!(native.sdl().host.video.current_video_driver(), "windows");
     let window = ComArc::<IPlatformWindowAbi>::new(native);
     let clipboard = window.clipboard().into_result().unwrap();
     let second = window.clipboard().into_result().unwrap();
@@ -465,8 +465,8 @@ fn windows_clipboard_native_write_failures() {
     let _session = crate::platform::tests::native_session();
     let platform = PlatformObject::new();
     let window = platform.window("Win32 clipboard write ownership", Size { width: 64, height: 64 }).unwrap();
-    assert_eq!(window.host.video.current_video_driver(), "windows");
-    let owner = window.host.clipboard_window().unwrap();
+    assert_eq!(window.sdl().host.video.current_video_driver(), "windows");
+    let owner = window.sdl().host.clipboard_window().unwrap();
     let window = ComArc::<IPlatformWindowAbi>::new(window);
     let normal = window.clipboard().into_result().unwrap();
     let tracked = WriteCalls {

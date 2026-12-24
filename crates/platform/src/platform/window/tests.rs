@@ -1,0 +1,221 @@
+//! Exercise both linked entry points across the generated COM boundary.
+use super::*;
+use crate::platform::tests::native_session;
+use neocogi_com_sdk::NC_E_DROPPED;
+
+/// Independent switchable provider, retaining only an acquisition source.
+#[com_object(persist = false, interfaces(IHostWindow))]
+struct Host {
+    /// A real physical generation with one active presenter.
+    source: ComArc<IDrawableSourceAbi>,
+    /// Host observations survive the application window and root.
+    state: Rc<State>,
+}
+/// Test observations outlive host callbacks without a borrow across COM.
+#[derive(Default)]
+struct State {
+    /// Fail registration after successful renderer construction.
+    fail: Cell<bool>,
+    /// Count actual route attempts, including deliberate rejection.
+    attempts: Cell<usize>,
+    /// Only the exclusive registration may clear the active route.
+    active: Cell<bool>,
+    /// Registration must drop before the presentation reservation.
+    released: Cell<usize>,
+    /// IME used the same extent as the application.
+    ime: Cell<Option<Size>>,
+    /// Return a legitimate, independent clipboard on the second query.
+    independent: Cell<bool>,
+}
+/// This object has no renderer reference, so the assertion in Drop can
+/// distinguish early release of presentation from correct field order.
+#[com_object(persist=false,interfaces(IWindowRegistration),ownership=exclusive)]
+struct Route {
+    /// Reacquisition checks presentation ownership during teardown.
+    source: ComArc<IDrawableSourceAbi>,
+    /// Shared only with this host and the test.
+    state: Rc<State>,
+}
+impl IWindowRegistration for Route {}
+impl Drop for Route {
+    fn drop(&mut self) {
+        assert!(self.state.active.replace(false));
+        let report = self.source.acquire_result(binding::profile().drawable).into_result().unwrap();
+        assert_eq!(report.status().into_result().unwrap(), PLATFORM_E_BUSY.code());
+        self.state.released.set(self.state.released.get() + 1);
+    }
+}
+impl IHostWindow for Host {
+    fn drawable_source(&self) -> ComResult<ComArc<IDrawableSourceAbi>, NcStatus> {
+        ComResult::Ok(self.source.clone())
+    }
+    fn register_input(&self) -> ComResult<ComBox<IWindowRegistrationAbi>, NcStatus> {
+        self.state.attempts.set(self.state.attempts.get() + 1);
+        if self.state.fail.get() {
+            return ComResult::Err(NC_E_DROPPED);
+        }
+        if self.state.active.replace(true) {
+            return ComResult::Err(PLATFORM_E_BUSY);
+        }
+        ComResult::Ok(ComBox::new(Route {
+            state: self.state.clone(),
+            source: self.source.clone(),
+        }))
+    }
+    fn clipboard(&self) -> ComResult<ComArc<ITextClipboardAbi>, NcStatus> {
+        if self.state.independent.get() {
+            ComResult::Ok(ComArc::new(Text))
+        } else {
+            ComResult::Ok(ComArc::new(Excess))
+        }
+    }
+    fn poll(&self, destination: ComRef<'_, IInputSinkAbi>, extent: ComRef<'_, IWindowExtentAbi>) -> ComResult<PollStatus, NcStatus> {
+        ComResult::from_fn(|| {
+            assert!(extent.size().into_result()?.width > 0);
+            destination.input(UiInput::Cancel, NcCopyFromBufferOffset::new(0, &[])).into_result()?;
+            Ok(PollStatus::Event)
+        })
+    }
+    fn text_input(&self, _: TextInputArea, extent: ComRef<'_, IWindowExtentAbi>) -> ComResult<(), NcStatus> {
+        ComResult::from_fn(|| {
+            self.state.ime.set(Some(extent.size().into_result()?));
+            Ok(())
+        })
+    }
+}
+
+/// A clipboard with an extra, forbidden projection must never escape.
+#[com_object(persist = false, interfaces(ITextClipboard, IDrawable))]
+struct Excess;
+impl IDrawable for Excess {
+    fn pixel_size(&self) -> ComResult<Size, NcStatus> {
+        panic!("inspection must not use the drawable")
+    }
+}
+impl ITextClipboard for Excess {
+    fn read(&self, _: SharedBorrow<'_, IClipboardCompletionAbi>) -> ComResult<(), NcStatus> {
+        panic!("unexpected read")
+    }
+    fn write(&self, _: NcCopyFromBufferOffset<'_, u8>, _: SharedBorrow<'_, IClipboardCompletionAbi>) -> ComResult<(), NcStatus> {
+        panic!("unexpected write")
+    }
+}
+
+/// A separate clipboard must remain usable even after host teardown.
+#[com_object(persist = false, interfaces(ITextClipboard))]
+struct Text;
+impl ITextClipboard for Text {
+    fn read(&self, receiver: SharedBorrow<'_, IClipboardCompletionAbi>) -> ComResult<(), NcStatus> {
+        ComResult::from_fn(|| receiver.try_retain()?.complete(0, NcCopyFromBufferOffset::new(0, b"external")).into_result())
+    }
+    fn write(&self, _: NcCopyFromBufferOffset<'_, u8>, _: SharedBorrow<'_, IClipboardCompletionAbi>) -> ComResult<(), NcStatus> {
+        panic!("unexpected write")
+    }
+}
+/// Observe the forwarded read without an edge to the original host.
+#[com_object(persist = false, interfaces(IClipboardCompletion))]
+struct Receipt {
+    /// Exact invocation count.
+    calls: Rc<Cell<usize>>,
+}
+impl IClipboardCompletion for Receipt {
+    fn complete(&self, status: i32, text: NcCopyFromBufferOffset<'_, u8>) -> ComResult<(), NcStatus> {
+        assert_eq!(status, 0);
+        assert_eq!(text.as_slice(), b"external");
+        self.calls.set(self.calls.get() + 1);
+        ComResult::Ok(())
+    }
+}
+
+/// A recursive poll is rejected while a synchronous size query succeeds.
+#[com_object(persist = false, interfaces(IInputSink))]
+struct Sink {
+    /// Held only for the duration of the input test.
+    window: ComArc<IPlatformWindowAbi>,
+    /// The application observes the same size as the IME callback.
+    size: Size,
+}
+impl IInputSink for Sink {
+    fn input(&self, _: UiInput, _: NcCopyFromBufferOffset<'_, u8>) -> ComResult<(), NcStatus> {
+        assert_eq!(self.window.size().into_result().unwrap(), self.size);
+        let nested: ComArc<IInputSinkAbi> = ComArc::new(Self {
+            window: self.window.clone(),
+            size: self.size,
+        });
+        assert_eq!(self.window.poll(nested.as_com_ref()).into_result(), Err(PLATFORM_E_BUSY));
+        ComResult::Ok(())
+    }
+}
+
+/// A successful or abandoned report owns exactly one route. The retained
+/// host can issue a new generation only after the last renderer drops.
+#[test]
+#[ignore = "requires a native graphics device"]
+fn linked_window_and_graphics_share_reservation_but_not_input() {
+    let _session = native_session();
+    let root = PlatformObject::new();
+    let request = requirements(&root).unwrap();
+    assert_eq!(request, binding::profile().drawable);
+    assert!(root.host.borrow().is_none());
+    let sdl = sdl2::init().unwrap();
+    let video = sdl.video().unwrap();
+    let physical = sdl::create(&video, "external", Size { width: 48, height: 48 }, request).unwrap();
+    let source = sdl::source(&physical, request).unwrap();
+    let state = Rc::<State>::default();
+    let host: ComArc<IHostWindowAbi> = ComArc::new(Host {
+        source: source.clone(),
+        state: state.clone(),
+    });
+    // SAFETY: trusted SDL generation with independent route and no external use.
+    let attach = || unsafe { attach_window(&root, &host) };
+    // SAFETY: the same exclusive source and owner thread as above.
+    let graphics = || unsafe { attach_graphics(&root, source.as_com_ref()) }.unwrap();
+    state.fail.set(true);
+    assert_eq!(attach().err(), Some(NC_E_DROPPED));
+    assert!(!state.active.get());
+    state.fail.set(false);
+    let unused = attach().unwrap();
+    check_outcome(&unused, "attach").unwrap();
+    assert!(state.active.get());
+    assert_eq!(graphics().take_endpoint().into_result().err(), Some(PLATFORM_E_BUSY));
+    assert_eq!(attach().unwrap().take_window().into_result().err(), Some(PLATFORM_E_BUSY));
+    assert_eq!(state.attempts.get(), 2);
+    drop(unused);
+    assert!(!state.active.get());
+    assert_eq!(state.released.get(), 1);
+    let mut result = attach().unwrap();
+    let window = result.take_window().into_result().unwrap();
+    assert_eq!(result.take_window().into_result().err(), Some(RENDER_E_STATE));
+    assert!(state.active.get());
+    assert_eq!(host.register_input().into_result().err(), Some(PLATFORM_E_BUSY));
+    assert_eq!(window.clipboard().into_result().err(), Some(NC_E_INVALID_ARG));
+    state.independent.set(true);
+    let clipboard = window.clipboard().into_result().unwrap();
+    crate::platform::tests::assert_no_bootstrap(&clipboard.query().unwrap());
+    let size = window.size().into_result().unwrap();
+    let sink: ComArc<IInputSinkAbi> = ComArc::new(Sink { window: window.clone(), size });
+    assert_eq!(window.poll(sink.as_com_ref()).into_result().unwrap(), PollStatus::Event);
+    window.text_input(TextInputArea::None).into_result().unwrap();
+    assert_eq!(state.ime.get(), Some(size));
+    let retained = window.graphics_host().into_result().unwrap();
+    let first = retained.driver_identity().into_result().unwrap();
+    drop((sink, window));
+    assert!(!state.active.get());
+    assert_eq!(state.released.get(), 2);
+    assert_eq!(graphics().take_endpoint().into_result().err(), Some(PLATFORM_E_BUSY));
+    drop(retained);
+    let endpoint = graphics().take_endpoint().into_result().unwrap();
+    assert_ne!(identity(&first), identity(&endpoint.driver_identity().into_result().unwrap()));
+    assert!(endpoint.query::<IPlatformWindowAbi>().is_err());
+    assert!(endpoint.query::<IHostWindowAbi>().is_err());
+    assert_eq!(state.attempts.get(), 4);
+    assert!(root.host.borrow().is_none());
+    let weak = source.downgrade();
+    drop((source, host, root, physical));
+    assert!(weak.upgrade().unwrap().is_none());
+    let calls = Rc::new(Cell::new(0));
+    let receipt: ComArc<IClipboardCompletionAbi> = ComArc::new(Receipt { calls: calls.clone() });
+    clipboard.read(SharedBorrow::from_arc(&receipt)).into_result().unwrap();
+    assert_eq!(calls.get(), 1);
+    assert_eq!(endpoint.drawable_size().into_result().unwrap(), size);
+}

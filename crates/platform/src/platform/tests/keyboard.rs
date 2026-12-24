@@ -24,7 +24,7 @@ fn drain(window: &ComArc<IPlatformWindowAbi>, sink: &ComArc<IInputSinkAbi>) {
 fn keypad_shortcuts_preserve_actions_modifiers_and_text_through_com() {
     let _session = native_session();
     let native = PlatformObject::new().window("keypad shortcut contract", Size { width: 8, height: 8 }).unwrap();
-    let id = native.window.id();
+    let id = native.sdl().window.id();
     let events = sdl2::init().unwrap().event().unwrap();
     let window: ComArc<IPlatformWindowAbi> = ComArc::new(native);
     let received = Rc::new(RefCell::new(Vec::new()));
@@ -100,8 +100,8 @@ fn dormant_route_bounds_input_and_preserves_close_through_com() {
     let platform = PlatformObject::new();
     let a = platform.window("dormant input", Size { width: 8, height: 8 }).unwrap();
     let b = platform.window("input pump", Size { width: 8, height: 8 }).unwrap();
-    let a_id = a.window.id();
-    let b_id = b.window.id();
+    let a_id = a.sdl().window.id();
+    let b_id = b.sdl().window.id();
     let a = ComArc::<IPlatformWindowAbi>::new(a);
     let b = ComArc::<IPlatformWindowAbi>::new(b);
     let received = Rc::new(RefCell::new(Vec::new()));

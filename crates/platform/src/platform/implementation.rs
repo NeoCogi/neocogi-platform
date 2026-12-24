@@ -27,7 +27,7 @@ mod native;
 
 mod wheel;
 #[cfg(not(target_arch = "wasm32"))]
-mod window;
+pub mod window;
 #[cfg(not(target_arch = "wasm32"))]
 use native::NativeHost;
 #[cfg(target_arch = "wasm32")]
@@ -103,9 +103,15 @@ impl Platform for PlatformObject {
                 return Err(NC_E_INVALID_ARG.into());
             }
             let title = std::str::from_utf8(title.as_slice()).map_err(|_| NC_E_INVALID_ARG)?;
-            Ok(ComArc::new(self.window(title, size)?))
+            self.window(title, size)
         })();
-        ComResult::Ok(window_creation_result(result.map_err(|error| error.context("create window"))))
+        ComResult::from_fn(|| {
+            let result = match result {
+                Ok(window) => Ok(ComArc::try_new(window)?),
+                Err(error) => Err(error.context("create window")),
+            };
+            try_window_creation_result(result)
+        })
     }
 }
 
@@ -115,9 +121,12 @@ impl Platform for PlatformObject {
 )]
 /// One COM identity exposes OS polling, rendering and concrete resource factories.
 struct WindowObject {
-    /// Fractional wheel input belongs to this window and is reset on focus cancellation.
+    /// Revoke input before any renderer projection or host is dropped.
     #[cfg(not(target_arch = "wasm32"))]
-    input: RefCell<input::InputState>,
+    _registration: neocogi_com_sdk::ComBox<crate::render::platform::assembly::IWindowRegistrationAbi>,
+    /// Host callbacks see only this read-only identity.
+    #[cfg(not(target_arch = "wasm32"))]
+    extent: ComArc<crate::render::platform::assembly::IWindowExtentAbi>,
     /// DOM registrations and committed text queue belong to the canvas COM object.
     #[cfg(target_arch = "wasm32")]
     input: input::BrowserInputHost,
@@ -126,18 +135,18 @@ struct WindowObject {
     /// Only test helpers can inspect the native driver directly.
     #[cfg(any(test, feature = "test-support"))]
     device: Rc<Device>,
-    /// SDL or DOM handle for input and host lifetime only.
-    #[cfg(not(target_arch = "wasm32"))]
-    window: sdl2::video::Window,
     /// Browser DOM object, independent of renderer state.
     #[cfg(target_arch = "wasm32")]
     window: browser::MountedCanvas,
     /// Observe exact backend retention without extending the lifetime.
     #[cfg(all(target_arch = "wasm32", any(test, feature = "test-support")))]
     target: neocogi_com_sdk::ComWeak<crate::render::backend::abi::IDrawableAbi>,
-    /// SDL pump and route lifetime belong to the public window.
+    /// Retained independently of the input registration. Drops last.
     #[cfg(not(target_arch = "wasm32"))]
-    host: Rc<NativeHost>,
+    owner: ComArc<crate::render::platform::assembly::IHostWindowAbi>,
+    /// SDL-only lifetime observations for native acceptance tests.
+    #[cfg(all(test, not(target_arch = "wasm32")))]
+    observed: Option<native::Observed>,
     /// Rejects recursive delivery even after native and queue borrows have been released.
     polling: Cell<bool>,
 }

@@ -1,5 +1,7 @@
 //! SDL subsystem initialization and native event routing remain local to this assembly.
 use super::*;
+use crate::render::platform::assembly::{IWindowRegistration, IWindowRegistrationAbi, IWindowRegistrationVtblFor};
+use neocogi_com_sdk::ComBox;
 use super::input_backlog::{Backlog, Delivery};
 use sdl2::event::{Event, WindowEvent};
 
@@ -190,15 +192,24 @@ impl NativeHost {
     }
     /// Routes native events to their own windows; global quit is broadcast to every live window.
     pub(super) fn poll(&self, id: u32) -> Result<Option<RoutedInput>, NcStatus> {
-        let mut queues = self.queues.try_borrow_mut().map_err(|_| PLATFORM_E_BUSY)?;
         for event in self.pump.try_borrow_mut().map_err(|_| PLATFORM_E_BUSY)?.poll_iter() {
+            // SDL may run event filters while pumping. Never hold a route
+            // borrow while a filter could release a different window.
+            let mut queues = self.queues.try_borrow_mut().map_err(|_| PLATFORM_E_BUSY)?;
             if matches!(event, Event::Quit { .. }) {
                 queues.close_all();
             } else if let Some(queue) = event.get_window_id().and_then(|window| queues.get_mut(&window)) {
                 queue.push(event);
             }
         }
+        let mut queues = self.queues.try_borrow_mut().map_err(|_| PLATFORM_E_BUSY)?;
         Ok(queues.get_mut(&id).and_then(WindowQueue::pop))
+    }
+    /// Reserve one route. Allocation failure drops the provisional
+    /// registration after the route table borrow has ended.
+    pub(super) fn register(self: &Rc<Self>, id: u32) -> Result<ComBox<IWindowRegistrationAbi>, NcStatus> {
+        self.queues.try_borrow_mut().map_err(|_| PLATFORM_E_BUSY)?.register(id)?;
+        ComBox::try_new(Registration { host: self.clone(), id })
     }
 }
 
@@ -258,24 +269,55 @@ impl PlatformObject {
         let failure = |error: String| RenderError::new(PLATFORM_E_BACKEND, error);
         let window = window::sdl::create(&host.video, title, size, profile.drawable).map_err(failure)?;
         let source = window::sdl::source(&window, profile.drawable)?;
-        // SAFETY: the SDL provider pins exactly this prepared window.
-        let opened = unsafe { services.acquire(source.as_com_ref()) }?;
-        host.queues.try_borrow_mut().map_err(|_| PLATFORM_E_BUSY)?.register(window.id())?;
-        Ok(WindowObject {
-            attached: opened.attached,
+        #[cfg(test)]
+        let observed = Observed {
+            window: window.clone(),
+            host: host.clone(),
+        };
+        let owner = ComArc::try_new(input::SdlHost {
             host,
             window,
-            #[cfg(any(test, feature = "test-support"))]
-            device: opened.device,
-            input: RefCell::default(),
-            polling: Cell::new(false),
-        })
+            source,
+            input: Cell::default(),
+        })?;
+        // SAFETY: the private SDL adapter owns this exact window and route.
+        let public = unsafe { window::assemble(&services, owner) }?;
+        #[cfg(test)]
+        let public = WindowObject { observed: Some(observed), ..public };
+        Ok(public)
     }
 }
-impl Drop for WindowObject {
-    /// Input routing ends with the public window; graphics-only owners retain just native lifetime.
+
+/// Exclusive route owner. Only this object removes the entry, so another
+/// registration cannot succeed until this object's unique drop runs.
+#[com_object(persist = false, interfaces(IWindowRegistration), ownership = exclusive)]
+struct Registration {
+    /// Pins the queue table independently of the public window.
+    host: Rc<NativeHost>,
+    /// The associated host pins the SDL window until after registration drop.
+    id: u32,
+}
+impl IWindowRegistration for Registration {}
+impl Drop for Registration {
     fn drop(&mut self) {
-        self.host.queues.borrow_mut().remove(&self.window.id());
+        self.host.queues.borrow_mut().remove(&self.id);
+    }
+}
+
+/// Observe native test fixtures directly without exporting their privileged
+/// hosts through QueryInterface or retaining them in the graphics endpoint.
+#[cfg(test)]
+pub(super) struct Observed {
+    /// Physical SDL handle used to inject native events.
+    pub(super) window: sdl2::video::Window,
+    /// Route table inspected before and after public release.
+    pub(super) host: Rc<NativeHost>,
+}
+#[cfg(test)]
+impl WindowObject {
+    /// Only SDL fixtures constructed by PlatformObject::window have a probe.
+    pub(super) fn sdl(&self) -> &Observed {
+        self.observed.as_ref().expect("SDL test fixture")
     }
 }
 

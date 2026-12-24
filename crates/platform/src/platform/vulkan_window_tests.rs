@@ -117,8 +117,8 @@ fn vulkan_com_window_prepares_the_selected_generation_and_retries_rejected_prese
     let object = PlatformObject::new()
         .window("Vulkan COM presentation generations", Size { width: 64, height: 64 })
         .unwrap();
-    let native = object.window.clone();
-    let events = object.host.clone();
+    let native = object.sdl().window.clone();
+    let events = object.sdl().host.clone();
     let device = object.device.clone();
     let window: ComArc<IPlatformWindowAbi> = ComArc::new(object);
     let renderer: ComArc<IRendererAbi> = window.query().unwrap();

@@ -297,6 +297,12 @@ pub fn window_creation_result(result: Result<ComArc<IPlatformWindowAbi>, RenderE
     ComBox::new(WindowCreation { outcome: Outcome::new(result) })
 }
 
+/// Fallible attachment publication. If allocation fails, dropping the
+/// pending window revokes its input registration before releasing graphics.
+pub fn try_window_creation_result(result: Result<ComArc<IPlatformWindowAbi>, RenderError>) -> Result<ComBox<IWindowCreationResultAbi>, NcStatus> {
+    ComBox::try_new(WindowCreation { outcome: Outcome::new(result) })
+}
+
 #[com_object(persist = false, interfaces(IPlatformBindingResult), ownership = exclusive)]
 /// A ready activation owns its configured root until the first successful transfer.
 struct Binding {

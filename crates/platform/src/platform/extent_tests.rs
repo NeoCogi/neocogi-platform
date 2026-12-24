@@ -133,7 +133,10 @@ pub(super) fn run() {
         let object = PlatformObject::new()
             .window("drawable callback admission", Size { width: from.0, height: from.1 })
             .unwrap();
+        #[cfg(target_arch = "wasm32")]
         let native = object.window.clone();
+        #[cfg(not(target_arch = "wasm32"))]
+        let native = object.sdl().window.clone();
         let device = Rc::downgrade(&object.device);
         #[cfg(target_arch = "wasm32")]
         native.style().set_css_text(&format!("width:{}px;height:{}px", from.0, from.1));

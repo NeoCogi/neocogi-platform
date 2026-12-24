@@ -1,5 +1,6 @@
 //! SDL translation owns no UI references. Delivery occurs after every native state borrow ends.
-use neocogi_com_sdk::ComResult;
+use neocogi_com_sdk::{ComBox, ComResult};
+use crate::render::{backend::abi::IDrawableSourceAbi, platform::assembly::*};
 use super::*;
 use super::{input_backlog::KeyRecovery, native::RoutedInput};
 use neocogi_platform::platform::wheel::{WheelAccumulator, WheelUnit};
@@ -197,35 +198,50 @@ fn modifiers(value: Mod) -> u8 {
         | u8::from(value.intersects(Mod::LGUIMOD | Mod::RGUIMOD)) << 3
 }
 
-impl IPlatformWindow for WindowObject {
-    /// Trusted assembly receives only the separate graphics identity, without input registrations.
-    fn graphics_host(&self) -> ComResult<ComArc<IRenderHostAbi>, NcStatus> {
-        ComResult::Ok(self.attached.host.clone())
+/// Own SDL input and clipboard services independently of presentation.
+/// Only the native registration owns permission to keep its route active.
+#[com_object(persist = false, interfaces(IHostWindow))]
+pub(super) struct SdlHost {
+    /// Physical window used for input and logical coordinates.
+    pub(super) window: sdl2::video::Window,
+    /// Produces the matching, independently retained presentation target.
+    pub(super) source: ComArc<IDrawableSourceAbi>,
+    /// Per-route key and wheel state is moved out during translation so
+    /// no borrow crosses the synchronous extent callback.
+    pub(super) input: Cell<InputState>,
+    /// Owns the shared SDL event pump, kept out of every drawable.
+    pub(super) host: Rc<NativeHost>,
+}
+impl IHostWindow for SdlHost {
+    fn drawable_source(&self) -> ComResult<ComArc<IDrawableSourceAbi>, NcStatus> {
+        ComResult::Ok(self.source.clone())
     }
-
+    fn register_input(&self) -> ComResult<ComBox<IWindowRegistrationAbi>, NcStatus> {
+        ComResult::from_fn(|| {
+            let registration = self.host.register(self.window.id())?;
+            self.input.set(InputState::default());
+            Ok(registration)
+        })
+    }
     /// Returns only the separate delegable clipboard identity.
     fn clipboard(&self) -> ComResult<ComArc<ITextClipboardAbi>, NcStatus> {
         clipboard::Clipboard::for_host(&self.host, &self.window).into()
     }
 
-    /// Reports drawable pixels, which are also the coordinates used by every delivered pointer.
-    fn size(&self) -> ComResult<Size, NcStatus> {
-        self.attached.endpoint.drawable_size()
-    }
-
     /// Removes only the attempted event; foreign delivery cannot retain any SDL or queue borrow.
-    fn poll(&self, destination: ComRef<'_, IInputSinkAbi>) -> ComResult<PollStatus, NcStatus> {
+    fn poll(&self, destination: ComRef<'_, IInputSinkAbi>, extent: ComRef<'_, IWindowExtentAbi>) -> ComResult<PollStatus, NcStatus> {
         ComResult::from_fn(|| {
-            if self.polling.replace(true) {
-                return Err(PLATFORM_E_BUSY);
-            }
-            let _polling = Polling { active: &self.polling };
             while let Some(event) = self.host.poll(self.window.id())? {
+                let mut input = self.input.take();
                 let transition = match event {
-                    RoutedInput::Event(event) => self.input.borrow_mut().translate(event, self.window.size(), || self.size().into_result())?,
-                    RoutedInput::Cancel => self.input.borrow_mut().recover(),
-                    RoutedInput::Close => return Ok(PollStatus::Close),
+                    RoutedInput::Event(event) => input.translate(event, self.window.size(), || extent.size().into_result()).map(Some),
+                    RoutedInput::Cancel => Ok(Some(input.recover())),
+                    RoutedInput::Close => Ok(None),
                 };
+                // Restore even on size failure. Recovery suppresses stale
+                // key repeats until a fresh physical press is received.
+                self.input.set(input);
+                let Some(transition) = transition? else { return Ok(PollStatus::Close) };
                 match transition {
                     Transition::Ignore => continue,
                     Transition::Changed => return Ok(PollStatus::Event),
@@ -240,7 +256,7 @@ impl IPlatformWindow for WindowObject {
     }
 
     /// Converts physical editor placement to logical window pixels and preserves active composition.
-    fn text_input(&self, area: TextInputArea) -> ComResult<(), NcStatus> {
+    fn text_input(&self, area: TextInputArea, extent: ComRef<'_, IWindowExtentAbi>) -> ComResult<(), NcStatus> {
         ComResult::from_fn(|| {
             if matches!(area, TextInputArea::Area(Rect { width, height, .. }) if width < 0 || height < 0) {
                 return Err(NC_E_INVALID_ARG);
@@ -259,7 +275,7 @@ impl IPlatformWindow for WindowObject {
                 }
                 TextInputArea::Area(area) => {
                     let logical = self.window.size();
-                    let drawable = self.size().into_result()?;
+                    let drawable = extent.size().into_result()?;
                     let rect = sdl2::rect::Rect::new(
                         scale(area.x, logical.0, drawable.width as u32),
                         scale(area.y, logical.1, drawable.height as u32),
