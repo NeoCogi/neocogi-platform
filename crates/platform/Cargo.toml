@@ -56,6 +56,9 @@ x11rb-protocol = { version = "0.13.2", features = ["std"] }
 [target.'cfg(target_os = "linux")'.dev-dependencies]
 # Independent X11 peer for selection ownership and retained service acceptance.
 x11rb = "0.13.2"
+# Exercise the embedding API with real external owners in Linux tests.
+khronos-egl = { version = "6.0.0", features = ["dynamic"] }
+libloading = "0.8.9"
 
 [target.'cfg(target_arch = "wasm32")'.dependencies]
 wasm-bindgen.workspace = true

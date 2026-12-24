@@ -5,7 +5,7 @@ use crate::{
     gpu::backends::glow::Core,
     render::{abi::*, backend::abi::*},
 };
-use neocogi_com_sdk::{ComArc, ComResult, NcCopyFromBufferOffset, NcStatus, NC_E_INVALID_ARG, com_object};
+use neocogi_com_sdk::{ComArc, ComResult, NcCopyFromBufferOffset, NcStatus, com_object};
 use std::rc::Rc;
 
 #[cfg(test)]
@@ -43,11 +43,7 @@ impl IGlesContext for Target {
     /// SDL handles the terminating NUL after we check the wire name.
     fn resolve(&self, name: NcCopyFromBufferOffset<'_, u8>) -> ComResult<GlProcAddress, NcStatus> {
         ComResult::from_fn(|| {
-            let bytes = name.as_slice();
-            if name.offset() != 0 || bytes.is_empty() || !bytes.is_ascii() || bytes.contains(&0) {
-                return Err(NC_E_INVALID_ARG);
-            }
-            let name = std::str::from_utf8(bytes).map_err(|_| NC_E_INVALID_ARG)?;
+            let name = super::super::gl_symbol(name)?;
             let pointer = self.window.subsystem().gl_get_proc_address(name) as *const std::ffi::c_void;
             #[cfg(any(test, feature = "test-support"))]
             let pointer = crate::platform::testing::calls::load(name, pointer);
@@ -105,6 +101,7 @@ impl Core {
 #[ignore = "requires SDL GLES"]
 fn resolve_rejects_malformed_symbol_storage() {
     use crate::platform::{tests::native_session, binding};
+    use neocogi_com_sdk::NC_E_INVALID_ARG;
     let _session = native_session();
     let sdl = sdl2::init().unwrap();
     let video = sdl.video().unwrap();

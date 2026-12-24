@@ -133,8 +133,8 @@ impl Core {
         Ok(Self::from_current(gl, context))
     }
 
-    /// No foreign call intervenes between verified selection and adopting
-    /// this dispatch. A repeated selection could fail independently.
+    /// Resolution must preserve the verified selection until this dispatch
+    /// is adopted. A repeated selection could fail independently.
     #[cfg(not(target_arch = "wasm32"))]
     fn from_current(gl: Rc<glow::Context>, context: ComArc<IGlesContextAbi>) -> Rc<Self> {
         Rc::new(Self {

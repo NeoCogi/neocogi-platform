@@ -75,7 +75,7 @@ struct Input {
 }
 #[com_object(persist = false, interfaces(IRenderStream))]
 /// A source owning no geometry models an empty frame for reentry attempts.
-struct Empty;
+pub(super) struct Empty;
 impl IRenderStream for Empty {
     /// This fixture carries no generic GPU block.
     fn view(&self, _: u64, _: u32) -> ComResult<neocogi_com_sdk::ComRef<'_, neocogi_platform::render::abi::IRenderViewBlockAbi>, NcStatus> {

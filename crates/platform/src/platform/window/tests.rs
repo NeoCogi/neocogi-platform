@@ -219,3 +219,32 @@ fn linked_window_and_graphics_share_reservation_but_not_input() {
     assert_eq!(calls.get(), 1);
     assert_eq!(endpoint.drawable_size().into_result().unwrap(), size);
 }
+
+/// Attach and present using the same COM API for EGL and native WSI.
+/// A failed frame leaves the presenter available for a following frame.
+///
+/// # Safety
+/// The fixture must satisfy attach_graphics on this thread.
+#[cfg(target_os = "linux")]
+pub(super) unsafe fn exercise(root: &PlatformObject, source: &ComArc<IDrawableSourceAbi>) -> ComArc<IRenderEndpointAbi> {
+    // SAFETY: the fixture supplies a dedicated physical generation.
+    let attach = || unsafe { attach_graphics(root, source.as_com_ref()) }.unwrap();
+    let mut result = attach();
+    check_outcome(&result, "external graphics").unwrap();
+    assert_eq!(attach().take_endpoint().into_result().err(), Some(PLATFORM_E_BUSY));
+    let endpoint = result.take_endpoint().into_result().unwrap();
+    assert_eq!(result.take_endpoint().into_result().err(), Some(RENDER_E_STATE));
+    let renderer = endpoint.query::<IRendererAbi>().unwrap();
+    let stream: ComArc<IRenderStreamAbi> = ComArc::new(crate::platform::tests::Empty);
+    let size = endpoint.drawable_size().into_result().unwrap();
+    let info = RenderInfo {
+        size,
+        invocation: 1,
+        block_count: 0,
+        clear: 0xff2030a0,
+    };
+    assert!(renderer.render(RenderInfo { block_count: 1, ..info }, stream.as_com_ref()).is_err());
+    renderer.render(RenderInfo { invocation: 2, ..info }, stream.as_com_ref()).unwrap();
+    assert!(root.host.borrow().is_none());
+    endpoint
+}

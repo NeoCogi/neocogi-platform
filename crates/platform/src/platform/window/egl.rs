@@ -1,0 +1,69 @@
+//! Import a host-owned EGL/GLES3 binding without SDL initialization.
+use super::*;
+use std::ffi::c_void;
+
+/// Owner of one dedicated display, context and original draw/read surfaces.
+/// Keep the native library and all four objects live until the last owner
+/// drops. The embedding application controls destruction in its Drop impl.
+/// See [`super::attach_graphics`] for the required native safety contract.
+pub trait Binding: 'static {
+    /// Observe physical draw surface pixels, including zero during suspension.
+    fn pixel_size(&self) -> Result<Size, NcStatus>;
+    /// Select this exact EGL display, draw and read surface, and GLES context.
+    fn make_current(&self) -> Result<(), RenderError>;
+    /// Return a GLES entry point for this ASCII name without a terminator.
+    /// Resolve required core calls and return null for missing optional ones.
+    /// Keep this generation current during resolution and all later use.
+    fn resolve(&self, symbol: &str) -> *const c_void;
+    /// Present the draw surface once. Any failure ends this binding.
+    fn swap(&self) -> Result<(), RenderError>;
+}
+
+/// Move a binding into its unique source on the owner thread. Share the
+/// returned source among all clients of this generation. Never supply a
+/// second adapter for the same physical binding.
+pub fn source(binding: impl Binding) -> Result<ComArc<IDrawableSourceAbi>, NcStatus> {
+    supplied::source(binding)
+}
+
+impl supplied::Target {
+    /// A failed native operation is a completed rejection. Never reopen
+    /// the same context after a loss or retry an ambiguous swap.
+    fn perform(&self, operation: impl FnOnce(&dyn Binding) -> Result<(), RenderError>) -> ComResult<ComArc<IRenderOutcomeAbi>, NcStatus> {
+        ComResult::from_fn(|| {
+            self.generation.check()?;
+            match operation(self.generation.provider.as_ref()) {
+                Ok(()) => {
+                    // Selection or swap can reenter and retire this generation.
+                    self.generation.check()?;
+                    Ok(self.generation.success.clone())
+                }
+                Err(error) => {
+                    self.generation.retire();
+                    Ok(operation_result(Err(error)))
+                }
+            }
+        })
+    }
+}
+impl IGlesContext for supplied::Target {
+    fn make_current_result(&self) -> ComResult<ComArc<IRenderOutcomeAbi>, NcStatus> {
+        self.perform(|binding| binding.make_current())
+    }
+    fn resolve(&self, name: NcCopyFromBufferOffset<'_, u8>) -> ComResult<GlProcAddress, NcStatus> {
+        ComResult::from_fn(|| {
+            self.generation.check()?;
+            let symbol = super::gl_symbol(name)?;
+            let pointer = self.generation.provider.resolve(symbol);
+            Ok(GlProcAddress {
+                address: pointer.expose_provenance() as u64,
+            })
+        })
+    }
+    fn swap_result(&self) -> ComResult<ComArc<IRenderOutcomeAbi>, NcStatus> {
+        self.perform(|binding| binding.swap())
+    }
+}
+
+#[cfg(all(test, target_os = "linux"))]
+mod tests;

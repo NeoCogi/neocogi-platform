@@ -10,7 +10,22 @@ use crate::{
 };
 use neocogi_com_sdk::{ComBox, SharedBorrow, NC_E_NOINTERFACE};
 
+#[cfg(feature = "glow")]
+pub mod egl;
+#[cfg(not(feature = "glow"))]
+pub mod native;
 pub(super) mod sdl;
+mod supplied;
+
+/// Both GLES adapters accept one complete ASCII symbol without a terminator.
+#[cfg(feature = "glow")]
+fn gl_symbol(name: NcCopyFromBufferOffset<'_, u8>) -> Result<&str, NcStatus> {
+    let bytes = name.as_slice();
+    if name.offset() != 0 || bytes.is_empty() || !bytes.is_ascii() || bytes.contains(&0) {
+        return Err(NC_E_INVALID_ARG);
+    }
+    std::str::from_utf8(bytes).map_err(|_| NC_E_INVALID_ARG)
+}
 
 /// Return the compiled backend's immutable requirements without initializing
 /// SDL or touching the display. Use this same root for attachment.
