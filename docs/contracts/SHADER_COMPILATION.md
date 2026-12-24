@@ -720,10 +720,15 @@ unit per expression and statement, four per local and eight per function.
 An operand slot is an edge and has no separate charge. Bounds checks use
 the shared shader access rules.
 
-During the compiler migration, unit tests and `test-support` also freeze
-the optimized program before emission. The three existing writers and the
-arena builder share callee-first selection, including the original order of
-sibling calls. Selected IDs are dense, while original symbol ordinals remain
+During the compiler migration, unit tests and `test-support` run both
+optimizers before emission. The arena optimizer writes a fresh generation
+in source order. Each expansion maps its parameter and local range onto a
+fresh consecutive range. Selection follows the surviving calls, closes
+type dependencies in reverse order, and translates each retained function’s
+four contiguous ranges to the new bases. The compiler compares the two
+selected programs from their block roots, including their execution order,
+bindings and runtime operands independently of row placement. Both
+selection paths visit callees first and preserve sibling declaration order. Selected IDs are dense, while original symbol ordinals remain
 available for naming and SPIR-V reservations. The compiler compares portable
 locations, qualifiers, resources and byte lengths from the admitted arena
 against existing reflection. The native writers still emit from the previous

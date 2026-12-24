@@ -12,6 +12,10 @@ mod access;
 mod arena;
 mod arithmetic;
 mod check;
+#[cfg(any(test, feature = "test-support"))]
+mod compact;
+#[cfg(any(test, feature = "test-support"))]
+mod compare;
 mod ir;
 mod objects;
 mod optimize;
@@ -21,6 +25,8 @@ mod program;
 mod python;
 #[cfg(any(test, feature = "test-support"))]
 mod reflection;
+#[cfg(any(test, feature = "test-support"))]
+mod rewrite;
 #[cfg(any(test, feature = "test-support", feature = "glow", feature = "webgl", feature = "wgpu", feature = "vulkan"))]
 mod select;
 #[cfg(feature = "vulkan")]
@@ -126,11 +132,15 @@ impl Compiler {
         let available = budget.min(MAX_SHADER_ARTIFACT_BYTES).checked_sub(entry.len()).ok_or(CompileError::Limit)?;
         let root = syntax::parse(source).map_err(|d| CompileError::Invalid(d.render(source)))?;
         let checked = ir::Module::validate(&root).map_err(|e| e.render(source))?;
+        let offset = root.offset;
+        drop(root);
+        #[cfg(any(test, feature = "test-support"))]
+        let rewritten = rewrite::run(&checked.rows)?;
         let module = optimize::run(checked);
         let index = module.functions.iter().position(|f| f.name == entry && f.stage == Some(stage)).ok_or_else(|| {
             CompileError::Invalid(
                 Diagnostic {
-                    offset: root.offset,
+                    offset,
                     message: format!("requested graphics entry '{entry}' does not exist for this stage"),
                 }
                 .render(source),
@@ -139,7 +149,14 @@ impl Compiler {
         // During migration, gate every fixture on admission of the same
         // selected declarations the existing writers are about to consume.
         #[cfg(any(test, feature = "test-support"))]
-        let selected = reflection::Reflection::read(arena::freeze(&module, index)?.view()?)?;
+        let selected = {
+            let previous = arena::freeze(&module, index)?;
+            let current = compact::freeze(&rewritten, index, stage, entry)?;
+            drop(rewritten);
+            let view = current.view()?;
+            compare::programs(previous.view()?, view);
+            reflection::Reflection::read(view)?
+        };
         let function = &module.functions[index];
         let inputs = module.io(&function.params, stage, true).map_err(|d| CompileError::Invalid(d.render(source)))?.0;
         let outputs = module

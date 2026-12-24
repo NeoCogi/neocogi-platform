@@ -1,6 +1,6 @@
 //! Exercise selection from real source independently of any graphics context.
 use super::{freeze, Module};
-use crate::render::compiler::{syntax, optimize};
+use crate::render::compiler::{compact, compare, rewrite, syntax, optimize};
 use neocogi_com_sdk::{ComArc, NcOutputBuffer, NC_E_INVALID_ARG};
 use neocogi_platform_contracts::render::shader::{
     ast::{ProgramTables, ProgramView},
@@ -22,12 +22,15 @@ fn selected_occurrences_survive_bulk_transfer() {
         (fn another () (returns f32) (return 2.0)))"#;
     let (program, costs) = {
         let syntax = syntax::parse(source).unwrap();
-        let module = optimize::run(Module::validate(&syntax).unwrap());
+        let checked = Module::validate(&syntax).unwrap();
+        let program = compact::freeze(&rewrite::run(&checked.rows).unwrap(), 1, GpuShaderStage::Fragment, "shade").unwrap();
+        let module = optimize::run(checked);
         let costs = [2, 1].map(|i| {
             let f = &module.functions[i];
             super::visit_block(&f.body, &mut |_| {}) + 4 * f.locals.len() + 8
         });
-        (freeze(&module, 1).unwrap(), costs)
+        compare::programs(freeze(&module, 1).unwrap().view().unwrap(), program.view().unwrap());
+        (program, costs)
     };
     let direct = program.view().unwrap();
     let header = direct.header();
@@ -102,8 +105,9 @@ fn forward_calls_share_a_callee_and_keep_distinct_arguments() {
         }
     }
     assert_eq!(optimize::cost(&t.functions[3]), 16);
+    let program = compact::freeze(&rewrite::run(&checked.rows).unwrap(), 0, GpuShaderStage::Fragment, "main_color").unwrap();
     let module = optimize::run(checked);
-    let program = freeze(&module, 0).unwrap();
+    compare::programs(freeze(&module, 0).unwrap().view().unwrap(), program.view().unwrap());
     let view = program.view().unwrap();
     let rows = view.tables();
     assert_eq!(rows.functions.iter().map(|f| f.symbol_ordinal).collect::<Vec<_>>(), [3, 1, 2, 0]);
@@ -144,4 +148,40 @@ fn checked_rows_bind_shadowing_before_selection() {
     let module = optimize::run(checked);
     let program = freeze(&module, 1).unwrap();
     assert_eq!(program.view().unwrap().header().local_count, 0);
+}
+
+/// The helper has a 16-unit return, eighty six-unit lets and two eight-unit
+/// lets. One extra unary expression must put it above the inclusive cap.
+#[test]
+fn inactive_work_and_exact_helper_limits() {
+    use std::fmt::Write;
+    for (inactive, extra, expected) in [(127, false, 1), (128, false, 2), (0, true, 2)] {
+        let mut source = String::from("(module (fn column ((m mat2)) (returns vec2)");
+        for i in 0..80 {
+            write!(source, "(let l{i} 1.0)").unwrap();
+        }
+        source.push_str("(let x (+ 1.0 2.0))(let y (+ 2.0 3.0))");
+        source.push_str(if extra { "(return (- (index m 0))))" } else { "(return (index m 0)))" });
+        source.push_str("(fn unused ((m mat2)) (returns vec2)");
+        for i in 0..inactive {
+            write!(source, "(let t{i} (column m))").unwrap();
+        }
+        source.push_str(
+            "(return (vec2 0.0))) (fragment shade () (returns vec4 (location 0))
+            (return (vec4 (column (mat2 (vec2 1.0) (vec2 2.0))) 0.0 1.0))))",
+        );
+        let checked = Module::validate(&syntax::parse(&source).unwrap()).unwrap();
+        assert_eq!(optimize::cost(&checked.rows.functions[0]), 512 + usize::from(extra));
+        let rewritten = rewrite::run(&checked.rows).unwrap();
+        if inactive > 0 {
+            assert!(rewritten.functions[1].locals.count > 1024);
+        }
+        let current = compact::freeze(&rewritten, 2, GpuShaderStage::Fragment, "shade").unwrap();
+        drop(rewritten);
+        let old = freeze(&optimize::run(checked), 2).unwrap();
+        let view = current.view().unwrap();
+        compare::programs(old.view().unwrap(), view);
+        assert_eq!(view.header().function_count, expected);
+        assert_eq!(view.header().original_function_count, 3);
+    }
 }

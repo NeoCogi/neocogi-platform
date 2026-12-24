@@ -8,11 +8,11 @@ use super::{access, arena, check::Checked, ir::*};
 use neocogi_platform_contracts::render::shader::{access as projection, ast::ProgramTables, ir::*};
 
 /// Limits additional IR work, independent of source size and helper-call fanout.
-const EXPANSION_BUDGET: usize = 65_536;
+pub(super) const EXPANSION_BUDGET: usize = 65_536;
 /// Deep or large helpers retain ordinary calls rather than expanding exponentially.
-const MAX_DEPTH: usize = 8;
+pub(super) const MAX_DEPTH: usize = 8;
 /// Small helpers cover projection/selection utilities without duplicating large algorithms.
-const MAX_HELPER_COST: usize = 512;
+pub(super) const MAX_HELPER_COST: usize = 512;
 
 /// Types whose dynamic projection otherwise requires native aggregate storage.
 fn aggregate(module: &Module, ty: &Ty) -> bool {
