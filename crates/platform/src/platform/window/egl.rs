@@ -16,6 +16,8 @@ pub trait Binding: 'static {
     /// Keep this generation current during resolution and all later use.
     fn resolve(&self, symbol: &str) -> *const c_void;
     /// Present the draw surface once. Any failure ends this binding.
+    /// The endpoint drives presentation. Supply a binding with an explicit
+    /// swap operation and do not also present it from the host event loop.
     fn swap(&self) -> Result<(), RenderError>;
 }
 

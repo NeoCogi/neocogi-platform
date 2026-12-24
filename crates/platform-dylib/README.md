@@ -57,16 +57,20 @@ needed. Python-like source is disabled by default: add `shader-python` alongside
 the backend, for example `--features vulkan,shader-python`.
 
 Native builds need SDL2 development libraries and the selected backend's
-driver/loader; Vulkan needs its loader. The repository's `min-size` profile uses
-rolling nightly, rebuilt std and immediate-abort panics. Complete bundles measured
-with COM/IDL `0.2.0-alpha.4`:
+driver or loader. The repository's `min-size` profile uses rolling nightly,
+rebuilt std and immediate-abort panics. These complete single-library sizes
+were measured on Linux x86-64 GNU with nightly `0d885462f` and COM/IDL
+`0.5.0-alpha.1` on 24 December 2026.
 
 | Renderer | `min-size` bytes | With `shader-python` |
 | --- | ---: | ---: |
-| Glow (default) | 473,872 | 515,432 |
-| Vulkan | 418,120 | 459,440 |
+| Glow (default) | 538,520 | 575,792 |
+| Vulkan | 474,200 | 511,744 |
+| WGPU | 2,367,392 | 2,404,328 |
 
-All four are below 512 KiB. Source-archive screenshots do not enter the native library.
+Both Vulkan builds meet the strict 512 KiB limit. Glow and WGPU exceed
+that size and are measured separately. Source-archive screenshots do not
+enter the native library.
 
 ## Build as a dependency
 

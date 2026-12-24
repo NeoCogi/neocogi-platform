@@ -23,6 +23,15 @@ levels and BRDF data into ordinary 2D images; the example owns HDR decoding,
 material atlases and skybox semantics. This does not extend the portable texture
 formats, mip count or sampled-slot limits.
 
+An ordinary window forwards graphics calls to one verified endpoint.
+[Linked hosts](RENDER_SURFACES.md#linked-host-attachment) can keep event
+delivery separate and acquire the endpoint directly. Both paths use the
+same device, renderer contracts and resource authentication rules. The
+device accepts a compiler configured for its own backend. Compilation
+uses the [typed shader program](SHADER_COMPILATION.md#typed-program-and-writer-bindings)
+and CPU writer without opening a display. The application receives only
+the selected artifact, reflection or diagnostic.
+
 Each public GPU resource has one `ComBox` owner. The driver registers the
 allocation address of the live interface and a weak reference to private,
 typed state owned by that box. A synchronous `ComRef` authenticates against

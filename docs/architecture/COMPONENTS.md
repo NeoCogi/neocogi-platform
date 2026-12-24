@@ -1,37 +1,43 @@
 # Platform and graphics ownership
 
-The release contains three packages. `neocogi-platform-contracts` owns all authored
-NCIDL declarations, generated renderer/audio/platform bindings, shared types, limits and
-backend-neutral validation. Its `render::abi` contains compiler contracts;
-`render::shader` owns typed snapshots and bounded readers. Upload producers,
-shared values, typed buffer helpers and backend traits live beside these contracts.
-The optional `build` module supplies schema generation and native staging without
-renderer dependencies.
+The three published packages share one set of generated types.
+`neocogi-platform-contracts` owns the six [NCIDL namespaces](../../crates/platform-contracts/schemas/neocogi),
+validation, resource limits, upload producers and typed buffer helpers.
+The optional `build` module provides schema generation and native staging
+without renderer dependencies.
 
-The schema folders `neocogi/renderer`, `neocogi/audio` and `neocogi/platform`
-define sibling namespaces. Canonical audio bindings and helpers live at
-`neocogi_platform_contracts::audio`; audio imports no graphics/window namespace.
-Platform discovery imports audio types for its service methods. Compatibility
-uses derived contract identities and exact signatures; rebuild consumers/providers
-together after toolchain or namespace changes.
+| Namespace under `neocogi` | Rust module in contracts | Responsibility |
+|---|---|---|
+| `renderer` | `render::abi` | Public renderer, compiler requests and results |
+| `audio` | `audio` | PCM services independent of graphics |
+| `platform` | `render::platform` | Application discovery, window, input and audio access |
+| `shader` | `render::shader::ir` | Typed arena nodes, frozen program tables and CPU writer |
+| `backend` | `render::backend::abi` | Backend profile, drawable, native targets and rendering endpoint |
+| `assembly` | `render::platform::assembly` | Trusted binding of host, input and backend |
 
-`neocogi-platform` is the implementation SDK. Its `render` module exposes the
-contracts crate's exact types and adds the built-in S-expression COM compiler. `gpu` owns
-resource versions, recording, validation, quotas and concrete backends; builtin
-`platform` owns SDL/DOM hosting and native lifetimes. Builtin `audio` owns bounded PCM
-playback/capture on SDL/Web Audio without opening a window or initializing graphics.
-Platform hosting includes audio through the same discovery root. `neocogi-platform-dylib`
-provides thin final platform discovery roots. Examples and browser/typed-buffer
-fixtures remain unpublished workspace consumers.
+The separate assembly namespace keeps the public Platform compatibility
+digests stable with the pinned IDL generator. Backend code can import its
+own contracts without importing window events or audio. The Rust
+`render::shader::ast` reader validates the frozen tables before emission.
 
-Native windows, contexts and graphics resources remain together under concrete
-ownership. No raw handle exchange or COM downcast is introduced. Reentrant COM
-calls retain the existing short-borrow rules, preparation-before-acquisition
-ordering and typed resource authentication. Surface and resource contracts are
-unchanged; see [drawing targets](../contracts/RENDER_SURFACES.md).
+`neocogi-platform` re-exports the canonical types. Its
+[compiler](../../crates/platform/src/render/compiler) parses both source
+languages, resolves and optimizes a typed arena-backed AST, selects the entry
+point and computes reflection. The [backends](../../crates/platform/src/gpu/backends)
+own CPU emission. Glow and WebGL share GLSL ES 3.00. Vulkan owns SPIR-V and
+WGPU owns WGSL. The [endpoint](../../crates/platform/src/gpu/endpoint) owns
+graphics execution, resource identity and recording. The platform's
+[window adapters](../../crates/platform/src/platform/window) supply physical
+drawables. Only trusted adapters transport native handle pairs or GLES
+entry points. See [drawing targets and embedding](../contracts/RENDER_SURFACES.md).
+Audio playback and capture on SDL and Web Audio work without creating a window.
+
+`neocogi-platform-dylib` exposes one selected Platform descriptor per build.
+The library selects its renderer and writer at build time. The examples,
+browser tests and typed-buffer fixtures remain unpublished workspace consumers.
 
 The SDK always contains audio, window hosting and shader compilation. Glow is
-the default renderer; exactly one of `glow`, `vulkan`, `wgpu` or `webgl` must be
+the default renderer. Exactly one of `glow`, `vulkan`, `wgpu` or `webgl` must be
 selected. Alternate renderers disable default features first. Browser WebGL uses
 `webgl` with `wasm32-unknown-unknown`. `audio` and `platform` are modules, not Cargo
 features. Contracts-only callers use the independent contracts crate.
@@ -44,13 +50,12 @@ virtual WGSL renderer and weakly enables WGPU counters only when WGPU is selecte
 Dynamic applications retain no SDK implementation edge.
 
 The contracts crate contains the sole authored `schemas/neocogi` declarations and
-compiles generated bindings once. Its own build.rs uses its embedded source helper.
+compiles generated bindings once. Its own `build.rs` uses its embedded source helper.
 Downstream build scripts depend on `neocogi-platform-contracts` with `build-support`,
-then call `build::{sources, build}` with explicit `Module` selections. Generated
-external imports use `neocogi_platform_contracts::render::{abi, platform}` and
-`neocogi_platform_contracts::audio`. Each
-independent projection generates in its own OUT_DIR from embedded canonical bytes;
-no sibling checkout or another package's build output is consulted. The SDK owns
+then call `build::{sources, build}` with explicit `Module` selections. Each of the
+six modules above has a matching `Module` variant. External imports refer
+to the canonical Rust modules. Each independent projection generates in
+its own OUT_DIR from embedded canonical bytes. The SDK owns
 no schemas, generator, staging implementation or generated binding copies.
 
 The shim's normal `nc_platform` cdylib exports the selected platform descriptor

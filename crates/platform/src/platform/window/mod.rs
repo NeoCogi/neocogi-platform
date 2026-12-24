@@ -40,7 +40,7 @@ pub fn requirements(root: &PlatformObject) -> Result<DrawableRequest, NcStatus> 
 /// # Safety
 /// Only pass a trusted, owner-thread source. A successful acquisition must
 /// reserve the exact requested physical generation until the last drawable
-/// reference drops. This includes every outstanding GPU allocation.
+/// reference drops. This includes every allocation that depends on that drawable.
 /// Keep matched native handles live, stable and unmoved. For GLES, supply a
 /// dedicated ES3 context with a complete dispatch using the native ABI and
 /// a valid default framebuffer. Selection must bind its original read and

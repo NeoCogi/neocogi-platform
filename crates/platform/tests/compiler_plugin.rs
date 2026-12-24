@@ -1,4 +1,7 @@
 //! Real COM calls through the built-in factory and a loaded platform plugin.
+#[path = "support/isolation.rs"]
+mod isolation;
+use isolation::assert_no_bootstrap;
 use neocogi_com_sdk::{ComArc, NcCopyFromBufferOffset, ComStringExt, ComBytesExt, NC_E_INVALID_ARG, NC_E_OUT_OF_RANGE};
 use neocogi_platform_contracts::render::{
     abi::*,
@@ -102,9 +105,21 @@ fn dynamic_platform_plugin_exposes_its_builtin_compiler() {
     );
     let platform: ComArc<neocogi_platform_contracts::render::platform::PlatformAbi> = plugin.acquire_root().unwrap();
     let factory = platform.query::<ShaderCompilerFactoryAbi>().unwrap();
+    assert_no_bootstrap(&platform.query().unwrap());
+    assert_no_bootstrap(&factory.query().unwrap());
     drop(platform);
+    // This is a production library even when the test executable has virtual WGSL.
+    for other in [ShaderTarget::Wgsl, ShaderTarget::GlslEs300, ShaderTarget::SpirV] {
+        if other != target {
+            assert_eq!(
+                factory.create(other).into_result().err(),
+                Some(neocogi_platform_contracts::render::shader::SHADER_E_TARGET_UNAVAILABLE)
+            );
+        }
+    }
     {
         let compiler = factory.create(target).into_result().unwrap();
+        assert_no_bootstrap(&compiler.query().unwrap());
         drop(factory);
         // The loaded library's features are independent of this test executable's.
         let python_enabled = std::env::var("NEOCOGI_TEST_SHADER_PYTHON").is_ok_and(|value| value == "1");
@@ -127,6 +142,7 @@ fn dynamic_platform_plugin_exposes_its_builtin_compiler() {
                 continue;
             }
             let result = result.unwrap();
+            assert_no_bootstrap(&result.query().unwrap());
             let header = result.header().into_result().unwrap();
             assert_eq!(header.stage, GpuShaderStage::Vertex);
             assert_eq!(header.target, target);

@@ -116,6 +116,12 @@ fn selected_backends_resolve_only_their_required_target_dependencies() {
     let gl = Graph::resolve(&["glow"], &native);
     assert!(gl.contains("glow") && gl.contains("sdl2"));
     assert!(!gl.contains("ash") && !gl.contains("wgpu") && !gl.contains("web-sys"));
+    // The host supplies EGL dispatch. Only the Linux test fixture needs the loader.
+    assert!(!gl.contains("khronos-egl"));
+    let virtual_writer = Graph::resolve(&["glow", "test-support", "shader-python"], &native);
+    for unwanted in ["ash", "spirv", "wgpu", "khronos-egl"] {
+        assert!(!virtual_writer.contains(unwanted), "test WGSL pulled in {unwanted}");
+    }
     let vk = Graph::resolve(&["vulkan"], &native);
     assert!(vk.contains("ash") && vk.contains("sdl2"));
     assert!(!vk.contains("glow") && !vk.contains("wgpu"));

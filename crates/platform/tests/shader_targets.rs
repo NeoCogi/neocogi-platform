@@ -47,6 +47,42 @@ fn compile_source(target: ShaderTarget, source: &str) -> ComArc<IShaderCompilati
     .unwrap()
 }
 
+/// The linked host and compiler agree on one physical profile even with virtual WGSL enabled.
+#[cfg(not(target_arch = "wasm32"))]
+#[test]
+fn linked_drawable_and_shader_target_agree() {
+    use neocogi_platform::platform::{PlatformObject, window};
+    use neocogi_platform_contracts::render::backend::abi::{DrawableRequest, ViewRequirement};
+    let _runtime = neocogi_com_host::initialize_runtime();
+    let root = PlatformObject::new();
+    let (drawable, target) = if cfg!(feature = "glow") {
+        (DrawableRequest::Gles3 { depth_bits: 24 }, ShaderTarget::GlslEs300)
+    } else if cfg!(feature = "vulkan") {
+        (DrawableRequest::VulkanWindow, ShaderTarget::SpirV)
+    } else {
+        let view_requirement = if cfg!(target_os = "macos") {
+            ViewRequirement::Metal
+        } else {
+            ViewRequirement::Ordinary
+        };
+        (DrawableRequest::NativeWindow { view_requirement }, ShaderTarget::Wgsl)
+    };
+    assert_eq!(window::requirements(&root).unwrap(), drawable);
+    let factory: ComArc<ShaderCompilerFactoryAbi> = ComArc::new(root);
+    let compiler = factory.create(target).into_result().unwrap();
+    let result = compiler
+        .compile(
+            ShaderCompileRequest {
+                stage: GpuShaderStage::Vertex,
+                max_output_bytes: 4194304,
+            },
+            NcCopyFromBufferOffset::new(0, SOURCE.as_bytes()),
+            NcCopyFromBufferOffset::new(0, b"vs"),
+        )
+        .unwrap();
+    assert_eq!(result.header().into_result().unwrap().target, target);
+}
+
 /// No disabled output can succeed, including WGSL in SPIR-V-only and GLSL-only builds.
 #[test]
 fn compiled_formats_match_renderer_backends() {

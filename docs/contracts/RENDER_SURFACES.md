@@ -25,6 +25,73 @@ physical generation even when rendering has detached mutable state for
 a callback. The endpoint retires prepared work before restoring ownership,
 preserving the primary failure unless a recoverable retry depends on cleanup.
 
+## Linked host attachment
+
+Use [`platform::window`](../../crates/platform/src/platform/window/mod.rs)
+from a linked SDK. Call `requirements(&root)` on a `PlatformObject` before
+allocating native resources. Use that root for the attachment. This query
+requires no SDL initialization. Ordinary plugin clients continue to create
+windows through Platform.
+
+| Request | Host supplies | Presentation owner |
+|---|---|---|
+| `Gles3` | [EGL binding](../../crates/platform/src/platform/window/egl.rs) with a dedicated ES3 context, original draw and read surfaces and at least 24 depth bits | Glow requests one explicit swap through the binding |
+| `VulkanWindow` | [Native window](../../crates/platform/src/platform/window/native.rs) with a matching display and window | Vulkan swapchain |
+| `NativeWindow` | The same native adapter with the requested ordinary or Metal view | WGPU surface |
+| `WebGl2` | A dedicated DOM canvas with a depth buffer | Browser compositor |
+
+On native targets move the provider into `window::egl::source(binding)`
+or `window::native::source(window_owner)`. Share this one source for the
+physical generation. The following excerpt assumes a trusted provider,
+an initialized runtime and a caller returning a renderer error.
+
+```rust
+use neocogi_platform::{platform::window, render::abi::{check_outcome, IRendererAbi}};
+
+// SAFETY: the source owns the dedicated physical objects on this thread
+// and keeps them valid and exclusive through the last dependent release.
+let mut report = unsafe { window::attach_graphics(&root, source.as_com_ref()) }?;
+check_outcome(&report, "attach graphics")?;
+let endpoint = report.take_endpoint().into_result()?;
+let renderer = endpoint.query::<IRendererAbi>()?;
+```
+
+An outer error means there is no completed report. A completed failure
+retains its status and diagnostic across repeated take attempts. A successful
+take transfers the object once. Subsequent takes return `RENDER_E_STATE`.
+Dropping an untaken success releases its reservation. A second acquisition
+while reserved returns `PLATFORM_E_BUSY`, including when a late allocation
+still holds the drawable.
+
+The host guarantees live, stable and matched native handles, owner-thread use
+and release, and exclusive access through the last dependent allocation.
+Use exposed provenance for pointer fields and actual integers for native IDs.
+Report physical pixel dimensions, including zero during suspension. Keep the
+dedicated GLES context current through resolution and all callbacks, supply
+the complete required dispatch and let the endpoint drive presentation.
+After a failed selection or swap, retire the generation. Never retry an
+ambiguous presentation. A new physical generation needs its own source.
+
+For a full window, implement `IHostWindow` and call the unsafe
+`window::attach_window(&root, &host)`. Check the report and take its window.
+The host supplies the same kind of source, registers input only after
+successful graphics setup and returns a unique registration owner. Failed
+registration must leave no live route. The window drops the registration
+before its graphics references even if the host survives. Input sinks and
+the independent read-only extent are borrowed for the callback. Return
+only an independent text clipboard without host or graphics capabilities.
+Graphics-only attachment leaves all input and clipboard handling to the host.
+
+On Wasm call [`window::attach_canvas(&root, &canvas)`](../../crates/platform/src/platform/window/canvas.rs)
+and take the endpoint as above. The page owns input and DOM lifetime.
+Set both CSS dimensions independently of the backing width and height.
+Size queries and submission synchronize the backing store with CSS pixels
+and device pixel ratio. Restoring attributes after a failed resize cannot
+restore discarded pixels. Each Wasm instance rejects duplicate live attachments.
+The page must ensure exclusive access across instances and JavaScript.
+Let context loss events reach the canvas. Observe loss on the old renderer
+before attaching a restored generation. Old resources remain retired.
+
 ## Select the target before creating a group
 
 Call `IRenderSurfaceFactory::create_surface(RenderSurfaceDesc)`, then

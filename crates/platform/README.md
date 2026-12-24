@@ -93,6 +93,17 @@ audio can be opened without creating a window. Native builds need SDL2 developme
 libraries and a working graphics driver; Vulkan also needs its loader. Browser
 builds use `--no-default-features --features webgl` and the WebAssembly target.
 
+## Host-supplied windows
+
+For embedding, start with `platform::PlatformObject::new()` and read
+`platform::window::requirements` before choosing native objects. The linked
+SDK accepts a dedicated EGL/GLES3 binding with Glow, a matching display and
+window with Vulkan or WGPU, or a WebGL2 canvas on Wasm. Native attachment
+requires a trusted owner on the calling thread. Keep the generation
+exclusive through the last dependent allocation. See the
+[attachment and lifetime contract](https://github.com/NeoCogi/neocogi-platform/blob/master/docs/contracts/RENDER_SURFACES.md#linked-host-attachment)
+before calling the unsafe native entry points.
+
 ## Built-in shader compiler
 
 S-expressions are built in. `shader-python` adds typed `def` functions,
@@ -100,7 +111,8 @@ S-expressions are built in. `shader-python` adds typed `def` functions,
 Python runtime or additional parser dependency. Backends and `test-support` leave
 it disabled. See [the Python-like Triangle program](examples/triangle.pysh).
 
-Both frontends share a typed IR, validation, optimization and backend writers.
+Both frontends share a typed arena-backed AST, validation and optimization.
+The selected backend owns emission. Glow and WebGL share the GLSL writer.
 Parse/type failures report original line/column, an excerpt and a caret. Results
 and diagnostics own their exported data and remain valid after compiler release.
 Compilation requests contain stage and output budget; the compiler's target is
@@ -140,18 +152,10 @@ This source uses COM/IDL `0.5.0-alpha.1`. Regenerate bindings and rebuild
 the linked host, providers and consumers together for ABI v4.
 Exact derived interface identities and signatures still govern individual calls.
 
-Measured complete platform libraries with COM/IDL `0.2.0-alpha.4`, nightly,
-rebuilt std and immediate-abort panics:
-
-| Renderer | `min-size` bytes | With `shader-python` |
-| --- | ---: | ---: |
-| Glow (default) | 473,872 | 515,432 |
-| Vulkan | 418,120 | 459,440 |
-
-All four bundles are below 512 KiB. These are complete shared-library sizes,
-not the Rust rlib or source archive; documentation images do not enter the binary.
-The [shim guide](https://github.com/NeoCogi/neocogi-platform/blob/master/crates/platform-dylib/README.md)
-covers dynamic deployment. See [API documentation](https://docs.rs/neocogi-platform),
+The workspace enforces a 512 KiB ceiling for both Vulkan builds. The
+[shim guide](https://github.com/NeoCogi/neocogi-platform/blob/master/crates/platform-dylib/README.md)
+reports all six shared-library sizes and the Linux `min-size` loader
+requirements. See [API documentation](https://docs.rs/neocogi-platform),
 [the shader contract](https://github.com/NeoCogi/neocogi-platform/blob/master/docs/contracts/SHADER_COMPILATION.md)
 and [the native example guide](https://github.com/NeoCogi/neocogi-platform/blob/master/examples/native/README.md)
 for the full interfaces, grammar, limits, ownership and execution workflow.

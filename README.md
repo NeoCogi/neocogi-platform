@@ -56,11 +56,18 @@ has no SDK/native implementation dependency. Enable its `build-support` feature
 for generation and resource staging.
 The built-in COM compiler accepts S-expressions and, with the optional
 `shader-python` feature, Python-like shader programs,
-validates both through one typed IR, and directly emits backend shaders.
+lowers both into a typed arena-backed AST and sends the selected program to
+the backend's CPU writer.
 The platform root exposes `ShaderCompilerFactory` through QueryInterface.
 Shader output is fixed by each renderer: WGPU uses WGSL, Vulkan uses SPIR-V and
 GLES3/WebGL uses ES300. The compiler is built in; renderer features select the
 available writers. `shader-python` is the only shader Cargo feature.
+
+[Linked hosts](docs/contracts/RENDER_SURFACES.md#linked-host-attachment)
+can supply a dedicated EGL/GLES3 binding, native display and window pair,
+or WebGL2 canvas. The [native deployment guide](docs/contracts/NATIVE_LAYOUT.md)
+covers the glibc 2.36 requirement for the workspace's Linux x86-64 GNU
+`min-size` platform library.
 
 Both native modes link the COM host (`neocogi-com-host`) as an `rlib`.
 The executable owns one runtime. The SDK supplies the Rust ABI bindings

@@ -90,6 +90,16 @@ impl Binding for Pbuffer {
         assert_eq!(self.egl.get_current_display(), Some(self.display));
         assert_eq!(self.egl.get_current_surface(api::DRAW), Some(self.surface));
         assert_eq!(self.egl.get_current_surface(api::READ), Some(self.surface));
+        // Verify the rendered frame on this physical binding before presentation.
+        use glow::HasContext;
+        let mut pixel = [0_u8; 4];
+        // SAFETY: the test owns the current ES3 context and its EGL loader.
+        // The default framebuffer has a readable RGBA pixel at the origin.
+        unsafe {
+            let gl = glow::Context::from_loader_function(|symbol| self.resolve(symbol));
+            gl.read_pixels(0, 0, 1, 1, glow::RGBA, glow::UNSIGNED_BYTE, glow::PixelPackData::Slice(Some(&mut pixel)));
+        }
+        assert_eq!(pixel, 0xff2030a0_u32.to_le_bytes());
         self.egl
             .swap_buffers(self.display, self.surface)
             .map_err(|e| RenderError::new(PLATFORM_E_BACKEND, e.to_string()))?;

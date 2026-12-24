@@ -9,6 +9,18 @@ features, shared library path and deployed bytes. Run it again to switch
 backends or restore a missing deployment. Independent builds of the raw shim
 remain available for library consumers and leave deployments unchanged.
 
+The selected CPU writer and graphics implementation ship inside that same
+library. Linked applications can also [supply a window or context](RENDER_SURFACES.md#linked-host-attachment).
+The application-facing plugin root does not grant host assembly access.
+
+For the workspace `min-size` platform cdylib on `x86_64-unknown-linux-gnu`,
+use a linker supporting `-z pack-relative-relocs` and deploy on **glibc 2.36
+or newer**. This applies to all three native renderer choices. Check
+`readelf -d libnc_platform.so` for `RELR` and `readelf -V libnc_platform.so`
+for `GLIBC_ABI_DT_RELR`. The opt-in is specific to this package and profile.
+For older systems use a normal release build with a compatible sysroot
+and verify the version requirements of every deployed library.
+
 The native examples declare `nc-serialization`
 as a target artifact dependency with `artifact = "cdylib"`. Cargo builds the
 plugin with the application's profile and supplies only the file to the loader.

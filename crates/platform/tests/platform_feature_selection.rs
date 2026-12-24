@@ -29,24 +29,32 @@ fn invalid_features_report_selection_errors_without_implementation_errors() {
                     compiler.arg("--cfg").arg(format!("feature=\"{feature}\""));
                 }
             }
-            let result = compiler.output().unwrap();
-            let errors = String::from_utf8(result.stderr).unwrap();
-            assert!(!result.status.success(), "illegal feature mask {mask:04b} compiled");
-            let expected = match (target, mask) {
-                (_, 0) => "select exactly one renderer feature",
-                (None, 8) => "the webgl platform plugin requires wasm32",
-                (Some(_), 1 | 2 | 4) => "wasm32 rendering requires the webgl feature",
-                _ => "renderer features are mutually exclusive",
-            };
-            assert!(errors.contains(expected), "mask {mask:04b}: {errors}");
-            assert!(!errors.contains("error["), "implementation expanded for mask {mask:04b}: {errors}");
-            if mask == 3 {
-                assert!(errors.contains("--no-default-features --features vulkan"), "{errors}");
-                assert!(
-                    errors.contains("cargo run --locked -p neocogi-platform-examples --bin gltf_damaged_helmet --no-default-features --features static,vulkan"),
-                    "{errors}"
-                );
-                assert_eq!(errors.matches("error: renderer features").count(), 1, "{errors}");
+            // Neither the virtual writer nor the second parser may bypass selection.
+            for with_extras in [false, true] {
+                if with_extras {
+                    compiler.args(["--cfg", "feature=\"test-support\"", "--cfg", "feature=\"shader-python\""]);
+                }
+                let result = compiler.output().unwrap();
+                let errors = String::from_utf8(result.stderr).unwrap();
+                assert!(!result.status.success(), "illegal feature mask {mask:04b} compiled");
+                let expected = match (target, mask) {
+                    (_, 0) => "select exactly one renderer feature",
+                    (None, 8) => "the webgl platform plugin requires wasm32",
+                    (Some(_), 1 | 2 | 4) => "wasm32 rendering requires the webgl feature",
+                    _ => "renderer features are mutually exclusive",
+                };
+                assert!(errors.contains(expected), "mask {mask:04b}: {errors}");
+                assert!(!errors.contains("error["), "implementation expanded for mask {mask:04b}: {errors}");
+                if mask == 3 {
+                    assert!(errors.contains("--no-default-features --features vulkan"), "{errors}");
+                    assert!(
+                        errors.contains(
+                            "cargo run --locked -p neocogi-platform-examples --bin gltf_damaged_helmet --no-default-features --features static,vulkan"
+                        ),
+                        "{errors}"
+                    );
+                    assert_eq!(errors.matches("error: renderer features").count(), 1, "{errors}");
+                }
             }
         }
     }

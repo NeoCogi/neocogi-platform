@@ -1,5 +1,8 @@
 //! Platform roots expose built-in COM compilation and audio independent of native video services.
 #![cfg(not(target_arch = "wasm32"))]
+#[path = "support/isolation.rs"]
+mod isolation;
+use isolation::assert_no_bootstrap;
 use neocogi_platform::render::platform::PlatformAbi;
 
 /// Registering only the platform creates owned roots without adding a compiler plugin to the catalog.
@@ -36,6 +39,10 @@ fn platform_plugin_exposes_its_builtin_shader_factory() {
         neocogi_platform::render::shader::ShaderTarget::GlslEs300
     };
     let compiler = factory.create(target).into_result().unwrap();
+    assert_no_bootstrap(&first.query().unwrap());
+    assert_no_bootstrap(&factory.query().unwrap());
+    assert_no_bootstrap(&compiler.query().unwrap());
+    drop((first, second, factory));
     let result = compiler
         .compile(
             neocogi_platform::render::abi::ShaderCompileRequest {
@@ -46,10 +53,11 @@ fn platform_plugin_exposes_its_builtin_shader_factory() {
             neocogi_com_sdk::NcCopyFromBufferOffset::new(0, b"vs"),
         )
         .unwrap();
+    drop(compiler);
+    assert_no_bootstrap(&result.query().unwrap());
     let header = result.header().into_result().unwrap();
     assert_eq!(header.stage, neocogi_platform::render::abi::GpuShaderStage::Vertex);
     assert_eq!(header.target, target);
-    drop((first, second));
     assert!(
         runtime
             .plugin_info(neocogi_com_sdk::guid_from_qualified_name("neocogi.shader.compiler"))

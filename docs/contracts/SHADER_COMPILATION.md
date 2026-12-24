@@ -2,8 +2,11 @@
 
 `neocogi-platform::render::compiler` implements the shader service built into the
 existing platform COM plugin. Each backend is delivered in its one existing
-platform library, `libnc_platform.so` on Linux. The platform crate owns the
-parser, typed IR, validation, direct backend writers, and immutable report objects.
+platform library, `libnc_platform.so` on Linux. The platform compiler owns
+parsing, semantic checking, optimization, selection and immutable reports.
+The contracts crate defines the typed arena and its checked reader. Each
+backend consumes this program through its own writer. Glow and WebGL
+share one GLSL ES 3.00 writer.
 The existing platform-dylib shim exports only the platform descriptor. There is
 no separate shader descriptor or registration, and
 no additional shared library to deploy. WGPU retains its internal translation dependency.
@@ -317,10 +320,14 @@ written in the module, including later declarations.
 Both frontends enforce 96 syntax-tree levels and 100,000 syntax nodes, including
 generated forms. The Python-like lexer additionally caps its token stream at
 200,000 entries. Existing source, local, declaration and artifact limits apply.
-Parsing and validation finish before backend selection or helper optimization.
+Compiler construction fixes the target. Parsing and source validation finish
+before optimization and emission.
 Equivalent Triangle programs are tested for byte-identical WGSL, GLSL and SPIR-V
 artifacts, as well as identical reflection. Native and WebGL tests render both
 frontends' snapshot, indexing, parameter-copy and control-flow workloads.
+
+The following earlier qualifications used older COM versions. For the
+current library and discovery export see [renderer migration results](#renderer-migration-results).
 
 On 2026-11-12, rustc 1.102.0-nightly (`3ef0c22cd`) produced a 459,424-byte
 complete Vulkan library with both frontends, rebuilt std and immediate-abort
@@ -344,9 +351,9 @@ ten output/frontend configurations, default and opt-in native examples, browser
 execution, dependency graphs and package checks are covered. Evidence is kept
 locally in `/tmp/neocogi-optional-python/`.
 
-With COM/IDL `0.2.0-alpha.4`, the same min-size builds produce 418,120 bytes by
+With COM/IDL `0.2.0-alpha.4`, the same min-size builds produced 418,120 bytes by
 default and 459,440 bytes with `shader-python`, still below 524,288 bytes. Their
-sole defined dynamic export is now `nc_get_plugin_descriptor_v2`, matching the
+sole defined dynamic export was `nc_get_plugin_descriptor_v2`, matching that
 SDK loader. Both libraries pass the actual loaded COM probe and run Triangle,
 Helmet and BrainStem. Native tests, static examples and relocated deployments
 pass on Vulkan, GLES3 and WGPU; Chromium DOM/WebGL/audio, generated WGSL
@@ -391,7 +398,7 @@ Compilation is CPU work and needs no open window. The SPIR-V writer uses the sma
 external compiler process or temporary cross-language round trip is used by the
 plugin. WGPU's independent native translation may still depend on Naga.
 
-The COM/IDL `0.2.0-alpha.4` qualification for built-in audio/window hosting and
+The historical COM/IDL `0.2.0-alpha.4` qualification for built-in audio/window hosting and
 default Glow measured 473,872 bytes for Glow and 515,432 with Python. Vulkan
 measured 418,120 and 459,440 bytes. All four libraries fit below 524,288 bytes
 and exported the ABI v2 discovery symbol. Loaded COM probes, three example
@@ -628,9 +635,10 @@ All three applications passed the 1.2 elapsed-time ratio gate on every backend.
 Every reported native shader variant had zero spills/fills and fewer than 4096
 instructions. The Vulkan mesh vertex shader fell from 20,215 instructions,
 4181 spills and 298 fills to 319 instructions without spills. Its complete
-library remains below 524,288 bytes, as does GLES3; WGPU includes its larger
-native translation stack and has a separately reported size. These measurements
-qualify this device/driver combination, rather than predicting other hardware.
+library and GLES3 both fit below 524,288 bytes in that November sample.
+The [current results](#renderer-migration-results) supersede these sizes.
+WGPU includes its larger native translation stack. These measurements only
+qualify the tested device and driver.
 
 Raw reports, all emitted corpus artifacts, deployments, Intel dumps and per-run
 perf counters are retained locally under `/tmp/neocogi-shader-optimization/`
@@ -674,6 +682,72 @@ below 524,288 bytes for both builds.
 | Vulkan | 460,512 | 503,464 |
 | Glow | 519,992 | 562,496 |
 | WGPU | 2,405,024 | 2,447,288 |
+
+### Renderer migration results
+
+On 24 December 2026 the same Linux x86-64 GNU host, nightly `0d885462f`,
+locked dependencies and `min-size` profile produced these complete libraries.
+The baseline is `d3cf102`. Each library exported only
+`nc_get_plugin_descriptor`. The loaded probe checked target selection,
+frontend availability and isolation of the private interfaces after
+loading each library in a fresh process.
+
+| Renderer | Bytes before → after | With Python, bytes before → after |
+|---|---:|---:|
+| Vulkan | 460,512 → 474,200 | 503,464 → 511,744 |
+| Glow | 519,992 → 538,520 | 562,496 → 575,792 |
+| WGPU | 2,405,024 → 2,367,392 | 2,447,288 → 2,404,328 |
+
+The 524,288-byte ceiling applies to Vulkan. Its two builds have 50,088
+and 12,544 bytes of headroom. See the [loader requirements](NATIVE_LAYOUT.md)
+for the workspace's packed relocations.
+
+Generated module source sizes were 1,632,846 bytes for shader, 431,163
+for backend and 194,378 for assembly. Comparing the generated interface
+implementations with the baseline found no ID or compatibility digest
+change among the 37 renderer, five audio and seven Platform interfaces.
+The 18 artifact fixtures matched on both Rust and COM paths. All 140
+native readbacks across the three families matched byte for byte.
+
+The debug timing probe above used 100 warmups followed by nine batches of
+100 compilations. Values are median microseconds per compilation, rounded
+to whole microseconds. The S-expression workload is a textured shader and
+the Python workload is Triangle. Each row uses the native family's writer.
+
+| Writer | Source | Rust before → after | COM before → after |
+|---|---|---:|---:|
+| GLSL ES | S-expression | 401 → 436 | 378 → 544 |
+| GLSL ES | Python | 577 → 393 | 368 → 521 |
+| SPIR-V | S-expression | 382 → 405 | 723 → 584 |
+| SPIR-V | Python | 576 → 415 | 644 → 565 |
+| WGSL | S-expression | 616 → 373 | 353 → 468 |
+| WGSL | Python | 309 → 388 | 329 → 476 |
+
+These samples vary by workload. COM elapsed time increased on GLSL and
+WGSL. The new COM path copies the selected tables and validates their
+contents before emission. The [allocation sample](#arena-allocation-sample)
+measures live storage separately. The timing samples include the full
+compiler path and do not isolate the cost of a particular phase.
+
+For frame timing, the reference and candidate ran identical copies of the
+three `min-size` dynamic executables, supporting libraries and assets.
+Only `libnc_platform.so` changed. Each launch checked the backend and
+reported its completed frame count. On this Linux host with Intel Arc
+Meteor Lake and Mesa 26.2.4, each pair warmed up for three frames before
+three alternating 300-frame runs per build. The viewers used cached
+lighting and animation time 1. FPS uses median whole-process elapsed
+time including startup, presentation and teardown.
+
+| Backend | Triangle FPS before → after | Helmet FPS before → after | BrainStem FPS before → after |
+|---|---:|---:|---:|
+| Vulkan | 1,292.3 → 1,308.6 | 87.2 → 86.1 | 94.7 → 94.3 |
+| Glow | 58.2 → 57.9 | 51.3 → 51.7 | 57.2 → 57.2 |
+| WGPU | 1,119.9 → 1,133.0 | 85.8 → 85.3 | 89.5 → 87.3 |
+
+The largest median elapsed-time ratio was 1.025 for WGPU BrainStem.
+All nine comparisons met the 1.2 threshold on this host. This timing
+comparison used the staged applications directly. It does not include
+new Intel instruction, spill or perf counter measurements.
 
 ### Typed program and writer bindings
 

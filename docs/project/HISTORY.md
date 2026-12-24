@@ -11,6 +11,13 @@ and `Assembly`. Generate these alongside local renderer and Platform projections
 when using the new interfaces. The assembly namespace imports the existing
 Platform namespace so application interface signatures and digests stay stable.
 
+The shared frontend now checks and optimizes an arena-backed shader AST.
+Each backend owns its CPU writer, with one shared GLSL emitter for Glow
+and WebGL. Linked hosts can [attach](../contracts/RENDER_SURFACES.md#linked-host-attachment)
+native drawables or a WebGL2 canvas. Packaging still selects one renderer
+inside Platform. The workspace's Linux x86-64 GNU `min-size` platform library
+now requires glibc 2.36 for packed relative relocations.
+
 Shader compilation reports now require `header()` for stage and target. The
 report signature changed while COM ABI v4 stayed in place. Rebuild providers
 and consumers together, including any locally generated bindings.
