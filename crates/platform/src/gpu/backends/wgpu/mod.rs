@@ -43,8 +43,7 @@ use neocogi_platform::render::{
 };
 use crate::gpu::resource::BackingCharge;
 use neocogi_platform::render::prelude::*;
-use raw_window_handle::{HasDisplayHandle, HasWindowHandle};
-use sdl2::video::Window;
+use crate::gpu::native_window::NativeWindow;
 mod generic;
 pub use generic::{Backend, PreparedBlock};
 /// One fixed native depth format is an executor detail, never drawing authority.
@@ -228,8 +227,8 @@ pub struct WgpuRenderer {
     clear_color: Color,
     /// Sole native graphics execution/cache/completion owner.
     generic: generic::Executor,
-    /// Keep last: SDL native handles outlive surfaces and every native resource on success and failure.
-    _window: Window,
+    /// Keep last: native handles outlive surfaces and every native resource on success and failure.
+    _window: NativeWindow,
 }
 /// Selects only advertised formats while preserving the existing non-sRGB attachment policy.
 /// A naming-compatible partner is not necessarily supported by the actual surface.
@@ -327,28 +326,12 @@ impl WgpuRenderer {
 
     /// Creates one native device, presentation target and common graphics executor.
     ///
-    /// Retains an SDL window clone, so dropping the caller's window before the renderer is safe.
-    pub fn new(window: &Window, width: u32, height: u32) -> Result<Self, String> {
-        // SDL's raw-window-handle adapter panics for these software-only video
-        // drivers. Reject them before crossing a non-unwinding plugin boundary.
-        match window.subsystem().current_video_driver() {
-            "offscreen" | "dummy" => return Err("WGPU requires an SDL driver with native window handles".to_owned()),
-            _ => {}
-        }
-        // Declare the native owner before GPU locals so failure unwinding also drops surfaces first.
-        let window = window.clone();
+    /// The retained display and window outlive every presentation resource.
+    pub(crate) fn from_window(window: NativeWindow, width: u32, height: u32) -> Result<Self, String> {
         let instance = wgpu::Instance::default();
+        let (raw_display_handle, raw_window_handle) = window.handles();
 
-        let raw_window_handle = window
-            .window_handle()
-            .map_err(|err| format!("failed to get raw window handle: {err}"))?
-            .as_raw();
-        let raw_display_handle = window
-            .display_handle()
-            .map_err(|err| format!("failed to get raw display handle: {err}"))?
-            .as_raw();
-
-        // SAFETY: the local SDL owner keeps both raw handles alive on all construction paths. On
+        // SAFETY: the retained generation keeps both raw handles alive on all construction paths. On
         // success it moves into the renderer's last field, outliving the stored 'static surface.
         let surface = unsafe {
             instance

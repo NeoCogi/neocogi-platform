@@ -44,8 +44,7 @@ use neocogi_com_sdk::NC_E_INVALID_ARG;
 
 use ash::{khr, vk, Entry};
 use neocogi_platform::render::prelude::*;
-use raw_window_handle::{HasDisplayHandle, HasWindowHandle};
-use sdl2::video::Window;
+use crate::gpu::native_window::NativeWindow;
 
 use crate::gpu::resource_guard::ResourceGuard;
 
@@ -73,8 +72,8 @@ pub(crate) struct SurfaceObserver {
     raw: vk::SurfaceKHR,
     /// The selected physical device determines this surface's capabilities.
     physical: vk::PhysicalDevice,
-    /// Ownership keeps both the native window and its SDL video subsystem live.
-    window: Window,
+    /// Ownership keeps the native display and window live.
+    window: NativeWindow,
     /// Once reported lost, this surface may never be used again.
     lost: std::cell::Cell<bool>,
 }
@@ -92,8 +91,8 @@ impl SurfaceObserver {
     /// A single capability observation supplies both extent admission and construction.
     fn select(&self) -> Result<(vk::SurfaceCapabilitiesKHR, vk::Extent2D)> {
         let caps = self.capabilities()?;
-        let (width, height) = self.window.vulkan_drawable_size();
-        Ok((caps, VulkanContext::choose_extent(&caps, width, height)))
+        let Size { width, height } = self.window.size()?;
+        Ok((caps, VulkanContext::choose_extent(&caps, width as u32, height as u32)))
     }
 
     /// Surface and physical device share a live instance and native window.
@@ -128,7 +127,7 @@ impl SurfaceObserver {
 impl Drop for SurfaceObserver {
     fn drop(&mut self) {
         // SAFETY: VulkanContext destroys all swapchains before dropping this owner.
-        // The instance and SDL native window stay live throughout this call.
+        // The instance and native window stay live throughout this call.
         unsafe { self.loader.destroy_surface(self.raw, None) };
     }
 }
@@ -279,8 +278,17 @@ pub struct VulkanRenderer {
 }
 
 impl VulkanRenderer {
+    /// Validate both the SDL compatibility path before native lookup
+    /// and the direct adapter path before any Vulkan object is created.
+    pub(crate) fn check_initial_extent(width: u32, height: u32) -> Result<()> {
+        if width == 0 || height == 0 {
+            return Err("initial Vulkan extent must be positive".into());
+        }
+        Ok(())
+    }
+
     /// Creates native presentation and a private generic executor on the same device.
-    pub fn new(window: &Window, width: u32, height: u32) -> Result<Self> {
+    pub(crate) fn from_window(window: NativeWindow, width: u32, height: u32) -> Result<Self> {
         let context = VulkanContext::new(window, width, height)?;
         let generic = generic::Executor::new(context.core.clone())?;
 
@@ -808,7 +816,7 @@ pub(in crate::gpu::backends::vulkan) struct VulkanContext {
     #[cfg(test)]
     force_suboptimal: bool,
     depth_images: Vec<ImageResource>,
-    /// Owns the surface and SDL window past destruction of every swapchain resource.
+    /// Owns the surface and native window past destruction of every swapchain resource.
     surface: Rc<SurfaceObserver>,
 }
 
@@ -822,27 +830,17 @@ impl VulkanContext {
     }
 
     /// Creates the Vulkan instance/device state and the first set of swapchain-dependent resources.
-    fn new(window: &Window, width: u32, height: u32) -> Result<Self> {
-        if width == 0 || height == 0 {
-            return Err("initial Vulkan extent must be positive".into());
-        }
-        // Retain before creating GPU locals: constructor failures unwind those before this owner,
-        // and success transfers it into the context until after explicit surface destruction.
-        let window = window.clone();
-        match window.subsystem().current_video_driver() {
-            "offscreen" | "dummy" => return Err("Vulkan requires an SDL driver with native window handles".to_owned()),
-            _ => {}
-        }
+    fn new(window: NativeWindow, width: u32, height: u32) -> Result<Self> {
+        VulkanRenderer::check_initial_extent(width, height)?;
         // Context creation front-loads the permanent objects: instance/device/queues, the shared
         // command pool, and the initial swapchain-dependent resources.
         let entry = Entry::linked();
         let app_name = c"neocogi-ui-examples";
         let engine_name = c"neocogi-ui";
 
-        let display_handle = window.display_handle().map_err(|err| format!("failed to get display handle: {err:?}"))?;
-        let window_handle = window.window_handle().map_err(|err| format!("failed to get window handle: {err:?}"))?;
-        let raw_display_handle = display_handle.into();
-        let raw_window_handle = window_handle.into();
+        // The parameter owns the exact pair throughout bootstrap and is
+        // transferred to the observer after successful surface creation.
+        let (raw_display_handle, raw_window_handle) = window.handles();
 
         let app_info = vk::ApplicationInfo::default()
             .application_name(app_name)
@@ -865,6 +863,8 @@ impl VulkanContext {
 
         let surface_loader = Surface::new(&entry, bootstrap.instance());
         bootstrap.surface_loader = Some(surface_loader);
+        // SAFETY: this matched native pair outlives bootstrap on error and
+        // the surface observer destroys its surface before releasing it.
         let surface = unsafe { ash_window_handle::create_surface(&entry, bootstrap.instance(), raw_display_handle, raw_window_handle, None) }
             .map_err(|err| format!("create_surface failed: {err:?}"))?;
         bootstrap.surface = surface;
@@ -1095,7 +1095,7 @@ impl VulkanContext {
         }
     }
 
-    /// Creates the Vulkan swapchain that backs presentation to the SDL window.
+    /// Creates the Vulkan swapchain that backs presentation to the native window.
     fn create_swapchain(&mut self, surface_caps: vk::SurfaceCapabilitiesKHR, extent: vk::Extent2D) -> Result<()> {
         let composition = Self::opaque_window_composition(surface_caps.supported_composite_alpha)?;
 

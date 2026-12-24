@@ -206,3 +206,25 @@ those providers. SDL dummy/offscreen drivers cannot create WGPU windows. The
 optional Khronos validation layer can be enabled with
 `VK_INSTANCE_LAYERS=VK_LAYER_KHRONOS_validation`. Browser execution is checked
 separately by `cargo tools test-browser`.
+
+## Native display and window ownership
+
+[The SDL adapter](../../crates/platform/src/platform/window/sdl.rs) applies
+the compiled drawable request before window creation. It also supplies
+the existing `VulkanRenderer::new` and `WgpuRenderer::new` constructors.
+These accept a borrowed SDL window, retain a clone and capture the matched
+native pair. On macOS use an SDL_WINDOW_METAL window. The adapter owns
+one checked Metal view and releases it before dropping the window clone.
+The Vulkan constructor rejects zero dimensions before native lookup. Dummy and offscreen drivers cannot supply such a pair. The
+adapter obtains an X11 screen from the display and, on multiscreen
+connections, the root of the actual window. A visual ID of zero means unknown.
+
+[The native window owner](../../crates/platform/src/gpu/native_window.rs)
+requires a drawable with a native target projection on the same identity.
+It checks the platform tag, mandatory handles and integer widths before
+surface creation. These checks cannot establish pointer validity. Only a
+trusted adapter can guarantee a live matched pair, exclusive presentation
+and owner-thread access until release. On construction failure, provisional
+surfaces are destroyed before that owner. On success, WGPU keeps the
+owner past surface destruction. Vulkan retains it in the surface observer
+and combines the drawable's current pixel size with WSI capabilities.

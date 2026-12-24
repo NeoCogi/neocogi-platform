@@ -22,6 +22,8 @@ mod native;
 mod prepared;
 mod wheel;
 #[cfg(not(target_arch = "wasm32"))]
+mod window;
+#[cfg(not(target_arch = "wasm32"))]
 use native::NativeHost;
 #[cfg(target_arch = "wasm32")]
 mod browser;

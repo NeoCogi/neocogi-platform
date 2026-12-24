@@ -107,23 +107,7 @@ impl Gpu {
     /// Creates the chosen native window and backend in one fallible transaction.
     #[cfg(not(target_arch = "wasm32"))]
     pub(super) fn new(video: &sdl2::VideoSubsystem, title: &str, size: Size) -> Result<Self, String> {
-        #[cfg(feature = "glow")]
-        {
-            let attributes = video.gl_attr();
-            attributes.set_context_profile(sdl2::video::GLProfile::GLES);
-            attributes.set_context_version(3, 0);
-            attributes.set_depth_size(24);
-            attributes.set_share_with_current_context(false);
-        }
-        let mut builder = video.window(title, size.width as u32, size.height as u32);
-        builder.resizable().allow_highdpi();
-        #[cfg(feature = "glow")]
-        builder.opengl();
-        #[cfg(all(feature = "wgpu", target_os = "macos"))]
-        builder.metal_view();
-        #[cfg(all(not(feature = "glow"), feature = "vulkan"))]
-        builder.vulkan();
-        let window = builder.build().map_err(|e| e.to_string())?;
+        let window = super::window::sdl::create(video, title, size, super::binding::profile().drawable)?;
         let actual = pixel_size(&window);
         #[cfg(feature = "glow")]
         {
@@ -291,13 +275,5 @@ impl Drop for Gpu {
     }
 }
 
-/// SDL 2.26+ provides physical pixel dimensions independently of the selected native graphics API.
 #[cfg(not(target_arch = "wasm32"))]
-pub(super) fn pixel_size(window: &Window) -> Size {
-    let (mut width, mut height) = (0, 0);
-    // SAFETY: This owned live window and both writable outputs remain valid for the synchronous SDL call.
-    unsafe {
-        sdl2::sys::SDL_GetWindowSizeInPixels(window.raw(), &mut width, &mut height);
-    }
-    Size { width, height }
-}
+pub(super) use super::window::sdl::pixel_size;
