@@ -86,3 +86,48 @@ pub fn path(t: &ProgramTables, mut id: ExprId) -> Option<Path> {
         id = previous;
     }
 }
+
+/// A single validated address computation. Both writers evaluate the returned
+/// steps from the root outward before any conditional read or store.
+pub enum Step {
+    /// Statically selected field or single vector lane.
+    Member {
+        /// Relative member or lane index.
+        index: u32,
+        /// Result after this projection.
+        ty: TypeId,
+    },
+    /// Indexed projection requiring the portable bounds rule.
+    Index {
+        /// Original integer expression, evaluated exactly once.
+        value: ExprId,
+        /// Authoritative number of elements.
+        count: u32,
+        /// Selected element type.
+        ty: TypeId,
+    },
+}
+
+/// Decompose a checked path without executing any of its expressions.
+/// Failure to classify is distinct from failure to reserve step storage.
+pub fn steps(view: super::ast::ProgramView<'_>, mut id: ExprId) -> Result<Option<(Root, Vec<Step>)>, neocogi_com_sdk::NcStatus> {
+    use ProgramExprKind::*;
+    let t = view.tables();
+    let Some(path) = path(t, id) else { return Ok(None) };
+    let mut steps = Vec::new();
+    loop {
+        let e = t.expression(id);
+        let ty = e.type_id;
+        let (base, step) = match e.kind {
+            Field { base, member } => (base, Step::Member { index: member.index, ty }),
+            Swizzle { base, lanes, .. } => (base, Step::Member { index: u32::from(lanes[0]), ty }),
+            Index { base, index, count } => (base, Step::Index { value: index, count, ty }),
+            _ => break,
+        };
+        steps.try_reserve(1).map_err(|_| neocogi_com_sdk::NC_E_OUT_OF_MEMORY)?;
+        steps.push(step);
+        id = base;
+    }
+    steps.reverse();
+    Ok(Some((path.root, steps)))
+}

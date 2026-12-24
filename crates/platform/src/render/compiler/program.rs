@@ -63,3 +63,60 @@ impl IShaderProgramV1 for Program {
         functions:ProgramFunction,locals:ProgramLocal,statements:ProgramStatement,
         expressions:ProgramExpression,operands:ExprId,strings:u8);
 }
+
+/// A remote writer can receive snapshots consumed through projections even
+/// though the optimizer normally captures a store's complete right side.
+#[cfg(all(test, feature = "vulkan"))]
+#[test]
+fn dynamic_aggregate_capture_keeps_its_original_address_type() {
+    use super::{compact, ir::Module, rewrite, syntax};
+    use crate::gpu::backends::spv;
+    use std::{
+        io::Write,
+        process::{Command, Stdio},
+    };
+
+    for (initializer, use_site) in [
+        ("(mat2 (vec2 0.0) (vec2 1.0))", "(index x i)"),
+        ("((array f32 2) 0.0 1.0)", "(vec2 (index x i))"),
+        ("(Pair (mat2 (vec2 0.0) (vec2 1.0)))", "(index (. x m) i)"),
+    ] {
+        let source = format!(
+            "(module (struct Pair (m mat2))
+            (vertex vs ((i u32 (builtin vertex_index))) (returns vec4 (builtin position))
+                (let x {initializer}) (return (vec4 {use_site} 0.0 1.0))))"
+        );
+        let root = syntax::parse(&source).unwrap();
+        let checked = Module::validate(&root).map_err(|e| e.render(&source)).unwrap();
+        let rows = rewrite::run(&checked.rows).unwrap();
+        let mut selected = compact::freeze(&rows, 0, GpuShaderStage::Vertex, "vs").unwrap();
+        let statement = &mut selected.rows.statements[0];
+        let ProgramStatement::Let { local, initializer } = *statement else {
+            panic!("expected a local")
+        };
+        *statement = ProgramStatement::Capture {
+            local,
+            value: Option::<ExprId>::from(initializer).unwrap(),
+        };
+        let words = spv::emit(selected.view().unwrap(), 65536).unwrap();
+        let mut code = &words[5..];
+        while let Some(&instruction) = code.first() {
+            assert_ne!(instruction & 0xffff, spirv::Op::VectorExtractDynamic as u32);
+            code = &code[(instruction >> 16) as usize..];
+        }
+        if std::env::var_os("NEOCOGI_SHADER_VALIDATORS").is_some() {
+            let mut validator = Command::new("spirv-val")
+                .args(["--target-env", "vulkan1.0", "-"])
+                .stdin(Stdio::piped())
+                .spawn()
+                .unwrap();
+            validator
+                .stdin
+                .take()
+                .unwrap()
+                .write_all(&words.iter().flat_map(|word| word.to_le_bytes()).collect::<Vec<_>>())
+                .unwrap();
+            assert!(validator.wait().unwrap().success());
+        }
+    }
+}

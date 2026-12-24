@@ -1,0 +1,108 @@
+//! Borrow a checked program for one CPU emission. Only semantic type keys
+//! and nominal member ranges are cached. Bodies remain in the input arena.
+use crate::render::{compiler::CompileError, semantics::*};
+use neocogi_platform_contracts::render::shader::{
+    ast::{ProgramTables, ProgramView},
+    ir::*,
+    IoLocation, IoShape, ShaderScalar,
+};
+
+/// Entry parameter, result or IO structure member during native lowering.
+#[derive(Clone)]
+pub(super) struct Field {
+    /// Semantic type of the whole value.
+    pub ty: Ty,
+    /// Builtin or normalized location on a bound leaf.
+    pub binding: Option<Binding>,
+}
+
+/// Index support shared by text and binary emission.
+pub(super) struct Context<'a> {
+    /// Validated source, owned by the caller until emission completes.
+    pub view: ProgramView<'a>,
+    /// Direct immutable access to the same validated rows.
+    pub rows: &'a ProgramTables,
+    /// One native cache key per type. Ordering never depends on the row ID.
+    keys: Vec<Ty>,
+    /// Original structure ordinal to retained declaration.
+    structures: [Option<TypeId>; 256],
+}
+impl<'a> Context<'a> {
+    /// Retain no module, frontend or mutable compile session.
+    pub fn new(view: ProgramView<'a>) -> Result<Self, CompileError> {
+        let rows = view.tables();
+        let mut keys = Vec::new();
+        keys.try_reserve_exact(rows.types.len()).map_err(|_| CompileError::Allocation)?;
+        let mut structures = [None; 256];
+        for (i, ty) in rows.types.iter().enumerate() {
+            let id = TypeId { index: i as u32 };
+            if let ProgramType::Struct { symbol_ordinal, .. } = ty.kind {
+                structures[symbol_ordinal as usize] = Some(id);
+            }
+            keys.push(semantic(rows, id));
+        }
+        Ok(Self { view, rows, keys, structures })
+    }
+    /// Native type key for a checked declaration or expression.
+    pub fn ty(&self, id: TypeId) -> &Ty {
+        &self.keys[id.index as usize]
+    }
+    /// Native result type of a single expression occurrence.
+    pub fn result(&self, id: ExprId) -> &Ty {
+        self.ty(self.rows.expression(id).type_id)
+    }
+    /// Exact declaration identified by a nominal symbol.
+    fn structure(&self, ordinal: usize) -> ProgramTypeInfo {
+        let id = self.structures[ordinal].expect("checked nominal type");
+        self.rows.types[id.index as usize]
+    }
+    /// Direct members in declaration order. A member index is always
+    /// relative to this slice, even after pruning unrelated structures.
+    pub fn members(&self, ordinal: usize) -> &'a [ProgramField] {
+        let ProgramType::Struct { fields, .. } = self.structure(ordinal).kind else {
+            unreachable!()
+        };
+        self.rows.members(fields)
+    }
+    /// Convert the selected entry's bound fields only. Other declarations
+    /// are consumed directly from the typed arrays.
+    pub fn field(&self, id: TypeId, binding: Option<ProgramBinding>) -> Field {
+        let ty = self.ty(id).clone();
+        let binding = binding.map(|b| match b {
+            ProgramBinding::Builtin(io) => Binding::Builtin(BuiltinIo::from_tag(io)),
+            ProgramBinding::Location { location, qualifier } => {
+                let kind = match ty.scalar() {
+                    Some(Scalar::Uint) => ShaderScalar::Uint32,
+                    Some(Scalar::Float) => ShaderScalar::Float32,
+                    _ => unreachable!("validated location type"),
+                };
+                Binding::Location(IoLocation {
+                    location,
+                    qualifier,
+                    shape: IoShape { kind, components: ty.lanes() },
+                })
+            }
+        });
+        Field { ty, binding }
+    }
+    /// Entry inputs are exactly the parameter prefix.
+    pub fn params(&self, f: ProgramFunction) -> impl Iterator<Item = Field> + '_ {
+        self.rows.declarations(f.locals)[..f.parameter_count as usize]
+            .iter()
+            .map(|p| self.field(p.type_id, p.binding.into()))
+    }
+
+    /// Compute the stride only for an array's non-array element. Every
+    /// eligible element has a fixed natural alignment and rounded size.
+    #[cfg(feature = "vulkan")]
+    pub fn stride(&self, element: &Ty) -> u32 {
+        match *element {
+            Ty::Scalar(_) => 4,
+            Ty::Vector(_, 2) => 8,
+            Ty::Vector(..) => 16,
+            Ty::Matrix(c, r) => u32::from(c) * if r == 2 { 8 } else { 16 },
+            Ty::Struct(i) => self.structure(i).byte_len,
+            _ => unreachable!("checked array element"),
+        }
+    }
+}

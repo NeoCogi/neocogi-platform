@@ -5,3 +5,5 @@
 pub use neocogi_platform_contracts::render::*;
 /// Built-in S-expression COM compiler with an optional Python-like frontend and renderer-selected writers.
 pub mod compiler;
+
+pub(crate) mod semantics;

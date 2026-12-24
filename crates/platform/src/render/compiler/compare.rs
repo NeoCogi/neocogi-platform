@@ -1,7 +1,7 @@
 //! Temporary differential checks for the two lowering paths. Storage order
 //! is incidental. Compare corresponding nodes from their block roots so that
 //! a changed local, operation, evaluation site or short-circuit arm fails.
-use super::arena::semantic;
+use crate::render::semantics::semantic;
 use neocogi_platform_contracts::render::shader::{
     ast::{ProgramTables, ProgramView},
     ir::*,
@@ -135,5 +135,16 @@ fn expression(a: &ProgramTables, b: &ProgramTables, x: ExprId, y: ExprId) {
             args(p, q);
         }
         (x, y) => assert_eq!(x, y),
+    }
+}
+
+/// The candidate must make the same quota decision and produce identical
+/// native bytes. The original result is retained until a target cuts over.
+#[cfg(feature = "vulkan")]
+pub(super) fn emission<T: PartialEq + std::fmt::Debug>(previous: &Result<T, super::CompileError>, candidate: Result<T, super::CompileError>) {
+    match (previous, &candidate) {
+        (Ok(a), Ok(b)) => assert_eq!(a, b),
+        (Err(a), Err(b)) => assert_eq!(std::mem::discriminant(a), std::mem::discriminant(b)),
+        _ => panic!("writer admission mismatch"),
     }
 }

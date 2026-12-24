@@ -736,5 +736,15 @@ bindings and runtime operands independently of row placement. Both
 selection paths visit callees first and preserve sibling declaration order. Selected IDs are dense, while original symbol ordinals remain
 available for naming and SPIR-V reservations. The compiler compares portable
 locations, qualifiers, resources and byte lengths from the admitted arena
-against existing reflection. The native writers still emit from the previous
+against existing reflection. Production still emits from the previous
 representation at this stage. Normal builds incur no dual compilation.
+
+Vulkan tests also lower the checked program directly in the backend and
+compare SPIR-V words or the emission error category at the same byte limit.
+Dense function rows index the retained bodies. Result ID reservations use
+the original function count and symbol ordinals, including gaps left by
+pruning. The writer borrows each expression occurrence by ID. It evaluates
+projection indices in root-to-leaf order and retains the evaluated values
+when binding an immutable uniform alias. Whole snapshots stay in SSA. A
+dynamic subscript into a captured matrix or array requires addressable
+storage for the original aggregate. This CPU path requires no device.

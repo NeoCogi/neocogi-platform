@@ -149,13 +149,13 @@ impl Compiler {
         // During migration, gate every fixture on admission of the same
         // selected declarations the existing writers are about to consume.
         #[cfg(any(test, feature = "test-support"))]
-        let selected = {
+        let (selected, _candidate) = {
             let previous = arena::freeze(&module, index)?;
             let current = compact::freeze(&rewritten, index, stage, entry)?;
             drop(rewritten);
             let view = current.view()?;
             compare::programs(previous.view()?, view);
-            reflection::Reflection::read(view)?
+            (reflection::Reflection::read(view)?, current)
         };
         let function = &module.functions[index];
         let inputs = module.io(&function.params, stage, true).map_err(|d| CompileError::Invalid(d.render(source)))?.0;
@@ -201,7 +201,12 @@ impl Compiler {
             #[cfg(any(feature = "glow", feature = "webgl"))]
             ShaderTarget::GlslEs300 => ShaderCode::GlslEs300(text::emit(&module, index, true, available)?),
             #[cfg(feature = "vulkan")]
-            ShaderTarget::SpirV => ShaderCode::SpirV(spv::emit(&module, index, available)?),
+            ShaderTarget::SpirV => {
+                let original = spv::emit(&module, index, available);
+                #[cfg(any(test, feature = "test-support"))]
+                compare::emission(&original, crate::gpu::backends::spv::emit(_candidate.view()?, available));
+                ShaderCode::SpirV(original?)
+            }
             _ => return Err(CompileError::Unavailable),
         };
         Ok(Shader {

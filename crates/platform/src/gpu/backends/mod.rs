@@ -16,3 +16,10 @@ pub mod webgl;
 /// Native WGPU execution, scoped validation and queue-completion retirement.
 #[cfg(all(feature = "wgpu", not(target_arch = "wasm32")))]
 pub mod wgpu;
+
+// Keep the new CPU-only reader under the comparison gate until cutover.
+#[cfg(all(feature = "vulkan", any(test, feature = "test-support")))]
+#[path = "vulkan/spv.rs"]
+pub(crate) mod spv;
+#[cfg(all(feature = "vulkan", any(test, feature = "test-support")))]
+pub(crate) mod writer;

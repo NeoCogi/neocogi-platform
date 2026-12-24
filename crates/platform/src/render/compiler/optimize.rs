@@ -4,7 +4,7 @@
 //! parameters may therefore borrow caller storage during an expanded call rather
 //! than copying a complete palette. Ordinary lets and returned snapshots keep
 //! their value semantics. Validation always precedes this pass.
-use super::{access, arena, check::Checked, ir::*};
+use super::{access, check::Checked, ir::*};
 use neocogi_platform_contracts::render::shader::{access as projection, ast::ProgramTables, ir::*};
 
 /// Limits additional IR work, independent of source size and helper-call fanout.
@@ -178,7 +178,7 @@ impl Rewrite<'_> {
         use ProgramExprKind as K;
         let source = self.source;
         let row = source.expression(id);
-        let ty = arena::semantic(source, row.type_id);
+        let ty = semantic(source, row.type_id);
         let mut prefix = Vec::new();
         let kind = match row.kind {
             K::Literal(v) => ExprKind::Literal(v.into()),
@@ -351,7 +351,7 @@ impl Rewrite<'_> {
             _ => unreachable!("validated mutable path"),
         };
         Expr {
-            ty: arena::semantic(self.source, row.type_id),
+            ty: semantic(self.source, row.type_id),
             kind,
             runtime_operand: row.runtime_operand.into(),
         }

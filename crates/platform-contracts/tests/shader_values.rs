@@ -854,7 +854,23 @@ fn member_indices_are_relative_and_layout_is_checked() {
     t.operands.clear();
     t.functions[0].operands.count = 0;
     t.functions[0].expressions.count = 4;
-    view(&t).unwrap();
+    let checked = view(&t).unwrap();
+    use neocogi_platform_contracts::render::shader::access::{Root, Step, steps};
+    let (root, path) = steps(checked, ExprId { index: 3 }).unwrap().unwrap();
+    assert_eq!(root, Root::Uniform(ResourceId { index: 0 }));
+    assert!(matches!(
+        path.as_slice(),
+        [
+            Step::Member { index: 1, ty: TypeId { index: 3 } },
+            Step::Index {
+                value: ExprId { index: 2 },
+                count: 2,
+                ty: TypeId { index: 1 }
+            },
+        ]
+    ));
+    assert!(steps(checked, ExprId { index: 2 }).unwrap().is_none());
+    assert!(steps(checked, ExprId { index: u32::MAX }).unwrap().is_none());
     rejects(&t, |t| {
         t.types[4].kind = Struct {
             fields: FieldSpan { first: 0, count: 2 },
