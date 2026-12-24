@@ -207,7 +207,7 @@ enum RenderViewState: u8 {
     Recording,
     /// First error retained until host expiry; cancellation and view handle Drop cannot erase it.
     Rejected,
-    /// Complete immutable payload sealed for host harvest.
+    /// Sealed command block ready for the host to take with `take_block`.
     Committed,
     /// Healthy recording explicitly cancelled; no contribution.
     Cancelled,
@@ -372,7 +372,7 @@ struct RenderGroupLimits {
     frame_draws: u32,
     /// Attempted vertex/index work, including instance multiplication and clipped/zero-instance scans.
     frame_indices: u64,
-    /// Live public view metadata owners, including expired shells.
+    /// Maximum live view handles, including those whose sessions have expired.
     live_views: u32,
     /// Maximum view stack depth, including root; at most 64.
     stack_depth: u32,
@@ -526,7 +526,7 @@ interface IRenderView {
     fn clear_depth(&mut self, depth: f32) -> ComResult<(), Status>;
     /// Seal a balanced complete payload exactly once; never submits or presents.
     fn finish(&mut self) -> ComResult<(), Status>;
-    /// Cancel healthy recording and release pending storage without refunding attempted work.
+    /// Cancel healthy recording and release pending storage. Attempted work still counts toward frame limits.
     /// Preserve rejection, commitment and expiry. View handle Drop does not imply cancellation.
     fn cancel(&mut self) -> ComResult<(), Status>;
 }
@@ -543,7 +543,7 @@ interface IRenderViewSession {
     fn state(&self) -> ComResult<RenderViewState, Status>;
     /// Move committed payload once; expire the view handle.
     fn take_block(&mut self) -> ComResult<ComBox<IRenderViewBlock>, Status>;
-    /// Revoke access and release all unmoved storage, including unfinished dropped-view work.
+    /// Invalidate the view handle and release any commands the session still owns.
     fn expire(&mut self) -> ComResult<(), Status>;
 }
 
@@ -551,7 +551,7 @@ interface IRenderViewSession {
 interface IRenderRecordingFrame {
     /// Authenticate the factory and create a host session for committed root geometry.
     fn begin_view(&mut self, root: RenderViewRoot, resources: &IRenderResources) -> ComResult<ComBox<IRenderViewSession>, Status>;
-    /// End CPU recording only after all sessions were harvested, expired or explicitly cancelled.
+    /// Finish only when all sessions are cancelled or expired. Taking a block expires its session.
     /// Unfinished and rejected sessions fail this call; it never submits.
     fn finish(&mut self) -> ComResult<(), Status>;
     /// Abandon unfinished sessions on error even when no GPU submission occurs.

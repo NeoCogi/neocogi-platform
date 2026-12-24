@@ -378,28 +378,32 @@ their restricted resource factory. Begin reserves the contribution's display-lis
 position immediately. Finish seals it; the runtime transfers the block at that
 original position before another view begins or paint returns. Explicit cancel
 of a healthy recording leaves an empty position. Unfinished or rejected work fails
-the paint invocation; retrying begin cannot erase that failure. Every return
-revokes escaped facades.
+the paint invocation. Retrying begin cannot erase that failure. The runtime
+invalidates any retained view handles before returning from paint.
 
-The host session owns pending CPU commands; the exclusive view handle holds only
-a weak link and its bounded shell charge. Dropping that view releases the shell
-without changing the session's outcome. A dropped unfinished view therefore stays
-`Recording`, with its payload charged, until the host harvests or expires it.
-UI harvesting runs after `IWidget::paint` returns and before the paint service
-returns its combined result, or before a later begin in the same invocation. It
-rejects unfinished work and expires the session, releasing its payload before
-returning the failure. A trusted host retaining a session outside UI traversal
-must expire/drop it, abort its recording frame or close its domain to release
-unfinished payload. The existing pending-byte limits remain in force throughout.
+The host session owns pending CPU commands. Each exclusive view handle holds a
+weak reference to its session and counts as one slot in `RenderGroupLimits.live_views`
+until the handle drops, even after the session expires. Dropping a handle frees
+that slot without cancelling the recording. An unfinished session stays
+`Recording` and its commands still count toward `pending_bytes`.
+
+The runtime checks the session before beginning another view or after
+`IWidget::paint` returns, whichever comes first. For a committed session it calls
+`take_block`, which transfers the commands and expires the session. The storage
+stays reserved while the block or its native copies retain it. For unfinished
+work, the runtime expires the session and releases its commands before reporting
+failure. Outside UI traversal, the host can release unfinished work by expiring
+or dropping the session, aborting the recording frame or closing the domain.
 
 Cancellation changes only `Recording` to `Cancelled` and immediately releases its
 payload. It is idempotent; a `Rejected` session retains its first command error,
 and a `Committed` session retains its sealed contribution. Rejection releases
 payload immediately. Neither cancel nor view handle Drop can turn rejection into
 success. Host expiry is terminal, and a committed block transfers exactly once.
-Frame finish rejects live unfinished/rejected sessions. Attempted-work charges
-are never refunded by cancellation, destruction or failed recording. These CPU
-rules are separate from native frame maintenance and GPU completion below.
+Frame finish rejects live unfinished or rejected sessions. Attempted work still
+counts toward frame limits after cancellation, destruction or failed recording.
+These CPU rules are separate from native frame maintenance and GPU completion
+below.
 
 The view's `info().root` is the actual visible local rectangle in widget-local
 coordinates. Its initial viewport is `(0,0,width,height)` relative to that root.

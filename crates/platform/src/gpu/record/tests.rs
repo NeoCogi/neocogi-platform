@@ -70,7 +70,7 @@ fn root() -> RenderViewRoot {
     }
 }
 
-/// A facade's lifetime cannot turn an unfinished host-owned recording into deliberate cancellation.
+/// Dropping a view handle leaves unfinished recording under host control.
 #[test]
 fn dropping_unfinished_view_preserves_recording_until_host_expiry() {
     let device = new_device(ComArc::new(
@@ -122,7 +122,7 @@ fn cancel_and_drop_preserve_rejection_and_its_first_status() {
 
 /// Healthy cancellation releases payload immediately and is the only view abandonment success.
 #[test]
-fn healthy_cancel_is_idempotent_and_finish_survives_facade_drop() {
+fn healthy_cancel_is_idempotent_and_finish_survives_view_handle_drop() {
     let device = new_device(ComArc::new(
         neocogi_platform::render::compiler::CompilerObject::new(neocogi_platform::render::shader::ShaderTarget::Wgsl).unwrap(),
     ));
@@ -354,7 +354,7 @@ fn draws_snapshot_versions_in_order_and_finished_owner_drop_preserves_the_block(
     drop(view);
     drop(vertices);
     drop(pipeline);
-    assert!(frame.finish().into_result().is_err()); // Sealed does not mean harvested.
+    assert!(frame.finish().into_result().is_err()); // The host still needs to take the sealed block.
     let owner = session.take_block().into_result().unwrap();
     assert!(session.take_block().into_result().is_err());
     frame.finish().into_result().unwrap();
@@ -371,9 +371,9 @@ fn draws_snapshot_versions_in_order_and_finished_owner_drop_preserves_the_block(
     assert_eq!(a.viewport.width, 100);
 }
 
-/// Native lowering retains capacity without retaining a block, public facade or domain.
+/// Native lowering retains capacity without retaining a block, view handle or domain.
 #[test]
-fn lowered_capacity_receipts_survive_blocks_and_refund_only_after_the_last_copy() {
+fn command_capacity_stays_reserved_until_the_last_native_copy_drops() {
     let device = new_device(ComArc::new(
         neocogi_platform::render::compiler::CompilerObject::new(neocogi_platform::render::shader::ShaderTarget::Wgsl).unwrap(),
     ));
@@ -422,9 +422,9 @@ fn weak_bindings_do_not_keep_resource_owners_alive() {
     frame.abort().into_result().unwrap();
 }
 
-/// Host expiry releases payload/capacity even while a caller retains the ComBox view handle.
+/// Session expiry releases command storage. Only dropping a handle frees its view slot.
 #[test]
-fn retained_expired_views_keep_only_bounded_shells_and_cannot_reactivate() {
+fn expired_view_handles_count_against_the_limit_until_dropped() {
     let device = new_device(ComArc::new(
         neocogi_platform::render::compiler::CompilerObject::new(neocogi_platform::render::shader::ShaderTarget::Wgsl).unwrap(),
     ));
@@ -451,19 +451,28 @@ fn retained_expired_views_keep_only_bounded_shells_and_cannot_reactivate() {
     }
     let mut frame = broker.begin_frame().into_result().unwrap();
     let mut session = frame.begin_view(root(), factory.as_com_ref()).into_result().unwrap();
+    let pending = device.recording_usage(factory.as_com_ref()).unwrap().0;
+    assert!(pending > 0);
     assert!(matches!(session.view(), ComResult::Err(NC_E_OUT_OF_RANGE)));
-    drop(session);
-    frame.finish().into_result().unwrap();
-    for mut stale in retained {
-        assert!(stale.reset().into_result().is_err());
-        stale.cancel().into_result().unwrap();
-    }
-    assert_eq!(device.recording_usage(factory.as_com_ref()).unwrap(), (0, 0));
-    let mut frame = broker.begin_frame().into_result().unwrap();
-    let mut session = frame.begin_view(root(), factory.as_com_ref()).into_result().unwrap();
+
+    // Cancelling an expired handle leaves both slots occupied. Dropping it frees just one.
+    let mut stale = retained.pop().unwrap();
+    assert_eq!(stale.reset(), ComResult::Err(RENDER_E_EXPIRED));
+    stale.cancel().into_result().unwrap();
+    assert_eq!(device.recording_usage(factory.as_com_ref()).unwrap(), (pending, 2));
+    drop(stale);
+    assert_eq!(device.recording_usage(factory.as_com_ref()).unwrap(), (pending, 1));
+
+    // The failed reservation did not consume this session's one opportunity to issue a handle.
     let mut view = session.view().into_result().unwrap();
+    assert_eq!(device.recording_usage(factory.as_com_ref()).unwrap(), (pending, 2));
     view.cancel().into_result().unwrap();
+    assert_eq!(device.recording_usage(factory.as_com_ref()).unwrap(), (0, 2));
     frame.finish().into_result().unwrap();
+    drop(view);
+    assert_eq!(device.recording_usage(factory.as_com_ref()).unwrap(), (0, 1));
+    drop(retained);
+    assert_eq!(device.recording_usage(factory.as_com_ref()).unwrap(), (0, 0));
 }
 
 /// Abandoned CPU traversals restore admission without needing a native render call.
@@ -495,7 +504,7 @@ fn frame_drop_aborts_pending_work_and_old_finished_drop_cannot_abort_a_new_frame
 
 /// Attempts span sessions, including cancelled/empty work and automatic regional depth setup.
 #[test]
-fn per_frame_work_is_not_refunded_by_cancel_or_sequential_view_creation() {
+fn attempted_work_counts_across_cancellations_and_sequential_views() {
     let device = new_device(ComArc::new(
         neocogi_platform::render::compiler::CompilerObject::new(neocogi_platform::render::shader::ShaderTarget::Wgsl).unwrap(),
     ));
@@ -567,7 +576,7 @@ fn scoped_clears_flatten_clips_and_reset_does_not_clear_attachment_depth() {
 
 /// Closed-domain commands retire even when committed, and private provenance survives clear-only data.
 #[test]
-fn domain_close_drains_sealed_pending_work_and_rejects_already_harvested_admission() {
+fn domain_close_releases_sealed_commands_and_rejects_blocks_already_taken_by_the_host() {
     let device = new_device(ComArc::new(
         neocogi_platform::render::compiler::CompilerObject::new(neocogi_platform::render::shader::ShaderTarget::Wgsl).unwrap(),
     ));

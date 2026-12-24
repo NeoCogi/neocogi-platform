@@ -36,7 +36,7 @@ impl<B: crate::gpu::native::NativeResources> Block<B> {
     }
 
     /// Retains original command capacity in native/in-flight representations without device authority.
-    /// The receipts share accounting only; they cannot submit, observe or reopen a domain.
+    /// The returned guards share only the reservations and cannot submit, observe or reopen a domain.
     pub fn retain_capacity(&self) -> Vec<CommandCharge> {
         std::iter::once(CommandCharge { _charge: self._base.clone() })
             .chain(self.commands.iter().map(Command::retain_capacity))
@@ -120,7 +120,7 @@ struct Frame<B: crate::gpu::native::NativeResources> {
     sessions: RefCell<Vec<Weak<SessionCore<B>>>>,
 }
 impl<B: crate::gpu::native::NativeResources> Frame<B> {
-    /// Reserves attempts before validation/scanning; cancel and reset never refund them.
+    /// Count attempts before validation and scanning. Cancel and reset preserve these counts.
     fn charge(&self, account: &Rc<Account>, elements: u64) -> Result<(), NcStatus> {
         if !self.alive.get() {
             return Err(RENDER_E_EXPIRED);
@@ -168,7 +168,7 @@ struct Broker<B: crate::gpu::native::NativeResources> {
     active: Rc<Cell<bool>>,
 }
 impl<B: crate::gpu::native::NativeResources> IRenderViewBroker for Broker<B> {
-    /// Starts fresh cumulative counters without resetting live-byte or retained-shell charges.
+    /// Reset frame work counters while preserving the group's live byte and view handle counts.
     fn begin_frame(&self) -> ComResult<ComBox<IRenderRecordingFrameAbi>, NcStatus> {
         ComResult::from_fn(|| {
             if self.device.inner.busy.get() || self.active.replace(true) {
@@ -231,7 +231,7 @@ impl<B: crate::gpu::native::NativeResources> IRenderRecordingFrame for FrameOwne
         })
     }
 
-    /// Only harvested/cancelled sessions may finish; already transferred blocks remain valid.
+    /// Require each remaining session to be cancelled or expired. Blocks already taken stay valid.
     fn finish(&mut self) -> ComResult<(), NcStatus> {
         ComResult::from_fn(|| {
             if !self.frame.alive.get() {
@@ -279,7 +279,7 @@ enum State<B: crate::gpu::native::NativeResources> {
     Expired,
 }
 
-/// Renderer-private revocation bridge; only host owners keep it alive.
+/// The host session owns this recording state. The view upgrades its weak reference for each call.
 pub(crate) struct SessionCore<B: crate::gpu::native::NativeResources> {
     /// Strong admission/lifetime authority exists while the trusted host session exists.
     domain: Rc<Domain<B>>,
@@ -328,17 +328,17 @@ struct SessionOwner<B: crate::gpu::native::NativeResources> {
     core: Rc<SessionCore<B>>,
 }
 impl<B: crate::gpu::native::NativeResources> IRenderViewSession for SessionOwner<B> {
-    /// Transfers an exclusive facade with a device-free shell receipt and weak payload link.
+    /// Issue one exclusive view handle with a weak reference to this session.
     fn view(&mut self) -> ComResult<ComBox<IRenderViewAbi>, NcStatus> {
         ComResult::from_fn(|| {
             self.core.check()?;
             if self.core.issued.get() || !matches!(*self.core.state.borrow(), State::Recording(_)) {
                 return Err(RENDER_E_STATE);
             }
-            let charge = self.core.domain.account.view()?;
+            let view_charge = self.core.domain.account.view()?;
             let view = ComBox::try_new(View {
-                core: Rc::downgrade(&self.core),
-                _shell: charge,
+                session: Rc::downgrade(&self.core),
+                _view_charge: view_charge,
             })?;
             // Only a successfully allocated view consumes the one issuance.
             self.core.issued.set(true);
@@ -374,7 +374,7 @@ impl<B: crate::gpu::native::NativeResources> IRenderViewSession for SessionOwner
             }
         })
     }
-    /// Legal on any state; releases unmoved payload/capacity outside the state guard.
+    /// Expire the session in any state. Drop any commands it still owns after releasing the state borrow.
     fn expire(&mut self) -> ComResult<(), NcStatus> {
         self.core.expire();
         ComResult::Ok(())
@@ -454,8 +454,8 @@ struct Recorder<B: crate::gpu::native::NativeResources> {
 }
 impl<B: crate::gpu::native::NativeResources> Recorder<B> {
     /// Allocates bounded state and inserts a regional depth-one clear only when explicitly requested.
-    /// The frame charges that initial clear before construction; this function owns its pending-byte
-    /// receipt. Color-only groups start with no commands and consume no phantom depth-clear work.
+    /// The frame counts the clear as attempted work before construction. The recorder reserves
+    /// its command storage here. Color-only groups start with no commands.
     fn new(root: RenderViewRoot, domain: &Rc<Domain<B>>) -> Result<Self, NcStatus> {
         let bytes = std::mem::size_of::<Self>()
             + domain.account.limits.stack_depth as usize * std::mem::size_of::<crate::gpu::scope::ViewState>()
@@ -687,18 +687,17 @@ impl<B: crate::gpu::native::NativeResources> Recorder<B> {
 }
 
 #[com_object(persist = false, interfaces(IRenderView), ownership = exclusive)]
-/// Client facade cannot keep a session, domain, native renderer or command buffer alive.
-/// Its destruction refunds only the shell; the host session owns and judges unfinished work.
+/// Exclusive view handle. Dropping it releases one view slot without cancelling the recording.
 struct View<B: crate::gpu::native::NativeResources> {
-    /// A weak reference ties this view to its original session without keeping the session alive.
-    core: Weak<SessionCore<B>>,
-    /// Small retained value charge survives expiry without retaining device authority.
-    _shell: ViewCharge,
+    /// The handle keeps neither the session nor its commands or renderer alive.
+    session: Weak<SessionCore<B>>,
+    /// Counts against the group's live view limit even after session expiry.
+    _view_charge: ViewCharge,
 }
 impl<B: crate::gpu::native::NativeResources> View<B> {
     /// Detaches work, validates and reinstalls only if host expiry did not supersede the call.
     fn mutate<T>(&mut self, call: impl FnOnce(&SessionCore<B>, &mut Recorder<B>) -> Result<T, NcStatus>) -> Result<T, NcStatus> {
-        let core = self.core.upgrade().ok_or(RENDER_E_EXPIRED)?;
+        let core = self.session.upgrade().ok_or(RENDER_E_EXPIRED)?;
         core.check()?;
         let previous = std::mem::replace(&mut *core.state.borrow_mut(), State::Mutating);
         let mut recorder = match previous {
@@ -748,7 +747,7 @@ impl<B: crate::gpu::native::NativeResources> IRenderView for View<B> {
     /// Information is meaningful only for this still-live invocation.
     fn info(&self) -> ComResult<RenderViewInfo, NcStatus> {
         ComResult::from_fn(|| {
-            let core = self.core.upgrade().ok_or(RENDER_E_EXPIRED)?;
+            let core = self.session.upgrade().ok_or(RENDER_E_EXPIRED)?;
             core.check()?;
             match &*core.state.try_borrow().map_err(|_| RENDER_E_BUSY)? {
                 State::Recording(recorder) => Ok(recorder.stack.info()),
@@ -1008,7 +1007,7 @@ impl<B: crate::gpu::native::NativeResources> IRenderView for View<B> {
     }
     /// Cancels healthy pending work; an earlier rejection or commit is preserved.
     fn cancel(&mut self) -> ComResult<(), NcStatus> {
-        if let Some(core) = self.core.upgrade() {
+        if let Some(core) = self.session.upgrade() {
             core.cancel();
         }
         ComResult::Ok(())

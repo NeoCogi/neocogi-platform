@@ -190,7 +190,7 @@ impl IRenderRecordingFrame for ObservedFrame {
         self.roots.borrow_mut().push(root);
         self.frame.begin_view(root, resources)
     }
-    /// A complete native frame still checks that every session was harvested or cancelled.
+    /// Delegate the check that every session has expired or been cancelled.
     fn finish(&mut self) -> ComResult<(), NcStatus> {
         self.frame.finish()
     }

@@ -13,7 +13,7 @@ pub(crate) struct Account {
     bytes: Cell<u64>,
     /// Copied command/state storage retained by recording or sealed blocks.
     pending: Cell<u64>,
-    /// Public view values, including retained expired shells.
+    /// Live view handles, including those whose sessions have expired.
     views: Cell<u32>,
 }
 
@@ -89,11 +89,11 @@ impl Account {
             .ok_or(NC_E_OUT_OF_RANGE)?;
         self.pending.set(next);
         Ok(PendingCharge {
-            _receipt: Rc::new(PendingAllocation { account: self.clone(), count }),
+            _allocation: Rc::new(PendingAllocation { account: self.clone(), count }),
         })
     }
 
-    /// Retained terminal views still consume metadata quota until their ComBox drops.
+    /// Reserve one slot in the group's live view limit until the handle drops.
     pub(crate) fn view(self: &Rc<Self>) -> Result<ViewCharge, NcStatus> {
         let next = self
             .views
@@ -110,7 +110,7 @@ impl Account {
         self.pending.get()
     }
 
-    /// Actual retained view values, independent of weak metadata observations.
+    /// Count handles independently of the state of their sessions.
     pub(crate) fn live_views(&self) -> u32 {
         self.views.get()
     }
@@ -127,13 +127,13 @@ impl Drop for ResourceCharge {
 
 /// Bytes retained by an immutable version, independent of public resource ownership.
 pub(crate) struct ByteCharge {
-    /// Contains counters only; holding this token cannot pin a device or UI tree.
+    /// The counters keep neither the device nor the UI tree alive.
     account: Rc<Account>,
     /// Exact logical version charge.
     count: u64,
 }
 impl ByteCharge {
-    /// Refund unused provider capacity without transferring ownership or allocating.
+    /// Release unused capacity without transferring ownership or allocating.
     pub(crate) fn shrink(&mut self, count: usize) -> Result<(), NcStatus> {
         let count = u64::try_from(count).map_err(|_| NC_E_OUT_OF_RANGE)?;
         if count > self.count {
@@ -145,7 +145,7 @@ impl ByteCharge {
     }
 }
 impl Drop for ByteCharge {
-    /// Refund only when the actual last version owner releases this token.
+    /// Release these bytes when the last owner drops the version.
     fn drop(&mut self) {
         self.account.bytes.set(self.account.bytes.get() - self.count);
     }
@@ -154,8 +154,8 @@ impl Drop for ByteCharge {
 /// Copied command/state capacity; contains no renderer/domain owner.
 #[derive(Clone)]
 pub(crate) struct PendingCharge {
-    /// CPU and native command representations share one refund at actual last release.
-    _receipt: Rc<PendingAllocation>,
+    /// CPU and native commands share the same reservation until the last copy drops.
+    _allocation: Rc<PendingAllocation>,
 }
 
 /// One accounting reservation, shared across lowering without charging twice.
@@ -166,16 +166,16 @@ struct PendingAllocation {
     count: u64,
 }
 impl Drop for PendingAllocation {
-    /// Refund only at actual payload release, including sealed/in-flight copies.
+    /// Release the reservation when the last CPU or native copy drops.
     fn drop(&mut self) {
         self.account.pending.set(self.account.pending.get() - self.count);
     }
 }
 
-/// Client-facing view shell lifetime, independently from its revocable payload.
+/// Reserves one slot in `live_views` for the lifetime of a view handle.
 pub(crate) struct ViewCharge(Rc<Account>);
 impl Drop for ViewCharge {
-    /// Expiration alone never resets the live-shell quota.
+    /// Dropping the handle frees its slot even if the host still owns the session.
     fn drop(&mut self) {
         self.0.views.set(self.0.views.get() - 1);
     }
