@@ -679,3 +679,33 @@ changes compatibility digests for existing interfaces there. Independent
 assembly preserves the deployed digests and keeps input and audio out of
 backend-only generation. Native address records require trusted owner-thread
 integration. Decoding a record confers no authority to use its addresses.
+
+### Reader admission
+
+`ProgramTables::read` checks the V1 header and advertised storage before any
+COM table call. A nonempty table requires one successful, exact-length copy.
+The caller owns the returned storage. Both locally built and imported rows
+must pass `ProgramView::new` before traversal. Neither the COM producer nor
+any conversion buffer is retained by the view.
+
+Wire bytes and decoded rows are each limited to 64 MiB. Conversion scratch
+is bounded separately by the largest table's ABI payload. These limits
+exclude allocator overhead, validation workspace and emitted code. V1 accepts
+at most 100,000 types, 256 original declarations, 64 fields per structure,
+eight selected resources and 128 entry bytes. The lowered local, expression
+and statement tables each admit up to 1,048,576 rows subject to the byte
+bounds. Operand slots cannot outnumber expressions. The lowered tree depth
+limit is 2,048 including the root statement. The source parser and optimizer
+retain their existing independent limits.
+
+Functions partition all four function-owned arrays in callee-first order.
+Types refer to earlier dependencies and structures preserve declaration order.
+Each parent claims a child exactly once during a backwards pass. Checking
+layout and operator signatures follows structural admission. An iterative
+lexical walk then checks scopes, writes, loop control, return paths and stage
+effects. A guarded store reads an immutable capture of its value. Dynamic
+subscripts read subsequent captures in order from the base to the leaf.
+An out-of-range constant still requires the value capture. Only the write
+may be skipped. A malformed snapshot returns `NC_E_INVALID_ARG`, exceeded limits
+return `NC_E_OUT_OF_RANGE` and failed reservations return `NC_E_OUT_OF_MEMORY`.
+Codec and transport errors propagate unchanged.

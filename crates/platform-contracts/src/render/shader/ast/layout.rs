@@ -1,0 +1,244 @@
+//! Derive natural layouts and std140 eligibility in one dependency-ordered pass.
+//! Referencing an already checked type is constant work even for a deeply
+//! shared structure. Never expand a composite recursively to check its size.
+use super::*;
+use crate::render::shader::{IoLocation, IoShape, ShaderScalar};
+use ProgramScalar as S;
+use ProgramType as T;
+use ProgramBuiltinIo as Io;
+
+/// Round a checked member size up to a nonzero, previously derived alignment.
+/// Values are at most 64 KiB and each structure has at most 64 members.
+fn round(value: u32, alignment: u32) -> u32 {
+    value.div_ceil(alignment) * alignment
+}
+
+/// For each declared type, track whether a block can use it directly or
+/// nested inside another uniform. A root block may have short final padding.
+#[derive(Clone, Copy, Default)]
+struct Uniform {
+    /// Eligible as a top-level uniform block.
+    root: bool,
+    /// Valid as a field or array element under both layout conventions.
+    nested: bool,
+}
+
+/// A previous type row has already had its own layout and dependencies checked.
+fn earlier(t: &ProgramTables, id: TypeId, limit: usize) -> Result<ProgramTypeInfo> {
+    require((id.index as usize) < limit)?;
+    let ty = t.types[id.index as usize];
+    require(!matches!(ty.kind, T::Void | T::Texture))?;
+    Ok(ty)
+}
+
+/// The portable component set is closed even though the generated scalar
+/// wrapper can represent unknown raw values in a directly borrowed arena.
+fn scalar(value: S) -> Result<()> {
+    require(matches!(value, S::Float | S::Sint | S::Uint | S::Bool))
+}
+
+/// Verify interned type identity, byte offsets, strides, ordered declarations,
+/// stage-local storage and all direct bindings before checking expressions.
+pub(super) fn validate(t: &ProgramTables, h: &ProgramHeader) -> Result<()> {
+    let mut eligible = filled(t.types.len(), Uniform::default())?;
+    let mut keys = Vec::new();
+    keys.try_reserve_exact(t.types.len()).map_err(|_| NC_E_OUT_OF_MEMORY)?;
+    let mut fields = 0usize;
+    let mut structures = 0u32;
+    let mut previous = None;
+    for (i, ty) in t.types.iter().enumerate() {
+        let (align, size, nested, key) = match ty.kind {
+            T::Scalar(s) => {
+                scalar(s)?;
+                (4, 4, s != S::Bool, (0, u32::from(s.raw()), 0))
+            }
+            T::Vector { scalar: s, lanes } => {
+                scalar(s)?;
+                require((2..=4).contains(&lanes))?;
+                (
+                    if lanes == 2 { 8 } else { 16 },
+                    u32::from(lanes) * 4,
+                    s != S::Bool,
+                    (1, u32::from(s.raw()), u32::from(lanes)),
+                )
+            }
+            T::Matrix { columns, rows, column_stride } => {
+                require((2..=4).contains(&columns) && (2..=4).contains(&rows))?;
+                let stride = if rows == 2 { 8 } else { 16 };
+                require(column_stride == stride)?;
+                (stride, stride * u32::from(columns), rows >= 3, (2, u32::from(columns), u32::from(rows)))
+            }
+            T::Array { element_type, count, stride } => {
+                let element = earlier(t, element_type, i)?;
+                require(!matches!(element.kind, T::Array { .. }) && (1..=4096).contains(&count))?;
+                require(stride == round(element.byte_len, element.alignment))?;
+                (
+                    element.alignment,
+                    stride * count,
+                    eligible[element_type.index as usize].nested && stride.is_multiple_of(16),
+                    (3, element_type.index, count),
+                )
+            }
+            T::Struct { fields: members, symbol_ordinal } => {
+                require(symbol_ordinal < DECLARATIONS && previous.is_none_or(|old| old < symbol_ordinal))?;
+                previous = Some(symbol_ordinal);
+                structures = symbol_ordinal + 1;
+                require(members.first as usize == fields && (1..=64).contains(&members.count))?;
+                let end = fields + members.count as usize;
+                let mut align = 1;
+                let mut offset = 0;
+                let mut uniform = true;
+                let mut bindings = Interface::default();
+                for field in t.fields.get(fields..end).ok_or(NC_E_INVALID_ARG)? {
+                    let child = earlier(t, field.type_id, i)?;
+                    let pos = round(offset, child.alignment);
+                    require(field.byte_offset == pos)?;
+                    if let Some(binding) = Option::<ProgramBinding>::from(field.binding) {
+                        bindings.add(child.kind, binding, None)?;
+                        uniform = false;
+                    }
+                    let block_align = if matches!(child.kind, T::Array { .. } | T::Struct { .. }) {
+                        child.alignment.max(16)
+                    } else {
+                        child.alignment
+                    };
+                    uniform &= eligible[field.type_id.index as usize].nested && pos == round(offset, block_align);
+                    align = align.max(child.alignment);
+                    offset = pos + child.byte_len;
+                }
+                fields = end;
+                let size = round(offset, align);
+                eligible[i].root = uniform;
+                (align, size, uniform && size.is_multiple_of(16), (4, symbol_ordinal, 0))
+            }
+            T::Void => (1, 0, false, (5, 0, 0)),
+            T::Texture => (1, 0, false, (6, 0, 0)),
+        };
+        bound(size <= 65536)?;
+        require(ty.alignment == align && ty.byte_len == size)?;
+        eligible[i].nested = nested;
+        keys.push(key);
+    }
+    require(fields == t.fields.len())?;
+    keys.sort_unstable();
+    require(!keys.windows(2).any(|pair| pair[0] == pair[1]))?;
+    let mut slots = 0u8;
+    let mut previous = None;
+    for r in &t.resources {
+        require(r.stage == h.stage && r.slot < 4 && r.symbol_ordinal < 16 && previous.is_none_or(|old| old < r.symbol_ordinal))?;
+        previous = Some(r.symbol_ordinal);
+        let ty = t.types.get(r.type_id.index as usize).ok_or(NC_E_INVALID_ARG)?;
+        require(ty.byte_len == r.byte_len && r.byte_len <= 16384)?;
+        let texture = ty.kind == T::Texture;
+        require(texture || eligible[r.type_id.index as usize].root)?;
+        let mask = 1 << (r.slot + if texture { 4 } else { 0 });
+        require(slots & mask == 0)?;
+        slots |= mask;
+    }
+    // Original ordinals include declarations removed by reachability.
+    let resources = previous.map_or(0, |last| last + 1);
+    require(h.original_function_count + structures + resources <= DECLARATIONS)?;
+    for local in &t.locals {
+        require(!matches!(t.kind(local.type_id), T::Void | T::Texture))?;
+    }
+    for (i, f) in t.functions.iter().enumerate() {
+        let entry = i == h.entry.index as usize;
+        require(t.kind(f.result_type) != T::Texture)?;
+        let mut input = Interface::default();
+        let mut previous = None;
+        for (index, local) in t.declarations(f.locals).iter().enumerate() {
+            require(local.symbol_ordinal < MAX_NODES && previous.is_none_or(|old| old < local.symbol_ordinal))?;
+            previous = Some(local.symbol_ordinal);
+            let parameter = index < f.parameter_count as usize;
+            require(!parameter || (!local.mutable && local.symbol_ordinal == index as u32))?;
+            if entry && parameter {
+                input.field(t, local.type_id, local.binding.into(), h.stage, true)?;
+            } else {
+                require(Option::<ProgramBinding>::from(local.binding).is_none())?;
+            }
+        }
+        if entry {
+            let mut output = Interface::default();
+            output.field(t, f.result_type, f.result_binding.into(), h.stage, false)?;
+            if h.stage == GpuShaderStage::Vertex {
+                require(output.builtins & (1 << Io::Position.raw()) != 0)?;
+            } else {
+                require(output.locations == 1 && output.color)?;
+            }
+        } else {
+            require(Option::<ProgramBinding>::from(f.result_binding).is_none())?;
+        }
+    }
+    Ok(())
+}
+
+/// Distinct locations and builtins for one structure or entry direction.
+#[derive(Default)]
+struct Interface {
+    /// One bit per user location below sixteen.
+    locations: u16,
+    /// One bit per admitted builtin.
+    builtins: u8,
+    /// Fragment color has exactly four floating point lanes at location zero.
+    color: bool,
+}
+impl Interface {
+    /// An unbound parameter or return value must be a flat, bound structure.
+    fn field(&mut self, t: &ProgramTables, id: TypeId, binding: Option<ProgramBinding>, stage: GpuShaderStage, input: bool) -> Result<()> {
+        let direction = Some((stage, input));
+        match (binding, t.kind(id)) {
+            (Some(binding), ty) => self.add(ty, binding, direction),
+            (None, T::Struct { fields, .. }) => {
+                for member in t.members(fields) {
+                    self.add(
+                        t.kind(member.type_id),
+                        Option::<ProgramBinding>::from(member.binding).ok_or(NC_E_INVALID_ARG)?,
+                        direction,
+                    )?;
+                }
+                Ok(())
+            }
+            _ => Err(NC_E_INVALID_ARG),
+        }
+    }
+
+    /// Validate direct binding shape even when the structure is only used locally.
+    fn add(&mut self, ty: T, binding: ProgramBinding, direction: Option<(GpuShaderStage, bool)>) -> Result<()> {
+        match binding {
+            ProgramBinding::Location { location, qualifier } => {
+                let (scalar, components) = match ty {
+                    T::Scalar(s) => (s, 1),
+                    T::Vector { scalar, lanes } => (scalar, lanes),
+                    _ => return Err(NC_E_INVALID_ARG),
+                };
+                let kind = match scalar {
+                    S::Float => ShaderScalar::Float32,
+                    S::Uint => ShaderScalar::Uint32,
+                    _ => return Err(NC_E_INVALID_ARG),
+                };
+                let io = IoLocation {
+                    location,
+                    shape: IoShape { kind, components },
+                    qualifier,
+                };
+                require(io.is_valid() && self.locations & (1 << location) == 0)?;
+                self.locations |= 1 << location;
+                self.color |= location == 0 && scalar == S::Float && components == 4;
+            }
+            ProgramBinding::Builtin(b) => {
+                let (expected, allowed) = match b {
+                    Io::Position => (
+                        T::Vector { scalar: S::Float, lanes: 4 },
+                        direction.is_none_or(|(stage, input)| input == (stage == GpuShaderStage::Fragment)),
+                    ),
+                    Io::VertexIndex | Io::InstanceIndex => (T::Scalar(S::Uint), direction.is_none_or(|pair| pair == (GpuShaderStage::Vertex, true))),
+                    Io::FrontFacing => (T::Scalar(S::Bool), direction.is_none_or(|pair| pair == (GpuShaderStage::Fragment, true))),
+                    _ => return Err(NC_E_INVALID_ARG),
+                };
+                require(expected == ty && allowed && self.builtins & (1 << b.raw()) == 0)?;
+                self.builtins |= 1 << b.raw();
+            }
+        }
+        Ok(())
+    }
+}

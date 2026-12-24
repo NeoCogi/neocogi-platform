@@ -144,6 +144,10 @@ impl ShaderCode {
     }
 }
 
+/// Portable analysis of typed shader projections and indices.
+pub mod access;
+/// Checked read-only access to selected typed shader programs.
+pub mod ast;
 /// Typed arena declarations and the synchronous writer boundary.
 pub mod ir;
 
