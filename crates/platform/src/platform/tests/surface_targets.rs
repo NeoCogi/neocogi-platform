@@ -9,7 +9,7 @@ struct Blocks {
     blocks: Vec<ComBox<IRenderViewBlockAbi>>,
 }
 impl IRenderStream for Blocks {
-    /// Lends a block for the stream borrow while retaining its exclusive owner.
+    /// Return a block borrowed from the stream's `ComBox`.
     fn view(&self, _: u64, index: u32) -> ComResult<neocogi_com_sdk::ComRef<'_, IRenderViewBlockAbi>, NcStatus> {
         self.blocks.get(index as usize).map(ComBox::as_com_ref).ok_or(NC_E_INVALID_ARG).into()
     }

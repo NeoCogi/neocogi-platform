@@ -120,15 +120,15 @@ interface IAnimation {
     fn create_pose(&self) -> ComResult<ComBox<IScenePose>, Status>;
 }
 
-/// Shared immutable scene. Indexed children are borrowed for the scene borrow.
+/// Shared immutable scene. References to indexed children are valid for the duration of the scene borrow.
 interface IScene {
     /// Read camera bounds and table sizes before allocating.
     fn info(&self) -> ComResult<SceneInfo, Status>;
-    /// Lend one immutable triangle-list instance.
+    /// Borrow one immutable triangle-list instance from the scene.
     fn mesh(&self, index: u32) -> ComResult<&IMesh, Status>;
-    /// Lend one immutable material.
+    /// Borrow one immutable material from the scene.
     fn material(&self, index: u32) -> ComResult<&IMaterial, Status>;
-    /// Lend one decoded image.
+    /// Borrow one decoded image from the scene.
     fn image(&self, index: u32) -> ComResult<&IImage, Status>;
     /// Retain the animation without retaining the geometry or textures.
     fn animation(&self) -> ComResult<ComArc<IAnimation>, Status>;
@@ -136,7 +136,7 @@ interface IScene {
 
 /// Per-load outcome. A rejected file has an owned diagnostic and no scene.
 interface ISceneLoad {
-    /// A successful load lends another shared owner of the immutable scene.
+    /// Clone the scene's `ComArc` on success. A rejected file returns `None`.
     fn scene(&self) -> ComResult<ComOption<ComArc<IScene>>, Status>;
     /// Return an independently owned UTF-8 reason of at most 16384 bytes, empty on success.
     fn diagnostic(&self) -> ComResult<ComArc<INcString>, Status>;

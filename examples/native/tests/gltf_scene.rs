@@ -439,8 +439,18 @@ fn invalid_node_transforms_are_owned_file_errors() {
         drop(failure);
         assert_eq!(reason.to_string().unwrap(), "invalid node transform");
         let scene: Option<ComArc<ISceneAbi>> = success.scene().into_result().unwrap().into();
-        assert!(scene.is_some());
+        let scene = scene.expect("the valid file must produce a scene");
         assert!(success.diagnostic().into_result().unwrap().to_string().unwrap().is_empty());
+
+        // Each call clones a shared owner. The mesh borrows from the surviving scene.
+        let another: Option<ComArc<ISceneAbi>> = success.scene().into_result().unwrap().into();
+        let another = another.expect("reading the scene twice must preserve the result");
+        assert!(scene.as_com_ref().same_object(another.as_com_ref()));
+        drop(success);
+        drop(another);
+        assert_eq!(scene.info().into_result().unwrap().meshes, 1);
+        let mesh = scene.mesh(0).into_result().unwrap();
+        assert_eq!(mesh.info().into_result().unwrap().indices, 3);
     }
 }
 

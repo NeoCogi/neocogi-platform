@@ -12,9 +12,9 @@ and consumers together, including any locally generated bindings.
 Generated methods return `ComResult`. Use `.into_result()?` to propagate a
 transport error from Rust. Shared owners use `ComArc`, exclusive owners use
 `ComBox`, and borrowed results expire with the receiver borrow. In particular,
-render streams lend sealed blocks and typed buffers lend the original driver
-resource. Uploads require exclusive access. Browser clipboard requests retain
-the shared completion only for asynchronous delivery.
+callers borrow sealed blocks from render streams and the original driver
+resource from typed buffers. Uploads require exclusive access. Browser clipboard
+requests retain the shared completion only for asynchronous delivery.
 
 Native dynamic examples link the COM host as an `rlib` and load plugins
 from the executable's `lib/` directory. Ship `nc_serialization` for NCB and

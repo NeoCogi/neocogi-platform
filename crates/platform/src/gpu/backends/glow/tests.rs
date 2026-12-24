@@ -996,7 +996,7 @@ fn late_native_owners_preserve_their_context_and_next_driver_reselects_its_own()
     assert!(pixels.as_chunks::<4>().0.iter().all(|pixel| *pixel == [0, 255, 0, 255]));
 }
 
-/// Two target variants must never pin their own source through sibling cache entries.
+/// Cache entries for two target variants must never keep their shared source alive.
 #[test]
 #[ignore = "requires native GL ES3; run with SDL_VIDEODRIVER=offscreen"]
 fn unsubmitted_target_variants_release_the_source_and_all_charges() {

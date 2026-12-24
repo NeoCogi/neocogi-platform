@@ -59,7 +59,7 @@ impl AudioCallback for Output {
         self.0.playback(output);
     }
 }
-/// Capture callback owns the bounded microphone queue and never lends native callback storage.
+/// The capture callback copies samples into the bounded queue before SDL reuses its input buffer.
 struct Input(Pcm);
 impl AudioCallback for Input {
     type Channel = f32;

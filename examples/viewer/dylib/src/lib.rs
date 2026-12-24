@@ -30,7 +30,7 @@ mod tests {
         // SAFETY: The output is one aligned writable descriptor pointer slot.
         assert_eq!(unsafe { nc_get_plugin_descriptor(&mut descriptor) }, neocogi_com::NC_OK);
         assert!(core::ptr::eq(descriptor, neocogi_viewer::plugin_descriptor()));
-        // SAFETY: Discovery lends an immutable static descriptor graph.
+        // SAFETY: Discovery returned a pointer to an immutable descriptor graph with static lifetime.
         assert_eq!(unsafe { neocogi_com::validate_plugin_descriptor(descriptor) }, neocogi_com::NC_OK);
     }
 }

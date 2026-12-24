@@ -800,7 +800,7 @@ fn imported_preparation_flushes_initialization_before_refunding_native_storage()
     }
 }
 
-/// Successful target variants own native objects; failed variants neither poison siblings nor pin sources.
+/// Successful variants own native objects. Failed variants leave siblings usable without retaining the source.
 #[test]
 #[ignore = "requires a native WGPU adapter"]
 fn native_slots_reuse_variants_reject_other_devices_and_release_without_submission() {

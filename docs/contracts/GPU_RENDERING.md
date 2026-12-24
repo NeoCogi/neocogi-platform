@@ -112,8 +112,8 @@ at capacity are valid; empty uploads are no-ops and do not need an idle slot.
 Static buffers and groups without write permission reject uploads, including empty
 ones. A nonempty upload succeeds only when an eligible slot has no recorded,
 prepared or submitted owners. Rust weak snapshot observers also exclude reuse
-because they could upgrade to readers; weak driver bindings alone do not pin
-slots. Busy returns immediately, leaves every published byte unchanged and keeps
+because they can upgrade to readers. Weak driver bindings alone allow slot
+reuse. Busy returns immediately, leaves every published byte unchanged and keeps
 recording/reads available. Host maintenance releases completed native owners before
 a retry. There is no persistent public transfer state to cancel or poll.
 
@@ -134,10 +134,10 @@ padding or ownership. Typed Rust `upload(first, values)` and `read(first, output
 interpret first in elements, with checked conversion to driver byte offsets.
 An application exporting COM can specialize the NCIDL
 `ITypedGpuBuffer<T>: IGpuBuffer` template using `upload_elements` and `read_elements`;
-COM layout alone does not prove shader packing. Its `underlying_buffer()` lends
-the original registered resource for the wrapper borrow. Inheritance preserves
-the wrapper's distinct identity. Rust binding uses `as_gpu_buffer()`. An upload
-through `as_gpu_buffer_mut()` requires earlier shared borrows to have ended.
+COM layout alone does not prove shader packing. The `underlying_buffer()` method
+returns the original registered resource borrowed from the wrapper. Inheritance
+preserves the wrapper's distinct identity. Rust binding uses `as_gpu_buffer()`.
+An upload through `as_gpu_buffer_mut()` requires earlier shared borrows to have ended.
 
 Create a bounded buffer once, retain its owner across frames and upload into it
 when the selected slots are available. This example defines a 16-byte vertex
@@ -410,8 +410,8 @@ coordinates. Its initial viewport is `(0,0,width,height)` relative to that root.
 The runtime derives both from committed content geometry and clipping; caller
 tokens or supplied painter rectangles cannot redefine them. Sealed blocks have
 exclusive owners through synchronous GFX submission. `IRenderStream::view`
-lends a block for the stream borrow. Preparation can keep authenticated native
-snapshots after that borrow ends.
+returns a block borrowed from the stream. Preparation can keep authenticated
+native snapshots after that borrow ends.
 
 GFX owns the UI shader, packed vertex layout and geometry expansion. It records
 UI triangles and ordinary immutable images through the same generic command

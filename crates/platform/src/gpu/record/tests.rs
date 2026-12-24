@@ -396,7 +396,7 @@ fn command_capacity_stays_reserved_until_the_last_native_copy_drops() {
     assert_eq!(device.recording_usage(factory.as_com_ref()).unwrap(), (0, 0));
 }
 
-/// Dropping a bound public owner before a consuming draw rejects without pinning it.
+/// A binding holds a weak reference. Dropping the owner before drawing makes the draw fail.
 #[test]
 fn weak_bindings_do_not_keep_resource_owners_alive() {
     let device = new_device(ComArc::new(

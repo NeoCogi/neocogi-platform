@@ -199,7 +199,7 @@ impl Device {
     }
 }
 impl RenderAccess<'_> {
-    /// Gives local Rust execution exclusive access without lending it through a COM object.
+    /// Borrow the render state mutably within this local Rust transaction. The borrow never crosses COM.
     fn state(&mut self) -> &mut RenderState {
         self.state.as_mut().expect("live render transaction")
     }

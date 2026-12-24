@@ -13,7 +13,7 @@ struct Stream {
     block: ComBox<IRenderViewBlockAbi>,
 }
 impl IRenderStream for Stream {
-    /// Lends the sealed block only for its valid contribution index.
+    /// Return a reference to the stream's only sealed block at index zero.
     fn view(&self, _: u64, index: u32) -> ComResult<neocogi_com_sdk::ComRef<'_, IRenderViewBlockAbi>, NcStatus> {
         if index == 0 {
             ComResult::Ok(self.block.as_com_ref())

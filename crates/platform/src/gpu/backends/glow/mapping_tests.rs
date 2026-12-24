@@ -70,7 +70,7 @@ fn uploaded_resource_slots_keep_native_names_across_uploads() {
         });
         let slots = if usage == GpuBufferUsage::Dynamic { 1 } else { 3 };
         let mut expected = Vec::new();
-        let mut pinned = Vec::new();
+        let mut retained_versions = Vec::new();
         for fill in 1..=8u8 {
             crate::gpu::testing::write_buffer(buffer.as_com_mut(), 0, &[fill; 260]).unwrap();
             crate::gpu::testing::write_pixels(image.as_com_mut(), Rect { x: 0, y: 0, width: 2, height: 2 }, &[fill; 16]).unwrap();
@@ -85,7 +85,7 @@ fn uploaded_resource_slots_keep_native_names_across_uploads() {
                 assert!(!expected.contains(&identity));
                 expected.push(identity);
                 // Force every reserved streamed slot to be realized before releasing captures.
-                pinned.push((source.clone(), pixels.clone()));
+                retained_versions.push((source.clone(), pixels.clone()));
             } else {
                 assert!(expected.contains(&identity), "completed uploads must reuse the existing native slots");
             }
@@ -118,8 +118,8 @@ fn uploaded_resource_slots_keep_native_names_across_uploads() {
             // SAFETY: The current context completes issued uploads before the completion poll.
             unsafe { gl.finish() };
             executor.collect().unwrap();
-            if pinned.len() == slots {
-                pinned.clear();
+            if retained_versions.len() == slots {
+                retained_versions.clear();
             }
             crate::gpu::testing::write_buffer(buffer.as_com_mut(), 0, &[fill; 4]).unwrap();
             crate::gpu::testing::write_buffer(image.as_com_mut(), 0, &[fill; 4]).unwrap();

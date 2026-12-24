@@ -1209,7 +1209,7 @@ pub(in crate::gpu::backends::vulkan) fn readback(core: &Rc<Core>, native: &super
     target.read(&target.pixels)
 }
 
-/// Native siblings reuse their own target signatures without pinning the source or a driver cache.
+/// Native variants reuse their own target signatures without retaining the source or a driver cache.
 #[test]
 #[ignore = "requires a native Vulkan device"]
 fn unsubmitted_variants_reuse_native_objects_and_reject_other_cores() {
@@ -1496,7 +1496,7 @@ fn uploaded_buffers_and_textures_reuse_their_own_native_allocations() {
     assert_eq!(gpu.live_bytes(resources.as_com_ref()).unwrap(), 0);
 }
 
-/// A failed rewrite pins the published slot, not just its raw inner allocation.
+/// A failed rewrite keeps the entire published slot alive, including its native allocation.
 /// Another same-core executor must not overwrite staging until final idle retirement.
 #[test]
 #[ignore = "requires a native Vulkan graphics adapter"]

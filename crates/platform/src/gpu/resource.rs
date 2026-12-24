@@ -122,8 +122,8 @@ pub(crate) type Registry<T> = HashMap<usize, Weak<T>>;
 pub(crate) struct Binding<T>(Weak<T>);
 
 impl<T> Binding<T> {
-    /// Pin the registered state only for this inspection. An expired binding fails
-    /// even if a new object has since occupied the same COM address.
+    /// Upgrade the weak reference for the duration of this inspection. An expired
+    /// binding fails even if a new object has since occupied the same COM address.
     pub(crate) fn with<R>(&self, inspect: impl FnOnce(&T) -> Result<R, NcStatus>) -> Result<R, NcStatus> {
         let state = self.0.upgrade().ok_or(NC_E_DROPPED)?;
         inspect(&state)

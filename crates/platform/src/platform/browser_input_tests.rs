@@ -552,7 +552,7 @@ async fn browser_texture_refresh(
         .unwrap();
         let slots = if usage == GpuBufferUsage::Dynamic { 1 } else { 3 };
         let mut names = Vec::new();
-        let mut pinned = Vec::new();
+        let mut retained_versions = Vec::new();
         for fill in 1..=8u8 {
             // Unequal rows and partial alpha detect accidental flip/premultiplication as well as bad strides.
             let bytes = [fill, 47, 83, 128, 11, 31, fill, 255, 17, fill, 71, 255, 99, 51, 23, 128];
@@ -620,7 +620,7 @@ async fn browser_texture_refresh(
                 if names.len() < slots {
                     assert!(!names.contains(&texture));
                     names.push(texture);
-                    pinned.push(version.clone());
+                    retained_versions.push(version.clone());
                 } else {
                     assert!(names.contains(&texture), "refresh must retain its native texture name");
                 }
@@ -642,8 +642,8 @@ async fn browser_texture_refresh(
             // SAFETY: finish this context's uploads, then retire their in-flight owners before slot reuse.
             unsafe { gl.finish() };
             renderer.maintain().unwrap();
-            if pinned.len() == slots {
-                pinned.clear();
+            if retained_versions.len() == slots {
+                retained_versions.clear();
             }
         }
     }

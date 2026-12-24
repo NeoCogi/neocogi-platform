@@ -172,8 +172,8 @@ impl<T: GpuElement> TypedGpuBuffer<T> {
     pub fn as_gpu_buffer(&self) -> ComRef<'_, IGpuBufferAbi> {
         self.inner.as_com_ref()
     }
-    /// Lends exclusive access for forwarding raw byte transfers through a typed
-    /// implementation. All earlier views must end before the upload can begin.
+    /// Borrow the underlying buffer mutably to forward raw byte transfers.
+    /// All earlier borrows must end before an upload can begin.
     pub fn as_gpu_buffer_mut(&mut self) -> neocogi_com_sdk::ComMut<'_, IGpuBufferAbi> {
         self.inner.as_com_mut()
     }
@@ -199,7 +199,7 @@ impl<T: GpuElement> TypedGpuBuffer<T> {
     pub fn upload(&mut self, first: u64, values: &[T]) -> Result<(), NcStatus> {
         let (offset, len) = element_range::<T>(first, values.len(), self.count)?;
         // SAFETY: GpuElement proves initialized bytes and the checked multiplication
-        // covers the complete input slice. Only a shared call-scoped view is lent.
+        // covers the complete input slice. The upload borrows these bytes only for this call.
         let bytes = unsafe { slice::from_raw_parts(values.as_ptr().cast::<u8>(), len) };
         self.inner.upload(NcCopyFromBufferOffset::new(offset, bytes)).into_result()
     }
