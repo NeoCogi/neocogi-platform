@@ -693,9 +693,10 @@ completed writer rejection yields a compilation report with the original
 status and a bounded diagnostic. Failure to read a diagnostic preserves
 the primary rejection. A successful response requires the expected
 encoding, exactly the required number of binding records, and a code
-length within the previously assigned budget. The compiler copies the
-admitted export and checks its identity again before releasing the
-writer report. The public exports retain no writer or program reference.
+length within the previously assigned budget. The compiler checks the code length during
+copy and rechecks status and target before releasing the writer report.
+A mismatched target or row count fails the COM call. Inconsistent binding
+keys in a complete transfer fail semantic validation in the report. The public exports retain no writer or program reference.
 
 The [backend](../../crates/platform-contracts/schemas/neocogi/backend) imports
 the renderer and shader types. The [assembly](../../crates/platform-contracts/schemas/neocogi/assembly)
@@ -800,3 +801,35 @@ outliner factors repeated instruction sequences during final fat LTO.
 The package override retains the workspace deployment flags and does
 not change the dynamic loader requirements. Recheck both Vulkan builds
 against the 524,288-byte ceiling after toolchain changes.
+
+### Arena allocation sample
+
+Run the opt-in native observer outside the sandbox with the test process
+restricted to its two probes.
+
+```sh
+cargo test --locked -p neocogi-platform --features test-support,shader-python \
+  --lib render::compiler::measurement:: -- --ignored --nocapture --test-threads=1
+```
+
+The x86-64 Linux debug test on 24 December 2026 used a fragment entry
+with 512 successive calls to a small helper. The observer counts live
+requested heap layouts on one thread. Peaks include simultaneous input
+and output generations. They exclude input text, allocator internals,
+stack, startup, reflection and backend emission. These are sample costs,
+not limits or a comparison to another allocator.
+
+| Phase | Live bytes at end | Peak bytes |
+|---|---:|---:|
+| Parse and check | 101,264 | 369,936 |
+| Rewrite | 101,264 | 218,984 |
+| Freeze | 81,032 | 182,352 |
+| Direct validation | 81,032 | 110,886 |
+| COM import | 161,902 | 221,532 |
+| Imported validation with owner retained | 161,902 | 191,756 |
+
+The wire and decoded tables each totalled 80,558 bytes. The largest
+conversion buffer was 61,680 bytes. Releasing both generations returned
+the live count to zero. A second probe rejects one typed reservation in
+each of construction and import, checks the allocation errors and verifies
+that a fresh import can still read the original owner.

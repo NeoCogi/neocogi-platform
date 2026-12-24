@@ -5,6 +5,8 @@ mod arena;
 mod arithmetic;
 mod check;
 mod ir;
+#[cfg(all(test, feature = "test-support", not(target_arch = "wasm32")))]
+mod measurement;
 mod objects;
 mod optimize;
 mod program;
