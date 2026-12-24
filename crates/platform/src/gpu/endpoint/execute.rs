@@ -111,8 +111,7 @@ impl Gpu {
     /// The owner must supply matching live handles or dedicated GLES
     /// dispatch and keep them valid through its last release on this thread.
     #[cfg(not(target_arch = "wasm32"))]
-    pub(crate) unsafe fn open(drawable: ComArc<IDrawableAbi>, request: DrawableRequest) -> Result<Self, String> {
-        let actual = drawable.pixel_size().into_result().map_err(|s| s.to_string())?;
+    pub(crate) unsafe fn open(drawable: ComArc<IDrawableAbi>, request: DrawableRequest, actual: Size) -> Result<Self, String> {
         if actual.width <= 0 || actual.height <= 0 {
             return Err("initial drawable extent must be positive".into());
         }
@@ -159,7 +158,7 @@ impl Gpu {
     }
     /// Creates the browser renderer using the same common graphics execution path.
     #[cfg(target_arch = "wasm32")]
-    pub(crate) fn from_canvas(window: Window) -> Result<Self, String> {
+    pub(crate) fn from_canvas(window: Window, drawable: Option<ComArc<IDrawableAbi>>) -> Result<Self, String> {
         use wasm_bindgen::JsCast;
         let webgl = window
             .get_context("webgl2")
@@ -167,7 +166,7 @@ impl Gpu {
             .ok_or("WebGL 2 is unavailable")?
             .dyn_into::<web_sys::WebGl2RenderingContext>()
             .map_err(|_| "canvas context is not WebGL 2")?;
-        let core = Core::from_canvas(window.clone(), webgl)?;
+        let core = Core::from_drawable(window.clone(), webgl, drawable)?;
         let actual = core.drawable_size()?;
         let renderer = Renderer::new(core, actual.width as u32, actual.height as u32)?;
         Ok(Self { renderer, window })

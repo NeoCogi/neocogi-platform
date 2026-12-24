@@ -33,6 +33,10 @@ pub struct Core {
     state: RefCell<State>,
     /// Comparison metadata has no reverse edge to this core or any rendering capability.
     identity: DriverIdentity,
+    /// COM attachments pin the exact drawable until the final GL allocation
+    /// drops, even after loss. Standalone WebGL callers own the DOM pair.
+    #[cfg(target_arch = "wasm32")]
+    _drawable: Option<neocogi_com_sdk::ComArc<crate::render::backend::abi::IDrawableAbi>>,
 }
 
 /// Physical context availability has a terminal transition; restoration needs a new core/identity.
@@ -215,6 +219,16 @@ impl Core {
     /// Constructs dispatch and observes terminal loss on the exact canvas owned by the context.
     #[cfg(target_arch = "wasm32")]
     pub fn from_canvas(canvas: HtmlCanvasElement, context: WebGl2RenderingContext) -> Result<Rc<Self>, String> {
+        Self::from_drawable(canvas, context, None)
+    }
+
+    /// Keep the authenticated COM owner alongside the browser binding.
+    #[cfg(target_arch = "wasm32")]
+    pub(crate) fn from_drawable(
+        canvas: HtmlCanvasElement,
+        context: WebGl2RenderingContext,
+        drawable: Option<neocogi_com_sdk::ComArc<crate::render::backend::abi::IDrawableAbi>>,
+    ) -> Result<Rc<Self>, String> {
         if !context.canvas().is_some_and(|owner| js_sys::Object::is(owner.as_ref(), canvas.as_ref())) {
             return Err("WebGL context does not belong to the selected canvas".into());
         }
@@ -225,6 +239,7 @@ impl Core {
         let core = Rc::new(Self {
             gl: Rc::new(glow::Context::from_webgl2_context(context.clone())),
             state: RefCell::new(State::Live(Physical { context, loss })),
+            _drawable: drawable,
             identity: new_driver_identity(),
         });
         core.current()?;

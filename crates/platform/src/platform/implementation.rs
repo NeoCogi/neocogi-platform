@@ -4,7 +4,7 @@ use neocogi_platform::render::platform::*;
 use neocogi_platform_contracts::audio::{AudioConfig, AudioDirection, IAudioCapabilitiesAbi, IAudioOpenRequestAbi};
 use neocogi_platform::render::abi::*;
 use crate::gpu::endpoint::{self, identity};
-#[cfg(any(test, feature = "test-support"))]
+#[cfg(any(target_arch = "wasm32", test, feature = "test-support"))]
 use crate::gpu::endpoint::Device;
 #[cfg(all(target_arch = "wasm32", any(test, feature = "test-support")))]
 use crate::gpu::endpoint::Prepared;
@@ -13,11 +13,9 @@ use crate::gpu::endpoint::execute as gpu;
 use forward::Attached;
 use neocogi_com_sdk::{ComResult, ComArc, ComRef, NcCopyFromBufferOffset, NcStatus, RuntimeHandle, NC_E_INVALID_ARG, com_object};
 use std::cell::Cell;
+use std::rc::{Rc, Weak};
 #[cfg(any(not(target_arch = "wasm32"), test, feature = "test-support"))]
-use std::{
-    cell::RefCell,
-    rc::{Rc, Weak},
-};
+use std::cell::RefCell;
 mod binding;
 mod clipboard;
 mod forward;
@@ -134,6 +132,9 @@ struct WindowObject {
     /// Browser DOM object, independent of renderer state.
     #[cfg(target_arch = "wasm32")]
     window: browser::MountedCanvas,
+    /// Observe exact backend retention without extending the lifetime.
+    #[cfg(all(target_arch = "wasm32", any(test, feature = "test-support")))]
+    target: neocogi_com_sdk::ComWeak<crate::render::backend::abi::IDrawableAbi>,
     /// SDL pump and route lifetime belong to the public window.
     #[cfg(not(target_arch = "wasm32"))]
     host: Rc<NativeHost>,

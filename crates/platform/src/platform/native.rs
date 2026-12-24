@@ -247,7 +247,7 @@ fn x11_display_name(window: &sdl2::video::Window) -> Result<String, NcStatus> {
 impl PlatformObject {
     /// Constructs the concrete native owner used by COM activation and native lifetime acceptance tests.
     pub(super) fn window(&self, title: &str, size: Size) -> Result<WindowObject, RenderError> {
-        let compiler = self.selection.compiler()?;
+        let services = self.selection.services()?;
         let mut owner = self.host.try_borrow_mut().map_err(|_| PLATFORM_E_BUSY)?;
         if owner.is_none() {
             *owner = Some(NativeHost::new().map_err(|error| RenderError::new(PLATFORM_E_BACKEND, error))?);
@@ -261,17 +261,15 @@ impl PlatformObject {
         let drawable = window::sdl::gles::drawable(&window).map_err(failure)?;
         #[cfg(any(feature = "vulkan", feature = "wgpu"))]
         let drawable = window::sdl::native::drawable(&window)?;
-        // SAFETY: only the private SDL adapter creates this generation.
-        let gpu = unsafe { endpoint::execute::Gpu::open(drawable, profile.drawable) }.map_err(failure)?;
-        let device = endpoint::assemble(gpu, profile.writer.target, compiler)?;
-        let attached = Attached::bind(endpoint::export(device.clone())?)?;
+        // SAFETY: the private SDL adapter created and owns this exact generation.
+        let opened = unsafe { services.open(&drawable) }?;
         host.queues.try_borrow_mut().map_err(|_| PLATFORM_E_BUSY)?.register(window.id())?;
         Ok(WindowObject {
-            attached,
+            attached: opened.attached,
             host,
             window,
             #[cfg(any(test, feature = "test-support"))]
-            device,
+            device: opened.device,
             input: RefCell::default(),
             polling: Cell::new(false),
         })

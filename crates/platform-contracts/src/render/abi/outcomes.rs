@@ -5,6 +5,7 @@
 //! report before returning Err(RenderError); its text then outlives every COM
 //! object involved. Creation reports exclusively own unpublished result handles.
 use crate::render::abi::*;
+use crate::render::backend::abi::{IRenderEndpointAbi, IRenderEndpointResult, IRenderEndpointResultAbi, IRenderEndpointResultVtblFor};
 use crate::render::platform::{
     PlatformAbi,
     assembly::{IPlatformBindingResult, IPlatformBindingResultAbi, IPlatformBindingResultVtblFor},
@@ -309,6 +310,34 @@ impl IPlatformBindingResult for Binding {
 /// failure is an outer call failure and drops any provisional root.
 pub fn platform_binding_result(result: Result<ComArc<PlatformAbi>, RenderError>) -> Result<ComBox<IPlatformBindingResultAbi>, NcStatus> {
     ComBox::try_new(Binding { outcome: Outcome::new(result) })
+}
+
+#[com_object(persist = false, interfaces(IRenderEndpointResult), ownership = exclusive)]
+/// A ready attachment owns its complete endpoint until the first successful transfer.
+struct EndpointCreation {
+    /// Rejection retains only bounded diagnostic data.
+    outcome: Outcome<ComArc<IRenderEndpointAbi>>,
+}
+impl IRenderOutcome for EndpointCreation {
+    /// Expose attachment status without transferring ownership.
+    fn status(&self) -> ComResult<i32, NcStatus> {
+        self.outcome.status().into()
+    }
+    /// Return an independently owned diagnostic.
+    fn message(&self) -> ComResult<ComArc<INcStringAbi>, NcStatus> {
+        self.outcome.message().into()
+    }
+}
+impl IRenderEndpointResult for EndpointCreation {
+    /// Rejections remain readable and a second take fails with RENDER_E_STATE.
+    fn take_endpoint(&mut self) -> ComResult<ComArc<IRenderEndpointAbi>, NcStatus> {
+        self.outcome.take().into()
+    }
+}
+/// Package a renderer attachment or its original rejection. Allocation
+/// failure is an outer call failure and drops any provisional endpoint.
+pub fn render_endpoint_result(result: Result<ComArc<IRenderEndpointAbi>, RenderError>) -> Result<ComBox<IRenderEndpointResultAbi>, NcStatus> {
+    ComBox::try_new(EndpointCreation { outcome: Outcome::new(result) })
 }
 
 impl crate::render::platform::PlatformWrapper {

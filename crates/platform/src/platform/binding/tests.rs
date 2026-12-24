@@ -41,7 +41,7 @@ impl IShaderWriterV1 for Probe {
 
 /// Select a registered factory independently from the caller's supplied projection.
 fn bind(selected: ComArc<IRenderBackendAbi>, offered: &ComArc<IRenderBackendAbi>) -> Result<ComBox<IPlatformBindingResultAbi>, NcStatus> {
-    let assembly: ComArc<IPlatformAssemblyAbi> = ComArc::new(Assembly { selected });
+    let assembly: ComArc<IPlatformAssemblyAbi> = ComArc::new(Assembly { gate: Gate::default(), selected });
     assembly.bind_result(SharedBorrow::from_arc(offered)).into_result()
 }
 
@@ -96,16 +96,18 @@ fn independent_profiles_and_identity_precede_any_native_calls() {
         writer: Err(NC_E_DROPPED),
     });
     assert_eq!(bind(broken.clone(), &broken).err(), Some(NC_E_DROPPED));
-    rejects(builtin().unwrap(), &builtin().unwrap(), NC_E_INVALID_ARG);
+    rejects(builtin(Gate::default()).unwrap(), &builtin(Gate::default()).unwrap(), NC_E_INVALID_ARG);
 }
 
 /// Both constructors expose only public services. Each compiler remains
 /// usable after activation objects and the application root are gone.
 #[test]
 fn registered_and_direct_roots_keep_their_factory_private() {
-    let backend = builtin().unwrap();
-    let mut report = bind(backend.clone(), &backend).unwrap();
-    drop(backend);
+    let gate = Gate::default();
+    let backend = builtin(gate.clone()).unwrap();
+    let assembly: ComArc<IPlatformAssemblyAbi> = ComArc::new(Assembly { gate, selected: backend.clone() });
+    let mut report = assembly.bind_result(SharedBorrow::from_arc(&backend)).into_result().unwrap();
+    drop((assembly, backend));
     assert_eq!(report.status().into_result().unwrap(), NC_OK.code());
     let registered = report.take_platform().into_result().unwrap();
     assert_eq!(report.take_platform().into_result().err(), Some(RENDER_E_STATE));

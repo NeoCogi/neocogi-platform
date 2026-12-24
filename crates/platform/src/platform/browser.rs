@@ -8,12 +8,30 @@ impl PlatformObject {
     /// Allocates an independent canvas for each COM window; no two devices accidentally share
     /// one WebGL context. Applications style canvas elements using ordinary page CSS.
     pub(super) fn window(&self, title: &str, size: Size) -> Result<WindowObject, RenderError> {
-        self.canvas(title, size, self.selection.compiler()?)
-            .map_err(|error| RenderError::new(PLATFORM_E_BACKEND, error))
+        let services = self.selection.services()?;
+        let failure = |error: String| RenderError::new(PLATFORM_E_BACKEND, error);
+        let window = Self::mount(title, size).map_err(failure)?;
+        let target: ComArc<IDrawableAbi> = ComArc::try_new(CanvasTarget { canvas: window.clone() })?;
+        // SAFETY: both handles identify this newly appended, dedicated canvas.
+        let opened = unsafe { services.open(&target, &window) }?;
+        let drawable = opened.device.drawable.clone();
+        let input = input::BrowserInputHost::new(&window, drawable).map_err(failure)?;
+        let window = WindowObject {
+            window,
+            attached: opened.attached,
+            #[cfg(any(test, feature = "test-support"))]
+            device: opened.device,
+            #[cfg(any(test, feature = "test-support"))]
+            target: target.downgrade(),
+            input,
+            polling: Cell::new(false),
+        };
+        let _ = window.window.focus();
+        Ok(window)
     }
 
-    /// Owns partial DOM construction so listener or GPU failures leave no orphan canvas in the page.
-    fn canvas(&self, title: &str, size: Size, compiler: ComArc<ShaderCompilerAbi>) -> Result<WindowObject, String> {
+    /// Own partial DOM construction so failure leaves no orphan canvas.
+    fn mount(title: &str, size: Size) -> Result<MountedCanvas, String> {
         let document = web_sys::window().and_then(|window| window.document()).ok_or("browser document unavailable")?;
         let canvas = document
             .create_element("canvas")
@@ -27,20 +45,6 @@ impl PlatformObject {
         document.body().ok_or("browser body unavailable")?.append_child(&canvas).map_err(js_error)?;
         let window = MountedCanvas(canvas);
         resize(&window);
-        let gpu = gpu::Gpu::from_canvas(window.clone())?;
-        let drawable = gpu.core();
-        let device = endpoint::assemble(gpu, binding::profile().writer.target, compiler).map_err(|s| s.to_string())?;
-        let attached = endpoint::export(device.clone()).and_then(Attached::bind).map_err(|s| s.to_string())?;
-        let input = input::BrowserInputHost::new(&window, drawable)?;
-        let window = WindowObject {
-            window,
-            attached,
-            #[cfg(any(test, feature = "test-support"))]
-            device,
-            input,
-            polling: Cell::new(false),
-        };
-        let _ = window.window.focus();
         Ok(window)
     }
 }
@@ -167,4 +171,23 @@ pub(crate) fn resize(canvas: &HtmlCanvasElement) {
 /// Preserves JavaScript construction details in the returned owned construction error.
 fn js_error(error: wasm_bindgen::JsValue) -> String {
     error.as_string().unwrap_or_else(|| format!("{error:?}"))
+}
+
+use crate::render::backend::abi::{IDrawable, IDrawableAbi, IDrawableVtblFor};
+/// Physical identity of a single static browser attachment. The actual
+/// rendered extent is queried from the context after construction.
+#[com_object(persist = false, interfaces(IDrawable))]
+struct CanvasTarget {
+    /// JS owner retained across the synchronous endpoint call.
+    canvas: HtmlCanvasElement,
+}
+impl IDrawable for CanvasTarget {
+    fn pixel_size(&self) -> ComResult<Size, NcStatus> {
+        ComResult::from_fn(|| {
+            Ok(Size {
+                width: self.canvas.width().try_into().map_err(|_| NC_E_INVALID_ARG)?,
+                height: self.canvas.height().try_into().map_err(|_| NC_E_INVALID_ARG)?,
+            })
+        })
+    }
 }

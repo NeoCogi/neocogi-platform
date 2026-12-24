@@ -1,6 +1,9 @@
 //! Build-selected root activation and fixed CPU service composition.
 //! Only legal target/backend combinations compile this module.
 use super::*;
+mod open;
+use open::Gate;
+
 use neocogi_com_sdk::{ComBox, SharedBorrow, NC_E_NOINTERFACE};
 use crate::render::{
     backend::abi::*,
@@ -42,6 +45,8 @@ pub(super) fn profile() -> BackendProfile {
 /// It has no reverse edge to a compiler, root, drawable or device.
 #[com_object(persist = false, interfaces(IRenderBackend, IShaderWriterV1))]
 struct Builtin {
+    /// Empty outside a synchronous open request.
+    gate: Gate,
     /// Concrete emitter chosen by the CPU-only target map.
     provider: crate::gpu::backends::writer::abi::Provider,
 }
@@ -59,20 +64,20 @@ impl IRenderBackend for Builtin {
     fn profile(&self) -> ComResult<BackendProfile, NcStatus> {
         ComResult::Ok(profile())
     }
-    /// No drawable projection is admitted before the endpoint migration.
-    /// The existing private native constructors remain the only device path.
+    /// The paired private assembly authorizes one call before native import.
     fn open_result(
         &self,
-        _drawable: SharedBorrow<'_, IDrawableAbi>,
-        _compiler: SharedBorrow<'_, ShaderCompilerAbi>,
+        drawable: SharedBorrow<'_, IDrawableAbi>,
+        compiler: SharedBorrow<'_, ShaderCompilerAbi>,
     ) -> ComResult<ComBox<IRenderEndpointResultAbi>, NcStatus> {
-        ComResult::Err(NC_E_NOINTERFACE)
+        self.gate.open(drawable, compiler).into()
     }
 }
 
 /// Select the statically compiled backend before calling any host service.
-fn builtin() -> Result<ComArc<IRenderBackendAbi>, NcStatus> {
+fn builtin(gate: Gate) -> Result<ComArc<IRenderBackendAbi>, NcStatus> {
     ComArc::try_new(Builtin {
+        gate,
         provider: crate::assembly::provider(profile().writer.target)?,
     })
 }
@@ -83,19 +88,27 @@ pub(super) enum Selection {
     /// No services requested yet. Always represents the compiled family.
     Direct,
     /// Both profiles and the projection's COM identity matched at binding.
-    Bound(ComArc<IShaderWriterV1Abi>),
+    Bound(ComArc<IShaderWriterV1Abi>, Gate),
 }
 
 impl Selection {
     /// Production compilation always uses this family's profiled backend.
     pub(super) fn compiler(&self) -> Result<ComArc<ShaderCompilerAbi>, NcStatus> {
-        let writer = match self {
-            Self::Direct => qualified(&builtin()?).map_err(|e| match e {
-                Error::Call(status) | Error::Rejected(status) => status,
-            })?,
-            Self::Bound(writer) => writer.clone(),
-        };
+        let (writer, _) = self.writer()?;
         ComArc::try_new(CompilerObject::bind(profile().writer.target, writer)?)
+    }
+    /// Keep the authorization slot paired with the selected implementation.
+    fn writer(&self) -> Result<(ComArc<IShaderWriterV1Abi>, Gate), NcStatus> {
+        match self {
+            Self::Direct => {
+                let gate = Gate::default();
+                let writer = qualified(&builtin(gate.clone())?).map_err(|e| match e {
+                    Error::Call(s) | Error::Rejected(s) => s,
+                })?;
+                Ok((writer, gate))
+            }
+            Self::Bound(writer, gate) => Ok((writer.clone(), gate.clone())),
+        }
     }
 }
 
@@ -133,6 +146,8 @@ fn qualified(backend: &ComArc<IRenderBackendAbi>) -> Result<ComArc<IShaderWriter
 /// object itself never appears on the root's queryable interface list.
 #[com_object(persist = false, interfaces(IPlatformAssembly))]
 struct Assembly {
+    /// Authorization slot belonging to the selected instance.
+    gate: Gate,
     /// Strong ownership excludes address reuse during comparison.
     selected: ComArc<IRenderBackendAbi>,
 }
@@ -146,7 +161,7 @@ impl IPlatformAssembly for Assembly {
                 Err(Error::Rejected(NC_E_INVALID_ARG))
             };
             let result = match writer {
-                Ok(writer) => Ok(ComArc::try_new(PlatformObject::selected(Selection::Bound(writer)))?),
+                Ok(writer) => Ok(ComArc::try_new(PlatformObject::selected(Selection::Bound(writer, self.gate.clone())))?),
                 Err(Error::Call(status)) => return Err(status),
                 Err(Error::Rejected(status)) => Err(RenderError::new(status, "incompatible renderer backend")),
             };
@@ -158,8 +173,9 @@ impl IPlatformAssembly for Assembly {
 /// Registered activation goes through both generated vtables. Consume the
 /// report once, returning the rejection status to the plugin runtime.
 pub(super) fn activate() -> Result<ComArc<PlatformAbi>, NcStatus> {
-    let backend = builtin()?;
-    let assembly: ComArc<IPlatformAssemblyAbi> = ComArc::try_new(Assembly { selected: backend.clone() })?;
+    let gate = Gate::default();
+    let backend = builtin(gate.clone())?;
+    let assembly: ComArc<IPlatformAssemblyAbi> = ComArc::try_new(Assembly { gate, selected: backend.clone() })?;
     let mut result = assembly.bind_result(SharedBorrow::from_arc(&backend)).into_result()?;
     result.take_platform().into_result()
 }

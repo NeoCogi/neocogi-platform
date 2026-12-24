@@ -362,7 +362,7 @@ async fn restoration_requires_a_fresh_driver() {
     assert_eq!(identity(&original), identity(&bound.driver_identity().into_result().unwrap()));
     assert_eq!((canvas.width(), canvas.height()), attributes, "the stale window must not resize the canvas");
 
-    let mut replacement = gpu::Gpu::from_canvas(canvas).unwrap();
+    let mut replacement = gpu::Gpu::from_canvas(canvas, None).unwrap();
     let core = replacement.core();
     assert_ne!(identity(&original), identity(core.identity()));
     assert_eq!(core.drawable_size().unwrap(), info.size);
@@ -1277,6 +1277,16 @@ pub async fn run_platform_input_tests() {
     ] {
         assert_eq!(map_key(native), expected);
     }
+    // Keep only the physical generation after DOM and endpoint teardown.
+    let window = PlatformObject::new().window("drawable lifetime", Size { width: 8, height: 8 }).unwrap();
+    let canvas = window.window.clone();
+    let target = window.target.clone();
+    let core = window.device.drawable.clone();
+    drop(window);
+    assert!(canvas.parent_node().is_none());
+    assert!(target.upgrade().unwrap().is_some());
+    drop(core);
+    assert!(target.upgrade().unwrap().is_none());
     browser_shortcuts_through_com();
     browser_text_commit_limit_through_com();
     browser_text_backlog_recovers_through_com();
@@ -1296,7 +1306,7 @@ pub async fn run_platform_input_tests() {
     canvas.set_height(200);
     canvas.style().set_css_text("width:100px;height:100px");
     document.body().unwrap().append_child(&canvas).unwrap();
-    let gpu = gpu::Gpu::from_canvas(canvas.clone()).unwrap();
+    let gpu = gpu::Gpu::from_canvas(canvas.clone(), None).unwrap();
     let host = BrowserInputHost::new(&canvas, gpu.core()).unwrap();
     canvas.focus().unwrap();
     host.synchronize(&canvas, Some(Rect { x: 10, y: 10, width: 80, height: 20 })).unwrap();
