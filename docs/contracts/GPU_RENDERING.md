@@ -574,7 +574,10 @@ Destructive reconstruction marks presentation unavailable before waiting or
 replacing resources. Complete success restores Ready or Acquired, whichever
 phase initiated the rebuild. Failed destructive reconstruction disables later
 native work. A zero extent defers runtime reconstruction and acquisition.
-An acquired finalizer preserves terminal failures and their original errors.
+If a rebuild fails after image acquisition, `PresentationState::finish`
+preserves the original error and leaves presentation unavailable. If the
+frame is dropped while the image is still acquired, `VulkanFrame::drop`
+also disables presentation to prevent reuse of its synchronization objects.
 
 Out-of-date acquisition owns no frame token. Out-of-date presentation still
 queues the semaphore wait, and successful recovery returns

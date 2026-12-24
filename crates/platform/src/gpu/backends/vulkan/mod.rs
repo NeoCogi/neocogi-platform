@@ -133,7 +133,7 @@ impl Drop for SurfaceObserver {
     }
 }
 
-/// Successful synchronization finalization distinguished from presentation acceptance.
+/// A frame can finish synchronization even if the display rejected the presentation.
 enum PresentOutcome {
     /// The display engine accepted the request, even if the swapchain was suboptimal.
     Accepted,
@@ -209,18 +209,18 @@ impl PresentationState {
                 Ok(value)
             }
             (Self::Acquired | Self::Unavailable, Err(error)) => {
-                // Reconstruction may already have latched failure inside an acquired finalizer.
+                // A failed swapchain rebuild may have already set Unavailable. Preserve its error.
                 *self = Self::Unavailable;
                 Err(error)
             }
             (Self::Ready, _) | (Self::Unavailable, Ok(_)) => {
                 *self = Self::Unavailable;
-                Err("invalid Vulkan presentation finalization state".into())
+                Err("invalid Vulkan presentation state at frame completion".into())
             }
         }
     }
 
-    /// Latches a panic or other non-Result escape from acquired-frame finalization.
+    /// Disable presentation if unwinding interrupts completion of an acquired frame.
     fn abandon(&mut self) {
         // A panic can occur after native commands have been recorded. Treat it exactly like an
         // explicit error so unwinding cannot make the same slot available again.
@@ -404,7 +404,7 @@ impl VulkanRenderer {
         Ok(())
     }
 
-    /// Finalizes the frame by submitting the queued generic blocks to Vulkan.
+    /// Submit the queued blocks to the selected Vulkan target.
     fn finish(&mut self, target: FrameTarget) -> std::result::Result<Option<Rc<Image>>, FrameError> {
         match target {
             FrameTarget::Window { reobserve_extent } => self.finish_window(reobserve_extent).map(|_| None),
@@ -509,7 +509,7 @@ impl VulkanFrame<'_> {
 
 impl RendererFrame for VulkanFrame<'_> {
     type Image = Rc<Image>;
-    /// Finalizes native work and returns its first retirement failure on success or retry.
+    /// Finish native work and return the first retirement failure on success or retry.
     /// Drop remains armed until both steps return, including after the target is consumed.
     fn finish(mut self) -> std::result::Result<Option<Rc<Image>>, FrameError> {
         let target = self.target.take().expect("an active Vulkan frame owns its explicit target");
@@ -1018,7 +1018,8 @@ impl VulkanContext {
     }
 
     /// Replaces the complete presentation generation using the selected extent.
-    /// Success restores the caller's phase, including an outer acquired-frame finalizer.
+    /// A successful rebuild restores the previous state. After presentation it stays
+    /// `Acquired` until `PresentationState::finish` completes the frame.
     /// A failed destructive rebuild latches Unavailable.
     fn recreate_selected(&mut self, caps: vk::SurfaceCapabilitiesKHR, extent: vk::Extent2D) -> Result<()> {
         if self.is_unusable() {
@@ -1592,7 +1593,7 @@ impl VulkanContext {
         self.surface.failure(op, err)
     }
 
-    /// Latches an acquired frame that escaped normal Result-based finalization.
+    /// Leave an unacquired frame alone. An abandoned acquisition disables further presentation.
     fn abandon_acquired_frame(&mut self) {
         // VulkanFrame's panic guard calls this before allowing another backend operation.
         self.presentation.abandon();
@@ -1692,7 +1693,7 @@ mod tests {
 
     /// Every phase/result pair has an explicit terminal or successful outcome.
     #[test]
-    fn finalization_never_revives_incomplete_or_unacquired_presentation() {
+    fn only_successful_completion_of_an_acquired_frame_restores_ready() {
         for initial in [PresentationState::Ready, PresentationState::Acquired, PresentationState::Unavailable] {
             for succeeded in [false, true] {
                 let mut state = initial;
@@ -1705,6 +1706,8 @@ mod tests {
                     assert_eq!(state, PresentationState::Unavailable);
                     if !succeeded && initial != PresentationState::Ready {
                         assert_eq!(result, Err("original native error".into()));
+                    } else {
+                        assert_eq!(result, Err("invalid Vulkan presentation state at frame completion".into()));
                     }
                 }
             }

@@ -722,7 +722,7 @@ use crate::gpu::derivative_fixture as derivatives;
 /// Injection returns ordinary errors at production stages rather than provoking driver OOM.
 #[test]
 #[ignore = "requires an SDL native display and Vulkan adapter"]
-fn reconstruction_failure_rejects_every_native_entry_and_preserves_finalizer_phase() {
+fn swapchain_rebuild_restores_the_previous_phase_or_disables_native_work() {
     use crate::gpu::{abi::*, source::Bytes};
     let _session = NATIVE_SESSION.lock().unwrap_or_else(|error| error.into_inner());
     let sdl = sdl2::init().unwrap();
