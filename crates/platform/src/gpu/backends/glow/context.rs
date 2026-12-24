@@ -62,6 +62,13 @@ struct Physical {
     loss: CanvasLoss,
 }
 
+#[cfg(target_arch = "wasm32")]
+thread_local! {
+    /// The browser returns the same context for repeated getContext calls.
+    /// Use JS identity to prevent two independent live drivers for it.
+    static ACTIVE:js_sys::WeakSet<HtmlCanvasElement>=js_sys::WeakSet::new_typed();
+}
+
 /// Removable registration on the context's actual canvas. The callback owns only its latch.
 #[cfg(target_arch = "wasm32")]
 struct CanvasLoss {
@@ -87,10 +94,19 @@ impl CanvasLoss {
                 signal.set(true);
             }
         });
-        canvas
-            .add_event_listener_with_callback_and_bool(Self::EVENT, callback.as_ref().unchecked_ref(), true)
+        if Core::attached(&canvas) {
+            return Err("canvas already attached".into());
+        }
+        ACTIVE.with(|set| {
+            set.add(&canvas);
+        });
+        // Establish Drop rollback before any DOM call that can fail.
+        let guard = Self { canvas, observed, callback };
+        guard
+            .canvas
+            .add_event_listener_with_callback_and_bool(Self::EVENT, guard.callback.as_ref().unchecked_ref(), true)
             .map_err(|error| format!("register WebGL context loss: {error:?}"))?;
-        Ok(Self { canvas, observed, callback })
+        Ok(guard)
     }
 }
 
@@ -101,6 +117,9 @@ impl Drop for CanvasLoss {
         let _ = self
             .canvas
             .remove_event_listener_with_callback_and_bool(Self::EVENT, self.callback.as_ref().unchecked_ref(), true);
+        ACTIVE.with(|set| {
+            set.delete(&self.canvas);
+        });
     }
 }
 
@@ -235,6 +254,13 @@ impl Core {
         result.map_err(|reason| self.lose(reason))
     }
 
+    /// The old generation owns the canvas until final release or latched
+    /// context loss drops its physical registration.
+    #[cfg(target_arch = "wasm32")]
+    pub(crate) fn attached(canvas: &HtmlCanvasElement) -> bool {
+        ACTIVE.with(|set| set.has(canvas))
+    }
+
     /// Constructs dispatch and observes terminal loss on the exact canvas owned by the context.
     #[cfg(target_arch = "wasm32")]
     pub fn from_canvas(canvas: HtmlCanvasElement, context: WebGl2RenderingContext) -> Result<Rc<Self>, String> {
@@ -253,6 +279,11 @@ impl Core {
         }
         if context.is_context_lost() {
             return Err(WEBGL_LOSS_REASON.into());
+        }
+        // Query the actual default framebuffer attributes. A bound user
+        // FBO must never mask a depthless default framebuffer.
+        if context.get_context_attributes().and_then(|attrs| attrs.get_depth()) != Some(true) {
+            return Err("WebGL2 requires a default depth buffer".into());
         }
         let loss = CanvasLoss::register(canvas)?;
         let core = Rc::new(Self {

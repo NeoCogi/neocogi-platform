@@ -104,14 +104,17 @@ pub(super) fn canvas_content_coordinates_through_com() {
     }
     geometry_pointer(&canvas, "pointermove", 125.0, 125.0, 1);
     let edge = Point { x: 200, y: 0 };
-    assert_eq!(poll(), [
-        (UiInput::Pointer(edge), String::new()),
-        (UiInput::Pointer(edge), String::new()),
-        (UiInput::PointerLeft, String::new()),
-        (UiInput::Pointer(Point { x: 40, y: 0 }), String::new()),
-        (UiInput::Pointer(outside), String::new()),
-        (UiInput::PointerLeft, String::new()),
-    ]);
+    assert_eq!(
+        poll(),
+        [
+            (UiInput::Pointer(edge), String::new()),
+            (UiInput::Pointer(edge), String::new()),
+            (UiInput::PointerLeft, String::new()),
+            (UiInput::Pointer(Point { x: 40, y: 0 }), String::new()),
+            (UiInput::Pointer(outside), String::new()),
+            (UiInput::PointerLeft, String::new()),
+        ]
+    );
     geometry_pointer(&canvas, "pointerup", 125.0, 125.0, 0);
     assert_eq!(
         poll(),
@@ -130,11 +133,14 @@ pub(super) fn canvas_content_coordinates_through_com() {
     drop(poll());
     geometry_pointer(&canvas, "pointerup", 125., 125., 0);
     geometry_pointer(&canvas, "pointerleave", 125., 125., 0);
-    assert_eq!(poll(), [
-        (UiInput::Pointer(outside), String::new()),
-        (UiInput::PointerLeft, String::new()),
-        (UiInput::Up { position: outside, buttons: 1 }, String::new()),
-    ]);
+    assert_eq!(
+        poll(),
+        [
+            (UiInput::Pointer(outside), String::new()),
+            (UiInput::PointerLeft, String::new()),
+            (UiInput::Up { position: outside, buttons: 1 }, String::new()),
+        ]
+    );
 
     // A release at an unmeasurable size cancels exactly once.
     geometry_pointer(&canvas, "pointerdown", 133., 134., 1);
@@ -189,8 +195,84 @@ pub(super) fn canvas_content_coordinates_through_com() {
     assert_eq!(window.size().into_result().unwrap(), Size { width: 302, height: 60 });
     assert_eq!((canvas.width(), canvas.height()), (302, 60));
     geometry_pointer(&canvas, "pointermove", 189.5, 195.25, 0);
+    // A layout and backing change between delivery and poll must leave
+    // coordinates captured by the actual DOM listener untouched.
+    canvas.style().set_property("width", "175.5px").unwrap();
+    assert!(window.size().into_result().unwrap().width > 302);
     assert_eq!(poll(), [(UiInput::Pointer(Point { x: 20, y: 21 }), String::new())]);
+    canvas.style().set_property("width", "100.5px").unwrap();
+    window.size().into_result().unwrap();
     window.text_input(area(20, 20)).into_result().unwrap();
     assert_anchor(&text, [189.5, 184.75 + 20.0 * 29.75 / 60.0, 8.0 * 29.75 / 60.0]);
     scroller.remove();
+}
+
+/// An intrinsic backing must never grow on every high-DPI query.
+/// A preexisting depthless context cannot satisfy framebuffer permissions.
+pub(super) fn supplied_canvas_admission() {
+    use crate::platform::window::attach_canvas;
+    let _scale = DeviceScale(override_device_scale(2.0));
+    let root = PlatformObject::new();
+    let doc = web_sys::window().unwrap().document().unwrap();
+    let canvas = doc.create_element("canvas").unwrap().dyn_into::<HtmlCanvasElement>().unwrap();
+    doc.body().unwrap().append_child(&canvas).unwrap();
+    let attach = || attach_canvas(&root, &canvas).unwrap();
+    for _ in 0..2 {
+        let rejection = check_outcome(&attach(), "intrinsic").unwrap_err();
+        assert!(rejection.message.contains("CSS size"));
+        assert_eq!((canvas.width(), canvas.height()), (300, 150));
+        assert!(!canvas.has_attribute("width") && !canvas.has_attribute("height"));
+    }
+    canvas.style().set_css_text("width:26px;height:20px");
+    let endpoint = attach().take_endpoint().into_result().unwrap();
+    let size = Size { width: 52, height: 40 };
+    let stream: ComArc<IRenderStreamAbi> = ComArc::new(SurfaceBlocks { blocks: Vec::new() });
+    let renderer = endpoint.query::<IRendererAbi>().unwrap();
+    for invocation in 1..=2 {
+        assert_eq!(endpoint.drawable_size().into_result().unwrap(), size);
+        renderer
+            .render(
+                RenderInfo {
+                    size,
+                    invocation,
+                    block_count: 0,
+                    clear: 0xff234567,
+                },
+                stream.as_com_ref(),
+            )
+            .unwrap();
+    }
+    drop((renderer, endpoint));
+    canvas.remove();
+    let depthless = doc.create_element("canvas").unwrap().dyn_into::<HtmlCanvasElement>().unwrap();
+    let attrs = web_sys::WebGlContextAttributes::new();
+    attrs.set_depth(false);
+    let context = depthless.get_context_with_context_options("webgl2", &attrs).unwrap().unwrap();
+    doc.body().unwrap().append_child(&depthless).unwrap();
+    use glow::HasContext;
+    let gl = glow::Context::from_webgl2_context(context.clone().dyn_into().unwrap());
+    // SAFETY: this fixture owns the fresh WebGL2 context and its objects.
+    // A user framebuffer with depth must not disguise the default's lack of depth.
+    let (fbo, depth) = unsafe {
+        let fbo = gl.create_framebuffer().unwrap();
+        let depth = gl.create_renderbuffer().unwrap();
+        gl.bind_framebuffer(glow::FRAMEBUFFER, Some(fbo));
+        gl.bind_renderbuffer(glow::RENDERBUFFER, Some(depth));
+        gl.renderbuffer_storage(glow::RENDERBUFFER, glow::DEPTH_COMPONENT16, 16, 16);
+        gl.framebuffer_renderbuffer(glow::FRAMEBUFFER, glow::DEPTH_ATTACHMENT, glow::RENDERBUFFER, Some(depth));
+        assert!(gl.get_parameter_i32(glow::DEPTH_BITS) > 0);
+        (fbo, depth)
+    };
+    for _ in 0..2 {
+        let rejected = attach_canvas(&root, &depthless).unwrap();
+        assert!(check_outcome(&rejected, "depth").unwrap_err().message.contains("depth buffer"));
+        assert!(depthless.is_connected());
+    }
+    // SAFETY: failed import left both fixture objects in the original context.
+    unsafe {
+        gl.delete_framebuffer(fbo);
+        gl.delete_renderbuffer(depth);
+    }
+    depthless.remove();
+    assert!(js_sys::Object::is(&context, &depthless.get_context("webgl2").unwrap().unwrap()));
 }

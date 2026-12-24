@@ -148,7 +148,7 @@ impl Device {
         #[cfg(target_arch = "wasm32")]
         {
             self.drawable.current().map_err(|error| self.failure(error))?;
-            crate::platform::browser::resize(&self.window);
+            crate::platform::browser::resize(&self.window).map_err(|error| self.failure(error))?;
         }
         self.drawable_size()
     }

@@ -28,6 +28,9 @@ mod native;
 mod wheel;
 #[cfg(not(target_arch = "wasm32"))]
 pub mod window;
+#[cfg(target_arch = "wasm32")]
+#[path = "window/canvas.rs"]
+pub mod window;
 #[cfg(not(target_arch = "wasm32"))]
 use native::NativeHost;
 #[cfg(target_arch = "wasm32")]

@@ -11,7 +11,7 @@ impl PlatformObject {
         let services = self.selection.services()?;
         let failure = |error: String| RenderError::new(PLATFORM_E_BACKEND, error);
         let window = Self::mount(title, size).map_err(failure)?;
-        let target: ComArc<IDrawableAbi> = ComArc::try_new(CanvasTarget { canvas: window.clone() })?;
+        let target = window::target(&window)?;
         // SAFETY: both handles identify this newly appended, dedicated canvas.
         let opened = unsafe { services.open(&target, &window) }?;
         let drawable = opened.device.drawable.clone();
@@ -44,7 +44,7 @@ impl PlatformObject {
         canvas.style().set_css_text("display:block;width:100%;height:100%;outline:none");
         document.body().ok_or("browser body unavailable")?.append_child(&canvas).map_err(js_error)?;
         let window = MountedCanvas(canvas);
-        resize(&window);
+        resize(&window)?;
         Ok(window)
     }
 }
@@ -156,38 +156,36 @@ fn css_pixels(style: &CssStyleDeclaration, property: &str) -> Option<f64> {
 
 /// Requests a backing from the displayed content and device scale. The WebGL
 /// context independently reports the drawing-buffer size it could allocate.
-pub(crate) fn resize(canvas: &HtmlCanvasElement) {
-    let Some(content) = CanvasContent::measure(canvas) else { return };
+pub(crate) fn resize(canvas: &HtmlCanvasElement) -> Result<(), String> {
     let scale = web_sys::window().map(|window| window.device_pixel_ratio()).unwrap_or(1.0);
-    let [width, height] = content.extent.map(|extent| (extent * scale).round().clamp(1.0, f64::from(i32::MAX)) as u32);
+    let request = || CanvasContent::measure(canvas).map(|content| content.extent.map(|extent| (extent * scale).round().clamp(1.0, f64::from(i32::MAX)) as u32));
+    let Some([width, height]) = request() else { return Ok(()) };
+    if [canvas.width(), canvas.height()] == [width, height] {
+        return Ok(());
+    }
+    // Attributes are layout inputs for intrinsically sized canvases.
+    // Save their exact spelling and absence before changing the bitmap.
+    let previous = ["width", "height"].map(|key| (key, canvas.get_attribute(key)));
     if canvas.width() != width {
         canvas.set_width(width);
     }
     if canvas.height() != height {
         canvas.set_height(height);
     }
+    if request() != Some([width, height]) {
+        for (key, value) in previous {
+            match value {
+                Some(text) => canvas.set_attribute(key, &text),
+                None => canvas.remove_attribute(key),
+            }
+            .map_err(js_error)?;
+        }
+        return Err("canvas CSS size must be independent of its backing dimensions".into());
+    }
+    Ok(())
 }
 
 /// Preserves JavaScript construction details in the returned owned construction error.
 fn js_error(error: wasm_bindgen::JsValue) -> String {
     error.as_string().unwrap_or_else(|| format!("{error:?}"))
-}
-
-use crate::render::backend::abi::{IDrawable, IDrawableAbi, IDrawableVtblFor};
-/// Physical identity of a single static browser attachment. The actual
-/// rendered extent is queried from the context after construction.
-#[com_object(persist = false, interfaces(IDrawable))]
-struct CanvasTarget {
-    /// JS owner retained across the synchronous endpoint call.
-    canvas: HtmlCanvasElement,
-}
-impl IDrawable for CanvasTarget {
-    fn pixel_size(&self) -> ComResult<Size, NcStatus> {
-        ComResult::from_fn(|| {
-            Ok(Size {
-                width: self.canvas.width().try_into().map_err(|_| NC_E_INVALID_ARG)?,
-                height: self.canvas.height().try_into().map_err(|_| NC_E_INVALID_ARG)?,
-            })
-        })
-    }
 }

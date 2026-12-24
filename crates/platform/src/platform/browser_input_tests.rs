@@ -1287,6 +1287,9 @@ pub async fn run_platform_input_tests() {
     assert!(target.upgrade().unwrap().is_some());
     drop(core);
     assert!(target.upgrade().unwrap().is_none());
+    drop(canvas);
+    geometry_tests::supplied_canvas_admission();
+    supplied_canvas().await;
     browser_shortcuts_through_com();
     browser_text_commit_limit_through_com();
     browser_text_backlog_recovers_through_com();
@@ -1384,5 +1387,55 @@ pub async fn run_platform_input_tests() {
     assert!(text.parent_node().is_none());
     exercise(canvas.unchecked_ref(), "key");
     assert!(queue.borrow_mut().events.pop().is_none());
+    canvas.remove();
+}
+
+/// Supplied HTML elements stay with the page on rollback, detachment
+/// and teardown. Loss releases only the old generation's reservation.
+async fn supplied_canvas() {
+    use crate::platform::window::{attach_canvas, requirements};
+    use crate::render::backend::abi::DrawableRequest;
+    let root = PlatformObject::new();
+    assert_eq!(requirements(&root).unwrap(), DrawableRequest::WebGl2);
+    let document = web_sys::window().unwrap().document().unwrap();
+    let canvas = document.create_element("canvas").unwrap().dyn_into::<HtmlCanvasElement>().unwrap();
+    canvas.style().set_css_text("width:24px;height:16px");
+    document.body().unwrap().append_child(&canvas).unwrap();
+    let attach = || attach_canvas(&root, &canvas).unwrap();
+    let busy = || assert_eq!(attach().take_endpoint().into_result().err(), Some(PLATFORM_E_BUSY));
+    let unused = attach();
+    check_outcome(&unused, "canvas").unwrap();
+    busy();
+    drop(unused);
+    assert!(canvas.is_connected());
+    let endpoint = attach().take_endpoint().into_result().unwrap();
+    busy();
+    let original = endpoint.driver_identity().into_result().unwrap();
+    let initial = endpoint.drawable_size().into_result().unwrap();
+    canvas.style().set_css_text("width:48px;height:16px");
+    let size = endpoint.drawable_size().into_result().unwrap();
+    assert!(size.width > initial.width);
+    let stream: ComArc<IRenderStreamAbi> = ComArc::new(SurfaceBlocks { blocks: Vec::new() });
+    endpoint
+        .query::<IRendererAbi>()
+        .unwrap()
+        .render(
+            RenderInfo {
+                size,
+                clear: 0xff00ff00,
+                block_count: 0,
+                invocation: 1,
+            },
+            stream.as_com_ref(),
+        )
+        .unwrap();
+    wasm_bindgen_futures::JsFuture::from(restore_test_context(&canvas, false)).await.unwrap();
+    assert_eq!(endpoint.drawable_size(), ComResult::Err(PLATFORM_E_BACKEND));
+    let fresh = attach().take_endpoint().into_result().unwrap();
+    assert_ne!(identity(&original), identity(&fresh.driver_identity().into_result().unwrap()));
+    drop(endpoint);
+    busy();
+    drop(fresh);
+    assert!(canvas.is_connected());
     canvas.remove();
 }
