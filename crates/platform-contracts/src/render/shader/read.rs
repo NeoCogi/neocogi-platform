@@ -81,12 +81,7 @@ impl PreparedShader {
         if entry.as_bytes() != &self.expected_entry[..self.expected_len] {
             return Err(NC_E_INVALID_ARG);
         }
-        let code = match self.header.target {
-            ShaderTarget::Wgsl => ShaderCode::Wgsl(code_text(&self.code, self.code_len)?),
-            ShaderTarget::GlslEs300 => ShaderCode::GlslEs300(code_text(&self.code, self.code_len)?),
-            ShaderTarget::SpirV => ShaderCode::SpirV(spirv_words(&self.code, self.code_len / 4)?),
-            _ => return Err(NC_E_INVALID_ARG),
-        };
+        let code = ShaderCode::copy_export(&self.code, self.header.target, self.code_len)?;
         let metadata = reflection(&self.report, self.header.stage, self.header.target, self.code_len)?;
         let header = self.report.header().into_result()?;
         if header.stage != self.header.stage
@@ -282,4 +277,28 @@ fn locations(list: ComArc<IShaderLocationsAbi>, stage: GpuShaderStage, direction
     }
     values.sort_by_key(|v| v.location);
     Ok(values)
+}
+
+impl ShaderCode {
+    /// Copy one admitted immutable byte export, checking the live length
+    /// before and after transfer. Reject invalid encoding, empty text and
+    /// misaligned SPIR-V payload lengths before publication. The caller
+    /// supplies the exact length admitted after checking its code budget.
+    pub fn copy_export(code: &ComArc<INcBytesAbi>, target: ShaderTarget, admitted: usize) -> Result<Self, NcStatus> {
+        if admitted > MAX_SHADER_ARTIFACT_BYTES {
+            return Err(NC_E_OUT_OF_RANGE);
+        }
+        if admitted == 0 {
+            return Err(NC_E_INVALID_ARG);
+        }
+        // Each encoding-specific copy verifies this exact length across
+        // transfer. Do not re-read a changed length as a new admission.
+        let len = admitted;
+        match target {
+            ShaderTarget::Wgsl => Ok(Self::Wgsl(code_text(code, len)?)),
+            ShaderTarget::GlslEs300 => Ok(Self::GlslEs300(code_text(code, len)?)),
+            ShaderTarget::SpirV if len.is_multiple_of(4) => Ok(Self::SpirV(spirv_words(code, len / 4)?)),
+            _ => Err(NC_E_INVALID_ARG),
+        }
+    }
 }

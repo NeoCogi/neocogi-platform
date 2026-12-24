@@ -22,3 +22,19 @@ impl Compiler {
         Ok(Self::with_writer(target, writer(target)?))
     }
 }
+
+use crate::render::compiler::{CompilerObject, error_status};
+use neocogi_com_sdk::{ComArc, NcStatus};
+use neocogi_platform_contracts::render::shader::ir::IShaderWriterV1Abi;
+
+/// Construct the selected CPU implementation without touching the video driver.
+pub(crate) fn cpu_writer(target: ShaderTarget) -> Result<ComArc<IShaderWriterV1Abi>, NcStatus> {
+    let emit = writer(target).map_err(|e| error_status(&e))?;
+    crate::gpu::backends::writer::abi::create(target, emit)
+}
+impl CompilerObject {
+    /// Bind a compatible writer once, before any request or native initialization.
+    pub fn new(target: ShaderTarget) -> Result<Self, NcStatus> {
+        Self::bind(target, cpu_writer(target)?)
+    }
+}

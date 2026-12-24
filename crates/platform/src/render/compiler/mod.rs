@@ -15,6 +15,7 @@ mod select;
 mod syntax;
 pub use objects::CompilerObject;
 pub use objects::Factory;
+pub(crate) use objects::{error_status, export_code};
 
 use neocogi_platform_contracts::render::{
     abi::GpuShaderStage,
@@ -97,45 +98,70 @@ impl Compiler {
     /// Check every declaration, then compile the selected entry and reachable
     /// helpers. The budget covers both code and entry bytes.
     pub fn compile(&self, stage: GpuShaderStage, source: &str, entry: &str, budget: usize) -> Result<Shader, CompileError> {
-        if !matches!(stage, GpuShaderStage::Vertex | GpuShaderStage::Fragment)
-            || source.is_empty()
-            || source.len() > MAX_SHADER_SOURCE_BYTES
-            || entry.is_empty()
-            || entry.len() > 128
-        {
-            return Err(CompileError::Invalid("shader source, stage, or entry exceeds the graphics profile".into()));
-        }
-        let available = budget.min(MAX_SHADER_ARTIFACT_BYTES).checked_sub(entry.len()).ok_or(CompileError::Limit)?;
-        let root = syntax::parse(source).map_err(|d| CompileError::Invalid(d.render(source)))?;
-        let checked = ir::Module::validate(&root).map_err(|e| e.render(source))?;
-        let offset = root.offset;
-        drop(root);
-
-        let index = checked
-            .module
-            .functions
-            .iter()
-            .position(|f| f.name == entry && f.stage == Some(stage))
-            .ok_or_else(|| {
-                CompileError::Invalid(
-                    Diagnostic {
-                        offset,
-                        message: format!("requested graphics entry '{entry}' does not exist for this stage"),
-                    }
-                    .render(source),
-                )
-            })?;
-        let resources = checked.module.functions[index].resources;
-        drop(checked.module);
-        let rewritten = optimize::run(&checked.rows)?;
-        drop(checked.rows);
-        let program = select::freeze(&rewritten, index, stage, entry)?;
-        drop(rewritten);
-        let view = program.admit(stage, entry, index, resources)?;
+        let prepared = prepare(stage, source, entry, budget)?;
+        let view = prepared.view(stage, entry)?;
         let reflection = reflection::Reflection::read(view)?;
-        let emitted = (self.writer)(view, available)?;
-        reflection.finish(stage, entry, self.target, available, emitted)
+        let emitted = (self.writer)(view, prepared.available)?;
+        reflection.finish(stage, entry, self.target, prepared.available, emitted)
     }
+}
+
+/// Owned result of frontend processing. Keep just the source identities
+/// needed to check the rewritten entry before moving it across the ABI.
+struct Prepared {
+    /// One complete selected generation.
+    program: program::Program,
+    /// Remaining code budget after accounting for the entry.
+    available: usize,
+    /// Requested entry's source ordinal.
+    index: usize,
+    /// Transitive resources observed during checking.
+    resources: ir::Declarations,
+}
+impl Prepared {
+    /// Direct and COM callers derive reflection from the same checked input.
+    fn view(&self, stage: GpuShaderStage, entry: &str) -> Result<ProgramView<'_>, CompileError> {
+        self.program.admit(stage, entry, self.index, self.resources)
+    }
+}
+
+/// Neither parsing nor selection depends on the chosen writer or caller.
+fn prepare(stage: GpuShaderStage, source: &str, entry: &str, budget: usize) -> Result<Prepared, CompileError> {
+    if !matches!(stage, GpuShaderStage::Vertex | GpuShaderStage::Fragment)
+        || source.is_empty()
+        || source.len() > MAX_SHADER_SOURCE_BYTES
+        || entry.is_empty()
+        || entry.len() > 128
+    {
+        return Err(CompileError::Invalid("shader source, stage, or entry exceeds the graphics profile".into()));
+    }
+    let available = budget.min(MAX_SHADER_ARTIFACT_BYTES).checked_sub(entry.len()).ok_or(CompileError::Limit)?;
+    let root = syntax::parse(source).map_err(|d| CompileError::Invalid(d.render(source)))?;
+    let checked = ir::Module::validate(&root).map_err(|e| e.render(source))?;
+    let offset = root.offset;
+    drop(root);
+
+    let index = checked
+        .module
+        .functions
+        .iter()
+        .position(|f| f.name == entry && f.stage == Some(stage))
+        .ok_or_else(|| {
+            CompileError::Invalid(
+                Diagnostic {
+                    offset,
+                    message: format!("requested graphics entry '{entry}' does not exist for this stage"),
+                }
+                .render(source),
+            )
+        })?;
+    let resources = checked.module.functions[index].resources;
+    drop(checked.module);
+    let rewritten = optimize::run(&checked.rows)?;
+    drop(checked.rows);
+    let program = select::freeze(&rewritten, index, stage, entry)?;
+    drop(rewritten);
+    Ok(Prepared { program, available, index, resources })
 }
 
 /// Standalone compilers can be shared between workers without COM activation.

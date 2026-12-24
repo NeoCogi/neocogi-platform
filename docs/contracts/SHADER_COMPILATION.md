@@ -681,8 +681,21 @@ Ownership, bounds, scoping and type rules also require a program reader.
 A synchronous writer borrows the program, receives the remaining code quota
 and returns one owned outcome. GLSL link names use a bounded output of at most
 eight records keyed by stage, kind and slot. Other encodings return zero names.
-These interfaces describe the internal migration. Public compilation continues
-through the existing renderer namespace.
+The COM compiler retains one `IShaderWriterV1` after checking both target
+and program revision. The compiler reads portable reflection, passes the
+frozen owner through `emit_result` once and drops that owner on return.
+The writer imports every nonempty table, validates the received generation
+and invokes the same CPU emitter as the Rust compiler. Public compilation
+continues through the existing renderer namespace.
+
+A failed writer call or table transfer returns an outer COM error. A
+completed writer rejection yields a compilation report with the original
+status and a bounded diagnostic. Failure to read a diagnostic preserves
+the primary rejection. A successful response requires the expected
+encoding, exactly the required number of binding records, and a code
+length within the previously assigned budget. The compiler copies the
+admitted export and checks its identity again before releasing the
+writer report. The public exports retain no writer or program reference.
 
 The [backend](../../crates/platform-contracts/schemas/neocogi/backend) imports
 the renderer and shader types. The [assembly](../../crates/platform-contracts/schemas/neocogi/assembly)
@@ -753,9 +766,8 @@ the source generation before selection and the rewritten rows before emission.
 
 [Platform assembly](../../crates/platform/src/platform/assembly.rs) selects
 a typed emitter at construction. The standalone Rust compiler remains
-`Send + Sync`. It borrows the checked program directly. At this stage the
-COM compiler still delegates to that Rust compiler. Neither path opens a
-device. Renderer-specific code lives in
+`Send + Sync`. It borrows the checked program directly. Both paths can compile
+without opening a device. Renderer-specific code lives in
 [the backends](../../crates/platform/src/gpu/backends).
 The previous recursive representation and the comparison writers were
 retired after byte comparisons across both frontends and all three encodings.

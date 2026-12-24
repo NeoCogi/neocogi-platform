@@ -111,3 +111,5 @@ impl<'a> Context<'a> {
 mod output;
 #[cfg(any(test, feature = "test-support", feature = "wgpu", feature = "glow", feature = "webgl"))]
 pub(crate) mod traversal;
+
+pub(crate) mod abi;

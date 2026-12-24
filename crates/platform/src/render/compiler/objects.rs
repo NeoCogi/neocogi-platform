@@ -1,7 +1,9 @@
 //! Owned report graph: reports own exports, collections own items, items own only
 //! their own metadata/name. There are no back edges or whole-code item captures.
 use neocogi_platform_contracts::render::abi::*;
-use super::{Compiler, CompileError};
+use super::{CompileError, Emission, reflection::Reflection};
+use neocogi_platform_contracts::render::shader::{ir::*, ast::PROGRAM_REVISION};
+use neocogi_com_sdk::{NcOutputBuffer, NC_OK, ComBytesExt, ComStringExt};
 use neocogi_com_sdk::{
     ComResult, com_object, ComArc, NcStatus, NcString, NcBytes, NcCopyFromBufferOffset, INcStringAbi, INcBytesAbi, NC_E_INVALID_ARG, NC_E_OUT_OF_RANGE,
     NC_E_OUT_OF_MEMORY,
@@ -17,23 +19,103 @@ impl ShaderCompilerFactory for Factory {
     }
 }
 
+/// Keep a rejected operation distinct from a failed interface call.
+/// Only the former produces a public compilation report.
+enum Failure {
+    /// No consistent response could be obtained from the writer.
+    Transport(NcStatus),
+    /// A frontend or writer operation finished with a diagnostic.
+    Rejected(RenderError),
+}
+impl From<NcStatus> for Failure {
+    fn from(status: NcStatus) -> Self {
+        Self::Transport(status)
+    }
+}
+impl From<CompileError> for Failure {
+    fn from(error: CompileError) -> Self {
+        Self::Rejected(error.into())
+    }
+}
+
 /// Fixed-format shader compiler plugin instance; no mutable diagnostics or session state.
 #[com_object(persist = false, interfaces(neocogi_platform_contracts::render::abi::ShaderCompiler))]
 pub struct CompilerObject {
-    /// Owned configuration never changes between requests or foreign callbacks.
-    compiler: Compiler,
+    /// Retain a single profiled CPU writer, independent of device lifetime.
+    writer: ComArc<IShaderWriterV1Abi>,
+    /// The expected output encoding cannot be overridden by a request.
+    target: ShaderTarget,
 }
 impl CompilerObject {
-    /// Select an available output once at renderer construction, independently of any request.
-    pub fn new(target: ShaderTarget) -> Result<Self, NcStatus> {
-        Ok(Self {
-            compiler: Compiler::new(target).map_err(|error| error_status(&error))?,
-        })
+    /// Reject a different encoding or program revision before accepting work.
+    pub(crate) fn bind(target: ShaderTarget, writer: ComArc<IShaderWriterV1Abi>) -> Result<Self, NcStatus> {
+        let profile = writer.writer_profile().into_result()?;
+        if profile.target != target || profile.revision != PROGRAM_REVISION {
+            return Err(NC_E_INVALID_ARG);
+        }
+        Ok(Self { writer, target })
+    }
+    /// Validate frontend input and independently reconcile the returned
+    /// encoding, names and code. Transport errors preserve their status.
+    fn lower(&self, request: ShaderCompileRequest, source: &str, entry: &str) -> Result<Shader, Failure> {
+        let stage = request.stage;
+        let prepared = super::prepare(stage, source, entry, usize::try_from(request.max_output_bytes).unwrap_or(usize::MAX))?;
+        let reflection = Reflection::read(prepared.view(stage, entry)?)?;
+        let available = prepared.available;
+        let program: ComArc<IShaderProgramV1Abi> = ComArc::try_new(prepared.program)?;
+        let report = self.writer.emit_result(program.as_com_ref(), available as u64).into_result()?;
+        drop(program);
+        let status = NcStatus::from_code(report.status().into_result()?);
+        if status.is_err() {
+            // A secondary diagnostic failure cannot erase the primary status.
+            let message = report
+                .message()
+                .into_result()
+                .and_then(|text| text.to_string_bounded(MAX_DIAGNOSTIC_BYTES))
+                .ok()
+                .filter(|s| !s.is_empty())
+                .unwrap_or_else(|| status.to_string());
+            return Err(Failure::Rejected(RenderError::new(status, message)));
+        }
+        if status != NC_OK {
+            return Err(NC_E_INVALID_ARG.into());
+        }
+        if report.target().into_result()? != self.target {
+            return Err(NC_E_INVALID_ARG.into());
+        }
+        let expected = if self.target == ShaderTarget::GlslEs300 {
+            reflection.uniforms.len() + reflection.textures.len()
+        } else {
+            0
+        };
+        let mut buffer = NcOutputBuffer::new();
+        report.names(buffer.output(0, expected)).into_result()?;
+        if buffer.len() != expected {
+            return Err(NC_E_INVALID_ARG.into());
+        }
+        let code = report.code().into_result()?;
+        let len = code.len()?;
+        if len > available as u64 {
+            return Err(CompileError::Limit.into());
+        }
+        let code = ShaderCode::copy_export(&code, self.target, len as usize)?;
+        if report.target().into_result()? != self.target || report.status().into_result()? != NC_OK.code() {
+            return Err(NC_E_INVALID_ARG.into());
+        }
+        drop(report);
+        Ok(reflection.finish(stage, entry, self.target, available, Emission { code, names: buffer.into_vec() })?)
+    }
+}
+
+impl From<CompileError> for RenderError {
+    /// Normalize the operation status and bound the diagnostic once.
+    fn from(error: CompileError) -> Self {
+        Self::new(error_status(&error), diagnostic_text(error))
     }
 }
 
 /// Preserve configuration, quota, source-validation and allocation failures distinctly.
-fn error_status(error: &CompileError) -> NcStatus {
+pub(crate) fn error_status(error: &CompileError) -> NcStatus {
     match error {
         CompileError::Invalid(_) => NC_E_INVALID_ARG,
         CompileError::Unavailable => neocogi_platform_contracts::render::shader::SHADER_E_TARGET_UNAVAILABLE,
@@ -51,22 +133,19 @@ impl ShaderCompiler for CompilerObject {
         ComResult::from_fn(|| {
             let result = (|| {
                 if source.offset() != 0 || entry.offset() != 0 {
-                    return Err(CompileError::Invalid("nonzero input offset".into()));
+                    return Err(CompileError::Invalid("nonzero input offset".into()).into());
                 }
                 let source = std::str::from_utf8(source.as_slice()).map_err(|_| CompileError::Invalid("shader is not UTF-8".into()))?;
                 let entry = std::str::from_utf8(entry.as_slice()).map_err(|_| CompileError::Invalid("entry is not UTF-8".into()))?;
-                self.compiler
-                    .compile(request.stage, source, entry, usize::try_from(request.max_output_bytes).unwrap_or(usize::MAX))
+                self.lower(request, source, entry)
             })();
             let outcome = match result {
                 Ok(shader) => Outcome::Succeeded(Exports::new(shader)?),
-                Err(error) => {
-                    let status = error_status(&error);
-                    Outcome::Rejected {
-                        status,
-                        diagnostic: NcString::from_string(diagnostic_text(error)),
-                    }
-                }
+                Err(Failure::Transport(status)) => return Err(status),
+                Err(Failure::Rejected(error)) => Outcome::Rejected {
+                    status: error.status,
+                    diagnostic: NcString::from_string(error.message),
+                },
             };
             ComArc::try_new(Report { outcome })
         })
@@ -180,21 +259,10 @@ impl Exports {
             stage: shader.stage,
             target: shader.code.target(),
         };
-        let bytes = match shader.code {
-            ShaderCode::Wgsl(text) | ShaderCode::GlslEs300(text) => text.into_bytes(),
-            ShaderCode::SpirV(words) => {
-                let mut bytes = Vec::new();
-                bytes.try_reserve_exact(words.len() * 4).map_err(|_| NC_E_OUT_OF_MEMORY)?;
-                for word in words {
-                    bytes.extend_from_slice(&word.to_le_bytes());
-                }
-                bytes
-            }
-        };
         Ok(Self {
             header,
             entry: NcString::from_string(shader.entry),
-            code: NcBytes::from_vec(bytes),
+            code: export_code(shader.code)?,
             inputs,
             outputs,
             uniforms,
@@ -336,3 +404,24 @@ collection!(
     IShaderSampledTextures,
     IShaderSampledTextureAbi
 );
+
+/// Transfer text storage directly and encode little-endian words without
+/// assuming the host's byte order or the alignment of a byte export.
+pub(crate) fn export_code(code: ShaderCode) -> Result<ComArc<INcBytesAbi>, NcStatus> {
+    let bytes = match code {
+        ShaderCode::Wgsl(text) | ShaderCode::GlslEs300(text) => text.into_bytes(),
+        ShaderCode::SpirV(words) => {
+            let mut bytes = Vec::new();
+            bytes.try_reserve_exact(words.len() * 4).map_err(|_| NC_E_OUT_OF_MEMORY)?;
+            for word in words {
+                bytes.extend_from_slice(&word.to_le_bytes());
+            }
+            bytes
+        }
+    };
+
+    Ok(NcBytes::from_vec(bytes))
+}
+
+#[cfg(test)]
+mod tests;

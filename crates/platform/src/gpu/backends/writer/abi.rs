@@ -1,0 +1,113 @@
+//! Synchronous COM adapter for the same CPU emitter used by Rust.
+//! The provider retains neither the program nor validation scratch.
+use crate::render::compiler::{Emit, export_code};
+use neocogi_com_sdk::{com_object, ComRef, ComArc, ComResult, NcStatus, NcOutputWriter, INcBytesAbi, INcStringAbi, NcString, NC_E_INVALID_ARG, NC_OK};
+use neocogi_platform_contracts::render::{
+    abi::{IRenderOutcome, RenderError},
+    shader::{
+        ShaderTarget,
+        ast::{ProgramTables, ProgramView, PROGRAM_REVISION},
+        ir::*,
+        MAX_SHADER_ARTIFACT_BYTES,
+    },
+};
+
+/// A backend-owned fixed CPU profile. Stateless emitters can be acquired
+/// even if the selected video driver cannot create a drawable.
+#[com_object(persist = false, interfaces(IShaderWriterV1))]
+struct Provider {
+    /// Immutable native output format.
+    target: ShaderTarget,
+    /// Selected algorithm, shared with the direct constructor.
+    emit: Emit,
+}
+
+/// Construct a fresh writer without retaining the requesting compiler.
+pub(crate) fn create(target: ShaderTarget, emit: Emit) -> Result<ComArc<IShaderWriterV1Abi>, NcStatus> {
+    ComArc::try_new(Provider { target, emit })
+}
+
+/// Successful exports own their storage independently of the writer.
+struct Artifact {
+    /// Derived from the native code variant.
+    target: ShaderTarget,
+    /// Text or little endian bytes, immutable across calls.
+    code: ComArc<INcBytesAbi>,
+    /// Native link names keyed by stage, kind and slot.
+    names: Vec<ShaderBindingName>,
+}
+impl Provider {
+    /// Validate the complete imported generation before a single emission.
+    fn lower(&self, header: ProgramHeader, rows: &ProgramTables, cap: u64) -> Result<Artifact, RenderError> {
+        let view = ProgramView::new(header, rows)?;
+        let limit = cap.min((MAX_SHADER_ARTIFACT_BYTES - view.entry_name().len()) as u64) as usize;
+        let emission = (self.emit)(view, limit)?;
+        let target = emission.code.target();
+        if self.target != target {
+            return Err(NC_E_INVALID_ARG.into());
+        }
+        Ok(Artifact {
+            target,
+            code: export_code(emission.code)?,
+            names: emission.names,
+        })
+    }
+}
+
+impl IShaderWriterV1 for Provider {
+    fn writer_profile(&self) -> ComResult<ShaderWriterProfile, NcStatus> {
+        ComResult::Ok(ShaderWriterProfile {
+            target: self.target,
+            revision: PROGRAM_REVISION,
+        })
+    }
+    fn emit_result(&self, program: ComRef<'_, IShaderProgramV1Abi>, max_code_bytes: u64) -> ComResult<ComArc<IShaderEmissionAbi>, NcStatus> {
+        ComResult::from_fn(|| {
+            // A failed table getter prevents the call from acquiring its
+            // input. Completed transfers proceed to operation validation.
+            let (header, rows) = ProgramTables::read(&program)?;
+            ComArc::try_new(Report {
+                result: self.lower(header, &rows, max_code_bytes),
+            })
+        })
+    }
+}
+
+/// The report holds either complete exports or the original operation
+/// status and bounded diagnostic. Transport errors remain on the outer call.
+#[com_object(persist = false, interfaces(IShaderEmission))]
+struct Report {
+    /// Immutable terminal result of one synchronous emission.
+    result: Result<Artifact, RenderError>,
+}
+impl Report {
+    /// All artifact getters return the same operation error on rejection.
+    fn artifact(&self) -> Result<&Artifact, NcStatus> {
+        self.result.as_ref().map_err(|e| e.status)
+    }
+}
+impl IRenderOutcome for Report {
+    fn status(&self) -> ComResult<i32, NcStatus> {
+        ComResult::Ok(self.result.as_ref().map_or_else(|e| e.status, |_| NC_OK).code())
+    }
+    fn message(&self) -> ComResult<ComArc<INcStringAbi>, NcStatus> {
+        ComResult::Ok(NcString::from_utf8_str(self.result.as_ref().err().map_or("", |e| e.message.as_str())))
+    }
+}
+impl IShaderEmission for Report {
+    fn target(&self) -> ComResult<ShaderTarget, NcStatus> {
+        ComResult::from_fn(|| Ok(self.artifact()?.target))
+    }
+    fn code(&self) -> ComResult<ComArc<INcBytesAbi>, NcStatus> {
+        ComResult::from_fn(|| Ok(self.artifact()?.code.clone()))
+    }
+    fn names(&self, mut out: NcOutputWriter<'_, ShaderBindingName>) -> ComResult<(), NcStatus> {
+        ComResult::from_fn(|| {
+            let names = &self.artifact()?.names;
+            if out.offset() != 0 || out.capacity() != names.len() {
+                return Err(NC_E_INVALID_ARG);
+            }
+            out.extend_from_slice(names)
+        })
+    }
+}
