@@ -111,7 +111,7 @@ impl Gpu {
     /// The owner must supply matching live handles or dedicated GLES
     /// dispatch and keep them valid through its last release on this thread.
     #[cfg(not(target_arch = "wasm32"))]
-    pub(crate) unsafe fn open(drawable: ComArc<IDrawableAbi>, request: DrawableRequest, actual: Size) -> Result<Self, String> {
+    pub(crate) unsafe fn open(drawable: ComArc<IDrawableAbi>, request: DrawableRequest, actual: Size) -> Result<Self, crate::gpu::attachment::OpenError> {
         if actual.width <= 0 || actual.height <= 0 {
             return Err("initial drawable extent must be positive".into());
         }
@@ -125,7 +125,7 @@ impl Gpu {
             let core = unsafe { Core::acquire(&drawable, depth_bits) }?;
             #[cfg(any(test, feature = "test-support"))]
             let gl = core.dispatch().clone();
-            let renderer = Renderer::new(core, actual.width as u32, actual.height as u32)?;
+            let renderer = Renderer::from_current(core, actual.width as u32, actual.height as u32);
             Ok(Self {
                 renderer,
                 #[cfg(any(test, feature = "test-support"))]
@@ -147,7 +147,7 @@ impl Gpu {
             }
             // SAFETY: the caller guarantees the exact pair is live for
             // the whole generation. The renderer retains this owner.
-            let window = unsafe { crate::gpu::native_window::NativeWindow::acquire(drawable.clone()) }.map_err(|s| s.to_string())?;
+            let window = unsafe { crate::gpu::native_window::NativeWindow::acquire(drawable.clone()) }?;
             let renderer = Renderer::from_window(window, actual.width as u32, actual.height as u32)?;
             Ok(Self {
                 renderer,

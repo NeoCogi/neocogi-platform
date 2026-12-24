@@ -5,7 +5,10 @@
 //! report before returning Err(RenderError); its text then outlives every COM
 //! object involved. Creation reports exclusively own unpublished result handles.
 use crate::render::abi::*;
-use crate::render::backend::abi::{IRenderEndpointAbi, IRenderEndpointResult, IRenderEndpointResultAbi, IRenderEndpointResultVtblFor};
+use crate::render::backend::abi::{
+    IDrawableAbi, IDrawableResult, IDrawableResultAbi, IDrawableResultVtblFor, IRenderEndpointAbi, IRenderEndpointResult, IRenderEndpointResultAbi,
+    IRenderEndpointResultVtblFor,
+};
 use crate::render::platform::{
     PlatformAbi,
     assembly::{IPlatformBindingResult, IPlatformBindingResultAbi, IPlatformBindingResultVtblFor},
@@ -72,16 +75,26 @@ impl std::error::Error for RenderError {
 /// preserve the original operation code and supply a bounded local explanation.
 /// Derived creation wrappers dereference to this same generated base wrapper.
 pub fn check_outcome(report: &IRenderOutcomeWrapper, operation: &str) -> Result<(), RenderError> {
-    let status = NcStatus::from_code(report.status().into_result().map_err(|status| RenderError::from(status).context(operation))?);
+    match outcome_error(report, operation).map_err(|status| RenderError::from(status).context(operation))? {
+        None => Ok(()),
+        Some(error) => Err(error),
+    }
+}
+
+/// Inspect a report before forwarding it across another COM boundary.
+/// A failed status call propagates directly. Only a completed rejection
+/// supplies an error for a new report. Success never reads diagnostic text.
+pub fn outcome_error(report: &IRenderOutcomeWrapper, operation: &str) -> Result<Option<RenderError>, NcStatus> {
+    let status = NcStatus::from_code(report.status().into_result()?);
     if status.is_ok() {
-        return Ok(());
+        return Ok(None);
     }
     let message = match report.message().into_result().and_then(|text| text.to_string_bounded(MAX_RENDER_ERROR_BYTES)) {
         Ok(message) if !message.is_empty() => message,
         Ok(_) => format!("{operation} failed: {status}"),
         Err(detail_status) => format!("{operation} failed: {status}; error text unavailable: {detail_status}"),
     };
-    Err(RenderError::new(status, message))
+    Ok(Some(RenderError::new(status, message)))
 }
 
 /// Rust callers receive either an exclusive shader or the owned failure from that exact call.
@@ -338,6 +351,34 @@ impl IRenderEndpointResult for EndpointCreation {
 /// failure is an outer call failure and drops any provisional endpoint.
 pub fn render_endpoint_result(result: Result<ComArc<IRenderEndpointAbi>, RenderError>) -> Result<ComBox<IRenderEndpointResultAbi>, NcStatus> {
     ComBox::try_new(EndpointCreation { outcome: Outcome::new(result) })
+}
+
+#[com_object(persist = false, interfaces(IDrawableResult), ownership = exclusive)]
+/// A successful acquisition owns its complete drawable until the first successful transfer.
+struct DrawableCreation {
+    /// Rejection retains only bounded diagnostic data.
+    outcome: Outcome<ComArc<IDrawableAbi>>,
+}
+impl IRenderOutcome for DrawableCreation {
+    /// Expose attachment status without transferring ownership.
+    fn status(&self) -> ComResult<i32, NcStatus> {
+        self.outcome.status().into()
+    }
+    /// Return an independently owned diagnostic.
+    fn message(&self) -> ComResult<ComArc<INcStringAbi>, NcStatus> {
+        self.outcome.message().into()
+    }
+}
+impl IDrawableResult for DrawableCreation {
+    /// Rejections remain readable and a second take fails with RENDER_E_STATE.
+    fn take_drawable(&mut self) -> ComResult<ComArc<IDrawableAbi>, NcStatus> {
+        self.outcome.take().into()
+    }
+}
+/// Package a reserved drawable or its original rejection. Allocation
+/// failure is an outer call failure and drops any provisional drawable.
+pub fn drawable_result(result: Result<ComArc<IDrawableAbi>, RenderError>) -> Result<ComBox<IDrawableResultAbi>, NcStatus> {
+    ComBox::try_new(DrawableCreation { outcome: Outcome::new(result) })
 }
 
 impl crate::render::platform::PlatformWrapper {

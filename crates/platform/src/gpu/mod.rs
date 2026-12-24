@@ -20,6 +20,7 @@ pub mod backends;
 ))]
 pub(crate) mod endpoint;
 
+pub(crate) mod attachment;
 mod budget;
 pub mod command;
 pub mod native;

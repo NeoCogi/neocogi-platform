@@ -168,9 +168,14 @@ impl GLRenderer {
     /// Starts a concrete executor using already owned compatible physical context lifetime.
     pub fn new(core: Rc<Core>, width: u32, height: u32) -> Result<Self, String> {
         core.current()?;
+        Ok(Self::from_current(core, width, height))
+    }
+    /// Construct only CPU state after either verified import or public
+    /// selection. There are no GL calls or provider callbacks here.
+    pub(crate) fn from_current(core: Rc<Core>, width: u32, height: u32) -> Self {
         let gl = core.dispatch().clone();
-        let generic = generic::Executor::new(core.clone())?;
-        Ok(Self {
+        let generic = generic::Executor::new(core.clone());
+        Self {
             gl,
             core,
             width,
@@ -181,7 +186,7 @@ impl GLRenderer {
             fail_begin: false,
             target: DrawTarget::Window,
             generic,
-        })
+        }
     }
     /// Shares hardware lifetime without rendering/submission or input authority.
     pub fn core(&self) -> Rc<Core> {

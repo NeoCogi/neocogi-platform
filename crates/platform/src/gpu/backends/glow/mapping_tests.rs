@@ -16,7 +16,7 @@ fn uploaded_resource_slots_keep_native_names_across_uploads() {
     let gl = Rc::new(unsafe { glow::Context::from_loader_function(|name| video.gl_get_proc_address(name).cast()) });
     // SAFETY: This unique context and its actual parent window become Core-owned.
     let core = unsafe { Core::from_sdl(gl.clone(), window, context) }.unwrap();
-    let mut executor = Executor::new(core.clone()).unwrap();
+    let mut executor = Executor::new(core.clone());
     let gpu = crate::gpu::GpuDevice::<Backend>::new(core).unwrap();
     let domain = gpu
         .create_group(

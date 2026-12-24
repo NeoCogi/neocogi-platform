@@ -14,6 +14,8 @@ struct Target {
     /// Release the checked Metal view before its window, even on rollback.
     #[cfg(target_os = "macos")]
     _metal: MetalView,
+    /// Release presentation after the dedicated view and before the window.
+    _presentation: Presentation,
     /// Must outlive every use of the captured values.
     window: Window,
 }
@@ -44,6 +46,10 @@ impl INativeWindowTarget for Target {
 
 /// Pin the SDL window and construct its backend-facing projections.
 pub(crate) fn drawable(window: &Window) -> Result<ComArc<IDrawableAbi>, NcStatus> {
+    reserved(window, Presentation::reserve(window)?)
+}
+/// Capture native objects only after reserving the matching generation.
+pub(super) fn reserved(window: &Window, presentation: Presentation) -> Result<ComArc<IDrawableAbi>, NcStatus> {
     #[cfg(not(target_os = "macos"))]
     let pair = handles(window)?;
     #[cfg(target_os = "macos")]
@@ -56,6 +62,7 @@ pub(crate) fn drawable(window: &Window) -> Result<ComArc<IDrawableAbi>, NcStatus
         pair,
         #[cfg(target_os = "macos")]
         _metal: metal,
+        _presentation: presentation,
         window: window.clone(),
     })
 }
@@ -296,4 +303,59 @@ fn zero_extent_precedes_native_pair_lookup() {
         );
     }
     assert!(drawable(&window).is_err());
+}
+
+/// Preserve the second extent getter's transport status after Vulkan
+/// surface creation. Real WSI setup must roll back all native references.
+#[cfg(all(test, feature = "vulkan"))]
+mod delayed {
+    use super::*;
+    use crate::{
+        gpu::attachment::OpenError,
+        platform::{binding, tests::native_session},
+    };
+    use neocogi_com_sdk::NC_E_DROPPED;
+    use std::{cell::Cell, rc::Rc};
+
+    /// Retain a real drawable through bootstrap, then fail just its resize read.
+    #[com_object(persist = false, interfaces(IDrawable, INativeWindowTarget))]
+    struct Probe {
+        /// Pins the genuine matched native pair.
+        owner: ComArc<IDrawableAbi>,
+        /// Shared observation of the preflight and WSI queries.
+        reads: Rc<Cell<usize>>,
+    }
+    impl IDrawable for Probe {
+        fn pixel_size(&self) -> ComResult<Size, NcStatus> {
+            let count = self.reads.get() + 1;
+            self.reads.set(count);
+            if count == 1 { self.owner.pixel_size() } else { ComResult::Err(NC_E_DROPPED) }
+        }
+    }
+    impl INativeWindowTarget for Probe {
+        fn handles(&self) -> ComResult<NativeHandlePair, NcStatus> {
+            self.owner.query::<INativeWindowTargetAbi>().unwrap().handles()
+        }
+    }
+    /// A provisional device and surface cannot outlive a failed second read.
+    #[test]
+    #[ignore = "requires a Vulkan surface"]
+    fn second_size_failure_releases_provisional_surface() {
+        let _session = native_session();
+        let sdl = sdl2::init().unwrap();
+        let video = sdl.video().unwrap();
+        let window = create(&video, "WSI observation", Size { width: 32, height: 32 }, binding::profile().drawable).unwrap();
+        let reads = Rc::new(Cell::new(0));
+        let probe: ComArc<IDrawableAbi> = ComArc::new(Probe {
+            owner: drawable(&window).unwrap(),
+            reads: reads.clone(),
+        });
+        let services = binding::Selection::Direct.services().unwrap();
+        // SAFETY: this target forwards the SDL pair and retains its owner.
+        let result = unsafe { services.open(&probe) };
+        assert!(matches!(result, Err(OpenError::Call(NC_E_DROPPED))));
+        assert_eq!(reads.get(), 2);
+        drop(probe);
+        drop(drawable(&window).unwrap());
+    }
 }

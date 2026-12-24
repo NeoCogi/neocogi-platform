@@ -412,11 +412,10 @@ pub(in crate::gpu::backends::glow) struct Executor {
 }
 impl Executor {
     /// Creates only driver-private state and transport; resources remain lazy object-owned realizations.
-    pub(in crate::gpu::backends::glow) fn new(core: Rc<Core>) -> Result<Self, String> {
-        core.current()?;
+    pub(in crate::gpu::backends::glow) fn new(core: Rc<Core>) -> Self {
         let gl = core.dispatch().clone();
         let (retired_tx, retired_rx) = mpsc::channel();
-        Ok(Self {
+        Self {
             gl,
             core,
             active_array: None,
@@ -427,7 +426,7 @@ impl Executor {
             pending_targets: Vec::new(),
             submitted: Vec::new(),
             upload_capacity: Vec::new(),
-        })
+        }
     }
     /// Observe the name without extending any ownership.
     #[cfg(test)]

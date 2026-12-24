@@ -44,7 +44,7 @@ use neocogi_com_sdk::NC_E_INVALID_ARG;
 
 use ash::{khr, vk, Entry};
 use neocogi_platform::render::prelude::*;
-use crate::gpu::native_window::NativeWindow;
+use crate::gpu::{native_window::NativeWindow, attachment::OpenError};
 
 use crate::gpu::resource_guard::ResourceGuard;
 
@@ -90,6 +90,12 @@ impl SurfaceObserver {
 
     /// A single capability observation supplies both extent admission and construction.
     fn select(&self) -> Result<(vk::SurfaceCapabilitiesKHR, vk::Extent2D)> {
+        self.observe().map_err(|error| crate::render::abi::RenderError::from(error).message)
+    }
+
+    /// Preserve failed host calls during initial setup. Reobserve the
+    /// physical extent after device creation, which can take many frames.
+    fn observe(&self) -> std::result::Result<(vk::SurfaceCapabilitiesKHR, vk::Extent2D), OpenError> {
         let caps = self.capabilities()?;
         let Size { width, height } = self.window.size()?;
         Ok((caps, VulkanContext::choose_extent(&caps, width as u32, height as u32)))
@@ -288,7 +294,7 @@ impl VulkanRenderer {
     }
 
     /// Creates native presentation and a private generic executor on the same device.
-    pub(crate) fn from_window(window: NativeWindow, width: u32, height: u32) -> Result<Self> {
+    pub(crate) fn from_window(window: NativeWindow, width: u32, height: u32) -> std::result::Result<Self, OpenError> {
         let context = VulkanContext::new(window, width, height)?;
         let generic = generic::Executor::new(context.core.clone())?;
 
@@ -830,7 +836,7 @@ impl VulkanContext {
     }
 
     /// Creates the Vulkan instance/device state and the first set of swapchain-dependent resources.
-    fn new(window: NativeWindow, width: u32, height: u32) -> Result<Self> {
+    fn new(window: NativeWindow, width: u32, height: u32) -> std::result::Result<Self, OpenError> {
         VulkanRenderer::check_initial_extent(width, height)?;
         // Context creation front-loads the permanent objects: instance/device/queues, the shared
         // command pool, and the initial swapchain-dependent resources.
@@ -922,7 +928,8 @@ impl VulkanContext {
         };
 
         ctx.command_pool = ctx.create_command_pool()?;
-        ctx.recreate_swapchain()?;
+        let (caps, extent) = ctx.surface.observe()?;
+        ctx.recreate_selected(caps, extent)?;
         if ctx.reconfigure {
             return Err("initial Vulkan drawable must be positive".into());
         }

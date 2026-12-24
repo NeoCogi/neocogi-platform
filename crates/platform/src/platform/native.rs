@@ -257,12 +257,9 @@ impl PlatformObject {
         let profile = binding::profile();
         let failure = |error: String| RenderError::new(PLATFORM_E_BACKEND, error);
         let window = window::sdl::create(&host.video, title, size, profile.drawable).map_err(failure)?;
-        #[cfg(feature = "glow")]
-        let drawable = window::sdl::gles::drawable(&window).map_err(failure)?;
-        #[cfg(any(feature = "vulkan", feature = "wgpu"))]
-        let drawable = window::sdl::native::drawable(&window)?;
-        // SAFETY: the private SDL adapter created and owns this exact generation.
-        let opened = unsafe { services.open(&drawable) }?;
+        let source = window::sdl::source(&window, profile.drawable)?;
+        // SAFETY: the SDL provider pins exactly this prepared window.
+        let opened = unsafe { services.acquire(source.as_com_ref()) }?;
         host.queues.try_borrow_mut().map_err(|_| PLATFORM_E_BUSY)?.register(window.id())?;
         Ok(WindowObject {
             attached: opened.attached,

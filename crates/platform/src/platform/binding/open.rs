@@ -2,6 +2,7 @@
 //! Raw drawable import must never be reachable through a generic safe
 //! COM projection supplied with an arbitrary compiler or drawable.
 use super::*;
+use crate::gpu::attachment::OpenError;
 
 /// Empty outside the single generated call. The backend consumes its
 /// authorization before invoking a provider, so nested opens are independent.
@@ -71,6 +72,21 @@ impl Selection {
 }
 
 impl Services {
+    /// Consume exactly one reservation. The source and exclusive report
+    /// are not retained by the endpoint.
+    ///
+    /// # Safety
+    /// Each successful acquisition must satisfy the native contract of open.
+    #[cfg(not(target_arch = "wasm32"))]
+    pub(in crate::platform) unsafe fn acquire(&self, source: ComRef<'_, IDrawableSourceAbi>) -> Result<Opened, OpenError> {
+        let mut report = source.acquire_result(profile().drawable).into_result()?;
+        OpenError::check(&report, "acquire drawable")?;
+        let drawable = report.take_drawable().into_result()?;
+        drop(report);
+        // SAFETY: the trusted source transferred its matching generation.
+        unsafe { self.open(&drawable) }
+    }
+
     /// Authorize exactly one synchronous open. Never hold a mutable
     /// borrow across the vtable call or while inspecting the outcome.
     ///
@@ -82,7 +98,7 @@ impl Services {
         &self,
         drawable: &ComArc<IDrawableAbi>,
         #[cfg(target_arch = "wasm32")] canvas: &web_sys::HtmlCanvasElement,
-    ) -> Result<Opened, RenderError> {
+    ) -> Result<Opened, OpenError> {
         #[cfg(any(test, feature = "test-support", target_arch = "wasm32"))]
         let observed: Rc<Cell<Weak<Device>>> = Rc::default();
         let permit = Permit {
@@ -101,7 +117,7 @@ impl Services {
             .into_result();
         drop(pending);
         let mut report = report?;
-        check_outcome(&report, "open renderer")?;
+        OpenError::check(&report, "open renderer")?;
         let endpoint = report.take_endpoint().into_result()?;
         let attached = Attached::bind(endpoint)?;
         Ok(Opened {
@@ -133,10 +149,10 @@ impl Gate {
         // whose live owners span the entire private call.
         let gpu = unsafe { endpoint::execute::Gpu::open(drawable, profile().drawable, actual) };
         #[cfg(target_arch = "wasm32")]
-        let gpu = endpoint::execute::Gpu::from_canvas(permit.canvas, Some(drawable));
+        let gpu = endpoint::execute::Gpu::from_canvas(permit.canvas, Some(drawable)).map_err(OpenError::from);
         let gpu = match gpu {
             Ok(gpu) => gpu,
-            Err(error) => return render_endpoint_result(Err(RenderError::new(PLATFORM_E_BACKEND, error))),
+            Err(error) => return render_endpoint_result(Err(error.report()?)),
         };
         let device = endpoint::assemble(gpu, profile().writer.target, compiler)?;
         #[cfg(any(test, feature = "test-support", target_arch = "wasm32"))]

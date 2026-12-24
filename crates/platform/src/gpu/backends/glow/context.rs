@@ -7,6 +7,8 @@ use crate::render::{
 };
 #[cfg(not(target_arch = "wasm32"))]
 use neocogi_com_sdk::{ComArc, NcCopyFromBufferOffset};
+#[cfg(not(target_arch = "wasm32"))]
+use crate::gpu::attachment::OpenError;
 use neocogi_platform::render::source::{DriverIdentity, new_driver_identity};
 use std::{cell::RefCell, rc::Rc};
 #[cfg(target_arch = "wasm32")]
@@ -104,20 +106,16 @@ impl Drop for CanvasLoss {
 
 /// Restore the physical binding, preserving the owner's diagnostic.
 #[cfg(not(target_arch = "wasm32"))]
-fn select(context: &ComArc<IGlesContextAbi>) -> Result<(), String> {
-    let report = context.make_current_result().into_result().map_err(|e| e.to_string())?;
-    check_outcome(&report, "select GLES context").map_err(|e| e.to_string())
+fn select(context: &ComArc<IGlesContextAbi>) -> Result<(), OpenError> {
+    let report = context.make_current_result().into_result()?;
+    OpenError::check(&report, "select GLES context")
 }
 
 /// Missing optional symbols return null. A failed call or a truncated
 /// pointer rejects construction even when glow could use a fallback.
 #[cfg(not(target_arch = "wasm32"))]
-fn resolve(context: &ComArc<IGlesContextAbi>, name: &str) -> Result<*const std::ffi::c_void, String> {
-    let address = context
-        .resolve(NcCopyFromBufferOffset::new(0, name.as_bytes()))
-        .into_result()
-        .map_err(|e| e.to_string())?
-        .address;
+fn resolve(context: &ComArc<IGlesContextAbi>, name: &str) -> Result<*const std::ffi::c_void, OpenError> {
+    let address = context.resolve(NcCopyFromBufferOffset::new(0, name.as_bytes())).into_result()?.address;
     Ok(std::ptr::with_exposed_provenance(
         usize::try_from(address).map_err(|_| "GLES address exceeds pointer width")?,
     ))
@@ -131,13 +129,19 @@ impl Core {
     /// the context and its surfaces on this thread until final release.
     #[cfg(not(target_arch = "wasm32"))]
     pub(crate) unsafe fn from_context(gl: Rc<glow::Context>, context: ComArc<IGlesContextAbi>) -> Result<Rc<Self>, String> {
-        let core = Rc::new(Self {
+        select(&context).map_err(|e| crate::render::abi::RenderError::from(e).message)?;
+        Ok(Self::from_current(gl, context))
+    }
+
+    /// No foreign call intervenes between verified selection and adopting
+    /// this dispatch. A repeated selection could fail independently.
+    #[cfg(not(target_arch = "wasm32"))]
+    fn from_current(gl: Rc<glow::Context>, context: ComArc<IGlesContextAbi>) -> Rc<Self> {
+        Rc::new(Self {
             gl,
             state: RefCell::new(State::Live(Physical { context })),
             identity: new_driver_identity(),
-        });
-        core.current()?;
-        Ok(core)
+        })
     }
 
     /// Import the dispatch of a dedicated current ES3 generation.
@@ -147,14 +151,15 @@ impl Core {
     /// a live context and a complete default framebuffer. Resolution must
     /// leave that context selected. Only the owning thread can call it.
     #[cfg(not(target_arch = "wasm32"))]
-    pub(crate) unsafe fn acquire(drawable: &ComArc<IDrawableAbi>, depth_bits: u8) -> Result<Rc<Self>, String> {
-        let context = drawable.query::<IGlesContextAbi>().map_err(|s| s.to_string())?;
+    pub(crate) unsafe fn acquire(drawable: &ComArc<IDrawableAbi>, depth_bits: u8) -> Result<Rc<Self>, OpenError> {
+        let context = drawable.query::<IGlesContextAbi>()?;
         if context.as_raw().object != drawable.as_raw().object {
             return Err("unrelated GLES context".into());
         }
         select(&context)?;
         // glow calls these during construction, before ordinary validation.
         let mut required = [
+            ("glBindFramebuffer", std::ptr::null()),
             ("glGetString", std::ptr::null()),
             ("glGetStringi", std::ptr::null()),
             ("glGetIntegerv", std::ptr::null()),
@@ -162,7 +167,7 @@ impl Core {
         for (name, p) in &mut required {
             *p = resolve(&context, name)?;
             if p.is_null() {
-                return Err(format!("missing GLES function {name}"));
+                return Err(format!("missing GLES function {name}").into());
             }
         }
         let mut failure = None;
@@ -188,12 +193,17 @@ impl Core {
         if !gl.version().is_embedded || gl.version().major < 3 {
             return Err("expected an OpenGL ES 3 context".into());
         }
+        // A supplied context may have a user FBO bound. Validate depth on
+        // the actual presentation target and leave it selected for setup.
+        // SAFETY: this dedicated ES3 context is current with verified dispatch.
+        unsafe {
+            gl.bind_framebuffer(glow::FRAMEBUFFER, None);
+        }
         // SAFETY: the selected context owns this default framebuffer.
         if unsafe { gl.get_parameter_i32(glow::DEPTH_BITS) } < i32::from(depth_bits) {
             return Err("insufficient GLES depth buffer".into());
         }
-        // SAFETY: dispatch was loaded from this exact live projection.
-        unsafe { Self::from_context(Rc::new(gl), context) }
+        Ok(Self::from_current(Rc::new(gl), context))
     }
 
     /// Copy out the owner before a foreign call. Even terminal failure
@@ -212,8 +222,17 @@ impl Core {
     pub(crate) fn present(&self) -> Result<(), String> {
         self.current()?;
         let context = self.context()?;
-        let report = context.swap_result().into_result().map_err(|e| e.to_string())?;
-        check_outcome(&report, "present GLES frame").map_err(|e| e.to_string())
+        let result = context
+            .swap_result()
+            .into_result()
+            .map_err(|e| e.to_string())
+            .and_then(|report| check_outcome(&report, "present GLES frame").map_err(|e| e.to_string()));
+        // A nested callback may have latched terminal failure. A failed
+        // swap has ambiguous acceptance and must never be retried.
+        if let State::Failed(reason) = &*self.state.borrow() {
+            return Err(reason.clone());
+        }
+        result.map_err(|reason| self.lose(reason))
     }
 
     /// Constructs dispatch and observes terminal loss on the exact canvas owned by the context.
@@ -275,7 +294,7 @@ impl Core {
     pub fn current(&self) -> Result<(), String> {
         #[cfg(not(target_arch = "wasm32"))]
         let result = {
-            let result = select(&self.context()?);
+            let result = select(&self.context()?).map_err(|e| crate::render::abi::RenderError::from(e).message);
             // A nested call may have latched failure even if this selection
             // completed. Never dispatch on a generation released meanwhile.
             if let State::Failed(reason) = &*self.state.borrow() {

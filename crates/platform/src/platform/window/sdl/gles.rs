@@ -19,6 +19,8 @@ thread_local! {
 struct Target {
     /// Release the context before its native window.
     context: sdl2::video::GLContext,
+    /// Release presentation after context deletion and before window drop.
+    _presentation: Presentation,
     /// The only window on which this context may draw or present.
     window: Window,
     /// Selection and presentation are frequent and share an immutable success.
@@ -64,17 +66,23 @@ impl IGlesContext for Target {
 }
 
 /// Construct the physical owner without capturing the SDL event pump.
-fn target(window: Window, context: sdl2::video::GLContext) -> Target {
+fn target(window: Window, context: sdl2::video::GLContext, presentation: Presentation) -> Target {
     Target {
         context,
+        _presentation: presentation,
         window,
         success: operation_result(Ok(())),
     }
 }
 
 /// Build a new dedicated context on the host's preconfigured window.
+#[cfg(test)]
 pub(crate) fn drawable(window: &Window) -> Result<ComArc<IDrawableAbi>, String> {
-    ComArc::try_new(target(window.clone(), window.gl_create_context()?)).map_err(|s| s.to_string())
+    reserved(window, Presentation::reserve(window).map_err(|s| s.to_string())?).map_err(|error| RenderError::from(error).message)
+}
+/// Drop the reservation if the native context or its projection fails.
+pub(super) fn reserved(window: &Window, presentation: Presentation) -> Result<ComArc<IDrawableAbi>, crate::gpu::attachment::OpenError> {
+    Ok(ComArc::try_new(target(window.clone(), window.gl_create_context()?, presentation))?)
 }
 impl Core {
     /// Transfer the SDL lifetime beside dispatch resolved for that context.
@@ -84,7 +92,8 @@ impl Core {
     /// unique context owner and never destroy or migrate it through raw
     /// handles. Keep resource namespaces exclusive and stay on the owner thread.
     pub unsafe fn from_sdl(gl: Rc<glow::Context>, window: Window, context: sdl2::video::GLContext) -> Result<Rc<Self>, String> {
-        let context = ComArc::try_new(target(window, context)).map_err(|s| s.to_string())?;
+        let presentation = Presentation::reserve(&window).map_err(|s| s.to_string())?;
+        let context = ComArc::try_new(target(window, context, presentation)).map_err(|s| s.to_string())?;
         // SAFETY: the caller guarantees dispatch and context correspondence.
         unsafe { Self::from_context(gl, context) }
     }
@@ -113,3 +122,6 @@ fn resolve_rejects_malformed_symbol_storage() {
     }
     assert_ne!(gl.resolve(NcCopyFromBufferOffset::new(0, b"glGetString")).into_result().unwrap().address, 0);
 }
+
+#[cfg(test)]
+mod failures;
