@@ -5,7 +5,8 @@
 #![deny(missing_docs)]
 
 extern crate alloc;
-mod backend;
+/// Frame traits and generated backend construction interfaces.
+pub mod backend;
 mod color;
 mod image;
 mod texture;

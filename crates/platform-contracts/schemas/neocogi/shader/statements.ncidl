@@ -1,0 +1,26 @@
+/// Structured statement. Nonempty sub-blocks precede their enclosing row.
+enum ProgramStatement: u8 {
+    /// Local index and optional initializer; absence means zero initialization.
+    Let { local: LocalId, initializer: ComOption<ExprId> },
+    /// Optimizer-only immutable parameter view. The expanded callee cannot write
+    /// caller storage; the caller is suspended until that expansion completes.
+    /// A view retains its origin's stability so escaping values still snapshot
+    /// mutable storage instead of accidentally aliasing it.
+    Borrow { local: LocalId, source: ExprId },
+    /// Optimizer-only capture of one complete store operand at this program point.
+    /// It owns a typed value even when the expression could alias stable storage.
+    Capture { local: LocalId, value: ExprId },
+    /// Validated mutable path and same-typed value. After lowering, a store that
+    /// can skip its write references a captured RHS and captured dynamic indices.
+    Store { destination: ExprId, value: ExprId },
+    /// Scalar condition and two lexical branches.
+    If { condition: ExprId, then_block: StatementSpan, else_block: StatementSpan },
+    /// Optional result matching the function signature.
+    Return(ComOption<ExprId>),
+    /// Reevaluated scalar condition and lexical body.
+    While { condition: ExprId, body: StatementSpan },
+    /// Exit the innermost while loop.
+    Break,
+    /// Resume the innermost while condition.
+    Continue,
+}

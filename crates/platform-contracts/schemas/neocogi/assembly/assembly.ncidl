@@ -1,0 +1,44 @@
+/// Private root construction capability. Ordinary Platform queries cannot recover it.
+interface IPlatformAssembly {
+    /// Validate and retain the compiled backend before publishing a configured root.
+    fn bind_result(&self, backend: &ComArc<IRenderBackend>) -> ComResult<ComBox<IPlatformBindingResult>, Status>;
+}
+
+/// Exclusive result of binding one compiled family.
+interface IPlatformBindingResult: IRenderOutcome {
+    /// Transfer the configured root exactly once on success.
+    fn take_platform(&mut self) -> ComResult<ComArc<Platform>, Status>;
+}
+
+/// Private linked-host integration capability for trusted native objects.
+interface IWindowAttachmentFactory {
+    /// Read the compiled backend's creation requirements without opening a device.
+    fn requirements(&self) -> ComResult<DrawableRequest, Status>;
+    /// Retain the host and register input after opening the endpoint.
+    fn attach_window_result(&self, window: &ComArc<IHostWindow>) -> ComResult<ComBox<IWindowCreationResult>, Status>;
+    /// Acquire graphics synchronously without retaining the source or registering input.
+    fn attach_graphics_result(&self, source: &IDrawableSource) -> ComResult<ComBox<IRenderEndpointResult>, Status>;
+}
+
+/// Separate narrow capability for coordinate conversion during one synchronous call.
+interface IWindowExtent {
+    /// Current backend-resolved extent, usable during submission callbacks.
+    fn size(&self) -> ComResult<Size, Status>;
+}
+
+/// Exclusive registration. Release removes exactly this input route before graphics teardown.
+interface IWindowRegistration {}
+
+/// Host services for a full window, kept separate from the drawable's physical lifetime.
+interface IHostWindow {
+    /// Source associated with this generation.
+    fn drawable_source(&self) -> ComResult<ComArc<IDrawableSource>, Status>;
+    /// Register once for the live attachment. Failure leaves no route installed.
+    fn register_input(&self) -> ComResult<ComBox<IWindowRegistration>, Status>;
+    /// Deliver one transition. Neither the destination nor the extent may escape the call.
+    fn poll(&self, destination: &IInputSink, extent: &IWindowExtent) -> ComResult<PollStatus, Status>;
+    /// Position composition UI using the current resolved extent.
+    fn text_input(&self, area: TextInputArea, extent: &IWindowExtent) -> ComResult<(), Status>;
+    /// Independently owned clipboard with no construction, window or drawable authority.
+    fn clipboard(&self) -> ComResult<ComArc<ITextClipboard>, Status>;
+}

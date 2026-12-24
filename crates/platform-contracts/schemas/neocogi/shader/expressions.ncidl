@@ -1,0 +1,170 @@
+/// One-operand operations.
+enum ProgramUnary: u8 {
+    /// Sign negation for floating-point or signed-integer scalars/vectors.
+    Negate,
+    /// Componentwise boolean negation.
+    Not,
+    /// Componentwise 32-bit integer complement.
+    Complement,
+}
+
+/// Two-operand operations. Only And and Or short circuit.
+enum ProgramBinary: u8 {
+    /// Numeric addition, including compatible matrices and scalar broadcasts.
+    Add,
+    /// Numeric subtraction, including compatible matrices and scalar broadcasts.
+    Subtract,
+    /// Componentwise numeric multiplication or dimension-checked matrix product.
+    Multiply,
+    /// Numeric quotient, with matrix/scalar division lowered by columns.
+    Divide,
+    /// Integer remainder using truncation. Signed lanes return zero for a zero
+    /// divisor and for the minimum signed value with divisor minus one.
+    Remainder,
+    /// Componentwise equality, producing the corresponding boolean shape.
+    Equal,
+    /// Componentwise inequality, producing the corresponding boolean shape.
+    NotEqual,
+    /// Numeric componentwise ordering.
+    Less,
+    /// Numeric componentwise nonstrict ordering.
+    LessEqual,
+    /// Numeric componentwise reverse ordering.
+    Greater,
+    /// Numeric componentwise reverse nonstrict ordering.
+    GreaterEqual,
+    /// Scalar boolean conjunction with short-circuit evaluation.
+    And,
+    /// Scalar boolean disjunction with short-circuit evaluation.
+    Or,
+    /// Componentwise integer bit intersection.
+    BitAnd,
+    /// Componentwise integer bit union.
+    BitOr,
+    /// Componentwise integer exclusive bit union.
+    Xor,
+    /// Integer left shift discarding high bits, with a masked same-shaped unsigned count.
+    ShiftLeft,
+    /// Arithmetic signed or logical unsigned right shift with a masked count.
+    ShiftRight,
+}
+
+/// Portable graphics intrinsics with ordered, eager arguments.
+enum ProgramBuiltin: u8 {
+    /// Absolute value for signed or floating-point values.
+    Abs,
+    /// Componentwise numeric minimum.
+    Min,
+    /// Componentwise numeric maximum.
+    Max,
+    /// Componentwise numeric lower/upper clamping.
+    Clamp,
+    /// Round f32 values toward negative infinity.
+    Floor,
+    /// Round f32 values toward positive infinity.
+    Ceil,
+    /// Fractional part relative to floor.
+    Fract,
+    /// Round f32 values to nearest with even ties.
+    Round,
+    /// Round f32 values toward zero.
+    Trunc,
+    /// Componentwise floating-point square root.
+    Sqrt,
+    /// Componentwise reciprocal square root.
+    InverseSqrt,
+    /// Componentwise sine in radians.
+    Sin,
+    /// Componentwise cosine in radians.
+    Cos,
+    /// Componentwise tangent in radians.
+    Tan,
+    /// Componentwise inverse sine.
+    Asin,
+    /// Componentwise inverse cosine.
+    Acos,
+    /// Componentwise inverse tangent.
+    Atan,
+    /// Two-argument componentwise inverse tangent.
+    Atan2,
+    /// Componentwise natural exponential.
+    Exp,
+    /// Componentwise base-two exponential.
+    Exp2,
+    /// Componentwise natural logarithm.
+    Log,
+    /// Componentwise base-two logarithm.
+    Log2,
+    /// Componentwise floating-point power.
+    Pow,
+    /// Floating-point vector dot product producing f32.
+    Dot,
+    /// Three-component floating-point vector cross product.
+    Cross,
+    /// Floating-point vector unit-direction operation.
+    Normalize,
+    /// Scalar/vector Euclidean length producing f32.
+    Length,
+    /// Distance between same-shaped floating-point vectors.
+    Distance,
+    /// Floating-point vector reflection about a supplied normal.
+    Reflect,
+    /// Componentwise floating-point linear interpolation.
+    Mix,
+    /// Eager scalar/vector selection controlled by scalar or vector booleans.
+    Select,
+    /// Canonical fragment X derivative.
+    Dpdx,
+    /// Canonical signed fragment Y derivative.
+    Dpdy,
+    /// Sum of absolute X/Y derivatives.
+    Fwidth,
+    /// Implicit-derivative paired texture sample, requiring uniform fragment control.
+    Sample,
+    /// Explicit mip-zero paired texture sample.
+    SampleLevel,
+    /// Guarded integer-coordinate mip-zero texel read.
+    Load,
+    /// Mip-zero texture width/height as uvec2.
+    Dimensions,
+    /// Boolean-vector conjunction producing scalar bool.
+    All,
+    /// Boolean-vector disjunction producing scalar bool.
+    Any,
+}
+
+/// Operation of one typed expression. Children precede their sole parent.
+enum ProgramExprKind: u8 {
+    /// Typed scalar constant, with no runtime lookup.
+    Literal(ProgramLiteral),
+    /// Resolved index into the current function's locals.
+    Local(LocalId),
+    /// Resolved read-only module binding.
+    Resource(ResourceId),
+    /// Structure value and validated member index.
+    Field { base: ExprId, member: MemberIndex },
+    /// One to four in-range lanes followed by zero padding.
+    Swizzle { base: ExprId, lanes: [u8; 4], count: u8 },
+    /// Aggregate, integer index, and authoritative element count for guards.
+    Index { base: ExprId, index: ExprId, count: u32 },
+    /// Checked unary operation and its operand.
+    Unary { op: ProgramUnary, operand: ExprId },
+    /// Checked binary operation and ordered operands.
+    Binary { op: ProgramBinary, left: ExprId, right: ExprId },
+    /// Result-type-directed aggregate packing or explicit numeric conversion.
+    Construct(OperandSpan),
+    /// Resolved helper index and ordered value arguments.
+    Call { function: FunctionId, args: OperandSpan },
+    /// Validated intrinsic and its ordered operands.
+    Builtin { op: ProgramBuiltin, args: OperandSpan },
+}
+
+/// One expression occurrence. Explicit local bindings preserve reuse.
+struct ProgramExpression {
+    /// Resolved semantic type.
+    type_id: TypeId,
+    /// Payload interpreted according to its checked discriminant.
+    kind: ProgramExprKind,
+    /// Optional zero-based operand that must stay a runtime value after substitution.
+    runtime_operand: ComOption<u8>,
+}

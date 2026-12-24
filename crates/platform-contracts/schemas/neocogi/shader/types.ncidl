@@ -1,0 +1,81 @@
+/// Portable component families.
+enum ProgramScalar: u8 {
+    /// IEEE 32-bit floating-point components; source literals must be finite.
+    Float,
+    /// Signed two-complement 32-bit integers.
+    Sint,
+    /// Unsigned 32-bit integers.
+    Uint,
+    /// Boolean values, excluded from uniform storage.
+    Bool,
+}
+
+/// Interned semantic type. Distinct structure declarations retain distinct identities.
+enum ProgramType: u8 {
+    /// One component.
+    Scalar(ProgramScalar),
+    /// Two to four lanes of a single component family.
+    Vector { scalar: ProgramScalar, lanes: u8 },
+    /// Two to four columns of two to four floats, with byte stride between columns.
+    Matrix { columns: u8, rows: u8, column_stride: u32 },
+    /// Fixed length of 1 through 4096, with byte stride between elements.
+    Array { element_type: TypeId, count: u32, stride: u32 },
+    /// Fields in declaration order and original structure ordinal for symbol generation.
+    Struct { fields: FieldSpan, symbol_ordinal: u32 },
+    /// No return value, valid only for helpers.
+    Void,
+    /// Opaque texture paired with a sampler. Never a storable value.
+    Texture,
+}
+
+/// Builtin interface values with stage-specific directions.
+enum ProgramBuiltinIo: u8 {
+    /// Vertex clip output or fragment framebuffer-position input, always vec4.
+    Position,
+    /// Vertex input u32 index, including the native base vertex.
+    VertexIndex,
+    /// Vertex input u32 instance index.
+    InstanceIndex,
+    /// Fragment input bool with the renderer's canonical winding.
+    FrontFacing,
+}
+
+/// Binding of an entry parameter, result or interface member.
+enum ProgramBinding: u8 {
+    /// Portable location below sixteen with normalized interpolation.
+    Location { location: u32, qualifier: ShaderQualifier },
+    /// Dedicated stage input or output.
+    Builtin(ProgramBuiltinIo),
+}
+
+/// One typed scalar literal.
+enum ProgramLiteral: u8 {
+    /// Exact IEEE 754 bits of a finite f32, including signed zero.
+    Float(u32),
+    /// Exact signed integer bits.
+    Sint(i32),
+    /// Exact unsigned integer bits.
+    Uint(u32),
+    /// Explicit true or false, without numeric conversion.
+    Bool(bool),
+}
+
+/// Portable layout derived by the frontend and checked independently by the writer.
+struct ProgramTypeInfo {
+    /// Payload interpreted according to its checked discriminant.
+    kind: ProgramType,
+    /// Required alignment in bytes, one for non-storable types.
+    alignment: u32,
+    /// Portable size in bytes, zero for non-storable types.
+    byte_len: u32,
+}
+
+/// One ordered member of a nominal structure.
+struct ProgramField {
+    /// Resolved semantic type.
+    type_id: TypeId,
+    /// Optional interface annotation.
+    binding: ComOption<ProgramBinding>,
+    /// Aligned byte position relative to the structure base.
+    byte_offset: u32,
+}

@@ -5,6 +5,12 @@ rebuild hosts and providers together for ABI v4. Native plugins export
 `nc_get_plugin_descriptor`. Registration and loading return a plugin handle
 whose `acquire_root` method selects a typed root.
 
+Contracts introduces `neocogi.shader`, `neocogi.backend` and `neocogi.assembly`.
+Downstream exhaustive matches on `build::Module` must handle `Shader`, `Backend`
+and `Assembly`. Generate these alongside local renderer and Platform projections
+when using the new interfaces. The assembly namespace imports the existing
+Platform namespace so application interface signatures and digests stay stable.
+
 Shader compilation reports now require `header()` for stage and target. The
 report signature changed while COM ABI v4 stayed in place. Rebuild providers
 and consumers together, including any locally generated bindings.

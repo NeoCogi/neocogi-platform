@@ -52,6 +52,9 @@
 //
 //! Public renderer integration types.
 
+/// Internal renderer assembly contracts shared with trusted host adapters.
+pub mod abi;
+
 use super::texture::TextureError;
 use crate::render::{
     Color,

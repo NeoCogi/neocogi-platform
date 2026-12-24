@@ -3,6 +3,24 @@ use neocogi_com_sdk::{ComInterface, ComArc, ComBytesExt, ComStringExt, NcCopyFro
 
 extern crate self as local_projection;
 
+/// Locally generated shader contracts sharing this consumer's renderer types.
+#[allow(dead_code)]
+mod shader_ir {
+    include!(env!("IDL_NEOCOGI_SHADER"));
+}
+
+/// The host construction projection joins the local platform and backend types.
+#[allow(dead_code)]
+mod assembly {
+    include!(env!("IDL_NEOCOGI_ASSEMBLY"));
+}
+
+/// Local backend selection types also used by the host attachment factory.
+#[allow(dead_code)]
+mod renderer_backend {
+    include!(env!("IDL_NEOCOGI_BACKEND"));
+}
+
 /// These modules match the local locators selected by the build script.
 #[allow(dead_code, clippy::len_without_is_empty)]
 mod graphics {

@@ -1,0 +1,16 @@
+/// Fixed capabilities of one renderer selected at build time.
+struct BackendProfile {
+    /// Graphics target the host must supply before opening a device.
+    drawable: DrawableRequest,
+    /// Expected output and program revision, verified against the writer projection.
+    writer: ShaderWriterProfile,
+}
+
+/// Private device factory. The same identity also projects IShaderWriterV1.
+interface IRenderBackend {
+    /// Available without a display, a current context or a device.
+    fn profile(&self) -> ComResult<BackendProfile, Status>;
+    /// Retain the compatible drawable and fixed compiler for the new endpoint.
+    /// On failure, discard provisional backend resources and leave caller-owned native objects intact.
+    fn open_result(&self, drawable: &ComArc<IDrawable>, compiler: &ComArc<ShaderCompiler>) -> ComResult<ComBox<IRenderEndpointResult>, Status>;
+}

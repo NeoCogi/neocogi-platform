@@ -144,6 +144,9 @@ impl ShaderCode {
     }
 }
 
+/// Typed arena declarations and the synchronous writer boundary.
+pub mod ir;
+
 mod read;
 pub use read::PreparedShader;
 

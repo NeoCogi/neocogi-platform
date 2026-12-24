@@ -6,6 +6,9 @@ fn main() {
     // Generate local renderer and platform bindings with a canonical audio import.
     sources(&[
         (Module::Renderer, "package_projection::gpu_contracts"),
+        (Module::Shader, "package_projection::shader_ir"),
+        (Module::Backend, "package_projection::renderer_backend"),
+        (Module::Assembly, "package_projection::assembly"),
         (Module::Platform, "package_projection::platform_contracts"),
     ])
     .and_then(build)

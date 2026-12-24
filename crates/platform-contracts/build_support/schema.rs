@@ -1,4 +1,4 @@
-//! Build-time source owner for the renderer, audio and platform interfaces.
+//! Build-time source owner for the shared Platform interfaces.
 //!
 //! Declare this package under `[build-dependencies]`. Its packaged `schemas`
 //! directory is the only authored source tree for these namespaces. Consumers
@@ -25,7 +25,23 @@ pub enum Module {
     Audio,
     /// Window, input, clipboard and system-service discovery in render::platform.
     Platform,
+    /// Typed shader program and writer bindings in render::shader::ir.
+    Shader,
+    /// Backend, drawable and endpoint bindings in render::backend::abi.
+    Backend,
+    /// Trusted assembly isolated from public application interface identities.
+    Assembly,
 }
+
+/// Complete set used by local generation and by default import resolution.
+pub(crate) const MODULES: [Module; 6] = [
+    Module::Renderer,
+    Module::Audio,
+    Module::Shader,
+    Module::Backend,
+    Module::Platform,
+    Module::Assembly,
+];
 
 impl Module {
     /// Authored dotted namespace, independent of the consuming package's location.
@@ -34,6 +50,9 @@ impl Module {
             Self::Renderer => "neocogi.renderer",
             Self::Audio => "neocogi.audio",
             Self::Platform => "neocogi.platform",
+            Self::Shader => "neocogi.shader",
+            Self::Backend => "neocogi.backend",
+            Self::Assembly => "neocogi.assembly",
         }
     }
 
@@ -43,6 +62,9 @@ impl Module {
             Self::Renderer => "neocogi_platform_contracts::render::abi",
             Self::Audio => "neocogi_platform_contracts::audio",
             Self::Platform => "neocogi_platform_contracts::render::platform",
+            Self::Shader => "neocogi_platform_contracts::render::shader::ir",
+            Self::Backend => "neocogi_platform_contracts::render::backend::abi",
+            Self::Assembly => "neocogi_platform_contracts::render::platform::assembly",
         }
     }
 }
@@ -66,6 +88,31 @@ const SOURCES: &[(&str, &[u8])] = &[
         include_bytes!("../schemas/neocogi/renderer/resources.ncidl"),
     ),
     ("neocogi/renderer/compiler.ncidl", include_bytes!("../schemas/neocogi/renderer/compiler.ncidl")),
+    (
+        "neocogi/assembly/dependencies.ncidl",
+        include_bytes!("../schemas/neocogi/assembly/dependencies.ncidl"),
+    ),
+    ("neocogi/assembly/assembly.ncidl", include_bytes!("../schemas/neocogi/assembly/assembly.ncidl")),
+    (
+        "neocogi/shader/dependencies.ncidl",
+        include_bytes!("../schemas/neocogi/shader/dependencies.ncidl"),
+    ),
+    (
+        "neocogi/shader/expressions.ncidl",
+        include_bytes!("../schemas/neocogi/shader/expressions.ncidl"),
+    ),
+    ("neocogi/shader/ids.ncidl", include_bytes!("../schemas/neocogi/shader/ids.ncidl")),
+    ("neocogi/shader/program.ncidl", include_bytes!("../schemas/neocogi/shader/program.ncidl")),
+    ("neocogi/shader/statements.ncidl", include_bytes!("../schemas/neocogi/shader/statements.ncidl")),
+    ("neocogi/shader/types.ncidl", include_bytes!("../schemas/neocogi/shader/types.ncidl")),
+    ("neocogi/shader/writer.ncidl", include_bytes!("../schemas/neocogi/shader/writer.ncidl")),
+    ("neocogi/backend/backend.ncidl", include_bytes!("../schemas/neocogi/backend/backend.ncidl")),
+    (
+        "neocogi/backend/dependencies.ncidl",
+        include_bytes!("../schemas/neocogi/backend/dependencies.ncidl"),
+    ),
+    ("neocogi/backend/drawable.ncidl", include_bytes!("../schemas/neocogi/backend/drawable.ncidl")),
+    ("neocogi/backend/endpoint.ncidl", include_bytes!("../schemas/neocogi/backend/endpoint.ncidl")),
 ];
 
 /// Adds concrete operation/path context to failures before any binding generation starts.
@@ -137,7 +184,7 @@ fn materialize(output: &Path) -> Result<PathBuf, BuildError> {
     Ok(root)
 }
 
-/// Configures local generation and imports for the three shared namespaces.
+/// Configures local generation and imports for the shared namespaces.
 ///
 /// Each `local` entry selects an independent emission and its crate-rooted Rust
 /// path. Name this crate through an explicit self alias and include the generated
@@ -158,7 +205,7 @@ fn materialize(output: &Path) -> Result<PathBuf, BuildError> {
 pub fn sources(local: &[(Module, &str)]) -> Result<SharedSources, BuildError> {
     let output = std::env::var_os("OUT_DIR").ok_or(BuildError::MissingEnvironment("OUT_DIR"))?;
     let mut request = SharedSources::new(materialize(Path::new(&output))?);
-    for module in [Module::Renderer, Module::Audio, Module::Platform] {
+    for module in MODULES {
         if !local.iter().any(|(selected, _)| *selected == module) {
             request = request.import(module.name(), module.rust_path());
         }
@@ -171,9 +218,8 @@ pub fn sources(local: &[(Module, &str)]) -> Result<SharedSources, BuildError> {
 
 /// Generates requested bindings, then publishes stable include aliases for canonical modules.
 ///
-/// When generated, `neocogi.renderer`, `neocogi.audio` and `neocogi.platform`
-/// publish `IDL_NEOCOGI_RENDERER`, `IDL_NEOCOGI_AUDIO` and `IDL_NEOCOGI_PLATFORM`
-/// respectively. Consumers select additional modules by exact name in the result
+/// Each requested built-in namespace publishes its corresponding include alias,
+/// for example `neocogi.shader` publishes `IDL_NEOCOGI_SHADER`. Consumers select additional modules by exact name in the result
 /// and publish [`BuildOutput::include`] under their own include aliases.
 /// No include aliases are emitted unless generation succeeds.
 /// Source admission, output ownership and filesystem failures retain the IDL
@@ -186,6 +232,9 @@ pub fn build(request: SharedSources) -> Result<Vec<BuildOutput>, BuildError> {
         (Module::Renderer, "IDL_NEOCOGI_RENDERER"),
         (Module::Audio, "IDL_NEOCOGI_AUDIO"),
         (Module::Platform, "IDL_NEOCOGI_PLATFORM"),
+        (Module::Shader, "IDL_NEOCOGI_SHADER"),
+        (Module::Backend, "IDL_NEOCOGI_BACKEND"),
+        (Module::Assembly, "IDL_NEOCOGI_ASSEMBLY"),
     ] {
         if let Some(output) = modules.iter().find(|output| output.module_name == canonical.name()) {
             println!("cargo::rustc-env={alias}={}", output.include.display());
@@ -201,7 +250,7 @@ mod tests {
     /// Authored modules use the current IDL spelling without deprecated identity policies.
     #[test]
     fn canonical_modules_parse_with_the_pinned_compiler() {
-        for module in [Module::Renderer, Module::Audio, Module::Platform] {
+        for module in MODULES {
             let directory = module.name().replace('.', "/");
             let directory = Path::new(&directory);
             let parts: Vec<_> = SOURCES

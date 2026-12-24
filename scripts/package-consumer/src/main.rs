@@ -4,6 +4,24 @@ use neocogi_platform_contracts::audio as audio_contracts;
 
 extern crate self as package_projection;
 
+/// Locally generated shader contracts sharing this consumer's renderer types.
+#[allow(dead_code)]
+mod shader_ir {
+    include!(env!("IDL_NEOCOGI_SHADER"));
+}
+
+/// The host construction projection joins the local platform and backend types.
+#[allow(dead_code)]
+mod assembly {
+    include!(env!("IDL_NEOCOGI_ASSEMBLY"));
+}
+
+/// Local backend selection types also used by the host attachment factory.
+#[allow(dead_code)]
+mod renderer_backend {
+    include!(env!("IDL_NEOCOGI_BACKEND"));
+}
+
 /// Consumer-owned generated definitions negotiate by COM identity.
 #[allow(dead_code, clippy::len_without_is_empty)]
 mod gpu_contracts {

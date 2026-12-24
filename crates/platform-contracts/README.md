@@ -1,7 +1,8 @@
 # NeoCogi Platform contracts
 
 `neocogi-platform-contracts` owns the canonical NCIDL sources and generated Rust
-bindings in `render::abi`, `audio` and `render::platform`, together with shared types,
+bindings in `render::abi`, `audio`, `render::shader::ir`, `render::backend::abi`,
+`render::platform` and `render::platform::assembly`, together with shared types,
 limits and backend-neutral validation. `render::shader` contains typed shader
 snapshots and bounded readers; the remaining render modules provide frame and
 image constraints, traits, upload producers and typed buffer conveniences. It
@@ -13,7 +14,7 @@ and supplies concrete renderers and their owned shader compilers.
 
 Build scripts enable `build-support` and use `build::{Module, sources, build}`
 for consumer-owned projections or `build::layout` for native resource staging.
-All ten authored schemas live in this archive, are embedded by the helper and
+All authored schemas live in this archive, are embedded by the helper and
 are reconstructed in each consumer's own `OUT_DIR`. The helper maintains only
 the reserved `neocogi-shared-sources` directory. An alias for the outer
 `OUT_DIR` is supported. An existing file, link or junction at the reserved
@@ -22,18 +23,19 @@ entry fails generation before any pruning. This checkout pins the IDL compiler t
 An independent generator consumer declares `neocogi-com-sdk` directly at the
 same version. Rebuild providers and generated consumers together when changing
 the toolchain. The schema determines declaration identities and exact signatures.
-The sibling `neocogi.renderer`, `neocogi.audio` and `neocogi.platform` namespaces
+The sibling `neocogi.renderer`, `neocogi.audio`, `neocogi.shader`,
+`neocogi.backend`, `neocogi.platform` and `neocogi.assembly` namespaces
 live in matching schema folders. For example, pass
 `sources(&[(Module::Audio, "app_projection::audio")])`, declare
 `extern crate self as app_projection`, and include `IDL_NEOCOGI_AUDIO` in `audio`.
-With all three namespaces selected, generated cross-namespace references use those
+With all six namespaces selected, generated cross-namespace references use those
 local paths and Contracts is only a build dependency. Reachable namespaces left
 out of the selection use their canonical Rust definitions and require Contracts
 as a regular dependency. Platform imports its audio service types from the audio
 namespace in either case.
 
-`build` publishes `IDL_NEOCOGI_RENDERER`, `IDL_NEOCOGI_AUDIO` and
-`IDL_NEOCOGI_PLATFORM` for the corresponding canonical modules when generated.
+`build` publishes `IDL_NEOCOGI_RENDERER`, `IDL_NEOCOGI_AUDIO`, `IDL_NEOCOGI_SHADER`,
+`IDL_NEOCOGI_BACKEND`, `IDL_NEOCOGI_ASSEMBLY` and `IDL_NEOCOGI_PLATFORM` for the corresponding canonical modules when generated.
 For a consumer-owned module, look up its exact dotted name in the returned
 `BuildOutput` values and publish `include` with an alias chosen by the consumer.
 This build-script example defines an include for a module with no shared imports.

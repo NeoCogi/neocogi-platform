@@ -1,0 +1,48 @@
+/// Identifies the one output encoding accepted by this CPU-only writer.
+struct ShaderWriterProfile {
+    /// Fixed renderer encoding, independent of the selected source frontend.
+    target: ShaderTarget,
+    /// Supported program contract revision.
+    revision: u32,
+}
+
+/// Namespace of an emitted linker identifier within one shader stage.
+enum ShaderBindingKind: u8 {
+    /// Uniform block name.
+    Uniform,
+    /// Combined image and sampler name.
+    SampledTexture,
+}
+
+/// One native name keyed by the portable binding. Names have no terminator.
+struct ShaderBindingName {
+    /// Must match the program's selected stage.
+    stage: GpuShaderStage,
+    /// Distinguishes a block from a sampled pair at the same slot.
+    kind: ShaderBindingKind,
+    /// Stage-local slot from the portable reflection.
+    slot: u32,
+    /// Number of ASCII identifier bytes in the initialized prefix.
+    length: u8,
+    /// Bounded native identifier followed by zeroes.
+    bytes: [u8; 64],
+}
+
+/// Immutable emission outcome. On failure target, code and names return the operation error.
+interface IShaderEmission: IRenderOutcome {
+    /// Actual encoding, checked against the selected profile on success.
+    fn target(&self) -> ComResult<ShaderTarget, Status>;
+    /// Independently owned UTF-8 or little-endian SPIR-V words, without an entry name.
+    fn code(&self) -> ComResult<ComArc<INcBytes>, Status>;
+    /// Requires offset zero and capacity equal to the number of selected GLSL bindings, at most eight.
+    /// Writes one row per binding. Other targets require zero capacity and return no rows.
+    fn names(&self, out: &mut [ShaderBindingName]) -> ComResult<(), Status>;
+}
+
+/// Offline writer projected by the selected backend before any native initialization.
+interface IShaderWriterV1 {
+    /// Describes the fixed writer independently of the backend's advertised profile.
+    fn writer_profile(&self) -> ComResult<ShaderWriterProfile, Status>;
+    /// Borrow the program for this call only. The caller already deducted the entry name.
+    fn emit_result(&self, program: &IShaderProgramV1, max_code_bytes: u64) -> ComResult<ComArc<IShaderEmission>, Status>;
+}

@@ -1,0 +1,79 @@
+/// Toolkit-independent constraint on the host's native view.
+enum ViewRequirement: u8 {
+    /// No additional view capability.
+    Ordinary,
+    /// Supply a Metal-capable view.
+    Metal,
+}
+
+/// Exact attachment kind requested before host window or context construction.
+enum DrawableRequest: u8 {
+    /// Dedicated ES 3 context with the stated minimum default depth buffer bits.
+    Gles3 { depth_bits: u8 },
+    /// Display and window pair suitable for Vulkan surface creation.
+    VulkanWindow,
+    /// Native pair for device-managed presentation with the specified view type.
+    NativeWindow { view_requirement: ViewRequirement },
+    /// Static browser binding to an existing WebGL2 canvas generation.
+    WebGl2,
+}
+
+/// Supplies one active presentation attachment per physical generation.
+interface IDrawableSource {
+    /// Reserve the matching generation, releasing it on rollback or last drawable drop.
+    fn acquire_result(&self, request: DrawableRequest) -> ComResult<ComBox<IDrawableResult>, Status>;
+}
+
+/// A successful untaken result still owns the generation reservation.
+interface IDrawableResult: IRenderOutcome {
+    /// Transfers the dedicated drawable once on success.
+    fn take_drawable(&mut self) -> ComResult<ComArc<IDrawable>, Status>;
+}
+
+/// Retains only the physical target for its owner thread, independent of input and rendering.
+interface IDrawable {
+    /// Observed physical extent, including zero during suspension.
+    fn pixel_size(&self) -> ComResult<Size, Status>;
+}
+
+/// Address of a native GL entry point for this dedicated current context.
+struct GlProcAddress {
+    /// Zero for unavailable functions. Otherwise checked pointer width and native GL calling convention apply.
+    address: u64,
+}
+
+/// Trusted owner-thread projection of a GLES drawable, including supplied EGL bindings.
+interface IGlesContext {
+    /// Select the original context and its exact read and draw surfaces.
+    fn make_current_result(&self) -> ComResult<ComArc<IRenderOutcome>, Status>;
+    /// Look up an ASCII GL symbol without a terminator. The pointer expires with this drawable.
+    fn resolve(&self, symbol: &[u8]) -> ComResult<GlProcAddress, Status>;
+    /// Present one successfully completed default framebuffer frame.
+    fn swap_result(&self) -> ComResult<ComArc<IRenderOutcome>, Status>;
+}
+
+/// Same-process native pair. Addresses are nonzero owner-thread pointers widened
+/// to u64 unless optional. Integer object IDs are distinct from pointer fields.
+/// A trusted host must keep all objects live through the last drawable release.
+enum NativeHandlePair: u8 {
+    /// Display pointer, screen number, Window ID and VisualID (zero when unknown).
+    Xlib { display: u64, screen: i32, window: u64, visual_id: u64 },
+    /// Wayland display and surface pointers from the same connection.
+    Wayland { display: u64, surface: u64 },
+    /// HWND and issuing HINSTANCE, with zero allowed for an absent instance.
+    Win32 { hwnd: u64, instance: u64 },
+    /// AppKit NSView pointer owned by the main thread.
+    AppKit { view: u64 },
+    /// Android native window pointer.
+    Android { window: u64 },
+    /// UIKit UIView and optional UIViewController pointer, zero when absent.
+    UiKit { view: u64, controller: u64 },
+    /// Windows Runtime CoreWindow pointer.
+    WinRt { window: u64 },
+}
+
+/// Private trusted projection for Vulkan and native WGPU surface construction.
+interface INativeWindowTarget {
+    /// Borrowed native values. The same drawable must survive all surface operations.
+    fn handles(&self) -> ComResult<NativeHandlePair, Status>;
+}

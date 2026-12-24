@@ -11,6 +11,12 @@ extern crate std;
 
 include!(env!("IDL_NEOCOGI_PLATFORM"));
 
+/// Trusted host assembly lives in an independent NCIDL namespace so additions
+/// cannot change the application-facing Platform interface digests.
+pub mod assembly {
+    include!(env!("IDL_NEOCOGI_ASSEMBLY"));
+}
+
 mod helpers;
 pub use helpers::*;
 pub mod path;

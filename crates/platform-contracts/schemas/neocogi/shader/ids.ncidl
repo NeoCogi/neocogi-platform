@@ -1,0 +1,89 @@
+/// Identity of one expression occurrence.
+struct ExprId {
+    /// Absolute zero-based table index within one program generation.
+    index: u32,
+}
+
+/// Identity of one statement.
+struct StmtId {
+    /// Absolute zero-based table index within one program generation.
+    index: u32,
+}
+
+/// Identity of one interned type.
+struct TypeId {
+    /// Absolute zero-based table index within one program generation.
+    index: u32,
+}
+
+/// Identity of one local declaration.
+struct LocalId {
+    /// Absolute zero-based table index within one program generation.
+    index: u32,
+}
+
+/// Identity of one resource declaration.
+struct ResourceId {
+    /// Absolute zero-based table index within one program generation.
+    index: u32,
+}
+
+/// Identity of one function declaration.
+struct FunctionId {
+    /// Absolute zero-based table index within one program generation.
+    index: u32,
+}
+
+/// Identity of one structure field.
+struct MemberIndex {
+    /// Zero-based position relative to the base structure field span.
+    index: u32,
+}
+
+/// Contiguous range of expression occurrence rows.
+struct ExprSpan {
+    /// Inclusive start. Only an empty range may start at the end of its owner.
+    first: ExprId,
+    /// Number of rows. Check addition before computing the exclusive end.
+    count: u32,
+}
+
+/// Contiguous range of statement rows.
+struct StatementSpan {
+    /// Inclusive start. Only an empty range may start at the end of its owner.
+    first: StmtId,
+    /// Number of rows. Check addition before computing the exclusive end.
+    count: u32,
+}
+
+/// Contiguous range of local declaration rows.
+struct LocalSpan {
+    /// Inclusive start. Only an empty range may start at the end of its owner.
+    first: LocalId,
+    /// Number of rows. Check addition before computing the exclusive end.
+    count: u32,
+}
+
+/// Contiguous range of ordered ExprId argument rows.
+struct OperandSpan {
+    /// Inclusive start. Only an empty range may start at the end of its owner.
+    first: u32,
+    /// Number of rows. Check addition before computing the exclusive end.
+    count: u32,
+}
+
+/// Contiguous range of field declaration rows.
+struct FieldSpan {
+    /// Inclusive start. Only an empty range may start at the end of its owner.
+    first: u32,
+    /// Number of rows. Check addition before computing the exclusive end.
+    count: u32,
+}
+
+/// Contiguous range of UTF-8 byte rows.
+struct StringSpan {
+    /// Inclusive start. Only an empty range may start at the end of its owner.
+    first: u32,
+    /// Number of rows. Check addition before computing the exclusive end.
+    count: u32,
+}

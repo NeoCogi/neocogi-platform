@@ -24,7 +24,7 @@ See the [release history](HISTORY.md) for previous COM baselines.
 
 ## Package inputs and verification
 
-The contracts archive owns all ten authored NCIDL files, its generation build.rs,
+The contracts archive owns all authored NCIDL files, its generation build.rs,
 compiled Rust bindings, shared helpers and optional build-support APIs. The SDK
 archive owns implementations and focused tests without a build script or copies
 of generated bindings. Dynamic/build consumers use only the contracts crate; it has
@@ -97,7 +97,7 @@ output directory. The
 consumer then loads the library and uses a second handle to the linked host
 to acquire its root and call the built-in compiler. Both consumers also call the
 packaged Platform audio service. The mixed caller uses canonical audio types and
-the build-only caller uses three local namespaces with custom Rust locators and
+the build-only caller uses six local namespaces with custom Rust locators and
 two consumer-owned namespaces with distinct include aliases.
 The optional stable run builds the shim and both callers without repository
 nightly configuration. The matrix covers the packaged native Glow provider.

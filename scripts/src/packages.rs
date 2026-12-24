@@ -19,7 +19,7 @@ const SDK: &str = "neocogi-platform";
 /// The normal native provider selected by the extracted consumers.
 const SHIM: &str = "neocogi-platform-dylib";
 /// Complete authored declarations, including platform PCM services.
-const SCHEMA_COUNT: usize = 10;
+const SCHEMA_COUNT: usize = 23;
 /// The complete release set; adding a workspace tool must not add a published crate.
 const RELEASE_ORDER: &[&str] = &[CONTRACTS, SDK, SHIM];
 /// Files needed by each implementation package's self-contained README.
@@ -477,6 +477,8 @@ pub(crate) fn qualify(source: &Workspace, allow_dirty: bool, offline: bool, stab
             "test-support,shader-python,glow",
             "--test",
             "python_compiler",
+            "--test",
+            "sexp_compiler",
             "--test",
             "shader_targets",
             "--test",

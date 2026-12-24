@@ -1,0 +1,105 @@
+/// Read-only stage-local binding selected for this entry.
+struct ProgramResource {
+    /// Resolved semantic type.
+    type_id: TypeId,
+    /// Graphics stage of the selected entry.
+    stage: GpuShaderStage,
+    /// Stage-local slot below four, separate for blocks and sampled pairs.
+    slot: u32,
+    /// Portable size in bytes, zero for non-storable types.
+    byte_len: u32,
+    /// Original declaration index within its namespace for stable native symbols.
+    symbol_ordinal: u32,
+}
+
+/// Parameter, lexical local or synthesized temporary belonging to one function.
+struct ProgramLocal {
+    /// Resolved semantic type.
+    type_id: TypeId,
+    /// Only explicitly mutable locals admit writes.
+    mutable: bool,
+    /// Optional interface annotation.
+    binding: ComOption<ProgramBinding>,
+    /// Original declaration index within its namespace for stable native symbols.
+    symbol_ordinal: u32,
+}
+
+/// A helper or the selected entry. Its ownership spans partition the function-local tables.
+struct ProgramFunction {
+    /// Original declaration index within its namespace for stable native symbols.
+    symbol_ordinal: u32,
+    /// All declarations in this function, parameters first.
+    locals: LocalSpan,
+    /// Length of the immutable parameter prefix.
+    parameter_count: u32,
+    /// Return type, including void for a helper without a result.
+    result_type: TypeId,
+    /// Optional annotation on a directly bound return value.
+    result_binding: ComOption<ProgramBinding>,
+    /// Every expression occurrence in this function.
+    expressions: ExprSpan,
+    /// All variable-arity argument slots for this function.
+    operands: OperandSpan,
+    /// All statement rows in this function including nested blocks.
+    statements: StatementSpan,
+    /// Direct statements of the outer block in execution order.
+    body: StatementSpan,
+}
+
+/// Immutable table dimensions. Validate counts and budgets before importing any table.
+struct ProgramHeader {
+    /// One for the initial typed program contract.
+    revision: u32,
+    /// Graphics stage of the selected entry.
+    stage: GpuShaderStage,
+    /// Sole selected entry in the callee-first function table.
+    entry: FunctionId,
+    /// Source entry in the UTF-8 string table.
+    entry_name: StringSpan,
+    /// Function count before selection, including unused trailing helpers for SPIR-V ID reservation.
+    original_function_count: u32,
+    /// Number of function rows in the selected program.
+    function_count: u32,
+    /// Number of resource rows in the selected program.
+    resource_count: u32,
+    /// Number of type rows in the selected program.
+    type_count: u32,
+    /// Number of field rows in the selected program.
+    field_count: u32,
+    /// Number of local rows in the selected program.
+    local_count: u32,
+    /// Number of expression rows in the selected program.
+    expression_count: u32,
+    /// Number of operand rows in the selected program.
+    operand_count: u32,
+    /// Number of statement rows in the selected program.
+    statement_count: u32,
+    /// Length of the UTF-8 table in bytes.
+    string_bytes: u32,
+    /// Sum of all table counts times generated ABI element sizes, excluding this header.
+    table_bytes: u64,
+}
+
+/// Frozen selected program. Each table accepts its exact count at offset zero and initializes every row.
+interface IShaderProgramV1 {
+    /// Metadata for a complete immutable snapshot.
+    fn header(&self) -> ComResult<ProgramHeader, Status>;
+    /// Copy the complete types table in arena order.
+    fn types(&self, out: &mut [ProgramTypeInfo]) -> ComResult<(), Status>;
+    /// Copy the complete fields table in arena order.
+    fn fields(&self, out: &mut [ProgramField]) -> ComResult<(), Status>;
+    /// Copy the complete resources table in arena order.
+    fn resources(&self, out: &mut [ProgramResource]) -> ComResult<(), Status>;
+    /// Copy the complete functions table in arena order.
+    fn functions(&self, out: &mut [ProgramFunction]) -> ComResult<(), Status>;
+    /// Copy the complete locals table in arena order.
+    fn locals(&self, out: &mut [ProgramLocal]) -> ComResult<(), Status>;
+    /// Copy the complete statements table in arena order.
+    fn statements(&self, out: &mut [ProgramStatement]) -> ComResult<(), Status>;
+    /// Copy the complete expressions table in arena order.
+    fn expressions(&self, out: &mut [ProgramExpression]) -> ComResult<(), Status>;
+    /// Copy the complete operands table in arena order.
+    fn operands(&self, out: &mut [ExprId]) -> ComResult<(), Status>;
+    /// Copy the complete strings table in arena order.
+    fn strings(&self, out: &mut [u8]) -> ComResult<(), Status>;
+}

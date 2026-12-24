@@ -646,3 +646,36 @@ below 524,288 bytes for both builds.
 | Vulkan | 460,512 | 503,464 |
 | Glow | 519,992 | 562,496 |
 | WGPU | 2,405,024 | 2,447,288 |
+
+### Typed program and writer bindings
+
+The [shader namespace](../../crates/platform-contracts/schemas/neocogi/shader)
+defines an arena-backed expression and statement tree. The generated Rust
+projection is `render::shader::ir`. A binary operation contains an operator
+and two `ExprId` values. Repeating a local read creates two expression rows
+with the same `LocalId`. Typed indices address only their own table in one
+immutable generation. They carry no storage or cross-generation identity.
+
+The program header advertises nine complete tables. Bulk reads start at
+offset zero, request the advertised count and require exactly that many rows.
+`table_bytes` counts the ABI representations of those rows, excluding the
+header. Operand ranges contain direct child IDs and block ranges contain
+direct statements. Children precede their parent. Declaration references
+may be shared. Each expression or statement occurrence has one structural
+parent or belongs to the outer block. The codec validates payload tags.
+Ownership, bounds, scoping and type rules also require a program reader.
+
+A synchronous writer borrows the program, receives the remaining code quota
+and returns one owned outcome. GLSL link names use a bounded output of at most
+eight records keyed by stage, kind and slot. Other encodings return zero names.
+These interfaces describe the internal migration. Public compilation continues
+through the existing renderer namespace.
+
+The [backend](../../crates/platform-contracts/schemas/neocogi/backend) imports
+the renderer and shader types. The [assembly](../../crates/platform-contracts/schemas/neocogi/assembly)
+imports the backend and the application-facing Platform and renderer types.
+With NCIDL 0.5.0-alpha.1, adding a separate interface to an existing namespace
+changes compatibility digests for existing interfaces there. Independent
+assembly preserves the deployed digests and keeps input and audio out of
+backend-only generation. Native address records require trusted owner-thread
+integration. Decoding a record confers no authority to use its addresses.
