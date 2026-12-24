@@ -818,9 +818,16 @@ exercise that emitter without linking a native WGPU device.
 
 For the workspace min-size Platform dynamic library, LLVM's machine
 outliner factors repeated instruction sequences during final fat LTO.
-The package override retains the workspace deployment flags and does
-not change the dynamic loader requirements. Recheck both Vulkan builds
-against the 524,288-byte ceiling after toolchain changes.
+On `x86_64-unknown-linux-gnu`, the same package override opts just this
+cdylib into packed ELF relative relocations. The vtables and shader
+tables contain many local references. RELR encodes their locations in
+bitmaps, preserving all exports and code. The min-size deployment requires
+a linker supporting `-z pack-relative-relocs` and glibc 2.36 or later.
+Check for `DT_RELR` and the `GLIBC_ABI_DT_RELR` version dependency before
+shipping. Use the regular release profile for older glibc deployments.
+The workspace sets neither flag for normal builds or static applications.
+Recheck both min-size Vulkan builds against the 524,288-byte ceiling after
+toolchain changes.
 
 ### Arena allocation sample
 

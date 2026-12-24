@@ -32,6 +32,11 @@ Use the same profile and target for the library and its application:
 cargo build --locked --profile min-size -p neocogi-platform-dylib
 ```
 
+On `x86_64-unknown-linux-gnu` this workspace's `min-size` library uses
+packed ELF relative relocations. It requires glibc 2.36 or later and a
+linker supporting `-z pack-relative-relocs`. For older glibc hosts build
+with `--release` against a compatible sysroot.
+
 | Feature | Renderer / shader output |
 | --- | --- |
 | `glow` (default) | GLES3 / GLSL ES 3.00 |

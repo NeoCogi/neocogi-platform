@@ -8,7 +8,7 @@ repository.workspace = true
 description = "Thin final COM shared-library entrypoints for NeoCogi Platform"
 publish = ["crates-io"]
 readme = "README.md"
-include = ["Cargo.toml", "README.md", "LICENSE", "src/**", "tests/**", "docs/**"]
+include = ["Cargo.toml", "build.rs", "README.md", "LICENSE", "src/**", "tests/**", "docs/**"]
 
 [lib]
 name = "nc_platform"
@@ -25,3 +25,6 @@ shader-python = ["neocogi-platform/shader-python"]
 [dependencies]
 neocogi-platform.workspace = true
 neocogi-com.workspace = true
+
+[lints.rust]
+unexpected_cfgs = { level = "warn", check-cfg = ['cfg(nc_pack_relative_relocs)'] }
