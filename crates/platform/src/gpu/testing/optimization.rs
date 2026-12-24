@@ -418,6 +418,14 @@ pub fn assert_opaque_pixels(case: &Case, pixels: &[u8]) {
 /// Compare the actual target format without treating opaque presentation alpha as shader output.
 fn assert_target_pixels(case: &Case, pixels: &[u8], opaque: bool) {
     assert_eq!(pixels.len(), 8 * 8 * 4);
+    // Native qualification can also compare the exact readbacks on one
+    // machine. Keep driver tolerance below for portable tests across devices.
+    #[cfg(all(test, not(target_arch = "wasm32")))]
+    if let Some(directory) = std::env::var_os("NEOCOGI_SHADER_PIXEL_DIR") {
+        let target = if opaque { "window" } else { "texture" };
+        let file = std::path::PathBuf::from(directory).join(format!("{}.{target}.rgba", case.name));
+        std::fs::write(file, pixels).unwrap();
+    }
     for row in pixels.as_chunks::<32>().0 {
         for (column, pixel) in row.as_chunks::<4>().0.iter().enumerate() {
             for (channel, (actual, expected)) in pixel.iter().zip(case.row[column]).enumerate() {

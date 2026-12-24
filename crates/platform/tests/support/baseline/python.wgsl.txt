@@ -1,0 +1,9 @@
+364
+entry vs stage 0 target 0
+@vertex fn nc_f0(@builtin(vertex_index) v0: u32) -> @builtin(position) vec4<f32> {
+let v1: array<vec2<f32>, 3> = array<vec2<f32>, 3>(vec2<f32>(-0.8f, -0.8f), vec2<f32>(0.8f, -0.8f), vec2<f32>(0.0f, 0.8f));
+let nc_t0: u32 = v0;
+var nc_t1: vec2<f32> = vec2<f32>();
+if (u32(nc_t0) < 3u) { nc_t1 = (v1)[min(u32(nc_t0), 2u)]; }
+return vec4<f32>(nc_t1, 0.5f, 1.0f);
+}

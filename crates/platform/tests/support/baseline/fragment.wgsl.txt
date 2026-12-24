@@ -1,0 +1,26 @@
+864
+entry fs stage 1 target 0
+in 0 0 2 1
+out 0 0 4 1
+uniform 0 16 -
+texture 0 -
+struct nc_s1 {
+m0: vec4<f32>,
+}
+struct nc_s2 {
+@builtin(position) m0: vec4<f32>,
+@location(0) @interpolate(perspective, center) m1: vec2<f32>,
+}
+@group(3) @binding(0) var<uniform> nc_r1: nc_s1;
+@group(2) @binding(0) var nc_r2: texture_2d<f32>;
+@group(2) @binding(1) var nc_sampler2: sampler;
+fn nc_f0(v0: vec2<f32>) -> vec4<f32> {
+let nc_t0: vec2<i32> = vec2<i32>(0i);
+var nc_t1: vec4<f32> = vec4<f32>();
+if (all(vec2<u32>(nc_t0) < textureDimensions(nc_r2, 0))) { nc_t1 = textureLoad(nc_r2, vec2<i32>(nc_t0), 0); }
+return (nc_runtime_vec4f32(textureSampleLevel(nc_r2, nc_sampler2, v0, 0.0)) + (nc_runtime_vec4f32(nc_t1) * vec4<f32>(0.00001f)));
+}
+@fragment fn nc_f2(v0: nc_s2) -> @location(0) @interpolate(perspective, center) vec4<f32> {
+return (nc_runtime_vec4f32(nc_f0((v0).m1)) * (nc_r1).m0);
+}
+fn nc_runtime_vec4f32(x: vec4<f32>) -> vec4<f32> { return x; }

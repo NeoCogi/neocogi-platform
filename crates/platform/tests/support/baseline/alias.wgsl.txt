@@ -1,0 +1,24 @@
+640
+entry fs stage 1 target 0
+out 0 0 4 1
+uniform 0 4480 -
+struct nc_s0 {
+m0: mat4x4<f32>,
+m1: vec4<f32>,
+}
+struct nc_s1 {
+m0: array<mat4x4<f32>, 64>,
+m1: array<vec4<f32>, 4>,
+m2: array<nc_s0, 4>,
+}
+@group(3) @binding(0) var<uniform> nc_r0: nc_s1;
+@fragment fn nc_f1(@builtin(position) v0: vec4<f32>) -> @location(0) @interpolate(perspective, center) vec4<f32> {
+var v1: array<vec4<f32>, 4> = (nc_r0).m1;
+let v2: array<vec4<f32>, 4> = v1;
+(v1)[0u] = vec4<f32>(1.0f, 1.0f, 0.0f, 1.0f);
+let nc_t0: i32 = (i32(nc_runtime_f32((v0).x)) - 1i);
+var nc_t1: vec4<f32> = vec4<f32>();
+if (u32(nc_t0) < 4u) { nc_t1 = (v2)[min(u32(nc_t0), 3u)]; }
+return nc_t1;
+}
+fn nc_runtime_f32(x: f32) -> f32 { return x; }

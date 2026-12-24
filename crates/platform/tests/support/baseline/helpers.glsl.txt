@@ -1,0 +1,18 @@
+344
+entry fs stage 1 target 2
+out 0 0 4 1
+#version 300 es
+precision highp float;
+precision highp int;
+layout(location=0) out vec4 nc_color0;
+vec4 nc_f0() {
+uint v0 = (10u >> (1u & 31u));
+int v1 = (-2 << (2u & 31u));
+vec2 v2 = normalize(vec2(0.0));
+float v3 = sqrt(-1.0);
+return vec4(v2, (v3 + float(v1)), float(v0));
+}
+void main() {
+vec4 nc_result = nc_f0();
+nc_color0 = nc_result;
+}

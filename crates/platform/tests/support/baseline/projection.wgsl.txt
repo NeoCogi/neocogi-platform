@@ -1,0 +1,17 @@
+280
+entry fs stage 1 target 0
+out 0 0 4 1
+uniform 0 32 -
+struct nc_s1 {
+m0: vec4<f32>,
+}
+struct nc_s2 {
+m0: array<nc_s1, 2>,
+}
+struct nc_s3 {
+m0: vec4<f32>,
+}
+@group(3) @binding(0) var<uniform> nc_r0: nc_s2;
+@fragment fn nc_f1() -> @location(0) @interpolate(perspective, center) vec4<f32> {
+return (nc_s3((((nc_r0).m0)[0u]).m0)).m0;
+}

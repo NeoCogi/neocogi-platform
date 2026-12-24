@@ -608,3 +608,41 @@ Raw reports, all emitted corpus artifacts, deployments, Intel dumps and per-run
 perf counters are retained locally under `/tmp/neocogi-shader-optimization/`
 in `qualified-vulkan/`, `qualified-glow/` and `qualified-wgpu/`. The reusable
 command regenerates this evidence; these temporary paths are not SDK inputs.
+
+### Renderer migration baseline
+
+The fixtures in [tests/support/baseline](../../crates/platform/tests/support/baseline)
+capture the selected artifacts at `d3cf102`. The first line is the exact byte
+budget including the UTF-8 entry point. The remaining header records the entry,
+stage, target, ordered locations, uniforms and samplers using the renderer's
+numeric tags and native names. The body preserves every text byte or every
+SPIR-V word as eight hexadecimal digits in emission order. Keep LF endings.
+Both compiler paths must match this independent reference, including rejection
+one byte below the recorded limit. Review intentional output changes alongside
+their fixture diffs. Tests never regenerate the reference.
+
+Run `cargo test --locked -p neocogi-platform --no-default-features --features
+glow,test-support,shader-python --test sexp_compiler baseline::` and repeat
+with Vulkan and WGPU. To compare CPU costs, use the same profile, toolchain
+and host and append `-- --ignored --nocapture --test-threads=1`. The timing
+probe measures warmed direct and COM compilation with independent result
+destruction. These numbers exclude validation by a graphics driver.
+
+For native readback comparison, set `NEOCOGI_SHADER_PIXEL_DIR` to a fresh,
+existing directory per build and backend. Run the ignored native library test
+`canonical_signed_derivatives_match_window_and_texture_pixels` on Glow with
+SDL's offscreen driver or
+`independent_texture_frames_preserve_pixels_and_native_surface_configuration`
+on Vulkan and WGPU. Each file contains one 8×8 RGBA8 readback in driver order.
+Compare directories on the same driver. The portable per-channel tolerances
+still apply independently.
+
+Linux x86-64, nightly `0d885462f`, locked min-size builds on 24 December 2026
+gave the following single-library sizes. The Vulkan limit remains strictly
+below 524,288 bytes for both builds.
+
+| Backend | Without Python | With Python |
+|---|---:|---:|
+| Vulkan | 460,512 | 503,464 |
+| Glow | 519,992 | 562,496 |
+| WGPU | 2,405,024 | 2,447,288 |

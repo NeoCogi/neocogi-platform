@@ -1,0 +1,18 @@
+497
+entry vs stage 0 target 0
+in 0 0 3 1
+in 1 0 2 1
+out 0 0 2 1
+uniform 0 64 -
+struct nc_s0 {
+m0: mat4x4<f32>,
+}
+struct nc_s2 {
+@builtin(position) m0: vec4<f32>,
+@location(0) @interpolate(perspective, center) m1: vec2<f32>,
+}
+@group(1) @binding(0) var<uniform> nc_r0: nc_s0;
+@vertex fn nc_f1(@location(0) @interpolate(perspective, center) v0: vec3<f32>, @location(1) @interpolate(perspective, center) v1: vec2<f32>) -> nc_s2 {
+return nc_s2((nc_runtime_mat4x4f32((nc_r0).m0) * vec4<f32>(v0, 1.0f)), v1);
+}
+fn nc_runtime_mat4x4f32(x: mat4x4<f32>) -> mat4x4<f32> { return x; }

@@ -1,0 +1,20 @@
+484
+entry vs stage 0 target 2
+#version 300 es
+precision highp float;
+precision highp int;
+vec4 nc_f0(uint v0) {
+vec2 v1[3] = vec2[3](vec2(-0.8, -0.8), vec2(0.8, -0.8), vec2(0.0, 0.8));
+uint nc_t0 = v0;
+vec2 nc_t1 = vec2(0.0);
+if (uint(nc_t0) < 3u) { nc_t1 = (v1)[nc_t0]; }
+return vec4(nc_t1, 0.5, 1.0);
+}
+void main() {
+uint nc_arg0 = 0u;
+nc_arg0 = uint(gl_VertexID);
+vec4 nc_result = nc_f0(nc_arg0);
+gl_Position = nc_result;
+gl_Position.y = -gl_Position.y;
+gl_Position.z = 2.0 * gl_Position.z - gl_Position.w;
+}

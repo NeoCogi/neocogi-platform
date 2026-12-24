@@ -763,3 +763,6 @@ fn es300_emits_standard_derivative_spelling() {
         validate(&shader);
     }
 }
+
+#[path = "support/baseline.rs"]
+mod baseline;

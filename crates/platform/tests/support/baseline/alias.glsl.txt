@@ -1,0 +1,33 @@
+598
+entry fs stage 1 target 2
+out 0 0 4 1
+uniform 0 4480 nc_block_1_0
+#version 300 es
+precision highp float;
+precision highp int;
+struct nc_s0 {
+mat4x4 m0;
+vec4 m1;
+};
+struct nc_s1 {
+mat4x4 m0[64];
+vec4 m1[4];
+nc_s0 m2[4];
+};
+layout(std140) uniform nc_block_1_0 { nc_s1 nc_u_1_0; };
+layout(location=0) out vec4 nc_color0;
+vec4 nc_f1(vec4 v0) {
+vec4 v1[4] = (nc_u_1_0).m1;
+vec4 v2[4] = v1;
+(v1)[0u] = vec4(1.0, 1.0, 0.0, 1.0);
+int nc_t0 = (int((v0).x) - 1);
+vec4 nc_t1 = vec4(0.0);
+if (uint(nc_t0) < 4u) { nc_t1 = (v2)[nc_t0]; }
+return nc_t1;
+}
+void main() {
+vec4 nc_arg0 = vec4(0.0);
+nc_arg0 = gl_FragCoord;
+vec4 nc_result = nc_f1(nc_arg0);
+nc_color0 = nc_result;
+}
