@@ -111,19 +111,15 @@ impl Gpu {
         let actual = pixel_size(&window);
         #[cfg(feature = "glow")]
         {
-            let context = window.gl_create_context()?;
-            window.gl_make_current(&context)?;
-            // SAFETY: SDL selected this live context, and the loader resolves functions for it.
-            let gl = std::rc::Rc::new(unsafe {
-                glow::Context::from_loader_function(|name| {
-                    let pointer = video.gl_get_proc_address(name) as *const _;
-                    #[cfg(any(test, feature = "test-support"))]
-                    let pointer = super::testing::calls::load(name, pointer);
-                    pointer
-                })
-            });
-            // SAFETY: Dispatch was loaded for this exact context, whose unique owner moves into Core.
-            let core = unsafe { Core::from_sdl(gl.clone(), window.clone(), context) }?;
+            let drawable = super::window::sdl::gles::drawable(&window)?;
+            let crate::render::backend::abi::DrawableRequest::Gles3 { depth_bits } = super::binding::profile().drawable else {
+                return Err("incompatible GLES profile".into());
+            };
+            // SAFETY: the SDL adapter owns this dedicated context and all
+            // dispatch entries for the lifetime of the returned projection.
+            let core = unsafe { Core::acquire(&drawable, depth_bits) }?;
+            #[cfg(any(test, feature = "test-support"))]
+            let gl = core.dispatch().clone();
             let renderer = Renderer::new(core, actual.width as u32, actual.height as u32)?;
             Ok(Self {
                 renderer,
@@ -251,7 +247,7 @@ impl Gpu {
             }
             #[cfg(not(target_arch = "wasm32"))]
             if !offscreen {
-                self.window.gl_swap_window();
+                self.renderer.core().present().map_err(FrameError::new)?;
             }
         }
         Ok(completed)

@@ -121,6 +121,10 @@ fn image_block(host: &ComArc<IRenderHostAbi>, resources: &ComArc<IRenderResource
 #[ignore = "requires a native display; GL also supports SDL_VIDEODRIVER=offscreen"]
 fn framebuffer_views_and_image_targets_select_actual_surfaces_without_ui_roles() {
     let _session = native_session();
+    #[cfg(feature = "glow")]
+    use crate::platform::window::sdl::gles::SWAPS;
+    #[cfg(feature = "glow")]
+    let before = SWAPS.get();
     let native = window();
     let window = native.window;
     let probe = native.probe;
@@ -173,6 +177,7 @@ fn framebuffer_views_and_image_targets_select_actual_surfaces_without_ui_roles()
         .unwrap();
     #[cfg(feature = "glow")]
     {
+        assert_eq!(SWAPS.get(), before + 1);
         assert_eq!(pixel(&probe, 4, 32), [255, 0, 0, 255]);
         assert_eq!(pixel(&probe, 12, 12), [0, 0, 255, 255]);
         assert_eq!(
@@ -272,6 +277,10 @@ fn framebuffer_views_and_image_targets_select_actual_surfaces_without_ui_roles()
             .map_err(|error| error.status),
         Err(RENDER_E_OWNER)
     );
+    // Neither successful offscreen rendering nor rejected window
+    // preparation may present the default framebuffer.
+    #[cfg(feature = "glow")]
+    assert_eq!(SWAPS.get(), before + 1);
     image_renderer
         .render(
             RenderInfo {

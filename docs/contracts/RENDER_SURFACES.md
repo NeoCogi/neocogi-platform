@@ -228,3 +228,24 @@ and owner-thread access until release. On construction failure, provisional
 surfaces are destroyed before that owner. On success, WGPU keeps the
 owner past surface destruction. Vulkan retains it in the surface observer
 and combines the drawable's current pixel size with WSI capabilities.
+
+## GLES context and presentation
+
+The [SDL GLES adapter](../../crates/platform/src/platform/window/sdl/gles.rs)
+retains a dedicated context and its window on the same physical identity.
+Only this owner selects the context, resolves symbols and swaps the default
+framebuffer. The existing unsafe `Core::from_sdl` transfers its caller's
+context and matching dispatch to the same owner.
+
+[Glow](../../crates/platform/src/gpu/backends/glow/context.rs) selects the
+generation before creating dispatch and checks the ES version and minimum
+depth for new drawables. The trusted provider guarantees a valid current
+context and all required native entry points. The provider must keep the
+selected generation current throughout resolution. Failed calls abort
+construction. A missing optional symbol returns zero.
+
+Execution, presentation and late deletion reselect the retained context.
+The core never holds a state borrow across a native provider call.
+A selection failure permanently disables dispatch for that generation.
+The frame executor requests exactly one swap after a successful window
+frame and none for an image, failed preparation or abandonment.

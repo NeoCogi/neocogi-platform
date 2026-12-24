@@ -1,5 +1,12 @@
 //! Narrow physical GL lifetime shared by native allocations, never by submission queues.
 use glow::HasContext;
+#[cfg(not(target_arch = "wasm32"))]
+use crate::render::{
+    abi::check_outcome,
+    backend::abi::{IGlesContextAbi, IDrawableAbi},
+};
+#[cfg(not(target_arch = "wasm32"))]
+use neocogi_com_sdk::{ComArc, NcCopyFromBufferOffset};
 use neocogi_platform::render::source::{DriverIdentity, new_driver_identity};
 use std::{cell::RefCell, rc::Rc};
 #[cfg(target_arch = "wasm32")]
@@ -36,17 +43,14 @@ enum State {
     Failed(String),
 }
 
-/// Field order releases the physical context before its window and underlying video lifetime.
+/// This physical projection pins one generation independently of event routing.
 struct Physical {
-    /// SDL owns a real native context, not merely loader function pointers.
+    /// Calls on the native generation select and present this exact binding.
     #[cfg(not(target_arch = "wasm32"))]
-    context: sdl2::video::GLContext,
+    context: ComArc<IGlesContextAbi>,
     /// The browser owns context loss/restoration; the core treats first loss as terminal.
     #[cfg(target_arch = "wasm32")]
     context: WebGl2RenderingContext,
-    /// SDL window clones retain their video subsystem independently of the event pump.
-    #[cfg(not(target_arch = "wasm32"))]
-    window: sdl2::video::Window,
     /// Only the physical generation's loss registration survives the window's input teardown.
     #[cfg(target_arch = "wasm32")]
     loss: CanvasLoss,
@@ -94,22 +98,118 @@ impl Drop for CanvasLoss {
     }
 }
 
+/// Restore the physical binding, preserving the owner's diagnostic.
+#[cfg(not(target_arch = "wasm32"))]
+fn select(context: &ComArc<IGlesContextAbi>) -> Result<(), String> {
+    let report = context.make_current_result().into_result().map_err(|e| e.to_string())?;
+    check_outcome(&report, "select GLES context").map_err(|e| e.to_string())
+}
+
+/// Missing optional symbols return null. A failed call or a truncated
+/// pointer rejects construction even when glow could use a fallback.
+#[cfg(not(target_arch = "wasm32"))]
+fn resolve(context: &ComArc<IGlesContextAbi>, name: &str) -> Result<*const std::ffi::c_void, String> {
+    let address = context
+        .resolve(NcCopyFromBufferOffset::new(0, name.as_bytes()))
+        .into_result()
+        .map_err(|e| e.to_string())?
+        .address;
+    Ok(std::ptr::with_exposed_provenance(
+        usize::try_from(address).map_err(|_| "GLES address exceeds pointer width")?,
+    ))
+}
+
 impl Core {
-    /// Transfers the real SDL lifetime beside dispatch resolved for that context.
+    /// Transfer a trusted context and the dispatch loaded for it.
     ///
     /// # Safety
-    /// `gl` must have been loaded for this live context. The caller transfers the unique context
-    /// owner and must not destroy/migrate it through raw SDL handles or share its resource namespace
-    /// with untracked contexts. Native calls stay on the owner thread.
+    /// Dispatch must target this exact context. The provider must retain
+    /// the context and its surfaces on this thread until final release.
     #[cfg(not(target_arch = "wasm32"))]
-    pub unsafe fn from_sdl(gl: Rc<glow::Context>, window: sdl2::video::Window, context: sdl2::video::GLContext) -> Result<Rc<Self>, String> {
+    pub(crate) unsafe fn from_context(gl: Rc<glow::Context>, context: ComArc<IGlesContextAbi>) -> Result<Rc<Self>, String> {
         let core = Rc::new(Self {
             gl,
-            state: RefCell::new(State::Live(Physical { context, window })),
+            state: RefCell::new(State::Live(Physical { context })),
             identity: new_driver_identity(),
         });
         core.current()?;
         Ok(core)
+    }
+
+    /// Import the dispatch of a dedicated current ES3 generation.
+    ///
+    /// # Safety
+    /// The trusted owner supplies valid functions with the native GLES ABI,
+    /// a live context and a complete default framebuffer. Resolution must
+    /// leave that context selected. Only the owning thread can call it.
+    #[cfg(not(target_arch = "wasm32"))]
+    pub(crate) unsafe fn acquire(drawable: &ComArc<IDrawableAbi>, depth_bits: u8) -> Result<Rc<Self>, String> {
+        let context = drawable.query::<IGlesContextAbi>().map_err(|s| s.to_string())?;
+        if context.as_raw().object != drawable.as_raw().object {
+            return Err("unrelated GLES context".into());
+        }
+        select(&context)?;
+        // glow calls these during construction, before ordinary validation.
+        let mut required = [
+            ("glGetString", std::ptr::null()),
+            ("glGetStringi", std::ptr::null()),
+            ("glGetIntegerv", std::ptr::null()),
+        ];
+        for (name, p) in &mut required {
+            *p = resolve(&context, name)?;
+            if p.is_null() {
+                return Err(format!("missing GLES function {name}"));
+            }
+        }
+        let mut failure = None;
+        // SAFETY: the owner guarantees a current ES3 dispatch with the
+        // correct ABI. The mandatory initialization calls are pinned above.
+        let gl = unsafe {
+            glow::Context::from_loader_function(|name| {
+                if let Some((_, p)) = required.iter().find(|(n, _)| *n == name) {
+                    return *p;
+                }
+                match resolve(&context, name) {
+                    Ok(p) => p,
+                    Err(e) => {
+                        failure.get_or_insert(e);
+                        std::ptr::null()
+                    }
+                }
+            })
+        };
+        if let Some(e) = failure {
+            return Err(e);
+        }
+        if !gl.version().is_embedded || gl.version().major < 3 {
+            return Err("expected an OpenGL ES 3 context".into());
+        }
+        // SAFETY: the selected context owns this default framebuffer.
+        if unsafe { gl.get_parameter_i32(glow::DEPTH_BITS) } < i32::from(depth_bits) {
+            return Err("insufficient GLES depth buffer".into());
+        }
+        // SAFETY: dispatch was loaded from this exact live projection.
+        unsafe { Self::from_context(Rc::new(gl), context) }
+    }
+
+    /// Copy out the owner before a foreign call. Even terminal failure
+    /// must release the physical generation outside the state borrow.
+    #[cfg(not(target_arch = "wasm32"))]
+    fn context(&self) -> Result<ComArc<IGlesContextAbi>, String> {
+        match &*self.state.borrow() {
+            State::Live(physical) => Ok(physical.context.clone()),
+            State::Failed(reason) => Err(reason.clone()),
+        }
+    }
+
+    /// Called once after successful default-framebuffer execution. Never
+    /// retry an ambiguous presentation or present an offscreen image.
+    #[cfg(not(target_arch = "wasm32"))]
+    pub(crate) fn present(&self) -> Result<(), String> {
+        self.current()?;
+        let context = self.context()?;
+        let report = context.swap_result().into_result().map_err(|e| e.to_string())?;
+        check_outcome(&report, "present GLES frame").map_err(|e| e.to_string())
     }
 
     /// Constructs dispatch and observes terminal loss on the exact canvas owned by the context.
@@ -158,22 +258,26 @@ impl Core {
     /// Selects/checks the actual owning context before each supported native execution phase.
     /// A failure permanently tears down this core's context; later Ready handles cannot be reused.
     pub fn current(&self) -> Result<(), String> {
-        let result: Result<(), String> = {
+        #[cfg(not(target_arch = "wasm32"))]
+        let result = {
+            let result = select(&self.context()?);
+            // A nested call may have latched failure even if this selection
+            // completed. Never dispatch on a generation released meanwhile.
+            if let State::Failed(reason) = &*self.state.borrow() {
+                return Err(reason.clone());
+            }
+            result
+        };
+        #[cfg(target_arch = "wasm32")]
+        let result = {
             let state = self.state.borrow();
             match &*state {
                 State::Failed(reason) => return Err(reason.clone()),
                 State::Live(physical) => {
-                    #[cfg(not(target_arch = "wasm32"))]
-                    {
-                        physical.window.gl_make_current(&physical.context)
-                    }
-                    #[cfg(target_arch = "wasm32")]
-                    {
-                        if physical.loss.observed.get() || physical.context.is_context_lost() {
-                            Err(WEBGL_LOSS_REASON.into())
-                        } else {
-                            Ok(())
-                        }
+                    if physical.loss.observed.get() || physical.context.is_context_lost() {
+                        Err(WEBGL_LOSS_REASON.into())
+                    } else {
+                        Ok(())
                     }
                 }
             }
