@@ -1,7 +1,6 @@
 //! SDL subsystem initialization and native event routing remain local to this assembly.
 use super::*;
 use super::input_backlog::{Backlog, Delivery};
-use std::collections::BTreeMap;
 use sdl2::event::{Event, WindowEvent};
 
 /// Position of the first outstanding quit/close, whose delivery survives any input overflow.
@@ -89,10 +88,51 @@ impl WindowQueue {
     }
 }
 
+/// Host-owned SDL input routes, kept in increasing window ID order.
+/// Polling and clipboard lookup are logarithmic. Opening or closing a
+/// window can shift later routes, so no queue reference escapes the borrow.
+#[derive(Default)]
+pub(super) struct Routes(Vec<(u32, WindowQueue)>);
+impl Routes {
+    /// A missing key returns its sorted insertion position.
+    fn find(&self, id: u32) -> Result<usize, usize> {
+        self.0.binary_search_by_key(&id, |&(key, _)| key)
+    }
+    /// Register exactly once, after successful renderer construction.
+    /// A duplicate SDL ID must never replace another window's backlog.
+    fn register(&mut self, id: u32) -> Result<(), NcStatus> {
+        let Err(index) = self.find(id) else { return Err(PLATFORM_E_BUSY) };
+        self.0.try_reserve(1).map_err(|_| neocogi_com_sdk::NC_E_OUT_OF_MEMORY)?;
+        self.0.insert(index, (id, WindowQueue::default()));
+        Ok(())
+    }
+    /// Remove input independently of any retained graphics owners.
+    fn remove(&mut self, id: &u32) {
+        if let Ok(index) = self.find(*id) {
+            self.0.remove(index);
+        }
+    }
+    /// SDL quit reaches every active route exactly once per pending close.
+    fn close_all(&mut self) {
+        for (_, queue) in &mut self.0 {
+            queue.close();
+        }
+    }
+    /// Resolve a native event to its live recipient.
+    pub(super) fn get_mut(&mut self, id: &u32) -> Option<&mut WindowQueue> {
+        let index = self.find(*id).ok()?;
+        Some(&mut self.0[index].1)
+    }
+    /// Clipboard focus is only meaningful for a registered public window.
+    pub(super) fn contains_key(&self, id: &u32) -> bool {
+        self.find(*id).is_ok()
+    }
+}
+
 /// Native host lifetime and per-window event queues, owned entirely within this binary.
 pub(super) struct NativeHost {
     /// Pending events are routed by SDL window identity rather than consumed by another window.
-    pub(super) queues: RefCell<BTreeMap<u32, WindowQueue>>,
+    pub(super) queues: RefCell<Routes>,
     /// SDL permits one event pump; shared interior access rejects reentrant polling.
     pump: RefCell<sdl2::EventPump>,
     /// Windows clipboard projections share one lazy private owner while any projection is live.
@@ -153,9 +193,7 @@ impl NativeHost {
         let mut queues = self.queues.try_borrow_mut().map_err(|_| PLATFORM_E_BUSY)?;
         for event in self.pump.try_borrow_mut().map_err(|_| PLATFORM_E_BUSY)?.poll_iter() {
             if matches!(event, Event::Quit { .. }) {
-                for queue in queues.values_mut() {
-                    queue.close();
-                }
+                queues.close_all();
             } else if let Some(queue) = event.get_window_id().and_then(|window| queues.get_mut(&window)) {
                 queue.push(event);
             }
@@ -219,7 +257,7 @@ impl PlatformObject {
         let window = gpu.window();
         // Compiler composition must succeed before this window gains an input route.
         let logical = neocogi_platform::gpu::GpuDevice::new(gpu.core())?;
-        host.queues.borrow_mut().insert(window.id(), WindowQueue::default());
+        host.queues.try_borrow_mut().map_err(|_| PLATFORM_E_BUSY)?.register(window.id())?;
         let device = Rc::new(Device {
             success: operation_result(Ok(())),
             logical,
@@ -248,6 +286,38 @@ impl Drop for WindowObject {
 #[cfg(test)]
 mod tests {
     use super::*;
+    /// Shifts across the sorted route table preserve each pending FIFO.
+    /// Reusing an ID after removal starts with no events or reserved close.
+    #[test]
+    fn route_registration_preserves_live_queues_and_rejects_duplicates() {
+        let mut routes = Routes::default();
+        for id in [20, 40, 10, 30] {
+            routes.register(id).unwrap();
+            routes.get_mut(&id).unwrap().push(Event::TextInput {
+                timestamp: 0,
+                window_id: id,
+                text: id.to_string(),
+            });
+        }
+        assert_eq!(routes.register(20), Err(PLATFORM_E_BUSY));
+        routes.close_all();
+        routes.close_all();
+        routes.remove(&30);
+        routes.remove(&30);
+        assert!(routes.get_mut(&30).is_none());
+        routes.register(30).unwrap();
+        assert!(routes.get_mut(&30).unwrap().pop().is_none());
+        for id in [40, 10, 20] {
+            let queue = routes.get_mut(&id).unwrap();
+            assert!(matches!(queue.pop(),Some(RoutedInput::Event(Event::TextInput{window_id,text,..})) if window_id==id && text==id.to_string()));
+            assert!(matches!(queue.pop(), Some(RoutedInput::Close)));
+            assert!(queue.pop().is_none());
+            routes.remove(&id);
+            assert!(!routes.contains_key(&id));
+        }
+        assert!(routes.contains_key(&30));
+    }
+
     /// Invalid envelope values reject before SDL/window/device construction.
     #[test]
     fn invalid_window_requests_do_not_initialize_native_services() {

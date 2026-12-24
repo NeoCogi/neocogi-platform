@@ -50,6 +50,13 @@ as a unit. Its position in the input queue returns
 `PLATFORM_E_INPUT_LIMIT` (`-1008`) from `window.poll()` without invoking the
 input sink. Continue polling to receive subsequent transitions.
 
+The SDL host registers one input route per live public window after device
+creation succeeds. A duplicate live ID returns a busy error without changing
+its queue. Routes stay sorted by SDL ID for logarithmic event and clipboard
+lookup. Insert and remove can move later queues. Delivery detaches the event
+before calling a listener. Dropping the public window removes its route even
+if a graphics owner still retains the drawable. A reused ID starts empty.
+
 Each Platform window route can retain 4,096 ordinary transitions and 8 MiB of owned
 queued text. The first overflow reserves one `UiInput::Cancel` after the admitted
 prefix. Input arriving before that cancellation is dequeued is discarded on that
