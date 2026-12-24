@@ -6,7 +6,7 @@ use ProgramExprKind as E;
 use ProgramStatement as S;
 use neocogi_platform_contracts::render::{abi::GpuShaderStage, shader::ShaderQualifier};
 use spirv::{Op, StorageClass as Storage, Decoration as Dec, BuiltIn as Io, GlslStd450Op as Glsl};
-use std::collections::BTreeMap;
+use std::collections::HashMap;
 
 /// Encodes a complete instruction with a bounded, compile-time-selected opcode.
 fn instruction(out: &mut Vec<u32>, op: Op, args: &[u32]) {
@@ -82,8 +82,9 @@ enum LocalValue {
 }
 /// All declaration caches share the SPIR-V result ID namespace. A
 /// discriminated key prevents collisions between unrelated instructions
-/// while allowing a single ordered map implementation for every lookup.
-#[derive(Eq, PartialEq, Ord, PartialOrd)]
+/// while allowing one lookup table. Emission order alone assigns IDs.
+/// No declaration order ever comes from hash iteration.
+#[derive(Eq, PartialEq, Hash)]
 enum Declaration {
     /// Concrete value type.
     Type(Ty),
@@ -108,7 +109,7 @@ struct Writer<'a> {
     /// Next globally unique SPIR-V result ID.
     next: u32,
     /// Interned declarations in the shared result namespace.
-    ids: BTreeMap<Declaration, u32>,
+    ids: HashMap<Declaration, u32>,
     /// Types, constants, and globals in dependency order.
     declarations: Vec<u32>,
     /// Decorations precede declarations in final logical module order.
@@ -178,7 +179,7 @@ fn encode(view: ProgramView<'_>, limit: usize) -> Result<Vec<u32>, CompileError>
         base: 0,
         allocation_failed: false,
         next: 1,
-        ids: BTreeMap::new(),
+        ids: HashMap::new(),
         declarations: Vec::new(),
         annotations: Vec::new(),
         functions: Vec::new(),

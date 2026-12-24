@@ -781,6 +781,11 @@ texture. Stage, binding kind and slot must agree with portable reflection.
 Extra rows, duplicate names, repeated bindings, nonzero padding or missing
 names reject the entire artifact. Other formats must return no names.
 
+The Python resolver and the SPIR-V declaration cache use hash maps only for
+lookup. Syntax order determines generated parameter copies, and ordered
+traversal determines result IDs. No output or diagnostic depends on the
+iteration order of either map.
+
 The Vulkan writer indexes the retained bodies by dense function ID.
 Result ID reservations use the original function count and symbol ordinals, including gaps left by
 pruning. The writer borrows each expression occurrence by ID. It evaluates

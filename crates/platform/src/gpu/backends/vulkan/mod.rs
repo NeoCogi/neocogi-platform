@@ -1007,7 +1007,29 @@ impl VulkanContext {
             .enabled_extension_names(&device_extensions)
             .enabled_features(&device_features);
 
-        unsafe { instance.create_device(physical_device, &device_info, None) }.map_err(|err| format!("create_device failed: {err:?}"))
+        // Load exactly the core API requested at instance creation. The only
+        // device extension, KHR_swapchain, has its own dispatch table. Asking
+        // ash for all later core commands also embeds every unused name and
+        // lookup in the platform library.
+        let mut handle = vk::Device::null();
+        // SAFETY: the selected physical device belongs to this instance.
+        // All queue priorities and extension names live through creation.
+        // No custom allocator is used here or for destruction by Bootstrap.
+        unsafe { (instance.fp_v1_0().create_device)(physical_device, &device_info, std::ptr::null(), &mut handle) }
+            .result()
+            .map_err(|err| format!("create_device failed: {err:?}"))?;
+        let load = |name: &std::ffi::CStr| {
+            // SAFETY: successful creation yielded a live device for this
+            // instance. ash supplies terminated names of device commands.
+            unsafe { instance.get_device_proc_addr(handle, name.as_ptr()) }.map_or(std::ptr::null(), |f| f as *const std::ffi::c_void)
+        };
+        Ok(ash::Device::from_parts_1_3(
+            handle,
+            ash::DeviceFnV1_0::load(load),
+            ash::DeviceFnV1_1::load(load),
+            ash::DeviceFnV1_2::load(|_| std::ptr::null()),
+            ash::DeviceFnV1_3::load(|_| std::ptr::null()),
+        ))
     }
 
     /// Refreshes capabilities for recovery. A minimized drawable defers replacement.

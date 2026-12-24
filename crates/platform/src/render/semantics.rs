@@ -4,7 +4,7 @@
 use neocogi_platform_contracts::render::shader::{ast::ProgramTables, ir::*, IoLocation};
 
 /// Scalar families are deliberately limited to portable 32-bit values and booleans.
-#[derive(Clone, Copy, Debug, Eq, PartialEq, Ord, PartialOrd)]
+#[derive(Clone, Copy, Debug, Eq, PartialEq, Ord, PartialOrd, Hash)]
 pub(crate) enum Scalar {
     /// IEEE 32-bit floating-point components; source literals must be finite.
     Float,
@@ -16,7 +16,7 @@ pub(crate) enum Scalar {
     Bool,
 }
 /// Concrete, finite value types; structures refer to prior declarations only.
-#[derive(Clone, Debug, Eq, PartialEq, Ord, PartialOrd)]
+#[derive(Clone, Debug, Eq, PartialEq, Ord, PartialOrd, Hash)]
 pub(crate) enum Ty {
     /// One portable scalar value.
     Scalar(Scalar),

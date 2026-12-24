@@ -447,6 +447,12 @@ native allocations and device-free byte/capacity receipts until the queue's
 completion callback is observed. That callback owns only an atomic completion
 flag; UI-thread resource owners stay in the executor's completion collection.
 
+The Vulkan backend requests core 1.1 and loads device commands through
+that version. It loads KHR_swapchain separately. The private ash device
+uses ash's unavailable-command handlers for core 1.2 and 1.3, even on newer
+drivers. Raising this ceiling requires changing both the instance request
+and device dispatch initialization.
+
 Vulkan prepares explicit buffers, sampled images, descriptor sets and compatible
 pipelines before target acquisition. Native allocations retain only the physical
 device core and opaque shared accounting. Submitted blocks remain owned through their

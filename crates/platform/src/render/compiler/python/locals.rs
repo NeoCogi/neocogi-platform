@@ -1,6 +1,6 @@
 //! Lexical assignment resolution and inferred mutability, before shared type validation.
 use super::{Diagnostic, Node, Value, SUBSCRIPT, form};
-use std::collections::BTreeMap;
+use std::collections::HashMap;
 
 /// Parameter writes get a private local copy; ordinary locals identify their original declaration.
 #[derive(Clone, Copy)]
@@ -13,7 +13,9 @@ enum Binding {
 /// One function's lexical names and writes; shader resources remain the semantic checker's authority.
 struct Resolver {
     /// Innermost scope is last. Names declared in a suite do not escape it.
-    scopes: Vec<BTreeMap<String, Binding>>,
+    /// Lookup only. Syntax order controls diagnostics and generated copies,
+    /// including repeated names in a signature pending semantic validation.
+    scopes: Vec<HashMap<String, Binding>>,
     /// Original declarations requiring mutable storage.
     written: Vec<usize>,
 }
@@ -74,7 +76,7 @@ impl Resolver {
     }
     /// Every nested branch/loop owns a new scope, matching the existing typed IR contract.
     fn block(&mut self, statements: &mut [Node<'_>]) -> Result<(), Diagnostic> {
-        self.scopes.push(BTreeMap::new());
+        self.scopes.push(HashMap::new());
         for statement in statements {
             let offset = statement.offset;
             let Value::List(values) = &mut statement.value else {
