@@ -710,6 +710,16 @@ may be skipped. A malformed snapshot returns `NC_E_INVALID_ARG`, exceeded limits
 return `NC_E_OUT_OF_RANGE` and failed reservations return `NC_E_OUT_OF_MEMORY`.
 Codec and transport errors propagate unchanged.
 
+The checker constructs generated statement, expression and operand rows
+directly in source order for all configurations. Its module includes
+unselected declarations, several possible stages, forward helper calls and
+stores awaiting capture. Only the selected generation can be admitted as a
+writer input. Lexical maps and arithmetic facts are private to checking.
+The optimizer reads the checked rows immutably and charges each helper one
+unit per expression and statement, four per local and eight per function.
+An operand slot is an edge and has no separate charge. Bounds checks use
+the shared shader access rules.
+
 During the compiler migration, unit tests and `test-support` also freeze
 the optimized program before emission. The three existing writers and the
 arena builder share callee-first selection, including the original order of

@@ -1,6 +1,7 @@
 //! Intraprocedural numeric facts for typed source operations. Each child has
 //! already been checked, including children of calls and aggregate constructors.
-use super::ir::{Binary, Builtin, Expr, Literal, Scalar, Ty, Unary};
+use super::check::Operand;
+use super::ir::{Binary, Builtin, Literal, Scalar, Ty, Unary};
 
 /// At most four numeric lanes. Scalar facts repeat for broadcasting.
 /// Unknown lanes never hide known failures in their neighbors.
@@ -40,7 +41,7 @@ fn convert(to: Scalar, value: Literal) -> Result<Literal, &'static str> {
 
 /// Checked constructor arity guarantees at most four scalar/vector arguments.
 /// Return the operand to keep at runtime when conversion safety is unknown.
-pub(super) fn construct(ty: &Ty, args: &[Expr], inputs: &[Facts; 4]) -> Result<(Facts, Option<u8>), &'static str> {
+pub(super) fn construct(ty: &Ty, args: &[Operand], inputs: &[Facts; 4]) -> Result<(Facts, Option<u8>), &'static str> {
     let (Ty::Scalar(to) | Ty::Vector(to, _)) = *ty else {
         return Ok((UNKNOWN, None));
     };

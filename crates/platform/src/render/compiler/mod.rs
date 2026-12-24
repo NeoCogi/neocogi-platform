@@ -9,9 +9,9 @@
 )]
 
 mod access;
-#[cfg(any(test, feature = "test-support"))]
 mod arena;
 mod arithmetic;
+mod check;
 mod ir;
 mod objects;
 mod optimize;
@@ -125,8 +125,8 @@ impl Compiler {
         }
         let available = budget.min(MAX_SHADER_ARTIFACT_BYTES).checked_sub(entry.len()).ok_or(CompileError::Limit)?;
         let root = syntax::parse(source).map_err(|d| CompileError::Invalid(d.render(source)))?;
-        let mut module = ir::Module::validate(&root).map_err(|d| CompileError::Invalid(d.render(source)))?;
-        optimize::run(&mut module);
+        let checked = ir::Module::validate(&root).map_err(|e| e.render(source))?;
+        let module = optimize::run(checked);
         let index = module.functions.iter().position(|f| f.name == entry && f.stage == Some(stage)).ok_or_else(|| {
             CompileError::Invalid(
                 Diagnostic {

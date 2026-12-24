@@ -42,3 +42,47 @@ pub fn constant_index(tables: &ProgramTables, mut id: ExprId) -> Option<u32> {
         id = child;
     }
 }
+
+/// Root declaration of a pure projection chain.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub enum Root {
+    /// Absolute local ID in the owning function.
+    Local(LocalId),
+    /// Uniform declaration. Opaque textures are never addressable.
+    Uniform(ResourceId),
+}
+
+/// Properties needed before deciding where to evaluate path operands.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct Path {
+    /// Declaration that owns the addressed storage.
+    pub root: Root,
+    /// Some subscript is dynamic or statically out of bounds. A store
+    /// must evaluate its operands before any bounds check can elide it.
+    pub guarded: bool,
+}
+
+/// Classify a checked expression without evaluating any subscript. Handles
+/// direct members and single-lane swizzles. A value computation interrupting
+/// the path forces ordinary expression lowering for the entire chain.
+pub fn path(t: &ProgramTables, mut id: ExprId) -> Option<Path> {
+    use ProgramExprKind::*;
+    let mut guarded = false;
+    loop {
+        let e = t.expressions.get(id.index as usize)?;
+        let previous = match e.kind {
+            Local(i) => return Some(Path { root: Root::Local(i), guarded }),
+            Resource(i) if t.types.get(e.type_id.index as usize)?.kind != ProgramType::Texture => return Some(Path { root: Root::Uniform(i), guarded }),
+            Field { base, .. } | Swizzle { base, count: 1, .. } => base,
+            Index { base, index, count } => {
+                guarded |= constant_index(t, index).is_none_or(|value| value >= count);
+                base
+            }
+            _ => return None,
+        };
+        if previous.index >= id.index {
+            return None;
+        }
+        id = previous;
+    }
+}

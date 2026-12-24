@@ -38,16 +38,6 @@ pub(super) struct Path<'a> {
     pub steps: Vec<Step<'a>>,
 }
 
-impl Path<'_> {
-    /// A store that could skip the write needs eager operands outside the guard.
-    pub(super) fn needs_store_preparation(&self) -> bool {
-        self.steps.iter().any(|step| match step {
-            Step::Index { value, count, .. } => constant_index(value).is_none_or(|index| index >= *count),
-            Step::Member { .. } => false,
-        })
-    }
-}
-
 /// Classifies the complete expression before writers evaluate indices, so a failed
 /// decomposition cannot accidentally evaluate helper calls twice during fallback.
 pub(super) fn path(expression: &Expr) -> Option<Path<'_>> {

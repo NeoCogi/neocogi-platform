@@ -22,8 +22,7 @@ fn selected_occurrences_survive_bulk_transfer() {
         (fn another () (returns f32) (return 2.0)))"#;
     let (program, costs) = {
         let syntax = syntax::parse(source).unwrap();
-        let mut module = Module::validate(&syntax).unwrap();
-        optimize::run(&mut module);
+        let module = optimize::run(Module::validate(&syntax).unwrap());
         let costs = [2, 1].map(|i| {
             let f = &module.functions[i];
             super::visit_block(&f.body, &mut |_| {}) + 4 * f.locals.len() + 8
@@ -78,4 +77,71 @@ fn failed_span_reservation_does_not_append() {
     let mut rows = vec![ExprId { index: 3 }];
     assert!(matches!(super::reserve(&mut rows, usize::MAX), Err(super::CompileError::Limit)));
     assert_eq!(rows, [ExprId { index: 3 }]);
+}
+
+/// Call traversal is by original declaration order even though the source
+/// evaluates the later sibling first. Both siblings use the same leaf.
+#[test]
+fn forward_calls_share_a_callee_and_keep_distinct_arguments() {
+    let src = "(module
+        (fragment main_color ((v f32 (location 0))) (returns vec4 (location 0))
+          (return (vec4 (+ (later v) (earlier v)))))
+        (fn earlier ((v f32)) (returns f32) (return (leaf v)))
+        (fn later ((v f32)) (returns f32) (return (leaf v)))
+        (fn leaf ((v f32)) (returns f32) (return (+ v v))))";
+    let checked = Module::validate(&syntax::parse(src).unwrap()).unwrap();
+    let t = &checked.rows;
+    for (ordinal, f) in t.functions.iter().enumerate() {
+        assert_eq!(f.symbol_ordinal, ordinal as u32);
+        assert_eq!(f.locals.first.index, ordinal as u32);
+        assert_eq!(f.locals.count, 1);
+        for expr in &t.expressions[f.expressions.first.index as usize..(f.expressions.first.index + f.expressions.count) as usize] {
+            if let ProgramExprKind::Local(id) = expr.kind {
+                assert_eq!(id, f.locals.first);
+            }
+        }
+    }
+    assert_eq!(optimize::cost(&t.functions[3]), 16);
+    let module = optimize::run(checked);
+    let program = freeze(&module, 0).unwrap();
+    let view = program.view().unwrap();
+    let rows = view.tables();
+    assert_eq!(rows.functions.iter().map(|f| f.symbol_ordinal).collect::<Vec<_>>(), [3, 1, 2, 0]);
+    let calls = rows
+        .expressions
+        .iter()
+        .filter_map(|e| match e.kind {
+            ProgramExprKind::Call { function, .. } => Some(function.index),
+            _ => None,
+        })
+        .collect::<Vec<_>>();
+    assert_eq!(calls, [0, 0, 2, 1]);
+}
+
+/// A shadowing initializer sees the previous declaration. A use in the
+/// block sees the new one. The return outside sees the parameter again.
+#[test]
+fn checked_rows_bind_shadowing_before_selection() {
+    let src = "(module
+        (fn inactive ((v f32)) (returns f32)
+          (if true (then (let v (+ v 2.0)) (return v)))
+          (return v))
+        (fragment shade () (returns vec4 (location 0)) (return (vec4 0.0))))";
+    let checked = Module::validate(&syntax::parse(src).unwrap()).unwrap();
+    let t = &checked.rows;
+    let inactive = t.functions[0];
+    let reads = t
+        .expressions
+        .iter()
+        .filter_map(|row| match row.kind {
+            ProgramExprKind::Local(id) => Some(id.index),
+            _ => None,
+        })
+        .collect::<Vec<_>>();
+    assert_eq!(reads, [0, 1, 0]);
+    assert_eq!(inactive.statements.count, 4);
+    assert_eq!(inactive.body.count, 2);
+    let module = optimize::run(checked);
+    let program = freeze(&module, 1).unwrap();
+    assert_eq!(program.view().unwrap().header().local_count, 0);
 }
