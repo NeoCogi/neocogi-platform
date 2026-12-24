@@ -247,7 +247,7 @@ macro_rules! tags {
 }
 tags!(Scalar, ProgramScalar, Float, Sint, Uint, Bool);
 tags!(
-    #[cfg(all(feature = "vulkan", any(test, feature = "test-support")))]
+    #[cfg(any(test, feature = "test-support"))]
     BuiltinIo,
     ProgramBuiltinIo,
     Position,

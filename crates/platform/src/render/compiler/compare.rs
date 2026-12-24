@@ -140,7 +140,6 @@ fn expression(a: &ProgramTables, b: &ProgramTables, x: ExprId, y: ExprId) {
 
 /// The candidate must make the same quota decision and produce identical
 /// native bytes. The original result is retained until a target cuts over.
-#[cfg(feature = "vulkan")]
 pub(super) fn emission<T: PartialEq + std::fmt::Debug>(previous: &Result<T, super::CompileError>, candidate: Result<T, super::CompileError>) {
     match (previous, &candidate) {
         (Ok(a), Ok(b)) => assert_eq!(a, b),

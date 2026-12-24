@@ -1,0 +1,282 @@
+//! WGSL source and helpers, independent of native WGPU activation.
+
+use super::writer::traversal::{Writer, Dialect};
+use crate::render::{compiler::CompileError, semantics::*};
+use neocogi_platform_contracts::render::shader::{ast::ProgramView, ir::*, ShaderQualifier};
+use neocogi_platform_contracts::render::abi::GpuShaderStage;
+
+use std::collections::BTreeSet;
+/// Native helpers must be ordered by semantic type, independently of
+/// the order of first use or the allocation order of checked rows.
+#[derive(Default)]
+struct Wgsl {
+    /// WGSL shift operators and types used by the selected functions, in deterministic order.
+    shift_helpers: BTreeSet<(Binary, Ty)>,
+    /// Typed WGSL identities required after expansion of selected functions.
+    runtime_helpers: BTreeSet<Ty>,
+}
+
+/// Lower a borrowed program with an exact upper bound on code bytes.
+pub(crate) fn emit(view: ProgramView<'_>, limit: usize) -> Result<String, CompileError> {
+    Writer::emit(&super::writer::Context::new(view)?, limit, Wgsl::default())
+}
+impl Dialect for Writer<'_, Wgsl> {
+    const MUTABLE: &'static str = "var ";
+    const IMMUTABLE: &'static str = "let ";
+    const LOOP: &'static str = "loop {";
+    const FLOAT: &'static str = "f";
+    fn signed(v: i32) -> String {
+        // The sign is parsed separately, so the magnitude of MIN cannot carry an i suffix.
+        if v == i32::MIN { "i32(-2147483648)".into() } else { format!("{v}i") }
+    }
+    fn bitcast(ty: String) -> String {
+        format!("bitcast<{ty}>")
+    }
+    fn subscript(value: String, count: u32) -> String {
+        // WGSL validates folded subscripts even in a branch that cannot run.
+        // Only the native operand is bounded. The original capture still decides
+        // whether to load or store, so out-of-range accesses never hit an edge.
+        // All indexable IR shapes have at least one element.
+        format!("min(u32({value}), {}u)", count - 1)
+    }
+    fn negate_bool(value: String, _: &Ty) -> String {
+        format!("(!{value})")
+    }
+    fn resource_name(&self, r: ProgramResource) -> String {
+        format!("nc_r{}", r.symbol_ordinal)
+    }
+    fn scalar(&self, s: Scalar) -> &'static str {
+        match s {
+            Scalar::Float => "f32",
+            Scalar::Sint => "i32",
+            Scalar::Uint => "u32",
+            Scalar::Bool => "bool",
+        }
+    }
+    fn ty(&self, t: &Ty) -> String {
+        match t {
+            Ty::Scalar(s) => self.scalar(*s).into(),
+            Ty::Vector(s, n) => {
+                format!("vec{n}<{}>", self.scalar(*s))
+            }
+            Ty::Matrix(c, r) => {
+                format!("mat{c}x{r}<f32>")
+            }
+            Ty::Array(t, n) => {
+                format!("array<{}, {n}>", self.ty(t))
+            }
+            Ty::Struct(i) => format!("nc_s{i}"),
+            Ty::Void => "void".into(),
+            Ty::Texture => unreachable!("opaque image type cannot be emitted as a value"),
+        }
+    }
+
+    fn decl(&self, t: &Ty, name: &str) -> String {
+        format!("{name}: {}", self.ty(t))
+    }
+    fn zero(&self, t: &Ty) -> String {
+        format!("{}()", self.ty(t))
+    }
+    fn preamble(&mut self, _entry: ProgramFunction) {
+        for ty in &self.m.rows.types {
+            let ProgramType::Struct { fields, symbol_ordinal: i } = ty.kind else {
+                continue;
+            };
+            self.line(format!("struct nc_s{i} {{"));
+            for (j, field) in self.m.rows.members(fields).iter().enumerate() {
+                let declaration = self.decl(self.m.ty(field.type_id), &format!("m{j}"));
+                let binding = self.m.field(field.type_id, field.binding.into()).binding;
+                self.line(format!("{}{declaration},", Self::attribute(&binding)));
+            }
+            self.line("}");
+        }
+        for &r in &self.m.rows.resources {
+            let i = r.symbol_ordinal;
+            let name = self.resource_name(r);
+            let ty = self.m.ty(r.type_id);
+            let group = if r.stage == GpuShaderStage::Vertex { 0 } else { 2 };
+            if *ty == Ty::Texture {
+                self.line(format!(
+                    "@group({group}) @binding({}) var {name}: texture_2d<f32>;\n@group({group}) @binding({}) var nc_sampler{i}: sampler;",
+                    r.slot * 2,
+                    r.slot * 2 + 1
+                ));
+            } else {
+                self.line(format!("@group({}) @binding({}) var<uniform> {name}: {};", group + 1, r.slot, self.ty(ty)));
+            }
+        }
+    }
+    fn finish(&mut self, _: ProgramFunction) {
+        for value in std::mem::take(&mut self.dialect.runtime_helpers) {
+            let ty = self.ty(&value);
+            let name = self.runtime_name(&value);
+            self.line(format!("fn {name}(x: {ty}) -> {ty} {{ return x; }}"));
+        }
+        for (op, value) in std::mem::take(&mut self.dialect.shift_helpers) {
+            let name = self.shift_name(op, &value);
+            let count = match value {
+                Ty::Scalar(_) => Ty::Scalar(Scalar::Uint),
+                Ty::Vector(_, lanes) => Ty::Vector(Scalar::Uint, lanes),
+                _ => unreachable!("validated integer shift type"),
+            };
+            let value = self.ty(&value);
+            let count_type = self.ty(&count);
+            let mask = self.shift_mask(&count);
+            let operator = Self::shift_operator(op);
+            self.line(format!(
+                "fn {name}(value: {value}, count: {count_type}) -> {value} {{ return value {operator} (count & {mask}); }}"
+            ));
+        }
+    }
+    fn signature(&mut self, f: ProgramFunction, entry: bool) {
+        let index = f.symbol_ordinal;
+        let attr = |binding: &Option<Binding>| if entry { Self::attribute(binding) } else { String::new() };
+        let params = self.parameters(f, attr);
+        let decoration = if !entry {
+            ""
+        } else if self.m.view.header().stage == GpuShaderStage::Vertex {
+            "@vertex "
+        } else {
+            "@fragment "
+        };
+        let result = self.m.field(f.result_type, f.result_binding.into());
+        let result = if result.ty == Ty::Void {
+            String::new()
+        } else {
+            format!(" -> {}{}", attr(&result.binding), self.ty(&result.ty))
+        };
+        self.line(format!("{decoration}fn nc_f{index}({params}){result} {{"));
+    }
+    fn runtime(&mut self, value: String, ty: &Ty) -> String {
+        self.dialect.runtime_helpers.insert(ty.clone());
+        format!("{}({value})", self.runtime_name(ty))
+    }
+    fn shift(&mut self, op: Binary, left: String, right: String, value: &Ty, _: &Ty) -> String {
+        // Runtime parameters permit defined bit discard even after expansion.
+        let name = self.shift_name(op, value);
+        self.dialect.shift_helpers.insert((op, value.clone()));
+        format!("{name}({left}, {right})")
+    }
+    fn special(&mut self, op: Binary, left: &str, right: &str, a: &Ty, b: &Ty, result: &Ty) -> Option<String> {
+        if op == Binary::Divide
+            && let Ty::Matrix(columns, _) = *result
+        {
+            // WGSL has no matrix division. Rebuild by columns after capturing once.
+            let left = self.snapshot(a, left);
+            let right = self.snapshot(b, right);
+            let columns = (0..columns).map(|i| format!("{left}[{i}] / {right}")).collect::<Vec<_>>();
+            Some(format!("{}({})", self.ty(result), columns.join(", ")))
+        } else {
+            None
+        }
+    }
+    fn intrinsic(&mut self, op: Builtin, args: &[ExprId], ty: &Ty, mut a: Vec<String>) -> String {
+        use Builtin::*;
+        if matches!(op, Sample | SampleLevel | Load | Dimensions) {
+            let ProgramExprKind::Resource(id) = self.m.rows.expression(args[0]).kind else {
+                unreachable!()
+            };
+            let i = self.m.rows.resources[id.index as usize].symbol_ordinal;
+            let image = a.remove(0);
+            match op {
+                Sample => {
+                    return format!("textureSample({image}, nc_sampler{i}, {})", a[0]);
+                }
+                SampleLevel => {
+                    return format!("textureSampleLevel({image}, nc_sampler{i}, {}, 0.0)", a[0]);
+                }
+                Dimensions => {
+                    return format!("textureDimensions({image}, 0)");
+                }
+                Load => {
+                    let coordinate = self.snapshot(self.m.result(args[1]), &a[0]);
+                    let result = self.temporary(ty, None);
+                    let all = format!("all(vec2<u32>({coordinate}) < textureDimensions({image}, 0))");
+                    let load = format!("textureLoad({image}, vec2<i32>({coordinate}), 0)");
+                    self.line(format!("if ({all}) {{ {result} = {load}; }}"));
+                    return result;
+                }
+                _ => unreachable!(),
+            }
+        }
+        if op == Select {
+            return format!("select({}, {}, {})", a[0], a[1], a[2]);
+        }
+        let name = match op {
+            Abs => "abs",
+            Min => "min",
+            Max => "max",
+            Clamp => "clamp",
+            Floor => "floor",
+            Ceil => "ceil",
+            Fract => "fract",
+            Round => "round",
+            Trunc => "trunc",
+            Sqrt => "sqrt",
+            InverseSqrt => "inverseSqrt",
+            Sin => "sin",
+            Cos => "cos",
+            Tan => "tan",
+            Asin => "asin",
+            Acos => "acos",
+            Atan => "atan",
+            Atan2 => "atan2",
+            Exp => "exp",
+            Exp2 => "exp2",
+            Log => "log",
+            Log2 => "log2",
+            Pow => "pow",
+            Dot => "dot",
+            Cross => "cross",
+            Normalize => "normalize",
+            Length => "length",
+            Distance => "distance",
+            Reflect => "reflect",
+            Mix => "mix",
+            Dpdx => "dpdx",
+            Dpdy => "dpdy",
+            Fwidth => "fwidth",
+            All => "all",
+            Any => "any",
+            _ => unreachable!(),
+        };
+        format!("{name}({})", a.join(", "))
+    }
+}
+impl Writer<'_, Wgsl> {
+    /// Interface qualifiers are emitted only on WGSL entry parameters and structure members.
+    fn attribute(binding: &Option<Binding>) -> String {
+        match binding {
+            Some(Binding::Builtin(b)) => format!(
+                "@builtin({}) ",
+                match b {
+                    BuiltinIo::Position => "position",
+                    BuiltinIo::VertexIndex => "vertex_index",
+                    BuiltinIo::InstanceIndex => "instance_index",
+                    BuiltinIo::FrontFacing => "front_facing",
+                }
+            ),
+            Some(Binding::Location(value)) => {
+                let qualifier = match value.qualifier {
+                    ShaderQualifier::Flat => "flat",
+                    ShaderQualifier::PerspectiveCenter => "perspective, center",
+                    ShaderQualifier::PerspectiveCentroid => "perspective, centroid",
+                    _ => unreachable!("validated qualifier"),
+                };
+                format!("@location({}) @interpolate({qualifier}) ", value.location)
+            }
+            None => String::new(),
+        }
+    }
+    /// A private helper name is keyed by direction, integer signedness and lane width.
+    fn shift_name(&self, op: Binary, value: &Ty) -> String {
+        let direction = if op == Binary::ShiftLeft { "left" } else { "right" };
+        let scalar = self.scalar(value.scalar().unwrap());
+        format!("nc_shift_{direction}_{scalar}_{}", value.lanes())
+    }
+    /// Scalar, vector and matrix type spellings are distinct after stripping
+    /// WGSL generic delimiters. No aggregate can require a runtime operand.
+    fn runtime_name(&self, ty: &Ty) -> String {
+        format!("nc_runtime_{}", self.ty(ty).replace(['<', '>'], ""))
+    }
+}

@@ -17,9 +17,15 @@ pub mod webgl;
 #[cfg(all(feature = "wgpu", not(target_arch = "wasm32")))]
 pub mod wgpu;
 
-// Keep the new CPU-only reader under the comparison gate until cutover.
+// Compare all CPU writers independently of device and window activation.
+#[cfg(all(any(feature = "glow", feature = "webgl"), any(test, feature = "test-support")))]
+#[path = "glow/glsl.rs"]
+pub(crate) mod glsl;
 #[cfg(all(feature = "vulkan", any(test, feature = "test-support")))]
 #[path = "vulkan/spv.rs"]
 pub(crate) mod spv;
-#[cfg(all(feature = "vulkan", any(test, feature = "test-support")))]
+#[cfg(any(test, feature = "test-support"))]
+#[path = "wgpu/wgsl.rs"]
+pub(crate) mod wgsl;
+#[cfg(any(test, feature = "test-support"))]
 pub(crate) mod writer;

@@ -748,3 +748,11 @@ projection indices in root-to-leaf order and retains the evaluated values
 when binding an immutable uniform alias. Whole snapshots stay in SSA. A
 dynamic subscript into a captured matrix or array requires addressable
 storage for the original aggregate. This CPU path requires no device.
+
+The same comparison applies to GLSL ES and WGSL under the test gates.
+The shared text traversal owns lexical order, alias snapshots, bounds
+guards and bounded output. Each dialect supplies its own type spelling,
+conversions, builtins and entry declarations. Glow and WebGL share one
+ES300 emitter. WGSL collects runtime and shift helpers by semantic type,
+even when the retained type IDs appear in a different order. Tests can
+exercise that emitter without linking a native WGPU device.

@@ -1,0 +1,357 @@
+//! OpenGL ES 3.00 source shared by native Glow and browser WebGL.
+
+use super::writer::traversal::{Writer, Dialect};
+use crate::render::{compiler::CompileError, semantics::*};
+use neocogi_platform_contracts::render::shader::{ast::ProgramView, ir::*, ShaderQualifier};
+use neocogi_platform_contracts::render::abi::GpuShaderStage;
+use super::writer::Field;
+/// No additional helper collection is needed for ES300.
+struct Glsl;
+
+/// Stage-distinct block names are part of the compiler's native reflection contract.
+pub(crate) fn block_name(r: &ProgramResource) -> String {
+    format!("nc_block_{}_{}", r.stage.raw(), r.slot)
+}
+/// Texture and implicit sampler become one native ES300 sampler.
+pub(crate) fn texture_name(r: &ProgramResource) -> String {
+    format!("nc_texture_{}_{}", r.stage.raw(), r.slot)
+}
+
+/// Lower a borrowed program with an exact upper bound on code bytes.
+pub(crate) fn emit(view: ProgramView<'_>, limit: usize) -> Result<String, CompileError> {
+    Writer::emit(&super::writer::Context::new(view)?, limit, Glsl)
+}
+impl Dialect for Writer<'_, Glsl> {
+    const MUTABLE: &'static str = "";
+    const IMMUTABLE: &'static str = "";
+    const LOOP: &'static str = "while (true) {";
+    const FLOAT: &'static str = "";
+    fn signed(v: i32) -> String {
+        v.to_string()
+    }
+    fn bitcast(ty: String) -> String {
+        ty
+    }
+    fn subscript(value: String, _: u32) -> String {
+        value
+    }
+    fn negate_bool(value: String, ty: &Ty) -> String {
+        if ty.lanes() > 1 { format!("not({value})") } else { format!("(!{value})") }
+    }
+    fn resource_name(&self, r: ProgramResource) -> String {
+        if self.m.rows.kind(r.type_id) == ProgramType::Texture {
+            texture_name(&r)
+        } else {
+            format!("nc_u_{}_{}", r.stage.raw(), r.slot)
+        }
+    }
+    fn scalar(&self, s: Scalar) -> &'static str {
+        match s {
+            Scalar::Float => "float",
+            Scalar::Sint => "int",
+            Scalar::Uint => "uint",
+            Scalar::Bool => "bool",
+        }
+    }
+    fn ty(&self, t: &Ty) -> String {
+        match t {
+            Ty::Scalar(s) => self.scalar(*s).into(),
+            Ty::Vector(s, n) => {
+                format!(
+                    "{}{n}",
+                    match s {
+                        Scalar::Float => "vec",
+                        Scalar::Sint => "ivec",
+                        Scalar::Uint => "uvec",
+                        Scalar::Bool => "bvec",
+                    }
+                )
+            }
+            Ty::Matrix(c, r) => {
+                format!("mat{c}x{r}")
+            }
+            Ty::Array(t, n) => {
+                format!("{}[{n}]", self.ty(t))
+            }
+            Ty::Struct(i) => format!("nc_s{i}"),
+            Ty::Void => "void".into(),
+            Ty::Texture => unreachable!("opaque image type cannot be emitted as a value"),
+        }
+    }
+    /// Variable/member declarations avoid invalid GLSL `T[N] name` syntax.
+    fn decl(&self, t: &Ty, name: &str) -> String {
+        match t {
+            Ty::Array(base, n) => self.decl(base, &format!("{name}[{n}]")),
+            _ => format!("{} {name}", self.ty(t)),
+        }
+    }
+    /// Explicit zero values initialize all private state and out-of-range reads.
+    fn zero(&self, t: &Ty) -> String {
+        match t {
+            Ty::Scalar(Scalar::Bool) => "false".into(),
+            Ty::Scalar(Scalar::Uint) => "0u".into(),
+            Ty::Scalar(Scalar::Sint) => "0".into(),
+            Ty::Scalar(Scalar::Float) => "0.0".into(),
+            Ty::Vector(s, _) => format!("{}({})", self.ty(t), self.zero(&Ty::Scalar(*s))),
+            Ty::Matrix(..) => format!("{}(0.0)", self.ty(t)),
+            Ty::Array(base, n) => format!("{}({})", self.ty(t), (0..*n).map(|_| self.zero(base)).collect::<Vec<_>>().join(",")),
+            Ty::Struct(i) => format!(
+                "{}({})",
+                self.ty(t),
+                self.m.members(*i).iter().map(|f| self.zero(self.m.ty(f.type_id))).collect::<Vec<_>>().join(",")
+            ),
+            Ty::Void => String::new(),
+            Ty::Texture => unreachable!("opaque image has no zero initializer"),
+        }
+    }
+    fn preamble(&mut self, entry: ProgramFunction) {
+        self.line("#version 300 es\nprecision highp float;\nprecision highp int;");
+
+        for ty in &self.m.rows.types {
+            let ProgramType::Struct { fields, symbol_ordinal: i } = ty.kind else {
+                continue;
+            };
+            self.line(format!("struct nc_s{i} {{"));
+            for (j, field) in self.m.rows.members(fields).iter().enumerate() {
+                let declaration = self.decl(self.m.ty(field.type_id), &format!("m{j}"));
+                self.line(format!("{declaration};"));
+            }
+            self.line("};");
+        }
+        for &r in &self.m.rows.resources {
+            let name = self.resource_name(r);
+            let ty = self.m.ty(r.type_id);
+            if *ty == Ty::Texture {
+                self.line(format!("uniform sampler2D {name};"));
+            } else {
+                self.line(format!("layout(std140) uniform {} {{ {} {name}; }};", block_name(&r), self.ty(ty)));
+            }
+        }
+        self.interface_declarations(entry);
+    }
+    fn finish(&mut self, entry: ProgramFunction) {
+        self.wrapper(entry);
+    }
+    fn signature(&mut self, f: ProgramFunction, _: bool) {
+        let params = self.parameters(f, |_| String::new());
+        self.line(format!("{} nc_f{}({params}) {{", self.ty(self.m.ty(f.result_type)), f.symbol_ordinal));
+    }
+    fn runtime(&mut self, value: String, _: &Ty) -> String {
+        value
+    }
+    fn shift(&mut self, op: Binary, left: String, right: String, _: &Ty, count: &Ty) -> String {
+        let operator = Self::shift_operator(op);
+        let mask = self.shift_mask(count);
+        format!("({left} {operator} ({right} & {mask}))")
+    }
+    fn special(&mut self, op: Binary, left: &str, right: &str, _: &Ty, _: &Ty, result: &Ty) -> Option<String> {
+        if matches!(result, Ty::Vector(Scalar::Bool, _)) {
+            Some(format!(
+                "{}({left}, {right})",
+                match op {
+                    Binary::Equal => "equal",
+                    Binary::NotEqual => "notEqual",
+                    Binary::Less => "lessThan",
+                    Binary::LessEqual => "lessThanEqual",
+                    Binary::Greater => "greaterThan",
+                    Binary::GreaterEqual => "greaterThanEqual",
+                    _ => unreachable!(),
+                }
+            ))
+        } else {
+            None
+        }
+    }
+    fn intrinsic(&mut self, op: Builtin, args: &[ExprId], ty: &Ty, mut a: Vec<String>) -> String {
+        use Builtin::*;
+        if matches!(op, Sample | SampleLevel | Load | Dimensions) {
+            let image = a.remove(0);
+            match op {
+                Sample => {
+                    return format!("texture({image}, {})", a[0]);
+                }
+                SampleLevel => {
+                    return format!("textureLod({image}, {}, 0.0)", a[0]);
+                }
+                Dimensions => {
+                    return format!("uvec2(textureSize({image}, 0))");
+                }
+                Load => {
+                    let coordinate = self.snapshot(self.m.result(args[1]), &a[0]);
+                    let result = self.temporary(ty, None);
+                    let all = format!("all(lessThan(uvec2({coordinate}), uvec2(textureSize({image}, 0))))");
+                    let load = format!("texelFetch({image}, ivec2({coordinate}), 0)");
+                    self.line(format!("if ({all}) {{ {result} = {load}; }}"));
+                    return result;
+                }
+                _ => unreachable!(),
+            }
+        }
+        if op == Select {
+            // GLSL ternaries cover float, integer, and boolean selections. Materialize
+            // each argument first to preserve eager evaluation and derivative uniformity.
+            for (value, argument) in a.iter_mut().zip(args) {
+                *value = self.snapshot(self.m.result(*argument), value);
+            }
+            if self.m.result(args[2]).lanes() == 1 {
+                return format!("({} ? {} : {})", a[2], a[1], a[0]);
+            }
+            let lanes = (0..ty.lanes())
+                .map(|i| {
+                    let lane = b"xyzw"[i as usize] as char;
+                    format!("({}.{lane} ? {}.{lane} : {}.{lane})", a[2], a[1], a[0])
+                })
+                .collect::<Vec<_>>();
+            return format!("{}({})", self.ty(ty), lanes.join(", "));
+        }
+        let name = match op {
+            Abs => "abs",
+            Min => "min",
+            Max => "max",
+            Clamp => "clamp",
+            Floor => "floor",
+            Ceil => "ceil",
+            Fract => "fract",
+            Round => "roundEven",
+            Trunc => "trunc",
+            Sqrt => "sqrt",
+            InverseSqrt => "inversesqrt",
+            Sin => "sin",
+            Cos => "cos",
+            Tan => "tan",
+            Asin => "asin",
+            Acos => "acos",
+            Atan => "atan",
+            Atan2 => "atan",
+            Exp => "exp",
+            Exp2 => "exp2",
+            Log => "log",
+            Log2 => "log2",
+            Pow => "pow",
+            Dot => "dot",
+            Cross => "cross",
+            Normalize => "normalize",
+            Length => "length",
+            Distance => "distance",
+            Reflect => "reflect",
+            Mix => "mix",
+            Dpdx => "dFdx",
+            Dpdy => "dFdy",
+            Fwidth => "fwidth",
+            All => "all",
+            Any => "any",
+            _ => unreachable!(),
+        };
+        format!("{name}({})", a.join(", "))
+    }
+}
+impl Writer<'_, Glsl> {
+    /// Recursively flattens structures to bound IO leaves, retaining their member path.
+    fn leaves(&self, field: &Field, path: String, out: &mut Vec<(Field, String)>) {
+        if field.binding.is_some() {
+            out.push((field.clone(), path));
+        } else if let Ty::Struct(i) = field.ty {
+            for (j, f) in self.m.members(i).iter().enumerate() {
+                self.leaves(&self.m.field(f.type_id, f.binding.into()), format!("{path}.m{j}"), out);
+            }
+        }
+    }
+    /// All ES300 locations use stage-independent varying names for native linker agreement.
+    fn interface_declarations(&mut self, f: ProgramFunction) {
+        let stage = self.m.view.header().stage;
+        for input in [true, false] {
+            let mut leaves = Vec::new();
+            if input {
+                for field in self.m.params(f) {
+                    self.leaves(&field, String::new(), &mut leaves);
+                }
+            } else {
+                self.leaves(&self.m.field(f.result_type, f.result_binding.into()), String::new(), &mut leaves);
+            }
+            for (field, _) in leaves {
+                if let Some(Binding::Location(value)) = field.binding {
+                    let n = value.location;
+                    let vertex_input = stage == GpuShaderStage::Vertex && input;
+                    let fragment_output = stage == GpuShaderStage::Fragment && !input;
+                    let name = if vertex_input {
+                        format!("nc_attribute{n}")
+                    } else if fragment_output {
+                        format!("nc_color{n}")
+                    } else {
+                        format!("nc_varying{n}")
+                    };
+                    let location = if vertex_input || fragment_output {
+                        format!("layout(location={n}) ")
+                    } else {
+                        String::new()
+                    };
+                    let interpolation = if vertex_input || fragment_output {
+                        ""
+                    } else if value.qualifier == ShaderQualifier::Flat {
+                        "flat "
+                    } else if value.qualifier == ShaderQualifier::PerspectiveCentroid {
+                        "centroid "
+                    } else {
+                        ""
+                    };
+                    self.line(format!(
+                        "{location}{interpolation}{} {};",
+                        if input { "in" } else { "out" },
+                        self.decl(&field.ty, &name)
+                    ));
+                }
+            }
+        }
+    }
+    /// Converts builtin names without depending on textual epilogue substitutions.
+    fn native_io(&self, binding: &Binding, stage: GpuShaderStage, input: bool) -> String {
+        match binding {
+            Binding::Builtin(b) => match b {
+                BuiltinIo::Position => if input { "gl_FragCoord" } else { "gl_Position" }.into(),
+                BuiltinIo::VertexIndex => "uint(gl_VertexID)".into(),
+                BuiltinIo::InstanceIndex => "uint(gl_InstanceID)".into(),
+                BuiltinIo::FrontFacing => "gl_FrontFacing".into(),
+            },
+            Binding::Location(value) => {
+                let n = value.location;
+                if stage == GpuShaderStage::Vertex && input {
+                    format!("nc_attribute{n}")
+                } else if stage == GpuShaderStage::Fragment && !input {
+                    format!("nc_color{n}")
+                } else {
+                    format!("nc_varying{n}")
+                }
+            }
+        }
+    }
+    /// Standard main assembles arguments, calls the selected function, and converts clip space once.
+    fn wrapper(&mut self, f: ProgramFunction) {
+        let stage = self.m.view.header().stage;
+        let index = f.symbol_ordinal;
+        let result = self.m.field(f.result_type, f.result_binding.into());
+        self.line("void main() {");
+        for (i, param) in self.m.params(f).enumerate() {
+            let name = format!("nc_arg{i}");
+            self.line(format!("{} = {};", self.decl(&param.ty, &name), self.zero(&param.ty)));
+            let mut leaves = Vec::new();
+            self.leaves(&param, name, &mut leaves);
+            for (leaf, path) in leaves {
+                self.line(format!("{path} = {};", self.native_io(leaf.binding.as_ref().unwrap(), stage, true)));
+            }
+        }
+        self.line(format!(
+            "{} nc_result = nc_f{index}({});",
+            self.ty(&result.ty),
+            (0..f.parameter_count).map(|i| format!("nc_arg{i}")).collect::<Vec<_>>().join(", ")
+        ));
+        let mut leaves = Vec::new();
+        self.leaves(&result, "nc_result".into(), &mut leaves);
+        for (leaf, path) in leaves {
+            self.line(format!("{} = {path};", self.native_io(leaf.binding.as_ref().unwrap(), stage, false)));
+        }
+        if stage == GpuShaderStage::Vertex {
+            self.line("gl_Position.y = -gl_Position.y;\ngl_Position.z = 2.0 * gl_Position.z - gl_Position.w;");
+        }
+        self.line("}");
+    }
+}

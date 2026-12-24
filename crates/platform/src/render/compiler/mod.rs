@@ -149,7 +149,7 @@ impl Compiler {
         // During migration, gate every fixture on admission of the same
         // selected declarations the existing writers are about to consume.
         #[cfg(any(test, feature = "test-support"))]
-        let (selected, _candidate) = {
+        let (selected, candidate) = {
             let previous = arena::freeze(&module, index)?;
             let current = compact::freeze(&rewritten, index, stage, entry)?;
             drop(rewritten);
@@ -197,14 +197,24 @@ impl Compiler {
         }
         let code = match self.target {
             #[cfg(any(test, feature = "wgpu", feature = "test-support"))]
-            ShaderTarget::Wgsl => ShaderCode::Wgsl(text::emit(&module, index, false, available)?),
+            ShaderTarget::Wgsl => {
+                let original = text::emit(&module, index, false, available);
+                #[cfg(any(test, feature = "test-support"))]
+                compare::emission(&original, crate::gpu::backends::wgsl::emit(candidate.view()?, available));
+                ShaderCode::Wgsl(original?)
+            }
             #[cfg(any(feature = "glow", feature = "webgl"))]
-            ShaderTarget::GlslEs300 => ShaderCode::GlslEs300(text::emit(&module, index, true, available)?),
+            ShaderTarget::GlslEs300 => {
+                let original = text::emit(&module, index, true, available);
+                #[cfg(any(test, feature = "test-support"))]
+                compare::emission(&original, crate::gpu::backends::glsl::emit(candidate.view()?, available));
+                ShaderCode::GlslEs300(original?)
+            }
             #[cfg(feature = "vulkan")]
             ShaderTarget::SpirV => {
                 let original = spv::emit(&module, index, available);
                 #[cfg(any(test, feature = "test-support"))]
-                compare::emission(&original, crate::gpu::backends::spv::emit(_candidate.view()?, available));
+                compare::emission(&original, crate::gpu::backends::spv::emit(candidate.view()?, available));
                 ShaderCode::SpirV(original?)
             }
             _ => return Err(CompileError::Unavailable),
