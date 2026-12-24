@@ -17,15 +17,14 @@ pub mod webgl;
 #[cfg(all(feature = "wgpu", not(target_arch = "wasm32")))]
 pub mod wgpu;
 
-// Compare all CPU writers independently of device and window activation.
-#[cfg(all(any(feature = "glow", feature = "webgl"), any(test, feature = "test-support")))]
+// CPU emission is independent of window and device initialization.
+#[cfg(any(feature = "glow", feature = "webgl"))]
 #[path = "glow/glsl.rs"]
 pub(crate) mod glsl;
-#[cfg(all(feature = "vulkan", any(test, feature = "test-support")))]
+#[cfg(feature = "vulkan")]
 #[path = "vulkan/spv.rs"]
 pub(crate) mod spv;
-#[cfg(any(test, feature = "test-support"))]
+#[cfg(any(feature = "wgpu", test, feature = "test-support"))]
 #[path = "wgpu/wgsl.rs"]
 pub(crate) mod wgsl;
-#[cfg(any(test, feature = "test-support"))]
 pub(crate) mod writer;

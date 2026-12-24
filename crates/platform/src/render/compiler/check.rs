@@ -296,8 +296,6 @@ impl Module {
                         params,
                         result,
                         stage,
-                        locals: Vec::new(),
-                        body: Vec::new(),
                         resources: Declarations::default(),
                         calls: Declarations::default(),
                         fragment_only: false,
@@ -343,13 +341,12 @@ impl Module {
             } = checker;
             let body = arena.statements(statements)?;
             arena.finish(i, &module.functions[i], &locals, start, body)?;
-            metadata.push((locals, resources, calls, fragment_only, sampled));
+            metadata.push((resources, calls, fragment_only, sampled));
         }
         // Release the interner and the immutable signature borrow before
         // propagating transitive effects through the completed call graph.
         let rows = arena.into_rows();
-        for (f, (locals, resources, calls, fragment_only, sampled)) in module.functions.iter_mut().zip(metadata) {
-            f.locals = locals;
+        for (f, (resources, calls, fragment_only, sampled)) in module.functions.iter_mut().zip(metadata) {
             f.resources = resources;
             f.calls = calls;
             f.fragment_only = fragment_only;

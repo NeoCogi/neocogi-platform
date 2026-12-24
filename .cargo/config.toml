@@ -35,6 +35,18 @@ rustflags = [
 [profile.min-size.build-override]
 rustflags = []
 
+# Outline repeated instruction sequences in the final platform library
+# during fat LTO. This keeps the checked shader reader in the Vulkan size
+# budget without changing the native loader or the ABI. Package flags
+# replace the profile's flags, so retain its deployment settings here.
+[profile.min-size.package.neocogi-platform-dylib]
+rustflags = [
+    "-Cforce-unwind-tables=no",
+    "-Zlocation-detail=none",
+    "-Zfmt-debug=none",
+    "-Cllvm-args=-enable-machine-outliner=always",
+]
+
 # Naga uses Debug as executable shader syntax (float literals) and native symbol identity.
 # Both the emitter call sites and naga-types' derived ShaderStage formatter must remain intact.
 # Package overrides also apply to their build scripts; change only formatting so those host

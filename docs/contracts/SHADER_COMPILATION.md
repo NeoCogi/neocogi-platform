@@ -725,34 +725,53 @@ unit per expression and statement, four per local and eight per function.
 An operand slot is an edge and has no separate charge. Bounds checks use
 the shared shader access rules.
 
-During the compiler migration, unit tests and `test-support` run both
-optimizers before emission. The arena optimizer writes a fresh generation
-in source order. Each expansion maps its parameter and local range onto a
-fresh consecutive range. Selection follows the surviving calls, closes
-type dependencies in reverse order, and translates each retained function’s
-four contiguous ranges to the new bases. The compiler compares the two
-selected programs from their block roots, including their execution order,
-bindings and runtime operands independently of row placement. Both
-selection paths visit callees first and preserve sibling declaration order. Selected IDs are dense, while original symbol ordinals remain
-available for naming and SPIR-V reservations. The compiler compares portable
-locations, qualifiers, resources and byte lengths from the admitted arena
-against existing reflection. Production still emits from the previous
-representation at this stage. Normal builds incur no dual compilation.
+### Selection and native emission
 
-Vulkan tests also lower the checked program directly in the backend and
-compare SPIR-V words or the emission error category at the same byte limit.
-Dense function rows index the retained bodies. Result ID reservations use
-the original function count and symbol ordinals, including gaps left by
+The optimizer writes a fresh generation in source order. Each expansion
+maps parameters and locals onto a new consecutive range. Selection follows
+the surviving calls, visits callees first in sibling declaration order and
+closes type dependencies in reverse. It translates each function’s local,
+statement, expression and operand ranges to dense IDs, preserving separate
+ordinals for generated names. Before dispatch the compiler checks the
+selected stage, entry name and original function and resource ordinals
+against the request and the source checker’s resource set. The rest of
+the checking metadata is released before rewriting,
+the source generation before selection and the rewritten rows before emission.
+
+[Platform assembly](../../crates/platform/src/platform/assembly.rs) selects
+a typed emitter at construction. The standalone Rust compiler remains
+`Send + Sync`. It borrows the checked program directly. At this stage the
+COM compiler still delegates to that Rust compiler. Neither path opens a
+device. Renderer-specific code lives in
+[the backends](../../crates/platform/src/gpu/backends).
+The previous recursive representation and the comparison writers were
+retired after byte comparisons across both frontends and all three encodings.
+Exact fixtures remain the regression oracle.
+
+The frontend derives portable reflection from the checked program. Before
+publication it checks the writer's encoding, nonempty code and remaining
+quota. SPIR-V must have at least five words and its magic number. ES300 needs exactly one valid ASCII identifier per uniform or
+texture. Stage, binding kind and slot must agree with portable reflection.
+Extra rows, duplicate names, repeated bindings, nonzero padding or missing
+names reject the entire artifact. Other formats must return no names.
+
+The Vulkan writer indexes the retained bodies by dense function ID.
+Result ID reservations use the original function count and symbol ordinals, including gaps left by
 pruning. The writer borrows each expression occurrence by ID. It evaluates
 projection indices in root-to-leaf order and retains the evaluated values
 when binding an immutable uniform alias. Whole snapshots stay in SSA. A
 dynamic subscript into a captured matrix or array requires addressable
 storage for the original aggregate. This CPU path requires no device.
 
-The same comparison applies to GLSL ES and WGSL under the test gates.
 The shared text traversal owns lexical order, alias snapshots, bounds
 guards and bounded output. Each dialect supplies its own type spelling,
 conversions, builtins and entry declarations. Glow and WebGL share one
 ES300 emitter. WGSL collects runtime and shift helpers by semantic type,
 even when the retained type IDs appear in a different order. Tests can
 exercise that emitter without linking a native WGPU device.
+
+For the workspace min-size Platform dynamic library, LLVM's machine
+outliner factors repeated instruction sequences during final fat LTO.
+The package override retains the workspace deployment flags and does
+not change the dynamic loader requirements. Recheck both Vulkan builds
+against the 524,288-byte ceiling after toolchain changes.

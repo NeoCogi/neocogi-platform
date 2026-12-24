@@ -17,7 +17,13 @@ struct Wgsl {
 }
 
 /// Lower a borrowed program with an exact upper bound on code bytes.
-pub(crate) fn emit(view: ProgramView<'_>, limit: usize) -> Result<String, CompileError> {
+pub(crate) fn emit(view: ProgramView<'_>, limit: usize) -> Result<crate::render::compiler::Emission, CompileError> {
+    let code = neocogi_platform_contracts::render::shader::ShaderCode::Wgsl(encode(view, limit)?);
+    let names = Vec::new();
+    Ok(crate::render::compiler::Emission { code, names })
+}
+/// Encode only after the selected arena has passed structural and semantic checks.
+fn encode(view: ProgramView<'_>, limit: usize) -> Result<String, CompileError> {
     Writer::emit(&super::writer::Context::new(view)?, limit, Wgsl::default())
 }
 impl Dialect for Writer<'_, Wgsl> {
@@ -79,11 +85,11 @@ impl Dialect for Writer<'_, Wgsl> {
     }
     fn preamble(&mut self, _entry: ProgramFunction) {
         for ty in &self.m.rows.types {
-            let ProgramType::Struct { fields, symbol_ordinal: i } = ty.kind else {
+            let ProgramType::Struct { symbol_ordinal: i, .. } = ty.kind else {
                 continue;
             };
             self.line(format!("struct nc_s{i} {{"));
-            for (j, field) in self.m.rows.members(fields).iter().enumerate() {
+            for (j, field) in self.m.members(i as usize).iter().enumerate() {
                 let declaration = self.decl(self.m.ty(field.type_id), &format!("m{j}"));
                 let binding = self.m.field(field.type_id, field.binding.into()).binding;
                 self.line(format!("{}{declaration},", Self::attribute(&binding)));

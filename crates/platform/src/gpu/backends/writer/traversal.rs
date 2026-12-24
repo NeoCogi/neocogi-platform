@@ -56,7 +56,9 @@ pub(in crate::gpu::backends) trait Dialect {
 pub(in crate::gpu::backends) struct Writer<'a, D> {
     /// Borrowed checked input and its derived type cache.
     pub(in crate::gpu::backends) m: &'a Context<'a>,
-    /// Target-specific helper requirements.
+    /// Target-specific helper requirements. In ES300-only builds this is
+    /// a zero-sized dialect marker with no helper collections to read.
+    #[cfg_attr(not(any(test, feature = "test-support", feature = "wgpu")), allow(dead_code))]
     pub(in crate::gpu::backends) dialect: D,
     /// Bounded output, preserving the earliest failure.
     out: Output,

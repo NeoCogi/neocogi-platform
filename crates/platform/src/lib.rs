@@ -8,6 +8,11 @@
 extern crate self as neocogi_platform;
 extern crate alloc;
 
+// Selection must also be type-checked for unavailable CPU writers while
+// invalid window/backend combinations report their feature diagnostic.
+#[path = "platform/assembly.rs"]
+mod assembly;
+
 /// Builtin bounded PCM playback and microphone capture; opening audio needs no window.
 pub mod audio;
 

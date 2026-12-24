@@ -164,7 +164,13 @@ impl Body {
     }
 }
 /// Emits one entry without retaining another target or relying on runtime external tools.
-pub(crate) fn emit(view: ProgramView<'_>, limit: usize) -> Result<Vec<u32>, CompileError> {
+pub(crate) fn emit(view: ProgramView<'_>, limit: usize) -> Result<crate::render::compiler::Emission, CompileError> {
+    let code = neocogi_platform_contracts::render::shader::ShaderCode::SpirV(encode(view, limit)?);
+    let names = Vec::new();
+    Ok(crate::render::compiler::Emission { code, names })
+}
+/// Encode only after the selected arena has passed structural and semantic checks.
+fn encode(view: ProgramView<'_>, limit: usize) -> Result<Vec<u32>, CompileError> {
     let m = &Context::new(view)?;
     let index = view.header().entry.index as usize;
     let mut w = Writer {

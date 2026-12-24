@@ -246,15 +246,7 @@ macro_rules! tags {
     }
 }
 tags!(Scalar, ProgramScalar, Float, Sint, Uint, Bool);
-tags!(
-    #[cfg(any(test, feature = "test-support"))]
-    BuiltinIo,
-    ProgramBuiltinIo,
-    Position,
-    VertexIndex,
-    InstanceIndex,
-    FrontFacing
-);
+tags!(BuiltinIo, ProgramBuiltinIo, Position, VertexIndex, InstanceIndex, FrontFacing);
 tags!(Unary, ProgramUnary, Negate, Not, Complement);
 tags!(
     Binary,

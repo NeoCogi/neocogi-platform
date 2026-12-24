@@ -18,7 +18,30 @@ pub(crate) fn texture_name(r: &ProgramResource) -> String {
 }
 
 /// Lower a borrowed program with an exact upper bound on code bytes.
-pub(crate) fn emit(view: ProgramView<'_>, limit: usize) -> Result<String, CompileError> {
+pub(crate) fn emit(view: ProgramView<'_>, limit: usize) -> Result<crate::render::compiler::Emission, CompileError> {
+    let code = neocogi_platform_contracts::render::shader::ShaderCode::GlslEs300(encode(view, limit)?);
+    let mut names = Vec::new();
+    names.try_reserve_exact(view.tables().resources.len()).map_err(|_| CompileError::Allocation)?;
+    for r in &view.tables().resources {
+        let (kind, name) = if view.tables().kind(r.type_id) == ProgramType::Texture {
+            (ShaderBindingKind::SampledTexture, texture_name(r))
+        } else {
+            (ShaderBindingKind::Uniform, block_name(r))
+        };
+        let mut bytes = [0; 64];
+        bytes.get_mut(..name.len()).ok_or(CompileError::Limit)?.copy_from_slice(name.as_bytes());
+        names.push(ShaderBindingName {
+            stage: r.stage,
+            slot: r.slot,
+            kind,
+            length: name.len() as u8,
+            bytes,
+        });
+    }
+    Ok(crate::render::compiler::Emission { code, names })
+}
+/// Encode only after the selected arena has passed structural and semantic checks.
+fn encode(view: ProgramView<'_>, limit: usize) -> Result<String, CompileError> {
     Writer::emit(&super::writer::Context::new(view)?, limit, Glsl)
 }
 impl Dialect for Writer<'_, Glsl> {
@@ -108,11 +131,11 @@ impl Dialect for Writer<'_, Glsl> {
         self.line("#version 300 es\nprecision highp float;\nprecision highp int;");
 
         for ty in &self.m.rows.types {
-            let ProgramType::Struct { fields, symbol_ordinal: i } = ty.kind else {
+            let ProgramType::Struct { symbol_ordinal: i, .. } = ty.kind else {
                 continue;
             };
             self.line(format!("struct nc_s{i} {{"));
-            for (j, field) in self.m.rows.members(fields).iter().enumerate() {
+            for (j, field) in self.m.members(i as usize).iter().enumerate() {
                 let declaration = self.decl(self.m.ty(field.type_id), &format!("m{j}"));
                 self.line(format!("{declaration};"));
             }

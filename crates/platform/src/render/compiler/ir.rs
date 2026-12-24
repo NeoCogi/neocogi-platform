@@ -1,4 +1,4 @@
-//! Resolved source symbols, semantic type keys and transitional writer values.
+//! Resolved source symbols, semantic type keys and transitive effects.
 //! Checked statement and expression bodies live in the generated arena.
 use neocogi_platform_contracts::render::abi::GpuShaderStage;
 pub(crate) use super::super::semantics::*;
@@ -74,52 +74,6 @@ pub(crate) struct Resource {
     /// Declaration offset used for stage and pairing failures.
     pub offset: usize,
 }
-/// Fully typed expression. References use resolved numeric indices, never writer lookups.
-#[derive(Debug)]
-pub(crate) struct Expr {
-    /// Exact result type, established before any writer runs.
-    pub ty: Ty,
-    /// Resolved operation and owned operand tree.
-    pub kind: ExprKind,
-    /// Operand whose validity depends on runtime data. Keep this at the
-    /// operation so substituting or capturing its arguments preserves it.
-    // Only the transitional text writer reads this field.
-    #[cfg_attr(all(feature = "vulkan", not(any(test, feature = "test-support"))), allow(dead_code))]
-    pub runtime_operand: Option<u8>,
-}
-
-impl Expr {
-    /// Most expressions need no protection from native constant evaluation.
-    pub fn new(ty: Ty, kind: ExprKind) -> Self {
-        Self { ty, kind, runtime_operand: None }
-    }
-}
-/// Expressions cannot carry writes or untyped payloads.
-#[derive(Debug)]
-pub(crate) enum ExprKind {
-    /// Typed scalar constant, with no runtime lookup.
-    Literal(Literal),
-    /// Resolved index into the current function's locals.
-    Local(usize),
-    /// Resolved read-only module binding.
-    Resource(usize),
-    /// Structure value and validated member index.
-    Field(Box<Expr>, usize),
-    /// Vector value and one to four in-range lane indices.
-    Swizzle(Box<Expr>, Vec<u8>),
-    /// Aggregate, integer index, and authoritative element count for guards.
-    Index(Box<Expr>, Box<Expr>, u32),
-    /// Checked unary operation and its operand.
-    Unary(Unary, Box<Expr>),
-    /// Checked binary operation and ordered operands.
-    Binary(Binary, Box<Expr>, Box<Expr>),
-    /// Result-type-directed aggregate packing or explicit numeric conversion.
-    Construct(Vec<Expr>),
-    /// Resolved helper index and ordered value arguments.
-    Call(usize, Vec<Expr>),
-    /// Validated intrinsic and its ordered operands.
-    Builtin(Builtin, Vec<Expr>),
-}
 /// Lexical local declaration. Parameters occupy the initial indices and are immutable.
 #[derive(Clone, Debug)]
 pub(crate) struct Local {
@@ -130,62 +84,6 @@ pub(crate) struct Local {
     /// Only mutable local paths may appear on the left of a store.
     pub mutable: bool,
 }
-/// Structured statements with validated lvalues and return paths.
-#[derive(Debug)]
-pub(crate) enum Stmt {
-    /// Local index and optional initializer; absence means zero initialization.
-    Let(usize, Option<Expr>),
-    /// Optimizer-only immutable parameter view. The expanded callee cannot write
-    /// caller storage; the caller is suspended until that expansion completes.
-    /// A view retains its origin's stability so escaping values still snapshot
-    /// mutable storage instead of accidentally aliasing it.
-    Borrow(usize, Expr),
-    /// Optimizer-only capture of one complete store operand at this program point.
-    /// It owns a typed value even when the expression could alias stable storage.
-    Capture(usize, Expr),
-    /// Validated mutable path and same-typed value. After lowering, a store that
-    /// can skip its write references a captured RHS and captured dynamic indices.
-    Store(Expr, Expr),
-    /// Scalar condition and two lexical branches.
-    If(Expr, Vec<Stmt>, Vec<Stmt>),
-    /// Optional result matching the function signature.
-    Return(Option<Expr>),
-    /// Reevaluated scalar condition and lexical body.
-    While(Expr, Vec<Stmt>),
-    /// Exit the innermost while loop.
-    Break,
-    /// Resume the innermost while condition.
-    Continue,
-}
-/// Count IR nodes and visit every expression, including store destinations,
-/// synthesized captures and conditional children. Shared by the optimizer
-/// and text writers so traversal stays exhaustive as the IR evolves.
-pub(super) fn visit_block(statements: &[Stmt], visit: &mut impl FnMut(&Expr)) -> usize {
-    /// Visit one expression tree without following references into callees.
-    fn walk(expr: &Expr, visit: &mut impl FnMut(&Expr)) -> usize {
-        visit(expr);
-        1 + match &expr.kind {
-            ExprKind::Literal(_) | ExprKind::Local(_) | ExprKind::Resource(_) => 0,
-            ExprKind::Field(base, _) | ExprKind::Swizzle(base, _) | ExprKind::Unary(_, base) => walk(base, visit),
-            ExprKind::Index(a, b, _) | ExprKind::Binary(_, a, b) => walk(a, visit) + walk(b, visit),
-            ExprKind::Call(_, args) | ExprKind::Construct(args) | ExprKind::Builtin(_, args) => args.iter().map(|arg| walk(arg, visit)).sum(),
-        }
-    }
-    statements
-        .iter()
-        .map(|stmt| {
-            1 + match stmt {
-                Stmt::Let(_, value) | Stmt::Return(value) => value.as_ref().map_or(0, |e| walk(e, visit)),
-                Stmt::Borrow(_, value) | Stmt::Capture(_, value) => walk(value, visit),
-                Stmt::Store(target, value) => walk(target, visit) + walk(value, visit),
-                Stmt::If(condition, yes, no) => walk(condition, visit) + visit_block(yes, visit) + visit_block(no, visit),
-                Stmt::While(condition, body) => walk(condition, visit) + visit_block(body, visit),
-                Stmt::Break | Stmt::Continue => 0,
-            }
-        })
-        .sum()
-}
-
 /// Function with complete transitive resource/call metadata derived during validation.
 #[derive(Debug)]
 pub(crate) struct Function {
@@ -197,10 +95,6 @@ pub(crate) struct Function {
     pub result: Field,
     /// Some only for an externally selectable graphics entry.
     pub stage: Option<GpuShaderStage>,
-    /// Parameters and lexically resolved locals with stable function-local indices.
-    pub locals: Vec<Local>,
-    /// Structured statements with validated types and return paths.
-    pub body: Vec<Stmt>,
     /// Transitive module resource indices read by this function.
     pub resources: Declarations,
     /// Direct module function indices, with recursion and entry calls excluded.
@@ -213,7 +107,6 @@ pub(crate) struct Function {
     pub offset: usize,
 }
 /// Names, declarations and effects needed by resolution and optimization.
-/// Only the transitional writer path fills the old function bodies.
 #[derive(Debug, Default)]
 pub(crate) struct Module {
     /// Declaration-ordered, nonrecursive value structures.

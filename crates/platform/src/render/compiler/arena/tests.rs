@@ -1,6 +1,6 @@
 //! Exercise selection from real source independently of any graphics context.
-use super::{freeze, Module};
-use crate::render::compiler::{compact, compare, rewrite, syntax, optimize};
+use super::Module;
+use crate::render::compiler::{select, syntax, optimize};
 use neocogi_com_sdk::{ComArc, NcOutputBuffer, NC_E_INVALID_ARG};
 use neocogi_platform_contracts::render::shader::{
     ast::{ProgramTables, ProgramView},
@@ -23,16 +23,18 @@ fn selected_occurrences_survive_bulk_transfer() {
     let (program, costs) = {
         let syntax = syntax::parse(source).unwrap();
         let checked = Module::validate(&syntax).unwrap();
-        let program = compact::freeze(&rewrite::run(&checked.rows).unwrap(), 1, GpuShaderStage::Fragment, "shade").unwrap();
-        let module = optimize::run(checked);
-        let costs = [2, 1].map(|i| {
-            let f = &module.functions[i];
-            super::visit_block(&f.body, &mut |_| {}) + 4 * f.locals.len() + 8
-        });
-        compare::programs(freeze(&module, 1).unwrap().view().unwrap(), program.view().unwrap());
-        (program, costs)
+        let program = select::freeze(&optimize::run(&checked.rows).unwrap(), 1, GpuShaderStage::Fragment, "shade").unwrap();
+        (program, [16, 12])
     };
-    let direct = program.view().unwrap();
+    // Structurally valid rows must also correspond to the original request.
+    let mut resources = super::Declarations::default();
+    resources.insert(1);
+    let stage = GpuShaderStage::Fragment;
+    let direct = program.admit(stage, "shade", 1, resources).unwrap();
+    assert!(program.admit(stage, "shade", 0, resources).is_err());
+    assert!(program.admit(stage, "shade", 1, super::Declarations::default()).is_err());
+    assert!(program.admit(GpuShaderStage::Vertex, "shade", 1, resources).is_err());
+    assert!(program.admit(stage, "another", 1, resources).is_err());
     let header = direct.header();
     assert_eq!(header.original_function_count, 4);
     assert_eq!(header.entry.index, 1);
@@ -105,9 +107,7 @@ fn forward_calls_share_a_callee_and_keep_distinct_arguments() {
         }
     }
     assert_eq!(optimize::cost(&t.functions[3]), 16);
-    let program = compact::freeze(&rewrite::run(&checked.rows).unwrap(), 0, GpuShaderStage::Fragment, "main_color").unwrap();
-    let module = optimize::run(checked);
-    compare::programs(freeze(&module, 0).unwrap().view().unwrap(), program.view().unwrap());
+    let program = select::freeze(&optimize::run(&checked.rows).unwrap(), 0, GpuShaderStage::Fragment, "main_color").unwrap();
     let view = program.view().unwrap();
     let rows = view.tables();
     assert_eq!(rows.functions.iter().map(|f| f.symbol_ordinal).collect::<Vec<_>>(), [3, 1, 2, 0]);
@@ -145,8 +145,7 @@ fn checked_rows_bind_shadowing_before_selection() {
     assert_eq!(reads, [0, 1, 0]);
     assert_eq!(inactive.statements.count, 4);
     assert_eq!(inactive.body.count, 2);
-    let module = optimize::run(checked);
-    let program = freeze(&module, 1).unwrap();
+    let program = select::freeze(&optimize::run(&checked.rows).unwrap(), 1, GpuShaderStage::Fragment, "shade").unwrap();
     assert_eq!(program.view().unwrap().header().local_count, 0);
 }
 
@@ -172,15 +171,13 @@ fn inactive_work_and_exact_helper_limits() {
         );
         let checked = Module::validate(&syntax::parse(&source).unwrap()).unwrap();
         assert_eq!(optimize::cost(&checked.rows.functions[0]), 512 + usize::from(extra));
-        let rewritten = rewrite::run(&checked.rows).unwrap();
+        let rewritten = optimize::run(&checked.rows).unwrap();
         if inactive > 0 {
             assert!(rewritten.functions[1].locals.count > 1024);
         }
-        let current = compact::freeze(&rewritten, 2, GpuShaderStage::Fragment, "shade").unwrap();
+        let current = select::freeze(&rewritten, 2, GpuShaderStage::Fragment, "shade").unwrap();
         drop(rewritten);
-        let old = freeze(&optimize::run(checked), 2).unwrap();
         let view = current.view().unwrap();
-        compare::programs(old.view().unwrap(), view);
         assert_eq!(view.header().function_count, expected);
         assert_eq!(view.header().original_function_count, 3);
     }

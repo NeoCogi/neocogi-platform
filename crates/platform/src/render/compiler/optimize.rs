@@ -1,11 +1,13 @@
-//! Bounded, backend-independent expansion of aggregate helper arguments.
-//!
-//! Helpers cannot write resources or caller locals. Their immutable aggregate
-//! parameters may therefore borrow caller storage during an expanded call rather
-//! than copying a complete palette. Ordinary lets and returned snapshots keep
-//! their value semantics. Validation always precedes this pass.
-use super::{access, check::Checked, ir::*};
-use neocogi_platform_contracts::render::shader::{access as projection, ast::ProgramTables, ir::*};
+//! Rewrite immutable checked occurrences into a fresh generation. Type,
+//! resource and function identities remain fixed until selection. Expression,
+//! local, statement and operand IDs always belong to just one generation.
+use super::{
+    arena::{count, push, append, reserve},
+    CompileError,
+};
+use neocogi_platform_contracts::render::shader::{access, ast::ProgramTables, ir::*};
+use ProgramExprKind as E;
+use ProgramStatement as S;
 
 /// Limits additional IR work, independent of source size and helper-call fanout.
 pub(super) const EXPANSION_BUDGET: usize = 65_536;
@@ -13,436 +15,553 @@ pub(super) const EXPANSION_BUDGET: usize = 65_536;
 pub(super) const MAX_DEPTH: usize = 8;
 /// Small helpers cover projection/selection utilities without duplicating large algorithms.
 pub(super) const MAX_HELPER_COST: usize = 512;
-
-/// Types whose dynamic projection otherwise requires native aggregate storage.
-fn aggregate(module: &Module, ty: &Ty) -> bool {
-    match ty {
-        Ty::Array(..) | Ty::Matrix(..) => true,
-        Ty::Struct(i) => module.structures[*i].fields.iter().any(|field| aggregate(module, &field.ty)),
-        _ => false,
-    }
-}
-
-/// Whole-module admission metadata remains authoritative. Only call reachability
-/// changes; original reflection and derivative/stage validation are preserved.
-pub(super) fn run(checked: Checked) -> Module {
-    let Checked { mut module, rows } = checked;
-    // Only occurrences count. Spans and arguments describe edges, not extra
-    // semantic work. Inactive bodies still participate in the shared budget.
-    let costs: Vec<_> = rows.functions.iter().map(cost).collect();
-    let mut remaining = EXPANSION_BUDGET;
-    let mut rewritten = Vec::with_capacity(module.functions.len());
-    for (index, original) in module.functions.iter().enumerate() {
-        let mut rewrite = Rewrite {
-            module: &module,
-            source: &rows,
-            original_locals: original.locals.len(),
-            costs: &costs,
-            locals: Vec::new(),
-            remaining: &mut remaining,
-            depth: 0,
-        };
-        let ids: Vec<_> = (0..original.locals.len()).collect();
-        let scope = Scope {
-            ids: &ids,
-            function: index,
-            exit: None,
-            expanded: false,
-        };
-        let body = rewrite.block(rows.block(rows.functions[index].body), &scope);
-        rewritten.push((body, rewrite.locals));
-    }
-    // Retain source declarations and their identity until every expansion
-    // is complete. Only then install new bodies and fresh temporaries.
-    for (function, (body, temps)) in module.functions.iter_mut().zip(rewritten) {
-        function.locals.extend(temps);
-        function.body = body;
-        function.calls = Declarations::default();
-        visit_block(&function.body, &mut |e| {
-            if let ExprKind::Call(index, _) = e.kind {
-                function.calls.insert(index);
-            }
-        });
-    }
-    module
-}
-
 /// Work charged at each inline site, independent of table capacity.
 pub(super) fn cost(f: &ProgramFunction) -> usize {
     f.expressions.count as usize + f.statements.count as usize + 4 * f.locals.count as usize + 8
 }
 
-/// Expanded returns write a result and terminate the remaining callee work via a flag.
+/// Lowering propagates allocation and length failures to the request.
+type Result<T> = std::result::Result<T, CompileError>;
+
+/// A lowered expression's statements execute at the exact evaluation site.
+/// A short-circuit child or loop condition owns its own prefix.
+type Lowered = (Vec<S>, ExprId);
+
+/// Only a nontrivial expanded helper needs an early return flag.
 #[derive(Clone, Copy)]
 struct Exit {
-    /// Mutable boolean local initialized false at the call site.
-    returned: usize,
-    /// Mutable result local, initialized before any conditional return.
-    result: usize,
+    /// Mutable scalar set by each return.
+    returned: LocalId,
+    /// Mutable result copied before setting the flag.
+    result: LocalId,
 }
-/// Source-local indices map to fresh caller indices; only an expanded call has an exit flag.
-struct Scope<'a> {
-    /// Complete local-index map for this source body.
-    ids: &'a [usize],
-    /// Original function supplying mutability and parameter declarations.
-    function: usize,
-    /// None for a native function or straight-line expansion.
-    exit: Option<Exit>,
-    /// Immutable aliases of callee parameters may borrow for the call's duration.
+
+/// All locals within one expansion are allocated consecutively before its
+/// body runs. This affine map covers even shadowed and unused declarations.
+#[derive(Clone, Copy)]
+struct Scope {
+    /// Original range including the callee's parameters.
+    source: LocalSpan,
+    /// Absolute destination of its first local in the caller.
+    first: LocalId,
+    /// Expanded helpers can borrow stable arguments.
     expanded: bool,
+    /// Nontrivial expanded returns branch around the rest of the helper.
+    exit: Option<Exit>,
 }
-/// One function owns its rewritten local table; all source bodies are immutable borrows.
-struct Rewrite<'a> {
-    /// Immutable checked generation. No ID from it survives in the output.
-    source: &'a ProgramTables,
-    /// Structural type declarations used to classify aggregate parameters.
-    module: &'a Module,
-    /// Original caller locals remain the prefix of its rewritten declarations.
-    original_locals: usize,
-    /// Finite per-helper expansion charges computed once.
-    costs: &'a [usize],
-    /// Only the new declarations allocated during this rewrite.
-    locals: Vec<Local>,
-    /// Shared whole-module budget; exhaustion preserves an ordinary call.
-    remaining: &'a mut usize,
-    /// Current expansion depth, independent of the source call graph's size.
-    depth: usize,
+impl Scope {
+    /// Discard this mapping on return from the expansion.
+    fn local(self, id: LocalId) -> LocalId {
+        let offset = id.index - self.source.first.index;
+        debug_assert!(offset < self.source.count);
+        LocalId { index: self.first.index + offset }
+    }
 }
-/// Typed local reference; generated names are diagnostic-only, writers use indices.
-fn local(index: usize, ty: &Ty) -> Expr {
-    Expr::new(ty.clone(), ExprKind::Local(index))
-}
-/// Boolean control constants never require host floating-point folding.
-fn boolean(value: bool) -> Expr {
-    Expr::new(Ty::Scalar(Scalar::Bool), ExprKind::Literal(Literal::Bool(value)))
-}
-/// Negation retains scalar-bool typing established for generated control locals.
-fn not(value: Expr) -> Expr {
-    Expr::new(value.ty.clone(), ExprKind::Unary(Unary::Not, Box::new(value)))
-}
-/// A source statement may exit from any nested branch or loop.
-fn returns(t: &ProgramTables, statement: ProgramStatement) -> bool {
-    use ProgramStatement::*;
-    match statement {
-        Return(_) => true,
-        If { then_block, else_block, .. } => t.block(then_block).iter().chain(t.block(else_block)).any(|s| returns(t, *s)),
-        While { body, .. } => t.block(body).iter().any(|s| returns(t, *s)),
+
+/// Checked source nesting is bounded. This query never follows a call.
+fn returns(t: &ProgramTables, s: S) -> bool {
+    match s {
+        S::Return(_) => true,
+        S::If { then_block, else_block, .. } => t.block(then_block).iter().chain(t.block(else_block)).any(|x| returns(t, *x)),
+        S::While { body, .. } => t.block(body).iter().any(|x| returns(t, *x)),
         _ => false,
     }
 }
 
-impl Rewrite<'_> {
-    /// Resolve the correct function-relative slot before entering the current
-    /// expansion map. A raw absolute ID could otherwise alias a caller local.
-    fn slot(&self, scope: &Scope<'_>, id: LocalId) -> usize {
-        (id.index - self.source.functions[scope.function].locals.first.index) as usize
-    }
-    /// Generated locals use fresh indices; helper lexical names cannot collide with the caller.
-    fn new_local(&mut self, ty: Ty, mutable: bool) -> usize {
-        let index = self.original_locals + self.locals.len();
-        self.locals.push(Local {
-            name: format!("inline{index}"),
-            ty,
-            mutable,
+/// Extend an evaluation prefix, retaining its original order.
+fn extend(dst: &mut Vec<S>, more: Vec<S>) -> Result<()> {
+    append(dst, more)?;
+    Ok(())
+}
+
+/// A pass borrows the source for its entire lifetime. No destructor or
+/// error path can publish partially rewritten rows.
+struct Rewrite<'a> {
+    /// All source declarations including inactive functions, in authored order.
+    src: &'a ProgramTables,
+    /// Private destination whose structural tables start empty.
+    dst: ProgramTables,
+    /// Whether a type can benefit from immutable aggregate borrowing.
+    aggregate: Vec<bool>,
+    /// Scalar boolean ID shared by synthetic loop and return guards.
+    boolean: TypeId,
+    /// Shared inline work budget across the complete module.
+    remaining: usize,
+    /// Number of inlined helper frames currently active.
+    depth: usize,
+    /// Absolute base of the outer function, used to derive local ordinals.
+    base: u32,
+}
+
+/// Copy only declaration tables. Their internal references continue to
+/// identify the same rows, even for nominally distinct equal layouts.
+fn declarations<T: Copy>(src: &[T]) -> Result<Vec<T>> {
+    let mut out = Vec::new();
+    reserve(&mut out, src.len())?;
+    out.extend_from_slice(src);
+    Ok(out)
+}
+
+/// Charge the original helper exactly once per expansion. Never use
+/// allocation sizes, argument slot counts or rewritten costs for admission.
+pub(super) fn run(src: &ProgramTables) -> Result<ProgramTables> {
+    let mut dst = ProgramTables {
+        types: declarations(&src.types)?,
+        fields: declarations(&src.fields)?,
+        resources: declarations(&src.resources)?,
+        ..Default::default()
+    };
+    let bool_kind = ProgramType::Scalar(ProgramScalar::Bool);
+    let boolean = TypeId {
+        index: match src.types.iter().position(|t| t.kind == bool_kind) {
+            Some(i) => count(i)?,
+            None => push(
+                &mut dst.types,
+                ProgramTypeInfo {
+                    kind: bool_kind,
+                    alignment: 4,
+                    byte_len: 4,
+                },
+            )?,
+        },
+    };
+    let mut aggregate = Vec::new();
+    reserve(&mut aggregate, dst.types.len())?;
+    for ty in &dst.types {
+        aggregate.push(match ty.kind {
+            ProgramType::Array { .. } | ProgramType::Matrix { .. } => true,
+            ProgramType::Struct { fields, .. } => src.members(fields).iter().any(|f| aggregate[f.type_id.index as usize]),
+            _ => false,
         });
-        index
     }
-    /// Preserve left-to-right operand evaluation when a later operand expands into statements.
-    fn operands(&mut self, values: &[ExprId], scope: &Scope<'_>) -> (Vec<Stmt>, Vec<Expr>) {
-        let lowered: Vec<_> = values.iter().map(|value| self.expression(*value, scope)).collect();
-        let mut before = Vec::new();
-        let mut expressions = Vec::with_capacity(values.len());
-        let last_prefix = lowered.iter().rposition(|(prefix, _)| !prefix.is_empty());
-        for (i, (prefix, mut value)) in lowered.into_iter().enumerate() {
-            before.extend(prefix);
-            // An image operand identifies a declaration, even across inserted statements.
-            // It has no first-class value a local could capture. Uniform reads still do.
-            let capture = last_prefix.is_some_and(|last| i < last)
-                && !matches!((&value.ty, &value.kind), (_, ExprKind::Literal(_)) | (Ty::Texture, ExprKind::Resource(_)));
-            if capture {
-                let id = self.new_local(value.ty.clone(), false);
-                let reference = local(id, &value.ty);
-                before.push(if aggregate(self.module, &value.ty) {
-                    Stmt::Borrow(id, value)
-                } else {
-                    Stmt::Let(id, Some(value))
-                });
-                value = reference;
-            }
-            expressions.push(value);
-        }
-        (before, expressions)
+    let mut r = Rewrite {
+        src,
+        dst,
+        aggregate,
+        boolean,
+        remaining: EXPANSION_BUDGET,
+        depth: 0,
+        base: 0,
+    };
+    for &f in &src.functions {
+        r.function(f)?;
     }
-    /// Each expression returns the statements that must execute immediately before it.
-    fn expression(&mut self, id: ExprId, scope: &Scope<'_>) -> (Vec<Stmt>, Expr) {
-        use ProgramExprKind as K;
-        let source = self.source;
-        let row = source.expression(id);
-        let ty = semantic(source, row.type_id);
-        let mut prefix = Vec::new();
-        let kind = match row.kind {
-            K::Literal(v) => ExprKind::Literal(v.into()),
-            K::Local(local) => ExprKind::Local(scope.ids[self.slot(scope, local)]),
-            K::Resource(r) => ExprKind::Resource(r.index as usize),
-            K::Field { base, member } => {
-                let (before, value) = self.expression(base, scope);
-                prefix = before;
-                ExprKind::Field(Box::new(value), member.index as usize)
-            }
-            K::Swizzle { base, count, lanes } => {
-                let (before, value) = self.expression(base, scope);
-                prefix = before;
-                ExprKind::Swizzle(Box::new(value), lanes[..count as usize].to_vec())
-            }
-            K::Unary { op, operand } => {
-                let (before, value) = self.expression(operand, scope);
-                prefix = before;
-                ExprKind::Unary(Unary::from_tag(op), Box::new(value))
-            }
-            K::Index { base, index, count } => {
-                let (before, mut values) = self.operands(&[base, index], scope);
-                prefix = before;
-                let index = values.pop().unwrap();
-                ExprKind::Index(Box::new(values.pop().unwrap()), Box::new(index), count)
-            }
-            K::Binary { op, left, right } if matches!(op, ProgramBinary::And | ProgramBinary::Or) => {
-                let (before, left) = self.expression(left, scope);
-                prefix = before;
-                let (mut conditional, right) = self.expression(right, scope);
-                if conditional.is_empty() {
-                    ExprKind::Binary(Binary::from_tag(op), Box::new(left), Box::new(right))
-                } else {
-                    let id = self.new_local(ty.clone(), true);
-                    prefix.push(Stmt::Let(id, Some(left)));
-                    conditional.push(Stmt::Store(local(id, &ty), right));
-                    prefix.push(Stmt::If(
-                        if op == ProgramBinary::And { local(id, &ty) } else { not(local(id, &ty)) },
-                        conditional,
-                        Vec::new(),
-                    ));
-                    return (prefix, local(id, &ty));
-                }
-            }
-            K::Binary { op, left, right } => {
-                let (before, mut values) = self.operands(&[left, right], scope);
-                prefix = before;
-                let right = values.pop().unwrap();
-                ExprKind::Binary(Binary::from_tag(op), Box::new(values.pop().unwrap()), Box::new(right))
-            }
-            K::Construct(args) => {
-                let (before, args) = self.operands(source.arguments(args), scope);
-                prefix = before;
-                ExprKind::Construct(args)
-            }
-            K::Builtin { op, args } => {
-                let (before, args) = self.operands(source.arguments(args), scope);
-                prefix = before;
-                ExprKind::Builtin(Builtin::from_tag(op), args)
-            }
-            K::Call { function, args } => {
-                let index = function.index as usize;
-                let (before, args) = self.operands(source.arguments(args), scope);
-                prefix = before;
-                let f = &self.module.functions[index];
-                let cost = self.costs[index];
-                if f.stage.is_none()
-                    && f.result.ty != Ty::Void
-                    && self.depth < MAX_DEPTH
-                    && cost <= MAX_HELPER_COST
-                    && cost <= *self.remaining
-                    && f.params.iter().any(|p| aggregate(self.module, &p.ty))
-                {
-                    *self.remaining -= cost;
-                    let (body, result) = self.expand(index, args);
-                    prefix.extend(body);
-                    return (prefix, result);
-                }
-                ExprKind::Call(index, args)
-            }
+    Ok(r.dst)
+}
+
+impl Rewrite<'_> {
+    /// Rebuild the four contiguous ownership ranges from their actual cursors.
+    fn function(&mut self, mut f: ProgramFunction) -> Result<()> {
+        self.base = count(self.dst.locals.len())?;
+        let s = count(self.dst.statements.len())?;
+        let x = count(self.dst.expressions.len())?;
+        let o = count(self.dst.operands.len())?;
+        let scope = self.bind(f.locals, false)?;
+        let body = self.block(self.src.block(f.body), scope)?;
+        f.body = self.statements(body)?;
+        f.locals = LocalSpan {
+            first: scope.first,
+            count: count(self.dst.locals.len())? - self.base,
         };
-        (
-            prefix,
-            Expr {
-                ty,
-                kind,
-                runtime_operand: row.runtime_operand.into(),
-            },
-        )
-    }
-    /// Aggregate parameters borrow only while the caller is suspended. Scalar
-    /// arguments still capture eagerly, including unused derivative/sample results.
-    fn expand(&mut self, index: usize, args: Vec<Expr>) -> (Vec<Stmt>, Expr) {
-        let function = &self.module.functions[index];
-        let ids: Vec<_> = function.locals.iter().map(|source| self.new_local(source.ty.clone(), source.mutable)).collect();
-        let mut body = Vec::new();
-        for (i, value) in args.into_iter().enumerate() {
-            body.push(if aggregate(self.module, &value.ty) {
-                Stmt::Borrow(ids[i], value)
-            } else {
-                Stmt::Let(ids[i], Some(value))
-            });
-        }
-        self.depth += 1;
-        let original = self.source.block(self.source.functions[index].body);
-        let straight = matches!(original.last(),Some(ProgramStatement::Return(value)) if Option::<ExprId>::from(*value).is_some())
-            && original[..original.len() - 1]
-                .iter()
-                .all(|s| matches!(s, ProgramStatement::Let { .. } | ProgramStatement::Store { .. }));
-        let result = if straight {
-            let scope = Scope {
-                ids: &ids,
-                function: index,
-                exit: None,
-                expanded: true,
-            };
-            body.extend(self.block(&original[..original.len() - 1], &scope));
-            let ProgramStatement::Return(value) = *original.last().unwrap() else {
-                unreachable!()
-            };
-            let (before, value) = self.expression(Option::<ExprId>::from(value).unwrap(), &scope);
-            body.extend(before);
-            value
-        } else {
-            let returned = self.new_local(Ty::Scalar(Scalar::Bool), true);
-            let result = self.new_local(function.result.ty.clone(), true);
-            body.push(Stmt::Let(returned, Some(boolean(false))));
-            body.push(Stmt::Let(result, None));
-            let scope = Scope {
-                ids: &ids,
-                function: index,
-                exit: Some(Exit { returned, result }),
-                expanded: true,
-            };
-            body.extend(self.block(original, &scope));
-            local(result, &function.result.ty)
+        f.statements = StatementSpan {
+            first: StmtId { index: s },
+            count: count(self.dst.statements.len())? - s,
         };
-        self.depth -= 1;
-        (body, result)
+        f.expressions = ExprSpan {
+            first: ExprId { index: x },
+            count: count(self.dst.expressions.len())? - x,
+        };
+        f.operands = OperandSpan {
+            first: o,
+            count: count(self.dst.operands.len())? - o,
+        };
+        push(&mut self.dst.functions, f)?;
+        Ok(())
     }
-    /// Snapshot a store operand, leaving an immutable reference for the writers.
-    fn capture(&mut self, value: Expr, output: &mut Vec<Stmt>) -> Expr {
-        let id = self.new_local(value.ty.clone(), false);
-        let result = local(id, &value.ty);
-        output.push(Stmt::Capture(id, value));
-        result
+    /// Original locals precede all expansion temporaries and retain their
+    /// parameter bindings. Callees have no entry bindings.
+    fn bind(&mut self, source: LocalSpan, expanded: bool) -> Result<Scope> {
+        let first = LocalId {
+            index: reserve(&mut self.dst.locals, source.count as usize)?,
+        };
+        for &local in self.src.declarations(source) {
+            let symbol_ordinal = count(self.dst.locals.len())? - self.base;
+            self.dst.locals.push(ProgramLocal { symbol_ordinal, ..local });
+        }
+        Ok(Scope { source, first, expanded, exit: None })
+    }
+    /// Synthesized declarations have no source name or interface binding.
+    fn temporary(&mut self, type_id: TypeId, mutable: bool) -> Result<LocalId> {
+        let symbol_ordinal = count(self.dst.locals.len())? - self.base;
+        let row = ProgramLocal {
+            type_id,
+            mutable,
+            symbol_ordinal,
+            binding: None.into(),
+        };
+        Ok(LocalId { index: push(&mut self.dst.locals, row)? })
+    }
+    /// A new ID is required even for repeated reads of one declaration.
+    fn emit(&mut self, kind: E, type_id: TypeId, runtime: Option<u8>) -> Result<ExprId> {
+        let row = ProgramExpression {
+            type_id,
+            kind,
+            runtime_operand: runtime.into(),
+        };
+        Ok(ExprId {
+            index: push(&mut self.dst.expressions, row)?,
+        })
+    }
+    /// Resolve types against the destination, never the source.
+    fn local(&mut self, id: LocalId) -> Result<ExprId> {
+        self.emit(E::Local(id), self.dst.locals[id.index as usize].type_id, None)
+    }
+    /// One occurrence of a synthetic control constant.
+    fn boolean(&mut self, value: bool) -> Result<ExprId> {
+        self.emit(E::Literal(ProgramLiteral::Bool(value)), self.boolean, None)
+    }
+    /// Invert a guard at its use site.
+    fn negate(&mut self, operand: ExprId) -> Result<ExprId> {
+        self.emit(E::Unary { op: ProgramUnary::Not, operand }, self.boolean, None)
+    }
+    /// Append a block after all nested blocks.
+    fn statements(&mut self, body: Vec<S>) -> Result<StatementSpan> {
+        let count = count(body.len())?;
+        let first = StmtId {
+            index: append(&mut self.dst.statements, body)?,
+        };
+        Ok(StatementSpan { first, count })
+    }
+    /// The empty else branch owns no rows.
+    fn guard(&mut self, condition: ExprId, body: Vec<S>) -> Result<S> {
+        let then_block = self.statements(body)?;
+        let else_block = self.statements(Vec::new())?;
+        Ok(S::If { condition, then_block, else_block })
+    }
+    /// Allocate the direct slots only after nested calls finish.
+    fn arguments(&mut self, args: Vec<ExprId>) -> Result<OperandSpan> {
+        let count = count(args.len())?;
+        let first = append(&mut self.dst.operands, args)?;
+        Ok(OperandSpan { first, count })
     }
 
-    /// Preserve the mutable root. Capture each dynamic index immediately after
-    /// its expansion, before visiting the next projection, even through invalid ancestors.
-    fn lvalue(&mut self, id: ExprId, scope: &Scope<'_>, output: &mut Vec<Stmt>) -> Expr {
-        use ProgramExprKind as K;
-        let row = self.source.expression(id);
+    /// Lower all children in their original order before assigning spill
+    /// locals. A later prefix forces earlier nonliteral values into bindings.
+    /// Textures identify declarations and must never be materialized.
+    fn operands(&mut self, ids: &[ExprId], scope: Scope, out: &mut Vec<S>) -> Result<Vec<ExprId>> {
+        let mut lowered = Vec::new();
+        reserve(&mut lowered, ids.len())?;
+        for &id in ids {
+            lowered.push(self.expression(id, scope)?);
+        }
+        let last = lowered.iter().rposition(|(prefix, _)| !prefix.is_empty());
+        let mut args = Vec::new();
+        reserve(&mut args, ids.len())?;
+        for (i, (before, mut value)) in lowered.into_iter().enumerate() {
+            extend(out, before)?;
+            let e = self.dst.expression(value);
+            if last.is_some_and(|l| i < l) && !matches!(e.kind, E::Literal(_)) && self.dst.kind(e.type_id) != ProgramType::Texture {
+                let local = self.temporary(e.type_id, false)?;
+                push(
+                    out,
+                    if self.aggregate[e.type_id.index as usize] {
+                        S::Borrow { local, source: value }
+                    } else {
+                        S::Let { local, initializer: Some(value).into() }
+                    },
+                )?;
+                value = self.local(local)?;
+            }
+            args.push(value);
+        }
+        Ok(args)
+    }
+
+    /// Preserve the runtime marker on the operation after rewriting children.
+    fn expression(&mut self, id: ExprId, scope: Scope) -> Result<Lowered> {
+        let t = self.src;
+        let e = t.expression(id);
+        let mut out = Vec::new();
+        let kind = match e.kind {
+            E::Local(local) => E::Local(scope.local(local)),
+            E::Literal(_) | E::Resource(_) => e.kind,
+            E::Field { base, member } => {
+                let (before, base) = self.expression(base, scope)?;
+                out = before;
+                E::Field { base, member }
+            }
+            E::Swizzle { base, lanes, count } => {
+                let (before, base) = self.expression(base, scope)?;
+                out = before;
+                E::Swizzle { base, lanes, count }
+            }
+            E::Unary { op, operand } => {
+                let (before, operand) = self.expression(operand, scope)?;
+                out = before;
+                E::Unary { op, operand }
+            }
+            E::Index { base, index, count } => {
+                let pair = self.operands(&[base, index], scope, &mut out)?;
+                E::Index { base: pair[0], index: pair[1], count }
+            }
+            E::Binary { op, left, right } if matches!(op, ProgramBinary::And | ProgramBinary::Or) => {
+                let (before, left) = self.expression(left, scope)?;
+                out = before;
+                let (mut branch, right) = self.expression(right, scope)?;
+                if !branch.is_empty() {
+                    let local = self.temporary(e.type_id, true)?;
+                    push(&mut out, S::Let { local, initializer: Some(left).into() })?;
+                    push(
+                        &mut branch,
+                        S::Store {
+                            destination: self.local(local)?,
+                            value: right,
+                        },
+                    )?;
+                    let test = self.local(local)?;
+                    let condition = if op == ProgramBinary::And { test } else { self.negate(test)? };
+                    push(&mut out, self.guard(condition, branch)?)?;
+                    return Ok((out, self.local(local)?));
+                }
+                E::Binary { op, left, right }
+            }
+            E::Binary { op, left, right } => {
+                let pair = self.operands(&[left, right], scope, &mut out)?;
+                E::Binary { op, left: pair[0], right: pair[1] }
+            }
+            E::Construct(args) => {
+                let values = self.operands(t.arguments(args), scope, &mut out)?;
+                E::Construct(self.arguments(values)?)
+            }
+            E::Builtin { op, args } => {
+                let values = self.operands(t.arguments(args), scope, &mut out)?;
+                E::Builtin { op, args: self.arguments(values)? }
+            }
+            E::Call { function, args } => {
+                let values = self.operands(t.arguments(args), scope, &mut out)?;
+                let f = t.functions[function.index as usize];
+                let charge = cost(&f);
+                if self.depth < MAX_DEPTH
+                    && charge <= MAX_HELPER_COST
+                    && charge <= self.remaining
+                    && t.kind(f.result_type) != ProgramType::Void
+                    && t.declarations(f.locals)[..f.parameter_count as usize]
+                        .iter()
+                        .any(|p| self.aggregate[p.type_id.index as usize])
+                {
+                    self.remaining -= charge;
+                    let result = self.expand(f, values, &mut out)?;
+                    return Ok((out, result));
+                }
+                E::Call { function, args: self.arguments(values)? }
+            }
+        };
+        Ok((out, self.emit(kind, e.type_id, e.runtime_operand.into())?))
+    }
+
+    /// Inline only helpers admitted by the shared budget. Scoped parameters
+    /// each get one fresh local and one eager binding. Returned values escape
+    /// only after the caller's result has been established.
+    fn expand(&mut self, f: ProgramFunction, args: Vec<ExprId>, out: &mut Vec<S>) -> Result<ExprId> {
+        let mut scope = self.bind(f.locals, true)?;
+        for (i, value) in args.into_iter().enumerate() {
+            let local = LocalId { index: scope.first.index + count(i)? };
+            let aggregate = self.aggregate[self.dst.expression(value).type_id.index as usize];
+            push(
+                out,
+                if aggregate {
+                    S::Borrow { local, source: value }
+                } else {
+                    S::Let { local, initializer: Some(value).into() }
+                },
+            )?;
+        }
+        let stmts = self.src.block(f.body);
+        self.depth += 1;
+        let result = if let Some((&S::Return(value), prefix)) = stmts.split_last()
+            && let Some(id) = Option::<ExprId>::from(value)
+            && prefix.iter().all(|s| matches!(s, S::Let { .. } | S::Store { .. }))
+        {
+            extend(out, self.block(prefix, scope)?)?;
+            let (before, value) = self.expression(id, scope)?;
+            extend(out, before)?;
+            value
+        } else {
+            let returned = self.temporary(self.boolean, true)?;
+            let result = self.temporary(f.result_type, true)?;
+            push(
+                out,
+                S::Let {
+                    local: returned,
+                    initializer: Some(self.boolean(false)?).into(),
+                },
+            )?;
+            push(out, S::Let { local: result, initializer: None.into() })?;
+            scope.exit = Some(Exit { returned, result });
+            extend(out, self.block(stmts, scope)?)?;
+            self.local(result)?
+        };
+        self.depth -= 1;
+        Ok(result)
+    }
+
+    /// Capture the complete value before evaluating later store operands.
+    fn capture(&mut self, value: ExprId, out: &mut Vec<S>) -> Result<ExprId> {
+        let local = self.temporary(self.dst.expression(value).type_id, false)?;
+        push(out, S::Capture { local, value })?;
+        self.local(local)
+    }
+
+    /// A write target must retain its mutable root. Index computations may
+    /// have prefixes even when the rewritten index is a literal constant.
+    fn lvalue(&mut self, id: ExprId, scope: Scope, out: &mut Vec<S>) -> Result<ExprId> {
+        let row = self.src.expression(id);
         let kind = match row.kind {
-            K::Local(i) => ExprKind::Local(scope.ids[self.slot(scope, i)]),
-            K::Field { base, member } => ExprKind::Field(Box::new(self.lvalue(base, scope, output)), member.index as usize),
-            K::Swizzle { base, lanes, count } => ExprKind::Swizzle(Box::new(self.lvalue(base, scope, output)), lanes[..count as usize].to_vec()),
-            K::Index { base, index, count } => {
-                let base = self.lvalue(base, scope, output);
-                let (prefix, index) = self.expression(index, scope);
-                output.extend(prefix);
-                // An expanded helper may leave a constant after its prefix.
-                let index = if access::constant_index(&index).is_some() {
+            E::Local(id) => E::Local(scope.local(id)),
+            E::Field { base, member } => E::Field {
+                base: self.lvalue(base, scope, out)?,
+                member,
+            },
+            E::Swizzle { base, lanes, count } => E::Swizzle {
+                base: self.lvalue(base, scope, out)?,
+                lanes,
+                count,
+            },
+            E::Index { base, index, count } => {
+                let base = self.lvalue(base, scope, out)?;
+                let (before, index) = self.expression(index, scope)?;
+                extend(out, before)?;
+                let index = if access::constant_index(&self.dst, index).is_some() {
                     index
                 } else {
-                    self.capture(index, output)
+                    self.capture(index, out)?
                 };
-                ExprKind::Index(Box::new(base), Box::new(index), count)
+                E::Index { base, index, count }
             }
-            _ => unreachable!("validated mutable path"),
+            _ => unreachable!("checked assignment path"),
         };
-        Expr {
-            ty: semantic(self.source, row.type_id),
-            kind,
-            runtime_operand: row.runtime_operand.into(),
-        }
+        self.emit(kind, row.type_id, row.runtime_operand.into())
     }
-    /// Keep lexical suffixes together after an early return. Loop conditions and
-    /// their expanded calls remain inside the loop, including across continue.
-    fn block(&mut self, statements: &[ProgramStatement], scope: &Scope<'_>) -> Vec<Stmt> {
-        let mut output = Vec::new();
-        use ProgramStatement as S;
-        let t = self.source;
-        for (position, &statement) in statements.iter().enumerate() {
-            match statement {
+
+    /// Lower one lexical block. Every eager prefix stays with its expression.
+    /// Conditional returns guard the complete remaining lexical suffix.
+    fn block(&mut self, stmts: &[S], scope: Scope) -> Result<Vec<S>> {
+        let t = self.src;
+        let mut out = Vec::new();
+        reserve(&mut out, stmts.len())?;
+        for (i, &s) in stmts.iter().enumerate() {
+            match s {
                 S::Let { local, initializer } => {
-                    let index = self.slot(scope, local);
                     let original = Option::<ExprId>::from(initializer);
-                    let value = original.map(|id| {
-                        let (prefix, value) = self.expression(id, scope);
-                        output.extend(prefix);
-                        value
-                    });
+                    let initializer = if let Some(id) = original {
+                        let (before, value) = self.expression(id, scope)?;
+                        extend(&mut out, before)?;
+                        Some(value)
+                    } else {
+                        None
+                    };
                     let borrow = scope.expanded
                         && !t.locals[local.index as usize].mutable
-                        && original.and_then(|id| projection::path(t, id)).is_some_and(|path| match path.root {
-                            projection::Root::Uniform(_) => true,
-                            projection::Root::Local(i) => !t.locals[i.index as usize].mutable,
+                        && original.and_then(|id| access::path(t, id)).is_some_and(|p| match p.root {
+                            access::Root::Uniform(_) => true,
+                            access::Root::Local(id) => !t.locals[id.index as usize].mutable,
                         });
-                    output.push(if borrow {
-                        Stmt::Borrow(scope.ids[index], value.unwrap())
-                    } else {
-                        Stmt::Let(scope.ids[index], value)
-                    });
+                    let local = scope.local(local);
+                    push(
+                        &mut out,
+                        if borrow {
+                            S::Borrow { local, source: initializer.unwrap() }
+                        } else {
+                            S::Let { local, initializer: initializer.into() }
+                        },
+                    )?;
                 }
-                S::Borrow { .. } | S::Capture { .. } => unreachable!("only the optimizer creates operand bindings"),
-                S::Store { destination: target, value } => {
-                    let (before, value) = self.expression(value, scope);
-                    output.extend(before);
-                    let path = projection::path(t, target).expect("validated mutable declaration path");
-                    let value = if path.guarded { self.capture(value, &mut output) } else { value };
-                    let target = self.lvalue(target, scope, &mut output);
-                    output.push(Stmt::Store(target, value));
+                S::Capture { .. } | S::Borrow { .. } => unreachable!("checked source precedes lowering"),
+                S::Store { destination, value } => {
+                    let (before, value) = self.expression(value, scope)?;
+                    extend(&mut out, before)?;
+                    let guarded = access::path(t, destination).expect("checked write path").guarded;
+                    let value = if guarded { self.capture(value, &mut out)? } else { value };
+                    let destination = self.lvalue(destination, scope, &mut out)?;
+                    push(&mut out, S::Store { destination, value })?;
                 }
                 S::Return(value) => {
-                    let value = Option::<ExprId>::from(value).map(|value| {
-                        let (prefix, value) = self.expression(value, scope);
-                        output.extend(prefix);
-                        value
-                    });
-                    if let Some(exit) = scope.exit {
-                        let value = value.expect("expanded helpers return a value");
-                        output.push(Stmt::Store(local(exit.result, &value.ty), value));
-                        output.push(Stmt::Store(local(exit.returned, &Ty::Scalar(Scalar::Bool)), boolean(true)));
+                    let value = if let Some(id) = Option::<ExprId>::from(value) {
+                        let (before, value) = self.expression(id, scope)?;
+                        extend(&mut out, before)?;
+                        Some(value)
                     } else {
-                        output.push(Stmt::Return(value));
+                        None
+                    };
+                    if let Some(exit) = scope.exit {
+                        push(
+                            &mut out,
+                            S::Store {
+                                destination: self.local(exit.result)?,
+                                value: value.expect("expanded nonvoid helper"),
+                            },
+                        )?;
+                        push(
+                            &mut out,
+                            S::Store {
+                                destination: self.local(exit.returned)?,
+                                value: self.boolean(true)?,
+                            },
+                        )?;
+                    } else {
+                        push(&mut out, S::Return(value.into()))?;
                     }
                 }
-                S::If {
-                    condition,
-                    then_block: yes,
-                    else_block: no,
-                } => {
-                    let (before, condition) = self.expression(condition, scope);
-                    output.extend(before);
-                    output.push(Stmt::If(condition, self.block(t.block(yes), scope), self.block(t.block(no), scope)));
+                S::If { condition, then_block, else_block } => {
+                    let (before, condition) = self.expression(condition, scope)?;
+                    extend(&mut out, before)?;
+                    let yes = self.block(t.block(then_block), scope)?;
+                    let then_block = self.statements(yes)?;
+                    let no = self.block(t.block(else_block), scope)?;
+                    let else_block = self.statements(no)?;
+                    push(&mut out, S::If { condition, then_block, else_block })?;
                 }
                 S::While { condition, body } => {
-                    let (mut before, condition) = self.expression(condition, scope);
+                    // Keep the condition prefix inside the loop, so Continue
+                    // executes it again. An early return bypasses that work.
+                    let (prefix, test) = self.expression(condition, scope)?;
+                    let mut before = Vec::new();
                     if let Some(exit) = scope.exit {
-                        before.insert(0, Stmt::If(local(exit.returned, &Ty::Scalar(Scalar::Bool)), vec![Stmt::Break], Vec::new()));
+                        let value = self.local(exit.returned)?;
+                        push(&mut before, self.break_if(value)?)?;
                     }
-                    before.push(Stmt::If(not(condition), vec![Stmt::Break], Vec::new()));
-                    before.extend(self.block(t.block(body), scope));
-                    output.push(Stmt::While(boolean(true), before));
+                    extend(&mut before, prefix)?;
+                    let inverted = self.negate(test)?;
+                    push(&mut before, self.break_if(inverted)?)?;
+                    extend(&mut before, self.block(t.block(body), scope)?)?;
+                    let body = self.statements(before)?;
+                    push(&mut out, S::While { condition: self.boolean(true)?, body })?;
                 }
-                S::Break => output.push(Stmt::Break),
-                S::Continue => output.push(Stmt::Continue),
+                S::Break | S::Continue => {
+                    push(&mut out, s)?;
+                }
             }
             if let Some(exit) = scope.exit
-                && returns(t, statement)
+                && returns(t, s)
             {
-                let suffix = &statements[position + 1..];
+                let suffix = &stmts[i + 1..];
                 if !suffix.is_empty() {
-                    output.push(Stmt::If(
-                        not(local(exit.returned, &Ty::Scalar(Scalar::Bool))),
-                        self.block(suffix, scope),
-                        Vec::new(),
-                    ));
+                    let flag = self.local(exit.returned)?;
+                    let condition = self.negate(flag)?;
+                    let suffix = self.block(suffix, scope)?;
+                    push(&mut out, self.guard(condition, suffix)?)?;
                 }
                 break;
             }
         }
-        output
+        Ok(out)
+    }
+
+    /// Use a distinct break statement for every loop guard.
+    fn break_if(&mut self, condition: ExprId) -> Result<S> {
+        let mut body = Vec::new();
+        push(&mut body, S::Break)?;
+        self.guard(condition, body)
     }
 }
 
@@ -453,10 +572,21 @@ fn expanded_sample_keeps_opaque_resource_out_of_locals() {
         (fn uv ((m mat2)) (returns vec2) (return (index m 0)))
         (fragment fs () (returns vec4 (location 0))
           (return (sample image (uv (mat2 (vec2 0.5) (vec2 0.0)))))))";
-    let checked = Module::validate(&super::syntax::parse(source).unwrap()).unwrap();
-    let original = checked.module.functions[1].locals.len();
-    let module = run(checked);
-    let entry = &module.functions[1];
-    assert!(entry.calls.indices().next().is_none() && entry.locals.len() > original);
-    assert!(entry.locals.iter().all(|local| local.ty != Ty::Texture));
+
+    let checked = super::ir::Module::validate(&super::syntax::parse(source).unwrap()).unwrap();
+    let original = checked.rows.functions[1].locals.count;
+    let rows = run(&checked.rows).unwrap();
+    let entry = rows.functions[1];
+    let start = entry.expressions.first.index as usize;
+    assert!(entry.locals.count > original);
+    assert!(
+        !rows.expressions[start..start + entry.expressions.count as usize]
+            .iter()
+            .any(|e| matches!(e.kind, E::Call { .. }))
+    );
+    assert!(
+        rows.declarations(entry.locals)
+            .iter()
+            .all(|local| rows.kind(local.type_id) != ProgramType::Texture)
+    );
 }

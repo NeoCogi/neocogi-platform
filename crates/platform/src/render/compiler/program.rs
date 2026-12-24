@@ -33,6 +33,29 @@ impl Program {
         Ok(Self { header, rows })
     }
 
+    /// A structurally valid generation can still name the wrong source
+    /// function or omit a previously used binding. Compare identity with
+    /// facts retained across optimization, before either kind of dispatch.
+    pub(super) fn admit(
+        &self,
+        stage: GpuShaderStage,
+        entry: &str,
+        ordinal: usize,
+        resources: super::ir::Declarations,
+    ) -> Result<ProgramView<'_>, CompileError> {
+        let view = self.view()?;
+        let header = view.header();
+        let f = &self.rows.functions[header.entry.index as usize];
+        if header.stage != stage
+            || view.entry_name() != entry
+            || f.symbol_ordinal as usize != ordinal
+            || !resources.indices().eq(self.rows.resources.iter().map(|r| r.symbol_ordinal as usize))
+        {
+            return Err(CompileError::Invalid("inconsistent shader selection".into()));
+        }
+        Ok(view)
+    }
+
     /// A direct emitter borrows the same records a remote writer imports.
     pub(super) fn view(&self) -> Result<ProgramView<'_>, CompileError> {
         ProgramView::new(self.header, &self.rows).map_err(error)
@@ -69,8 +92,8 @@ impl IShaderProgramV1 for Program {
 #[cfg(all(test, feature = "vulkan"))]
 #[test]
 fn dynamic_aggregate_capture_keeps_its_original_address_type() {
-    use super::{compact, ir::Module, rewrite, syntax};
-    use crate::gpu::backends::spv;
+    use super::{select, ir::Module, optimize, syntax};
+    use super::{Compiler, ShaderTarget};
     use std::{
         io::Write,
         process::{Command, Stdio},
@@ -88,8 +111,8 @@ fn dynamic_aggregate_capture_keeps_its_original_address_type() {
         );
         let root = syntax::parse(&source).unwrap();
         let checked = Module::validate(&root).map_err(|e| e.render(&source)).unwrap();
-        let rows = rewrite::run(&checked.rows).unwrap();
-        let mut selected = compact::freeze(&rows, 0, GpuShaderStage::Vertex, "vs").unwrap();
+        let rows = optimize::run(&checked.rows).unwrap();
+        let mut selected = select::freeze(&rows, 0, GpuShaderStage::Vertex, "vs").unwrap();
         let statement = &mut selected.rows.statements[0];
         let ProgramStatement::Let { local, initializer } = *statement else {
             panic!("expected a local")
@@ -98,7 +121,12 @@ fn dynamic_aggregate_capture_keeps_its_original_address_type() {
             local,
             value: Option::<ExprId>::from(initializer).unwrap(),
         };
-        let words = spv::emit(selected.view().unwrap(), 65536).unwrap();
+        let super::ShaderCode::SpirV(words) = (Compiler::new(ShaderTarget::SpirV).unwrap().writer)(selected.view().unwrap(), 65536)
+            .unwrap()
+            .code
+        else {
+            panic!()
+        };
         let mut code = &words[5..];
         while let Some(&instruction) = code.first() {
             assert_ne!(instruction & 0xffff, spirv::Op::VectorExtractDynamic as u32);

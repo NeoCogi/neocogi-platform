@@ -1,8 +1,6 @@
-//! Construct checked module rows and selected writer snapshots.
+//! Construct checked module rows.
 //! Declarations share IDs. Each expression use has a distinct postorder row.
 use super::{CompileError, ir::*};
-#[cfg(any(test, feature = "test-support"))]
-use super::{program::Program, select};
 use neocogi_platform_contracts::render::shader::{ast::ProgramTables, ir::*};
 
 /// No partially built arena escapes on an error.
@@ -46,16 +44,6 @@ pub(super) fn append<T>(rows: &mut Vec<T>, mut children: Vec<T>) -> Result<u32> 
     Ok(first)
 }
 
-/// A missing mapping is a compiler inconsistency, never an implicit reference
-/// to the first selected declaration.
-#[cfg(any(test, feature = "test-support"))]
-fn mapped<T: Copy>(map: &[Option<T>], i: usize) -> Result<T> {
-    map.get(i)
-        .copied()
-        .flatten()
-        .ok_or_else(|| CompileError::Invalid("missing selected declaration".into()))
-}
-
 /// Positions at the start of a function. Only the local base is needed by
 /// the checker. Structural cursors are consumed together at completion.
 pub(super) struct Start {
@@ -83,18 +71,12 @@ struct Shape {
 
 /// All source borrows end when the completed rows move into the immutable owner.
 pub(super) struct Builder<'a> {
-    /// Source of the checked layout rules during migration.
+    /// Source of the checked layout rules.
     source: &'a Module,
     /// Generation under construction, discarded on any failure.
     pub(super) rows: ProgramTables,
     /// Sorted non-array shapes, including nominal structure identities.
     shapes: Vec<Shape>,
-    #[cfg(any(test, feature = "test-support"))]
-    /// Resource ordinal to selected resource.
-    resources: [Option<ResourceId>; 16],
-    #[cfg(any(test, feature = "test-support"))]
-    /// Original function ordinal to selected function, filled callee first.
-    functions: [Option<FunctionId>; MAX_DECLARATIONS],
 }
 
 impl<'a> Builder<'a> {
@@ -212,20 +194,16 @@ impl<'a> Builder<'a> {
         }
         Ok(b)
     }
-    /// Empty type interner and declaration maps, local to this generation.
+    /// Empty type interner, local to this generation.
     fn new(m: &'a Module) -> Self {
         Self {
             source: m,
             rows: ProgramTables::default(),
             shapes: Vec::new(),
-            #[cfg(any(test, feature = "test-support"))]
-            resources: [None; 16],
-            #[cfg(any(test, feature = "test-support"))]
-            functions: [None; MAX_DECLARATIONS],
         }
     }
 
-    /// Drop the interner and all temporary ID maps before effect checking.
+    /// Drop the interner before effect checking.
     pub(super) fn into_rows(self) -> ProgramTables {
         self.rows
     }
@@ -290,158 +268,6 @@ impl<'a> Builder<'a> {
         };
         Ok(StatementSpan { first, count })
     }
-}
-
-#[cfg(any(test, feature = "test-support"))]
-impl<'a> Builder<'a> {
-    /// Nested calls cannot split their parent's argument list.
-    fn arguments(&mut self, base: u32, args: &'a [Expr]) -> Result<OperandSpan> {
-        let mut direct = Vec::new();
-        reserve(&mut direct, args.len())?;
-        for arg in args {
-            direct.push(self.expression(base, arg)?);
-        }
-        Ok(OperandSpan {
-            first: append(&mut self.rows.operands, direct)?,
-            count: count(args.len())?,
-        })
-    }
-
-    /// Base is the first local of this function. The enclosing local span has
-    /// already reserved every declaration, including optimizer temporaries.
-    fn expression(&mut self, base: u32, expr: &'a Expr) -> Result<ExprId> {
-        use ExprKind as E;
-        use ProgramExprKind as K;
-        let type_id = self.ty(&expr.ty)?;
-        let kind = match &expr.kind {
-            E::Local(i) => K::Local(LocalId { index: base + count(*i)? }),
-            E::Resource(i) => K::Resource(mapped(&self.resources, *i)?),
-            E::Literal(l) => K::Literal((*l).into()),
-            E::Field(value, i) => K::Field {
-                base: self.expression(base, value)?,
-                member: MemberIndex { index: count(*i)? },
-            },
-            E::Swizzle(value, indices) => {
-                let mut lanes = [0; 4];
-                lanes[..indices.len()].copy_from_slice(indices);
-                K::Swizzle {
-                    base: self.expression(base, value)?,
-                    lanes,
-                    count: indices.len() as u8,
-                }
-            }
-            E::Index(value, index, n) => K::Index {
-                base: self.expression(base, value)?,
-                index: self.expression(base, index)?,
-                count: *n,
-            },
-            E::Unary(op, operand) => K::Unary {
-                op: (*op).into(),
-                operand: self.expression(base, operand)?,
-            },
-            E::Binary(op, a, b) => K::Binary {
-                op: (*op).into(),
-                left: self.expression(base, a)?,
-                right: self.expression(base, b)?,
-            },
-            E::Construct(args) => K::Construct(self.arguments(base, args)?),
-            E::Builtin(op, args) => K::Builtin {
-                op: (*op).into(),
-                args: self.arguments(base, args)?,
-            },
-            E::Call(i, args) => K::Call {
-                function: mapped(&self.functions, *i)?,
-                args: self.arguments(base, args)?,
-            },
-        };
-        let row = ProgramExpression {
-            type_id,
-            kind,
-            runtime_operand: expr.runtime_operand.into(),
-        };
-        Ok(ExprId {
-            index: push(&mut self.rows.expressions, row)?,
-        })
-    }
-
-    /// Record sub-blocks first while retaining lexical order in each span.
-    fn block(&mut self, base: u32, stmts: &'a [Stmt]) -> Result<StatementSpan> {
-        use ProgramStatement as S;
-        let mut direct = Vec::new();
-        reserve(&mut direct, stmts.len())?;
-        let local = |i: usize| LocalId { index: base + i as u32 };
-        for stmt in stmts {
-            direct.push(match stmt {
-                Stmt::Let(i, init) => S::Let {
-                    local: local(*i),
-                    initializer: init.as_ref().map(|v| self.expression(base, v)).transpose()?.into(),
-                },
-                Stmt::Capture(i, v) => S::Capture {
-                    local: local(*i),
-                    value: self.expression(base, v)?,
-                },
-                Stmt::Borrow(i, v) => S::Borrow {
-                    local: local(*i),
-                    source: self.expression(base, v)?,
-                },
-                Stmt::Store(dst, v) => S::Store {
-                    destination: self.expression(base, dst)?,
-                    value: self.expression(base, v)?,
-                },
-                Stmt::Return(value) => S::Return(value.as_ref().map(|v| self.expression(base, v)).transpose()?.into()),
-                Stmt::If(cond, yes, no) => S::If {
-                    condition: self.expression(base, cond)?,
-                    then_block: self.block(base, yes)?,
-                    else_block: self.block(base, no)?,
-                },
-                Stmt::While(cond, body) => S::While {
-                    condition: self.expression(base, cond)?,
-                    body: self.block(base, body)?,
-                },
-                Stmt::Break => S::Break,
-                Stmt::Continue => S::Continue,
-            });
-        }
-        self.statements(direct)
-    }
-
-    /// Freeze an already rewritten function while legacy writers coexist.
-    fn function(&mut self, i: usize, f: &'a Function) -> Result<()> {
-        let start = self.start()?;
-        let body = self.block(start.base, &f.body)?;
-        self.functions[i] = Some(self.finish(i, f, &f.locals, start, body)?);
-        Ok(())
-    }
-}
-
-#[cfg(any(test, feature = "test-support"))]
-/// Select the optimized closure. Only the entry name survives source release.
-pub(super) fn freeze(m: &Module, index: usize) -> Result<Program> {
-    let f = &m.functions[index];
-    let stage = f.stage.ok_or_else(|| CompileError::Invalid("missing shader stage".into()))?;
-    let functions = select::reachable(m, index)?;
-    let mut b = Builder::new(m);
-    for i in select::referenced_structures(m, &functions) {
-        b.structure(i, &m.structures[i])?;
-    }
-    for i in f.resources.indices() {
-        let r = &m.resources[i];
-        let type_id = b.ty(&r.ty)?;
-        let row = ProgramResource {
-            type_id,
-            symbol_ordinal: count(i)?,
-            stage: r.stage,
-            slot: r.slot,
-            byte_len: b.rows.types[type_id.index as usize].byte_len,
-        };
-        b.resources[i] = Some(ResourceId { index: push(&mut b.rows.resources, row)? });
-    }
-    for i in functions {
-        b.function(i, &m.functions[i])?;
-    }
-    reserve(&mut b.rows.strings, f.name.len())?;
-    b.rows.strings.extend_from_slice(f.name.as_bytes());
-    Program::new(b.rows, stage, mapped(&b.functions, index)?, count(m.functions.len())?)
 }
 
 #[cfg(test)]
