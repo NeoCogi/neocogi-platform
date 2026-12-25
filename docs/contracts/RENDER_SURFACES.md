@@ -202,7 +202,7 @@ application role. Disabled operations return `RENDER_E_PERMISSION`.
 | `write_color` | Pipelines with a nonzero color write mask |
 | `write_depth` | Pipelines that write depth |
 | `read_depth` | Pipelines with a depth comparison other than `Always` |
-| `write_resources` | Buffer and texture updates; initial creation remains allowed without it |
+| `write_resources` | Buffer, texture and geometry index updates. Initial creation remains allowed without it. |
 | `import_images` | The trusted host may import an authenticated immutable image into this group |
 | `initialize_depth` | Insert a depth-one clear at the start of each recorded view, within its root rectangle |
 

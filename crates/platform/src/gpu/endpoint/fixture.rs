@@ -144,6 +144,11 @@ impl<B: NativeResources> TestDevice<B> {
     pub(crate) fn fail_next_geometry_registration(&mut self) {
         self.local().unwrap().resources.geometries.fail_next_reservation = true;
     }
+    /// Read attempted work after cancellation, before aborting a CPU test frame.
+    #[cfg(test)]
+    pub(crate) fn render_state(&mut self) -> &RenderState<B> {
+        &self.local().unwrap().render
+    }
     /// Observe registrations only after releasing all unreachable owners.
     #[cfg(test)]
     pub(crate) fn tables(&mut self) -> &ResourceManager<B> {

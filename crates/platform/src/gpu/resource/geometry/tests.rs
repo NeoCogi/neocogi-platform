@@ -283,3 +283,83 @@ fn constructor_checks_offsets_roles_authority_and_failed_registration() {
     ));
     assert_eq!(account.live_bytes(), prior);
 }
+
+/// A failed reservation at any point must return the owner's slot, the
+/// range storage and all earlier index versions. Derive the metadata size
+/// from the target architecture instead of hard-coding a pointer size.
+#[test]
+fn each_geometry_reservation_rolls_back_and_temporary_meshes_reuse_their_budget() {
+    let metadata = (size_of::<[Option<Stream>; 8]>() + std::mem::size_of_val(TRIANGLE)) as u64;
+    for limit in [metadata - 1, metadata + 5, metadata + 11, metadata + 17, metadata + 18] {
+        let mut device = Fixture::new(Core::new()).unwrap();
+        let group = device
+            .group(
+                RenderGroupLimits {
+                    resources: 1,
+                    live_bytes: limit,
+                    ..Default::default()
+                },
+                Default::default(),
+            )
+            .unwrap();
+        let r = group.resources().into_result().unwrap();
+        let desc = || GeometryDesc::IndexedU16 {
+            streams: &[],
+            indices: &[0, 1, 2],
+            usage: GpuBufferUsage::Streamed,
+        };
+        for _ in 0..128 {
+            VALIDATED.set(0);
+            let result = create_geometry(device.encoder(), r.as_com_ref(), desc(), TRIANGLE);
+            if limit == metadata + 18 {
+                let mesh = result.unwrap();
+                assert_eq!(VALIDATED.get(), 3);
+                assert_eq!(device.live_bytes(r.as_com_ref()).unwrap(), limit);
+                assert!(matches!(
+                    create_geometry(device.encoder(), r.as_com_ref(), desc(), TRIANGLE),
+                    Err(NC_E_OUT_OF_RANGE)
+                ));
+                drop(mesh);
+            } else {
+                assert!(matches!(result, Err(NC_E_OUT_OF_RANGE)));
+                assert_eq!(VALIDATED.get(), 0);
+            }
+            assert_eq!(device.live_bytes(r.as_com_ref()).unwrap(), 0);
+            assert!(device.tables().geometries.entries.is_empty());
+            // Probe the resource count independently of the byte limit.
+            let probe = device
+                .create_dynamic_buffer(r.as_com_ref(), GpuBufferDesc::Uniform { byte_len: 4 })
+                .into_result()
+                .unwrap();
+            drop(probe);
+        }
+    }
+}
+
+/// A correct identity returned by foreign code cannot replace device registration.
+#[test]
+fn geometry_requires_registration_even_with_the_matching_driver_identity() {
+    #[com_object(persist = false, interfaces(IGpuGeometry), ownership = exclusive)]
+    struct ForeignGeometry {
+        identity: DriverIdentity,
+    }
+    impl IRenderDriverBound for ForeignGeometry {
+        fn driver_identity(&self) -> ComResult<neocogi_com_sdk::ComArc<IRenderDriverIdentityAbi>, neocogi_com_sdk::NcStatus> {
+            ComResult::Ok(self.identity.clone())
+        }
+    }
+    impl IGpuGeometry for ForeignGeometry {}
+    let (mut device, _owner, r) = setup(true);
+    let mut fake: ComBox<IGpuGeometryAbi> = ComBox::new(ForeignGeometry {
+        identity: device.driver_identity().into_result().unwrap(),
+    });
+    assert_eq!(
+        device.update_indices_u16(fake.as_com_mut(), NcCopyFromBufferOffset::new(0, &[])),
+        ComResult::Err(RENDER_E_OWNER)
+    );
+    let mut direct = create_geometry(device.encoder(), r.as_com_ref(), GeometryDesc::Vertices { streams: &[] }, TRIANGLE).unwrap();
+    assert_eq!(
+        device.update_indices_u32(direct.as_com_mut(), NcCopyFromBufferOffset::new(0, &[])),
+        ComResult::Err(RENDER_E_STATE)
+    );
+}

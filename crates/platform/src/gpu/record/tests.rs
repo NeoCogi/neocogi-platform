@@ -1276,3 +1276,57 @@ fn shared_vertex_storage_outlives_only_the_public_bindings_that_own_it() {
     assert_eq!(second.offset, 12);
     assert_eq!(&second.buffer.bytes.as_slice()[12..16], &0.5f32.to_le_bytes());
 }
+
+/// Invalid ordinals consume one attempt without trusting a count. A valid
+/// range consumes its full work even if clipping, cancellation or validation
+/// later prevents a command from reaching the backend.
+#[test]
+fn each_geometry_attempt_is_charged_once_before_capture() {
+    let mut device = new_device(ComArc::new(
+        neocogi_platform::render::compiler::CompilerObject::new(neocogi_platform::render::shader::ShaderTarget::Wgsl).unwrap(),
+    ));
+    let (_owner, factory) = resource_group(&mut device, Default::default());
+    let (_other, foreign) = resource_group(&mut device, Default::default());
+    let pipeline = vertex_pipeline(&mut device, &factory);
+    let v = positions(&mut device, &factory, floats(&[0.0; 9]));
+    let good = triangle(&mut device, &factory, &v);
+    let mismatch = create_geometry(
+        device.encoder(),
+        factory.as_com_ref(),
+        GeometryDesc::Vertices { streams: &[] },
+        &[GpuDrawRange { first: 0, count: 3 }],
+    )
+    .unwrap();
+    let other = create_geometry(
+        device.encoder(),
+        foreign.as_com_ref(),
+        GeometryDesc::Vertices { streams: &[] },
+        &[GpuDrawRange { first: 0, count: 3 }],
+    )
+    .unwrap();
+    for (mesh, ordinal, instances, result, work) in [
+        (&good, 1, 1, ComResult::Err(NC_E_OUT_OF_RANGE), 0),
+        (&other, 0, 2, ComResult::Err(RENDER_E_OWNER), 0),
+        (&mismatch, 0, 2, ComResult::Err(RENDER_E_STATE), 6),
+        (&good, 0, 0, ComResult::Ok(()), 3),
+        (&good, 0, 4, ComResult::Ok(()), 12),
+    ] {
+        let mut frame = device.begin_frame().into_result().unwrap();
+        let mut view = device.begin_view(frame.as_com_mut(), root(), factory.as_com_ref()).into_result().unwrap();
+        device.bind_pipeline(view.as_com_mut(), pipeline.as_com_ref()).into_result().unwrap();
+        device
+            .push_clip(view.as_com_mut(), Rect { x: 512, y: 512, width: 1, height: 1 })
+            .into_result()
+            .unwrap();
+        assert_eq!(device.draw_geometry(view.as_com_mut(), mesh.as_com_ref(), ordinal, instances), result);
+        assert_eq!(device.cancel_view(view.as_com_mut()), result);
+        let Recording::Recording { work: counters, .. } = &device.render_state().recording else {
+            panic!("frame still open")
+        };
+        assert_eq!(counters.work.len(), 1);
+        let budget = counters.work.values().next().unwrap();
+        // Automatic depth initialization consumes the first draw and three elements.
+        assert_eq!((budget.draws, budget.elements), (2, 3 + work));
+        device.abort_frame(frame.as_com_mut()).into_result().unwrap();
+    }
+}

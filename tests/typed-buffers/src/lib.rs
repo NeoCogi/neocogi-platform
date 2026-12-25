@@ -9,6 +9,7 @@ mod tests {
     use neocogi_com_sdk::*;
     use neocogi_platform::render::{
         abi::*,
+        geometry::{create_geometry, GeometryDesc, VertexStream},
         buffer::{GpuElement, TypedGpuBuffer, TypedGpuBufferFactory, TypedGpuBufferDesc},
     };
 
@@ -92,7 +93,23 @@ mod tests {
         assert_eq!(underlying.as_raw().object as usize, original);
         gpu.read(underlying, bytes.output(16, 8)).into_result().unwrap();
         assert_eq!(bytes.as_slice(), &[3_f32.to_le_bytes(), 5_f32.to_le_bytes()].concat());
-        // The wrapper owns the original buffer. Typed writes use the same encoder.
+        // Geometry accepts the application's original registration. Keeping a
+        // mesh alive must not freeze the wrapper's dynamic vertex slot.
+        let mesh = create_geometry(
+            gpu.encoder(),
+            resources.as_com_ref(),
+            GeometryDesc::IndexedU16 {
+                streams: &[VertexStream {
+                    slot: 0,
+                    buffer: underlying,
+                    first_element: 1,
+                }],
+                indices: &[0, 1, 2],
+                usage: GpuBufferUsage::Static,
+            },
+            &[GpuDrawRange { first: 0, count: 3 }],
+        )
+        .unwrap();
         wrapper
             .upload_elements(gpu.encoder(), NcCopyFromBufferOffset::new(2, &[Point { x: 3., y: 7. }]))
             .into_result()
@@ -111,6 +128,9 @@ mod tests {
         wrapper.read_elements(gpu.encoder(), output.output(2, 1)).into_result().unwrap();
         drop(wrapper);
         assert_eq!(output.as_slice()[0].y, 7.);
+        // The original four records and private indices survive the wrapper.
+        assert!(gpu.live_bytes(resources.as_com_ref()).unwrap() >= 4 * 8 + 3 * 2);
+        drop(mesh);
         assert_eq!(gpu.live_bytes(resources.as_com_ref()).unwrap(), 0);
     }
 }

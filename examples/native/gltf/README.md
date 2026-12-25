@@ -175,6 +175,10 @@ use the [scene runtime](../../scene-runtime/) for image decoding, validation,
 animation and skin palettes.
 
 The application registers the serialization factory once when required.
+In dynamic builds, both viewers and the converter load the platform-specific
+`nc_serialization` shared library from the deployment's `lib` directory. The
+host loads the plugin at runtime, so inspecting only direct executable
+dependencies misses it.
 Conversion uses the same host and glTF importer without acquiring a viewer
 or Platform. Each document read or write acquires its own codec format.
 A failed document leaves the importer ready for another load.
@@ -193,6 +197,18 @@ material and each referenced image once, validates the references and assigns
 local slots in first-use order. The viewer never requests unreferenced material
 or image payloads from a provider. The file loaders still decode and validate
 the full inventory, and NCB conversion preserves the original indices and data.
+
+The [viewer](../../viewer/implementation/src/presentation.rs) creates one
+[geometry](../../../docs/contracts/GPU_RENDERING.md#geometry-ranges-and-instances)
+per visible primitive. It passes the CPU index slice directly to
+`GeometryDesc::IndexedU32`, using static indices and a single range over
+the complete triangle list. Each geometry shares the 64-byte vertex records
+and keeps them alive after the temporary vertex handle is released.
+All four mesh pipelines use that same stream layout. Each frame updates
+the uniforms and calls `draw_geometry(view, geometry, 0, 1)`. Animation
+changes the palette without revisiting the indices. The sky uses a
+procedural draw. Deploy matching Platform, viewer and application builds
+because geometry changes the renderer ABI.
 
 The host drops its scene before running the prepared session with a borrowed
 Platform. The viewer checks all selected atlas layouts before loading the

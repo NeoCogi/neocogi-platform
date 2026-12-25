@@ -266,10 +266,31 @@ fn huge_declaration_keeps_useful_owned_diagnostic() {
 #[test]
 #[ignore = "set NEOCOGI_PRE_DEVICE_DYLIB to the trusted Glow library built from cfea5f5"]
 fn pre_device_platform_is_rejected_before_root_acquisition() {
-    const CHILD: &str = "NEOCOGI_PRE_DEVICE_CHILD";
+    reject_old_renderer(
+        "pre_device_platform_is_rejected_before_root_acquisition",
+        "NEOCOGI_PRE_DEVICE_DYLIB",
+        "neocogi.platform.glow",
+    );
+}
+
+/// The pre-geometry device has a different encoder vtable. Reject it during
+/// binding even when both binaries have the same backend and root IID.
+#[test]
+#[ignore = "set NEOCOGI_PRE_GEOMETRY_DYLIB to the trusted Vulkan library built from d60c234"]
+fn pre_geometry_platform_is_rejected_before_root_acquisition() {
+    reject_old_renderer(
+        "pre_geometry_platform_is_rejected_before_root_acquisition",
+        "NEOCOGI_PRE_GEOMETRY_DYLIB",
+        "neocogi.platform.vulkan",
+    );
+}
+
+/// Give each incompatible module a fresh runtime. Do not acquire its root.
+fn reject_old_renderer(test: &str, variable: &str, plugin_name: &str) {
+    const CHILD: &str = "NEOCOGI_OLD_RENDERER_CHILD";
     if std::env::var_os(CHILD).is_none() {
         let output = std::process::Command::new(std::env::current_exe().unwrap())
-            .args(["--ignored", "--exact", "pre_device_platform_is_rejected_before_root_acquisition", "--nocapture"])
+            .args(["--ignored", "--exact", test, "--nocapture"])
             .env(CHILD, "1")
             .output()
             .unwrap();
@@ -281,12 +302,12 @@ fn pre_device_platform_is_rejected_before_root_acquisition() {
         );
         return;
     }
-    let path = std::env::var_os("NEOCOGI_PRE_DEVICE_DYLIB").expect("missing trusted pre-device library");
+    let path = std::env::var_os(variable).unwrap_or_else(|| panic!("missing trusted library in {variable}"));
     let runtime = neocogi_com_host::initialize_runtime();
     // SAFETY: the opt-in test uses the known Cargo-built library and the same
     // COM runtime ABI. bind_root checks the signed contract without invoking it.
     let plugin = unsafe { runtime.load_plugin_library(std::path::PathBuf::from(path)) };
-    assert_eq!(plugin.plugin_id(), neocogi_com_sdk::guid_from_qualified_name("neocogi.platform.glow"));
+    assert_eq!(plugin.plugin_id(), neocogi_com_sdk::guid_from_qualified_name(plugin_name));
     assert_eq!(
         plugin.bind_root::<neocogi_platform_contracts::render::platform::PlatformAbi>().err(),
         Some(neocogi_com_sdk::NC_E_ABI_VERSION)

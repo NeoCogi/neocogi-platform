@@ -1226,7 +1226,8 @@ fn frame_arrays_end_before_indexed_buffer_retirement() {
     second.execute_block(&prepared);
     let b = name(&second);
     assert!(live(b));
-    assert_eq!(pixel(&gl, 6, 4), [255, 0, 0, 255]);
+    assert_eq!(pixel(&gl, 4, 4), [255, 0, 0, 255]);
+    assert_eq!(pixel(&gl, 6, 4), [0, 0, 255, 255]);
     // Narrow to zero attributes without replacing the frame array.
     second.execute_block(&procedural);
     assert_eq!(name(&second), b);

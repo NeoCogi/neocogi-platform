@@ -1,7 +1,7 @@
 //! Real provider callbacks from inside generated device calls.
 use super::*;
 use crate::gpu::source::Bytes;
-use crate::render::geometry::{GeometryDesc,create_geometry};
+use crate::render::geometry::{GeometryDesc, create_geometry};
 use crate::platform::tests::{Empty, assert_no_bootstrap};
 
 const SIZE: Size = Size { width: 32, height: 24 };
@@ -65,10 +65,17 @@ enum Operation {
 }
 
 /// Keep storage selection independent of pipeline compilation and shader creation.
-fn indexed_mesh(device:&mut ComBox<IRenderDeviceAbi>,resources:&ComArc<IRenderResourcesAbi>) -> Result<ComBox<IGpuGeometryAbi>, NcStatus> {
-    create_geometry(device.query_mut().unwrap(),resources.as_com_ref(), GeometryDesc::IndexedU16 {
-        streams:&[],indices:&[0,1,2],usage:GpuBufferUsage::Dynamic
-    },&[GpuDrawRange{first:0,count:3}])
+fn indexed_mesh(device: &mut ComBox<IRenderDeviceAbi>, resources: &ComArc<IRenderResourcesAbi>) -> Result<ComBox<IGpuGeometryAbi>, NcStatus> {
+    create_geometry(
+        device.query_mut().unwrap(),
+        resources.as_com_ref(),
+        GeometryDesc::IndexedU16 {
+            streams: &[],
+            indices: &[0, 1, 2],
+            usage: GpuBufferUsage::Dynamic,
+        },
+        &[GpuDrawRange { first: 0, count: 3 }],
+    )
 }
 
 /// Close and destruction each invalidate admission even though make_current
@@ -92,7 +99,7 @@ fn selection_rechecks_group_before_publication_or_transfer() {
                 .into_result()
                 .unwrap();
             let texture = device.import_texture(resources.as_com_ref(), image.as_com_ref()).unwrap();
-            let mut mesh = indexed_mesh(&mut device,&resources).unwrap();
+            let mut mesh = indexed_mesh(&mut device, &resources).unwrap();
             let before = probe.local(&mut device).unwrap().audit_buffer(buffer.as_com_ref());
             let mut output = NcOutputBuffer::new();
             let source = Bytes::source(vec![8; 4]);
@@ -109,8 +116,11 @@ fn selection_rechecks_group_before_publication_or_transfer() {
                 }
             });
             let err = match op {
-                Geometry => indexed_mesh(&mut device,&resources).unwrap_err(),
-                Indices => device.update_indices_u16(mesh.as_com_mut(),NcCopyFromBufferOffset::new(0,&[0])).into_result().unwrap_err(),
+                Geometry => indexed_mesh(&mut device, &resources).unwrap_err(),
+                Indices => device
+                    .update_indices_u16(mesh.as_com_mut(), NcCopyFromBufferOffset::new(0, &[0]))
+                    .into_result()
+                    .unwrap_err(),
                 Dynamic => device.create_dynamic_buffer(resources.as_com_ref(), desc).into_result().unwrap_err(),
                 Streamed => device.create_streamed_buffer(resources.as_com_ref(), desc).into_result().unwrap_err(),
                 Static => device
@@ -144,36 +154,142 @@ fn selection_rechecks_group_before_publication_or_transfer() {
 fn draw_selection_rechecks_the_frame_and_controller() {
     let _session = native_session();
     let (mut device, _, counts) = fixture();
-    for indexed in [false,true] {
-    for drop_frame in [false, true] {
-        let (owner, resources) = group(&mut device);
-        let mesh = indexed_mesh(&mut device,&resources).unwrap();
-        let mut frame = device.begin_frame().into_result().unwrap();
-        let mut view = device
-            .begin_view(frame.as_com_mut(), RenderViewRoot { local: ROOT, target: ROOT }, resources.as_com_ref())
-            .into_result()
-            .unwrap();
-        assert!(view.query_ref::<IRenderEncoderAbi>().is_err());
-        let mut draw = || if indexed {
-            device.draw_geometry(view.as_com_mut(),mesh.as_com_ref(),0,1)
-        } else {
-            device.draw(view.as_com_mut(),3,1,0)
-        };
-        if drop_frame {
-            counts.select.arm(1, move || drop(frame));
-            assert_eq!(draw(), ComResult::Err(NC_E_DROPPED));
-            let mut next = device.begin_frame().into_result().unwrap();
-            assert_eq!(device.end_view(view.as_com_mut()), ComResult::Err(NC_E_DROPPED));
-            device.end_frame(next.as_com_mut()).into_result().unwrap();
-        } else {
-            counts.select.arm(1, move || drop(owner));
-            assert_eq!(draw(), ComResult::Err(NC_E_DROPPED));
-            assert_eq!(device.take_block(frame.as_com_mut()).into_result().unwrap_err(), NC_E_DROPPED);
-            device.abort_frame(frame.as_com_mut()).into_result().unwrap();
+    for indexed in [false, true] {
+        for drop_frame in [false, true] {
+            let (owner, resources) = group(&mut device);
+            let mesh = indexed_mesh(&mut device, &resources).unwrap();
+            let mut frame = device.begin_frame().into_result().unwrap();
+            let mut view = device
+                .begin_view(frame.as_com_mut(), RenderViewRoot { local: ROOT, target: ROOT }, resources.as_com_ref())
+                .into_result()
+                .unwrap();
+            assert!(view.query_ref::<IRenderEncoderAbi>().is_err());
+            let mut draw = || {
+                if indexed {
+                    device.draw_geometry(view.as_com_mut(), mesh.as_com_ref(), 0, 1)
+                } else {
+                    device.draw(view.as_com_mut(), 3, 1, 0)
+                }
+            };
+            if drop_frame {
+                counts.select.arm(1, move || drop(frame));
+                assert_eq!(draw(), ComResult::Err(NC_E_DROPPED));
+                let mut next = device.begin_frame().into_result().unwrap();
+                assert_eq!(device.end_view(view.as_com_mut()), ComResult::Err(NC_E_DROPPED));
+                device.end_frame(next.as_com_mut()).into_result().unwrap();
+            } else {
+                counts.select.arm(1, move || drop(owner));
+                assert_eq!(draw(), ComResult::Err(NC_E_DROPPED));
+                assert_eq!(device.take_block(frame.as_com_mut()).into_result().unwrap_err(), NC_E_DROPPED);
+                device.abort_frame(frame.as_com_mut()).into_result().unwrap();
+            }
+            assert_eq!(counts.select.remaining.get(), 0);
         }
-        assert_eq!(counts.select.remaining.get(), 0);
     }
+}
+
+/// A native callback can discard the public instance handle without invalidating
+/// the geometry's independent reference to the same logical vertex storage.
+#[test]
+#[ignore = "requires Mesa surfaceless EGL with ES3"]
+fn selection_can_drop_an_instance_binding_shared_with_geometry() {
+    use crate::gpu::source::PipelineDesc;
+    use crate::render::geometry::VertexStream;
+    let _session = native_session();
+    let (mut device, _, counts) = fixture();
+    let (_owner, resources) = group(&mut device);
+    let vertices = device
+        .create_dynamic_buffer(resources.as_com_ref(), GpuBufferDesc::Vertex { element_count: 3, stride: 12 })
+        .into_result()
+        .unwrap();
+    let mesh = create_geometry(
+        device.query_mut().unwrap(),
+        resources.as_com_ref(),
+        GeometryDesc::Vertices {
+            streams: &[VertexStream {
+                slot: 0,
+                buffer: vertices.as_com_ref(),
+                first_element: 0,
+            }],
+        },
+        &[GpuDrawRange { first: 0, count: 3 }],
+    )
+    .unwrap();
+    let source = Bytes::source(
+        br#"(module
+      (vertex vs ((position vec3 (location 0)) (offset vec3 (location 1))) (returns vec4 (builtin position))
+        (return (vec4 (+ position offset) 1.0)))
+      (fragment fs () (returns vec4 (location 0)) (return (vec4 1.0))))"#
+            .to_vec(),
+    );
+    let vs = device
+        .create_shader(
+            resources.as_com_ref(),
+            GpuShaderStage::Vertex,
+            source.as_com_ref(),
+            NcCopyFromBufferOffset::new(0, b"vs"),
+        )
+        .unwrap();
+    let fs = device
+        .create_shader(
+            resources.as_com_ref(),
+            GpuShaderStage::Fragment,
+            source.as_com_ref(),
+            NcCopyFromBufferOffset::new(0, b"fs"),
+        )
+        .unwrap();
+    let desc = PipelineDesc {
+        vertex_buffers: vec![
+            GpuVertexBufferLayout {
+                slot: 0,
+                stride: 12,
+                step: GpuStepMode::Vertex,
+            },
+            GpuVertexBufferLayout {
+                slot: 7,
+                stride: 12,
+                step: GpuStepMode::Instance,
+            },
+        ],
+        attributes: vec![
+            GpuVertexAttribute {
+                slot: 0,
+                location: 0,
+                offset: 0,
+                format: GpuVertexFormat::Float32x3,
+            },
+            GpuVertexAttribute {
+                slot: 7,
+                location: 1,
+                offset: 0,
+                format: GpuVertexFormat::Float32x3,
+            },
+        ],
+        ..Default::default()
     }
+    .source()
+    .unwrap();
+    let pipeline = device
+        .create_pipeline(resources.as_com_ref(), desc.as_com_ref(), vs.as_com_ref(), fs.as_com_ref())
+        .into_result()
+        .unwrap();
+    let mut frame = device.begin_frame().into_result().unwrap();
+    let mut view = device
+        .begin_view(frame.as_com_mut(), RenderViewRoot { local: ROOT, target: ROOT }, resources.as_com_ref())
+        .into_result()
+        .unwrap();
+    device.bind_pipeline(view.as_com_mut(), pipeline.as_com_ref()).into_result().unwrap();
+    device
+        .bind_instance_buffer(view.as_com_mut(), 7, vertices.as_com_ref(), 0)
+        .into_result()
+        .unwrap();
+    device.draw_geometry(view.as_com_mut(), mesh.as_com_ref(), 0, 1).into_result().unwrap();
+    counts.select.arm(1, move || drop(vertices));
+    assert_eq!(device.draw_geometry(view.as_com_mut(), mesh.as_com_ref(), 0, 1), ComResult::Err(NC_E_DROPPED));
+    assert_eq!(counts.select.remaining.get(), 0);
+    assert_eq!(device.take_block(frame.as_com_mut()).into_result().unwrap_err(), NC_E_DROPPED);
+    device.abort_frame(frame.as_com_mut()).into_result().unwrap();
+    assert_eq!(counts.swaps.get(), 0);
 }
 
 /// Sealed commands affect an interior region so the EGL fixture can verify
@@ -315,6 +431,7 @@ fn failed_selection_preserves_the_first_draw_error() {
     let _session = native_session();
     let (mut device, _, counts) = fixture();
     let (owner, r) = group(&mut device);
+    let mesh = indexed_mesh(&mut device, &r).unwrap();
     let mut f = device.begin_frame().into_result().unwrap();
     let mut v = device
         .begin_view(f.as_com_mut(), RenderViewRoot { local: ROOT, target: ROOT }, r.as_com_ref())
@@ -322,7 +439,7 @@ fn failed_selection_preserves_the_first_draw_error() {
         .unwrap();
     counts.fail_select.set(true);
     counts.select.arm(1, move || drop(owner));
-    assert_eq!(device.draw(v.as_com_mut(), 3, 1, 0), ComResult::Err(RENDER_E_BACKEND));
+    assert_eq!(device.draw_geometry(v.as_com_mut(), mesh.as_com_ref(), 0, 1), ComResult::Err(RENDER_E_BACKEND));
     assert_eq!(device.cancel_view(v.as_com_mut()), ComResult::Err(RENDER_E_BACKEND));
     assert_eq!(device.end_frame(f.as_com_mut()), ComResult::Err(RENDER_E_BACKEND));
     device.abort_frame(f.as_com_mut()).into_result().unwrap();
