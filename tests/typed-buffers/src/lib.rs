@@ -3,6 +3,9 @@ extern crate self as fixture_typed_buffers;
 
 #[cfg(test)]
 mod tests {
+    #[cfg(not(target_arch = "wasm32"))]
+    mod compositor;
+
     use neocogi_com_sdk::*;
     use neocogi_platform::render::{
         abi::*,
@@ -24,7 +27,7 @@ mod tests {
     #[com_object(persist = false, interfaces(IPoints), ownership = exclusive)]
     /// The wrapper owns the original authenticated driver object and no native backend state.
     struct Points {
-        /// Exact object returned by the untyped resource factory.
+        /// Exact buffer created through the encoder.
         inner: TypedGpuBuffer<Point>,
     }
     impl IPoints for Points {}

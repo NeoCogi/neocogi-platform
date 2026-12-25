@@ -6,12 +6,9 @@ materials belong to callers. GPU payloads use explicit bytes, vertex formats and
 uniform layouts; Rust or generated ncidl record layout never defines GPU layout.
 Rust callers can publish initialized bytes with `source::Bytes` and typed pipeline
 arrays with `source::PipelineDesc`; these helpers define no semantic geometry.
-The [Suzanne widget](https://github.com/NeoCogi/neocogi-ui/blob/master/examples/full/src/mesh.rs) defines its own 32-byte
-position/normal/UV layout, programmable lighting and two explicitly encoded
-camera matrices. Its application retains the domain controller and grants the
-widget only a resource factory. The [smoke widget](https://github.com/NeoCogi/neocogi-ui/blob/master/examples/smoke/src/gpu.rs)
-uses a separate color-interpolation pipeline. Both consume the same scoped
-binding, uniform and primitive-draw operations.
+[Triangle](../../examples/native/triangle.rs) records a shader-generated triangle
+without a vertex stream. It uses the same group, pipeline and frame operations
+as the viewer.
 
 The standalone [glTF examples](../../examples/native/gltf/README.md)
 similarly own their scene import, arcball camera, materials and animation. Their
@@ -23,23 +20,38 @@ levels and BRDF data into ordinary 2D images; the example owns HDR decoding,
 material atlases and skybox semantics. This does not extend the portable texture
 formats, mip count or sampled-slot limits.
 
-An ordinary window forwards graphics calls to one verified endpoint.
-[Linked hosts](RENDER_SURFACES.md#linked-host-attachment) can keep event
-delivery separate and acquire the endpoint directly. Both paths use the
-same device, renderer contracts and resource authentication rules. The
-device accepts a compiler configured for its own backend. Compilation
-uses the [typed shader program](SHADER_COMPILATION.md#typed-program-and-writer-bindings)
-and CPU writer without opening a display. The application receives only
-the selected artifact, reflection or diagnostic.
+## One device owns execution and resources
 
-Each public GPU resource has one `ComBox` owner. The driver registers the
-allocation address of the live interface and a weak reference to private,
-typed state owned by that box. A synchronous `ComRef` authenticates against
-this device's registry. Later captures use the weak reference, so address
-reuse cannot revive an expired binding. Uploads take an exclusive receiver
-borrow. Buffer capture borrows the current slot just long enough to copy
-its immutable version handle. Registry and slot borrows end before calling
-foreign code.
+The application takes a shared input window and an exclusive
+`ComBox<IRenderDeviceAbi>` from the same window creation result.
+[Linked hosts](RENDER_SURFACES.md#linked-host-attachment) can instead open
+the device without input registration. Neither path allows a window, child
+object or extent observer to recover the device. A backend-specific compiler
+can still use the [typed shader program](SHADER_COMPILATION.md#typed-program-and-writer-bindings)
+and CPU writer without opening a display.
+
+The [device](../../crates/platform/src/gpu/endpoint/mod.rs) owns the selected
+native driver, the sole public identity, the extent observer and two ordinary
+mutable fields. [RenderState](../../crates/platform/src/gpu/record.rs) keeps the
+current frame, view, command storage and ordered submission scratch space.
+[ResourceManager](../../crates/platform/src/gpu/resource.rs) holds typed tables
+for groups, buffers, shaders, samplers, pipelines, surfaces and recording
+handles. Neither field can select another driver or execute independently.
+
+Only the owner can borrow the host or encoder with `query_mut`. The host
+creates targets and groups, maintains completed work and begins a frame.
+The encoder lets drawing code use a group, record commands and seal blocks.
+Lend one interface at a time. Borrowing the encoder gives a widget no access
+to presentation. Reentering the device from its own callback would require
+a second exclusive borrow. The device keeps both fields in place throughout
+the call. The window and extent remain independently observable.
+
+An exclusive GPU handle keeps its registration alive. The device checks its
+canonical address and a weak lifetime marker against its own table. Each
+recorded binding includes that marker, so a later allocation at the same
+address cannot revive a stale binding. Dropping a handle invalidates it
+immediately. The device collects dead entries before allocating replacements
+and during maintenance. No handle stores a reference back to the device.
 
 Bindings weakly observe public resources. Each draw checks current liveness and
 captures exact slot contents, complete bindings, persistent uniform ranges
@@ -51,13 +63,13 @@ and completion requirements are satisfied.
 
 Static buffer creation requires an exact `&IGpuDataSource`; mutable creation takes
 only its descriptor. Empty, short and long static sources reject. Ordinary
-immutable `ITextureFactory` image creation accepts `InitialGpuData<'_>`.
+immutable image creation through `IRenderDevice::create_texture` accepts `InitialGpuData<'_>`.
 Pass `InitialGpuData::None` to initialize zero pixels or
 `InitialGpuData::Some(source.as_com_ref())` to supply exactly the image bytes.
 The optional source is borrowed for this synchronous call. The caller retains
 ownership throughout the upload.
 
-Driver-bound resources, factories and renderer/surface capabilities expose the
+The device, its extent and driver-bound child handles expose the
 same opaque `IRenderDriverIdentity` for one compatible native driver instance.
 Independent devices/contexts return distinct retained tokens. Tokens own no native
 core or renderer authority and are process-local metadata, not persistent IDs.
@@ -65,7 +77,7 @@ Matching public metadata never substitutes for construction-proven registration
 and same-device/domain admission. Portable byte sources and compiler artifacts
 remain independent of a driver.
 
-The trusted host calls `IRenderHost::maintain` before GFX allocates frame geometry.
+Call `IRenderHost::maintain` before allocating frame geometry.
 It observes completion and reclaims safe storage without acquiring, clearing or
 presenting a target. This entry remains reachable when quota pressure would reject
 lowering before the normal renderer call. Actual in-flight owners remain charged;
@@ -77,18 +89,24 @@ frame return does not guarantee a nonzero pending balance. Retention assertions
 must precede that observation, while refund assertions follow completion and
 maintenance.
 
-`IRenderResources` creates a single exclusive `IGpuBuffer` object for Vertex,
-Index, Uniform or Texture data. `create_static_buffer(desc, data)` requires exact
-initial contents and forbids uploads. `create_dynamic_buffer(desc)` and
-`create_streamed_buffer(desc)` take only a shape/capacity and initialize storage
-to zero. The replaced optional buffer data, update methods, separate GPU texture
-interface and copied per-draw uniform methods are removed.
+`IRenderEncoder` creates one exclusive `IGpuBuffer` for vertex, index, uniform
+or texture data. Pass the group's `IRenderResources` handle first. Static
+creation requires exact initial contents and forbids uploads. Dynamic and
+streamed creation take a descriptor and initialize storage to zero.
 
-Buffer creation and image import require available physical storage before
-reserving quota. Static creation checks storage and group closure again after the
-final source callback. Terminal loss returns `RENDER_E_BACKEND` before publishing
-a buffer and releases the candidate's reservations. Native allocation stays lazy
-for healthy buffers.
+The group controller holds the only strong reference to its open state.
+Closing or dropping it revokes admission even when clients retain resources.
+Each operation checks the group and physical owner before selecting storage
+and the group again when selection succeeds. A provider failure keeps its
+own status. A successful selection that closes the group returns
+`NC_E_DROPPED` before writing data, filling caller output or registering a
+new owner. A draw also checks that the recording frame survived selection.
+
+Static creation reserves count and byte quotas before any bulk read. It
+reads the exact length into the candidate's storage and checks the length,
+storage and group again before registration. A failed read, changed length,
+revocation or registration failure releases the candidate and its charges.
+Native allocation stays lazy for healthy buffers.
 
 Dynamic buffers reserve one preserving slot. Streamed buffers reserve three
 replacement slots, covering two queued frames plus a CPU writer. Slot count is
@@ -99,8 +117,8 @@ scratch area or unbounded idle pool is reserved. Native destination
 storage is realized lazily once per slot and refreshed in place. Capacity changes
 require creating a new public buffer; ordinary writes do not create one.
 
-`IGpuBuffer.upload(data: &[u8])` copies bytes synchronously at the slice argument's
-logical byte offset. `read(output: &mut [u8])` fills exactly the requested output
+`encoder.upload(buffer, data)` copies bytes synchronously at the slice argument's
+logical byte offset. `encoder.read(buffer, output)` fills exactly the requested output
 capacity from its logical byte offset. These are the existing COM input/output
 slice conventions, with no SDK intrinsic or returned pointer. Reads copy the
 published CPU-authored contents, including static initial bytes and zero-filled
@@ -110,8 +128,8 @@ RGBA bytes, without native tiling or row padding. Higher layers compose rectangl
 using that layout.
 
 Rust byte-oriented calls use
-`buffer.upload(NcCopyFromBufferOffset::new(byte_offset, &data))` and
-`buffer.read(output.output(byte_offset, byte_count))` with a reusable
+`encoder.upload(buffer.as_com_mut(), NcCopyFromBufferOffset::new(byte_offset, &data))` and
+`encoder.read(buffer.as_com_ref(), output.output(byte_offset, byte_count))` with a reusable
 `NcOutputBuffer<u8>`. The offset selects resource bytes; it is independent of
 indices in the supplied source/destination slice. The authoritative interface is
 [gpu.ncidl](../../crates/platform-contracts/schemas/neocogi/renderer/gpu.ncidl).
@@ -135,17 +153,17 @@ No caller pointer, reference or output destination survives a transfer call.
 ## Typed Rust buffers
 
 The upper-layer `TypedGpuBufferFactory` takes `ComArc<IRenderResourcesAbi>`. It
-asks that ordinary untyped factory for storage and returns `TypedGpuBuffer<T>`
+borrows an encoder for each allocation and returns `TypedGpuBuffer<T>`
 with checked element capacity, stride and index/texel constraints. Application
 vertex definitions and vertex factories belong above this layer. The unsafe
 `GpuElement` proof requires initialized unrestricted exact shader bytes, without
-padding or ownership. Typed Rust `upload(first, values)` and `read(first, output)`
+padding or ownership. Typed Rust `upload(encoder, first, values)` and `read(encoder, first, output)`
 interpret first in elements, with checked conversion to driver byte offsets.
 An application exporting COM can specialize the NCIDL
-`ITypedGpuBuffer<T>: IGpuBuffer` template using `upload_elements` and `read_elements`;
+`ITypedGpuBuffer<T>: IRenderDriverBound` template using `upload_elements` and `read_elements`;
 COM layout alone does not prove shader packing. The `underlying_buffer()` method
-returns the original registered resource borrowed from the wrapper. Inheritance
-preserves the wrapper's distinct identity. Rust binding uses `as_gpu_buffer()`.
+returns the original registered resource borrowed from the wrapper. The wrapper
+has its own identity and cannot be queried for the underlying buffer. Rust binding uses `as_gpu_buffer()`.
 An upload through `as_gpu_buffer_mut()` requires earlier shared borrows to have ended.
 
 Create a bounded buffer once, retain its owner across frames and upload into it
@@ -154,9 +172,9 @@ with a `Float32x3` position and `Unorm8x4` color; the application's pipeline mus
 declare those attributes at offsets 0 and 12 with stride 16:
 
 ```rust,no_run
-use neocogi_com_sdk::{ComArc, NcStatus};
+use neocogi_com_sdk::{ComArc, ComMut, NcStatus};
 use neocogi_platform_contracts::render::{
-    abi::IRenderResourcesAbi,
+    abi::{IRenderEncoderAbi, IRenderResourcesAbi},
     buffer::{GpuElement, TypedGpuBuffer, TypedGpuBufferDesc, TypedGpuBufferFactory},
 };
 
@@ -174,23 +192,25 @@ unsafe impl GpuElement for Vertex {}
 
 /// Creates the persistent owner and initializes its first selected range.
 fn create_vertices(
+    mut encoder: ComMut<'_, IRenderEncoderAbi>,
     resources: ComArc<IRenderResourcesAbi>,
     frame_vertices: &[Vertex],
 ) -> Result<TypedGpuBuffer<Vertex>, NcStatus> {
     let factory = TypedGpuBufferFactory::new(resources);
     let mut vertices = factory.create_streamed::<Vertex>(
+        encoder.as_com_mut(),
         TypedGpuBufferDesc::Vertex { element_count: 1024 },
     )?;
-    vertices.upload(0, frame_vertices)?;
+    vertices.upload(encoder, 0, frame_vertices)?;
     Ok(vertices)
 }
 ```
 
-Later `vertices.upload(first_element, &values)` and
-`vertices.read(first_element, &mut output)` count elements, including four-byte
+Later `vertices.upload(encoder.as_com_mut(), first_element, &values)` and
+`vertices.read(encoder.as_com_mut(), first_element, &mut output)` count elements, including four-byte
 texture texels. Typed native authoring rejects big-endian hosts and zero-sized
 elements. Bind the original driver resource with
-`view.bind_vertex_buffer(0, vertices.as_gpu_buffer(), 0).into_result()?`. Keep the
+`encoder.bind_vertex_buffer(view.as_com_mut(), 0, vertices.as_gpu_buffer(), 0).into_result()?`. Keep the
 `TypedGpuBuffer` owner alive for subsequent capture. The unpublished
 `neocogi-typed-buffer-tests` fixture exercises an application-defined
 `ITypedGpuBuffer<Point>` through actual generated COM calls, including inherited
@@ -199,7 +219,7 @@ methods, byte/element offsets and the original registered identity.
 ## Uniform ranges and native preparation
 
 Uniforms are persistent Uniform-role buffers. A draw binds a checked nonempty
-range through `bind_uniform_buffer(stage, slot, buffer, offset, byte_len)`.
+range through `encoder.bind_uniform_buffer(view, stage, slot, buffer, offset, byte_len)`.
 Portable offsets are multiples of 256 bytes; the reflected block size must
 match the selected range, which is at most 16 KiB. Draws retain the selected slot,
 including its charge and native allocation, without copying fresh uniform bytes.
@@ -218,7 +238,7 @@ cannot silently roll version B back to A or rewrite previously captured A draws.
 
 Ordinary immutable `ITexture` images can be imported as static Texture-role
 `IGpuBuffer` resources. The trusted graphics host may import an authenticated ordinary image
-into a group created with `import_images` enabled. The restricted resource factory
+into a group created with `import_images` enabled. The resources handle
 alone does not expose imports. The imported resource exposes no conversion back to
 `ITexture`, native key or renderer capability, and cannot be uploaded to.
 
@@ -349,14 +369,14 @@ A pipeline cannot bind another target, sample UI attachments, change submission
 order or acquire native frame state. The graphics profile exposes no storage
 writes or compute that could bypass attachment scissoring.
 
-One trusted CPU traversal accumulates per-domain attempted-work charges across
-widgets and sequential views. Cancel/reset never refund attempted work. Host
-abort retires pending storage even without a GPU submission; successful finish
-preserves transferred immutable blocks. Invocation-bound painter and view objects
+A frame accumulates attempted work per group across widgets and sequential
+views. Cancelling a view or resetting its stack leaves these charges in place.
+Aborting releases pending command storage. Ending the frame preserves
+transferred immutable blocks. Invocation-bound painter and view objects
 cannot regain authority through a later widget's valid public token.
 
 Application setup creates every resource group through the same
-`IRenderResourceGroupFactory::create_group(limits, surface, permissions)` call. The
+`IRenderHost::create_group(limits, surface, permissions)` call. The
 surface selects an existing framebuffer view or an independently rendered image.
 Permissions separately control regional color/depth clears, color/depth writes,
 depth comparisons, resource updates, image imports and initial depth clearing.
@@ -367,54 +387,52 @@ commands change it. Image frames have only a color attachment.
 See [drawing targets and resource groups](RENDER_SURFACES.md) for the fields,
 target authentication and errors. There is no UI role test or alternate UI constructor.
 
-A UI compositor normally enables color writes, resource updates and image imports,
+An overlay compositor normally enables color writes, resource updates and image imports,
 and disables all depth operations, including initial depth clearing. Its pipeline
 uses `Always` comparison and disables depth writes. A separate 3D group on the same
 framebuffer can enable depth. This preserves depth when a UI overlay follows it.
 
-Hosts obtain a separate `IRenderHost` allocation through
-`IPlatformWindow::graphics_host()`. Retaining it keeps the graphics device alive
-without retaining the window COM object or its input registrations. QueryInterface
-cannot recover the window, window renderer, input or ordinary image-upload factory
-from it. It does expose the resource-group and surface factories for trusted
-graphics assembly; creating an image surface grants its separate image renderer,
-never window presentation. The application supplies the chosen target when binding
-its compositor. GFX prepares its color-only resource group, pipeline and atlas
-before the runtime publishes the matching recording broker. A failed binding
-preserves the previous complete assembly. A UI runtime owns one recording frame around the
-entire paint traversal. Widgets receive only `IPainter::begin_render_view` and
-their restricted resource factory. Begin reserves the contribution's display-list
-position immediately. Finish seals it; the runtime transfers the block at that
-original position before another view begins or paint returns. Explicit cancel
-of a healthy recording leaves an empty position. Unfinished or rejected work fails
-the paint invocation. Retrying begin cannot erase that failure. The runtime
-invalidates any retained view handles before returning from paint.
+## Frame and view lifetime
 
-The host session owns pending CPU commands. Each exclusive view handle holds a
-weak reference to its session and counts as one slot in `RenderGroupLimits.live_views`
-until the handle drops, even after the session expires. Dropping a handle frees
-that slot without cancelling the recording. An unfinished session stays
-`Recording` and its commands still count toward `pending_bytes`.
+The [viewer](../../examples/viewer/implementation/src/presentation.rs) shows
+the complete owner loop. An application can repeat the view steps for multiple
+widgets in painter order.
 
-The runtime checks the session before beginning another view or after
-`IWidget::paint` returns, whichever comes first. For a committed session it calls
-`take_block`, which transfers the commands and expires the session. The storage
-stays reserved while the block or its native copies retain it. For unfinished
-work, the runtime expires the session and releases its commands before reporting
-failure. Outside UI traversal, the host can release unfinished work by expiring
-or dropping the session, aborting the recording frame or closing the domain.
+1. Observe or synchronize the drawable size while idle. Call `maintain` and
+   `begin_frame` on the device or a temporary host borrow. The returned
+   `ComBox<IRenderRecordingFrameAbi>` owns this recording's lifetime.
+2. Borrow the encoder. Call `begin_view(frame, root, resources)` and lend
+   the encoder and the returned view to the drawing code. The application
+   keeps the frame, group controller and device. Only one view may be active.
+3. Call `end_view(view)` with a balanced stack to seal the commands. Use
+   `view_state(frame)` to inspect the result and `take_block(frame)` to take
+   the immutable block once. Keep it alive through submission. A healthy
+   `cancel_view(view)` releases unfinished commands and leaves no block.
+4. Call `end_frame(frame)` after resolving the last view. If recording or
+   `end_frame` fails, discard any blocks collected by the application and
+   call `abort_frame(frame)` or drop the frame.
+5. Once `end_frame` succeeds, return the encoder borrow. Submit the stream
+   with `render_window` or `render_image`. Recording is already idle if
+   submission fails. On `RENDER_E_WINDOW_RETRY`, synchronize the drawable
+   size and record a fresh frame.
 
-Cancellation changes only `Recording` to `Cancelled` and immediately releases its
-payload. It is idempotent; a `Rejected` session retains its first command error,
-and a `Committed` session retains its sealed contribution. Rejection releases
-payload immediately. Neither cancel nor view handle Drop can turn rejection into
-success. Host expiry is terminal, and a committed block transfers exactly once.
-Frame finish rejects live unfinished or rejected sessions. Attempted work still
-counts toward frame limits after cancellation, destruction or failed recording.
-These CPU rules are separate from native frame maintenance and GPU completion
-below.
+`FrameKey` and `ViewKey` are private, typed, non-owning bindings. They
+identify one registration generation. The state machine replaces them on a
+transition and releases them on reset. A dropped frame invalidates all its
+pending work. The next device operation that checks recording state discards
+it, including when the frame disappears in a callback. Dropping a view alone
+frees a live-view slot. The frame still knows whether the view was unfinished,
+committed, cancelled or rejected. An expired view that a caller retains still
+counts against the group's live-view limit.
 
-The view's `info().root` is the actual visible local rectangle in widget-local
+An unfinished or untaken committed view prevents `end_frame`. Use
+`expire_view(frame)` to discard it explicitly. The first command error
+rejects the view and releases its pending commands. Cancellation cannot erase
+that error. A rejected frame requires abort or drop. Attempted work counts
+across all views of that frame, including cancellations.
+
+
+The root in `encoder.view_info(view)` gives the visible rectangle in widget-local
 coordinates. Its initial viewport is `(0,0,width,height)` relative to that root.
 The runtime derives both from committed content geometry and clipping; caller
 tokens or supplied painter rectangles cannot redefine them. Sealed blocks have
@@ -422,16 +440,21 @@ exclusive owners through synchronous GFX submission. `IRenderStream::view`
 returns a block borrowed from the stream. Preparation can keep authenticated
 native snapshots after that borrow ends.
 
-GFX owns the UI shader, packed vertex layout and geometry expansion. It records
+A UI compositor owns its shader, packed vertex layout and geometry expansion. It records
 UI triangles and ordinary immutable images through the same generic command
 vocabulary as callers. Shared triangle-aligned vertex buffers span UI operations;
 drawing contributions seal the preceding UI block and retain their original painter
 positions. Its chosen permissions disable depth tests, writes and clears, so the
 following UI overlay cannot disturb a drawing group's depth state. Image surfaces accept
 blocks bound to that exact image target, regardless of the group's purpose.
-Renderers authenticate blocks before native frame acquisition and recheck group
-closure and selected targets after the final foreign stream/image callback,
-before allocating or clearing an output.
+The device authenticates each block as the stream lends it. After all stream
+and extent callbacks, it checks every group, then every physical owner and
+target. A closed group rejects the entire frame before native preparation,
+even if an earlier block has a mismatched target. Once this final validation
+succeeds, the driver consumes the accepted snapshots. Closure during native
+preparation affects future submissions. The accepted frame can complete if
+the backend stays healthy. Scratch storage releases every snapshot on return
+or unwind and retains only its vector capacity.
 
 Normalized graphics positions use positive Y upward and depth in `[0,1]`.
 Sampled texture row zero and fragment-position Y use the top-left convention.
@@ -512,7 +535,7 @@ Draws share it until finish, abandonment or the next maintenance after a forgott
 frame. Uploads use the neutral array and unbind their targets. Before polling
 fences and draining retirements, each executor deletes its array while its draws
 still own all referenced buffers. A timeout retains the work and charges but
-allows a new frame. Executors sharing one context retire independently.
+allows a new frame. Native tests can isolate separate executors on a shared test core.
 
 GL/WebGL likewise fences preparatory uploads even when no frame is acquired.
 Frame abandonment never requires a later successful frame to retain that storage.
@@ -529,8 +552,8 @@ faults. Logical byte limits are not a complete driver VRAM/RSS guarantee.
 Captured versions, admitted block roots/commands and shared uniform storage expose
 only read access. Dropping public COM ownership or obtaining a unique Rc never
 allows descriptors, shader artifacts, byte storage or command authority to change.
-Factory updates publish new versions; earlier captures retain their exact data and
-charges. Editable input descriptors and owned compiler-import DTOs remain ordinary
+Encoder uploads select a writable slot. Earlier captures retain their exact
+data and charges. Editable input descriptors and owned compiler-import DTOs remain ordinary
 authoring data before admission. Native pixel uploads also check the actual slice
 against its extent before allocating or passing pointers to GL.
 
@@ -545,15 +568,15 @@ or passive weak realization receipts. Small host-only regional-clear variants ar
 driver state, with no application resource identities.
 
 Every source, imported image, prepared block and consumed output checks its actual
-retained core against the selected driver. Two logical producers may share one
-explicit compatible core without sharing resource/domain provenance. A matching
-backend type or metadata token alone does not establish compatibility. Terminal
+retained core against the selected driver. The device creates its own driver and
+issues its own token once. A matching backend type or metadata token alone
+cannot establish compatibility. Terminal
 native loss invalidates previously Ready slots and rejects future native realization.
 
 A last native backing owner transfers a sender-free owned packet through mpsc to
 the existing driver. Packets contain native handles, narrow physical lifetime and
 opaque reservations; they contain no driver, domain, source version or sender.
-Core owns neither endpoint nor submitted work. Completion retains the actual
+The physical core retains no device or submitted work. Completion retains the actual
 backing before native use, so final-owner notification is not proof of completion.
 Maintenance observes completion, releases its owners and drains retirement packets.
 It runs before CPU admission, on frame exits, failures, abandonment and shutdown.
@@ -580,7 +603,7 @@ precheck failures preserve a complete existing assembly and return errors.
 ## Vulkan presentation failure boundary
 
 Vulkan selects a complete swapchain generation before specializing window blocks.
-Native Rust callers use `drawable_size()` and `prepare_window(size)` before
+Internally the Vulkan driver uses `drawable_size()` and `prepare_window(size)` before
 `prepare_block`. Finish checks each prepared block's device and attachment
 signature before acquiring. The open Rust frame also reobserves the surface at
 finish because the caller can resize the window while holding the frame. The
@@ -628,9 +651,9 @@ applies after normalization; input conversion and context/status formatting may
 allocate first. Audio uses the same private text-storage policy while retaining
 its own status normalization and lifecycle.
 
-Creation reports exclusively own their success capability until a single mutable
-`take_*` call transfers it. A consumed report rejects reuse; dropping an untaken
-result releases the resource normally. Failed reports retain readable owned error
+Creation reports own each successful result until the corresponding mutable
+`take_*` call transfers it. A second take of the same result fails. Window and
+device transfers are independent. Dropping the report releases untaken owners. Failed reports retain readable owned error
 data and expose no partial resource.
 
 Window construction, ordinary image uploads, shader creation, window/image frame
@@ -641,8 +664,8 @@ The Rust convenience methods check both the transport and the report, retain
 the operation name and return `Result<T, RenderError>`.
 `IRenderDiagnostics` and the device-wide last-error slot have been removed.
 
-Native submission retires its prepared references and restores detached native
-state before its COM outcome is published. An operation failure other than
+The device releases its prepared references and services native retirement
+before returning the submission outcome. An operation failure other than
 `RENDER_E_WINDOW_RETRY` takes precedence over cleanup. A retirement failure takes
 precedence over a success or retry outcome. Image submissions publish a new completed image only
 after both steps succeed; failure preserves the previous completed image.

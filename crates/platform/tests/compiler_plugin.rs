@@ -259,3 +259,36 @@ fn huge_declaration_keeps_useful_owned_diagnostic() {
     assert!(text.ends_with("\n  ^"));
     assert!(text.len() < 512);
 }
+
+/// Load the trusted pre-device Glow library in a separate process. Its root
+/// has the current IID but its window creation result has the old signature.
+/// Reject binding before the old factory can transfer an incompatible object.
+#[test]
+#[ignore = "set NEOCOGI_PRE_DEVICE_DYLIB to the trusted Glow library built from cfea5f5"]
+fn pre_device_platform_is_rejected_before_root_acquisition() {
+    const CHILD: &str = "NEOCOGI_PRE_DEVICE_CHILD";
+    if std::env::var_os(CHILD).is_none() {
+        let output = std::process::Command::new(std::env::current_exe().unwrap())
+            .args(["--ignored", "--exact", "pre_device_platform_is_rejected_before_root_acquisition", "--nocapture"])
+            .env(CHILD, "1")
+            .output()
+            .unwrap();
+        assert!(
+            output.status.success(),
+            "{}{}",
+            String::from_utf8_lossy(&output.stdout),
+            String::from_utf8_lossy(&output.stderr)
+        );
+        return;
+    }
+    let path = std::env::var_os("NEOCOGI_PRE_DEVICE_DYLIB").expect("missing trusted pre-device library");
+    let runtime = neocogi_com_host::initialize_runtime();
+    // SAFETY: the opt-in test uses the known Cargo-built library and the same
+    // COM runtime ABI. bind_root checks the signed contract without invoking it.
+    let plugin = unsafe { runtime.load_plugin_library(std::path::PathBuf::from(path)) };
+    assert_eq!(plugin.plugin_id(), neocogi_com_sdk::guid_from_qualified_name("neocogi.platform.glow"));
+    assert_eq!(
+        plugin.bind_root::<neocogi_platform_contracts::render::platform::PlatformAbi>().err(),
+        Some(neocogi_com_sdk::NC_E_ABI_VERSION)
+    );
+}

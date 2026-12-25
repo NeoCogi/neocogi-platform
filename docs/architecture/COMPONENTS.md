@@ -12,12 +12,13 @@ without renderer dependencies.
 | `audio` | `audio` | PCM services independent of graphics |
 | `platform` | `render::platform` | Application discovery, window, input and audio access |
 | `shader` | `render::shader::ir` | Typed arena nodes, frozen program tables and CPU writer |
-| `backend` | `render::backend::abi` | Backend profile, drawable, native targets and rendering endpoint |
+| `backend` | `render::backend::abi` | Backend profile, drawable, native targets and exclusive render device |
 | `assembly` | `render::platform::assembly` | Trusted binding of host, input and backend |
 
-The separate assembly namespace keeps the public Platform compatibility
-digests stable with the pinned IDL generator. Backend code can import its
-own contracts without importing window events or audio. The Rust
+The assembly namespace isolates changes to bootstrap interfaces. Window
+creation now transfers a device, so callers and providers must use the
+same Platform signature. Backend code can import its own contracts
+without importing window events or audio. The Rust
 `render::shader::ast` reader validates the frozen tables before emission.
 
 `neocogi-platform` re-exports the canonical types. Its
@@ -25,8 +26,10 @@ own contracts without importing window events or audio. The Rust
 languages, resolves and optimizes a typed arena-backed AST, selects the entry
 point and computes reflection. The [backends](../../crates/platform/src/gpu/backends)
 own CPU emission. Glow and WebGL share GLSL ES 3.00. Vulkan owns SPIR-V and
-WGPU owns WGSL. The [endpoint](../../crates/platform/src/gpu/endpoint) owns
-graphics execution, resource identity and recording. The platform's
+WGPU owns WGSL. The [device](../../crates/platform/src/gpu/endpoint) owns one
+native driver and its identity. It keeps CPU recording in `RenderState` and
+typed resource tables in `ResourceManager`. Applications receive the device
+and a separate input window. The platform's
 [window adapters](../../crates/platform/src/platform/window) supply physical
 drawables. Only trusted adapters transport native handle pairs or GLES
 entry points. See [drawing targets and embedding](../contracts/RENDER_SURFACES.md).

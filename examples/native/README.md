@@ -95,8 +95,9 @@ are only valid for static assembly. Dynamic loading occurs once during startup;
 each acquired renderer/device retains its immutable backend and shader format.
 SDL offscreen works for Glow. Vulkan/WGPU require a native display/adapter.
 
-The triangle's 320×240 size is an initial window request. Each frame queries the
-window's actual physical pixel size and uses it for both recording bounds and
+Triangle keeps the shared window for input and the exclusive device for all
+rendering. Its 320×240 size is an initial window request. Each frame calls
+`device.synchronize_size()` and uses the physical pixel size for both recording bounds and
 submission, including when scaling or resize changes that size. Zero dimensions
 suspend without consuming the requested frame count. Triangle polls before
 every size query, including during suspension or retry. After 256 polls it

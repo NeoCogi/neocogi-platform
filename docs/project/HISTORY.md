@@ -8,8 +8,15 @@ whose `acquire_root` method selects a typed root.
 Contracts introduces `neocogi.shader`, `neocogi.backend` and `neocogi.assembly`.
 Downstream exhaustive matches on `build::Module` must handle `Shader`, `Backend`
 and `Assembly`. Generate these alongside local renderer and Platform projections
-when using the new interfaces. The assembly namespace imports the existing
-Platform namespace so application interface signatures and digests stay stable.
+when using the new interfaces. The renderer and Platform signatures have
+changed. Rebuild clients and plugins together.
+
+Window creation returns an input window and one exclusive render device.
+Use [the borrowed host and encoder](../contracts/GPU_RENDERING.md#frame-and-view-lifetime)
+for setup and recording, then submit through the device. A window or child
+resource cannot recover execution access during a callback. Closing a group
+during storage selection revokes pending writes and resource creation. Each
+submission validates all groups and targets before native preparation.
 
 The shared frontend now checks and optimizes an arena-backed shader AST.
 Each backend owns its CPU writer, with one shared GLSL emitter for Glow

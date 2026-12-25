@@ -6,6 +6,7 @@ license.workspace = true
 publish = false
 
 [dev-dependencies]
+neocogi-com-host.workspace = true
 neocogi-platform-contracts.workspace = true
 neocogi-platform = { workspace = true, features = ["glow", "test-support"] }
 neocogi-com-sdk = { workspace = true, features = ["std", "macros", "runtime"] }

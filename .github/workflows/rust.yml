@@ -106,6 +106,9 @@ jobs:
       - name: Combined Linux SDK and Contracts build-support graph
         if: matrix.backend == 'glow'
         run: cargo check --offline --locked --workspace --all-targets --features neocogi-platform-contracts/build-support
+      - name: Typed buffers and borrowed compositor calls
+        if: matrix.backend == 'glow'
+        run: SDL_VIDEODRIVER=offscreen cargo test --locked -p neocogi-typed-buffer-tests -- --include-ignored --test-threads=1
       - name: Backend-owned native regressions
         run: |
           xvfb-run -a cargo test --locked -p neocogi-platform --no-default-features --features ${{ matrix.backend }},test-support --lib gpu::backends::${{ matrix.backend }}:: -- --include-ignored --test-threads=1

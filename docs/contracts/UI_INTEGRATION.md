@@ -1,11 +1,41 @@
 # UI workspace integration notes
 
 The [UI workspace](https://github.com/NeoCogi/neocogi-ui) owns the frontend
-behavior described below. These notes preserve its existing host, input, asset
-and painting contracts; they do not add a UI role to renderer resource groups.
-A compositor selects its actual framebuffer or image surface at binding time
-and creates an ordinary group with depth tests, writes and clears disabled.
-See [drawing targets and permissions](RENDER_SURFACES.md) for that contract.
+behavior described below. Its renderer integration must use the same generated
+COM contracts as the platform, including the exclusive device ABI.
+
+## Passing a frame through the compositor
+
+The application owns the device returned by window creation. The UI runtime
+and compositor retain their group controllers, resource handles, immutable
+images and geometry buffers. They borrow the device for each phase. Rebuild
+the compositor and runtime schemas together with their implementations.
+The separate 0.4 UI contracts cannot consume a 0.5 platform object.
+
+1. Borrow `IRenderHost` from the device for maintenance, surface selection,
+   group creation, atlas import and texture preparation. Select color writes,
+   updates and imports for the overlay and disable depth operations. Begin
+   one recording frame and return the host borrow.
+2. Borrow `IRenderEncoder` from the same owner. Lend the encoder and the
+   frame to the compositor. It opens one view per contribution and lends
+   each widget just that view and a reborrow of the encoder. A widget can
+   keep its own `IRenderResources` handle. End or cancel the view before
+   returning. The compositor takes each committed block in painter order.
+3. Return the blocks to the application. On a recording error abort the
+   frame and discard the collected blocks. Otherwise resolve the last
+   view, end the frame and return the encoder before submitting the stream.
+
+The [generated consumer](../../tests/typed-buffers/schemas/tests/typed_buffer.ncidl)
+and [native test](../../tests/typed-buffers/src/tests/compositor.rs) exercise
+this boundary independently of the UI checkout. A compositor prepares an
+atlas through the host, lends each widget the encoder and a view, and returns
+the sealed layers to the application. The test aborts a rejected frame before
+checking the overlap order of two layers on the next frame.
+
+The [viewer](../../examples/viewer/implementation/src/presentation.rs)
+demonstrates lending the encoder and view while keeping submission in the
+application. See [device ownership](GPU_RENDERING.md#one-device-owns-execution-and-resources)
+and [target selection](RENDER_SURFACES.md#select-the-target-before-creating-a-group).
 
 ## Embedded input and host updates
 

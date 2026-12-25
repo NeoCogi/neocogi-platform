@@ -2,28 +2,33 @@
 
 `IRenderSurface` selects where a resource group's commands draw: a view of the
 window's existing framebuffer or an independently rendered image. Creating either
-kind acquires no frame, clears no pixels and presents nothing. Both the window
-and its separate graphics host expose the surface and group factories. COM
-compatibility uses derived contract signatures. This pre-release change replaces
-the old constructors without compatibility aliases.
+kind acquires no frame, clears no pixels and presents nothing. The application
+owns one render device and lends its host interface to create surfaces and
+resource groups. Rebuild the renderer, platform, backend and applications
+together. Earlier interface signatures fail activation checks.
 
-## Window and endpoint identity
+## Window and device identity
 
-The public window exposes rendering and resource factories on one COM
-identity. [Forwarding](../../crates/platform/src/platform/forward.rs)
-retains the corresponding projections of an independently allocated
-[endpoint](../../crates/platform/src/gpu/endpoint/mod.rs). Before input
-registration the window checks the shared endpoint identity, its separate
-graphics host, and the canonical driver of every renderer and factory.
-Transport statuses and owned outcomes pass through unchanged. A window
-query cannot recover the endpoint, a drawable or its backend constructor.
+`Platform::create_window` returns `WindowParts`. Its `window` is a shared
+`ComArc<IPlatformWindowAbi>` for input, clipboard, text placement and size.
+Its `device` is the only `ComBox<IRenderDeviceAbi>` for execution. The raw
+report allows `take_window` and `take_device` once each in either order.
+Dropping a report releases every untaken object.
 
-The device owns reusable preparation storage, native execution and the
-weak texture and surface registries. Input delivery and the SDL event pump
-stay outside that ownership graph. Metadata queries observe the same
-physical generation even when rendering has detached mutable state for
-a callback. The endpoint retires prepared work before restoring ownership,
-preserving the primary failure unless a recoverable retry depends on cleanup.
+Before installing input the [binding](../../crates/platform/src/platform/forward.rs)
+checks that the host and encoder are borrowed from the exact same object
+as the [device](../../crates/platform/src/gpu/endpoint/mod.rs). Its extent
+observer must be a distinct object. All four report the same opaque driver
+token. A matching token alone cannot authorize an external surface, image
+or command block.
+
+The window and device have independent lifetimes. Dropping the window stops
+input registration. A retained device can keep rendering to its original
+drawable. If the device dies first, the window can still poll and read the
+extent while the provider is valid. Neither the window nor any child handle
+can be queried for execution. On teardown the device reselects its context,
+releases recording state and resource tables, and retires native work. Late
+image or completion owners can retain physical storage without the device.
 
 ## Linked host attachment
 
@@ -46,14 +51,15 @@ physical generation. The following excerpt assumes a trusted provider,
 an initialized runtime and a caller returning a renderer error.
 
 ```rust
-use neocogi_platform::{platform::window, render::abi::{check_outcome, IRendererAbi}};
+use neocogi_platform::{platform::window, render::abi::check_outcome};
 
 // SAFETY: the source owns the dedicated physical objects on this thread
 // and keeps them valid and exclusive through the last dependent release.
 let mut report = unsafe { window::attach_graphics(&root, source.as_com_ref()) }?;
 check_outcome(&report, "attach graphics")?;
-let endpoint = report.take_endpoint().into_result()?;
-let renderer = endpoint.query::<IRendererAbi>()?;
+let mut device = report.take_device().into_result()?;
+let extent = device.extent().into_result()?;
+let size = device.synchronize_size().into_result()?;
 ```
 
 An outer error means there is no completed report. A completed failure
@@ -68,38 +74,38 @@ and release, and exclusive access through the last dependent allocation.
 Use exposed provenance for pointer fields and actual integers for native IDs.
 Report physical pixel dimensions, including zero during suspension. Keep the
 dedicated GLES context current through resolution and all callbacks, supply
-the complete required dispatch and let the endpoint drive presentation.
+the complete required dispatch and let the device drive presentation.
 After a failed selection or swap, retire the generation. Never retry an
 ambiguous presentation. A new physical generation needs its own source.
 
 For a full window, implement `IHostWindow` and call the unsafe
-`window::attach_window(&root, &host)`. Check the report and take its window.
+`window::attach_window(&root, &host)`. Check the report and take both parts.
 The host supplies the same kind of source, registers input only after
 successful graphics setup and returns a unique registration owner. Failed
 registration must leave no live route. The window drops the registration
-before its graphics references even if the host survives. Input sinks and
+before releasing the extent observer even if the host survives. Input sinks and
 the independent read-only extent are borrowed for the callback. Return
 only an independent text clipboard without host or graphics capabilities.
 Graphics-only attachment leaves all input and clipboard handling to the host.
 
 On Wasm call [`window::attach_canvas(&root, &canvas)`](../../crates/platform/src/platform/window/canvas.rs)
-and take the endpoint as above. The page owns input and DOM lifetime.
+and take the device as above. The page owns input and DOM lifetime.
 Set both CSS dimensions independently of the backing width and height.
-Size queries and submission synchronize the backing store with CSS pixels
-and device pixel ratio. Restoring attributes after a failed resize cannot
+`device.synchronize_size()` and window submission synchronize the backing
+store with CSS pixels and device pixel ratio. Restoring attributes after a failed resize cannot
 restore discarded pixels. Each Wasm instance rejects duplicate live attachments.
 The page must ensure exclusive access across instances and JavaScript.
-Let context loss events reach the canvas. Observe loss on the old renderer
+Let context loss events reach the canvas. Observe loss on the old device
 before attaching a restored generation. Old resources remain retired.
 
 ## Select the target before creating a group
 
-Call `IRenderSurfaceFactory::create_surface(RenderSurfaceDesc)`, then
-`IRenderResourceGroupFactory::create_group(limits, surface, permissions)`. The returned
-`IRenderResourceGroup` exclusively controls one group; delegate its restricted
-`resources()` factory to drawing code. Several groups may select the same surface.
-They retain separate ownership, quotas, permissions and closure state; sharing a
-target does not share resources.
+Call `host.create_surface(desc)`, then
+`host.create_group(limits, surface.as_com_ref(), permissions)`. The exclusive
+`IRenderResourceGroup` controller keeps the group open. Pass its shared
+`resources()` handle and a borrowed encoder to drawing code.
+Several groups can share a target. Each has separate resource ownership,
+quotas, permissions and closure state.
 
 The generated COM boundary rejects unknown enum tags with `NC_E_INVALID_TAG`.
 Image descriptors with invalid or over-budget dimensions return
@@ -108,29 +114,46 @@ group quota admission and native allocation failures belong to their own operati
 
 | Descriptor | Dimensions | Submission | Depth |
 | --- | --- | --- | --- |
-| `RenderSurfaceDesc::Framebuffer` | No size payload; `size()` follows the window's physical pixel size | Submit recorded blocks in the window renderer's ordered frame | Uses the window's depth attachment |
-| `RenderSurfaceDesc::Image(Size)` | Bounded nonnegative physical pixel size | Query the surface for `IRenderer` and submit an independent image frame | Color only; depth permissions reject at group creation |
+| `RenderSurfaceDesc::Framebuffer` | `host.surface_size(surface)` observes physical pixels | `device.render_window(info, stream)` | Window depth attachment |
+| `RenderSurfaceDesc::Image(Size)` | Bounded nonnegative physical pixels | `host.render_image(surface, info, stream)` | Color only. Depth permissions reject at group creation |
 
-A framebuffer view exposes no independent `IRenderer`. The window renderer owns
-frame acquisition, the initial whole-frame clear and presentation. View commands
-join its normal order; regional clears affect only the recorded view rectangle.
-`resize()` rejects, and `completed_image()` returns `NC_E_NOT_FOUND`. Releasing
-the public view does not invalidate groups already created for it.
+The device owns framebuffer acquisition, the initial whole-frame clear and
+presentation. View commands join its normal order. Regional clears affect
+only the recorded view rectangle. For this target `host.resize(surface, size)`
+rejects and `host.completed_image(surface)` returns `NC_E_NOT_FOUND`.
+Releasing the public view leaves its groups usable.
 
-An image surface accepts blocks from any group bound to that exact surface.
-Matching size or device identity does not authorize another image surface to use
-them. The window rejects image-target blocks; an image renderer rejects
-framebuffer-target blocks. Both check closed groups and selected targets after
-foreign stream/resource calls and before native execution or output allocation.
-A group closed during preparation takes precedence over every target mismatch
-in the frame. Retrieval still authenticates each accessor as it returns.
-The window also rechecks its actual drawable extent after the last foreign
-callback and before frame acquisition. If a callback resizes the backing (including
-a browser CSS/DPR synchronization through `window.size()`), an old-size submission
-returns an owned `NC_E_INVALID_ARG` failure before its clear/draw. Recording is
-never reinterpreted at a substituted extent. The callback's own resize is not
-rolled back; the next submission uses the new size. Unchanged-size queries remain
-available during preparation.
+An image surface accepts blocks only from groups bound to that exact target.
+A matching size or driver token cannot authorize a different image. Framebuffer
+and image blocks cannot be exchanged.
+
+## Submission and callbacks
+
+An exclusive device borrow covers submission from the first size check
+through retirement. A stream or extent provider can observe shared metadata
+but cannot start another frame on that device. The caller may still close a
+group or drop a controller during a callback.
+
+The device checks the envelope before reading a stream. Each returned block
+must belong to this device and fit the submitted bounds. The device retains
+immutable snapshots in stream order. It rechecks the drawable after the last
+stream callback. Vulkan checks the authoritative extent when preparing the
+swapchain. A stale extent fails before drawing or clearing. The caller must
+record a new frame at the new size.
+
+After the last provider callback the device checks all groups, then every
+physical owner and target. A closed group takes precedence over a mismatched
+target in either order. Native preparation receives only an accepted batch.
+If context selection later closes a group, already accepted work may complete.
+The next submission using that group fails. The device releases its temporary
+snapshots on every exit, preserving the first error. A failed cleanup takes
+precedence over a retry because another frame may no longer be safe.
+
+`window.size()` and `extent.size()` observe the current size without changing
+the canvas. Call `device.synchronize_size()` before recording. It requires
+an idle device and applies pending WebGL backing changes. Window submission
+also synchronizes before checking the requested size.
+
 On WebGL, the displayed canvas content box and device scale set the requested
 canvas attributes. Browser input uses that box's viewport origin and fractional
 extent. The host accounts for CSS border, padding, box sizing, scroll, and
@@ -167,7 +190,7 @@ loss and uncertain acquired-frame ownership produce terminal backend errors.
 Surface identity is authenticated through the creating device's local registration;
 an external implementation cannot substitute matching public metadata.
 
-## Grant operations independently
+## Choose permissions independently
 
 `RenderGroupPermissions` describes operations without assigning a UI or
 application role. Disabled operations return `RENDER_E_PERMISSION`.
@@ -218,7 +241,7 @@ modifying completed images. Rendering requires an exact positive size and opaque
 frame clear color. The initial whole-image clear is a host operation; a group's
 regional-clear permission does not control it.
 
-`completed_image()` returns `NC_E_NOT_FOUND` before the first successful frame.
+`host.completed_image(surface)` returns `NC_E_NOT_FOUND` before the first successful frame.
 After success it returns an ordinary immutable `ITexture`, with top-left UVs and
 nearest filtering. Retained outputs remain unchanged after later frames, resize
 or surface release. Failed rendering preserves the previous completed image.
@@ -250,7 +273,7 @@ uncertain work retains that aggregate even for a frame containing only the host'
 clear. Final release transfers an owned retirement packet to the driver; its
 framebuffer retains its image until attachment destruction. Sampled images and
 per-import accounting have their own owners. A retained completed image survives
-later surface work without retaining the renderer facade. See
+later surface work without retaining the device. See
 [GPU rendering](GPU_RENDERING.md) for completion and device lifetime rules.
 
 UI-specific input routing, asset publication and painter budgets remain documented
@@ -258,17 +281,17 @@ separately in [UI workspace integration](UI_INTEGRATION.md).
 
 ## Operation failures
 
-The Rust `render` call returns `Result<(), RenderError>` for both window and image
-renderers. The error owns the original status and explanation; later work,
-renderer destruction and device destruction cannot change it. Raw COM callers
-call `render_result` and read that operation's `IRenderOutcome`. There is no
-separate renderer diagnostic lookup. For image rendering, publication also waits
-for native retirement to succeed, preserving the previous image on failure.
+The Rust `render_window` and `render_image` methods return
+`Result<(), RenderError>`. The error owns the original status and explanation
+after later calls and device destruction. Raw COM callers use
+`render_window_result` or `render_image_result` and read that operation's
+`IRenderOutcome`. Image publication waits for successful native retirement
+and preserves the previous image on failure.
 Glow and WebGL observe retirement during explicit frame finish after releasing
 the frame's target reference. A pending fence retains its submitted owners and
 allows finish to succeed. A failed observation reaches the caller, with any
 earlier rendering error taking precedence. Context loss still ends that WebGL
-driver generation. COM also retires the detached state after dropping its
+driver generation. The device also services retirement after dropping its
 prepared snapshots. Abandonment services already issued work without publishing
 an image.
 
@@ -278,6 +301,16 @@ Platform acceptance exercises generated COM calls, several groups sharing each
 target kind, regional clears, target rejection, immutable outputs and surface
 release. Glow also reads native pixels in the platform test. Backend suites read
 native image pixels for Glow, WGPU and Vulkan.
+
+The [EGL callback tests](../../crates/platform/src/platform/window/egl/tests/callbacks.rs)
+exercise group closure and controller drop during context selection. They
+also cover the first and final extent reads, both block orders, frame
+abandonment and a backend failure concurrent with group revocation.
+
+To verify an upgrade, build a trusted Glow library from `cfea5f5` in an
+isolated checkout. Set `NEOCOGI_PRE_DEVICE_DYLIB` to that library and run
+`cargo test --locked -p neocogi-platform --test compiler_plugin -- --ignored --exact pre_device_platform_is_rejected_before_root_acquisition`.
+The test checks for `NC_E_ABI_VERSION` before acquiring the old root.
 
 ```sh
 SDL_VIDEODRIVER=offscreen cargo test --locked -p neocogi-platform --lib --features glow,test-support -- --include-ignored --test-threads=1
