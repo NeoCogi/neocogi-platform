@@ -123,7 +123,7 @@ when a build script cannot infer it.
 
 Set `NEOCOGI_NATIVE_OUTPUT_DIR` to an absolute directory for a detached export.
 The task copies the requested executables alongside their libraries and assets.
-An alias for the profile is a development mirror. A separate export persists
+An alias for the profile selects that same deployment. A separate export persists
 after Cargo cleanup. Use a fresh export for a different inventory or assembly.
 Applications locate their libraries beside the running executable and receive
 no build or checkout paths.
@@ -230,9 +230,10 @@ The build and Platform-only tasks serialize selections sharing one target
 root from compilation through deployment. Avoid concurrent raw builds or
 cleans that could replace inputs. An application build cannot retire a
 previous deployment. Partial Cargo cleanup may leave a working older library.
-Run the task again before launching. SDK callers that deliberately observe a
-Platform mirror can still call `observe_library` to retire an unchanged owned
-copy after source removal. The example build script never performs this check. A pre-deployment compilation failure
+Run the task again before launching. Both tasks use `stage_library` to install
+Platform in `lib/` and verify the installed bytes. They create no mirror receipt.
+SDK callers can still pair `mirror_library` with `observe_library` to retire
+their own unchanged copy after removing its source. A pre-deployment compilation failure
 does not copy any new plugins or resources. After an interrupted deployment
 rerun the task to finish. Missing libraries allow compilation and help.
 

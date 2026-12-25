@@ -5,7 +5,7 @@ use crate::{
     workspace::{Member, Workspace},
 };
 use anyhow::{Context, Result, ensure};
-use neocogi_platform_contracts::build::layout::{CargoLayout, FileSlot, mirror_library, stage_file_slots, stage_library};
+use neocogi_platform_contracts::build::layout::{CargoLayout, FileSlot, stage_file_slots, stage_library};
 use serde::Serialize;
 use std::{
     collections::{BTreeMap, BTreeSet},
@@ -404,20 +404,12 @@ fn destination(profile: &Path, claimed: Option<PathBuf>, destination: Option<Pat
     Ok(root)
 }
 
-/// Only a Cargo profile mirror grants authority to retire a matching Platform copy.
+/// Stage the selected Platform just like the other plugins. Neither an application
+/// profile nor a detached export depends on continued existence of the build input.
 fn install(source: &Path, root: &Path) -> Result<PathBuf> {
-    let profile = source.parent().context("missing Platform profile directory")?;
-    let filename = source.file_name().and_then(|name| name.to_str()).context("missing Platform filename")?;
-    ensure!(
-        fs::symlink_metadata(source)?.is_file() && source.metadata()?.len() > 0,
-        "invalid Platform file {}",
-        source.display()
-    );
-    if root == profile {
-        mirror_library(profile, filename)?;
-    } else {
-        stage_library(source, root)?;
-    }
+    let metadata = fs::symlink_metadata(source)?;
+    ensure!(metadata.is_file() && metadata.len() > 0, "invalid Platform file {}", source.display());
+    let filename = stage_library(source, root)?;
     let relative = Path::new("lib").join(filename);
     verify_staged(source, root, &relative)?;
     Ok(root.join(relative))
@@ -484,7 +476,8 @@ mod tests {
         assert!(check(&record.to_string()).is_err());
     }
 
-    /// Profile aliases share ownership. Detached snapshots survive removal of the Cargo input.
+    /// Both deployments survive removal of their input, including a subsequent
+    /// SDK observation of a missing direct Cargo build in the application profile.
     #[test]
     fn publication_validates_overrides_and_preserves_detached_exports() {
         let dir = tempfile::tempdir().unwrap();
@@ -499,14 +492,16 @@ mod tests {
         assert!(!profile.join("lib").exists());
         let alias = export.join("..");
         let path = publish(&source, Some(alias.clone()), Some(alias)).unwrap();
+        assert!(!profile.join(".neocogi-library-libnc_platform.so.json").exists());
         let timestamp = path.metadata().unwrap().modified().unwrap();
         assert_eq!(publish(&source, None, None).unwrap().metadata().unwrap().modified().unwrap(), timestamp);
         let detached = publish(&source, None, Some(export)).unwrap();
+        fs::write(&source, []).unwrap();
+        assert!(publish(&source, None, None).is_err());
         fs::remove_file(&source).unwrap();
         assert!(publish(&source, None, None).is_err());
-        assert!(path.is_file());
         neocogi_platform_contracts::build::layout::observe_library(&profile, "libnc_platform.so").unwrap();
-        assert!(!path.exists());
+        assert_eq!(fs::read(path).unwrap(), b"shim");
         assert_eq!(fs::read(detached).unwrap(), b"shim");
     }
 
