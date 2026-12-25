@@ -1386,6 +1386,18 @@ fn shared_vertex_storage_outlives_only_the_public_bindings_that_own_it() {
     let vertices = paired_pipeline(&mut device, &factory, GpuStepMode::Vertex, 12);
     let shifted = paired_layout(&mut device, &factory, GpuStepMode::Vertex, GpuStepMode::Vertex, 12, 4);
     let mismatch = paired_pipeline(&mut device, &factory, GpuStepMode::Vertex, 8);
+
+    // Slot 7 belongs to the view for this pipeline. A valid instance binding
+    // cannot make a second vertex stream at the same slot legal.
+    let mut frame = device.begin_frame().into_result().unwrap();
+    let mut view = device.begin_view(frame.as_com_mut(), root(), factory.as_com_ref()).into_result().unwrap();
+    device.bind_instance_buffer(view.as_com_mut(), 7, v.as_com_ref(), 1).into_result().unwrap();
+    device.bind_pipeline(view.as_com_mut(), instances.as_com_ref()).into_result().unwrap();
+    device.draw_geometry(view.as_com_mut(), a.as_com_ref(), 0, 3).into_result().unwrap();
+    assert_eq!(device.draw_geometry(view.as_com_mut(), b.as_com_ref(), 0, 3), ComResult::Err(NC_E_INVALID_ARG));
+    assert_eq!(device.cancel_view(view.as_com_mut()), ComResult::Err(NC_E_INVALID_ARG));
+    device.abort_frame(frame.as_com_mut()).into_result().unwrap();
+
     let mut frame = device.begin_frame().into_result().unwrap();
     let mut view = device.begin_view(frame.as_com_mut(), root(), factory.as_com_ref()).into_result().unwrap();
     device.bind_pipeline(view.as_com_mut(), instances.as_com_ref()).into_result().unwrap();
@@ -1396,6 +1408,9 @@ fn shared_vertex_storage_outlives_only_the_public_bindings_that_own_it() {
     drop(v);
     let replacement = positions(&mut device, &factory, floats(&[1.0; 12]));
     device.reuse_buffer_address(expired, replacement.as_com_ref());
+    // A vertex-stepped slot must ignore a stale instance at the same slot.
+    device.bind_pipeline(view.as_com_mut(), vertices.as_com_ref()).into_result().unwrap();
+    device.draw_geometry(view.as_com_mut(), b.as_com_ref(), 0, 1).into_result().unwrap();
     device.bind_pipeline(view.as_com_mut(), ordinary.as_com_ref()).into_result().unwrap();
     device.draw_geometry(view.as_com_mut(), a.as_com_ref(), 0, 1).into_result().unwrap();
     device.bind_pipeline(view.as_com_mut(), instances.as_com_ref()).into_result().unwrap();

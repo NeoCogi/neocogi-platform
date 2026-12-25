@@ -229,6 +229,9 @@ pub fn zero_storage_block(gpu: &mut IRenderDeviceWrapper, resources: &ComArc<IRe
         )
         .into_result()
         .unwrap();
+    // Keep the odd U16 count for native alignment. Only the middle triangle
+    // becomes visible. Ignoring first or using a four-byte stride reads zeros.
+    let middle = [GpuDrawRange { first: 3, count: 3 }];
     let mut indexed = gpu
         .create_indexed_geometry_u16(
             resources.as_com_ref(),
@@ -241,9 +244,9 @@ pub fn zero_storage_block(gpu: &mut IRenderDeviceWrapper, resources: &ComArc<IRe
             Empty,
             Empty,
             [0; 8],
-            NcCopyFromBufferOffset::new(0, &ranges),
+            NcCopyFromBufferOffset::new(0, &middle),
             GpuBufferUsage::Streamed,
-            NcCopyFromBufferOffset::new(0, &[0; 3]),
+            NcCopyFromBufferOffset::new(0, &[0; 9]),
         )
         .into_result()
         .unwrap();
@@ -321,7 +324,7 @@ pub fn zero_storage_block(gpu: &mut IRenderDeviceWrapper, resources: &ComArc<IRe
     gpu.pop(view.as_com_mut()).into_result().unwrap();
     let red: Vec<_> = [1f32, 0., 0., 1.].into_iter().cycle().take(12).flat_map(f32::to_le_bytes).collect();
     crate::gpu::testing::write_buffer(gpu, vertices.as_com_mut(), 0, &red).unwrap();
-    gpu.update_indices_u16(indexed.as_com_mut(), NcCopyFromBufferOffset::new(0, &[0, 1, 2]))
+    gpu.update_indices_u16(indexed.as_com_mut(), NcCopyFromBufferOffset::new(3, &[0, 1, 2]))
         .into_result()
         .unwrap();
     gpu.push_view(view.as_com_mut(), Rect { x: 4, y: 0, width: 2, height: 8 })

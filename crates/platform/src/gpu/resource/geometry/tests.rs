@@ -81,6 +81,40 @@ fn distinct_streams_use_the_tightest_remaining_record_count() {
     }
 }
 
+/// Direct ranges stop at the smallest remaining stream or, for vertex-ID
+/// rendering, at the portable signed draw limit. The end is exclusive.
+#[test]
+fn direct_ranges_accept_the_exact_end_and_reject_one_past_it() {
+    let (mut gpu, _group, r) = setup(true);
+    let a = gpu
+        .create_dynamic_buffer(r.as_com_ref(), GpuBufferDesc::Vertex { element_count: 8, stride: 4 })
+        .into_result()
+        .unwrap();
+    let b = gpu
+        .create_dynamic_buffer(r.as_com_ref(), GpuBufferDesc::Vertex { element_count: 5, stride: 8 })
+        .into_result()
+        .unwrap();
+    let streams = [
+        VertexStream {
+            slot: 0,
+            buffer: a.as_com_ref(),
+            first_element: 2,
+        },
+        VertexStream {
+            slot: 7,
+            buffer: b.as_com_ref(),
+            first_element: 1,
+        },
+    ];
+    for (inputs, end) in [(&streams[..], 4), (&[][..], i32::MAX as u32)] {
+        for (count, error) in [(1, None), (2, Some(NC_E_OUT_OF_RANGE))] {
+            let ranges = [GpuDrawRange { first: end - 1, count }];
+            let desc = GeometryDesc::Vertices { streams: inputs };
+            assert_eq!(create_geometry(gpu.encoder(), r.as_com_ref(), desc, &ranges).err(), error);
+        }
+    }
+}
+
 /// A gap cannot hide an invalid vertex. Later updates validate only the supplied elements.
 #[test]
 fn sparse_shared_streams_bound_all_indices_and_dynamic_writes_are_atomic() {
