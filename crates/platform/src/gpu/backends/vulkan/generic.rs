@@ -1,5 +1,6 @@
 //! Direct Vulkan realization of the shared immutable graphics vocabulary.
 //! Native allocations retain a narrow device core and opaque accounting, without source versions.
+use crate::gpu::{command::IndexFormat, resource::LinearRole};
 use ash::{Entry, vk};
 use crate::gpu::{
     abi::*,
@@ -1021,7 +1022,7 @@ impl Executor {
                 binding.buffer.native(&mut preparation).map(|buffer| {
                     (
                         buffer,
-                        if binding.format == GpuIndexFormat::U16 {
+                        if binding.format == IndexFormat::U16 {
                             vk::IndexType::UINT16
                         } else {
                             vk::IndexType::UINT32
@@ -1108,11 +1109,10 @@ impl Executor {
 
     /// Host-visible initialization has no queued transfer, while its opaque receipt follows storage.
     fn buffer(&mut self, source: &BufferVersion) -> Result<Rc<Buffer>, String> {
-        let usage = match source.desc().role() {
-            GpuBufferRole::Vertex => vk::BufferUsageFlags::VERTEX_BUFFER,
-            GpuBufferRole::Index => vk::BufferUsageFlags::INDEX_BUFFER,
-            GpuBufferRole::Uniform => vk::BufferUsageFlags::UNIFORM_BUFFER,
-            _ => return Err("texture role cannot allocate a native linear buffer".into()),
+        let usage = match source.role() {
+            LinearRole::Vertex => vk::BufferUsageFlags::VERTEX_BUFFER,
+            LinearRole::Index => vk::BufferUsageFlags::INDEX_BUFFER,
+            LinearRole::Uniform => vk::BufferUsageFlags::UNIFORM_BUFFER,
         };
         let allocation = self.buffer_allocation(source.bytes().len(), Some(source.bytes().as_slice()), usage)?;
         Ok(Rc::new(Buffer {

@@ -1,5 +1,6 @@
 //! Native WGPU realization of the shared immutable command vocabulary.
 //! No drawing callbacks or COM owners enter a render pass or completion collection.
+use crate::gpu::{command::IndexFormat, resource::LinearRole};
 use crate::gpu::{
     abi::*,
     command::{DrawRange, CommandCharge},
@@ -536,11 +537,10 @@ impl Executor {
 
     /// Retains the actual unpublished native candidate before the first queued write.
     fn buffer(&mut self, source: &BufferVersion) -> Result<Rc<Buffer>, String> {
-        let usage = match source.desc().role() {
-            GpuBufferRole::Vertex => wgpu::BufferUsages::VERTEX,
-            GpuBufferRole::Index => wgpu::BufferUsages::INDEX,
-            GpuBufferRole::Uniform => wgpu::BufferUsages::UNIFORM,
-            _ => return Err("texture role cannot allocate a native linear buffer".into()),
+        let usage = match source.role() {
+            LinearRole::Vertex => wgpu::BufferUsages::VERTEX,
+            LinearRole::Index => wgpu::BufferUsages::INDEX,
+            LinearRole::Uniform => wgpu::BufferUsages::UNIFORM,
         };
         self.storage(source.bytes().len(), Some(source.bytes().as_slice()), usage, source.receipt())
     }
@@ -717,7 +717,7 @@ impl Executor {
             .map(|binding| {
                 Ok::<_, String>((
                     binding.buffer.native(&mut preparation)?,
-                    if binding.format == GpuIndexFormat::U16 {
+                    if binding.format == IndexFormat::U16 {
                         wgpu::IndexFormat::Uint16
                     } else {
                         wgpu::IndexFormat::Uint32

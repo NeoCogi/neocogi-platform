@@ -2,6 +2,10 @@
 //! A handle owns a lifetime marker. The manager owns the mutable storage.
 //! Recorded draws keep only the exact immutable versions that they use.
 mod buffer;
+mod geometry;
+#[cfg(test)]
+pub(crate) use geometry::VALIDATED;
+pub(crate) use geometry::{Geometry, IndexData, VertexInputs};
 mod vertex;
 use vertex::{BufferEntry, VertexBuffer};
 pub(crate) use buffer::BufferObject;
@@ -89,6 +93,7 @@ macro_rules! handle {
 }
 handle!(GroupHandle, IRenderResources, shared);
 handle!(BufferHandle, IGpuBuffer, exclusive);
+handle!(GeometryHandle, IGpuGeometry, exclusive);
 handle!(ShaderHandle, IGpuShader, exclusive);
 handle!(SamplerHandle, IGpuSampler, exclusive);
 handle!(PipelineHandle, IGpuPipeline, exclusive);
@@ -270,6 +275,8 @@ pub(crate) struct ResourceManager<B: NativeResources> {
     groups: Table<IRenderResourcesAbi, Rc<ResourceGroup<B>>>,
     /// Public buffer authority expires independently of logical vertex storage.
     pub(crate) buffers: Table<IGpuBufferAbi, BufferEntry<B>>,
+    /// Meshes keep their logical vertex buffers alive through collection.
+    pub(crate) geometries: Table<IGpuGeometryAbi, Geometry<B>>,
     /// Private identities survive while any mesh still references them.
     vertices: Table<VertexBuffer, BufferObject<B>>,
     /// Native images have independent public ownership.
@@ -340,6 +347,7 @@ impl<B: NativeResources> ResourceManager<B> {
             groups: Table::default(),
             buffers: Table::default(),
             vertices: Table::default(),
+            geometries: Table::default(),
             textures: HashMap::new(),
             samplers: Table::default(),
             shaders: Table::default(),
@@ -360,8 +368,7 @@ impl<B: NativeResources> ResourceManager<B> {
     /// Submitted versions carry their own receipts through native completion.
     pub(crate) fn remove_dropped_handles(&mut self) {
         self.groups.collect();
-        self.buffers.collect();
-        self.vertices.collect();
+        self.collect_buffers();
         self.samplers.collect();
         self.shaders.collect();
         self.pipelines.collect();
@@ -370,6 +377,13 @@ impl<B: NativeResources> ResourceManager<B> {
         self.frames.collect();
         self.views.collect();
     }
+    /// Release both kinds of logical owner before looking for orphaned storage.
+    fn collect_buffers(&mut self) {
+        self.geometries.collect();
+        self.buffers.collect();
+        self.vertices.collect();
+    }
+
     /// The controller and its delegated handle have distinct lifetimes.
     pub(crate) fn create_group(
         &mut self,
@@ -408,6 +422,7 @@ impl<B: NativeResources> ResourceManager<B> {
         Ok(value.current.clone())
     }
 
+    register!(register_geometry, GeometryHandle, IGpuGeometryAbi, geometries, Geometry);
     register!(register_sampler, SamplerHandle, IGpuSamplerAbi, samplers, SamplerObject);
     register!(register_shader, ShaderHandle, IGpuShaderAbi, shaders, ShaderObject);
     register!(register_pipeline, PipelineHandle, IGpuPipelineAbi, pipelines, PipelineObject);
@@ -555,12 +570,23 @@ impl BackingCharge {
     }
 }
 
+/// Native linear targets. Only geometry can construct the index variant.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub enum LinearRole {
+    /// Vertex or instance data.
+    Vertex,
+    /// Private topology, interpreted by the draw's index format.
+    Index,
+    /// Uniform data.
+    Uniform,
+}
+
 /// Immutable buffer version owns its native realization, with no native-to-version back-reference.
 pub struct BufferVersion<B: NativeResources> {
     /// Fixes compatible native device/context before first realization.
     pub(crate) core: Rc<B::Core>,
-    /// Immutable role and logical extent.
-    pub(crate) desc: GpuBufferDesc,
+    /// Fixed native target. Logical length is the initialized byte length.
+    role: LinearRole,
     /// Native allocation policy is fixed independently of the role.
     pub(crate) usage: GpuBufferUsage,
     /// A completed write refreshes existing native storage before its next use.
@@ -765,9 +791,9 @@ impl<B: crate::gpu::native::NativeResources> BufferVersion<B> {
     pub fn usage(&self) -> GpuBufferUsage {
         self.usage
     }
-    /// Reads the admitted desc without granting mutation authority.
-    pub fn desc(&self) -> GpuBufferDesc {
-        self.desc
+    /// Selects a native upload target independently of the public descriptor.
+    pub fn role(&self) -> LinearRole {
+        self.role
     }
     /// Reads the admitted bytes without granting mutation authority.
     pub fn bytes(&self) -> &VersionBytes {

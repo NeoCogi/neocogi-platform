@@ -1,6 +1,7 @@
 //! Real provider callbacks from inside generated device calls.
 use super::*;
 use crate::gpu::source::Bytes;
+use crate::render::geometry::{GeometryDesc,create_geometry};
 use crate::platform::tests::{Empty, assert_no_bootstrap};
 
 const SIZE: Size = Size { width: 32, height: 24 };
@@ -51,6 +52,8 @@ fn group(device: &mut IRenderDeviceWrapper) -> (Owner, ComArc<IRenderResourcesAb
 
 #[derive(Debug, Clone, Copy)]
 enum Operation {
+    Geometry,
+    Indices,
     Dynamic,
     Streamed,
     Static,
@@ -59,6 +62,13 @@ enum Operation {
     Read,
     Import,
     Prepare,
+}
+
+/// Keep storage selection independent of pipeline compilation and shader creation.
+fn indexed_mesh(device:&mut ComBox<IRenderDeviceAbi>,resources:&ComArc<IRenderResourcesAbi>) -> Result<ComBox<IGpuGeometryAbi>, NcStatus> {
+    create_geometry(device.query_mut().unwrap(),resources.as_com_ref(), GeometryDesc::IndexedU16 {
+        streams:&[],indices:&[0,1,2],usage:GpuBufferUsage::Dynamic
+    },&[GpuDrawRange{first:0,count:3}])
 }
 
 /// Close and destruction each invalidate admission even though make_current
@@ -74,7 +84,7 @@ fn selection_rechecks_group_before_publication_or_transfer() {
     let desc = GpuBufferDesc::Vertex { element_count: 1, stride: 4 };
     let sibling = device.create_dynamic_buffer(other.as_com_ref(), desc).into_result().unwrap();
     for close in [false, true] {
-        for op in [Dynamic, Streamed, Static, Upload, Info, Read, Import, Prepare] {
+        for op in [Geometry, Indices, Dynamic, Streamed, Static, Upload, Info, Read, Import, Prepare] {
             let (mut owner, resources) = group(&mut device);
             let mut buffer = device.create_dynamic_buffer(resources.as_com_ref(), desc).into_result().unwrap();
             device
@@ -82,6 +92,7 @@ fn selection_rechecks_group_before_publication_or_transfer() {
                 .into_result()
                 .unwrap();
             let texture = device.import_texture(resources.as_com_ref(), image.as_com_ref()).unwrap();
+            let mut mesh = indexed_mesh(&mut device,&resources).unwrap();
             let before = probe.local(&mut device).unwrap().audit_buffer(buffer.as_com_ref());
             let mut output = NcOutputBuffer::new();
             let source = Bytes::source(vec![8; 4]);
@@ -98,6 +109,8 @@ fn selection_rechecks_group_before_publication_or_transfer() {
                 }
             });
             let err = match op {
+                Geometry => indexed_mesh(&mut device,&resources).unwrap_err(),
+                Indices => device.update_indices_u16(mesh.as_com_mut(),NcCopyFromBufferOffset::new(0,&[0])).into_result().unwrap_err(),
                 Dynamic => device.create_dynamic_buffer(resources.as_com_ref(), desc).into_result().unwrap_err(),
                 Streamed => device.create_streamed_buffer(resources.as_com_ref(), desc).into_result().unwrap_err(),
                 Static => device
@@ -131,27 +144,35 @@ fn selection_rechecks_group_before_publication_or_transfer() {
 fn draw_selection_rechecks_the_frame_and_controller() {
     let _session = native_session();
     let (mut device, _, counts) = fixture();
+    for indexed in [false,true] {
     for drop_frame in [false, true] {
         let (owner, resources) = group(&mut device);
+        let mesh = indexed_mesh(&mut device,&resources).unwrap();
         let mut frame = device.begin_frame().into_result().unwrap();
         let mut view = device
             .begin_view(frame.as_com_mut(), RenderViewRoot { local: ROOT, target: ROOT }, resources.as_com_ref())
             .into_result()
             .unwrap();
         assert!(view.query_ref::<IRenderEncoderAbi>().is_err());
+        let mut draw = || if indexed {
+            device.draw_geometry(view.as_com_mut(),mesh.as_com_ref(),0,1)
+        } else {
+            device.draw(view.as_com_mut(),3,1,0)
+        };
         if drop_frame {
             counts.select.arm(1, move || drop(frame));
-            assert_eq!(device.draw(view.as_com_mut(), 3, 1, 0), ComResult::Err(NC_E_DROPPED));
+            assert_eq!(draw(), ComResult::Err(NC_E_DROPPED));
             let mut next = device.begin_frame().into_result().unwrap();
             assert_eq!(device.end_view(view.as_com_mut()), ComResult::Err(NC_E_DROPPED));
             device.end_frame(next.as_com_mut()).into_result().unwrap();
         } else {
             counts.select.arm(1, move || drop(owner));
-            assert_eq!(device.draw(view.as_com_mut(), 3, 1, 0), ComResult::Err(NC_E_DROPPED));
+            assert_eq!(draw(), ComResult::Err(NC_E_DROPPED));
             assert_eq!(device.take_block(frame.as_com_mut()).into_result().unwrap_err(), NC_E_DROPPED);
             device.abort_frame(frame.as_com_mut()).into_result().unwrap();
         }
         assert_eq!(counts.select.remaining.get(), 0);
+    }
     }
 }
 

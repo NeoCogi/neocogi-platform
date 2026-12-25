@@ -323,7 +323,7 @@ fn quota_admission_precedes_bulk_copy_and_retained_versions_keep_their_charge() 
     crate::gpu::testing::write_buffer(&mut device, owner.as_com_mut(), 0, &[1; 4]).unwrap();
     let (input, reads, _) = source(vec![5; 4], ReadMode::Exact);
     assert!(matches!(
-        device.create_static_buffer(factory.as_com_ref(), GpuBufferDesc::Index { byte_len: 4 }, input.as_com_ref()),
+        device.create_static_buffer(factory.as_com_ref(), GpuBufferDesc::Uniform { byte_len: 4 }, input.as_com_ref()),
         ComResult::Err(NC_E_OUT_OF_RANGE)
     ));
     assert_eq!(reads.get(), 0);
@@ -923,7 +923,7 @@ fn size_only_storage_is_initialized_and_dynamic_uploads_wait_for_captures() {
     ));
     let (_controller, factory) = resource_group(&mut device, Default::default());
     let mut owner = device
-        .create_dynamic_buffer(factory.as_com_ref(), GpuBufferDesc::Index { byte_len: 4 })
+        .create_dynamic_buffer(factory.as_com_ref(), GpuBufferDesc::Uniform { byte_len: 4 })
         .into_result()
         .unwrap();
     let before = device.buffer_snapshot(factory.as_com_ref(), owner.as_com_ref()).unwrap();

@@ -39,7 +39,6 @@ impl GpuBufferDesc {
     pub fn role(self) -> GpuBufferRole {
         match self {
             Self::Vertex { .. } => GpuBufferRole::Vertex,
-            Self::Index { .. } => GpuBufferRole::Index,
             Self::Uniform { .. } => GpuBufferRole::Uniform,
             Self::Texture { .. } => GpuBufferRole::Texture,
         }
@@ -55,7 +54,7 @@ impl GpuBufferDesc {
                 }
                 usize::try_from(u64::from(element_count) * u64::from(stride)).map_err(|_| neocogi_com_sdk::NC_E_OUT_OF_RANGE)?
             }
-            Self::Index { byte_len } | Self::Uniform { byte_len } => usize::try_from(byte_len).map_err(|_| neocogi_com_sdk::NC_E_OUT_OF_RANGE)?,
+            Self::Uniform { byte_len } => usize::try_from(byte_len).map_err(|_| neocogi_com_sdk::NC_E_OUT_OF_RANGE)?,
             Self::Texture { size, format, mip_count } => {
                 if mip_count != 1 || !matches!(format, GpuTextureFormat::Rgba8Unorm | GpuTextureFormat::Rgba8Srgb) {
                     return Err(NC_E_INVALID_ARG);
@@ -73,7 +72,7 @@ impl GpuBufferDesc {
     pub fn texture_info(self) -> Option<GpuTextureInfo> {
         match self {
             Self::Texture { size, format, mip_count } => Some(GpuTextureInfo { size, format, mip_count }),
-            Self::Vertex { .. } | Self::Index { .. } | Self::Uniform { .. } => None,
+            Self::Vertex { .. } | Self::Uniform { .. } => None,
         }
     }
 }

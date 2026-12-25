@@ -16,12 +16,21 @@ pub struct VertexBinding<B: crate::gpu::native::NativeResources> {
     pub offset: u64,
 }
 
+/// Element interpretation selected by the typed geometry constructor.
+#[derive(Clone, Copy, Eq, PartialEq, Debug)]
+pub enum IndexFormat {
+    /// Two-byte little-endian element.
+    U16,
+    /// Four-byte little-endian element.
+    U32,
+}
+
 /// One captured index stream; base vertex and first instance are always zero.
 pub struct IndexBinding<B: crate::gpu::native::NativeResources> {
     /// Exact admitted immutable index bytes.
     pub buffer: Rc<BufferVersion<B>>,
     /// Explicit unsigned element width.
-    pub format: GpuIndexFormat,
+    pub format: IndexFormat,
     /// Element-aligned byte base inside that version.
     pub offset: u64,
 }

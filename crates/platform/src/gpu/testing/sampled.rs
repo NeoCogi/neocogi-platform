@@ -211,8 +211,40 @@ pub fn zero_storage_block(gpu: &mut IRenderDeviceWrapper, resources: &ComArc<IRe
         .create_streamed_buffer(resources.as_com_ref(), GpuBufferDesc::Vertex { element_count: 3, stride: 16 })
         .into_result()
         .unwrap();
-    let mut indices = gpu
-        .create_streamed_buffer(resources.as_com_ref(), GpuBufferDesc::Index { byte_len: 6 })
+    use neocogi_com_sdk::ComOption::{None as Empty, Some as Stream};
+    let ranges = [GpuDrawRange { first: 0, count: 3 }];
+    let direct = gpu
+        .create_geometry(
+            resources.as_com_ref(),
+            Stream(vertices.as_com_ref()),
+            Empty,
+            Empty,
+            Empty,
+            Empty,
+            Empty,
+            Empty,
+            Empty,
+            [0; 8],
+            NcCopyFromBufferOffset::new(0, &ranges),
+        )
+        .into_result()
+        .unwrap();
+    let mut indexed = gpu
+        .create_indexed_geometry_u16(
+            resources.as_com_ref(),
+            Stream(vertices.as_com_ref()),
+            Empty,
+            Empty,
+            Empty,
+            Empty,
+            Empty,
+            Empty,
+            Empty,
+            [0; 8],
+            NcCopyFromBufferOffset::new(0, &ranges),
+            GpuBufferUsage::Streamed,
+            NcCopyFromBufferOffset::new(0, &[0; 3]),
+        )
         .into_result()
         .unwrap();
     let root = Rect { x: 0, y: 0, width: 8, height: 8 };
@@ -222,27 +254,25 @@ pub fn zero_storage_block(gpu: &mut IRenderDeviceWrapper, resources: &ComArc<IRe
         .into_result()
         .unwrap();
     gpu.bind_pipeline(view.as_com_mut(), pipeline.as_com_ref()).into_result().unwrap();
-    gpu.bind_vertex_buffer(view.as_com_mut(), 0, vertices.as_com_ref(), 0).into_result().unwrap();
-    gpu.bind_index_buffer(view.as_com_mut(), indices.as_com_ref(), GpuIndexFormat::U16, 0)
-        .into_result()
-        .unwrap();
     gpu.push_view(view.as_com_mut(), Rect { x: 0, y: 0, width: 2, height: 8 })
         .into_result()
         .unwrap();
-    gpu.draw(view.as_com_mut(), 3, 1, 0).into_result().unwrap();
+    gpu.draw_geometry(view.as_com_mut(), direct.as_com_ref(), 0, 1).into_result().unwrap();
     gpu.pop(view.as_com_mut()).into_result().unwrap();
     gpu.push_view(view.as_com_mut(), Rect { x: 2, y: 0, width: 2, height: 8 })
         .into_result()
         .unwrap();
-    gpu.draw_indexed(view.as_com_mut(), 3, 1, 0).into_result().unwrap();
+    gpu.draw_geometry(view.as_com_mut(), indexed.as_com_ref(), 0, 1).into_result().unwrap();
     gpu.pop(view.as_com_mut()).into_result().unwrap();
     let red: Vec<_> = [1f32, 0., 0., 1.].into_iter().cycle().take(12).flat_map(f32::to_le_bytes).collect();
     crate::gpu::testing::write_buffer(gpu, vertices.as_com_mut(), 0, &red).unwrap();
-    crate::gpu::testing::write_buffer(gpu, indices.as_com_mut(), 0, &[0, 0, 1, 0, 2, 0]).unwrap();
+    gpu.update_indices_u16(indexed.as_com_mut(), NcCopyFromBufferOffset::new(0, &[0, 1, 2]))
+        .into_result()
+        .unwrap();
     gpu.push_view(view.as_com_mut(), Rect { x: 4, y: 0, width: 4, height: 8 })
         .into_result()
         .unwrap();
-    gpu.draw_indexed(view.as_com_mut(), 3, 1, 0).into_result().unwrap();
+    gpu.draw_geometry(view.as_com_mut(), indexed.as_com_ref(), 0, 1).into_result().unwrap();
     gpu.pop(view.as_com_mut()).into_result().unwrap();
     gpu.end_view(view.as_com_mut()).into_result().unwrap();
     let block = gpu.take_block(frame.as_com_mut()).into_result().unwrap();

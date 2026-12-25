@@ -23,12 +23,34 @@ fn uploaded_resource_slots_keep_native_names_across_uploads() {
     let foreign = super::super::tests::ForeignState::new(gl.clone());
     // Both upload paths must detach the target from neutral state. Exercise
     // the second write only after the first backing is reusable.
-    for desc in [GpuBufferDesc::Vertex { element_count: 4, stride: 4 }, GpuBufferDesc::Index { byte_len: 16 }] {
-        let mut buffer = gpu.create_dynamic_buffer(resources.as_com_ref(), desc).into_result().unwrap();
+    use crate::render::geometry::{create_geometry, GeometryDesc};
+    for indexed in [false, true] {
+        let mut buffer = gpu
+            .create_dynamic_buffer(resources.as_com_ref(), GpuBufferDesc::Vertex { element_count: 4, stride: 4 })
+            .into_result()
+            .unwrap();
+        let mut mesh = create_geometry(
+            gpu.encoder(),
+            resources.as_com_ref(),
+            GeometryDesc::IndexedU32 {
+                streams: &[],
+                indices: &[0; 4],
+                usage: GpuBufferUsage::Dynamic,
+            },
+            &[GpuDrawRange { first: 0, count: 4 }],
+        )
+        .unwrap();
         let mut first = None;
-        for fill in [1, 2] {
-            crate::gpu::testing::write_buffer(&mut gpu, buffer.as_com_mut(), 0, &[fill; 16]).unwrap();
-            let source = gpu.buffer_snapshot(resources.as_com_ref(), buffer.as_com_ref()).unwrap();
+        for fill in [1u8, 2] {
+            let source = if indexed {
+                gpu.update_indices_u32(mesh.as_com_mut(), neocogi_com_sdk::NcCopyFromBufferOffset::new(0, &[u32::from(fill); 4]))
+                    .into_result()
+                    .unwrap();
+                gpu.tables().geometries.get(mesh.as_com_ref()).unwrap().capture(0, 1).unwrap().1.unwrap().buffer
+            } else {
+                crate::gpu::testing::write_buffer(&mut gpu, buffer.as_com_mut(), 0, &[fill; 16]).unwrap();
+                gpu.buffer_snapshot(resources.as_com_ref(), buffer.as_com_ref()).unwrap()
+            };
             foreign.bind();
             let backing = source.native(&mut Preparation { executor: &mut executor }).unwrap();
             assert_eq!(*first.get_or_insert(backing.raw), backing.raw);

@@ -154,7 +154,7 @@ pub(crate) struct FrameCounters {
     work: HashMap<usize, Work>,
 }
 impl FrameCounters {
-    /// Count before validation and scanning, including cancelled work.
+    /// Count before storage selection and validation, including cancelled work.
     pub(crate) fn charge(&mut self, account: &Rc<Account>, elements: u64) -> Result<(), NcStatus> {
         let key = Rc::as_ptr(account) as usize;
         let work = &mut self.work;
@@ -434,24 +434,36 @@ impl<B: NativeResources> RenderState<B> {
         Ok(())
     }
 }
-/// One weakly observed vertex binding; no public owner is promoted by binding.
-struct BoundVertex {
-    /// Stage-independent vertex stream slot.
-    slot: u32,
-    /// Checked weak construction proof.
-    object: Binding<IGpuBufferAbi>,
-    /// Byte base for subsequent draw-time versions.
-    offset: u64,
+/// Caller input for a single draw. A mesh range can only be selected by ordinal.
+pub(crate) enum DrawRequest<'a> {
+    /// Procedural vertex IDs with no declared streams.
+    Procedural {
+        /// First shader vertex ID.
+        first: u32,
+        /// Number of vertices.
+        count: u32,
+        /// Number of repetitions.
+        instances: u32,
+    },
+    /// Per-vertex streams and the optional index binding come from one geometry.
+    Geometry {
+        /// Borrow the handle through admission and storage selection.
+        geometry: ComRef<'a, IGpuGeometryAbi>,
+        /// Ordinal in the immutable range list.
+        range_index: u32,
+        /// View bindings supply any per-instance inputs.
+        instances: u32,
+    },
 }
-/// One weakly observed index binding with an explicit element interpretation.
-struct BoundIndex {
-    /// Checked weak construction proof.
+
+/// A weak view binding. Geometry can retain the same storage independently.
+struct BoundInstance {
+    /// Exact public registration at the time of binding.
     object: Binding<IGpuBufferAbi>,
-    /// Unsigned element width.
-    format: GpuIndexFormat,
-    /// Byte base for subsequent draw-time versions.
-    offset: u64,
+    /// Base in records, independent of the shader's instance ID.
+    first_element: u32,
 }
+
 /// One weakly observed texture/sampler pair.
 struct BoundTexture {
     /// Consuming shader stage.
@@ -484,10 +496,8 @@ pub(crate) struct Recorder<B: crate::gpu::native::NativeResources> {
     stack: ViewStack,
     /// Pipeline binding is observed weakly until each draw captures it.
     pipeline: Option<Binding<IGpuPipelineAbi>>,
-    /// At most eight explicitly bound streams.
-    vertices: Vec<BoundVertex>,
-    /// Optional index stream; non-indexed draws ignore it.
-    index: Option<BoundIndex>,
+    /// Fixed eight slots, indexed by physical pipeline slot.
+    instances: Vec<Option<BoundInstance>>,
     /// At most four sampled slots per stage.
     textures: Vec<BoundTexture>,
     /// At most four weak uniform-buffer bindings per stage.
@@ -506,21 +516,21 @@ impl<B: crate::gpu::native::NativeResources> Recorder<B> {
     fn new(root: RenderViewRoot, domain: &Rc<ResourceGroup<B>>) -> Result<Self, NcStatus> {
         let bytes = std::mem::size_of::<Self>()
             + domain.account.limits.stack_depth as usize * std::mem::size_of::<crate::gpu::scope::ViewState>()
-            + 8 * (std::mem::size_of::<BoundVertex>() + std::mem::size_of::<BoundTexture>() + std::mem::size_of::<BoundUniform>());
+            + 8 * (std::mem::size_of::<Option<BoundInstance>>() + std::mem::size_of::<BoundTexture>() + std::mem::size_of::<BoundUniform>());
         let base = domain.account.pending(bytes)?;
         let stack = ViewStack::new(root, domain.account.limits.stack_depth)?;
         let mut result = Self {
             stack,
             pipeline: None,
-            vertices: Vec::new(),
-            index: None,
+            instances: Vec::new(),
             textures: Vec::new(),
             uniforms: Vec::new(),
             commands: Vec::new(),
             domain: domain.clone(),
             base,
         };
-        result.vertices.try_reserve_exact(8).map_err(|_| NC_E_OUT_OF_MEMORY)?;
+        result.instances.try_reserve_exact(8).map_err(|_| NC_E_OUT_OF_MEMORY)?;
+        result.instances.resize_with(8, || None);
         result.textures.try_reserve_exact(8).map_err(|_| NC_E_OUT_OF_MEMORY)?;
         result.uniforms.try_reserve_exact(8).map_err(|_| NC_E_OUT_OF_MEMORY)?;
         if domain.permissions.initialize_depth {
@@ -543,60 +553,57 @@ impl<B: crate::gpu::native::NativeResources> Recorder<B> {
         }
     }
 
-    /// Captures all active required bindings and validates ranges together at draw time.
-    pub(crate) fn draw(&mut self, resources: &ResourceManager<B>, range: DrawRange) -> Result<(), NcStatus> {
-        let (count, instances) = match range {
-            DrawRange::Vertices { count, instances, .. } | DrawRange::Indices { count, instances, .. } => (count, instances),
+    /// Recheck the weak view binding at draw time. A surviving geometry
+    /// reference cannot substitute for the public instance registration.
+    fn instance(&self, resources: &ResourceManager<B>, layout: &GpuVertexBufferLayout, needed: u32) -> Result<VertexBinding<B>, NcStatus> {
+        let bound = self.instances[layout.slot as usize].as_ref().ok_or(RENDER_E_STATE)?;
+        let object = resources.resolve_buffer(&bound.object)?;
+        same_domain(&self.domain, &object.domain)?;
+        let GpuBufferDesc::Vertex { element_count, stride } = object.info().desc else {
+            return Err(NC_E_INVALID_ARG);
         };
-        if count > i32::MAX as u32 || instances > i32::MAX as u32 {
+        if stride != layout.stride {
+            return Err(NC_E_INVALID_ARG);
+        }
+        if bound.first_element >= element_count || needed > element_count - bound.first_element {
             return Err(NC_E_OUT_OF_RANGE);
         }
+        Ok(VertexBinding {
+            slot: layout.slot,
+            buffer: object.linear()?.clone(),
+            offset: u64::from(bound.first_element) * u64::from(stride),
+        })
+    }
+
+    /// Post-selection admission resolves all registrations again. Geometry
+    /// already proved the index and vertex bounds for every range at creation.
+    pub(crate) fn draw(&mut self, resources: &ResourceManager<B>, request: DrawRequest<'_>) -> Result<(), NcStatus> {
         let pipeline = resources.pipelines.resolve(self.pipeline.as_ref().ok_or(RENDER_E_STATE)?)?;
         same_domain(&self.domain, &pipeline.domain)?;
         let pipeline = pipeline.current.clone();
-        let mut index = None;
-        let elements = match range {
-            DrawRange::Vertices { first, count, .. } => u64::from(first.checked_add(count).filter(|end| *end <= i32::MAX as u32).ok_or(NC_E_OUT_OF_RANGE)?),
-            DrawRange::Indices { first, count, .. } => {
-                let bound = self.index.as_ref().ok_or(RENDER_E_STATE)?;
-                let buffer = {
-                    let buffer = resources.resolve_buffer(&bound.object)?;
-                    same_domain(&self.domain, &buffer.domain)?;
-                    buffer.linear().cloned()
-                }?;
-                if buffer.desc.role() != GpuBufferRole::Index {
-                    return Err(NC_E_INVALID_ARG);
+        let (geometry, range, index) = match request {
+            DrawRequest::Procedural { first, count, instances } => {
+                if !pipeline.vertex_buffers.is_empty() {
+                    return Err(RENDER_E_STATE);
                 }
-                let size = index_size(bound.format)?;
-                let start = bound.offset.checked_add(u64::from(first) * size).ok_or(NC_E_OUT_OF_RANGE)?;
-                let end = start
-                    .checked_add(u64::from(count) * size)
-                    .filter(|end| *end <= buffer.bytes.len() as u64)
-                    .ok_or(NC_E_OUT_OF_RANGE)?;
-                let mut max = 0u64;
-                for offset in (start as usize..end as usize).step_by(size as usize) {
-                    let mut bytes = [0; 4];
-                    buffer.bytes.read(offset, &mut bytes[..size as usize])?;
-                    let value = if size == 2 {
-                        u32::from(u16::from_le_bytes([bytes[0], bytes[1]]))
-                    } else {
-                        u32::from_le_bytes([bytes[0], bytes[1], bytes[2], bytes[3]])
-                    };
-                    // WebGL 2 always treats the all-ones element as restart.
-                    // The baseline excludes restart, so never silently drop it.
-                    if (size == 2 && value == u32::from(u16::MAX)) || value == u32::MAX {
-                        return Err(NC_E_INVALID_ARG);
-                    }
-                    max = max.max(u64::from(value) + 1);
+                if first.checked_add(count).is_none_or(|end| end > i32::MAX as u32) {
+                    return Err(NC_E_OUT_OF_RANGE);
                 }
-                index = Some(IndexBinding {
-                    buffer,
-                    format: bound.format,
-                    offset: bound.offset,
-                });
-                max
+                (None, DrawRange::Vertices { first, count, instances }, None)
+            }
+            DrawRequest::Geometry { geometry, range_index, instances } => {
+                let mesh = resources.geometries.get(geometry)?;
+                same_domain(&self.domain, &mesh.domain)?;
+                let (range, index) = mesh.capture(range_index, instances)?;
+                (Some(mesh), range, index)
             }
         };
+        let (count, instances) = match range {
+            DrawRange::Vertices { count, instances, .. } | DrawRange::Indices { count, instances, .. } => (count, instances),
+        };
+        if instances > i32::MAX as u32 {
+            return Err(NC_E_OUT_OF_RANGE);
+        }
         // Admission bounds streams at eight and bindings at sixteen. All terms
         // below are small fixed-size records holding handles or scalar fields.
         let (mut uniform_count, mut texture_count) = (0, 0);
@@ -618,46 +625,23 @@ impl<B: crate::gpu::native::NativeResources> Recorder<B> {
         streams.try_reserve_exact(pipeline.vertex_buffers.len()).map_err(|_| NC_E_OUT_OF_MEMORY)?;
         textures.try_reserve_exact(texture_count).map_err(|_| NC_E_OUT_OF_MEMORY)?;
         uniforms.try_reserve_exact(uniform_count).map_err(|_| NC_E_OUT_OF_MEMORY)?;
-        for layout in &pipeline.vertex_buffers {
-            let bound = self.vertices.iter().find(|bound| bound.slot == layout.slot).ok_or(RENDER_E_STATE)?;
-            let buffer = {
-                let buffer = resources.resolve_buffer(&bound.object)?;
-                same_domain(&self.domain, &buffer.domain)?;
-                buffer.linear().cloned()
-            }?;
-            if !matches!(buffer.desc, GpuBufferDesc::Vertex { stride, .. } if stride == layout.stride && bound.offset.is_multiple_of(u64::from(stride))) {
+        if let Some(mesh) = geometry {
+            // Validated pipeline layouts use unique slots. Equal counts after
+            // finding all required slots rule out additional vertex inputs.
+            let mut matched = 0;
+            for layout in &pipeline.vertex_buffers {
+                streams.push(match layout.step {
+                    GpuStepMode::Vertex => {
+                        matched += 1;
+                        mesh.vertex(resources, layout.slot, layout.stride)?
+                    }
+                    GpuStepMode::Instance => self.instance(resources, layout, if count == 0 { 0 } else { instances })?,
+                    _ => return Err(NC_E_INVALID_ARG),
+                });
+            }
+            if matched != mesh.stream_count() {
                 return Err(NC_E_INVALID_ARG);
             }
-            let element_count = if count == 0 || instances == 0 {
-                0
-            } else if layout.step == GpuStepMode::Instance {
-                u64::from(instances)
-            } else {
-                elements
-            };
-            let footprint = pipeline
-                .attributes
-                .iter()
-                .filter(|attribute| attribute.slot == layout.slot)
-                .try_fold(0, |largest, attribute| {
-                    crate::gpu::pipeline::vertex_format(attribute.format).map(|(size, _, _)| largest.max(u64::from(attribute.offset) + u64::from(size)))
-                })?;
-            let need = if element_count == 0 {
-                0
-            } else {
-                (element_count - 1)
-                    .checked_mul(u64::from(layout.stride))
-                    .and_then(|offset| offset.checked_add(footprint))
-                    .ok_or(NC_E_OUT_OF_RANGE)?
-            };
-            if bound.offset.checked_add(need).filter(|end| *end <= buffer.bytes.len() as u64).is_none() {
-                return Err(NC_E_OUT_OF_RANGE);
-            }
-            streams.push(VertexBinding {
-                slot: layout.slot,
-                buffer,
-                offset: bound.offset,
-            });
         }
         for binding in &pipeline.bindings {
             match binding.kind {
@@ -752,55 +736,26 @@ impl<B: crate::gpu::native::NativeResources> Recorder<B> {
         self.pipeline = Some(observer);
         Ok(())
     }
-    /// Unused bindings do not become retained owners or implicit shader inputs.
-    pub(crate) fn bind_vertex_buffer(
+    /// Bind only an instance stream. The pipeline selects its interpretation
+    /// when a subsequent draw consumes this slot.
+    pub(crate) fn bind_instance_buffer(
         &mut self,
         resources: &ResourceManager<B>,
         slot: u32,
         buffer: ComRef<'_, IGpuBufferAbi>,
-        offset: u64,
+        first_element: u32,
     ) -> Result<(), NcStatus> {
-        if slot >= 8 || !offset.is_multiple_of(4) {
-            return Err(NC_E_INVALID_ARG);
-        }
+        let dst = self.instances.get_mut(slot as usize).ok_or(NC_E_INVALID_ARG)?;
         let object = resources.buffers.binding(buffer)?;
-        {
-            let buffer = resources.resolve_buffer(&object)?;
-            same_domain(&self.domain, &buffer.domain)?;
-            let current = buffer.linear()?;
-            if current.desc.role() != GpuBufferRole::Vertex || offset > current.bytes.len() as u64 {
-                return Err(NC_E_INVALID_ARG);
-            }
-        }
-        let next = BoundVertex { slot, object, offset };
-        if let Some(bound) = self.vertices.iter_mut().find(|bound| bound.slot == slot) {
-            *bound = next;
-        } else {
-            self.vertices.push(next);
-        }
-        Ok(())
-    }
-    /// Native index role and element alignment are fixed before any draw can inspect data.
-    pub(crate) fn bind_index_buffer(
-        &mut self,
-        resources: &ResourceManager<B>,
-        buffer: ComRef<'_, IGpuBufferAbi>,
-        format: GpuIndexFormat,
-        offset: u64,
-    ) -> Result<(), NcStatus> {
-        if !offset.is_multiple_of(index_size(format)?) {
+        let value = resources.resolve_buffer(&object)?;
+        same_domain(&self.domain, &value.domain)?;
+        let GpuBufferDesc::Vertex { element_count, .. } = value.info().desc else {
             return Err(NC_E_INVALID_ARG);
+        };
+        if first_element >= element_count {
+            return Err(NC_E_OUT_OF_RANGE);
         }
-        let object = resources.buffers.binding(buffer)?;
-        {
-            let buffer = resources.resolve_buffer(&object)?;
-            same_domain(&self.domain, &buffer.domain)?;
-            let current = buffer.linear()?;
-            if current.desc.role() != GpuBufferRole::Index || offset > current.bytes.len() as u64 {
-                return Err(NC_E_INVALID_ARG);
-            }
-        }
-        self.index = Some(BoundIndex { object, format, offset });
+        *dst = Some(BoundInstance { object, first_element });
         Ok(())
     }
     /// Sampling observes two distinct same-domain resources without retaining their public owners.
@@ -848,7 +803,7 @@ impl<B: crate::gpu::native::NativeResources> Recorder<B> {
             let buffer = resources.resolve_buffer(&object)?;
             same_domain(&self.domain, &buffer.domain)?;
             let current = buffer.linear()?;
-            if current.desc.role() != GpuBufferRole::Uniform || offset.checked_add(byte_len).filter(|end| *end <= current.bytes.len() as u64).is_none() {
+            if current.role() != LinearRole::Uniform || offset.checked_add(byte_len).filter(|end| *end <= current.bytes.len() as u64).is_none() {
                 return Err(NC_E_INVALID_ARG);
             }
         }
@@ -911,15 +866,6 @@ impl<B: crate::gpu::native::NativeResources> Recorder<B> {
         self.stack.info()
     }
 }
-/// Exact admitted unsigned element width; unknown open enum values never reach a driver.
-fn index_size(format: GpuIndexFormat) -> Result<u64, NcStatus> {
-    match format {
-        GpuIndexFormat::U16 => Ok(2),
-        GpuIndexFormat::U32 => Ok(4),
-        _ => Err(NC_E_INVALID_ARG),
-    }
-}
-
 /// Uniform and sampled slots share finite stage-local namespaces.
 fn stage_slot(stage: GpuShaderStage, slot: u32) -> Result<(), NcStatus> {
     if !matches!(stage, GpuShaderStage::Vertex | GpuShaderStage::Fragment) || slot >= 4 {

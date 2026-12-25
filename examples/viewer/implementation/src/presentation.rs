@@ -6,6 +6,7 @@ use material::{AtlasLayout, Tile};
 use neocogi_com_sdk::{ComResult, ComMut, ComBox, ComArc, NcCopyFromBufferOffset, NcStatus, com_object};
 use neocogi_platform_contracts::render::{abi::*, platform::*};
 use neocogi_platform_contracts::render::source::{Bytes, PipelineDesc};
+use neocogi_platform_contracts::render::geometry::{create_geometry, GeometryDesc, VertexStream};
 use neocogi_platform_contracts::render::buffer::{TypedGpuBuffer, TypedGpuBufferDesc, TypedGpuBufferFactory};
 use scene::{MAX_JOINTS, Scene, VERTEX_STRIDE, floats, matrix_bytes};
 use std::{
@@ -73,12 +74,8 @@ struct Mesh {
     joints: usize,
     /// This instance's sampled palette is captured by its own draw.
     skin: TypedGpuBuffer<u8>,
-    /// Packed 64-byte mesh-local vertex stream.
-    vertices: ComBox<IGpuBufferAbi>,
-    /// Explicit little-endian U32 triangle list.
-    indices: ComBox<IGpuBufferAbi>,
-    /// Checked count submitted for each indexed draw.
-    count: u32,
+    /// Shares the vertex stream and owns the immutable U32 triangle list.
+    geometry: ComBox<IGpuGeometryAbi>,
 }
 
 /// Background display is independent of the environment used for material lighting.
@@ -319,18 +316,24 @@ impl Graphics {
         for primitive in &scene.primitives {
             let mut vertices = Vec::with_capacity(primitive.vertices.len() * VERTEX_STRIDE as usize);
             primitive.vertices.iter().for_each(|v| scene::encode_vertex(v, &mut vertices));
-            let indices: Vec<_> = primitive.indices.iter().flat_map(|i| i.to_le_bytes()).collect();
             let shape = GpuBufferDesc::Vertex {
                 element_count: primitive.vertices.len().try_into().map_err(|_| neocogi_com_sdk::NC_E_OUT_OF_RANGE)?,
                 stride: VERTEX_STRIDE,
             };
+            let vertices = buffer(encoder.as_com_mut(), resources, shape, vertices)?;
+            let streams = [VertexStream { slot: 0, buffer: vertices.as_com_ref(), first_element: 0 }];
+            let count = primitive.indices.len().try_into().map_err(|_| neocogi_com_sdk::NC_E_OUT_OF_RANGE)?;
+            let geometry = create_geometry(
+                encoder.as_com_mut(),
+                resources.as_com_ref(),
+                GeometryDesc::IndexedU32 { streams: &streams, indices: &primitive.indices, usage: GpuBufferUsage::Static },
+                &[GpuDrawRange { first: 0, count }],
+            )?;
             meshes.push(Mesh {
                 material: primitive.material,
                 joints: primitive.joints,
                 skin: uniform(encoder.as_com_mut(), (MAX_JOINTS * 64) as u64)?,
-                vertices: buffer(encoder.as_com_mut(), resources, shape, vertices)?,
-                indices: buffer(encoder.as_com_mut(), resources, GpuBufferDesc::Index { byte_len: indices.len() as u64 }, indices)?,
-                count: primitive.indices.len().try_into().map_err(|_| neocogi_com_sdk::NC_E_OUT_OF_RANGE)?,
+                geometry,
             });
         }
         let gpu_materials = upload_materials(encoder.as_com_mut(), materials, resources)?;
@@ -460,11 +463,7 @@ impl Graphics {
                     self.sampler.as_com_ref(),
                 )
                 .into_result()?;
-            encoder.bind_vertex_buffer(view.as_com_mut(), 0, mesh.vertices.as_com_ref(), 0).into_result()?;
-            encoder
-                .bind_index_buffer(view.as_com_mut(), mesh.indices.as_com_ref(), GpuIndexFormat::U32, 0)
-                .into_result()?;
-            encoder.draw_indexed(view.as_com_mut(), mesh.count, 1, 0).into_result()?;
+            encoder.draw_geometry(view.as_com_mut(), mesh.geometry.as_com_ref(), 0, 1).into_result()?;
         }
         Ok(())
     }

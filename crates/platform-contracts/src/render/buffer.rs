@@ -14,10 +14,7 @@ use std::{marker::PhantomData, mem, slice};
 /// alignment and stride must exactly match the application's shader declaration.
 /// COM codec compatibility alone is not this GPU-packing proof. Reads return
 /// CPU-authored contents rather than reading native GPU memory.
-pub unsafe trait GpuElement: Copy + 'static {
-    /// Index interpretation is opt-in; vertex/uniform/texel layout alone grants none.
-    const INDEX_FORMAT: Option<GpuIndexFormat> = None;
-}
+pub unsafe trait GpuElement: Copy + 'static {}
 
 macro_rules! numeric_elements {
     ($($ty:ty),* $(,)?) => {$(
@@ -26,15 +23,7 @@ macro_rules! numeric_elements {
         unsafe impl GpuElement for $ty {}
     )*};
 }
-numeric_elements!(u8, i8, i16, i32, u64, i64, f32, f64);
-// SAFETY: Unsigned integers have the exact corresponding portable index representation.
-unsafe impl GpuElement for u16 {
-    const INDEX_FORMAT: Option<GpuIndexFormat> = Some(GpuIndexFormat::U16);
-}
-// SAFETY: Unsigned integers have the exact corresponding portable index representation.
-unsafe impl GpuElement for u32 {
-    const INDEX_FORMAT: Option<GpuIndexFormat> = Some(GpuIndexFormat::U32);
-}
+numeric_elements!(u8, i8, u16, i16, u32, i32, u64, i64, f32, f64);
 // SAFETY: Arrays preserve their element layout and have no inter-element padding.
 // Zero-sized arrays are rejected before allocation or transfer.
 unsafe impl<T: GpuElement, const N: usize> GpuElement for [T; N] {}
@@ -45,11 +34,6 @@ pub enum TypedGpuBufferDesc {
     /// Vertex/instance elements interpreted by an explicit pipeline layout.
     Vertex {
         /// Fixed vertex or instance element capacity.
-        element_count: u64,
-    },
-    /// Index elements; binding selects their supported unsigned interpretation.
-    Index {
-        /// Fixed unsigned index element capacity.
         element_count: u64,
     },
     /// Uniform elements with explicitly padded portable shader packing.
@@ -77,15 +61,6 @@ impl TypedGpuBufferDesc {
                 element_count: u32::try_from(element_count).map_err(|_| NC_E_OUT_OF_RANGE)?,
                 stride: u32::try_from(mem::size_of::<T>()).map_err(|_| NC_E_OUT_OF_RANGE)?,
             },
-            Self::Index { element_count } => {
-                if !matches!(
-                    (T::INDEX_FORMAT, mem::size_of::<T>()),
-                    (Some(GpuIndexFormat::U16), 2) | (Some(GpuIndexFormat::U32), 4)
-                ) {
-                    return Err(NC_E_INVALID_ARG);
-                }
-                GpuBufferDesc::Index { byte_len: bytes(element_count)? }
-            }
             Self::Uniform { element_count } => GpuBufferDesc::Uniform { byte_len: bytes(element_count)? },
             Self::Texture { size, format, mip_count } => {
                 if mem::size_of::<T>() != 4 {
@@ -170,14 +145,6 @@ impl<T: GpuElement> TypedGpuBuffer<T> {
         let info = encoder.buffer_info(inner.as_com_ref()).into_result()?;
         let bytes = info.desc.byte_len()?;
         if bytes % mem::size_of::<T>() != 0 || (info.desc.role() == GpuBufferRole::Texture && mem::size_of::<T>() != 4) {
-            return Err(NC_E_INVALID_ARG);
-        }
-        if info.desc.role() == GpuBufferRole::Index
-            && !matches!(
-                (T::INDEX_FORMAT, mem::size_of::<T>()),
-                (Some(GpuIndexFormat::U16), 2) | (Some(GpuIndexFormat::U32), 4)
-            )
-        {
             return Err(NC_E_INVALID_ARG);
         }
         // A byte-compatible divisor may still address only part of each record.

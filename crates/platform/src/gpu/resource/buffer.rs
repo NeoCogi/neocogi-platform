@@ -31,6 +31,39 @@ impl UploadBytes {
     }
 }
 
+impl<B: NativeResources> BufferVersion<B> {
+    /// Start one fully charged CPU slot. Native realization is lazy for all linear roles.
+    pub(super) fn linear(domain: &ResourceGroup<B>, role: LinearRole, usage: GpuBufferUsage, bytes: VersionBytes, charge: Rc<ByteCharge>) -> Rc<Self> {
+        Rc::new(Self {
+            core: domain.target.core.clone(),
+            role,
+            usage,
+            dirty: Cell::new(false),
+            bytes,
+            native: NativeSlot::default(),
+            _charge: charge,
+        })
+    }
+    /// A weak observer could upgrade while writing. Native owners may
+    /// also outlive the recording which first captured this version.
+    pub(super) fn idle(value: &Rc<Self>) -> bool {
+        Rc::strong_count(value) == 1 && Rc::weak_count(value) == 0 && value.native.idle()
+    }
+
+    /// The caller checked native retirement before requesting exclusive CPU access.
+    pub(super) fn writable(value: &mut Rc<Self>) -> Result<&mut [u8], NcStatus> {
+        match &mut Rc::get_mut(value).ok_or(RENDER_E_BUSY)?.bytes {
+            VersionBytes::Upload(data) => Ok(data.bytes_mut()),
+            VersionBytes::Owned(_) => Err(RENDER_E_PERMISSION),
+        }
+    }
+
+    /// Refresh the native allocation on next use, after the entire write succeeds.
+    pub(super) fn changed(&self) {
+        self.dirty.set(true);
+    }
+}
+
 /// Typed native families remain distinct internally even though the public owner is shared.
 pub(crate) enum BufferSlot<B: NativeResources> {
     /// Vertex, index or uniform bytes with stable native buffer memoization.
@@ -44,14 +77,14 @@ impl<B: NativeResources> BufferSlot<B> {
     /// readers while an upload writes. Private recording bindings do not hold slots.
     fn idle(&self) -> bool {
         match self {
-            Self::Linear(value) => Rc::strong_count(value) == 1 && Rc::weak_count(value) == 0 && value.native.idle(),
+            Self::Linear(value) => BufferVersion::idle(value),
             Self::Texture(value) => Rc::strong_count(value) == 1 && Rc::weak_count(value) == 0 && value.native.idle(),
         }
     }
     /// Obtains exclusive initialized authoring bytes without replacing its allocation.
     fn bytes_mut(&mut self) -> Result<&mut [u8], NcStatus> {
         let bytes = match self {
-            Self::Linear(value) => &mut Rc::get_mut(value).ok_or(RENDER_E_BUSY)?.bytes,
+            Self::Linear(value) => return BufferVersion::writable(value),
             Self::Texture(value) => match &mut Rc::get_mut(value).ok_or(RENDER_E_BUSY)?.contents {
                 TextureContents::Pixels(bytes) => bytes,
                 TextureContents::Imported { .. } => return Err(RENDER_E_PERMISSION),
@@ -65,7 +98,7 @@ impl<B: NativeResources> BufferSlot<B> {
     /// The next preparation refreshes the same concrete native storage, if already realized.
     fn changed(&self) {
         match self {
-            Self::Linear(value) => value.dirty.set(true),
+            Self::Linear(value) => value.changed(),
             Self::Texture(value) => value.dirty.set(true),
         }
     }
@@ -114,28 +147,24 @@ impl<B: NativeResources> BufferObject<B> {
             } else {
                 VersionBytes::Upload(UploadBytes::new(len)?)
             };
-            let core = domain.target.core.clone();
-            let native = NativeSlot::default();
-            let dirty = Cell::new(false);
             slots.push(match desc.texture_info() {
                 Some(info) => BufferSlot::Texture(Rc::new(TextureVersion {
-                    core,
+                    core: domain.target.core.clone(),
                     desc: info,
                     contents: TextureContents::Pixels(bytes),
-                    native,
-                    charge,
-                    dirty,
-                    usage,
-                })),
-                None => BufferSlot::Linear(Rc::new(BufferVersion {
-                    core,
-                    desc,
-                    bytes,
                     native: NativeSlot::default(),
-                    _charge: charge,
-                    dirty,
+                    charge,
+                    dirty: Cell::new(false),
                     usage,
                 })),
+                None => {
+                    let role = match desc {
+                        GpuBufferDesc::Vertex { .. } => LinearRole::Vertex,
+                        GpuBufferDesc::Uniform { .. } => LinearRole::Uniform,
+                        _ => return Err(NC_E_INVALID_ARG),
+                    };
+                    BufferSlot::Linear(BufferVersion::linear(domain, role, usage, bytes, charge))
+                }
             });
         }
         Ok(Self {

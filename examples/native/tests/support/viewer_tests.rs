@@ -763,6 +763,19 @@ fn normals_preserve_rotation_mirroring_and_skin_interpolation() {
             vertices,
         )
         .unwrap();
+        let geometry = create_geometry(
+            target.device.query_mut().unwrap(),
+            resources.as_com_ref(),
+            GeometryDesc::Vertices {
+                streams: &[VertexStream {
+                    slot: 0,
+                    buffer: vertices.as_com_ref(),
+                    first_element: 0,
+                }],
+            },
+            &[GpuDrawRange { first: 0, count: 3 }],
+        )
+        .unwrap();
         let mut skin = Vec::new();
         palette.into_iter().for_each(|matrix| matrix_bytes(&mut skin, matrix));
         skin.resize(MAX_JOINTS * 64, 0);
@@ -794,8 +807,7 @@ fn normals_preserve_rotation_mirroring_and_skin_interpolation() {
                 encoder
                     .bind_uniform_buffer(view.as_com_mut(), GpuShaderStage::Vertex, 1, skin.as_com_ref(), 0, (MAX_JOINTS * 64) as u64)
                     .into_result()?;
-                encoder.bind_vertex_buffer(view.as_com_mut(), 0, vertices.as_com_ref(), 0).into_result()?;
-                encoder.draw(view.as_com_mut(), 3, 1, 0).into_result()
+                encoder.draw_geometry(view.as_com_mut(), geometry.as_com_ref(), 0, 1).into_result()
             })
             .unwrap();
         let pixels = native.probe.pixels(&mut target.device).unwrap();

@@ -172,21 +172,79 @@ impl IRenderEncoder for Device {
     fn bind_pipeline(&mut self, _view: ComMut<'_, IRenderViewAbi>, _pipeline: ComRef<'_, IGpuPipelineAbi>) -> ComResult<(), NcStatus> {
         ComResult::Err(NC_E_INVALID_ARG)
     }
-    fn bind_vertex_buffer(
+    fn create_geometry(
+        &mut self,
+        _resources: ComRef<'_, IRenderResourcesAbi>,
+        _slot0: ComOption<ComRef<'_, IGpuBufferAbi>>,
+        _slot1: ComOption<ComRef<'_, IGpuBufferAbi>>,
+        _slot2: ComOption<ComRef<'_, IGpuBufferAbi>>,
+        _slot3: ComOption<ComRef<'_, IGpuBufferAbi>>,
+        _slot4: ComOption<ComRef<'_, IGpuBufferAbi>>,
+        _slot5: ComOption<ComRef<'_, IGpuBufferAbi>>,
+        _slot6: ComOption<ComRef<'_, IGpuBufferAbi>>,
+        _slot7: ComOption<ComRef<'_, IGpuBufferAbi>>,
+        _first_elements: [u32; 8],
+        _ranges: NcCopyFromBufferOffset<'_, GpuDrawRange>,
+    ) -> ComResult<ComBox<IGpuGeometryAbi>, NcStatus> {
+        ComResult::Err(NC_E_INVALID_ARG)
+    }
+    fn create_indexed_geometry_u16(
+        &mut self,
+        _resources: ComRef<'_, IRenderResourcesAbi>,
+        _slot0: ComOption<ComRef<'_, IGpuBufferAbi>>,
+        _slot1: ComOption<ComRef<'_, IGpuBufferAbi>>,
+        _slot2: ComOption<ComRef<'_, IGpuBufferAbi>>,
+        _slot3: ComOption<ComRef<'_, IGpuBufferAbi>>,
+        _slot4: ComOption<ComRef<'_, IGpuBufferAbi>>,
+        _slot5: ComOption<ComRef<'_, IGpuBufferAbi>>,
+        _slot6: ComOption<ComRef<'_, IGpuBufferAbi>>,
+        _slot7: ComOption<ComRef<'_, IGpuBufferAbi>>,
+        _first_elements: [u32; 8],
+        _ranges: NcCopyFromBufferOffset<'_, GpuDrawRange>,
+        _usage: GpuBufferUsage,
+        _indices: NcCopyFromBufferOffset<'_, u16>,
+    ) -> ComResult<ComBox<IGpuGeometryAbi>, NcStatus> {
+        ComResult::Err(NC_E_INVALID_ARG)
+    }
+    fn create_indexed_geometry_u32(
+        &mut self,
+        _resources: ComRef<'_, IRenderResourcesAbi>,
+        _slot0: ComOption<ComRef<'_, IGpuBufferAbi>>,
+        _slot1: ComOption<ComRef<'_, IGpuBufferAbi>>,
+        _slot2: ComOption<ComRef<'_, IGpuBufferAbi>>,
+        _slot3: ComOption<ComRef<'_, IGpuBufferAbi>>,
+        _slot4: ComOption<ComRef<'_, IGpuBufferAbi>>,
+        _slot5: ComOption<ComRef<'_, IGpuBufferAbi>>,
+        _slot6: ComOption<ComRef<'_, IGpuBufferAbi>>,
+        _slot7: ComOption<ComRef<'_, IGpuBufferAbi>>,
+        _first_elements: [u32; 8],
+        _ranges: NcCopyFromBufferOffset<'_, GpuDrawRange>,
+        _usage: GpuBufferUsage,
+        _indices: NcCopyFromBufferOffset<'_, u32>,
+    ) -> ComResult<ComBox<IGpuGeometryAbi>, NcStatus> {
+        ComResult::Err(NC_E_INVALID_ARG)
+    }
+    fn update_indices_u16(&mut self, _geometry: ComMut<'_, IGpuGeometryAbi>, _indices: NcCopyFromBufferOffset<'_, u16>) -> ComResult<(), NcStatus> {
+        ComResult::Err(NC_E_INVALID_ARG)
+    }
+    fn update_indices_u32(&mut self, _geometry: ComMut<'_, IGpuGeometryAbi>, _indices: NcCopyFromBufferOffset<'_, u32>) -> ComResult<(), NcStatus> {
+        ComResult::Err(NC_E_INVALID_ARG)
+    }
+    fn bind_instance_buffer(
         &mut self,
         _view: ComMut<'_, IRenderViewAbi>,
         _slot: u32,
         _buffer: ComRef<'_, IGpuBufferAbi>,
-        _offset: u64,
+        _first_element: u32,
     ) -> ComResult<(), NcStatus> {
         ComResult::Err(NC_E_INVALID_ARG)
     }
-    fn bind_index_buffer(
+    fn draw_geometry(
         &mut self,
         _view: ComMut<'_, IRenderViewAbi>,
-        _buffer: ComRef<'_, IGpuBufferAbi>,
-        _format: GpuIndexFormat,
-        _offset: u64,
+        _geometry: ComRef<'_, IGpuGeometryAbi>,
+        _range_index: u32,
+        _instances: u32,
     ) -> ComResult<(), NcStatus> {
         ComResult::Err(NC_E_INVALID_ARG)
     }
@@ -212,9 +270,6 @@ impl IRenderEncoder for Device {
         ComResult::Err(NC_E_INVALID_ARG)
     }
     fn draw(&mut self, _view: ComMut<'_, IRenderViewAbi>, _vertices: u32, _instances: u32, _first_vertex: u32) -> ComResult<(), NcStatus> {
-        ComResult::Err(NC_E_INVALID_ARG)
-    }
-    fn draw_indexed(&mut self, _view: ComMut<'_, IRenderViewAbi>, _indices: u32, _instances: u32, _first_index: u32) -> ComResult<(), NcStatus> {
         ComResult::Err(NC_E_INVALID_ARG)
     }
     fn clear_color(&mut self, _view: ComMut<'_, IRenderViewAbi>, _rgba: u32) -> ComResult<(), NcStatus> {

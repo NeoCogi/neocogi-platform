@@ -1,4 +1,5 @@
 //! Owned native realizations and one driver-local retirement/completion path for GL and WebGL.
+use crate::gpu::{command::IndexFormat, resource::LinearRole};
 use glow::HasContext;
 use crate::gpu::{
     abi::*,
@@ -33,11 +34,10 @@ fn uniform_extent(logical_bytes: u64) -> Result<i32, String> {
 /// Select a legal target, usage and native allocation size before any
 /// binding changes. Refresh and initial upload use the same admission.
 fn buffer_layout(source: &BufferVersion) -> Result<(u32, u32, i32), String> {
-    let target = match source.desc().role() {
-        GpuBufferRole::Vertex => glow::ARRAY_BUFFER,
-        GpuBufferRole::Index => glow::ELEMENT_ARRAY_BUFFER,
-        GpuBufferRole::Uniform => glow::UNIFORM_BUFFER,
-        _ => return Err("invalid linear role".into()),
+    let target = match source.role() {
+        LinearRole::Vertex => glow::ARRAY_BUFFER,
+        LinearRole::Index => glow::ELEMENT_ARRAY_BUFFER,
+        LinearRole::Uniform => glow::UNIFORM_BUFFER,
     };
     let hint = match source.usage() {
         GpuBufferUsage::Static => glow::STATIC_DRAW,
@@ -362,7 +362,7 @@ struct PreparedDraw {
     /// Exact slots, native allocation owners and validated byte bases.
     vertices: Vec<(u32, Rc<Buffer>, u64)>,
     /// Exact index allocation, interpretation and byte base.
-    index: Option<(Rc<Buffer>, GpuIndexFormat, u64)>,
+    index: Option<(Rc<Buffer>, IndexFormat, u64)>,
     /// Image/sampler pairs retain per-import use accounting independently of physical sharing.
     textures: Vec<(u32, Rc<Image>, Rc<Sampler>, BackingCharge)>,
     /// Persistent uniform backing, logical offset and private std140 binding extent.
@@ -981,7 +981,7 @@ impl Executor {
                 DrawRange::Vertices { first, count, instances } => gl.draw_arrays_instanced(glow::TRIANGLES, first as i32, count as i32, instances as i32),
                 DrawRange::Indices { first, count, instances } => {
                     let (buffer, format, offset) = draw.index.as_ref().ok_or("prepared index binding missing")?;
-                    let (kind, size) = if *format == GpuIndexFormat::U16 {
+                    let (kind, size) = if *format == IndexFormat::U16 {
                         (glow::UNSIGNED_SHORT, 2)
                     } else {
                         (glow::UNSIGNED_INT, 4)

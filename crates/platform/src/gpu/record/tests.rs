@@ -1,5 +1,6 @@
 //! Actual generated recorder ABI tests cover admission, revocation, ordering and immutable draws.
 use super::*;
+use crate::render::geometry::{create_geometry, GeometryDesc, VertexStream};
 use neocogi_com_sdk::ComArc;
 use crate::gpu::testing::device as new_device;
 type Fixture = crate::gpu::testing::TestDevice<crate::gpu::testing::Backend>;
@@ -160,22 +161,34 @@ fn resource_group(device: &mut Fixture, limits: RenderGroupLimits) -> (ComBox<IR
     let factory = controller.resources().into_result().unwrap();
     (controller, factory)
 }
-/// Publishes GPU bytes through the actual resource factory ABI.
-fn buffer(device: &mut Fixture, factory: &ComArc<IRenderResourcesAbi>, role: GpuBufferRole, data: Vec<u8>) -> ComBox<IGpuBufferAbi> {
-    let len = data.len();
-    let desc = match role {
-        GpuBufferRole::Vertex => GpuBufferDesc::Vertex {
-            element_count: (len / 12) as u32,
-            stride: 12,
-        },
-        GpuBufferRole::Index => GpuBufferDesc::Index { byte_len: len as u64 },
-        _ => panic!("expected vertex or index data"),
+/// Upload complete position records for the test vertex shader.
+fn positions(device: &mut Fixture, factory: &ComArc<IRenderResourcesAbi>, data: Vec<u8>) -> ComBox<IGpuBufferAbi> {
+    let desc = GpuBufferDesc::Vertex {
+        element_count: (data.len() / 12) as u32,
+        stride: 12,
     };
     device
         .create_static_buffer(factory.as_com_ref(), desc, bytes(data).as_com_ref())
         .into_result()
         .unwrap()
 }
+
+/// A non-indexed triangle can predate its pipeline and outlive its vertex handle.
+fn triangle(device: &mut Fixture, factory: &ComArc<IRenderResourcesAbi>, vertices: &ComBox<IGpuBufferAbi>) -> ComBox<IGpuGeometryAbi> {
+    let streams = [VertexStream {
+        slot: 0,
+        buffer: vertices.as_com_ref(),
+        first_element: 0,
+    }];
+    create_geometry(
+        device.encoder(),
+        factory.as_com_ref(),
+        GeometryDesc::Vertices { streams: &streams },
+        &[GpuDrawRange { first: 0, count: 3 }],
+    )
+    .unwrap()
+}
+
 /// Client-side explicit f32 layout; no generated struct is reinterpreted.
 fn floats(values: &[f32]) -> Vec<u8> {
     values.iter().flat_map(|value| value.to_le_bytes()).collect()
@@ -369,14 +382,15 @@ fn draws_snapshot_versions_in_order_and_finished_owner_drop_preserves_the_block(
     let mut view = device.begin_view(frame.as_com_mut(), root(), factory.as_com_ref()).into_result().unwrap();
 
     device.bind_pipeline(view.as_com_mut(), pipeline.as_com_ref()).into_result().unwrap();
-    device.bind_vertex_buffer(view.as_com_mut(), 0, vertices.as_com_ref(), 0).into_result().unwrap();
-    device.draw(view.as_com_mut(), 3, 1, 0).into_result().unwrap();
+    let geometry = triangle(&mut device, &factory, &vertices);
+    device.draw_geometry(view.as_com_mut(), geometry.as_com_ref(), 0, 1).into_result().unwrap();
     let replacement = floats(&[0.25]);
     crate::gpu::testing::write_buffer(&mut device, vertices.as_com_mut(), 0, &replacement).unwrap();
-    device.draw(view.as_com_mut(), 3, 1, 0).into_result().unwrap();
+    device.draw_geometry(view.as_com_mut(), geometry.as_com_ref(), 0, 1).into_result().unwrap();
     device.end_view(view.as_com_mut()).into_result().unwrap();
     assert_eq!(device.view_state(frame.as_com_mut()).into_result().unwrap(), RenderViewState::Committed);
     drop(view);
+    drop(geometry);
     drop(vertices);
     drop(pipeline);
     assert!(device.end_frame(frame.as_com_mut(),).into_result().is_err()); // The host still needs to take the sealed block.
@@ -429,16 +443,20 @@ fn weak_bindings_do_not_keep_resource_owners_alive() {
     ));
     let (_controller, factory) = resource_group(&mut device, RenderGroupLimits::default());
     let pipeline = vertex_pipeline(&mut device, &factory);
-    let vertices = buffer(&mut device, &factory, GpuBufferRole::Vertex, floats(&[0.0; 9]));
+    let vertices = positions(&mut device, &factory, floats(&[0.0; 9]));
     let mut frame = device.begin_frame().into_result().unwrap();
     let mut view = device.begin_view(frame.as_com_mut(), root(), factory.as_com_ref()).into_result().unwrap();
 
     device.bind_pipeline(view.as_com_mut(), pipeline.as_com_ref()).into_result().unwrap();
-    device.bind_vertex_buffer(view.as_com_mut(), 0, vertices.as_com_ref(), 0).into_result().unwrap();
+    let geometry = triangle(&mut device, &factory, &vertices);
     drop(vertices);
+    drop(pipeline);
     // A later registration must not revive an expired binding, even on address reuse.
-    let _replacement = buffer(&mut device, &factory, GpuBufferRole::Vertex, floats(&[0.0; 9]));
-    assert!(matches!(device.draw(view.as_com_mut(), 3, 1, 0), ComResult::Err(NC_E_DROPPED)));
+    let _replacement = vertex_pipeline(&mut device, &factory);
+    assert!(matches!(
+        device.draw_geometry(view.as_com_mut(), geometry.as_com_ref(), 0, 1),
+        ComResult::Err(NC_E_DROPPED)
+    ));
     assert_eq!(device.view_state(frame.as_com_mut()).into_result().unwrap(), RenderViewState::Rejected);
     assert_eq!(device.recording_usage(factory.as_com_ref()).unwrap().0, 0);
     assert!(device.end_view(view.as_com_mut(),).into_result().is_err());
@@ -672,7 +690,7 @@ fn other_device_blocks_factories_and_client_qi_cannot_recover_host_authority() {
     device.end_frame(frame.as_com_mut()).into_result().unwrap();
 }
 
-/// Zero-instance calls still consume CPU scanning budget and cannot bypass bounded index work.
+/// Zero-instance calls still consume the selected range’s element budget.
 #[test]
 fn zero_instance_index_work_and_unsupported_restart_values_reject() {
     let mut device = new_device(ComArc::new(
@@ -686,68 +704,61 @@ fn zero_instance_index_work_and_unsupported_restart_values_reject() {
         },
     );
     let pipeline = make_pipeline(&mut device, &factory, PROCEDURAL, Vec::new(), Vec::new(), Vec::new());
-    let indices = buffer(&mut device, &factory, GpuBufferRole::Index, vec![0; 20]);
+    let geometry = create_geometry(
+        device.encoder(),
+        factory.as_com_ref(),
+        GeometryDesc::IndexedU16 {
+            streams: &[],
+            indices: &[0; 10],
+            usage: GpuBufferUsage::Static,
+        },
+        &[GpuDrawRange { first: 0, count: 10 }],
+    )
+    .unwrap();
     let mut frame = device.begin_frame().into_result().unwrap();
     let mut view = device.begin_view(frame.as_com_mut(), root(), factory.as_com_ref()).into_result().unwrap();
 
     device.bind_pipeline(view.as_com_mut(), pipeline.as_com_ref()).into_result().unwrap();
-    device
-        .bind_index_buffer(view.as_com_mut(), indices.as_com_ref(), GpuIndexFormat::U16, 0)
-        .into_result()
-        .unwrap();
-    assert!(matches!(device.draw_indexed(view.as_com_mut(), 10, 0, 0), ComResult::Err(NC_E_OUT_OF_RANGE)));
+    assert!(matches!(
+        device.draw_geometry(view.as_com_mut(), geometry.as_com_ref(), 0, 0),
+        ComResult::Err(NC_E_OUT_OF_RANGE)
+    ));
     assert_eq!(device.cancel_view(view.as_com_mut(),), ComResult::Err(NC_E_OUT_OF_RANGE));
     assert_eq!(device.end_frame(frame.as_com_mut(),), ComResult::Err(NC_E_OUT_OF_RANGE));
     device.abort_frame(frame.as_com_mut()).into_result().unwrap();
-    let (_controller, factory) = resource_group(&mut device, RenderGroupLimits::default());
-    let pipeline = make_pipeline(&mut device, &factory, PROCEDURAL, Vec::new(), Vec::new(), Vec::new());
-    let indices = buffer(
-        &mut device,
-        &factory,
-        GpuBufferRole::Index,
-        [u16::MAX, 0, 1].iter().flat_map(|n| n.to_le_bytes()).collect(),
-    );
-    let mut frame = device.begin_frame().into_result().unwrap();
-    let mut view = device.begin_view(frame.as_com_mut(), root(), factory.as_com_ref()).into_result().unwrap();
-
-    device.bind_pipeline(view.as_com_mut(), pipeline.as_com_ref()).into_result().unwrap();
-    device
-        .bind_index_buffer(view.as_com_mut(), indices.as_com_ref(), GpuIndexFormat::U16, 0)
-        .into_result()
-        .unwrap();
-    assert!(matches!(device.draw_indexed(view.as_com_mut(), 3, 1, 0), ComResult::Err(NC_E_INVALID_ARG)));
+    assert!(matches!(
+        create_geometry(
+            device.encoder(),
+            factory.as_com_ref(),
+            GeometryDesc::IndexedU16 {
+                streams: &[],
+                indices: &[u16::MAX, 0, 1],
+                usage: GpuBufferUsage::Static
+            },
+            &[GpuDrawRange { first: 0, count: 3 }]
+        ),
+        Err(NC_E_INVALID_ARG)
+    ));
 }
 
 /// Pipeline layouts combine independently created buffers; draw admission validates every stream.
 #[test]
-fn index_range_alignment_vertex_coverage_and_invalid_depth_reject_atomically() {
+fn invalid_range_instance_binding_procedural_input_and_depth_reject_atomically() {
     for case in 0..5 {
         let mut device = new_device(ComArc::new(
             neocogi_platform::render::compiler::CompilerObject::new(neocogi_platform::render::shader::ShaderTarget::Wgsl).unwrap(),
         ));
         let (_controller, factory) = resource_group(&mut device, RenderGroupLimits::default());
         let pipeline = vertex_pipeline(&mut device, &factory);
-        let vertices = buffer(&mut device, &factory, GpuBufferRole::Vertex, floats(&[0.0; 9]));
-        let indices = buffer(
-            &mut device,
-            &factory,
-            GpuBufferRole::Index,
-            [0u32, 1, 3].iter().flat_map(|n| n.to_le_bytes()).collect(),
-        );
+        let vertices = positions(&mut device, &factory, floats(&[0.0; 9]));
         let mut frame = device.begin_frame().into_result().unwrap();
         let mut view = device.begin_view(frame.as_com_mut(), root(), factory.as_com_ref()).into_result().unwrap();
 
         device.bind_pipeline(view.as_com_mut(), pipeline.as_com_ref()).into_result().unwrap();
-        device.bind_vertex_buffer(view.as_com_mut(), 0, vertices.as_com_ref(), 0).into_result().unwrap();
+        let geometry = triangle(&mut device, &factory, &vertices);
         let error = match case {
-            0 => {
-                device
-                    .bind_index_buffer(view.as_com_mut(), indices.as_com_ref(), GpuIndexFormat::U32, 0)
-                    .into_result()
-                    .unwrap();
-                device.draw_indexed(view.as_com_mut(), 3, 1, 0)
-            }
-            1 => device.bind_index_buffer(view.as_com_mut(), indices.as_com_ref(), GpuIndexFormat::U32, 1),
+            0 => device.draw_geometry(view.as_com_mut(), geometry.as_com_ref(), 1, 1),
+            1 => device.bind_instance_buffer(view.as_com_mut(), 8, vertices.as_com_ref(), 0),
             2 => device.draw(view.as_com_mut(), 4, 1, 0),
             3 => device.clear_depth(view.as_com_mut(), f32::NAN),
             _ => device.clear_depth(view.as_com_mut(), 1.25),
@@ -795,49 +806,14 @@ fn unbalanced_stack_and_root_pop_reject_even_after_cancel() {
 /// Per-instance streams need their own coverage; vertex count cannot certify their bounds.
 #[test]
 fn instance_streams_are_validated_independently_and_capture_each_binding() {
-    const CODE: &str = r#"(module
-  (vertex vs ((position vec3 (location 0)) (offset vec2 (location 1))) (returns vec4 (builtin position))
-    (return (vec4 (+ (. position xy) offset) (. position z) 1.0)))
-  (fragment fs () (returns vec4 (location 0)) (return (vec4 1.0))))"#;
     for valid in [false, true] {
         let mut device = new_device(ComArc::new(
             neocogi_platform::render::compiler::CompilerObject::new(neocogi_platform::render::shader::ShaderTarget::Wgsl).unwrap(),
         ));
         let (_controller, factory) = resource_group(&mut device, RenderGroupLimits::default());
-        let pipeline = make_pipeline(
-            &mut device,
-            &factory,
-            CODE,
-            vec![
-                GpuVertexBufferLayout {
-                    slot: 0,
-                    stride: 12,
-                    step: GpuStepMode::Vertex,
-                },
-                GpuVertexBufferLayout {
-                    slot: 1,
-                    stride: 8,
-                    step: GpuStepMode::Instance,
-                },
-            ],
-            vec![
-                GpuVertexAttribute {
-                    location: 0,
-                    slot: 0,
-                    format: GpuVertexFormat::Float32x3,
-                    offset: 0,
-                },
-                GpuVertexAttribute {
-                    location: 1,
-                    slot: 1,
-                    format: GpuVertexFormat::Float32x2,
-                    offset: 0,
-                },
-            ],
-            Vec::new(),
-        );
-        let vertices = buffer(&mut device, &factory, GpuBufferRole::Vertex, floats(&[0.0; 9]));
-        let count = if valid { 2 } else { 1 };
+        let pipeline = paired_pipeline(&mut device, &factory, GpuStepMode::Instance, 8);
+        let vertices = positions(&mut device, &factory, floats(&[0.0; 9]));
+        let count = if valid { 3 } else { 2 };
         let offsets = device
             .create_dynamic_buffer(factory.as_com_ref(), GpuBufferDesc::Vertex { element_count: count, stride: 8 })
             .into_result()
@@ -846,9 +822,15 @@ fn instance_streams_are_validated_independently_and_capture_each_binding() {
         let mut view = device.begin_view(frame.as_com_mut(), root(), factory.as_com_ref()).into_result().unwrap();
 
         device.bind_pipeline(view.as_com_mut(), pipeline.as_com_ref()).into_result().unwrap();
-        device.bind_vertex_buffer(view.as_com_mut(), 0, vertices.as_com_ref(), 0).into_result().unwrap();
-        device.bind_vertex_buffer(view.as_com_mut(), 1, offsets.as_com_ref(), 0).into_result().unwrap();
-        assert_eq!(device.draw(view.as_com_mut(), 3, 2, 0).into_result().is_ok(), valid);
+        let geometry = triangle(&mut device, &factory, &vertices);
+        device
+            .bind_instance_buffer(view.as_com_mut(), 7, offsets.as_com_ref(), 1)
+            .into_result()
+            .unwrap();
+        assert_eq!(
+            device.draw_geometry(view.as_com_mut(), geometry.as_com_ref(), 0, 2).into_result().is_ok(),
+            valid
+        );
         if valid {
             device.end_view(view.as_com_mut()).into_result().unwrap();
             let owner = device.take_block(frame.as_com_mut()).into_result().unwrap();
@@ -857,6 +839,7 @@ fn instance_streams_are_validated_independently_and_capture_each_binding() {
                 panic!("generic instanced draw")
             };
             assert_eq!(draw.vertex_buffers.len(), 2);
+            assert_eq!(draw.vertex_buffers.iter().find(|v| v.slot == 7).unwrap().offset, 8);
             assert!(matches!(draw.range, DrawRange::Vertices { instances: 2, .. }));
         } else {
             assert_eq!(device.cancel_view(view.as_com_mut(),), ComResult::Err(NC_E_OUT_OF_RANGE));
@@ -912,7 +895,7 @@ fn sampled_and_uniform_versions_are_captured_per_draw() {
             },
         ],
     );
-    let vertices = buffer(&mut device, &factory, GpuBufferRole::Vertex, floats(&[0.0; 9]));
+    let vertices = positions(&mut device, &factory, floats(&[0.0; 9]));
     let mut texture = device
         .create_streamed_buffer(
             factory.as_com_ref(),
@@ -930,7 +913,7 @@ fn sampled_and_uniform_versions_are_captured_per_draw() {
     let mut view = device.begin_view(frame.as_com_mut(), root(), factory.as_com_ref()).into_result().unwrap();
 
     device.bind_pipeline(view.as_com_mut(), pipeline.as_com_ref()).into_result().unwrap();
-    device.bind_vertex_buffer(view.as_com_mut(), 0, vertices.as_com_ref(), 0).into_result().unwrap();
+    let geometry = triangle(&mut device, &factory, &vertices);
     device
         .bind_texture(view.as_com_mut(), GpuShaderStage::Fragment, 0, texture.as_com_ref(), sampler.as_com_ref())
         .into_result()
@@ -945,16 +928,16 @@ fn sampled_and_uniform_versions_are_captured_per_draw() {
         .bind_uniform_buffer(view.as_com_mut(), GpuShaderStage::Fragment, 0, uniform.as_com_ref(), 256, 16)
         .into_result()
         .unwrap();
-    device.draw(view.as_com_mut(), 3, 1, 0).into_result().unwrap();
-    device.draw(view.as_com_mut(), 3, 1, 0).into_result().unwrap();
+    device.draw_geometry(view.as_com_mut(), geometry.as_com_ref(), 0, 1).into_result().unwrap();
+    device.draw_geometry(view.as_com_mut(), geometry.as_com_ref(), 0, 1).into_result().unwrap();
     crate::gpu::testing::write_pixels(&mut device, texture.as_com_mut(), Rect { x: 0, y: 0, width: 1, height: 1 }, &[0; 4]).unwrap();
     let b = floats(&[0.5; 4]);
     crate::gpu::testing::write_buffer(&mut device, uniform.as_com_mut(), 256, &b).unwrap();
-    device.draw(view.as_com_mut(), 3, 1, 0).into_result().unwrap();
+    device.draw_geometry(view.as_com_mut(), geometry.as_com_ref(), 0, 1).into_result().unwrap();
     device.end_view(view.as_com_mut()).into_result().unwrap();
     let owner = device.take_block(frame.as_com_mut()).into_result().unwrap();
     let block = device.block_snapshot(owner.as_com_ref()).unwrap();
-    drop((uniform, texture, sampler, vertices, pipeline));
+    drop((uniform, texture, sampler, vertices, geometry, pipeline));
     device.end_frame(frame.as_com_mut()).into_result().unwrap();
     let [Command::Draw(first), Command::Draw(repeat), Command::Draw(last)] = &block.commands()[1..] else {
         panic!("expected three sampled draws after depth initialization")
@@ -1047,12 +1030,12 @@ fn pending_draw_capacity_tracks_the_selected_binding_kinds() {
                 }],
                 bindings,
             );
-            let vertices = buffer(&mut device, &factory, GpuBufferRole::Vertex, vec![0; 36]);
+            let vertices = positions(&mut device, &factory, vec![0; 36]);
             let mut frame = device.begin_frame().into_result().unwrap();
             let mut view = device.begin_view(frame.as_com_mut(), root(), factory.as_com_ref()).into_result().unwrap();
 
             device.bind_pipeline(view.as_com_mut(), pipeline.as_com_ref()).into_result().unwrap();
-            device.bind_vertex_buffer(view.as_com_mut(), 0, vertices.as_com_ref(), 0).into_result().unwrap();
+            let geometry = triangle(&mut device, &factory, &vertices);
             let _uniform = uniform.then(|| crate::gpu::testing::bind_uniform(&mut device, factory.as_com_ref(), &mut view, stage, 0, &[0; 16]).unwrap());
             let _pair = sampled.then(|| {
                 let texture = device
@@ -1076,12 +1059,15 @@ fn pending_draw_capacity_tracks_the_selected_binding_kinds() {
             let pending = |device: &mut Fixture| device.recording_usage(factory.as_com_ref()).unwrap().0;
             assert_eq!(pending(&mut device), baseline);
             if short {
-                assert_eq!(device.draw(view.as_com_mut(), 3, 1, 0), ComResult::Err(NC_E_OUT_OF_RANGE));
+                assert_eq!(
+                    device.draw_geometry(view.as_com_mut(), geometry.as_com_ref(), 0, 1),
+                    ComResult::Err(NC_E_OUT_OF_RANGE)
+                );
                 assert_eq!(device.end_view(view.as_com_mut(),), ComResult::Err(NC_E_OUT_OF_RANGE));
                 assert_eq!(device.view_state(frame.as_com_mut()).into_result().unwrap(), RenderViewState::Rejected);
                 device.abort_frame(frame.as_com_mut()).into_result().unwrap();
             } else {
-                device.draw(view.as_com_mut(), 3, 1, 0).into_result().unwrap();
+                device.draw_geometry(view.as_com_mut(), geometry.as_com_ref(), 0, 1).into_result().unwrap();
                 assert_eq!(pending(&mut device), exact);
                 device.cancel_view(view.as_com_mut()).into_result().unwrap();
                 device.end_frame(frame.as_com_mut()).into_result().unwrap();
@@ -1089,4 +1075,204 @@ fn pending_draw_capacity_tracks_the_selected_binding_kinds() {
             assert_eq!(pending(&mut device), 0);
         }
     }
+}
+
+/// Overlapping ranges cannot multiply validation cost. The block retains its
+/// original index versions even when the caller releases the entire mesh.
+#[test]
+fn draw_work_is_independent_of_the_number_of_indices() {
+    use crate::gpu::resource::VALIDATED;
+    for short in [true, false] {
+        let mut device = new_device(ComArc::new(
+            neocogi_platform::render::compiler::CompilerObject::new(neocogi_platform::render::shader::ShaderTarget::Wgsl).unwrap(),
+        ));
+        let (_controller, factory) = resource_group(&mut device, Default::default());
+        let mut vertices = device
+            .create_streamed_buffer(factory.as_com_ref(), GpuBufferDesc::Vertex { element_count: 3, stride: 12 })
+            .into_result()
+            .unwrap();
+        let streams = [VertexStream {
+            slot: 0,
+            buffer: vertices.as_com_ref(),
+            first_element: 0,
+        }];
+        let ranges = [
+            GpuDrawRange { first: 0, count: 3 },
+            GpuDrawRange { first: 3, count: 3 },
+            GpuDrawRange { first: 1, count: 3 },
+        ];
+        let desc = if short {
+            GeometryDesc::IndexedU16 {
+                streams: &streams,
+                indices: &[0, 1, 2, 0, 2, 1],
+                usage: GpuBufferUsage::Static,
+            }
+        } else {
+            GeometryDesc::IndexedU32 {
+                streams: &streams,
+                indices: &[0, 1, 2, 0, 2, 1],
+                usage: GpuBufferUsage::Streamed,
+            }
+        };
+        VALIDATED.set(0);
+        let mut geometry = create_geometry(device.encoder(), factory.as_com_ref(), desc, &ranges).unwrap();
+        assert_eq!(VALIDATED.get(), 6);
+        crate::gpu::testing::write_buffer(&mut device, vertices.as_com_mut(), 0, &floats(&[0.5])).unwrap();
+        drop(vertices);
+        let pipeline = vertex_pipeline(&mut device, &factory);
+        let mut frame = device.begin_frame().into_result().unwrap();
+        let mut view = device.begin_view(frame.as_com_mut(), root(), factory.as_com_ref()).into_result().unwrap();
+        device.bind_pipeline(view.as_com_mut(), pipeline.as_com_ref()).into_result().unwrap();
+        for i in 0..1000 {
+            device.draw_geometry(view.as_com_mut(), geometry.as_com_ref(), i % 3, 1).into_result().unwrap();
+        }
+        assert_eq!(VALIDATED.get(), 6);
+        if short {
+            assert_eq!(
+                device.update_indices_u16(geometry.as_com_mut(), NcCopyFromBufferOffset::new(3, &[1, 0, 2])),
+                ComResult::Err(RENDER_E_PERMISSION)
+            );
+        } else {
+            device
+                .update_indices_u32(geometry.as_com_mut(), NcCopyFromBufferOffset::new(3, &[1, 0, 2]))
+                .into_result()
+                .unwrap();
+        }
+        device.draw_geometry(view.as_com_mut(), geometry.as_com_ref(), 1, 1).into_result().unwrap();
+        assert_eq!(VALIDATED.get(), if short { 6 } else { 9 });
+        drop(geometry);
+        device.end_view(view.as_com_mut()).into_result().unwrap();
+        let owner = device.take_block(frame.as_com_mut()).into_result().unwrap();
+        device.end_frame(frame.as_com_mut()).into_result().unwrap();
+        let block = device.block_snapshot(owner.as_com_ref()).unwrap();
+        assert_eq!(block.commands.len(), 1002);
+        let Command::Draw(a) = &block.commands[2] else { panic!("first version") };
+        let Command::Draw(b) = &block.commands[1001] else { panic!("final version") };
+        assert!(matches!(b.range, DrawRange::Indices { first: 3, count: 3, instances: 1 }));
+        assert_eq!(&a.vertex_buffers[0].buffer.bytes.as_slice()[..4], &0.5f32.to_le_bytes());
+        let a = &a.index.as_ref().unwrap().buffer;
+        let b = &b.index.as_ref().unwrap().buffer;
+        assert_eq!(Rc::ptr_eq(a, b), short);
+        if short {
+            assert_eq!(&a.bytes.as_slice()[6..], &[0, 0, 2, 0, 1, 0]);
+        } else {
+            assert_eq!(&a.bytes.as_slice()[12..], &[0, 0, 0, 0, 2, 0, 0, 0, 1, 0, 0, 0]);
+            assert_eq!(b.bytes.as_slice(), &[0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 1, 0, 0, 0, 0, 0, 0, 0, 2, 0, 0, 0]);
+        }
+    }
+}
+
+/// Reuse the same sparse pipeline with the second attribute supplied either
+/// per vertex or per instance. Reverse declaration order to exercise slot lookup.
+fn paired_pipeline(device: &mut Fixture, factory: &ComArc<IRenderResourcesAbi>, step: GpuStepMode, stride: u32) -> ComBox<IGpuPipelineAbi> {
+    const CODE: &str = r#"(module
+  (vertex vs ((position vec3 (location 0)) (offset vec2 (location 1))) (returns vec4 (builtin position))
+    (return (vec4 (+ (. position xy) offset) (. position z) 1.0)))
+  (fragment fs () (returns vec4 (location 0)) (return (vec4 1.0))))"#;
+    make_pipeline(
+        device,
+        factory,
+        CODE,
+        vec![
+            GpuVertexBufferLayout { slot: 7, stride, step },
+            GpuVertexBufferLayout {
+                slot: 0,
+                stride: 12,
+                step: GpuStepMode::Vertex,
+            },
+        ],
+        vec![
+            GpuVertexAttribute {
+                location: 0,
+                slot: 0,
+                format: GpuVertexFormat::Float32x3,
+                offset: 0,
+            },
+            GpuVertexAttribute {
+                location: 1,
+                slot: 7,
+                format: GpuVertexFormat::Float32x2,
+                offset: 0,
+            },
+        ],
+        Vec::new(),
+    )
+}
+
+/// A geometry reference preserves storage without reviving a view's weak binding.
+/// The same physical buffer can provide both streams or belong to two meshes.
+#[test]
+fn shared_vertex_storage_outlives_only_the_public_bindings_that_own_it() {
+    let mut device = new_device(ComArc::new(
+        neocogi_platform::render::compiler::CompilerObject::new(neocogi_platform::render::shader::ShaderTarget::Wgsl).unwrap(),
+    ));
+    let (_owner, factory) = resource_group(&mut device, Default::default());
+    let mut v = device
+        .create_streamed_buffer(factory.as_com_ref(), GpuBufferDesc::Vertex { element_count: 4, stride: 12 })
+        .into_result()
+        .unwrap();
+    let a = triangle(&mut device, &factory, &v);
+    let streams = [
+        VertexStream {
+            slot: 0,
+            buffer: v.as_com_ref(),
+            first_element: 0,
+        },
+        VertexStream {
+            slot: 7,
+            buffer: v.as_com_ref(),
+            first_element: 1,
+        },
+    ];
+    let b = create_geometry(
+        device.encoder(),
+        factory.as_com_ref(),
+        GeometryDesc::Vertices { streams: &streams },
+        &[GpuDrawRange { first: 0, count: 3 }],
+    )
+    .unwrap();
+    let ordinary = vertex_pipeline(&mut device, &factory);
+    let instances = paired_pipeline(&mut device, &factory, GpuStepMode::Instance, 12);
+    let vertices = paired_pipeline(&mut device, &factory, GpuStepMode::Vertex, 12);
+    let mismatch = paired_pipeline(&mut device, &factory, GpuStepMode::Vertex, 8);
+    let mut frame = device.begin_frame().into_result().unwrap();
+    let mut view = device.begin_view(frame.as_com_mut(), root(), factory.as_com_ref()).into_result().unwrap();
+    device.bind_pipeline(view.as_com_mut(), instances.as_com_ref()).into_result().unwrap();
+    device.bind_instance_buffer(view.as_com_mut(), 7, v.as_com_ref(), 1).into_result().unwrap();
+    crate::gpu::testing::write_buffer(&mut device, v.as_com_mut(), 12, &floats(&[0.5])).unwrap();
+    device.draw_geometry(view.as_com_mut(), a.as_com_ref(), 0, 3).into_result().unwrap();
+    drop(v);
+    let _replacement = positions(&mut device, &factory, floats(&[1.0; 12]));
+    device.bind_pipeline(view.as_com_mut(), ordinary.as_com_ref()).into_result().unwrap();
+    device.draw_geometry(view.as_com_mut(), a.as_com_ref(), 0, 1).into_result().unwrap();
+    device.bind_pipeline(view.as_com_mut(), instances.as_com_ref()).into_result().unwrap();
+    assert_eq!(device.draw_geometry(view.as_com_mut(), a.as_com_ref(), 0, 1), ComResult::Err(NC_E_DROPPED));
+    device.abort_frame(frame.as_com_mut()).into_result().unwrap();
+    for (pipeline, mesh, error) in [
+        (&ordinary, &b, NC_E_INVALID_ARG),
+        (&vertices, &a, RENDER_E_STATE),
+        (&mismatch, &b, NC_E_INVALID_ARG),
+    ] {
+        let mut frame = device.begin_frame().into_result().unwrap();
+        let mut view = device.begin_view(frame.as_com_mut(), root(), factory.as_com_ref()).into_result().unwrap();
+        device.bind_pipeline(view.as_com_mut(), pipeline.as_com_ref()).into_result().unwrap();
+        assert_eq!(device.draw_geometry(view.as_com_mut(), mesh.as_com_ref(), 0, 0), ComResult::Err(error));
+        device.abort_frame(frame.as_com_mut()).into_result().unwrap();
+    }
+    let mut frame = device.begin_frame().into_result().unwrap();
+    let mut view = device.begin_view(frame.as_com_mut(), root(), factory.as_com_ref()).into_result().unwrap();
+    for (pipeline, mesh) in [(&ordinary, &a), (&vertices, &b)] {
+        device.bind_pipeline(view.as_com_mut(), pipeline.as_com_ref()).into_result().unwrap();
+        device.draw_geometry(view.as_com_mut(), mesh.as_com_ref(), 0, 1).into_result().unwrap();
+    }
+    drop((a, b));
+    device.end_view(view.as_com_mut()).into_result().unwrap();
+    let owner = device.take_block(frame.as_com_mut()).into_result().unwrap();
+    device.end_frame(frame.as_com_mut()).into_result().unwrap();
+    let block = device.block_snapshot(owner.as_com_ref()).unwrap();
+    let Command::Draw(draw) = &block.commands[2] else { panic!("paired streams") };
+    assert_eq!(draw.vertex_buffers.len(), 2);
+    let second = draw.vertex_buffers.iter().find(|binding| binding.slot == 7).unwrap();
+    assert_eq!(second.offset, 12);
+    assert_eq!(&second.buffer.bytes.as_slice()[12..16], &0.5f32.to_le_bytes());
 }

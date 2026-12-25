@@ -757,11 +757,23 @@ fn indexed_texture_case(operation: GpuBlendEquation, imported: bool) {
         )
         .into_result()
         .unwrap();
-    let source = Bytes::source([0u16, 1, 2, 0, 2, 3].into_iter().flat_map(u16::to_le_bytes).collect());
-    let indices = gpu
-        .create_static_buffer(resources.as_com_ref(), GpuBufferDesc::Index { byte_len: 12 }, source.as_com_ref())
-        .into_result()
-        .unwrap();
+    use neocogi_platform::render::geometry::{create_geometry, GeometryDesc, VertexStream};
+    // A nonzero first index exercises element-to-byte conversion in native replay.
+    let geometry = create_geometry(
+        gpu.encoder(),
+        resources.as_com_ref(),
+        GeometryDesc::IndexedU16 {
+            streams: &[VertexStream {
+                slot: 3,
+                buffer: vertices.as_com_ref(),
+                first_element: 0,
+            }],
+            indices: &[3, 0, 1, 2, 0, 2, 3],
+            usage: GpuBufferUsage::Static,
+        },
+        &[GpuDrawRange { first: 1, count: 6 }],
+    )
+    .unwrap();
     let mut image = gpu
         .create_streamed_buffer(
             resources.as_com_ref(),
@@ -793,10 +805,6 @@ fn indexed_texture_case(operation: GpuBlendEquation, imported: bool) {
         .into_result()
         .unwrap();
     gpu.bind_pipeline(view.as_com_mut(), pipeline.as_com_ref()).into_result().unwrap();
-    gpu.bind_vertex_buffer(view.as_com_mut(), 3, vertices.as_com_ref(), 0).into_result().unwrap();
-    gpu.bind_index_buffer(view.as_com_mut(), indices.as_com_ref(), GpuIndexFormat::U16, 0)
-        .into_result()
-        .unwrap();
     gpu.bind_texture(view.as_com_mut(), GpuShaderStage::Fragment, 0, image.as_com_ref(), sampler.as_com_ref())
         .into_result()
         .unwrap();
@@ -805,7 +813,7 @@ fn indexed_texture_case(operation: GpuBlendEquation, imported: bool) {
     gpu.push_view(view.as_com_mut(), Rect { x: 0, y: 0, width: 4, height: 8 })
         .into_result()
         .unwrap();
-    gpu.draw_indexed(view.as_com_mut(), 6, 1, 0).into_result().unwrap();
+    gpu.draw_geometry(view.as_com_mut(), geometry.as_com_ref(), 0, 1).into_result().unwrap();
     drop(_uniform);
     gpu.pop(view.as_com_mut()).into_result().unwrap();
     let image_b = if imported {
@@ -835,7 +843,7 @@ fn indexed_texture_case(operation: GpuBlendEquation, imported: bool) {
     gpu.push_view(view.as_com_mut(), Rect { x: 4, y: 0, width: 4, height: 8 })
         .into_result()
         .unwrap();
-    gpu.draw_indexed(view.as_com_mut(), 6, 1, 0).into_result().unwrap();
+    gpu.draw_geometry(view.as_com_mut(), geometry.as_com_ref(), 0, 1).into_result().unwrap();
     drop(_uniform);
     gpu.pop(view.as_com_mut()).into_result().unwrap();
     drop(image_b);
@@ -844,7 +852,7 @@ fn indexed_texture_case(operation: GpuBlendEquation, imported: bool) {
     gpu.end_frame(recording.as_com_mut()).into_result().unwrap();
     let snapshot = gpu.block_snapshot(owner.as_com_ref()).unwrap();
     let prepared = executor.prepare(&snapshot, target.pass, target.signature).unwrap();
-    drop((snapshot, owner, view, recording, vertices, indices, pipeline, image, sampler, vs, fs));
+    drop((snapshot, owner, view, recording, vertices, geometry, pipeline, image, sampler, vs, fs));
     // This fixture separates the CPU recorder and the native executor.
     // Release dead registrations before executing with only prepared owners.
     gpu.maintain().unwrap();

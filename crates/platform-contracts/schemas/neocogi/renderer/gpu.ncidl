@@ -12,8 +12,6 @@ interface IRenderDriverBound {
 enum GpuBufferRole: u8 {
     /// Vertex or instance attribute storage.
     Vertex,
-    /// Unsigned element-index storage.
-    Index,
     /// Shader uniform storage with explicitly declared portable packing.
     Uniform,
     /// Formatted two-dimensional sampled pixels.
@@ -36,14 +34,6 @@ enum GpuShaderStage: u8 {
     Vertex,
     /// Produce one color at location zero. Raster depth testing is pipeline state.
     Fragment,
-}
-
-/// Little-endian unsigned elements in an index buffer.
-enum GpuIndexFormat: u8 {
-    /// Two-byte unsigned indices.
-    U16,
-    /// Four-byte unsigned indices.
-    U32,
 }
 
 /// Explicit packed vertex formats, independent of Rust record layout.
@@ -224,11 +214,6 @@ enum GpuBufferDesc {
         /// Bytes per record, including all padding.
         stride: u32,
     },
-    /// Index elements whose u16/u32 interpretation is selected when binding.
-    Index {
-        /// Fixed positive byte capacity; at most 64 MiB in the baseline profile.
-        byte_len: u64,
-    },
     /// Explicit portable shader-uniform bytes.
     Uniform {
         /// Fixed positive byte capacity; at most 64 MiB in the baseline profile.
@@ -364,7 +349,7 @@ struct RenderViewInfo {
 
 /// Host-created quotas shared by all handles of a group.
 struct RenderGroupLimits {
-    /// Live public GPU resource owners.
+    /// Live GPU resources including vertex storage retained by geometry.
     resources: u32,
     /// Live immutable CPU/native version admission bytes.
     live_bytes: u64,
@@ -372,7 +357,7 @@ struct RenderGroupLimits {
     pending_bytes: u64,
     /// Attempted draws and regional clears per CPU frame, including automatic view initialization.
     frame_draws: u32,
-    /// Attempted vertex/index work, including instance multiplication and clipped/zero-instance scans.
+    /// Attempted vertex/index work, including instance multiplication and clipped/zero-instance draws.
     frame_indices: u64,
     /// Maximum live view handles, including those whose sessions have expired.
     live_views: u32,
@@ -395,13 +380,24 @@ struct RenderGroupPermissions {
     write_depth: bool,
     /// Permit depth comparisons other than Always when the selected surface has depth.
     read_depth: bool,
-    /// Permit dynamic/streamed writes; immutable initialized creation remains allowed without it.
+    /// Permit dynamic and streamed uploads. Initial resource and geometry contents are always allowed.
     write_resources: bool,
     /// Permit the host to import an authenticated existing image into this group's resource factory.
     import_images: bool,
     /// Clear this group's recorded view rectangle to depth one before its first command; requires clear_depth.
     initialize_depth: bool,
 }
+
+/// First vertex or index element and count within one geometry.
+struct GpuDrawRange {
+    /// Zero-based position in elements.
+    first: u32,
+    /// Number of elements.
+    count: u32,
+}
+
+/// Exclusive device-local geometry, compiled once before drawing.
+interface IGpuGeometry: IRenderDriverBound {}
 
 /// Exclusive local buffer handle. The encoder performs all transfers.
 interface IGpuBuffer: IRenderDriverBound {}
@@ -513,6 +509,39 @@ interface IRenderEncoder: IRenderDriverBound {
     /// A nonempty streamed write zeroes the rest. Dynamic writes preserve it.
     fn upload(&mut self, buffer: &mut IGpuBuffer, data: &[u8]) -> ComResult<(), Status>;
 
+    /// Create ready geometry with non-indexed ranges. Slots hold per-vertex streams.
+    /// All three constructors use record bases, zero for absent slots. Ranges
+    /// are ordered and immutable. Creation slices must have zero offsets.
+    fn create_geometry(&mut self, resources: &IRenderResources,
+        slot0: ComOption<&IGpuBuffer>, slot1: ComOption<&IGpuBuffer>,
+        slot2: ComOption<&IGpuBuffer>, slot3: ComOption<&IGpuBuffer>,
+        slot4: ComOption<&IGpuBuffer>, slot5: ComOption<&IGpuBuffer>,
+        slot6: ComOption<&IGpuBuffer>, slot7: ComOption<&IGpuBuffer>,
+        first_elements: [u32; 8], ranges: &[GpuDrawRange])
+        -> ComResult<ComBox<IGpuGeometry>, Status>;
+    /// Create ready geometry with private u16 indices. Ranges count index elements.
+    fn create_indexed_geometry_u16(&mut self, resources: &IRenderResources,
+        slot0: ComOption<&IGpuBuffer>, slot1: ComOption<&IGpuBuffer>,
+        slot2: ComOption<&IGpuBuffer>, slot3: ComOption<&IGpuBuffer>,
+        slot4: ComOption<&IGpuBuffer>, slot5: ComOption<&IGpuBuffer>,
+        slot6: ComOption<&IGpuBuffer>, slot7: ComOption<&IGpuBuffer>,
+        first_elements: [u32; 8], ranges: &[GpuDrawRange],
+        usage: GpuBufferUsage, indices: &[u16])
+        -> ComResult<ComBox<IGpuGeometry>, Status>;
+    /// Create ready geometry with private u32 indices. Ranges count index elements.
+    fn create_indexed_geometry_u32(&mut self, resources: &IRenderResources,
+        slot0: ComOption<&IGpuBuffer>, slot1: ComOption<&IGpuBuffer>,
+        slot2: ComOption<&IGpuBuffer>, slot3: ComOption<&IGpuBuffer>,
+        slot4: ComOption<&IGpuBuffer>, slot5: ComOption<&IGpuBuffer>,
+        slot6: ComOption<&IGpuBuffer>, slot7: ComOption<&IGpuBuffer>,
+        first_elements: [u32; 8], ranges: &[GpuDrawRange],
+        usage: GpuBufferUsage, indices: &[u32])
+        -> ComResult<ComBox<IGpuGeometry>, Status>;
+    /// Replace whole 16-bit indices at the slice's element offset.
+    fn update_indices_u16(&mut self, geometry: &mut IGpuGeometry, indices: &[u16]) -> ComResult<(), Status>;
+    /// Replace whole 32-bit indices at the slice's element offset.
+    fn update_indices_u32(&mut self, geometry: &mut IGpuGeometry, indices: &[u32]) -> ComResult<(), Status>;
+
     /// Start the next view of this frame. Only one may be active at a time.
     fn begin_view(&mut self, frame: &mut IRenderRecordingFrame, root: RenderViewRoot,
                   resources: &IRenderResources) -> ComResult<ComBox<IRenderView>, Status>;
@@ -539,20 +568,19 @@ interface IRenderEncoder: IRenderDriverBound {
     fn reset(&mut self, view: &mut IRenderView) -> ComResult<(), Status>;
     /// Install a weakly observed pipeline binding.
     fn bind_pipeline(&mut self, view: &mut IRenderView, pipeline: &IGpuPipeline) -> ComResult<(), Status>;
-    /// Install a vertex/instance stream; role and ranges are validated at draw admission.
-    fn bind_vertex_buffer(&mut self, view: &mut IRenderView, slot: u32, buffer: &IGpuBuffer, offset: u64) -> ComResult<(), Status>;
-    /// Install an index stream with explicit little-endian element format.
-    fn bind_index_buffer(&mut self, view: &mut IRenderView, buffer: &IGpuBuffer, format: GpuIndexFormat, offset: u64) -> ComResult<(), Status>;
+    /// Bind a per-instance stream starting at the given record.
+    fn bind_instance_buffer(&mut self, view: &mut IRenderView, slot: u32, buffer: &IGpuBuffer,
+                            first_element: u32) -> ComResult<(), Status>;
     /// Install a sampled texture/sampler pair in a stage slot.
     fn bind_texture(&mut self, view: &mut IRenderView, stage: GpuShaderStage, slot: u32, texture: &IGpuBuffer, sampler: &IGpuSampler) -> ComResult<(), Status>;
     /// Observe fixed uniform storage; draws capture its selected completed write and exact range.
     fn bind_uniform_buffer(&mut self, view: &mut IRenderView, stage: GpuShaderStage, slot: u32, buffer: &IGpuBuffer, offset: u64, byte_len: u64) -> ComResult<(), Status>;
-    /// Capture live bindings, current versions and uniforms for a non-indexed triangle draw.
+    /// Procedural drawing with no vertex or instance streams.
     fn draw(&mut self, view: &mut IRenderView, vertices: u32, instances: u32,
             first_vertex: u32) -> ComResult<(), Status>;
-    /// Capture and validate all indexed vertex/instance ranges; base vertex and first instance are zero.
-    fn draw_indexed(&mut self, view: &mut IRenderView, indices: u32, instances: u32,
-                    first_index: u32) -> ComResult<(), Status>;
+    /// Select a compiled range by ordinal and capture the current storage versions.
+    fn draw_geometry(&mut self, view: &mut IRenderView, geometry: &IGpuGeometry,
+                     range_index: u32, instances: u32) -> ComResult<(), Status>;
     /// Replace color only inside the effective clip.
     fn clear_color(&mut self, view: &mut IRenderView, rgba: u32) -> ComResult<(), Status>;
     /// Replace finite normalized depth only inside the effective clip.

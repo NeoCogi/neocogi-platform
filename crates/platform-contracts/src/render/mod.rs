@@ -30,6 +30,8 @@ pub mod prelude {
 pub mod abi;
 /// Typed factories and mapped element access above the untyped resource driver.
 pub mod buffer;
+/// Construction of vertex streams and privately indexed geometry.
+pub mod geometry;
 /// Shared IDL bindings and their Rust conveniences.
 pub mod platform;
 /// Owned upload producers shared by callers and GFX without linking renderer implementation.

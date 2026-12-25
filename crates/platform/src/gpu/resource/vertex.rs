@@ -10,7 +10,7 @@ pub(crate) struct VertexBuffer(Rc<Registration>);
 pub(crate) enum BufferEntry<B: NativeResources> {
     /// Shared logical storage, without a strong or weak reference to an upload slot.
     Vertex(VertexBuffer),
-    /// Uniform, index or texture storage owned directly by its registration.
+    /// Uniform or texture storage owned directly by its registration.
     Other(BufferObject<B>),
 }
 
@@ -41,8 +41,7 @@ impl<B: NativeResources> ResourceManager<B> {
     /// Reserve both tables and construct the exclusive owner before installing
     /// either entry. Errors release the complete candidate and its receipts.
     pub(crate) fn register_buffer(&mut self, identity: DriverIdentity, value: BufferObject<B>) -> Result<ComBox<IGpuBufferAbi>, NcStatus> {
-        self.buffers.collect();
-        self.vertices.collect();
+        self.collect_buffers();
         value.domain.ensure_open()?;
         let lifetime = self.buffers.registration();
         let marker = Rc::downgrade(&lifetime);
@@ -61,7 +60,7 @@ impl<B: NativeResources> ResourceManager<B> {
     }
 
     /// Read storage only after resolving an original handle or its exact weak generation.
-    fn storage<'a>(&'a self, entry: &'a BufferEntry<B>) -> Result<&'a BufferObject<B>, NcStatus> {
+    pub(super) fn storage<'a>(&'a self, entry: &'a BufferEntry<B>) -> Result<&'a BufferObject<B>, NcStatus> {
         match entry {
             BufferEntry::Vertex(vertex) => self.vertices.storage(vertex),
             BufferEntry::Other(buffer) => Ok(buffer),

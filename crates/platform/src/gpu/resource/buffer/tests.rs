@@ -157,7 +157,7 @@ fn native_owners_block_rewrite_and_completed_writes_reuse_the_same_allocation() 
 fn busy_upload_keeps_old_contents_readable_and_capturable() {
     let (mut gpu, _domain, resources) = setup();
     let mut buffer = gpu
-        .create_dynamic_buffer(resources.as_com_ref(), GpuBufferDesc::Index { byte_len: 4 })
+        .create_dynamic_buffer(resources.as_com_ref(), GpuBufferDesc::Uniform { byte_len: 4 })
         .into_result()
         .unwrap();
     let capture = gpu.buffer_snapshot(resources.as_com_ref(), buffer.as_com_ref()).unwrap();
@@ -261,7 +261,7 @@ fn typed_pixel_transfers_use_element_offsets_and_validate_before_allocation() {
     let factory = TypedGpuBufferFactory::new(resources.clone());
     assert!(
         factory
-            .create_dynamic::<f32>(gpu.encoder(), TypedGpuBufferDesc::Index { element_count: 2 })
+            .create_dynamic::<u16>(gpu.encoder(), TypedGpuBufferDesc::Vertex { element_count: 2 })
             .is_err()
     );
     assert!(
