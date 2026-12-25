@@ -66,9 +66,16 @@ impl<B: NativeResources, D: Driver<B>> Device<B, D> {
         inputs: VertexInputs<'_>,
         first: [u32; 8],
         ranges: NcCopyFromBufferOffset<'_, GpuDrawRange>,
-        indices: Option<(GpuBufferUsage, IndexData<'_>)>,
+        indices: Option<(GpuBufferUsage, u64, IndexData<'_>)>,
     ) -> Result<ComBox<IGpuGeometryAbi>, NcStatus> {
         self.render.discard_dropped_frame();
+        // Both widths enter the same cleanup path before rejecting an offset.
+        // Retain the original index-offset error precedence over group lookup.
+        let indices = match indices {
+            None => None,
+            Some((usage, 0, data)) => Some((usage, data)),
+            Some(_) => return Err(NC_E_INVALID_ARG),
+        };
         let group = self.resources.resource_group(resources)?;
         if ranges.offset() != 0 {
             return Err(NC_E_INVALID_ARG);
@@ -292,10 +299,8 @@ impl<B: NativeResources, D: Driver<B>> IRenderEncoder for Device<B, D> {
         indices: NcCopyFromBufferOffset<'_, u16>,
     ) -> ComResult<ComBox<IGpuGeometryAbi>, NcStatus> {
         let inputs = [slot0, slot1, slot2, slot3, slot4, slot5, slot6, slot7].map(Option::from);
-        if indices.offset() != 0 {
-            return ComResult::Err(NC_E_INVALID_ARG);
-        }
-        self.make_geometry(resources, inputs, first_elements, ranges, Some((usage, IndexData::U16(indices.as_slice()))))
+        let data = IndexData::U16(indices.as_slice());
+        self.make_geometry(resources, inputs, first_elements, ranges, Some((usage, indices.offset(), data)))
             .into()
     }
     fn create_indexed_geometry_u32(
@@ -315,10 +320,8 @@ impl<B: NativeResources, D: Driver<B>> IRenderEncoder for Device<B, D> {
         indices: NcCopyFromBufferOffset<'_, u32>,
     ) -> ComResult<ComBox<IGpuGeometryAbi>, NcStatus> {
         let inputs = [slot0, slot1, slot2, slot3, slot4, slot5, slot6, slot7].map(Option::from);
-        if indices.offset() != 0 {
-            return ComResult::Err(NC_E_INVALID_ARG);
-        }
-        self.make_geometry(resources, inputs, first_elements, ranges, Some((usage, IndexData::U32(indices.as_slice()))))
+        let data = IndexData::U32(indices.as_slice());
+        self.make_geometry(resources, inputs, first_elements, ranges, Some((usage, indices.offset(), data)))
             .into()
     }
     fn update_indices_u16(&mut self, geometry: ComMut<'_, IGpuGeometryAbi>, indices: NcCopyFromBufferOffset<'_, u16>) -> ComResult<(), NcStatus> {

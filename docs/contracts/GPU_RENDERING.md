@@ -559,8 +559,11 @@ widgets in painter order.
 identify one registration generation. The state machine replaces them on a
 transition and releases them on reset. A dropped frame invalidates all its
 pending work. The next device operation that checks recording state discards
-it. Resource calls perform this check after storage selection and static
-buffer reads, before propagating any failure. Dropping a view alone
+it. Geometry creation and index updates perform this check on entry,
+including when the encoder rejects a nonzero creation offset. Arguments
+rejected by the generated decoder never enter the encoder. Resource
+calls check again after storage selection and static buffer reads,
+before propagating any failure. Dropping a view alone
 frees a live-view slot. The frame still knows whether the view was unfinished,
 committed, cancelled or rejected. An expired view that a caller retains still
 counts against the group's live-view limit.

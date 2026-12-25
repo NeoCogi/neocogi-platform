@@ -301,6 +301,43 @@ fn construction_limits_permissions_and_revocation_apply_to_both_widths() {
     assert_eq!(gpu.update_indices_u16(mesh.as_com_mut(), empty()), ComResult::Err(NC_E_DROPPED));
 }
 
+/// An invalid initial offset is checked inside the encoder. The stale
+/// recording must be released even though storage will never be selected.
+#[test]
+fn invalid_creation_offsets_still_discard_an_abandoned_frame() {
+    use ComOption::None as Empty;
+    let (mut gpu, _owner, r) = setup(true);
+    let account = gpu.domain(r.as_com_ref()).unwrap().account.clone();
+    let rect = Rect { x: 0, y: 0, width: 4, height: 4 };
+    for (wide, range_offset, index_offset) in [(false, 1, 0), (true, 1, 0), (false, 0, 1), (true, 0, 1)] {
+        let mut frame = gpu.begin_frame().into_result().unwrap();
+        let mut view = gpu
+            .begin_view(frame.as_com_mut(), RenderViewRoot { local: rect, target: rect }, r.as_com_ref())
+            .into_result()
+            .unwrap();
+        gpu.clear_color(view.as_com_mut(), 0).into_result().unwrap();
+        drop(frame);
+        assert!(account.pending_bytes() > 0);
+
+        let group = r.as_com_ref();
+        let ranges = NcCopyFromBufferOffset::new(range_offset, TRIANGLE);
+        let usage = GpuBufferUsage::Static;
+        let result = if wide {
+            let indices = NcCopyFromBufferOffset::new(index_offset, &[0, 1, 2]);
+            gpu.create_indexed_geometry_u32(group, Empty, Empty, Empty, Empty, Empty, Empty, Empty, Empty, [0; 8], ranges, usage, indices)
+        } else {
+            let indices = NcCopyFromBufferOffset::new(index_offset, &[0, 1, 2]);
+            gpu.create_indexed_geometry_u16(group, Empty, Empty, Empty, Empty, Empty, Empty, Empty, Empty, [0; 8], ranges, usage, indices)
+        };
+        assert!(matches!(result, ComResult::Err(NC_E_INVALID_ARG)));
+        assert_eq!(
+            account.pending_bytes(),
+            0,
+            "wide={wide}, range offset={range_offset}, index offset={index_offset}"
+        );
+    }
+}
+
 /// Call the raw generated methods to cover checks which a Rust helper normally supplies.
 #[test]
 fn constructor_checks_offsets_roles_authority_and_failed_registration() {
