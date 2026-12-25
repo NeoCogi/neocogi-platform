@@ -105,16 +105,5 @@ pub fn read_initial(source: InitialGpuData<'_>, len: usize) -> Result<Option<Vec
     }
 }
 
-#[com_object(persist = false, interfaces(IRenderDriverIdentity))]
-/// Metadata token containing no native core, driver, factory or window ownership.
-struct DriverIdentityObject;
-impl IRenderDriverIdentity for DriverIdentityObject {}
-
-/// Mints one process-local identity to retain on a newly created native core.
-/// Pointer identity is unique while retained, including across independently loaded providers.
-pub fn new_driver_identity() -> DriverIdentity {
-    ComArc::new(DriverIdentityObject)
-}
-
 /// Retained compatibility metadata, independent of any native device/context lifetime.
 pub type DriverIdentity = ComArc<IRenderDriverIdentityAbi>;

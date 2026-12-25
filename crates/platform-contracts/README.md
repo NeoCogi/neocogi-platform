@@ -12,6 +12,24 @@ Dynamic applications depend on these contracts and load a platform library.
 Static applications use `neocogi-platform`, which exposes the same contract types
 and supplies concrete renderers and their owned shader compilers.
 
+## Device ownership
+
+Window creation returns a shareable input window and one exclusive rendering
+device. Take both with `take_parts()` or take each slot once in either order.
+Graphics-only attachment returns just the device. Rebuild callers and plugins
+together for this breaking contract.
+
+Borrow `IRenderHost` from the owner for setup and `begin_frame`. Lend an
+`IRenderEncoder` and a view to each painter. Call `end_view` before
+`take_block` and `end_frame` before submitting through the device. On errors,
+discard a healthy view with `cancel_view` or abandon a failed frame with
+`abort_frame`. A saved `IRenderExtent` can report sizes during callbacks.
+
+The encoder receives resource, buffer and view handles as arguments. A typed
+buffer retains only the registered buffer and its layout. Supply a fresh
+encoder borrow for creation and each transfer. Keep the group owner alive
+until submission. Closing or dropping it revokes subsequent operations.
+
 Build scripts enable `build-support` and use `build::{Module, sources, build}`
 for consumer-owned projections or `build::layout` for native resource staging.
 All authored schemas live in this archive, are embedded by the helper and

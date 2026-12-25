@@ -17,6 +17,28 @@
 //! }
 //! ```
 
+//! While the encoder is borrowed, the owner cannot submit or start another frame.
+//!
+//! ```compile_fail,E0499
+//! use neocogi_com_sdk::ComBox;
+//! use neocogi_platform_contracts::render::abi::*;
+//! fn overlap(device: &mut ComBox<IRenderDeviceAbi>) {
+//!     let mut encoder = device.query_mut::<IRenderEncoderAbi>().unwrap();
+//!     let _ = device.begin_frame();
+//!     let _ = encoder.as_com_mut();
+//! }
+//! ```
+//!
+//! A borrowed encoder cannot regain host authority.
+//!
+//! ```compile_fail,E0599
+//! use neocogi_com_sdk::ComMut;
+//! use neocogi_platform_contracts::render::abi::*;
+//! fn widen(mut encoder: ComMut<'_, IRenderEncoderAbi>) {
+//!     let _ = encoder.query_mut::<IRenderHostAbi>();
+//! }
+//! ```
+
 #![deny(missing_docs)]
 
 include!(env!("IDL_NEOCOGI_RENDERER"));

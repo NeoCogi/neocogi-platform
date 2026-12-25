@@ -1,0 +1,333 @@
+//! Exercise real generated transfers and inheritance without a display or driver.
+use neocogi_com_sdk::*;
+use neocogi_platform_contracts::render::{abi::*, platform::*};
+use std::rc::Rc;
+
+#[com_object(persist = false, interfaces(IRenderDriverIdentity))]
+/// Local identity for this mock only. The production device issues its own.
+struct TestIdentity;
+impl IRenderDriverIdentity for TestIdentity {}
+
+#[com_object(persist = false, interfaces(IRenderDevice), ownership = exclusive)]
+/// Only identity and size synchronization are needed to exercise the owner.
+struct Device {
+    /// The sentinel for the lifetime of the exclusive device.
+    _alive: Rc<()>,
+    /// Identical for all three borrowed interfaces.
+    identity: ComArc<IRenderDriverIdentityAbi>,
+}
+#[com_object(persist = false, interfaces(IPlatformWindow))]
+/// A separately retained input endpoint with no route back to the device.
+struct Window {
+    /// The sentinel for the lifetime of the input endpoint.
+    _alive: Rc<()>,
+}
+impl IRenderDevice for Device {
+    fn extent(&self) -> ComResult<ComArc<IRenderExtentAbi>, NcStatus> {
+        ComResult::Err(NC_E_INVALID_ARG)
+    }
+    fn synchronize_size(&mut self) -> ComResult<Size, NcStatus> {
+        ComResult::Ok(Size { width: 12, height: 8 })
+    }
+    fn render_window_result(&mut self, _info: RenderInfo, _stream: ComRef<'_, IRenderStreamAbi>) -> ComResult<ComArc<IRenderOutcomeAbi>, NcStatus> {
+        ComResult::Err(NC_E_INVALID_ARG)
+    }
+    fn create_texture_result(&mut self, _size: Size, _pixels: InitialGpuData<'_>) -> ComResult<ComBox<ITextureCreationResultAbi>, NcStatus> {
+        ComResult::Err(NC_E_INVALID_ARG)
+    }
+}
+impl IRenderHost for Device {
+    fn maintain_result(&mut self) -> ComResult<ComArc<IRenderOutcomeAbi>, NcStatus> {
+        ComResult::Err(NC_E_INVALID_ARG)
+    }
+    fn create_surface(&mut self, _desc: RenderSurfaceDesc) -> ComResult<ComArc<IRenderSurfaceAbi>, NcStatus> {
+        ComResult::Err(NC_E_INVALID_ARG)
+    }
+    fn surface_size(&mut self, _surface: ComRef<'_, IRenderSurfaceAbi>) -> ComResult<Size, NcStatus> {
+        ComResult::Err(NC_E_INVALID_ARG)
+    }
+    fn resize(&mut self, _surface: ComRef<'_, IRenderSurfaceAbi>, _size: Size) -> ComResult<(), NcStatus> {
+        ComResult::Err(NC_E_INVALID_ARG)
+    }
+    fn completed_image(&mut self, _surface: ComRef<'_, IRenderSurfaceAbi>) -> ComResult<ComArc<ITextureAbi>, NcStatus> {
+        ComResult::Err(NC_E_INVALID_ARG)
+    }
+    fn render_image_result(
+        &mut self,
+        _surface: ComRef<'_, IRenderSurfaceAbi>,
+        _info: RenderInfo,
+        _stream: ComRef<'_, IRenderStreamAbi>,
+    ) -> ComResult<ComArc<IRenderOutcomeAbi>, NcStatus> {
+        ComResult::Err(NC_E_INVALID_ARG)
+    }
+    fn create_group(
+        &mut self,
+        _limits: RenderGroupLimits,
+        _surface: ComRef<'_, IRenderSurfaceAbi>,
+        _permissions: RenderGroupPermissions,
+    ) -> ComResult<ComBox<IRenderResourceGroupAbi>, NcStatus> {
+        ComResult::Err(NC_E_INVALID_ARG)
+    }
+    fn import_texture_result(
+        &mut self,
+        _resources: ComRef<'_, IRenderResourcesAbi>,
+        _image: ComRef<'_, ITextureAbi>,
+    ) -> ComResult<ComBox<ITextureImportResultAbi>, NcStatus> {
+        ComResult::Err(NC_E_INVALID_ARG)
+    }
+    fn prepare_texture_result(
+        &mut self,
+        _resources: ComRef<'_, IRenderResourcesAbi>,
+        _texture: ComRef<'_, IGpuBufferAbi>,
+    ) -> ComResult<ComArc<IRenderOutcomeAbi>, NcStatus> {
+        ComResult::Err(NC_E_INVALID_ARG)
+    }
+    fn begin_frame(&mut self) -> ComResult<ComBox<IRenderRecordingFrameAbi>, NcStatus> {
+        ComResult::Err(NC_E_INVALID_ARG)
+    }
+}
+impl IRenderEncoder for Device {
+    fn create_static_buffer(
+        &mut self,
+        _resources: ComRef<'_, IRenderResourcesAbi>,
+        _desc: GpuBufferDesc,
+        _data: ComRef<'_, IGpuDataSourceAbi>,
+    ) -> ComResult<ComBox<IGpuBufferAbi>, NcStatus> {
+        ComResult::Err(NC_E_INVALID_ARG)
+    }
+    fn create_dynamic_buffer(&mut self, _resources: ComRef<'_, IRenderResourcesAbi>, _desc: GpuBufferDesc) -> ComResult<ComBox<IGpuBufferAbi>, NcStatus> {
+        ComResult::Err(NC_E_INVALID_ARG)
+    }
+    fn create_streamed_buffer(&mut self, _resources: ComRef<'_, IRenderResourcesAbi>, _desc: GpuBufferDesc) -> ComResult<ComBox<IGpuBufferAbi>, NcStatus> {
+        ComResult::Err(NC_E_INVALID_ARG)
+    }
+    fn create_sampler(&mut self, _resources: ComRef<'_, IRenderResourcesAbi>, _desc: GpuSamplerDesc) -> ComResult<ComBox<IGpuSamplerAbi>, NcStatus> {
+        ComResult::Err(NC_E_INVALID_ARG)
+    }
+    fn create_shader_result(
+        &mut self,
+        _resources: ComRef<'_, IRenderResourcesAbi>,
+        _stage: GpuShaderStage,
+        _code: ComRef<'_, IGpuDataSourceAbi>,
+        _entry: NcCopyFromBufferOffset<'_, u8>,
+    ) -> ComResult<ComBox<IShaderCreationResultAbi>, NcStatus> {
+        ComResult::Err(NC_E_INVALID_ARG)
+    }
+    fn create_pipeline(
+        &mut self,
+        _resources: ComRef<'_, IRenderResourcesAbi>,
+        _desc: ComRef<'_, IGpuPipelineSourceAbi>,
+        _vertex: ComRef<'_, IGpuShaderAbi>,
+        _fragment: ComRef<'_, IGpuShaderAbi>,
+    ) -> ComResult<ComBox<IGpuPipelineAbi>, NcStatus> {
+        ComResult::Err(NC_E_INVALID_ARG)
+    }
+    fn buffer_info(&mut self, _buffer: ComRef<'_, IGpuBufferAbi>) -> ComResult<GpuBufferInfo, NcStatus> {
+        ComResult::Err(NC_E_INVALID_ARG)
+    }
+    fn read(&mut self, _buffer: ComRef<'_, IGpuBufferAbi>, _output: NcOutputWriter<'_, u8>) -> ComResult<(), NcStatus> {
+        ComResult::Err(NC_E_INVALID_ARG)
+    }
+    fn upload(&mut self, _buffer: ComMut<'_, IGpuBufferAbi>, _data: NcCopyFromBufferOffset<'_, u8>) -> ComResult<(), NcStatus> {
+        ComResult::Err(NC_E_INVALID_ARG)
+    }
+    fn begin_view(
+        &mut self,
+        _frame: ComMut<'_, IRenderRecordingFrameAbi>,
+        _root: RenderViewRoot,
+        _resources: ComRef<'_, IRenderResourcesAbi>,
+    ) -> ComResult<ComBox<IRenderViewAbi>, NcStatus> {
+        ComResult::Err(NC_E_INVALID_ARG)
+    }
+    fn view_state(&mut self, _frame: ComMut<'_, IRenderRecordingFrameAbi>) -> ComResult<RenderViewState, NcStatus> {
+        ComResult::Err(NC_E_INVALID_ARG)
+    }
+    fn take_block(&mut self, _frame: ComMut<'_, IRenderRecordingFrameAbi>) -> ComResult<ComBox<IRenderViewBlockAbi>, NcStatus> {
+        ComResult::Err(NC_E_INVALID_ARG)
+    }
+    fn expire_view(&mut self, _frame: ComMut<'_, IRenderRecordingFrameAbi>) -> ComResult<(), NcStatus> {
+        ComResult::Err(NC_E_INVALID_ARG)
+    }
+    fn end_frame(&mut self, _frame: ComMut<'_, IRenderRecordingFrameAbi>) -> ComResult<(), NcStatus> {
+        ComResult::Err(NC_E_INVALID_ARG)
+    }
+    fn abort_frame(&mut self, _frame: ComMut<'_, IRenderRecordingFrameAbi>) -> ComResult<(), NcStatus> {
+        ComResult::Err(NC_E_INVALID_ARG)
+    }
+    fn view_info(&mut self, _view: ComMut<'_, IRenderViewAbi>) -> ComResult<RenderViewInfo, NcStatus> {
+        ComResult::Err(NC_E_INVALID_ARG)
+    }
+    fn push_view(&mut self, _view: ComMut<'_, IRenderViewAbi>, _local: Rect) -> ComResult<RenderViewInfo, NcStatus> {
+        ComResult::Err(NC_E_INVALID_ARG)
+    }
+    fn push_clip(&mut self, _view: ComMut<'_, IRenderViewAbi>, _local: Rect) -> ComResult<(), NcStatus> {
+        ComResult::Err(NC_E_INVALID_ARG)
+    }
+    fn pop(&mut self, _view: ComMut<'_, IRenderViewAbi>) -> ComResult<(), NcStatus> {
+        ComResult::Err(NC_E_INVALID_ARG)
+    }
+    fn reset(&mut self, _view: ComMut<'_, IRenderViewAbi>) -> ComResult<(), NcStatus> {
+        ComResult::Err(NC_E_INVALID_ARG)
+    }
+    fn bind_pipeline(&mut self, _view: ComMut<'_, IRenderViewAbi>, _pipeline: ComRef<'_, IGpuPipelineAbi>) -> ComResult<(), NcStatus> {
+        ComResult::Err(NC_E_INVALID_ARG)
+    }
+    fn bind_vertex_buffer(
+        &mut self,
+        _view: ComMut<'_, IRenderViewAbi>,
+        _slot: u32,
+        _buffer: ComRef<'_, IGpuBufferAbi>,
+        _offset: u64,
+    ) -> ComResult<(), NcStatus> {
+        ComResult::Err(NC_E_INVALID_ARG)
+    }
+    fn bind_index_buffer(
+        &mut self,
+        _view: ComMut<'_, IRenderViewAbi>,
+        _buffer: ComRef<'_, IGpuBufferAbi>,
+        _format: GpuIndexFormat,
+        _offset: u64,
+    ) -> ComResult<(), NcStatus> {
+        ComResult::Err(NC_E_INVALID_ARG)
+    }
+    fn bind_texture(
+        &mut self,
+        _view: ComMut<'_, IRenderViewAbi>,
+        _stage: GpuShaderStage,
+        _slot: u32,
+        _texture: ComRef<'_, IGpuBufferAbi>,
+        _sampler: ComRef<'_, IGpuSamplerAbi>,
+    ) -> ComResult<(), NcStatus> {
+        ComResult::Err(NC_E_INVALID_ARG)
+    }
+    fn bind_uniform_buffer(
+        &mut self,
+        _view: ComMut<'_, IRenderViewAbi>,
+        _stage: GpuShaderStage,
+        _slot: u32,
+        _buffer: ComRef<'_, IGpuBufferAbi>,
+        _offset: u64,
+        _byte_len: u64,
+    ) -> ComResult<(), NcStatus> {
+        ComResult::Err(NC_E_INVALID_ARG)
+    }
+    fn draw(&mut self, _view: ComMut<'_, IRenderViewAbi>, _vertices: u32, _instances: u32, _first_vertex: u32) -> ComResult<(), NcStatus> {
+        ComResult::Err(NC_E_INVALID_ARG)
+    }
+    fn draw_indexed(&mut self, _view: ComMut<'_, IRenderViewAbi>, _indices: u32, _instances: u32, _first_index: u32) -> ComResult<(), NcStatus> {
+        ComResult::Err(NC_E_INVALID_ARG)
+    }
+    fn clear_color(&mut self, _view: ComMut<'_, IRenderViewAbi>, _rgba: u32) -> ComResult<(), NcStatus> {
+        ComResult::Err(NC_E_INVALID_ARG)
+    }
+    fn clear_depth(&mut self, _view: ComMut<'_, IRenderViewAbi>, _depth: f32) -> ComResult<(), NcStatus> {
+        ComResult::Err(NC_E_INVALID_ARG)
+    }
+    fn end_view(&mut self, _view: ComMut<'_, IRenderViewAbi>) -> ComResult<(), NcStatus> {
+        ComResult::Err(NC_E_INVALID_ARG)
+    }
+    fn cancel_view(&mut self, _view: ComMut<'_, IRenderViewAbi>) -> ComResult<(), NcStatus> {
+        ComResult::Err(NC_E_INVALID_ARG)
+    }
+}
+impl IRenderDriverBound for Device {
+    fn driver_identity(&self) -> ComResult<ComArc<IRenderDriverIdentityAbi>, NcStatus> {
+        ComResult::Ok(self.identity.clone())
+    }
+}
+impl IPlatformWindow for Window {
+    fn clipboard(&self) -> ComResult<ComArc<ITextClipboardAbi>, NcStatus> {
+        ComResult::Err(NC_E_INVALID_ARG)
+    }
+    fn size(&self) -> ComResult<Size, NcStatus> {
+        ComResult::Err(NC_E_INVALID_ARG)
+    }
+    fn poll(&self, _destination: ComRef<'_, IInputSinkAbi>) -> ComResult<PollStatus, NcStatus> {
+        ComResult::Err(NC_E_INVALID_ARG)
+    }
+    fn text_input(&self, _area: TextInputArea) -> ComResult<(), NcStatus> {
+        ComResult::Err(NC_E_INVALID_ARG)
+    }
+}
+
+/// Construct both results with independent destruction witnesses.
+fn parts(window: &Rc<()>, device: &Rc<()>) -> WindowParts {
+    WindowParts {
+        window: ComArc::new(Window { _alive: window.clone() }),
+        device: ComBox::new(Device {
+            _alive: device.clone(),
+            identity: ComArc::new(TestIdentity),
+        }),
+    }
+}
+
+#[test]
+fn take_in_either_order_and_reborrow_the_same_owner() {
+    for first in [true, false] {
+        let w = Rc::new(());
+        let d = Rc::new(());
+        let mut report = try_window_creation_result(Ok(parts(&w, &d))).unwrap();
+        let (window, mut device) = if first {
+            let window = report.take_window().into_result().unwrap();
+            assert_eq!(report.take_window().into_result().err(), Some(RENDER_E_STATE));
+            check_outcome(&report, "pending device").unwrap();
+            (window, report.take_device().into_result().unwrap())
+        } else {
+            let device = report.take_device().into_result().unwrap();
+            assert_eq!(report.take_device().into_result().err(), Some(RENDER_E_STATE));
+            check_outcome(&report, "pending window").unwrap();
+            (report.take_window().into_result().unwrap(), device)
+        };
+        assert_eq!(report.status().into_result().err(), Some(RENDER_E_STATE));
+        assert_eq!(report.message().into_result().err(), Some(RENDER_E_STATE));
+        drop(report);
+        assert!(window.query::<IRenderDeviceAbi>().is_err());
+        assert!(window.query::<IRenderEncoderAbi>().is_err());
+        assert!(window.query::<IRenderHostAbi>().is_err());
+        drop(window);
+        assert_eq!(Rc::strong_count(&w), 1);
+        let identity = device.driver_identity().into_result().unwrap();
+        let address = device.as_raw().object;
+        let host = device.query_mut::<IRenderHostAbi>().unwrap();
+        assert_eq!(host.as_raw().object, address);
+        assert_eq!(host.driver_identity().into_result().unwrap().as_raw().object, identity.as_raw().object);
+        let encoder = device.query_mut::<IRenderEncoderAbi>().unwrap();
+        assert_eq!(encoder.as_raw().object, address);
+        assert_eq!(encoder.driver_identity().into_result().unwrap().as_raw().object, identity.as_raw().object);
+        assert_eq!(device.synchronize_size().into_result().unwrap().width, 12);
+        drop(device);
+        assert_eq!(Rc::strong_count(&d), 1);
+    }
+}
+
+#[test]
+fn abandonment_and_failed_extraction_preserve_ownership() {
+    let w = Rc::new(());
+    let d = Rc::new(());
+    let mut report = window_creation_result(Ok(parts(&w, &d)));
+    let window = report.take_window().into_result().unwrap();
+    drop(report);
+    assert_eq!(Rc::strong_count(&d), 1);
+    drop(window);
+    let mut report = window_creation_result(Ok(parts(&w, &d)));
+    let device = report.take_device().into_result().unwrap();
+    drop(report);
+    assert_eq!(Rc::strong_count(&w), 1);
+    let mut only = render_device_result(Ok(device)).unwrap();
+    let device = only.take_device().into_result().unwrap();
+    assert_eq!(only.take_device().into_result().err(), Some(RENDER_E_STATE));
+    drop(render_device_result(Ok(device)).unwrap());
+    assert_eq!(Rc::strong_count(&d), 1);
+    let mut report = window_creation_result(Ok(parts(&w, &d)));
+    drop(report.take_parts().unwrap());
+    assert_eq!((Rc::strong_count(&w), Rc::strong_count(&d)), (1, 1));
+    let mut rejected = window_creation_result(Err(RenderError::new(RENDER_E_BACKEND, "no drawable")));
+    let mut failed = render_device_result(Err(RenderError::new(RENDER_E_BACKEND, "no device"))).unwrap();
+    for _ in 0..2 {
+        assert_eq!(rejected.take_window().into_result().err(), Some(RENDER_E_BACKEND));
+        assert_eq!(rejected.take_device().into_result().err(), Some(RENDER_E_BACKEND));
+        assert_eq!(rejected.take_parts().err().unwrap().message, "no drawable");
+        assert_eq!(failed.take_device().into_result().err(), Some(RENDER_E_BACKEND));
+        assert_eq!(check_outcome(&failed, "open").unwrap_err().message, "no device");
+    }
+}

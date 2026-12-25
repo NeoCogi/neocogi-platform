@@ -10,7 +10,7 @@ struct BackendProfile {
 interface IRenderBackend {
     /// Available without a display, a current context or a device.
     fn profile(&self) -> ComResult<BackendProfile, Status>;
-    /// Retain the compatible drawable and fixed compiler for the new endpoint.
+    /// Retain the compatible drawable and fixed compiler for the new device.
     /// On failure, discard provisional backend resources and leave caller-owned native objects intact.
-    fn open_result(&self, drawable: &ComArc<IDrawable>, compiler: &ComArc<ShaderCompiler>) -> ComResult<ComBox<IRenderEndpointResult>, Status>;
+    fn open_result(&self, drawable: &ComArc<IDrawable>, compiler: &ComArc<ShaderCompiler>) -> ComResult<ComBox<IRenderDeviceResult>, Status>;
 }

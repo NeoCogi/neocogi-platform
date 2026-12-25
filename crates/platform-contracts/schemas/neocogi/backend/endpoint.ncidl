@@ -1,13 +1,5 @@
-/// One presentation attachment with renderer, group, texture and surface factory projections.
-interface IRenderEndpoint: IRenderDriverBound {
-    /// Physical extent resolved by the backend. A zero component suspends presentation.
-    fn drawable_size(&self) -> ComResult<Size, Status>;
-    /// Independent narrow graphics identity with no native construction authority.
-    fn graphics_host(&self) -> ComResult<ComArc<IRenderHost>, Status>;
-}
-
-/// Exclusive result. Dropping an untaken success releases the whole attachment.
-interface IRenderEndpointResult: IRenderOutcome {
-    /// Transfer the completed endpoint once. Failures retain their original diagnostic.
-    fn take_endpoint(&mut self) -> ComResult<ComArc<IRenderEndpoint>, Status>;
+/// Exclusive result. Dropping an untaken success releases the device.
+interface IRenderDeviceResult: IRenderOutcome {
+    /// Transfer the device once. Rejected calls retain their diagnostic.
+    fn take_device(&mut self) -> ComResult<ComBox<IRenderDevice>, Status>;
 }

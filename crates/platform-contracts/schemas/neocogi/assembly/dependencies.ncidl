@@ -1,6 +1,6 @@
 extern neocogi.renderer;
 use neocogi.renderer::{IRenderOutcome, Size};
 extern neocogi.backend;
-use neocogi.backend::{DrawableRequest, IDrawableSource, IRenderBackend, IRenderEndpointResult};
+use neocogi.backend::{DrawableRequest, IDrawableSource, IRenderBackend, IRenderDeviceResult};
 extern neocogi.platform;
 use neocogi.platform::{IInputSink, ITextClipboard, IWindowCreationResult, Platform, PollStatus, TextInputArea};

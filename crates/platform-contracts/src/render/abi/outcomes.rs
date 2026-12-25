@@ -6,8 +6,7 @@
 //! object involved. Creation reports exclusively own unpublished result handles.
 use crate::render::abi::*;
 use crate::render::backend::abi::{
-    IDrawableAbi, IDrawableResult, IDrawableResultAbi, IDrawableResultVtblFor, IRenderEndpointAbi, IRenderEndpointResult, IRenderEndpointResultAbi,
-    IRenderEndpointResultVtblFor,
+    IDrawableAbi, IDrawableResult, IDrawableResultAbi, IDrawableResultVtblFor, IRenderDeviceResult, IRenderDeviceResultAbi, IRenderDeviceResultVtblFor,
 };
 use crate::render::platform::{
     PlatformAbi,
@@ -98,17 +97,18 @@ pub fn outcome_error(report: &IRenderOutcomeWrapper, operation: &str) -> Result<
 }
 
 /// Rust callers receive either an exclusive shader or the owned failure from that exact call.
-impl IRenderResourcesWrapper {
+impl IRenderEncoderWrapper {
     /// Compiles and imports a shader, copying failure detail before the report is released.
     /// Raw COM consumers use `create_shader_result` and own its one-shot report.
     pub fn create_shader(
-        &self,
+        &mut self,
+        resources: neocogi_com_sdk::ComRef<'_, IRenderResourcesAbi>,
         stage: GpuShaderStage,
         code: neocogi_com_sdk::ComRef<'_, IGpuDataSourceAbi>,
         entry: neocogi_com_sdk::NcCopyFromBufferOffset<'_, u8>,
     ) -> Result<ComBox<IGpuShaderAbi>, RenderError> {
         let mut report = self
-            .create_shader_result(stage, code, entry)
+            .create_shader_result(resources, stage, code, entry)
             .into_result()
             .map_err(|status| RenderError::from(status).context("create shader"))?;
         check_outcome(&report, "create shader")?;
@@ -270,37 +270,91 @@ pub fn texture_creation_result(result: Result<ComArc<ITextureAbi>, RenderError>)
     ComBox::new(TextureCreation { outcome: Outcome::new(result) })
 }
 
+/// Independently owned results of a single validated window attachment.
+/// Declaration order releases untaken input registration before the driver.
+pub struct WindowParts {
+    /// Shareable input, clipboard and size observation.
+    pub window: ComArc<IPlatformWindowAbi>,
+    /// The sole owner of recording, resources and execution.
+    pub device: ComBox<IRenderDeviceAbi>,
+}
+
 #[com_object(persist = false, interfaces(IWindowCreationResult), ownership = exclusive)]
-/// Exclusive construction report; an untaken window is released with this report.
+/// Each slot transfers once. Failed creation never contains either owner.
 struct WindowCreation {
-    /// The complete window or plain failure, with no partially constructed native state.
-    outcome: Outcome<ComArc<IPlatformWindowAbi>>,
+    /// Window ownership is released first if both slots remain.
+    window: Option<ComArc<IPlatformWindowAbi>>,
+    /// Device extraction is independent of window extraction.
+    device: Option<ComBox<IRenderDeviceAbi>>,
+    /// Ready while either slot remains. Rejection is permanent.
+    outcome: Outcome<()>,
+}
+impl WindowCreation {
+    /// Split only a fully initialized pair, preserving errors across all takes.
+    fn new(result: Result<WindowParts, RenderError>) -> Self {
+        match result {
+            Ok(parts) => Self {
+                window: Some(parts.window),
+                device: Some(parts.device),
+                outcome: Outcome::Ready(()),
+            },
+            Err(error) => Self {
+                window: None,
+                device: None,
+                outcome: Outcome::new(Err(error)),
+            },
+        }
+    }
+    /// A repeated take leaves a still-pending sibling untouched.
+    fn transferred<T>(&mut self, value: Option<T>) -> ComResult<T, NcStatus> {
+        match value {
+            Some(owner) => {
+                if self.window.is_none() && self.device.is_none() {
+                    self.outcome = Outcome::Consumed;
+                }
+                ComResult::Ok(owner)
+            }
+            None => ComResult::Err(match &self.outcome {
+                Outcome::Rejected(error) => error.status,
+                _ => RENDER_E_STATE,
+            }),
+        }
+    }
 }
 impl IRenderOutcome for WindowCreation {
-    /// Constructor failure detail belongs to this report, not the platform root.
     fn status(&self) -> ComResult<i32, NcStatus> {
         self.outcome.status().into()
     }
-    /// The returned snapshot survives report/platform/window release.
     fn message(&self) -> ComResult<ComArc<INcStringAbi>, NcStatus> {
         self.outcome.message().into()
     }
 }
 impl IWindowCreationResult for WindowCreation {
-    /// A completed window remains shareable after its one transfer out of the report.
     fn take_window(&mut self) -> ComResult<ComArc<IPlatformWindowAbi>, NcStatus> {
-        self.outcome.take().into()
+        let window = self.window.take();
+        self.transferred(window)
+    }
+    fn take_device(&mut self) -> ComResult<ComBox<IRenderDeviceAbi>, NcStatus> {
+        let device = self.device.take();
+        self.transferred(device)
     }
 }
-/// Packages native/browser window construction as an owned per-call result.
-pub fn window_creation_result(result: Result<ComArc<IPlatformWindowAbi>, RenderError>) -> ComBox<IWindowCreationResultAbi> {
-    ComBox::new(WindowCreation { outcome: Outcome::new(result) })
+/// Package a window and its independently transferable device.
+pub fn window_creation_result(result: Result<WindowParts, RenderError>) -> ComBox<IWindowCreationResultAbi> {
+    ComBox::new(WindowCreation::new(result))
 }
-
-/// Fallible attachment publication. If allocation fails, dropping the
-/// pending window revokes its input registration before releasing graphics.
-pub fn try_window_creation_result(result: Result<ComArc<IPlatformWindowAbi>, RenderError>) -> Result<ComBox<IWindowCreationResultAbi>, NcStatus> {
-    ComBox::try_new(WindowCreation { outcome: Outcome::new(result) })
+/// Failed allocation releases both owners in the same order as report abandonment.
+pub fn try_window_creation_result(result: Result<WindowParts, RenderError>) -> Result<ComBox<IWindowCreationResultAbi>, NcStatus> {
+    ComBox::try_new(WindowCreation::new(result))
+}
+impl crate::render::platform::IWindowCreationResultWrapper {
+    /// Take both slots from a fresh report. A failed second take releases the first.
+    pub fn take_parts(&mut self) -> Result<WindowParts, RenderError> {
+        check_outcome(self, "create window")?;
+        let window = self.take_window().into_result().map_err(|s| RenderError::from(s).context("take window"))?;
+        let device = self.take_device().into_result().map_err(|s| RenderError::from(s).context("take device"))?;
+        Ok(WindowParts { window, device })
+    }
 }
 
 #[com_object(persist = false, interfaces(IPlatformBindingResult), ownership = exclusive)]
@@ -331,13 +385,13 @@ pub fn platform_binding_result(result: Result<ComArc<PlatformAbi>, RenderError>)
     ComBox::try_new(Binding { outcome: Outcome::new(result) })
 }
 
-#[com_object(persist = false, interfaces(IRenderEndpointResult), ownership = exclusive)]
-/// A ready attachment owns its complete endpoint until the first successful transfer.
-struct EndpointCreation {
+#[com_object(persist = false, interfaces(IRenderDeviceResult), ownership = exclusive)]
+/// A ready attachment owns its complete device until the first successful transfer.
+struct DeviceCreation {
     /// Rejection retains only bounded diagnostic data.
-    outcome: Outcome<ComArc<IRenderEndpointAbi>>,
+    outcome: Outcome<ComBox<IRenderDeviceAbi>>,
 }
-impl IRenderOutcome for EndpointCreation {
+impl IRenderOutcome for DeviceCreation {
     /// Expose attachment status without transferring ownership.
     fn status(&self) -> ComResult<i32, NcStatus> {
         self.outcome.status().into()
@@ -347,16 +401,16 @@ impl IRenderOutcome for EndpointCreation {
         self.outcome.message().into()
     }
 }
-impl IRenderEndpointResult for EndpointCreation {
+impl IRenderDeviceResult for DeviceCreation {
     /// Rejections remain readable and a second take fails with RENDER_E_STATE.
-    fn take_endpoint(&mut self) -> ComResult<ComArc<IRenderEndpointAbi>, NcStatus> {
+    fn take_device(&mut self) -> ComResult<ComBox<IRenderDeviceAbi>, NcStatus> {
         self.outcome.take().into()
     }
 }
 /// Package a renderer attachment or its original rejection. Allocation
-/// failure is an outer call failure and drops any provisional endpoint.
-pub fn render_endpoint_result(result: Result<ComArc<IRenderEndpointAbi>, RenderError>) -> Result<ComBox<IRenderEndpointResultAbi>, NcStatus> {
-    ComBox::try_new(EndpointCreation { outcome: Outcome::new(result) })
+/// failure is an outer call failure and drops any provisional device.
+pub fn render_device_result(result: Result<ComBox<IRenderDeviceAbi>, RenderError>) -> Result<ComBox<IRenderDeviceResultAbi>, NcStatus> {
+    ComBox::try_new(DeviceCreation { outcome: Outcome::new(result) })
 }
 
 #[com_object(persist = false, interfaces(IDrawableResult), ownership = exclusive)]
@@ -389,21 +443,17 @@ pub fn drawable_result(result: Result<ComArc<IDrawableAbi>, RenderError>) -> Res
 
 impl crate::render::platform::PlatformWrapper {
     /// Constructs one window or returns the failure and text belonging to that construction.
-    pub fn create_window(&self, title: neocogi_com_sdk::NcCopyFromBufferOffset<'_, u8>, size: Size) -> Result<ComArc<IPlatformWindowAbi>, RenderError> {
+    pub fn create_window(&self, title: neocogi_com_sdk::NcCopyFromBufferOffset<'_, u8>, size: Size) -> Result<WindowParts, RenderError> {
         let mut report = self
             .create_window_result(title, size)
             .into_result()
             .map_err(|status| RenderError::from(status).context("create window"))?;
-        check_outcome(&report, "create window")?;
-        report
-            .take_window()
-            .into_result()
-            .map_err(|status| RenderError::from(status).context("take window"))
+        report.take_parts()
     }
 }
-impl ITextureFactoryWrapper {
+impl IRenderDeviceWrapper {
     /// Uploads an ordinary immutable image, retaining any native failure in the returned error.
-    pub fn create_texture(&self, size: Size, pixels: InitialGpuData<'_>) -> Result<ComArc<ITextureAbi>, RenderError> {
+    pub fn create_texture(&mut self, size: Size, pixels: InitialGpuData<'_>) -> Result<ComArc<ITextureAbi>, RenderError> {
         let mut report = self
             .create_texture_result(size, pixels)
             .into_result()
@@ -415,19 +465,33 @@ impl ITextureFactoryWrapper {
             .map_err(|status| RenderError::from(status).context("take native texture"))
     }
 }
-impl IRendererWrapper {
+impl IRenderDeviceWrapper {
     /// Submits one frame and returns that submission's complete owned failure, if any.
-    pub fn render(&self, info: RenderInfo, stream: neocogi_com_sdk::ComRef<'_, IRenderStreamAbi>) -> Result<(), RenderError> {
+    pub fn render_window(&mut self, info: RenderInfo, stream: neocogi_com_sdk::ComRef<'_, IRenderStreamAbi>) -> Result<(), RenderError> {
         let report = self
-            .render_result(info, stream)
+            .render_window_result(info, stream)
             .into_result()
             .map_err(|status| RenderError::from(status).context("render"))?;
         check_outcome(&report, "render")
     }
 }
 impl IRenderHostWrapper {
+    /// Render to an image without presenting. Read the completed image only after success.
+    pub fn render_image(
+        &mut self,
+        surface: neocogi_com_sdk::ComRef<'_, IRenderSurfaceAbi>,
+        info: RenderInfo,
+        stream: neocogi_com_sdk::ComRef<'_, IRenderStreamAbi>,
+    ) -> Result<(), RenderError> {
+        let report = self
+            .render_image_result(surface, info, stream)
+            .into_result()
+            .map_err(|s| RenderError::from(s).context("render image"))?;
+        check_outcome(&report, "render image")
+    }
+
     /// Reclaims retired native resources, returning its own status and explanation.
-    pub fn maintain(&self) -> Result<(), RenderError> {
+    pub fn maintain(&mut self) -> Result<(), RenderError> {
         let report = self
             .maintain_result()
             .into_result()
@@ -436,7 +500,7 @@ impl IRenderHostWrapper {
     }
     /// Imports an authenticated image into this group, or returns this import's failure.
     pub fn import_texture(
-        &self,
+        &mut self,
         resources: neocogi_com_sdk::ComRef<'_, IRenderResourcesAbi>,
         image: neocogi_com_sdk::ComRef<'_, ITextureAbi>,
     ) -> Result<ComBox<IGpuBufferAbi>, RenderError> {
@@ -452,7 +516,7 @@ impl IRenderHostWrapper {
     }
     /// Prepares one imported image before recording, with owned native failure detail.
     pub fn prepare_texture(
-        &self,
+        &mut self,
         resources: neocogi_com_sdk::ComRef<'_, IRenderResourcesAbi>,
         texture: neocogi_com_sdk::ComRef<'_, IGpuBufferAbi>,
     ) -> Result<(), RenderError> {
@@ -468,6 +532,11 @@ impl IRenderHostWrapper {
 mod tests {
     use super::*;
     use std::{cell::Cell, rc::Rc};
+
+    #[com_object(persist = false, interfaces(IRenderDriverIdentity))]
+    /// Local identity for this mock only. The production device issues its own.
+    struct TestIdentity;
+    impl IRenderDriverIdentity for TestIdentity {}
 
     #[com_object(persist = false, interfaces(IGpuShader), ownership = exclusive)]
     /// Minimal real COM shader owner records exactly one destruction after transfer or abandonment.
@@ -493,7 +562,7 @@ mod tests {
     /// Construct the actual exclusive COM capability used by result-transfer regressions.
     fn shader(drops: Rc<Cell<usize>>) -> ComBox<IGpuShaderAbi> {
         ComBox::new(Shader {
-            identity: crate::render::source::new_driver_identity(),
+            identity: ComArc::new(TestIdentity),
             drops,
         })
     }

@@ -1,4 +1,4 @@
 extern neocogi.renderer;
-use neocogi.renderer::{IRenderDriverBound, IRenderHost, IRenderOutcome, ShaderCompiler, Size};
+use neocogi.renderer::{IRenderDevice, IRenderOutcome, ShaderCompiler, Size};
 extern neocogi.shader;
 use neocogi.shader::{ShaderWriterProfile};

@@ -14,10 +14,10 @@ interface IPlatformBindingResult: IRenderOutcome {
 interface IWindowAttachmentFactory {
     /// Read the compiled backend's creation requirements without opening a device.
     fn requirements(&self) -> ComResult<DrawableRequest, Status>;
-    /// Retain the host and register input after opening the endpoint.
+    /// Retain the host and register input after opening the device.
     fn attach_window_result(&self, window: &ComArc<IHostWindow>) -> ComResult<ComBox<IWindowCreationResult>, Status>;
     /// Acquire graphics synchronously without retaining the source or registering input.
-    fn attach_graphics_result(&self, source: &IDrawableSource) -> ComResult<ComBox<IRenderEndpointResult>, Status>;
+    fn attach_graphics_result(&self, source: &IDrawableSource) -> ComResult<ComBox<IRenderDeviceResult>, Status>;
 }
 
 /// Separate narrow capability for coordinate conversion during one synchronous call.
