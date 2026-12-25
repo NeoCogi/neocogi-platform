@@ -3,7 +3,7 @@ use neocogi_viewer_contracts::abi::{Playback, ViewerOptions};
 use camera::{Camera, FrameCamera};
 use environment::Environment;
 use material::{AtlasLayout, Tile};
-use neocogi_com_sdk::{ComResult, ComBox, ComArc, NcCopyFromBufferOffset, NcStatus, com_object};
+use neocogi_com_sdk::{ComResult, ComMut, ComBox, ComArc, NcCopyFromBufferOffset, NcStatus, com_object};
 use neocogi_platform_contracts::render::{abi::*, platform::*};
 use neocogi_platform_contracts::render::source::{Bytes, PipelineDesc};
 use neocogi_platform_contracts::render::buffer::{TypedGpuBuffer, TypedGpuBufferDesc, TypedGpuBufferFactory};
@@ -164,7 +164,11 @@ fn prepare_materials(scene: &Scene) -> scene::Result<Vec<AtlasLayout<'_>>> {
 
 /// Pack and upload one atlas at a time. On failure the partial vector drops
 /// all previously created texture owners before the caller closes the group.
-fn upload_materials(layouts: Vec<AtlasLayout<'_>>, resources: &ComArc<IRenderResourcesAbi>) -> Result<Vec<GpuMaterial>, NcStatus> {
+fn upload_materials(
+    mut encoder: ComMut<'_, IRenderEncoderAbi>,
+    layouts: Vec<AtlasLayout<'_>>,
+    resources: &ComArc<IRenderResourcesAbi>,
+) -> Result<Vec<GpuMaterial>, NcStatus> {
     let mut materials = Vec::new();
     materials.try_reserve_exact(layouts.len()).map_err(|_| neocogi_com_sdk::NC_E_OUT_OF_MEMORY)?;
     let factory = TypedGpuBufferFactory::new(resources.clone());
@@ -176,11 +180,14 @@ fn upload_materials(layouts: Vec<AtlasLayout<'_>>, resources: &ComArc<IRenderRes
         };
         materials.push(GpuMaterial {
             description: atlas.description,
-            texture: texture(resources, size, atlas.pixels)?,
+            texture: texture(encoder.as_com_mut(), resources, size, atlas.pixels)?,
             tiles: atlas.tiles,
-            parameters: factory.create_streamed(TypedGpuBufferDesc::Uniform {
-                element_count: u64::from(material::UNIFORM_BYTES),
-            })?,
+            parameters: factory.create_streamed(
+                encoder.as_com_mut(),
+                TypedGpuBufferDesc::Uniform {
+                    element_count: u64::from(material::UNIFORM_BYTES),
+                },
+            )?,
         });
     }
     Ok(materials)
@@ -215,6 +222,7 @@ fn pack_parameters(gpu: &GpuMaterial, eye: [f32; 3]) -> Vec<u8> {
 impl Graphics {
     /// Uploads all immutable scene data once and validates the shader's exact byte contract.
     fn new(
+        mut encoder: ComMut<'_, IRenderEncoderAbi>,
         scene: &Scene,
         materials: Vec<AtlasLayout<'_>>,
         atlas_size: Size,
@@ -225,8 +233,18 @@ impl Graphics {
             return Err(neocogi_com_sdk::NC_E_INVALID_ARG.into());
         }
         let code = Bytes::source(shaders::mesh().into_bytes());
-        let vs = resources.create_shader(GpuShaderStage::Vertex, code.as_com_ref(), NcCopyFromBufferOffset::new(0, b"vs"))?;
-        let fs = resources.create_shader(GpuShaderStage::Fragment, code.as_com_ref(), NcCopyFromBufferOffset::new(0, b"fs"))?;
+        let vs = encoder.create_shader(
+            resources.as_com_ref(),
+            GpuShaderStage::Vertex,
+            code.as_com_ref(),
+            NcCopyFromBufferOffset::new(0, b"vs"),
+        )?;
+        let fs = encoder.create_shader(
+            resources.as_com_ref(),
+            GpuShaderStage::Fragment,
+            code.as_com_ref(),
+            NcCopyFromBufferOffset::new(0, b"fs"),
+        )?;
         let mut bindings = vec![
             GpuShaderBinding {
                 stage: GpuShaderStage::Vertex,
@@ -254,7 +272,7 @@ impl Graphics {
             slot,
             kind: GpuBindingKind::SampledTexture,
         }));
-        let pipeline = |front_face, cull| -> Result<ComBox<IGpuPipelineAbi>, RenderError> {
+        let mut pipeline = |front_face, cull| -> Result<ComBox<IGpuPipelineAbi>, RenderError> {
             let descriptor = PipelineDesc {
                 state: GpuPipelineInfo {
                     depth_write: true,
@@ -287,8 +305,8 @@ impl Graphics {
                 bindings: bindings.clone(),
             }
             .source()?;
-            Ok(resources
-                .create_pipeline(descriptor.as_com_ref(), vs.as_com_ref(), fs.as_com_ref())
+            Ok(encoder
+                .create_pipeline(resources.as_com_ref(), descriptor.as_com_ref(), vs.as_com_ref(), fs.as_com_ref())
                 .into_result()?)
         };
         let mesh_ccw = pipeline(GpuFrontFace::Ccw, GpuCullMode::Back)?;
@@ -296,7 +314,7 @@ impl Graphics {
         let mesh_two_sided_ccw = pipeline(GpuFrontFace::Ccw, GpuCullMode::None)?;
         let mesh_two_sided_cw = pipeline(GpuFrontFace::Cw, GpuCullMode::None)?;
         let factory = TypedGpuBufferFactory::new(resources.clone());
-        let uniform = |size| factory.create_streamed(TypedGpuBufferDesc::Uniform { element_count: size });
+        let uniform = |encoder: ComMut<'_, IRenderEncoderAbi>, size| factory.create_streamed(encoder, TypedGpuBufferDesc::Uniform { element_count: size });
         let mut meshes = Vec::new();
         for primitive in &scene.primitives {
             let mut vertices = Vec::with_capacity(primitive.vertices.len() * VERTEX_STRIDE as usize);
@@ -305,18 +323,28 @@ impl Graphics {
             meshes.push(Mesh {
                 material: primitive.material,
                 joints: primitive.joints,
-                skin: uniform((MAX_JOINTS * 64) as u64)?,
-                vertices: buffer(resources, GpuBufferRole::Vertex, vertices)?,
-                indices: buffer(resources, GpuBufferRole::Index, indices)?,
+                skin: uniform(encoder.as_com_mut(), (MAX_JOINTS * 64) as u64)?,
+                vertices: buffer(encoder.as_com_mut(), resources, GpuBufferRole::Vertex, vertices)?,
+                indices: buffer(encoder.as_com_mut(), resources, GpuBufferRole::Index, indices)?,
                 count: primitive.indices.len().try_into().map_err(|_| neocogi_com_sdk::NC_E_OUT_OF_RANGE)?,
             });
         }
-        let gpu_materials = upload_materials(materials, resources)?;
-        let environment_texture = texture(resources, atlas_size, pixels)?;
-        let sampler = resources.create_sampler(GpuSamplerDesc::default()).into_result()?;
+        let gpu_materials = upload_materials(encoder.as_com_mut(), materials, resources)?;
+        let environment_texture = texture(encoder.as_com_mut(), resources, atlas_size, pixels)?;
+        let sampler = encoder.create_sampler(resources.as_com_ref(), GpuSamplerDesc::default()).into_result()?;
         let sky_code = Bytes::source(shaders::skybox().into_bytes());
-        let sky_vs = resources.create_shader(GpuShaderStage::Vertex, sky_code.as_com_ref(), NcCopyFromBufferOffset::new(0, b"vs"))?;
-        let sky_fs = resources.create_shader(GpuShaderStage::Fragment, sky_code.as_com_ref(), NcCopyFromBufferOffset::new(0, b"fs"))?;
+        let sky_vs = encoder.create_shader(
+            resources.as_com_ref(),
+            GpuShaderStage::Vertex,
+            sky_code.as_com_ref(),
+            NcCopyFromBufferOffset::new(0, b"vs"),
+        )?;
+        let sky_fs = encoder.create_shader(
+            resources.as_com_ref(),
+            GpuShaderStage::Fragment,
+            sky_code.as_com_ref(),
+            NcCopyFromBufferOffset::new(0, b"fs"),
+        )?;
         let sky_description = PipelineDesc {
             bindings: vec![
                 GpuShaderBinding {
@@ -338,14 +366,14 @@ impl Graphics {
             ..PipelineDesc::default()
         }
         .source()?;
-        let sky_pipeline = resources
-            .create_pipeline(sky_description.as_com_ref(), sky_vs.as_com_ref(), sky_fs.as_com_ref())
+        let sky_pipeline = encoder
+            .create_pipeline(resources.as_com_ref(), sky_description.as_com_ref(), sky_vs.as_com_ref(), sky_fs.as_com_ref())
             .into_result()?;
         Ok(Self {
             pose: scene.sampler()?,
-            camera: uniform(64)?,
-            sky: uniform(64)?,
-            lighting: uniform(u64::from(environment::UNIFORM_BYTES))?,
+            camera: uniform(encoder.as_com_mut(), 64)?,
+            sky: uniform(encoder.as_com_mut(), 64)?,
+            lighting: uniform(encoder.as_com_mut(), u64::from(environment::UNIFORM_BYTES))?,
             mesh_ccw,
             mesh_cw,
             mesh_two_sided_ccw,
@@ -359,24 +387,35 @@ impl Graphics {
     }
 
     /// Copies this frame's camera/material/palette uniforms and records indexed depth-tested draws.
-    fn record(&mut self, camera: &FrameCamera, seconds: f32, lighting: &Lighting, view: &mut ComBox<IRenderViewAbi>) -> Result<(), NcStatus> {
-        self.lighting
-            .upload(0, &Environment::uniforms(&lighting.regions, lighting.exposure, lighting.intensity))?;
+    fn record(
+        &mut self,
+        mut encoder: ComMut<'_, IRenderEncoderAbi>,
+        camera: &FrameCamera,
+        seconds: f32,
+        lighting: &Lighting,
+        mut view: ComMut<'_, IRenderViewAbi>,
+    ) -> Result<(), NcStatus> {
+        self.lighting.upload(
+            encoder.as_com_mut(),
+            0,
+            &Environment::uniforms(&lighting.regions, lighting.exposure, lighting.intensity),
+        )?;
         if lighting.background == Background::Environment {
-            self.record_sky(camera, view)?;
+            self.record_sky(encoder.as_com_mut(), camera, view.as_com_mut())?;
         }
         self.pose.sample(seconds)?;
-        self.bind_environment(view)?;
+        self.bind_environment(encoder.as_com_mut(), view.as_com_mut())?;
         let mut frame = Vec::with_capacity(64);
         matrix_bytes(&mut frame, camera.view_projection());
-        self.camera.upload(0, &frame)?;
-        view.bind_uniform_buffer(GpuShaderStage::Vertex, 0, self.camera.as_gpu_buffer(), 0, 64)
+        self.camera.upload(encoder.as_com_mut(), 0, &frame)?;
+        encoder
+            .bind_uniform_buffer(view.as_com_mut(), GpuShaderStage::Vertex, 0, self.camera.as_gpu_buffer(), 0, 64)
             .into_result()?;
         let eye = camera.eye();
         // Upload all selected materials before recording draws. The renderer captures
         // uniform versions at each draw, so shared slots cannot change mid-recording.
         for material in &mut self.materials {
-            material.parameters.upload(0, &pack_parameters(material, eye))?;
+            material.parameters.upload(encoder.as_com_mut(), 0, &pack_parameters(material, eye))?;
         }
         for (index, mesh) in self.meshes.iter_mut().enumerate() {
             let mut palette = self.pose.palette(index, mesh.joints)?.peekable();
@@ -389,27 +428,39 @@ impl Graphics {
                 (false, true) => &self.mesh_two_sided_ccw,
                 (true, true) => &self.mesh_two_sided_cw,
             };
-            view.bind_pipeline(pipeline.as_com_ref()).into_result()?;
+            encoder.bind_pipeline(view.as_com_mut(), pipeline.as_com_ref()).into_result()?;
             let mut skin = Vec::with_capacity(MAX_JOINTS * 64);
             for _ in 0..MAX_JOINTS {
                 matrix_bytes(&mut skin, palette.next().unwrap_or_else(rs_math3d::Mat4f::identity));
             }
-            mesh.skin.upload(0, &skin)?;
-            view.bind_uniform_buffer(GpuShaderStage::Vertex, 1, mesh.skin.as_gpu_buffer(), 0, skin.len() as u64)
+            mesh.skin.upload(encoder.as_com_mut(), 0, &skin)?;
+            encoder
+                .bind_uniform_buffer(view.as_com_mut(), GpuShaderStage::Vertex, 1, mesh.skin.as_gpu_buffer(), 0, skin.len() as u64)
                 .into_result()?;
-            view.bind_uniform_buffer(
-                GpuShaderStage::Fragment,
-                0,
-                gpu_material.parameters.as_gpu_buffer(),
-                0,
-                u64::from(material::UNIFORM_BYTES),
-            )
-            .into_result()?;
-            view.bind_texture(GpuShaderStage::Fragment, 0, gpu_material.texture.as_com_ref(), self.sampler.as_com_ref())
+            encoder
+                .bind_uniform_buffer(
+                    view.as_com_mut(),
+                    GpuShaderStage::Fragment,
+                    0,
+                    gpu_material.parameters.as_gpu_buffer(),
+                    0,
+                    u64::from(material::UNIFORM_BYTES),
+                )
                 .into_result()?;
-            view.bind_vertex_buffer(0, mesh.vertices.as_com_ref(), 0).into_result()?;
-            view.bind_index_buffer(mesh.indices.as_com_ref(), GpuIndexFormat::U32, 0).into_result()?;
-            view.draw_indexed(mesh.count, 1, 0).into_result()?;
+            encoder
+                .bind_texture(
+                    view.as_com_mut(),
+                    GpuShaderStage::Fragment,
+                    0,
+                    gpu_material.texture.as_com_ref(),
+                    self.sampler.as_com_ref(),
+                )
+                .into_result()?;
+            encoder.bind_vertex_buffer(view.as_com_mut(), 0, mesh.vertices.as_com_ref(), 0).into_result()?;
+            encoder
+                .bind_index_buffer(view.as_com_mut(), mesh.indices.as_com_ref(), GpuIndexFormat::U32, 0)
+                .into_result()?;
+            encoder.draw_indexed(view.as_com_mut(), mesh.count, 1, 0).into_result()?;
         }
         Ok(())
     }
@@ -430,43 +481,68 @@ fn mirrored_basis(world: &rs_math3d::Mat4f) -> bool {
 
 impl Graphics {
     /// Binds the same environment and uniform settings for mesh and background rendering.
-    fn bind_environment(&self, view: &mut ComBox<IRenderViewAbi>) -> Result<(), NcStatus> {
-        view.bind_uniform_buffer(
-            GpuShaderStage::Fragment,
-            1,
-            self.lighting.as_gpu_buffer(),
-            0,
-            u64::from(environment::UNIFORM_BYTES),
-        )
-        .into_result()?;
-        view.bind_texture(GpuShaderStage::Fragment, 1, self.environment.as_com_ref(), self.sampler.as_com_ref())
+    fn bind_environment(&self, mut encoder: ComMut<'_, IRenderEncoderAbi>, mut view: ComMut<'_, IRenderViewAbi>) -> Result<(), NcStatus> {
+        encoder
+            .bind_uniform_buffer(
+                view.as_com_mut(),
+                GpuShaderStage::Fragment,
+                1,
+                self.lighting.as_gpu_buffer(),
+                0,
+                u64::from(environment::UNIFORM_BYTES),
+            )
+            .into_result()?;
+        encoder
+            .bind_texture(
+                view.as_com_mut(),
+                GpuShaderStage::Fragment,
+                1,
+                self.environment.as_com_ref(),
+                self.sampler.as_com_ref(),
+            )
             .into_result()
     }
 
     /// Draws a depth-preserving full-screen environment at infinity, before mesh geometry.
-    fn record_sky(&mut self, camera: &FrameCamera, view: &mut ComBox<IRenderViewAbi>) -> Result<(), NcStatus> {
+    fn record_sky(&mut self, mut encoder: ComMut<'_, IRenderEncoderAbi>, camera: &FrameCamera, mut view: ComMut<'_, IRenderViewAbi>) -> Result<(), NcStatus> {
         let mut rays = Vec::with_capacity(64);
         matrix_bytes(&mut rays, camera.sky_basis());
-        self.sky.upload(0, &rays)?;
-        view.bind_pipeline(self.sky_pipeline.as_com_ref()).into_result()?;
-        self.bind_environment(view)?;
-        view.bind_uniform_buffer(GpuShaderStage::Vertex, 0, self.sky.as_gpu_buffer(), 0, 64)
+        self.sky.upload(encoder.as_com_mut(), 0, &rays)?;
+        encoder.bind_pipeline(view.as_com_mut(), self.sky_pipeline.as_com_ref()).into_result()?;
+        self.bind_environment(encoder.as_com_mut(), view.as_com_mut())?;
+        encoder
+            .bind_uniform_buffer(view.as_com_mut(), GpuShaderStage::Vertex, 0, self.sky.as_gpu_buffer(), 0, 64)
             .into_result()?;
-        view.draw(3, 1, 0).into_result()
+        encoder.draw(view.as_com_mut(), 3, 1, 0).into_result()
     }
 }
 
 /// Publishes complete initialized buffer bytes; the caller retains the returned exclusive owner.
-fn buffer(resources: &ComArc<IRenderResourcesAbi>, role: GpuBufferRole, bytes: Vec<u8>) -> Result<ComBox<IGpuBufferAbi>, NcStatus> {
-    resources
-        .create_static_buffer(GpuBufferDesc::linear(role, bytes.len() as u64)?, Bytes::source(bytes).as_com_ref())
+fn buffer(
+    mut encoder: ComMut<'_, IRenderEncoderAbi>,
+    resources: &ComArc<IRenderResourcesAbi>,
+    role: GpuBufferRole,
+    bytes: Vec<u8>,
+) -> Result<ComBox<IGpuBufferAbi>, NcStatus> {
+    encoder
+        .create_static_buffer(
+            resources.as_com_ref(),
+            GpuBufferDesc::linear(role, bytes.len() as u64)?,
+            Bytes::source(bytes).as_com_ref(),
+        )
         .into_result()
 }
 
 /// Uploads one tightly packed UNORM image. Color conversion belongs to the example shader.
-fn texture(resources: &ComArc<IRenderResourcesAbi>, size: Size, pixels: Vec<u8>) -> Result<ComBox<IGpuBufferAbi>, NcStatus> {
-    resources
+fn texture(
+    mut encoder: ComMut<'_, IRenderEncoderAbi>,
+    resources: &ComArc<IRenderResourcesAbi>,
+    size: Size,
+    pixels: Vec<u8>,
+) -> Result<ComBox<IGpuBufferAbi>, NcStatus> {
+    encoder
         .create_static_buffer(
+            resources.as_com_ref(),
             GpuBufferDesc::Texture {
                 size,
                 format: GpuTextureFormat::Rgba8Unorm,
@@ -481,65 +557,68 @@ fn texture(resources: &ComArc<IRenderResourcesAbi>, size: Size, pixels: Vec<u8>)
 struct Target {
     /// Native window/event lifetime and current drawable extent.
     window: ComArc<IPlatformWindowAbi>,
-    /// Synchronous renderer for this exact window and device.
-    renderer: ComArc<IRendererAbi>,
-    /// Trusted maintenance and recording capability for this device.
-    host: ComArc<IRenderHostAbi>,
-    /// Restricted resource factory used by this example's geometry.
+    /// Exclusive owner for drawable synchronization, recording and submission.
+    device: ComBox<IRenderDeviceAbi>,
+    /// Identifies the resource group to the encoder.
     resources: ComArc<IRenderResourcesAbi>,
-    /// Retains domain admission for the entire loop; factory observers cannot own its authority.
+    /// Keeps the group open while the application records and submits frames.
     _domain: ComBox<IRenderResourceGroupAbi>,
 }
 impl Target {
     /// Selects a view of this window's existing framebuffer before creating the scene's resource group.
     /// Default permissions allow depth-tested 3D drawing and buffer updates for animation. The temporary
-    /// surface capability can drop after construction: the group retains its immutable target metadata.
-    fn new(window: ComArc<IPlatformWindowAbi>) -> Result<Self, NcStatus> {
-        let groups: ComArc<IRenderResourceGroupFactoryAbi> = window.query()?;
-        let surface = window
-            .query::<IRenderSurfaceFactoryAbi>()?
-            .create_surface(RenderSurfaceDesc::Framebuffer)
-            .into_result()?;
-        let domain = groups
+    /// surface can drop after construction because the group retains its target metadata.
+    fn new(WindowParts { window, mut device }: WindowParts) -> Result<Self, NcStatus> {
+        let surface = device.create_surface(RenderSurfaceDesc::Framebuffer).into_result()?;
+        let domain = device
             .create_group(RenderGroupLimits::default(), surface.as_com_ref(), RenderGroupPermissions::default())
             .into_result()?;
         Ok(Self {
-            renderer: window.query()?,
-            host: window.graphics_host().into_result()?,
+            device,
             resources: domain.resources().into_result()?,
             _domain: domain,
             window,
         })
     }
 
-    /// Validates one camera snapshot before the host, recorder or GPU receives any work.
-    fn render(&self, graphics: &mut Graphics, camera: &Camera, seconds: f32, lighting: &Lighting, invocation: u64) -> Result<(), RenderError> {
+    /// Validate the camera before maintenance, recording or upload.
+    fn render(&mut self, graphics: &mut Graphics, camera: &Camera, seconds: f32, lighting: &Lighting, invocation: u64) -> Result<(), RenderError> {
         let camera = camera.frame()?;
-        self.submit(camera.drawable_size(), invocation, |view| graphics.record(&camera, seconds, lighting, view))
+        self.submit(camera.drawable_size(), invocation, |encoder, view| {
+            graphics.record(encoder, &camera, seconds, lighting, view)
+        })
     }
 
     /// Owns the complete recording/sealing boundary for either a scene or a sky-only probe.
-    fn submit(&self, size: Size, invocation: u64, record: impl FnOnce(&mut ComBox<IRenderViewAbi>) -> Result<(), NcStatus>) -> Result<(), RenderError> {
-        self.host.maintain()?;
-        let broker = self.host.recording_broker().into_result()?;
-        let mut frame = broker.begin_frame().into_result()?;
+    fn submit(
+        &mut self,
+        size: Size,
+        invocation: u64,
+        record: impl FnOnce(ComMut<'_, IRenderEncoderAbi>, ComMut<'_, IRenderViewAbi>) -> Result<(), NcStatus>,
+    ) -> Result<(), RenderError> {
+        self.device.maintain()?;
+        let mut frame = self.device.begin_frame().into_result()?;
+        let mut encoder = self.device.query_mut::<IRenderEncoderAbi>()?;
         let bounds = Rect {
             x: 0,
             y: 0,
             width: size.width,
             height: size.height,
         };
-        let mut session = frame
-            .begin_view(RenderViewRoot { local: bounds, target: bounds }, self.resources.as_com_ref())
+        let mut view = encoder
+            .begin_view(
+                frame.as_com_mut(),
+                RenderViewRoot { local: bounds, target: bounds },
+                self.resources.as_com_ref(),
+            )
             .into_result()?;
-        let mut view = session.view().into_result()?;
-        record(&mut view)?;
-        view.finish().into_result()?;
+        record(encoder.as_com_mut(), view.as_com_mut())?;
+        encoder.end_view(view.as_com_mut()).into_result()?;
         let stream: ComArc<IRenderStreamAbi> = ComArc::try_new(Stream {
-            block: session.take_block().into_result()?,
+            block: encoder.take_block(frame.as_com_mut()).into_result()?,
         })?;
-        frame.finish().into_result()?;
-        self.renderer.render(
+        encoder.end_frame(frame.as_com_mut()).into_result()?;
+        self.device.render_window(
             RenderInfo {
                 size,
                 clear: 0xff202631,
@@ -570,10 +649,10 @@ fn present(
 
     // Keep the scene alive through layout consumption. Only the independent pose,
     // GPU owners, material factors and bounds are needed for the render loop.
-    let (target, mut graphics) = (|| -> Result<_, RenderError> {
+    let (mut target, mut graphics) = (|| -> Result<_, RenderError> {
         let window = platform.create_window(NcCopyFromBufferOffset::new(0, title.as_bytes()), SIZE)?;
-        let target = Target::new(window)?;
-        let graphics = Graphics::new(&scene, materials, atlas_size, pixels, &target.resources)?;
+        let mut target = Target::new(window)?;
+        let graphics = Graphics::new(target.device.query_mut()?, &scene, materials, atlas_size, pixels, &target.resources)?;
         Ok((target, graphics))
     })()
     .map_err(|error| error.to_string())?;
@@ -581,8 +660,8 @@ fn present(
     drop(scene);
 
     let result = (|| -> Result<u64, RenderError> {
-        let window = &target.window;
-        let mut camera = Camera::new(center, radius, window.size().into_result()?);
+        let window = target.window.clone();
+        let mut camera = Camera::new(center, radius, target.device.synchronize_size().into_result()?);
         let slot = Rc::new(Cell::new(None));
         let sink: ComArc<IInputSinkAbi> = ComArc::try_new(InputSink { event: slot.clone() })?;
         let mut previous = Instant::now();
@@ -595,7 +674,7 @@ fn present(
                 seconds += tick.duration_since(previous).as_secs_f32();
             }
             previous = tick;
-            camera.resize(window.size().into_result()?);
+            camera.resize(target.device.synchronize_size().into_result()?);
             loop {
                 let (status, event) = finish_poll(&slot, window.poll(sink.as_com_ref()))?;
                 if let Some(event) = event {
@@ -613,7 +692,7 @@ fn present(
                             }
                             KeyCode::Character(scalar) if scalar == u32::from('r') || scalar == u32::from('R') => {
                                 // Polling may have changed the drawable since the start of the frame.
-                                camera.resize(window.size().into_result()?);
+                                camera.resize(target.device.synchronize_size().into_result()?);
                                 camera.reset();
                             }
                             _ => {}
@@ -628,7 +707,7 @@ fn present(
                     break;
                 }
             }
-            let size = window.size().into_result()?;
+            let size = target.device.synchronize_size().into_result()?;
             camera.resize(size);
             if size.width > 0 && size.height > 0 {
                 match target.render(

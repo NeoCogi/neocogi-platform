@@ -7,8 +7,8 @@ use std::path::Path;
 #[com_object(persist = false, interfaces(Platform))]
 /// A fixed real window issued through the normal one-shot creation report.
 struct FixturePlatform {
-    /// The test retains its own reference for observations after session teardown.
-    window: ComArc<IPlatformWindowAbi>,
+    /// The shared Platform method must transfer this pair only once.
+    window: Cell<Option<WindowParts>>,
 }
 impl Platform for FixturePlatform {
     /// The viewer must not require audio services.
@@ -21,14 +21,14 @@ impl Platform for FixturePlatform {
     }
     /// The host chooses the actual drawable size independently of the request.
     fn create_window_result(&self, _: NcCopyFromBufferOffset<'_, u8>, _: Size) -> ComResult<ComBox<IWindowCreationResultAbi>, NcStatus> {
-        ComResult::Ok(window_creation_result(Ok(self.window.clone())))
+        ComResult::Ok(window_creation_result(self.window.take().ok_or_else(|| RENDER_E_STATE.into())))
     }
 }
 
 /// Run the deployed viewer and keep its diagnostic after releasing the session.
-fn run(window: ComArc<IPlatformWindowAbi>, source: Source, asset: &Path) -> Result<u64, (NcStatus, String)> {
+fn run(window: WindowParts, source: Source, asset: &Path) -> Result<u64, (NcStatus, String)> {
     let mut host = assembly::staged();
-    let platform: ComArc<PlatformAbi> = ComArc::new(FixturePlatform { window });
+    let platform: ComArc<PlatformAbi> = ComArc::new(FixturePlatform { window: Cell::new(Some(window)) });
     let scene = launch::load_scene(&host.files(Files::Load(source)).unwrap(), asset).unwrap();
     let mut session = host.viewer().unwrap().prepare(scene.as_com_ref()).into_result().unwrap();
     let hdr = Path::new(env!("CARGO_MANIFEST_DIR")).join("gltf/assets/Cannon_Exterior.hdr");
@@ -52,10 +52,10 @@ fn run(window: ComArc<IPlatformWindowAbi>, source: Source, asset: &Path) -> Resu
     })
 }
 
-#[com_object(persist = false, interfaces(IPlatformWindow, IRenderer, IRenderResourceGroupFactory, IRenderSurfaceFactory))]
+#[com_object(persist = false, interfaces(IPlatformWindow))]
 /// Replace input only. Every rendering operation belongs to the same real device.
 struct InputWindow {
-    /// Retains all forwarded graphics capabilities.
+    /// Keeps the original input, clipboard and size services alive.
     real: ComArc<IPlatformWindowAbi>,
     /// Whether to consume the first rejection locally and continue polling.
     recover: bool,
@@ -63,10 +63,6 @@ struct InputWindow {
     polls: Rc<Cell<u32>>,
 }
 impl IPlatformWindow for InputWindow {
-    /// Forward the trusted recording capability.
-    fn graphics_host(&self) -> ComResult<ComArc<IRenderHostAbi>, NcStatus> {
-        self.real.graphics_host()
-    }
     /// Keep the original clipboard service.
     fn clipboard(&self) -> ComResult<ComArc<ITextClipboardAbi>, NcStatus> {
         self.real.clipboard()
@@ -98,40 +94,6 @@ impl IPlatformWindow for InputWindow {
         }
     }
 }
-impl IRenderDriverBound for InputWindow {
-    /// Keep provider compatibility checks intact.
-    fn driver_identity(&self) -> ComResult<ComArc<IRenderDriverIdentityAbi>, NcStatus> {
-        ComResult::from_fn(|| self.real.query::<IRendererAbi>()?.driver_identity().into_result())
-    }
-}
-impl IRenderer for InputWindow {
-    /// Real submission proves a rejected Escape was never acted on.
-    fn render_result(&self, info: RenderInfo, stream: ComRef<'_, IRenderStreamAbi>) -> ComResult<ComArc<IRenderOutcomeAbi>, NcStatus> {
-        ComResult::from_fn(|| self.real.query::<IRendererAbi>()?.render_result(info, stream).into_result())
-    }
-}
-impl IRenderSurfaceFactory for InputWindow {
-    /// Obtain the real framebuffer surface.
-    fn create_surface(&self, desc: RenderSurfaceDesc) -> ComResult<ComArc<IRenderSurfaceAbi>, NcStatus> {
-        ComResult::from_fn(|| self.real.query::<IRenderSurfaceFactoryAbi>()?.create_surface(desc).into_result())
-    }
-}
-impl IRenderResourceGroupFactory for InputWindow {
-    /// Pass all limits and permissions through to the provider.
-    fn create_group(
-        &self,
-        limits: RenderGroupLimits,
-        surface: ComRef<'_, IRenderSurfaceAbi>,
-        permissions: RenderGroupPermissions,
-    ) -> ComResult<ComBox<IRenderResourceGroupAbi>, NcStatus> {
-        ComResult::from_fn(|| {
-            self.real
-                .query::<IRenderResourceGroupFactoryAbi>()?
-                .create_group(limits, surface, permissions)
-                .into_result()
-        })
-    }
-}
 
 /// Both propagation and recovery cross the deployed viewer's generated COM boundary.
 #[test]
@@ -144,12 +106,12 @@ fn session_rejects_independent_invalid_escape() {
     let dir = tempfile::tempdir().unwrap();
     let asset = triangle_asset::write_triangle(dir.path(), None, None, |_, _, _| {});
     for recover in [false, true] {
-        let real = platform
+        let WindowParts { window: real, device } = platform
             .create_window(NcCopyFromBufferOffset::new(0, b"input"), Size { width: 64, height: 64 })
             .unwrap();
         let polls = Rc::new(Cell::new(0));
         let window = ComArc::new(InputWindow { real, recover, polls: polls.clone() });
-        let result = run(window, Source::Gltf, &asset);
+        let result = run(WindowParts { window, device }, Source::Gltf, &asset);
         if recover {
             assert_eq!(result, Ok(1));
             // A suspended or retried frame may poll Idle again.
@@ -163,6 +125,20 @@ fn session_rejects_independent_invalid_escape() {
     }
 }
 
+#[cfg(all(feature = "test-support", feature = "glow"))]
+/// Collect the pixels at the application boundary before the device is released.
+struct Capture {
+    /// Verifies the borrowed owner is the original native device.
+    probe: neocogi_platform_examples::sdk::platform::testing::NativeProbe,
+    /// The test consumes the pixels after the viewer returns.
+    pixels: Rc<Cell<Vec<u8>>>,
+}
+#[cfg(all(feature = "test-support", feature = "glow"))]
+impl observer::Observe for Capture {
+    fn submitted(&mut self, device: &mut ComBox<IRenderDeviceAbi>) {
+        self.pixels.set(self.probe.pixels(device).unwrap());
+    }
+}
 /// Render both deployed scene providers at the same fitted size with real lighting.
 #[cfg(feature = "test-support")]
 #[test]
@@ -186,10 +162,22 @@ fn lit_view_is_independent_of_scene_units() {
         assert!(converted.status.success(), "{}", String::from_utf8_lossy(&converted.stderr));
         for (provider, path) in [(Source::Gltf, asset.clone()), (Source::Ncb, asset.with_extension("ncb"))] {
             let native = neocogi_platform_examples::sdk::platform::testing::window("lit scale", Size { width: 64, height: 64 }).unwrap();
-            assert_eq!(run(native.window.clone(), provider, &path), Ok(1));
+
+            let device = native.device;
+            #[cfg(feature = "glow")]
+            let captured = Rc::new(Cell::new(Vec::new()));
+            #[cfg(feature = "glow")]
+            let device = observer::observe(
+                device,
+                Capture {
+                    probe: native.probe,
+                    pixels: captured.clone(),
+                },
+            );
+            assert_eq!(run(WindowParts { window: native.window.clone(), device }, provider, &path), Ok(1));
             #[cfg(feature = "glow")]
             {
-                let pixels = native.probe.pixels().unwrap();
+                let pixels = captured.take();
                 let width = native.window.size().into_result().unwrap().width as usize;
                 let baseline = reference.get_or_insert_with(|| pixels.clone());
                 compare_lighting(baseline, &pixels, width, scale);

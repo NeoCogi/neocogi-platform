@@ -51,13 +51,25 @@ fn unused_materials_do_not_change_visible_resources_or_pixels() {
 
     let (lighting, atlas_size, atlas_pixels) = camera_lighting(Background::Hidden);
     let native = neocogi_platform_examples::sdk::platform::testing::window("viewer atlas inventory", Size { width: 64, height: 64 }).unwrap();
-    let target = Target::new(native.window).unwrap();
+    let mut target = Target::new(WindowParts {
+        window: native.window,
+        device: native.device,
+    })
+    .unwrap();
     let size = target.window.size().into_result().unwrap();
-    let draw = |source: ComArc<ISceneAbi>, invocation| {
+    let mut draw = |source: ComArc<ISceneAbi>, invocation| {
         let scene = Scene::snapshot(source.as_com_ref()).unwrap();
         drop(source);
         let (center, radius) = scene.bounds();
-        let mut graphics = Graphics::new(&scene, prepare_materials(&scene).unwrap(), atlas_size, atlas_pixels.clone(), &target.resources).unwrap();
+        let mut graphics = Graphics::new(
+            target.device.query_mut().unwrap(),
+            &scene,
+            prepare_materials(&scene).unwrap(),
+            atlas_size,
+            atlas_pixels.clone(),
+            &target.resources,
+        )
+        .unwrap();
         assert_eq!(scene.materials.len(), 1);
         assert_eq!(scene.primitives[0].material, 0);
         assert_eq!(graphics.materials.len(), 1);
@@ -65,7 +77,7 @@ fn unused_materials_do_not_change_visible_resources_or_pixels() {
         target
             .render(&mut graphics, &Camera::new(center, radius, size), 0., &lighting, invocation)
             .unwrap();
-        let pixels = native.probe.pixels().unwrap();
+        let pixels = native.probe.pixels(&mut target.device).unwrap();
         let offset = ((size.height / 2 * size.width + size.width / 2) * 4) as usize;
         assert_ne!(&pixels[offset..offset + 4], &pixels[..4], "the triangle must be visible");
         pixels
@@ -306,7 +318,11 @@ fn shared_material_records_once_per_frame_with_real_buffers() {
     let sources = compare_conversion(&shared_scene(dir.path()));
     let (lighting, atlas_size, atlas_pixels) = camera_lighting(Background::Hidden);
     let native = neocogi_platform_examples::sdk::platform::testing::window("material capture", Size { width: 96, height: 64 }).unwrap();
-    let target = Target::new(native.window).unwrap();
+    let mut target = Target::new(WindowParts {
+        window: native.window,
+        device: native.device,
+    })
+    .unwrap();
     let size = target.window.size().into_result().unwrap();
     let mut reference: Option<[Vec<u8>; 2]> = None;
     for source in sources {
@@ -318,7 +334,15 @@ fn shared_material_records_once_per_frame_with_real_buffers() {
         }
         let (center, radius) = scene.bounds();
         let mut camera = Camera::new(center, radius, size);
-        let mut graphics = Graphics::new(&scene, prepare_materials(&scene).unwrap(), atlas_size, atlas_pixels.clone(), &target.resources).unwrap();
+        let mut graphics = Graphics::new(
+            target.device.query_mut().unwrap(),
+            &scene,
+            prepare_materials(&scene).unwrap(),
+            atlas_size,
+            atlas_pixels.clone(),
+            &target.resources,
+        )
+        .unwrap();
         assert_eq!((graphics.materials.len(), graphics.meshes.len()), (3, 4));
         let pixels = std::array::from_fn(|frame| {
             if frame == 1 {
@@ -327,7 +351,7 @@ fn shared_material_records_once_per_frame_with_real_buffers() {
             let (result, uploads) = trace_uniform_uploads(|| target.render(&mut graphics, &camera, frame as f32, &lighting, frame as u64 + 1));
             result.unwrap();
             assert_eq!(uploads, SHARED_FRAME);
-            native.probe.pixels().unwrap()
+            native.probe.pixels(&mut target.device).unwrap()
         });
         assert_ne!(pixels[0], pixels[1], "camera movement must change covered pixels");
         for channel in 0..3 {
@@ -358,16 +382,47 @@ fn failed_material_upload_stops_before_any_palette_capture() {
     let scene = Scene::load(&shared_scene(dir.path())).unwrap();
     let (lighting, atlas_size, atlas_pixels) = camera_lighting(Background::Hidden);
     let native = neocogi_platform_examples::sdk::platform::testing::window("material upload failure", Size { width: 64, height: 64 }).unwrap();
-    let target = Target::new(native.window).unwrap();
-    let size = target.window.size().into_result().unwrap();
-    let mut graphics = Graphics::new(&scene, prepare_materials(&scene).unwrap(), atlas_size, atlas_pixels, &target.resources).unwrap();
-    let calls = Rc::new(RefCell::new(Vec::new()));
-    let failed = &mut graphics.materials[1].parameters;
-    *failed = TypedGpuBuffer::wrap(ComBox::new(UploadEntryProbe {
-        info: failed.info(),
-        entries: calls.clone(),
-    }))
+    let mut target = Target::new(WindowParts {
+        window: native.window,
+        device: native.device,
+    })
     .unwrap();
+    let size = target.window.size().into_result().unwrap();
+    let mut graphics = Graphics::new(
+        target.device.query_mut().unwrap(),
+        &scene,
+        prepare_materials(&scene).unwrap(),
+        atlas_size,
+        atlas_pixels,
+        &target.resources,
+    )
+    .unwrap();
+    let calls = Rc::new(RefCell::new(Vec::new()));
+
+    /// Refuse only the second material's actual buffer, leaving all earlier
+    /// transfers and their recording effects intact.
+    struct FailedUpload {
+        /// Valid while the scene owns its parameter buffer.
+        address: usize,
+        /// Observations consumed after the expected error.
+        calls: Rc<RefCell<Vec<&'static str>>>,
+    }
+    impl observer::Observe for FailedUpload {
+        fn upload(&mut self, address: usize) -> Result<(), NcStatus> {
+            if address == self.address {
+                self.calls.borrow_mut().push("uniform upload");
+                return Err(NC_E_INVALID_ARG);
+            }
+            Ok(())
+        }
+    }
+    target.device = observer::observe(
+        target.device,
+        FailedUpload {
+            address: graphics.materials[1].parameters.as_gpu_buffer().as_raw().object as usize,
+            calls: calls.clone(),
+        },
+    );
     let (center, radius) = scene.bounds();
     let (result, uploads) = trace_uniform_uploads(|| target.render(&mut graphics, &Camera::new(center, radius, size), 0., &lighting, 1));
     let failure = result.unwrap_err();
@@ -420,16 +475,9 @@ fn late_atlas_upload_failure_refunds_every_completed_owner() {
     let dir = tempfile::tempdir().unwrap();
     let scene = Scene::load(&shared_scene(dir.path())).unwrap();
     let native = neocogi_platform_examples::sdk::platform::testing::window("bounded atlas upload", Size { width: 64, height: 64 }).unwrap();
-    let device = native.probe.logical().unwrap();
-    let groups = native.window.query::<IRenderResourceGroupFactoryAbi>().unwrap();
-    let surface = native
-        .window
-        .query::<IRenderSurfaceFactoryAbi>()
-        .unwrap()
-        .create_surface(RenderSurfaceDesc::Framebuffer)
-        .into_result()
-        .unwrap();
-    let domain = groups
+    let mut device = native.device;
+    let surface = device.create_surface(RenderSurfaceDesc::Framebuffer).into_result().unwrap();
+    let domain = device
         .create_group(
             RenderGroupLimits { resources: 2, ..Default::default() },
             surface.as_com_ref(),
@@ -438,14 +486,17 @@ fn late_atlas_upload_failure_refunds_every_completed_owner() {
         .into_result()
         .unwrap();
     let resources = domain.resources().into_result().unwrap();
-    assert_eq!(upload_materials(prepare_materials(&scene).unwrap(), &resources).err(), Some(NC_E_OUT_OF_RANGE));
-    assert_eq!(device.live_bytes(resources.as_com_ref()).unwrap(), 0);
+    assert_eq!(
+        upload_materials(device.query_mut().unwrap(), prepare_materials(&scene).unwrap(), &resources).err(),
+        Some(NC_E_OUT_OF_RANGE)
+    );
+    assert_eq!(native.probe.live_bytes(&mut device, resources.as_com_ref()).unwrap(), 0);
     let mut first = prepare_materials(&scene).unwrap();
     first.truncate(1);
-    let retry = upload_materials(first, &resources).unwrap();
-    assert!(device.live_bytes(resources.as_com_ref()).unwrap() > 0);
+    let retry = upload_materials(device.query_mut().unwrap(), first, &resources).unwrap();
+    assert!(native.probe.live_bytes(&mut device, resources.as_com_ref()).unwrap() > 0);
     drop(retry);
-    assert_eq!(device.live_bytes(resources.as_com_ref()).unwrap(), 0);
+    assert_eq!(native.probe.live_bytes(&mut device, resources.as_com_ref()).unwrap(), 0);
 }
 
 /// A truncated environment fails after the scene textures have uploaded.
@@ -458,20 +509,30 @@ fn failed_environment_upload_releases_scene_owners() {
     let _runtime = neocogi_com_host::initialize_runtime();
     let scene = camera_triangle(1.);
     let native = neocogi_platform_examples::sdk::platform::testing::window("environment upload", Size { width: 64, height: 64 }).unwrap();
-    let device = native.probe.logical().unwrap();
-    let target = Target::new(native.window).unwrap();
+    let mut target = Target::new(WindowParts {
+        window: native.window,
+        device: native.device,
+    })
+    .unwrap();
     for short in [true, false] {
         let (_, size, mut pixels) = camera_lighting(Background::Hidden);
         if short {
             pixels.pop();
         }
-        let result = Graphics::new(&scene, prepare_materials(&scene).unwrap(), size, pixels, &target.resources);
+        let result = Graphics::new(
+            target.device.query_mut().unwrap(),
+            &scene,
+            prepare_materials(&scene).unwrap(),
+            size,
+            pixels,
+            &target.resources,
+        );
         if short {
             assert_eq!(result.err().unwrap().status, NC_E_INVALID_ARG);
         } else {
             drop(result.unwrap());
         }
-        assert_eq!(device.live_bytes(target.resources.as_com_ref()).unwrap(), 0);
+        assert_eq!(native.probe.live_bytes(&mut target.device, target.resources.as_com_ref()).unwrap(), 0);
     }
 }
 
@@ -490,10 +551,20 @@ fn visible_geometry_still_obeys_the_normal_resource_limit() {
     assert_eq!(scene.primitives.len(), count as usize);
     assert_eq!(scene.materials.len(), 1);
     let native = neocogi_platform_examples::sdk::platform::testing::window("bounded viewer geometry", Size { width: 64, height: 64 }).unwrap();
-    let device = native.probe.logical().unwrap();
-    let target = Target::new(native.window).unwrap();
+    let mut target = Target::new(WindowParts {
+        window: native.window,
+        device: native.device,
+    })
+    .unwrap();
     let (_, atlas_size, atlas_pixels) = camera_lighting(Background::Hidden);
-    let result = Graphics::new(&scene, prepare_materials(&scene).unwrap(), atlas_size, atlas_pixels, &target.resources);
+    let result = Graphics::new(
+        target.device.query_mut().unwrap(),
+        &scene,
+        prepare_materials(&scene).unwrap(),
+        atlas_size,
+        atlas_pixels,
+        &target.resources,
+    );
     assert_eq!(result.err().unwrap().status, NC_E_OUT_OF_RANGE);
-    assert_eq!(device.live_bytes(target.resources.as_com_ref()).unwrap(), 0);
+    assert_eq!(native.probe.live_bytes(&mut target.device, target.resources.as_com_ref()).unwrap(), 0);
 }

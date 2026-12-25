@@ -37,7 +37,7 @@ impl IInputSink for Input {
 const POLL_BUDGET: usize = 256;
 
 /// Print the accepted count for both normal completion and early user closure.
-pub fn run(window: ComArc<IPlatformWindowAbi>, frames: u32) -> Result<(), RenderError> {
+pub fn run(window: WindowParts, frames: u32) -> Result<(), RenderError> {
     let actual = render_frames(window, frames)?;
     println!("Rendered {actual} platform frames.");
     Ok(())
@@ -48,28 +48,29 @@ pub fn run(window: ComArc<IPlatformWindowAbi>, frames: u32) -> Result<(), Render
 /// Query physical pixels before each recording, using that one value for both view bounds and submission.
 /// Zero dimensions suspend the loop without counting a frame. Negative dimensions are invalid.
 /// Close ends the run successfully with the number of accepted submissions.
-pub fn render_frames(window: ComArc<IPlatformWindowAbi>, frames: u32) -> Result<u32, RenderError> {
+pub fn render_frames(WindowParts { window, mut device }: WindowParts, frames: u32) -> Result<u32, RenderError> {
     use neocogi_platform_examples::sdk::render::source::{Bytes, PipelineDesc};
-    let renderer: ComArc<IRendererAbi> = window.query()?;
-    let groups: ComArc<IRenderResourceGroupFactoryAbi> = window.query()?;
-    // Select the existing window framebuffer. This creates no second frame or attachment; the
-    // window renderer below still owns acquisition, the whole-frame clear and presentation.
-    let surface = window
-        .query::<IRenderSurfaceFactoryAbi>()?
-        .create_surface(RenderSurfaceDesc::Framebuffer)
-        .into_result()?;
-    let domain = groups
+    let surface = device.create_surface(RenderSurfaceDesc::Framebuffer).into_result()?;
+    let domain = device
         .create_group(RenderGroupLimits::default(), surface.as_com_ref(), RenderGroupPermissions::default())
         .into_result()?;
     let resources = domain.resources().into_result()?;
-    let host = window.graphics_host().into_result()?;
-    let broker = host.recording_broker().into_result()?;
     let source = Bytes::source(neocogi_platform_examples::shaders::TRIANGLE.as_bytes().to_vec());
-    let vertex = resources.create_shader(GpuShaderStage::Vertex, source.as_com_ref(), NcCopyFromBufferOffset::new(0, b"vs"))?;
-    let fragment = resources.create_shader(GpuShaderStage::Fragment, source.as_com_ref(), NcCopyFromBufferOffset::new(0, b"fs"))?;
+    let vertex = device.create_shader(
+        resources.as_com_ref(),
+        GpuShaderStage::Vertex,
+        source.as_com_ref(),
+        NcCopyFromBufferOffset::new(0, b"vs"),
+    )?;
+    let fragment = device.create_shader(
+        resources.as_com_ref(),
+        GpuShaderStage::Fragment,
+        source.as_com_ref(),
+        NcCopyFromBufferOffset::new(0, b"fs"),
+    )?;
     let description = PipelineDesc::default().source()?;
-    let pipeline = resources
-        .create_pipeline(description.as_com_ref(), vertex.as_com_ref(), fragment.as_com_ref())
+    let pipeline = device
+        .create_pipeline(resources.as_com_ref(), description.as_com_ref(), vertex.as_com_ref(), fragment.as_com_ref())
         .into_result()?;
     let input: ComArc<IInputSinkAbi> = ComArc::try_new(Input {})?;
     let mut rendered = 0;
@@ -85,7 +86,7 @@ pub fn render_frames(window: ComArc<IPlatformWindowAbi>, frames: u32) -> Result<
                 Err(status) => return Err(status.into()),
             }
         }
-        let size = window.size().into_result()?;
+        let size = device.synchronize_size().into_result()?;
         if size.width < 0 || size.height < 0 {
             return Err(neocogi_com_sdk::NC_E_INVALID_ARG.into());
         }
@@ -94,25 +95,24 @@ pub fn render_frames(window: ComArc<IPlatformWindowAbi>, frames: u32) -> Result<
             std::thread::sleep(std::time::Duration::from_millis(16));
             continue;
         }
-        let mut frame = broker.begin_frame().into_result()?;
+        let mut frame = device.begin_frame().into_result()?;
         let bounds = Rect {
             x: 0,
             y: 0,
             width: size.width,
             height: size.height,
         };
-        let mut session = frame
-            .begin_view(RenderViewRoot { local: bounds, target: bounds }, resources.as_com_ref())
+        let mut view = device
+            .begin_view(frame.as_com_mut(), RenderViewRoot { local: bounds, target: bounds }, resources.as_com_ref())
             .into_result()?;
-        let mut view = session.view().into_result()?;
-        view.bind_pipeline(pipeline.as_com_ref()).into_result()?;
-        view.draw(3, 1, 0).into_result()?;
-        view.finish().into_result()?;
+        device.bind_pipeline(view.as_com_mut(), pipeline.as_com_ref()).into_result()?;
+        device.draw(view.as_com_mut(), 3, 1, 0).into_result()?;
+        device.end_view(view.as_com_mut()).into_result()?;
         let stream: ComArc<IRenderStreamAbi> = ComArc::try_new(Stream {
-            block: session.take_block().into_result()?,
+            block: device.take_block(frame.as_com_mut()).into_result()?,
         })?;
-        frame.finish().into_result()?;
-        match renderer.render(
+        device.end_frame(frame.as_com_mut()).into_result()?;
+        match device.render_window(
             RenderInfo {
                 size,
                 clear: 0xff181818,

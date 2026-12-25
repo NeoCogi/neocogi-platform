@@ -14,7 +14,14 @@ fn cargo_declares_native_providers_as_shared_libraries() {
     let metadata: serde_json::Value = serde_json::from_slice(&output.stdout).unwrap();
     let packages = metadata["packages"].as_array().unwrap();
     let shim = packages.iter().find(|package| package["name"] == "neocogi-platform-dylib").unwrap();
-    let targets = shim["targets"].as_array().unwrap();
+    // The RELR linker configuration is a host build script. Only the
+    // deployed target participates in the application's plugin graph.
+    let targets = shim["targets"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .filter(|target| target["kind"] != serde_json::json!(["custom-build"]))
+        .collect::<Vec<_>>();
     assert_eq!(targets.len(), 1);
     assert_eq!(targets[0]["name"], "nc_platform");
     assert_eq!(targets[0]["kind"], serde_json::json!(["cdylib"]));

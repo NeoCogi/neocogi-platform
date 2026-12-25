@@ -11,6 +11,9 @@ mod environment;
 mod launch;
 #[path = "../../viewer/implementation/src/material.rs"]
 mod material;
+#[cfg(feature = "test-support")]
+#[path = "support/device.rs"]
+mod observer;
 #[path = "../../viewer/implementation/src/scene.rs"]
 mod scene;
 #[path = "../../viewer/implementation/src/shaders.rs"]

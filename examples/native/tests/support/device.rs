@@ -1,0 +1,149 @@
+//! Instrument only the exclusive owner, forwarding every real handle unchanged.
+use neocogi_com_sdk::{com_object, ComArc, ComBox, ComRef, ComMut, ComResult, NcStatus, NcCopyFromBufferOffset, NcOutputWriter};
+use neocogi_platform_examples::sdk::render::abi::*;
+
+/// Scripts may observe a call or reject it before forwarding. A successful
+/// submission lends the same device for immediate test-only readback.
+pub trait Observe: 'static {
+    /// Log device entry even when the call fails.
+    fn enter(&self, _name: &'static str) {}
+    /// Substitute a suspended extent without changing any native allocation.
+    fn size(&mut self, actual: Size) -> Result<Size, NcStatus> {
+        Ok(actual)
+    }
+    /// Inspect the exact recording bounds supplied by the application.
+    fn view(&mut self, _root: RenderViewRoot) {}
+    /// Simulate a retry before submitting.
+    fn retry(&mut self) -> bool {
+        false
+    }
+    /// Inspect the accepted frame while the native device is still alive.
+    fn submitted(&mut self, _device: &mut ComBox<IRenderDeviceAbi>) {}
+    /// Reject a particular buffer write to exercise failure propagation.
+    fn upload(&mut self, _address: usize) -> Result<(), NcStatus> {
+        Ok(())
+    }
+}
+
+/// Transfer the only owner to an instrumented device for one test.
+pub fn observe<T: Observe>(inner: ComBox<IRenderDeviceAbi>, observer: T) -> ComBox<IRenderDeviceAbi> {
+    ComBox::new(Observed { inner, observer })
+}
+
+#[com_object(persist=false, interfaces(IRenderDevice), ownership=exclusive)]
+/// Forward calls through the generated wrapper to preserve actual frame lifetimes.
+struct Observed<T: Observe> {
+    /// The original, exclusive native device.
+    inner: ComBox<IRenderDeviceAbi>,
+    /// Test script independent of native state.
+    observer: T,
+}
+
+/// Forward calls whose only observation is the method name.
+macro_rules! forward {
+    ($($method:ident ( $($arg:ident : $ty:ty),* $(,)? ) -> $ret:ty;)*) => {
+        $(fn $method(&mut self, $($arg:$ty),*) -> ComResult<$ret, NcStatus> {
+            self.observer.enter(stringify!($method));
+            self.inner.$method($($arg),*)
+        })*
+    }
+}
+impl<T: Observe> IRenderDevice for Observed<T> {
+    fn extent(&self) -> ComResult<ComArc<IRenderExtentAbi>, NcStatus> {
+        self.observer.enter("extent");
+        self.inner.extent()
+    }
+    fn synchronize_size(&mut self) -> ComResult<Size, NcStatus> {
+        self.observer.enter("synchronize_size");
+        ComResult::from_fn(|| self.observer.size(self.inner.synchronize_size().into_result()?))
+    }
+    fn render_window_result(&mut self, info: RenderInfo, stream: ComRef<'_, IRenderStreamAbi>) -> ComResult<ComArc<IRenderOutcomeAbi>, NcStatus> {
+        self.observer.enter("render_window_result");
+        ComResult::from_fn(|| {
+            if self.observer.retry() {
+                return Ok(operation_result(Err(RENDER_E_WINDOW_RETRY.into())));
+            }
+            let report = self.inner.render_window_result(info, stream).into_result()?;
+            if NcStatus::from_code(report.status().into_result()?).is_ok() {
+                self.observer.submitted(&mut self.inner);
+            }
+            Ok(report)
+        })
+    }
+    forward! {
+        create_texture_result(size: Size, pixels: InitialGpuData<'_>) -> ComBox<ITextureCreationResultAbi>;
+    }
+}
+impl<T: Observe> IRenderDriverBound for Observed<T> {
+    fn driver_identity(&self) -> ComResult<ComArc<IRenderDriverIdentityAbi>, NcStatus> {
+        self.observer.enter("driver_identity");
+        self.inner.driver_identity()
+    }
+}
+impl<T: Observe> IRenderHost for Observed<T> {
+    forward! {
+        maintain_result() -> ComArc<IRenderOutcomeAbi>;
+        create_surface(desc: RenderSurfaceDesc) -> ComArc<IRenderSurfaceAbi>;
+        surface_size(surface: ComRef<'_, IRenderSurfaceAbi>) -> Size;
+        resize(surface: ComRef<'_, IRenderSurfaceAbi>, size: Size) -> ();
+        completed_image(surface: ComRef<'_, IRenderSurfaceAbi>) -> ComArc<ITextureAbi>;
+        render_image_result(surface: ComRef<'_, IRenderSurfaceAbi>, info: RenderInfo, stream: ComRef<'_, IRenderStreamAbi>) -> ComArc<IRenderOutcomeAbi>;
+        create_group(limits: RenderGroupLimits, surface: ComRef<'_, IRenderSurfaceAbi>, permissions: RenderGroupPermissions) -> ComBox<IRenderResourceGroupAbi>;
+        import_texture_result(resources: ComRef<'_, IRenderResourcesAbi>, image: ComRef<'_, ITextureAbi>) -> ComBox<ITextureImportResultAbi>;
+        prepare_texture_result(resources: ComRef<'_, IRenderResourcesAbi>, texture: ComRef<'_, IGpuBufferAbi>) -> ComArc<IRenderOutcomeAbi>;
+        begin_frame() -> ComBox<IRenderRecordingFrameAbi>;
+    }
+}
+impl<T: Observe> IRenderEncoder for Observed<T> {
+    fn read(&mut self, buffer: ComRef<'_, IGpuBufferAbi>, output: NcOutputWriter<'_, u8>) -> ComResult<(), NcStatus> {
+        self.observer.enter("read");
+        ComResult::from_fn(|| self.inner.read(buffer, output.forward()?).into_result())
+    }
+    fn upload(&mut self, buffer: ComMut<'_, IGpuBufferAbi>, data: NcCopyFromBufferOffset<'_, u8>) -> ComResult<(), NcStatus> {
+        self.observer.enter("upload");
+        if let Err(error) = self.observer.upload(buffer.as_raw().object as usize) {
+            return ComResult::Err(error);
+        }
+        self.inner.upload(buffer, data)
+    }
+    fn begin_view(
+        &mut self,
+        frame: ComMut<'_, IRenderRecordingFrameAbi>,
+        root: RenderViewRoot,
+        resources: ComRef<'_, IRenderResourcesAbi>,
+    ) -> ComResult<ComBox<IRenderViewAbi>, NcStatus> {
+        self.observer.enter("begin_view");
+        self.observer.view(root);
+        self.inner.begin_view(frame, root, resources)
+    }
+    forward! {
+        create_static_buffer(resources: ComRef<'_, IRenderResourcesAbi>, desc: GpuBufferDesc, data: ComRef<'_, IGpuDataSourceAbi>) -> ComBox<IGpuBufferAbi>;
+        create_dynamic_buffer(resources: ComRef<'_, IRenderResourcesAbi>, desc: GpuBufferDesc) -> ComBox<IGpuBufferAbi>;
+        create_streamed_buffer(resources: ComRef<'_, IRenderResourcesAbi>, desc: GpuBufferDesc) -> ComBox<IGpuBufferAbi>;
+        create_sampler(resources: ComRef<'_, IRenderResourcesAbi>, desc: GpuSamplerDesc) -> ComBox<IGpuSamplerAbi>;
+        create_shader_result(resources: ComRef<'_, IRenderResourcesAbi>, stage: GpuShaderStage, code: ComRef<'_, IGpuDataSourceAbi>, entry: NcCopyFromBufferOffset<'_, u8>) -> ComBox<IShaderCreationResultAbi>;
+        create_pipeline(resources: ComRef<'_, IRenderResourcesAbi>, desc: ComRef<'_, IGpuPipelineSourceAbi>, vertex: ComRef<'_, IGpuShaderAbi>, fragment: ComRef<'_, IGpuShaderAbi>) -> ComBox<IGpuPipelineAbi>;
+        buffer_info(buffer: ComRef<'_, IGpuBufferAbi>) -> GpuBufferInfo;
+        view_state(frame: ComMut<'_, IRenderRecordingFrameAbi>) -> RenderViewState;
+        take_block(frame: ComMut<'_, IRenderRecordingFrameAbi>) -> ComBox<IRenderViewBlockAbi>;
+        expire_view(frame: ComMut<'_, IRenderRecordingFrameAbi>) -> ();
+        end_frame(frame: ComMut<'_, IRenderRecordingFrameAbi>) -> ();
+        abort_frame(frame: ComMut<'_, IRenderRecordingFrameAbi>) -> ();
+        view_info(view: ComMut<'_, IRenderViewAbi>) -> RenderViewInfo;
+        push_view(view: ComMut<'_, IRenderViewAbi>, local: Rect) -> RenderViewInfo;
+        push_clip(view: ComMut<'_, IRenderViewAbi>, local: Rect) -> ();
+        pop(view: ComMut<'_, IRenderViewAbi>) -> ();
+        reset(view: ComMut<'_, IRenderViewAbi>) -> ();
+        bind_pipeline(view: ComMut<'_, IRenderViewAbi>, pipeline: ComRef<'_, IGpuPipelineAbi>) -> ();
+        bind_vertex_buffer(view: ComMut<'_, IRenderViewAbi>, slot: u32, buffer: ComRef<'_, IGpuBufferAbi>, offset: u64) -> ();
+        bind_index_buffer(view: ComMut<'_, IRenderViewAbi>, buffer: ComRef<'_, IGpuBufferAbi>, format: GpuIndexFormat, offset: u64) -> ();
+        bind_texture(view: ComMut<'_, IRenderViewAbi>, stage: GpuShaderStage, slot: u32, texture: ComRef<'_, IGpuBufferAbi>, sampler: ComRef<'_, IGpuSamplerAbi>) -> ();
+        bind_uniform_buffer(view: ComMut<'_, IRenderViewAbi>, stage: GpuShaderStage, slot: u32, buffer: ComRef<'_, IGpuBufferAbi>, offset: u64, byte_len: u64) -> ();
+        draw(view: ComMut<'_, IRenderViewAbi>, vertices: u32, instances: u32, first_vertex: u32) -> ();
+        draw_indexed(view: ComMut<'_, IRenderViewAbi>, indices: u32, instances: u32, first_index: u32) -> ();
+        clear_color(view: ComMut<'_, IRenderViewAbi>, rgba: u32) -> ();
+        clear_depth(view: ComMut<'_, IRenderViewAbi>, depth: f32) -> ();
+        end_view(view: ComMut<'_, IRenderViewAbi>) -> ();
+        cancel_view(view: ComMut<'_, IRenderViewAbi>) -> ();
+    }
+}
