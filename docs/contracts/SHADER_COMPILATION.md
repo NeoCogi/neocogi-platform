@@ -576,7 +576,7 @@ targets are no longer part of packaging or qualification.
 
 ## Performance qualification
 
-`cargo tools profile-shaders` qualifies the exact production inventory exposed by
+`cargo xtask profile-shaders` qualifies the exact production inventory exposed by
 `examples/native/src/shaders.rs`: Triangle, the skinned PBR mesh and HDR skybox,
 including shared lighting helpers. The applications consume these same sources;
 qualification cannot silently substitute a simpler shader. The corpus also
@@ -594,7 +594,7 @@ reflection, quota and ownership suites remain required.
 For hardware qualification, fetch the assets and run, for each backend:
 
 ```sh
-cargo tools profile-shaders --backend vulkan --output /tmp/shaders-current \
+cargo xtask profile-shaders --backend vulkan --output /tmp/shaders-current \
   --reference /tmp/shaders-previous/candidate --perf --intel-stats
 ```
 
@@ -617,7 +617,7 @@ record. Each `SIMD… shader:` summary must give unsigned 32-bit width,
 instruction count and `spills:fills` values. Incomplete summaries fail with
 application, stage, raw log path and line, even alongside valid records. A supplied reference
 also enforces a configurable median elapsed-time ratio, default 1.2. See
-[the tools guide](../../scripts/README.md) for requirements and report layout.
+[the tools guide](../../xtask/README.md) for requirements and report layout.
 
 These workload gates do not establish a performance bound on arbitrary source
 programs. Intel diagnostics require an appropriate Mesa driver; other devices

@@ -126,11 +126,11 @@ pub fn preparation_command(backend: Backend) -> String {
     let backend = backend.name();
     if profile.is_empty() {
         format!(
-            "cargo tools stage-platform --backend {backend} \
+            "cargo xtask stage-platform --backend {backend} \
              (use the same Cargo profile and target, then set NEOCOGI_CARGO_PROFILE_DIR to the absolute final profile directory)"
         )
     } else {
-        format!("cargo tools stage-platform --backend {backend} --profile {profile}")
+        format!("cargo xtask stage-platform --backend {backend} --profile {profile}")
     }
 }
 

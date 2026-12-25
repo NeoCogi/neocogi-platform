@@ -49,7 +49,7 @@ const PRIVATE: &[&str] = &[
     "neocogi-viewer",
     "neocogi-viewer-dylib",
     "neocogi-browser-tests",
-    "neocogi-platform-tools",
+    "xtask",
 ];
 
 /// Relevant Cargo metadata, retaining member IDs to exclude third-party packages.
@@ -419,8 +419,8 @@ pub(crate) fn qualify(source: &Workspace, allow_dirty: bool, offline: bool, stab
         toml::Value::Table(toml::map::Map::from_iter([("crates-io".into(), toml::Value::Table(patches))])),
     );
     fs::write(workspace.join("Cargo.toml"), toml::to_string(&manifest)?)?;
-    copy_tree(&root.join("scripts/package-consumer"), &workspace.join("consumer"))?;
-    copy_tree(&root.join("scripts/package-local-consumer"), &workspace.join("local-consumer"))?;
+    copy_tree(&root.join("xtask/package-consumer"), &workspace.join("consumer"))?;
+    copy_tree(&root.join("xtask/package-local-consumer"), &workspace.join("local-consumer"))?;
     fs::copy(root.join("Cargo.lock"), workspace.join("Cargo.lock"))?;
     let resolve = |toolchain: &str, lock: &[&str]| -> Result<String> {
         let metadata: Metadata = serde_json::from_slice(&capture(

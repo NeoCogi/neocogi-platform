@@ -1,10 +1,10 @@
 [package]
-name = "neocogi-platform-tools"
+name = "xtask"
 version.workspace = true
 edition.workspace = true
 license.workspace = true
 publish = false
-description = "Repository development and qualification tools, run with cargo tools"
+description = "Repository development and qualification tools, run with cargo xtask"
 
 [dependencies]
 neocogi-platform-contracts = { workspace = true, features = ["build-support"] }

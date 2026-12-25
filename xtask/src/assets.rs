@@ -64,7 +64,7 @@ pub(crate) fn require_gltf_downloads(directory: &Path) -> Result<()> {
         let path = directory.join(asset.name);
         ensure!(
             regular_leaf(&path)?,
-            "required glTF input is missing: {}; run cargo tools fetch-gltf-examples first",
+            "required glTF input is missing: {}; run cargo xtask fetch-gltf-examples first",
             path.display()
         );
     }
@@ -229,7 +229,7 @@ mod tests {
         fs::remove_file(&hdr).unwrap();
         let error = require_gltf_downloads(&authored).unwrap_err().to_string();
         assert!(error.contains(&hdr.display().to_string()), "{error}");
-        assert!(error.contains("cargo tools fetch-gltf-examples"), "{error}");
+        assert!(error.contains("cargo xtask fetch-gltf-examples"), "{error}");
         assert!(staged.join(crate::artwork::CANNON_EXTERIOR).is_file());
     }
 

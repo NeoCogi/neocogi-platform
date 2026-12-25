@@ -14,7 +14,7 @@ with [NeoCogi UI](https://github.com/NeoCogi/neocogi-ui).
 | `crates/platform` (`neocogi-platform`) | GPU recording/backends, renderer-owned compiler, builtin audio and window hosting |
 | `crates/platform-dylib` (`neocogi-platform-dylib`) | Thin platform shared-library entrypoints including the renderer compiler |
 | `examples/native`, `tests/*` | Unpublished application and acceptance consumers |
-| `scripts` (`neocogi-platform-tools`) | Unpublished Rust development and qualification tools, run with `cargo tools` |
+| `xtask` | Unpublished Rust development and qualification tools, run with `cargo xtask` |
 
 Platform and graphics implementations share native lifetime ownership. Native
 windows, SDL/DOM objects and API handles remain private; callers receive typed
@@ -79,7 +79,7 @@ and ownership types.
 | `dynamic` | Loaded from `nc_platform` | Loaded from `nc_serialization` | `nc_gltf` or `nc_scene_ncb` |
 
 Use `--no-default-features` when changing modes or backends. For a shared
-Platform, select and install the backend with `cargo tools stage-platform`. Pass
+Platform, select and install the backend with `cargo xtask stage-platform`. Pass
 the same Cargo profile to both commands. The optional `-- --backend vulkan`
 checks that the deployed library uses Vulkan.
 
@@ -98,7 +98,7 @@ BrainStem is by Keith Hunter, © Smith Micro Software, Inc.
 is by Greg Zaal ([CC0](examples/native/gltf/Cannon_Exterior-LICENSE.md)).
 
 ```sh
-cargo tools fetch-gltf-examples
+cargo xtask fetch-gltf-examples
 cargo run --locked -p neocogi-platform-examples --bin gltf_damaged_helmet
 cargo run --locked -p neocogi-platform-examples --bin gltf_brainstem
 ```
@@ -107,7 +107,7 @@ Run these two commands separately for BrainStem with a linked COM host
 and dynamically loaded serialization, Glow Platform, glTF and viewer plugins.
 
 ~~~sh
-cargo tools stage-platform --backend glow
+cargo xtask stage-platform --backend glow
 cargo run --locked -p neocogi-platform-examples --bin gltf_brainstem --no-default-features --features dynamic
 ~~~
 
@@ -144,7 +144,7 @@ See [release preparation](docs/project/RELEASING.md) for the package set,
 self-contained build inputs and verification.
 
 Asset downloads, package qualification, browser tests and local debugging helpers
-are Rust commands. See [repository tools](scripts/README.md); no Python interpreter
+are Rust commands. See [repository tools](xtask/README.md); no Python interpreter
 is required.
 
 ## Shader execution comparison: limited sample
@@ -184,4 +184,4 @@ small differences. WGPU still uses Naga internally for native translation.
 
 [Saved measurements, individual samples and artifact hashes](crates/platform/docs/benchmarks/shader-examples-2026-11-12.json).
 See [shader qualification](docs/contracts/SHADER_COMPILATION.md#performance-qualification)
-and [the profiling tool](scripts/README.md) for the current measurement workflow.
+and [the profiling tool](xtask/README.md) for the current measurement workflow.

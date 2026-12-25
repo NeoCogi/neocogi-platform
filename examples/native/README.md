@@ -28,14 +28,14 @@ For dynamic Python-like Triangle, enable the feature on both the library and the
 application's source selection. The shader compiler stays in the Platform library.
 
 ```sh
-cargo tools stage-platform --profile min-size --backend vulkan --shader-python
+cargo xtask stage-platform --profile min-size --backend vulkan --shader-python
 cargo run --profile min-size -p neocogi-platform-examples --bin triangle --no-default-features --features dynamic,shader-python -- --backend vulkan 3
 ```
 
 Default features select static registration and Glow:
 
 ~~~sh
-cargo tools fetch-gltf-examples
+cargo xtask fetch-gltf-examples
 cargo run --locked -p neocogi-platform-examples --bin triangle -- 3
 cargo run --locked -p neocogi-platform-examples --bin gltf_damaged_helmet
 cargo run --locked -p neocogi-platform-examples --bin gltf_brainstem
@@ -45,18 +45,18 @@ Static builds select one assembly and backend feature. Dynamic examples need onl
 `--features dynamic`; the library's build selects its backend. To load shared objects:
 
 ~~~sh
-cargo tools stage-platform --backend glow
+cargo xtask stage-platform --backend glow
 cargo run --locked -p neocogi-platform-examples --bin triangle --no-default-features --features dynamic -- 3
-cargo tools stage-platform --backend vulkan
+cargo xtask stage-platform --backend vulkan
 cargo run --locked -p neocogi-platform-examples --bin gltf_damaged_helmet --no-default-features --features dynamic -- --backend vulkan --frames 3
-cargo tools stage-platform --backend wgpu
+cargo xtask stage-platform --backend wgpu
 cargo run --locked -p neocogi-platform-examples --bin gltf_brainstem --no-default-features --features dynamic -- --backend wgpu --frames 3 --time 1
 ~~~
 
 For a min-size dynamic build, prepare the same profile before running:
 
 ~~~sh
-cargo tools stage-platform --profile min-size --backend vulkan
+cargo xtask stage-platform --profile min-size --backend vulkan
 cargo run --profile min-size -p neocogi-platform-examples --bin gltf_brainstem --no-default-features --features dynamic
 ~~~
 
@@ -75,17 +75,17 @@ follow its own flag. The deployment probe accepts the same placement
 around `--audio` or `--serialization`. Help validates all arguments and skips
 provider startup. For Triangle and the probe, combine `--help` only with
 an optional backend pair. To change
-backends or restore a deleted Platform, repeat `cargo tools stage-platform`
+backends or restore a deleted Platform, repeat `cargo xtask stage-platform`
 with the desired backend and profile. Raw library builds leave the deployment
 unchanged. A plain application build never installs a Platform library.
 
 Both [glTF viewers](gltf/README.md) accept `--no-frame-cap` to skip their 8 ms
 delay between completed frames. Triangle has no such delay.
 
-For repeatable shader performance checks, use `cargo tools profile-shaders
+For repeatable shader performance checks, use `cargo xtask profile-shaders
 --backend vulkan --output /tmp/shaders-current` after fetching the assets. It
 validates the exact Triangle, mesh and skybox sources for all three shader outputs,
-then measures the three min-size applications. See [the tools guide](../../scripts/README.md)
+then measures the three min-size applications. See [the tools guide](../../xtask/README.md)
 for reference comparisons, Linux perf counters and Intel instruction/spill gates.
 
 Startup checks each required library and reports its path and preparation

@@ -264,7 +264,7 @@ fn adjacent_large_coordinates_remain_inside_the_camera_sphere() {
 
 /// Explicit asset acceptance runs after the pinned download; ordinary tests stay offline.
 #[test]
-#[ignore = "requires cargo tools fetch-gltf-examples"]
+#[ignore = "requires cargo xtask fetch-gltf-examples"]
 fn pinned_assets_import_and_brainstem_deforms() {
     let directory = Path::new(env!("CARGO_MANIFEST_DIR")).join("../../native/gltf/assets");
     let helmet = load(&directory.join("DamagedHelmet.glb")).unwrap();

@@ -1,6 +1,6 @@
 # Linux debug builds with Rust v0 symbols. Use --num-callers=40 and -s.
 # Only possible losses are eligible. Retain the unsuppressed controls and
-# compare each named block count and size as described in scripts/README.md.
+# compare each named block count and size as described in xtask/README.md.
 
 # libtest's main thread waits for a CompletedTest. Its first receive creates
 # the current thread handle even when the test itself never touches a GPU.

@@ -60,7 +60,7 @@ rustflags = ["-Zfmt-debug=full"]
 rustflags = ["-Zfmt-debug=full"]
 
 [alias]
-tools = ["run", "--locked", "--package", "neocogi-platform-tools", "--"]
+xtask = ["run", "--locked", "--package", "xtask", "--"]
 # Convenience only: the profile itself owns all target compiler settings.
 build-min-size = ["build", "--profile", "min-size"]
 

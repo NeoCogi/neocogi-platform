@@ -49,7 +49,7 @@ fn switches(split: bool) {
         command
     };
     let stage = |backend: &str| {
-        let mut tools = command(env!("CARGO_BIN_EXE_neocogi-platform-tools"));
+        let mut tools = command(env!("CARGO_BIN_EXE_xtask"));
         tools.args(["stage-platform", "--offline", "--backend", backend]);
         run(&mut for_target(tools));
         assert!(fs::read(&source).unwrap() == fs::read(&staged).unwrap(), "wrong deployment for {backend}");

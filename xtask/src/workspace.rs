@@ -9,9 +9,6 @@ use std::{
     process::Command,
 };
 
-/// The private package identifies compatible workspaces even when Cargo reuses the executable.
-const TOOLS_PACKAGE: &str = "neocogi-platform-tools";
-
 /// Cargo's workspace identity and member records from dependency-free metadata.
 #[derive(Deserialize)]
 struct Discovery {
@@ -68,7 +65,10 @@ impl Workspace {
             ensure!(root == cargo_directory, "--workspace must name the Cargo workspace root: {}", root.display());
         }
         let workspace = Self { root, cargo_directory, metadata };
-        workspace.member(TOOLS_PACKAGE, "scripts/Cargo.toml")?;
+        // Many unrelated workspaces define an xtask. Check the Platform member
+        // too before using a checkout for downloads, builds or deployment.
+        workspace.member(env!("CARGO_PKG_NAME"), "xtask/Cargo.toml")?;
+        workspace.member("neocogi-platform-contracts", "crates/platform-contracts/Cargo.toml")?;
         Ok(workspace)
     }
 

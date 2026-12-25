@@ -59,8 +59,8 @@ cargo fetch --locked
 cargo check --locked --workspace --all-targets
 cargo test --locked -p neocogi-platform-contracts --features build-support,test-support
 cargo test --locked -p neocogi-platform --features test-support
-cargo test --locked -p neocogi-platform-tools
-cargo tools check-packages --offline --stable-toolchain stable --allow-dirty
+cargo test --locked -p xtask
+cargo xtask check-packages --offline --stable-toolchain stable --allow-dirty
 ```
 
 Omit `--allow-dirty` for release qualification. The checker constructs all three real
@@ -109,7 +109,7 @@ Rust and have no proc-macro tracking or Cargo artifact-dependency requirement.
 
 ## Deployment and publication
 
-Before dynamic acceptance, run `cargo tools stage-platform --backend glow`
+Before dynamic acceptance, run `cargo xtask stage-platform --backend glow`
 (or vulkan/wgpu), then build/run applications with the same target/profile and
 dynamic assembly. Repeat the staging command for each backend switch, including
 a return to a cached build. Optional runtime `--backend` verifies that choice. Qualify automatic descriptor identification and

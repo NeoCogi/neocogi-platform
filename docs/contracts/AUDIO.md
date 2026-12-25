@@ -155,7 +155,7 @@ installed worklet asset is required.
 cargo test --locked -p neocogi-platform-contracts --features build-support,test-support
 cargo test --locked -p neocogi-platform --test audio -- --include-ignored
 cargo test --locked -p neocogi-platform --test gpu_backend_features
-cargo tools test-browser --browser /path/to/chrome
+cargo xtask test-browser --browser /path/to/chrome
 ```
 
 Native qualification uses isolated SDL dummy devices and invalid video.

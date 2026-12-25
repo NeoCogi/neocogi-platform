@@ -16,7 +16,7 @@ jobs:
       - uses: actions/checkout@v6
       - name: Owned process scopes and total output deadlines
         run: |
-          cargo test --locked -p neocogi-platform-tools process::tests::
+          cargo test --locked -p xtask process::tests::
   windows-clipboard:
     runs-on: windows-2025
     env:
@@ -42,9 +42,9 @@ jobs:
       - name: Native package build prerequisites
         run: sudo apt-get update -qq && sudo apt-get install -y libsdl2-dev
       - name: Release archive validation regressions
-        run: cargo test --locked -p neocogi-platform-tools
+        run: cargo test --locked -p xtask
       - name: Extracted packages and independent COM consumer
-        run: cargo tools check-packages
+        run: cargo xtask check-packages
   shader:
     runs-on: ubuntu-latest
     steps:
@@ -78,7 +78,7 @@ jobs:
         run: |
           sudo apt-get update -qq && sudo apt-get install -y libsdl2-dev libvulkan-dev
           cargo fetch --locked
-          cargo test --locked -p neocogi-platform-tools --test platform_selection -- --ignored --nocapture
+          cargo test --locked -p xtask --test platform_selection -- --ignored --nocapture
   native:
     runs-on: ubuntu-latest
     strategy:
@@ -126,8 +126,8 @@ jobs:
           xvfb-run -a cargo test --locked -p neocogi-platform-examples --test triangle --no-default-features --features static,${{ matrix.backend }},shader-python -- --include-ignored --test-threads=1
       - name: Pinned glTF example assets
         run: |
-          cargo test --locked -p neocogi-platform-tools assets::
-          cargo tools fetch-gltf-examples
+          cargo test --locked -p xtask assets::
+          cargo xtask fetch-gltf-examples
       - name: glTF import, arcball and native pixel regressions
         run: |
           cargo test --locked -p neocogi-gltf -p neocogi-gltf-dylib -p neocogi-scene-runtime -p neocogi-scene-ncb -p neocogi-viewer-dylib -- --include-ignored
@@ -139,7 +139,7 @@ jobs:
       - name: Dynamic example graphs and relocated shared objects
         run: |
           cargo test --locked -p neocogi-platform-dylib --no-default-features --features ${{ matrix.backend }}
-          cargo tools stage-platform --backend ${{ matrix.backend }}
+          cargo xtask stage-platform --backend ${{ matrix.backend }}
           NEOCOGI_TEST_BACKEND=${{ matrix.backend }} xvfb-run -a cargo test --locked -p neocogi-platform-examples --no-default-features --features dynamic --lib --test graphs --test deployment --test gltf_scene --test gltf_viewer --test triangle -- --include-ignored --test-threads=1
       - name: Backend warnings
         run: |
@@ -155,10 +155,10 @@ jobs:
         id: chrome
       - name: Matching Wasm bindings tool
         run: |
-          cargo tools install-wasm-bindgen
+          cargo xtask install-wasm-bindgen
       - name: Browser harness failure detection
         run: |
-          cargo test --locked -p neocogi-platform-tools
+          cargo test --locked -p xtask
       - name: Real DOM and WebGL execution
         run: |
-          cargo tools test-browser --browser '${{ steps.chrome.outputs.chrome-path }}'
+          cargo xtask test-browser --browser '${{ steps.chrome.outputs.chrome-path }}'

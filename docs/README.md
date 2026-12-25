@@ -17,7 +17,7 @@
 
 ## Development and release
 
-- [Rust repository tools and local-source overlays](../scripts/README.md)
+- [Rust repository tools and local-source overlays](../xtask/README.md)
 - [Browser regression execution](../tests/browser/README.md)
 - [Release preparation and publication](project/RELEASING.md)
 - [Alpha upgrade reference, dependency compatibility and history](project/HISTORY.md)

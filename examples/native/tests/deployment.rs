@@ -99,7 +99,7 @@ impl Deployment {
             assert!(error.contains("NC_E_LOAD_FAILED"), "{binary}: {error}");
             assert!(error.contains(&library.display().to_string()), "{binary}: {error}");
             let hint = if library.ends_with(neocogi_example_plugins::library_filename()) {
-                format!("cargo tools stage-platform --backend {} --profile {profile}", self.backend.name())
+                format!("cargo xtask stage-platform --backend {} --profile {profile}", self.backend.name())
             } else {
                 format!("cargo build --profile {profile} -p neocogi-platform-examples")
             };

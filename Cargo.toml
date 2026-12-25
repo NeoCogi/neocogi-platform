@@ -18,7 +18,7 @@ members = [
     "examples/native",
     "examples/native/plugins",
     "examples/native/plugins/stage",
-    "scripts",
+    "xtask",
 ]
 default-members = ["crates/platform"]
 

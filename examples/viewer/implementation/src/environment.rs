@@ -90,7 +90,7 @@ impl Environment {
     /// Cache persistence is best-effort: a read-only asset directory still permits rendering.
     pub fn load(path: &Path) -> Result<Self, String> {
         let bytes = fs::read(path).map_err(|error| {
-            neocogi_scene_contracts::diagnostic(format_args!("read HDR: {error} ({}) • run cargo tools fetch-gltf-examples", path.display()))
+            neocogi_scene_contracts::diagnostic(format_args!("read HDR: {error} ({}) • run cargo xtask fetch-gltf-examples", path.display()))
         })?;
         let key = cache_key(&bytes, Quality::DEFAULT);
         let cache_path = path.with_extension("ibl");

@@ -21,7 +21,7 @@ use clap::{Parser, Subcommand};
 use std::path::PathBuf;
 use workspace::Workspace;
 
-/// Development commands available through the repository's `cargo tools` alias.
+/// Development commands available through the repository's `cargo xtask` alias.
 #[derive(Parser)]
 #[command(about, version)]
 struct Arguments {

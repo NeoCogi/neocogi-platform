@@ -6,7 +6,7 @@ use std::{
 };
 
 /// The same executable can be launched from many independent workspaces.
-const BINARY: &str = env!("CARGO_BIN_EXE_neocogi-platform-tools");
+const BINARY: &str = env!("CARGO_BIN_EXE_xtask");
 
 /// Invoke the built Rust binary without any external executables on PATH.
 fn tools(path: &Path) -> Command {
@@ -71,15 +71,23 @@ fn workspace(root: &Path, member: &str, pin: &str) {
     fs::create_dir_all(root.join(member).join("src")).unwrap();
     fs::write(
         root.join("Cargo.toml"),
-        format!("[workspace]\nresolver='3'\nmembers=['{member}']\n[workspace.dependencies]\nwasm-bindgen='={pin}'\n"),
+        format!("[workspace]\nresolver='3'\nmembers=['{member}', 'crates/platform-contracts']\n[workspace.dependencies]\nwasm-bindgen='={pin}'\n"),
     )
     .unwrap();
     fs::write(
         root.join(member).join("Cargo.toml"),
-        "[package]\nname='neocogi-platform-tools'\nversion='0.0.0'\nedition='2024'\n",
+        "[package]\nname='xtask'\nversion='0.0.0'\nedition='2024'\n",
     )
     .unwrap();
     fs::write(root.join(member).join("src/lib.rs"), "").unwrap();
+    let contracts = root.join("crates/platform-contracts");
+    fs::create_dir_all(contracts.join("src")).unwrap();
+    fs::write(
+        contracts.join("Cargo.toml"),
+        "[package]\nname='neocogi-platform-contracts'\nversion='0.0.0'\nedition='2024'\n",
+    )
+    .unwrap();
+    fs::write(contracts.join("src/lib.rs"), "").unwrap();
 }
 
 /// The tools binary prints a real version which never matches the fixture's bindgen pin.
@@ -98,13 +106,13 @@ fn browser_uses_invocation_workspace_and_preserves_version_diagnostic() {
     let directory = tempfile::tempdir().unwrap();
     let first = directory.path().join("first");
     let second = directory.path().join("second");
-    workspace(&first, "scripts", "0.2.101");
-    workspace(&second, "scripts", "0.2.102");
+    workspace(&first, "xtask", "0.2.101");
+    workspace(&second, "xtask", "0.2.102");
     let caller = directory.path().join("caller");
     fs::create_dir(&caller).unwrap();
     for (cwd, flags, pin) in [
         (first.as_path(), &[][..], "0.2.101"),
-        (second.join("scripts/src").as_path(), &[][..], "0.2.102"),
+        (second.join("xtask/src").as_path(), &[][..], "0.2.102"),
         (caller.as_path(), &["--workspace", "../second"][..], "0.2.102"),
     ] {
         let output = mismatched_bindgen(cwd, flags);
@@ -122,11 +130,24 @@ fn discovery_rejects_wrong_member_path_and_explicit_nonroot() {
     let output = mismatched_bindgen(directory.path(), &[]);
     assert!(!output.status.success());
     let stderr = String::from_utf8_lossy(&output.stderr);
-    assert!(stderr.contains("must contain the neocogi-platform-tools member at"), "{stderr}");
+    assert!(stderr.contains("must contain the xtask member at"), "{stderr}");
     let output = mismatched_bindgen(directory.path(), &["--workspace", "elsewhere"]);
     assert!(!output.status.success());
     let stderr = String::from_utf8_lossy(&output.stderr);
     assert!(stderr.contains("--workspace must name the Cargo workspace root"), "{stderr}");
+}
+
+/// A conventional xtask package alone must never authorize writing into an unrelated checkout.
+#[test]
+fn discovery_requires_the_platform_workspace() {
+    let directory = tempfile::tempdir().unwrap();
+    let root = directory.path();
+    workspace(root, "xtask", "0.2.101");
+    fs::write(root.join("Cargo.toml"), "[workspace]\nresolver='3'\nmembers=['xtask']\n").unwrap();
+    let output = mismatched_bindgen(root, &[]);
+    assert!(!output.status.success());
+    let stderr = String::from_utf8_lossy(&output.stderr);
+    assert!(stderr.contains("must contain the neocogi-platform-contracts member at"), "{stderr}");
 }
 
 /// Admission uses both developer directories, and ordinary Cargo cleanup preserves the retained paths.
@@ -134,10 +155,10 @@ fn discovery_rejects_wrong_member_path_and_explicit_nonroot() {
 fn profiler_rejects_split_cargo_roots_before_creation() {
     let directory = tempfile::tempdir().unwrap();
     let root = directory.path();
-    workspace(root, "scripts", "0.2.101");
+    workspace(root, "xtask", "0.2.101");
     let final_dir = root.join("developer-final");
     let build_dir = root.join("developer-build");
-    let caller = root.join("scripts/src");
+    let caller = root.join("xtask/src");
     let command = |program: &str| {
         let mut command = Command::new(program);
         command

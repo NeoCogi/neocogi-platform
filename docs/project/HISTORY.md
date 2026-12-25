@@ -39,7 +39,7 @@ requests retain the shared completion only for asynchronous delivery.
 Native dynamic examples link the COM host as an `rlib` and load plugins
 from the executable's `lib/` directory. Ship `nc_serialization` for NCB and
 JSON alongside `nc_platform` for rendering, shader compilation and audio.
-Use `cargo tools stage-platform --backend glow` (or `vulkan` or `wgpu`)
+Use `cargo xtask stage-platform --backend glow` (or `vulkan` or `wgpu`)
 to install the selected Platform from Cargo's exact output. Repeat to switch
 backends, including when reusing a cached build. The application build
 observes source removal and retires only unchanged, owned development copies.
@@ -266,7 +266,7 @@ evaluation retain their semantics. Structural budgets and real native/WebGL
 pixels exercise the same aggregate corpus, and the applications share one exact
 production shader inventory with qualification tests.
 
-`cargo tools profile-shaders` validates that inventory, builds normal min-size
+`cargo xtask profile-shaders` validates that inventory, builds normal min-size
 libraries, compares all three applications with a preserved reference and retains
 raw samples, perf counters and optional Intel instruction/spill diagnostics.
 On the qualified Intel Arc/Mesa system, Vulkan BrainStem improves from 14.8 to
@@ -280,7 +280,7 @@ The shim now exposes only its normal `nc_platform` cdylib. Backend features sele
 the implementation inside `libnc_platform.so` (target-specific suffix/prefix on
 macOS/Windows). The backend-named library-example targets are removed; ordinary
 `cargo build -p neocogi-platform-dylib` builds the deployable library. Dynamic
-examples use `cargo tools stage-platform` to stage that one output and identify
+examples use `cargo xtask stage-platform` to stage that one output and identify
 its backend through the descriptor.
 Optional `--backend` verifies the compiled backend rather than choosing another
 file. Package qualification builds and loads the shim as a consumer's registry-style
@@ -396,7 +396,7 @@ version 1 during alpha, so rebuild generated wrappers and providers together.
   service types. See [PCM audio](../contracts/AUDIO.md).
 
 For consumers already targeting this package set, the
-[repository tools guide](../../scripts/README.md) describes temporary local-source
+[repository tools guide](../../xtask/README.md) describes temporary local-source
 overlays and configuration inherited by child Cargo processes.
 
 # Bounded owned diagnostic storage
@@ -469,10 +469,10 @@ See the audio contract for ownership, bounds and qualification.
 
 # Rust repository tools
 
-The unpublished `neocogi-platform-tools` member replaces the Python scripts with
-`cargo tools` commands for sample downloads, release archive qualification,
+The unpublished `xtask` member replaces the Python scripts with
+`cargo xtask` commands for sample downloads, release archive qualification,
 browser execution, LLDB source-map generation and local-source overlays. Their
-regressions now run under `cargo test -p neocogi-platform-tools`. CI, application
+regressions now run under `cargo test -p xtask`. CI, application
 diagnostics and documentation use these Rust commands. HTTPS, gzip/tar, hashing,
 manifest/HTML parsing and loopback serving run in Rust; the browser workflow keeps
 its explicit Chrome/Chromium and matching wasm-bindgen prerequisites. Native

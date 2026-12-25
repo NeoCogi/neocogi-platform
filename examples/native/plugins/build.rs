@@ -1,4 +1,4 @@
-//! Track removal of a development library. Only cargo tools stage-platform installs it.
+//! Track removal of a development library. Only cargo xtask stage-platform installs it.
 use std::path::PathBuf;
 #[path = "src/artifacts.rs"]
 pub mod artifacts;

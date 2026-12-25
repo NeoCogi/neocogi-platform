@@ -1,9 +1,9 @@
 # Repository tools
 
-This directory is the unpublished `neocogi-platform-tools` Cargo package. From
-the repository root, `cargo tools` expands to
-`cargo run --locked --package neocogi-platform-tools --`. Rust unit and CLI tests run with
-`cargo test -p neocogi-platform-tools`.
+This directory is the unpublished `xtask` Cargo package. From
+the repository root, `cargo xtask` expands to
+`cargo run --locked --package xtask --`. Rust unit and CLI tests run with
+`cargo test -p xtask`.
 
 Checkout-dependent commands select the NeoCogi Platform workspace through Cargo
 at invocation. They read sources from the selected workspace and run Cargo with
@@ -16,14 +16,14 @@ work outside a workspace without Cargo discovery.
 
 | Command | Behavior |
 | --- | --- |
-| `cargo tools stage-platform --backend glow [--profile dev] [--target TRIPLE] [--shader-python] [--offline]` | Build and install the selected Glow, Vulkan or WGPU Platform from Cargo's reported shared library. Use the application's profile and target. Repeat to switch backends or restore a missing library. See [deployment and output selection](../docs/contracts/NATIVE_LAYOUT.md). |
-| `cargo tools profile-shaders --backend vulkan --output DIR [--reference DIR] [--perf] [--intel-stats]` | Validate every production shader and aggregate workload, build the normal min-size library and applications, then measure repeated fixed-frame native runs. Retains artifacts, raw logs and a JSON report outside Cargo's build directories. |
-| `cargo tools fetch-gltf-examples [--output DIR]` | Download the pinned models/HDR over Rust HTTPS, verify SHA-256, then atomically install each file. All three destinations must be missing or regular files before fetching. Move links and other entries aside first. Verified regular files need no network. |
-| `cargo tools check-packages [--offline] [--allow-dirty] [--stable-toolchain stable]` | Construct and inspect the three release archives, extract outside the checkout, and test them with two independent generated COM consumers and a normally built and dynamically loaded platform library. Never publishes. |
-| `cargo tools install-wasm-bindgen` | Install `wasm-bindgen-cli` at the exact workspace pin using Cargo. |
-| `cargo tools test-browser [--browser PATH] [--wasm-bindgen PATH]` | Build the real Wasm fixture, generate web bindings and execute DOM/WebGL/audio tests in headless Chrome/Chromium with fake microphone devices. |
-| `cargo tools lldb-source-map EXECUTABLE [--output FILE]` | Translate Cargo's adjacent `.trim-paths.json` into native LLDB commands; absent sidecars produce no commands. |
-| `cargo tools local-sources --platform CHECKOUT` | Print a temporary Cargo patch overlay for published libraries without modifying manifests, lockfiles or global configuration. |
+| `cargo xtask stage-platform --backend glow [--profile dev] [--target TRIPLE] [--shader-python] [--offline]` | Build and install the selected Glow, Vulkan or WGPU Platform from Cargo's reported shared library. Use the application's profile and target. Repeat to switch backends or restore a missing library. See [deployment and output selection](../docs/contracts/NATIVE_LAYOUT.md). |
+| `cargo xtask profile-shaders --backend vulkan --output DIR [--reference DIR] [--perf] [--intel-stats]` | Validate every production shader and aggregate workload, build the normal min-size library and applications, then measure repeated fixed-frame native runs. Retains artifacts, raw logs and a JSON report outside Cargo's build directories. |
+| `cargo xtask fetch-gltf-examples [--output DIR]` | Download the pinned models/HDR over Rust HTTPS, verify SHA-256, then atomically install each file. All three destinations must be missing or regular files before fetching. Move links and other entries aside first. Verified regular files need no network. |
+| `cargo xtask check-packages [--offline] [--allow-dirty] [--stable-toolchain stable]` | Construct and inspect the three release archives, extract outside the checkout, and test them with two independent generated COM consumers and a normally built and dynamically loaded platform library. Never publishes. |
+| `cargo xtask install-wasm-bindgen` | Install `wasm-bindgen-cli` at the exact workspace pin using Cargo. |
+| `cargo xtask test-browser [--browser PATH] [--wasm-bindgen PATH]` | Build the real Wasm fixture, generate web bindings and execute DOM/WebGL/audio tests in headless Chrome/Chromium with fake microphone devices. |
+| `cargo xtask lldb-source-map EXECUTABLE [--output FILE]` | Translate Cargo's adjacent `.trim-paths.json` into native LLDB commands; absent sidecars produce no commands. |
+| `cargo xtask local-sources --platform CHECKOUT` | Print a temporary Cargo patch overlay for published libraries without modifying manifests, lockfiles or global configuration. |
 
 Tools require Cargo and Rust, without Python, curl, shell command evaluation or
 external tar/gzip programs. Browser execution additionally requires Chrome or
@@ -47,8 +47,8 @@ browser test command explicitly enables the fixture's optional frontend so its
 regressions stay covered; ordinary SDK and example defaults leave it disabled.
 
 ```sh
-cargo tools fetch-gltf-examples
-cargo tools profile-shaders --backend vulkan --output /tmp/shaders-current \
+cargo xtask fetch-gltf-examples
+cargo xtask profile-shaders --backend vulkan --output /tmp/shaders-current \
   --reference /tmp/shaders-previous/candidate --perf --intel-stats
 ```
 
@@ -143,7 +143,7 @@ Live members, denied inspection and incomplete snapshots remain failures.
 For trimmed native debugging, generate a command file after building:
 
 ```sh
-cargo tools lldb-source-map target/debug/triangle --output /tmp/neocogi-source-map.lldb
+cargo xtask lldb-source-map target/debug/triangle --output /tmp/neocogi-source-map.lldb
 lldb target/debug/triangle
 ```
 
@@ -194,7 +194,7 @@ so Memcheck runs the importer itself. A rejected input exits the converter
 with status 1 and an owned diagnostic. Memcheck errors exit with 97.
 
 After verifying the control stacks, repeat with
-`--suppressions=scripts/native-tests.supp` before the executable. These
+`--suppressions=xtask/native-tests.supp` before the executable. These
 opt-in rules match only possible losses in two external Rust stacks.
 Check each named `-s` entry against the control, including bytes and blocks.
 
@@ -214,7 +214,7 @@ shim package set. Run the following from that consumer's checkout, pointing at
 the Platform checkout whose sources should replace the registry packages:
 
 ```sh
-cargo run --locked --manifest-path /path/to/neocogi-platform/scripts/Cargo.toml -- local-sources \
+cargo run --locked --manifest-path /path/to/neocogi-platform/xtask/Cargo.toml -- local-sources \
   --platform /path/to/neocogi-platform > /tmp/neocogi-local.toml
 cargo check --offline --config /tmp/neocogi-local.toml --workspace --all-targets
 ```

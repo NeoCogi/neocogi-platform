@@ -133,7 +133,7 @@ Run these commands from the repository checkout; example packages and model file
 are separate from this published SDK:
 
 ```sh
-cargo tools fetch-gltf-examples
+cargo xtask fetch-gltf-examples
 cargo run --locked -p neocogi-platform-examples --bin triangle --no-default-features --features static,vulkan -- 3
 cargo run --locked -p neocogi-platform-examples --bin gltf_damaged_helmet --no-default-features --features static,vulkan
 cargo run --locked -p neocogi-platform-examples --bin gltf_brainstem --no-default-features --features static,vulkan
@@ -198,4 +198,4 @@ small differences. WGPU still uses Naga internally for native translation.
 
 [Saved measurements, individual samples and artifact hashes](docs/benchmarks/shader-examples-2026-11-12.json).
 See [shader qualification](https://github.com/NeoCogi/neocogi-platform/blob/master/docs/contracts/SHADER_COMPILATION.md#performance-qualification)
-and [the profiling tool](https://github.com/NeoCogi/neocogi-platform/blob/master/scripts/README.md) for the current measurement workflow.
+and [the profiling tool](https://github.com/NeoCogi/neocogi-platform/blob/master/xtask/README.md) for the current measurement workflow.

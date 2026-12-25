@@ -93,7 +93,7 @@ fn rejected_imports_preserve_per_load_diagnostics() {
 
 /// Dropping every CPU mesh and image leaves each viewer's pose independently usable.
 #[test]
-#[ignore = "requires cargo tools fetch-gltf-examples"]
+#[ignore = "requires cargo xtask fetch-gltf-examples"]
 fn animated_palettes_survive_scene_release() {
     let asset = Path::new(env!("CARGO_MANIFEST_DIR")).join("gltf/assets/BrainStem.glb");
     let scene = scene::Scene::load(&asset).unwrap();

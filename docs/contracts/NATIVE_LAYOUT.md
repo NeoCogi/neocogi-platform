@@ -2,7 +2,7 @@
 
 `neocogi-platform-dylib` supplies one normal platform shared-library target, including
 its built-in S-expression COM shader compiler. Select the backend with
-`cargo tools stage-platform --backend glow` (or `vulkan` or `wgpu`). This builds
+`cargo xtask stage-platform --backend glow` (or `vulkan` or `wgpu`). This builds
 the normal library and installs the exact Cargo output under the profile's
 `lib/`, including when the build is fresh. The tool verifies the package,
 features, shared library path and deployed bytes. Run it again to switch
@@ -90,7 +90,7 @@ Even `cargo check` of the native examples package needs the target
 linker and native libraries to produce the requested shared libraries.
 
 ~~~sh
-cargo tools stage-platform --backend glow --target "$TARGET"
+cargo xtask stage-platform --backend glow --target "$TARGET"
 cargo build --locked -p neocogi-platform-examples --no-default-features --features dynamic --target "$TARGET"
 ~~~
 
@@ -204,7 +204,7 @@ Unknown backend names reject before loading, and a mismatched requested backend
 reports the actual descriptor and required rebuild.
 The build-script hint records only a known Cargo profile name, without embedding
 private build paths. `debug` maps to Cargo's `dev` profile. For min-size Vulkan, run
-`cargo tools stage-platform --profile min-size --backend vulkan` before the
+`cargo xtask stage-platform --profile min-size --backend vulkan` before the
 matching `cargo run --profile min-size ... --features dynamic` invocation.
 Both commands default to dev and must select the same profile and target.
 Use `--shader-python` to enable that frontend in the selected provider.

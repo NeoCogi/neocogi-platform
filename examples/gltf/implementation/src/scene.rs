@@ -39,7 +39,7 @@ pub fn read(path: &Path) -> Result<(Scene, Vec<Vec<u8>>)> {
     let base = path.parent().unwrap_or_else(|| Path::new("."));
     let problem = |error: gltf::Error| {
         diagnostic(format_args!(
-            "read glTF: {error} ({}) • fetch samples with cargo tools fetch-gltf-examples",
+            "read glTF: {error} ({}) • fetch samples with cargo xtask fetch-gltf-examples",
             path.display()
         ))
     };

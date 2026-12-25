@@ -83,7 +83,7 @@ provider. The [viewer plugin](../../examples/viewer/) owns lighting, GPU resourc
 creation and rendering. Its separate contract imports Platform and scene types.
 The application selects providers and parses the command line. The published packages have no scene dependency.
 
-`cargo tools stage-platform --backend glow` builds the normal Platform library
+`cargo xtask stage-platform --backend glow` builds the normal Platform library
 and installs the exact output reported by Cargo under the profile's `lib/`.
 Dynamic examples compile with only `dynamic`. The private loader checks both
 files before assembly registers serialization. The same assembly binds its

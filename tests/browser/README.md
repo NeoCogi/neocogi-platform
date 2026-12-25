@@ -13,8 +13,8 @@ Install a Chrome/Chromium executable and the CLI matching the workspace's pinned
 wasm-bindgen version:
 
 ~~~sh
-cargo tools install-wasm-bindgen
-cargo tools test-browser --browser /path/to/chrome
+cargo xtask install-wasm-bindgen
+cargo xtask test-browser --browser /path/to/chrome
 ~~~
 
 The runner builds neocogi-browser-tests for wasm32, discovers the actual Cargo
