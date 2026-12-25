@@ -144,6 +144,14 @@ impl<B: NativeResources> TestDevice<B> {
     pub(crate) fn fail_next_geometry_registration(&mut self) {
         self.local().unwrap().resources.geometries.fail_next_reservation = true;
     }
+    /// Transfer a real buffer registration into a recycled slot for a recorder test.
+    /// The replacement owner may only be dropped after this point.
+    #[cfg(test)]
+    pub(crate) fn reuse_buffer_address(&mut self, expired: usize, replacement: ComRef<'_, IGpuBufferAbi>) {
+        let device = self.local().unwrap();
+        device.collect();
+        device.resources.buffers.reuse_address(expired, replacement);
+    }
     /// Read attempted work after cancellation, before aborting a CPU test frame.
     #[cfg(test)]
     pub(crate) fn render_state(&mut self) -> &RenderState<B> {

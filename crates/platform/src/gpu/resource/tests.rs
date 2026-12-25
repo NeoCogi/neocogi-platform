@@ -287,6 +287,19 @@ fn failed_vertex_registration_leaves_neither_entry() {
     }
 }
 
+impl<T> Table<IGpuBufferAbi, T> {
+    /// Model the allocator assigning the replacement the expired buffer's address.
+    /// Only its public table key changes. The recorder's weak generation stays intact.
+    pub(crate) fn reuse_address(&mut self, expired: usize, replacement: ComRef<'_, IGpuBufferAbi>) {
+        let address = replacement.as_raw().object as usize;
+        let (marker, value) = self.entries.remove(&address).unwrap();
+        assert_ne!(marker.strong_count(), 0);
+        assert!(!self.entries.contains_key(&expired));
+        self.install(expired, marker, value);
+        assert!(self.contains(expired));
+    }
+}
+
 /// Simulate reuse deterministically without relying on an allocator to recycle an address.
 /// A binding resolves its original state, even when the next lookup finds a different one.
 #[test]

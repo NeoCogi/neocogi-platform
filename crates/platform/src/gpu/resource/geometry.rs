@@ -229,13 +229,13 @@ impl IndexData<'_> {
     fn copy_to(&self, bytes: &mut [u8]) {
         match self {
             Self::U16(values) => {
-                for (out, index) in bytes.chunks_exact_mut(2).zip(*values) {
-                    out.copy_from_slice(&index.to_le_bytes());
+                for (out, index) in bytes.as_chunks_mut::<2>().0.iter_mut().zip(*values) {
+                    *out = index.to_le_bytes();
                 }
             }
             Self::U32(values) => {
-                for (out, index) in bytes.chunks_exact_mut(4).zip(*values) {
-                    out.copy_from_slice(&index.to_le_bytes());
+                for (out, index) in bytes.as_chunks_mut::<4>().0.iter_mut().zip(*values) {
+                    *out = index.to_le_bytes();
                 }
             }
         }

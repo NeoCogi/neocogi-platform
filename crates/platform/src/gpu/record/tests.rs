@@ -913,7 +913,25 @@ fn sampled_and_uniform_versions_are_captured_per_draw() {
     let mut view = device.begin_view(frame.as_com_mut(), root(), factory.as_com_ref()).into_result().unwrap();
 
     device.bind_pipeline(view.as_com_mut(), pipeline.as_com_ref()).into_result().unwrap();
-    let geometry = triangle(&mut device, &factory, &vertices);
+    use crate::gpu::resource::VALIDATED;
+    VALIDATED.set(0);
+    let streams = [VertexStream {
+        slot: 0,
+        buffer: vertices.as_com_ref(),
+        first_element: 0,
+    }];
+    let geometry = create_geometry(
+        device.encoder(),
+        factory.as_com_ref(),
+        GeometryDesc::IndexedU16 {
+            streams: &streams,
+            indices: &[0, 1, 2],
+            usage: GpuBufferUsage::Dynamic,
+        },
+        &[GpuDrawRange { first: 0, count: 3 }],
+    )
+    .unwrap();
+    assert_eq!(VALIDATED.get(), 3);
     device
         .bind_texture(view.as_com_mut(), GpuShaderStage::Fragment, 0, texture.as_com_ref(), sampler.as_com_ref())
         .into_result()
@@ -934,6 +952,7 @@ fn sampled_and_uniform_versions_are_captured_per_draw() {
     let b = floats(&[0.5; 4]);
     crate::gpu::testing::write_buffer(&mut device, uniform.as_com_mut(), 256, &b).unwrap();
     device.draw_geometry(view.as_com_mut(), geometry.as_com_ref(), 0, 1).into_result().unwrap();
+    assert_eq!(VALIDATED.get(), 3);
     device.end_view(view.as_com_mut()).into_result().unwrap();
     let owner = device.take_block(frame.as_com_mut()).into_result().unwrap();
     let block = device.block_snapshot(owner.as_com_ref()).unwrap();
@@ -1082,7 +1101,10 @@ fn pending_draw_capacity_tracks_the_selected_binding_kinds() {
 #[test]
 fn draw_work_is_independent_of_the_number_of_indices() {
     use crate::gpu::resource::VALIDATED;
-    for short in [true, false] {
+    for (short, usage) in [true, false]
+        .into_iter()
+        .flat_map(|short| [GpuBufferUsage::Static, GpuBufferUsage::Dynamic, GpuBufferUsage::Streamed].map(|usage| (short, usage)))
+    {
         let mut device = new_device(ComArc::new(
             neocogi_platform::render::compiler::CompilerObject::new(neocogi_platform::render::shader::ShaderTarget::Wgsl).unwrap(),
         ));
@@ -1105,13 +1127,13 @@ fn draw_work_is_independent_of_the_number_of_indices() {
             GeometryDesc::IndexedU16 {
                 streams: &streams,
                 indices: &[0, 1, 2, 0, 2, 1],
-                usage: GpuBufferUsage::Static,
+                usage,
             }
         } else {
             GeometryDesc::IndexedU32 {
                 streams: &streams,
                 indices: &[0, 1, 2, 0, 2, 1],
-                usage: GpuBufferUsage::Streamed,
+                usage,
             }
         };
         VALIDATED.set(0);
@@ -1119,6 +1141,20 @@ fn draw_work_is_independent_of_the_number_of_indices() {
         assert_eq!(VALIDATED.get(), 6);
         crate::gpu::testing::write_buffer(&mut device, vertices.as_com_mut(), 0, &floats(&[0.5])).unwrap();
         drop(vertices);
+        assert_eq!(VALIDATED.get(), 6);
+        let update = |device: &mut Fixture, geometry: &mut ComBox<IGpuGeometryAbi>| {
+            if short {
+                device.update_indices_u16(geometry.as_com_mut(), NcCopyFromBufferOffset::new(3, &[1, 0, 2]))
+            } else {
+                device.update_indices_u32(geometry.as_com_mut(), NcCopyFromBufferOffset::new(3, &[1, 0, 2]))
+            }
+        };
+        // Dynamic indices have only one slot. Update before the first capture.
+        if usage == GpuBufferUsage::Dynamic {
+            assert_eq!(update(&mut device, &mut geometry), ComResult::Ok(()));
+        }
+        let initial = if usage == GpuBufferUsage::Dynamic { 9 } else { 6 };
+        assert_eq!(VALIDATED.get(), initial);
         let pipeline = vertex_pipeline(&mut device, &factory);
         let mut frame = device.begin_frame().into_result().unwrap();
         let mut view = device.begin_view(frame.as_com_mut(), root(), factory.as_com_ref()).into_result().unwrap();
@@ -1126,20 +1162,14 @@ fn draw_work_is_independent_of_the_number_of_indices() {
         for i in 0..1000 {
             device.draw_geometry(view.as_com_mut(), geometry.as_com_ref(), i % 3, 1).into_result().unwrap();
         }
-        assert_eq!(VALIDATED.get(), 6);
-        if short {
-            assert_eq!(
-                device.update_indices_u16(geometry.as_com_mut(), NcCopyFromBufferOffset::new(3, &[1, 0, 2])),
-                ComResult::Err(RENDER_E_PERMISSION)
-            );
-        } else {
-            device
-                .update_indices_u32(geometry.as_com_mut(), NcCopyFromBufferOffset::new(3, &[1, 0, 2]))
-                .into_result()
-                .unwrap();
+        assert_eq!(VALIDATED.get(), initial);
+        if usage == GpuBufferUsage::Static {
+            assert_eq!(update(&mut device, &mut geometry), ComResult::Err(RENDER_E_PERMISSION));
+        } else if usage == GpuBufferUsage::Streamed {
+            assert_eq!(update(&mut device, &mut geometry), ComResult::Ok(()));
         }
         device.draw_geometry(view.as_com_mut(), geometry.as_com_ref(), 1, 1).into_result().unwrap();
-        assert_eq!(VALIDATED.get(), if short { 6 } else { 9 });
+        assert_eq!(VALIDATED.get(), if usage == GpuBufferUsage::Static { 6 } else { 9 });
         drop(geometry);
         device.end_view(view.as_com_mut()).into_result().unwrap();
         let owner = device.take_block(frame.as_com_mut()).into_result().unwrap();
@@ -1152,19 +1182,39 @@ fn draw_work_is_independent_of_the_number_of_indices() {
         assert_eq!(&a.vertex_buffers[0].buffer.bytes.as_slice()[..4], &0.5f32.to_le_bytes());
         let a = &a.index.as_ref().unwrap().buffer;
         let b = &b.index.as_ref().unwrap().buffer;
-        assert_eq!(Rc::ptr_eq(a, b), short);
-        if short {
-            assert_eq!(&a.bytes.as_slice()[6..], &[0, 0, 2, 0, 1, 0]);
-        } else {
-            assert_eq!(&a.bytes.as_slice()[12..], &[0, 0, 0, 0, 2, 0, 0, 0, 1, 0, 0, 0]);
-            assert_eq!(b.bytes.as_slice(), &[0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 1, 0, 0, 0, 0, 0, 0, 0, 2, 0, 0, 0]);
-        }
+        assert_eq!(Rc::ptr_eq(a, b), usage != GpuBufferUsage::Streamed);
+        let encode = |indices: [u32; 6]| -> Vec<u8> {
+            if short {
+                indices.into_iter().flat_map(|i| (i as u16).to_le_bytes()).collect()
+            } else {
+                indices.into_iter().flat_map(u32::to_le_bytes).collect()
+            }
+        };
+        let original = encode([0, 1, 2, 0, 2, 1]);
+        let preserved = encode([0, 1, 2, 1, 0, 2]);
+        let replaced = encode([0, 0, 0, 1, 0, 2]);
+        let first = if usage == GpuBufferUsage::Dynamic { &preserved } else { &original };
+        let last = if usage == GpuBufferUsage::Streamed { &replaced } else { first };
+        assert_eq!(a.bytes.as_slice(), first);
+        assert_eq!(b.bytes.as_slice(), last);
     }
 }
 
 /// Reuse the same sparse pipeline with the second attribute supplied either
 /// per vertex or per instance. Reverse declaration order to exercise slot lookup.
 fn paired_pipeline(device: &mut Fixture, factory: &ComArc<IRenderResourcesAbi>, step: GpuStepMode, stride: u32) -> ComBox<IGpuPipelineAbi> {
+    paired_layout(device, factory, GpuStepMode::Vertex, step, stride, 0)
+}
+
+/// Choose each slot's step independently and slide the second attribute within its record.
+fn paired_layout(
+    device: &mut Fixture,
+    factory: &ComArc<IRenderResourcesAbi>,
+    first_step: GpuStepMode,
+    step: GpuStepMode,
+    stride: u32,
+    offset: u32,
+) -> ComBox<IGpuPipelineAbi> {
     const CODE: &str = r#"(module
   (vertex vs ((position vec3 (location 0)) (offset vec2 (location 1))) (returns vec4 (builtin position))
     (return (vec4 (+ (. position xy) offset) (. position z) 1.0)))
@@ -1175,11 +1225,7 @@ fn paired_pipeline(device: &mut Fixture, factory: &ComArc<IRenderResourcesAbi>, 
         CODE,
         vec![
             GpuVertexBufferLayout { slot: 7, stride, step },
-            GpuVertexBufferLayout {
-                slot: 0,
-                stride: 12,
-                step: GpuStepMode::Vertex,
-            },
+            GpuVertexBufferLayout { slot: 0, stride: 12, step: first_step },
         ],
         vec![
             GpuVertexAttribute {
@@ -1192,11 +1238,115 @@ fn paired_pipeline(device: &mut Fixture, factory: &ComArc<IRenderResourcesAbi>, 
                 location: 1,
                 slot: 7,
                 format: GpuVertexFormat::Float32x2,
-                offset: 0,
+                offset,
             },
         ],
         Vec::new(),
     )
+}
+
+/// Both shader inputs advance per instance. Even the largest portable index
+/// must leave their bounds and offsets independent of the geometry's count.
+#[test]
+fn instance_only_draws_resolve_each_binding_and_skip_empty_commands() {
+    use crate::gpu::resource::VALIDATED;
+    let mut device = new_device(ComArc::new(
+        neocogi_platform::render::compiler::CompilerObject::new(neocogi_platform::render::shader::ShaderTarget::Wgsl).unwrap(),
+    ));
+    let (_owner, factory) = resource_group(&mut device, Default::default());
+    let mut positions = device
+        .create_streamed_buffer(factory.as_com_ref(), GpuBufferDesc::Vertex { element_count: 5, stride: 12 })
+        .into_result()
+        .unwrap();
+    let offsets = GpuBufferDesc::Vertex { element_count: 3, stride: 8 };
+    let mut first = device.create_streamed_buffer(factory.as_com_ref(), offsets).into_result().unwrap();
+    let mut second = device.create_dynamic_buffer(factory.as_com_ref(), offsets).into_result().unwrap();
+    let ranges = [GpuDrawRange { first: 0, count: 3 }, GpuDrawRange { first: 3, count: 0 }];
+    VALIDATED.set(0);
+    let mesh = create_geometry(
+        device.encoder(),
+        factory.as_com_ref(),
+        GeometryDesc::IndexedU32 {
+            streams: &[],
+            indices: &[0x00ff_ffff, 1, 2],
+            usage: GpuBufferUsage::Dynamic,
+        },
+        &ranges,
+    )
+    .unwrap();
+    assert_eq!(VALIDATED.get(), 3);
+    let pipeline = paired_layout(&mut device, &factory, GpuStepMode::Instance, GpuStepMode::Instance, 8, 0);
+    let mut frame = device.begin_frame().into_result().unwrap();
+    let mut view = device.begin_view(frame.as_com_mut(), root(), factory.as_com_ref()).into_result().unwrap();
+    device.bind_pipeline(view.as_com_mut(), pipeline.as_com_ref()).into_result().unwrap();
+    device
+        .bind_instance_buffer(view.as_com_mut(), 0, positions.as_com_ref(), 2)
+        .into_result()
+        .unwrap();
+    device.bind_instance_buffer(view.as_com_mut(), 7, first.as_com_ref(), 1).into_result().unwrap();
+
+    // Select new versions after binding. Only the draw freezes a stream.
+    crate::gpu::testing::write_buffer(&mut device, positions.as_com_mut(), 24, &[7]).unwrap();
+    crate::gpu::testing::write_buffer(&mut device, first.as_com_mut(), 8, &[3]).unwrap();
+    assert_eq!(VALIDATED.get(), 3);
+    device.draw_geometry(view.as_com_mut(), mesh.as_com_ref(), 1, 8).into_result().unwrap();
+    device.draw_geometry(view.as_com_mut(), mesh.as_com_ref(), 0, 0).into_result().unwrap();
+    device.draw_geometry(view.as_com_mut(), mesh.as_com_ref(), 0, 2).into_result().unwrap();
+    device.bind_instance_buffer(view.as_com_mut(), 7, second.as_com_ref(), 0).into_result().unwrap();
+    crate::gpu::testing::write_buffer(&mut device, second.as_com_mut(), 0, &[9]).unwrap();
+    device.draw_geometry(view.as_com_mut(), mesh.as_com_ref(), 0, 3).into_result().unwrap();
+    assert_eq!(VALIDATED.get(), 3);
+    device.end_view(view.as_com_mut()).into_result().unwrap();
+    let owner = device.take_block(frame.as_com_mut()).into_result().unwrap();
+    device.end_frame(frame.as_com_mut()).into_result().unwrap();
+    let block = device.block_snapshot(owner.as_com_ref()).unwrap();
+    let [Command::Draw(a), Command::Draw(b)] = &block.commands()[1..] else {
+        panic!("only the two nonempty draws should follow depth initialization")
+    };
+    let [a_position, b_position] = [a, b].map(|draw| draw.vertex_buffers.iter().find(|stream| stream.slot == 0).unwrap());
+    let [a_offset, b_offset] = [a, b].map(|draw| draw.vertex_buffers.iter().find(|stream| stream.slot == 7).unwrap());
+    assert!(matches!(a.range, DrawRange::Indices { instances: 2, .. }));
+    assert!(matches!(b.range, DrawRange::Indices { instances: 3, .. }));
+    assert!(Rc::ptr_eq(&a_position.buffer, &b_position.buffer));
+    assert!(!Rc::ptr_eq(&a_offset.buffer, &b_offset.buffer));
+    for (stream, offset, byte) in [(a_position, 24, 7), (b_position, 24, 7), (a_offset, 8, 3), (b_offset, 0, 9)] {
+        assert_eq!(stream.offset, offset);
+        assert_eq!(stream.buffer.bytes.as_slice()[offset as usize], byte);
+    }
+
+    // An empty draw still checks the pipeline's required instance inputs.
+    for (binding, expire, ordinal, instances, error) in [
+        (Some(&positions), false, 0, 1, NC_E_INVALID_ARG),
+        (Some(&first), false, 0, 3, NC_E_OUT_OF_RANGE),
+        (None, false, 1, 8, RENDER_E_STATE),
+        (None, false, 0, 0, RENDER_E_STATE),
+        (None, true, 1, 8, NC_E_DROPPED),
+        (None, true, 0, 0, NC_E_DROPPED),
+    ] {
+        let mut frame = device.begin_frame().into_result().unwrap();
+        let mut view = device.begin_view(frame.as_com_mut(), root(), factory.as_com_ref()).into_result().unwrap();
+        device.bind_pipeline(view.as_com_mut(), pipeline.as_com_ref()).into_result().unwrap();
+        device
+            .bind_instance_buffer(view.as_com_mut(), 0, positions.as_com_ref(), 2)
+            .into_result()
+            .unwrap();
+        if let Some(buffer) = binding {
+            device.bind_instance_buffer(view.as_com_mut(), 7, buffer.as_com_ref(), 1).into_result().unwrap();
+        } else if expire {
+            let expired = device.create_dynamic_buffer(factory.as_com_ref(), offsets).into_result().unwrap();
+            device
+                .bind_instance_buffer(view.as_com_mut(), 7, expired.as_com_ref(), 1)
+                .into_result()
+                .unwrap();
+            drop(expired);
+        }
+        assert_eq!(
+            device.draw_geometry(view.as_com_mut(), mesh.as_com_ref(), ordinal, instances),
+            ComResult::Err(error)
+        );
+        device.abort_frame(frame.as_com_mut()).into_result().unwrap();
+    }
+    assert_eq!(VALIDATED.get(), 3);
 }
 
 /// A geometry reference preserves storage without reviving a view's weak binding.
@@ -1234,6 +1384,7 @@ fn shared_vertex_storage_outlives_only_the_public_bindings_that_own_it() {
     let ordinary = vertex_pipeline(&mut device, &factory);
     let instances = paired_pipeline(&mut device, &factory, GpuStepMode::Instance, 12);
     let vertices = paired_pipeline(&mut device, &factory, GpuStepMode::Vertex, 12);
+    let shifted = paired_layout(&mut device, &factory, GpuStepMode::Vertex, GpuStepMode::Vertex, 12, 4);
     let mismatch = paired_pipeline(&mut device, &factory, GpuStepMode::Vertex, 8);
     let mut frame = device.begin_frame().into_result().unwrap();
     let mut view = device.begin_view(frame.as_com_mut(), root(), factory.as_com_ref()).into_result().unwrap();
@@ -1241,12 +1392,15 @@ fn shared_vertex_storage_outlives_only_the_public_bindings_that_own_it() {
     device.bind_instance_buffer(view.as_com_mut(), 7, v.as_com_ref(), 1).into_result().unwrap();
     crate::gpu::testing::write_buffer(&mut device, v.as_com_mut(), 12, &floats(&[0.5])).unwrap();
     device.draw_geometry(view.as_com_mut(), a.as_com_ref(), 0, 3).into_result().unwrap();
+    let expired = v.as_com_ref().as_raw().object as usize;
     drop(v);
-    let _replacement = positions(&mut device, &factory, floats(&[1.0; 12]));
+    let replacement = positions(&mut device, &factory, floats(&[1.0; 12]));
+    device.reuse_buffer_address(expired, replacement.as_com_ref());
     device.bind_pipeline(view.as_com_mut(), ordinary.as_com_ref()).into_result().unwrap();
     device.draw_geometry(view.as_com_mut(), a.as_com_ref(), 0, 1).into_result().unwrap();
     device.bind_pipeline(view.as_com_mut(), instances.as_com_ref()).into_result().unwrap();
     assert_eq!(device.draw_geometry(view.as_com_mut(), a.as_com_ref(), 0, 1), ComResult::Err(NC_E_DROPPED));
+    drop(replacement);
     device.abort_frame(frame.as_com_mut()).into_result().unwrap();
     for (pipeline, mesh, error) in [
         (&ordinary, &b, NC_E_INVALID_ARG),
@@ -1261,7 +1415,7 @@ fn shared_vertex_storage_outlives_only_the_public_bindings_that_own_it() {
     }
     let mut frame = device.begin_frame().into_result().unwrap();
     let mut view = device.begin_view(frame.as_com_mut(), root(), factory.as_com_ref()).into_result().unwrap();
-    for (pipeline, mesh) in [(&ordinary, &a), (&vertices, &b)] {
+    for (pipeline, mesh) in [(&ordinary, &a), (&vertices, &b), (&shifted, &b)] {
         device.bind_pipeline(view.as_com_mut(), pipeline.as_com_ref()).into_result().unwrap();
         device.draw_geometry(view.as_com_mut(), mesh.as_com_ref(), 0, 1).into_result().unwrap();
     }
@@ -1273,6 +1427,14 @@ fn shared_vertex_storage_outlives_only_the_public_bindings_that_own_it() {
     let Command::Draw(draw) = &block.commands[2] else { panic!("paired streams") };
     assert_eq!(draw.vertex_buffers.len(), 2);
     let second = draw.vertex_buffers.iter().find(|binding| binding.slot == 7).unwrap();
+    let Command::Draw(changed) = &block.commands[3] else {
+        panic!("shifted attribute")
+    };
+    let shifted = changed.vertex_buffers.iter().find(|binding| binding.slot == 7).unwrap();
+    assert_eq!(draw.pipeline.attributes()[1].offset, 0);
+    assert_eq!(changed.pipeline.attributes()[1].offset, 4);
+    assert_eq!(shifted.offset, second.offset);
+    assert!(Rc::ptr_eq(&shifted.buffer, &second.buffer));
     assert_eq!(second.offset, 12);
     assert_eq!(&second.buffer.bytes.as_slice()[12..16], &0.5f32.to_le_bytes());
 }

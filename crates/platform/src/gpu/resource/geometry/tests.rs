@@ -30,6 +30,57 @@ fn snapshot(gpu: &mut Fixture, handle: &ComBox<IGpuGeometryAbi>) -> Rc<BufferVer
         .buffer
 }
 
+/// Remaining capacity is the minimum across independent sparse streams.
+/// A base at the end of either source cannot supply even its first record.
+#[test]
+fn distinct_streams_use_the_tightest_remaining_record_count() {
+    let (mut gpu, _group, r) = setup(true);
+    let a = gpu
+        .create_dynamic_buffer(r.as_com_ref(), GpuBufferDesc::Vertex { element_count: 5, stride: 252 })
+        .into_result()
+        .unwrap();
+    let b = gpu
+        .create_dynamic_buffer(r.as_com_ref(), GpuBufferDesc::Vertex { element_count: 8, stride: 8 })
+        .into_result()
+        .unwrap();
+    let before = gpu.live_bytes(r.as_com_ref()).unwrap();
+    for (first, second, index, error) in [
+        (1, 2, 3, None),
+        (1, 2, 4, Some(NC_E_OUT_OF_RANGE)),
+        (1, 6, 2, Some(NC_E_OUT_OF_RANGE)),
+        (5, 0, 0, Some(NC_E_OUT_OF_RANGE)),
+        (0, 8, 0, Some(NC_E_OUT_OF_RANGE)),
+    ] {
+        let streams = [
+            VertexStream {
+                slot: 0,
+                buffer: a.as_com_ref(),
+                first_element: first,
+            },
+            VertexStream {
+                slot: 7,
+                buffer: b.as_com_ref(),
+                first_element: second,
+            },
+        ];
+        let desc = GeometryDesc::IndexedU16 {
+            streams: &streams,
+            usage: GpuBufferUsage::Static,
+            indices: &[0, 0, index],
+        };
+        assert_eq!(create_geometry(gpu.encoder(), r.as_com_ref(), desc, TRIANGLE).err(), error);
+        // Isolate base validation from any index or range that needs a record.
+        let empty = [GpuDrawRange { first: 0, count: 0 }];
+        let vertices = GeometryDesc::Vertices { streams: &streams };
+        let invalid_base = first == 5 || second == 8;
+        assert_eq!(
+            create_geometry(gpu.encoder(), r.as_com_ref(), vertices, &empty).err(),
+            invalid_base.then_some(NC_E_OUT_OF_RANGE)
+        );
+        assert_eq!(gpu.live_bytes(r.as_com_ref()).unwrap(), before);
+    }
+}
+
 /// A gap cannot hide an invalid vertex. Later updates validate only the supplied elements.
 #[test]
 fn sparse_shared_streams_bound_all_indices_and_dynamic_writes_are_atomic() {
@@ -120,12 +171,27 @@ fn streamed_indices_preserve_captures_and_reuse_retired_slots() {
     .unwrap();
     let charge = gpu.live_bytes(r.as_com_ref()).unwrap();
     let a = snapshot(&mut gpu, &mesh);
+    let initial = gpu.tables().geometries.get(mesh.as_com_ref()).unwrap().audit_indices();
+    assert_eq!(
+        gpu.update_indices_u32(mesh.as_com_mut(), NcCopyFromBufferOffset::new(3, &[])),
+        ComResult::Ok(())
+    );
+    assert_eq!(
+        gpu.update_indices_u32(mesh.as_com_mut(), NcCopyFromBufferOffset::new(u64::MAX, &[0])),
+        ComResult::Err(NC_E_OUT_OF_RANGE)
+    );
+    assert_eq!(
+        gpu.update_indices_u16(mesh.as_com_mut(), NcCopyFromBufferOffset::new(0, &[0])),
+        ComResult::Err(NC_E_INVALID_ARG)
+    );
     for (value, status) in [(1 << 24, NC_E_OUT_OF_RANGE), (u32::MAX, NC_E_INVALID_ARG)] {
         assert_eq!(
-            gpu.update_indices_u32(mesh.as_com_mut(), NcCopyFromBufferOffset::new(0, &[value])),
+            gpu.update_indices_u32(mesh.as_com_mut(), NcCopyFromBufferOffset::new(0, &[1, 2, value])),
             ComResult::Err(status)
         );
         assert!(Rc::ptr_eq(&a, &snapshot(&mut gpu, &mesh)));
+        assert_eq!(gpu.tables().geometries.get(mesh.as_com_ref()).unwrap().audit_indices(), initial);
+        assert_eq!(gpu.live_bytes(r.as_com_ref()).unwrap(), charge);
     }
     gpu.update_indices_u32(mesh.as_com_mut(), NcCopyFromBufferOffset::new(1, &[0xff_ffff]))
         .into_result()
