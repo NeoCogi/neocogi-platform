@@ -598,6 +598,11 @@ cargo tools profile-shaders --backend vulkan --output /tmp/shaders-current \
   --reference /tmp/shaders-previous/candidate --perf --intel-stats
 ```
 
+By default both glTF viewers wait 8 ms between completed frames.
+`--no-frame-cap` skips that delay for every glTF invocation on both sides
+of the comparison. The report records `no_frame_cap`. Triangle has no
+equivalent delay. Presentation and retries can still limit throughput.
+
 Use `glow` and `wgpu` for the other backends to cover all three encodings. Each
 command exports its enabled writers' artifacts, builds the normal single
 min-size library, and runs Triangle, Damaged Helmet and BrainStem. The corpus also

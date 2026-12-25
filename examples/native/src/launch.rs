@@ -36,6 +36,8 @@ struct Options {
     exposure: f32,
     /// Background visibility; hiding it leaves material lighting enabled.
     skybox: bool,
+    /// Skip the delay between successful frames when profiling.
+    no_frame_cap: bool,
     /// Optional bounded run for acceptance; absent keeps the interactive viewer open.
     frames: Option<u64>,
     /// Explicit fixed animation sample for reproducible inspection; absent uses elapsed seconds.
@@ -52,6 +54,7 @@ impl Options {
         let mut environment = None;
         let mut exposure = 1.0;
         let mut skybox = true;
+        let mut no_frame_cap = false;
         let mut frames = None;
         let mut time = None;
         while let Some(option) = args.next() {
@@ -68,6 +71,10 @@ impl Options {
                     return Err("--ncb may be specified only once".into());
                 }
                 source = Source::Ncb;
+                continue;
+            }
+            if option == "--no-frame-cap" {
+                no_frame_cap = true;
                 continue;
             }
             if option == "--no-skybox" {
@@ -102,7 +109,7 @@ impl Options {
         }
         if help {
             println!(
-                "{model}: [--backend NAME] [--ncb] [--asset PATH] [--environment HDR] [--exposure MULTIPLIER] [--no-skybox] [--frames N] [--time SECONDS]\nLeft drag: arcball rotation. Right/middle drag: pan. Wheel: zoom. R: reset. B: skybox. Space: pause. Escape: close."
+                "{model}: [--backend NAME] [--ncb] [--asset PATH] [--environment HDR] [--exposure MULTIPLIER] [--no-skybox] [--no-frame-cap] [--frames N] [--time SECONDS]\n--no-frame-cap skips the 8 ms delay after each rendered frame. Presentation may still block.\nLeft drag: arcball rotation. Right/middle drag: pan. Wheel: zoom. R: reset. B: skybox. Space: pause. Escape: close."
             );
             return Ok(None);
         }
@@ -123,6 +130,7 @@ impl Options {
             environment: environment.unwrap_or_else(|| assets.join("Cannon_Exterior.hdr")),
             exposure,
             skybox,
+            no_frame_cap,
             frames,
             time,
         }))
@@ -153,6 +161,7 @@ pub fn run(model: &str) -> Result<(), String> {
         playback: options.time.map_or(Playback::Live, Playback::Fixed),
         exposure: options.exposure,
         skybox: options.skybox,
+        no_frame_cap: options.no_frame_cap,
     };
     let rendered = session
         .run(
@@ -178,6 +187,24 @@ pub fn run(model: &str) -> Result<(), String> {
 #[cfg(test)]
 mod tests {
     use super::*;
+    /// Pacing is independent of the frame limit, animation clock and background.
+    #[test]
+    fn frame_cap_is_opt_out_for_both_viewers() {
+        for model in ["BrainStem", "DamagedHelmet"] {
+            let parse = |args: &[&str]| Options::parse(model, args.iter().map(|v| v.to_string()));
+            assert!(!parse(&[]).unwrap().unwrap().no_frame_cap);
+            assert!(!parse(&["--frames", "2", "--time", "0"]).unwrap().unwrap().no_frame_cap);
+            let live = parse(&["--no-frame-cap"]).unwrap().unwrap();
+            assert!(live.no_frame_cap && live.skybox);
+            assert_eq!((live.frames, live.time), (None, None));
+            let fixed = parse(&["--frames", "5", "--no-frame-cap", "--time", "1", "--no-skybox"]).unwrap().unwrap();
+            assert!(fixed.no_frame_cap && !fixed.skybox);
+            assert_eq!((fixed.frames, fixed.time), (Some(5), Some(1.)));
+            assert!(parse(&["--no-frame-cap", "false"]).is_err());
+            assert!(parse(&["--no-frame-cap", "--frames", "0"]).is_err());
+        }
+    }
+
     /// Options reject malformed values before any display/host interaction.
     #[test]
     fn command_line_is_checked_before_window_creation() {

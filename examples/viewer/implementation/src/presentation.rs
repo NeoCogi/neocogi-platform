@@ -720,14 +720,20 @@ fn present(
                     &lighting,
                     rendered + 1,
                 ) {
-                    Ok(()) => rendered += 1,
+                    Ok(()) => {
+                        rendered += 1;
+                        if options.frames != 0 && rendered >= options.frames {
+                            break;
+                        }
+                        if options.no_frame_cap {
+                            continue;
+                        }
+                    }
                     Err(error) if error.status == RENDER_E_WINDOW_RETRY => {}
                     Err(error) => return Err(error),
                 }
-                if options.frames != 0 && rendered >= options.frames {
-                    break;
-                }
             }
+            // Always back off on suspension or retry, even during an uncapped run.
             std::thread::sleep(Duration::from_millis(8));
         }
         Ok(rendered)

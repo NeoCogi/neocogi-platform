@@ -138,6 +138,7 @@ fn viewer_session_outlives_source_and_reports_a_single_run() {
                     playback: Playback::Live,
                     exposure: 1.,
                     skybox: false,
+                    no_frame_cap: false,
                 },
             )
             .into_result()
@@ -167,6 +168,7 @@ fn viewer_first_attempt_validation_is_durable() {
         playback: Playback::Live,
         exposure: 1.,
         skybox: false,
+        no_frame_cap: false,
     };
     let cases = [
         (1, &b"title"[..], 0, &b"missing.hdr"[..], defaults, "title"),
@@ -277,6 +279,7 @@ fn viewer_success_keeps_an_empty_diagnostic_after_release() {
                     frames: 1,
                     exposure: 1.,
                     skybox: false,
+                    no_frame_cap: false,
                     playback: Playback::Fixed(0.)
                 }
             )
@@ -293,6 +296,7 @@ fn viewer_success_keeps_an_empty_diagnostic_after_release() {
                     frames: 1,
                     exposure: 1.,
                     skybox: false,
+                    no_frame_cap: false,
                     playback: Playback::Live
                 }
             )

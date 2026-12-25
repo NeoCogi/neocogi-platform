@@ -52,6 +52,12 @@ cargo tools profile-shaders --backend vulkan --output /tmp/shaders-current \
   --reference /tmp/shaders-previous/candidate --perf --intel-stats
 ```
 
+Add `--no-frame-cap` to skip the 8 ms delay between successful glTF frames
+for profiling. Both reference and candidate viewers must support the flag.
+The same setting applies to warmups, timed runs and driver diagnostics.
+Triangle already runs without this delay. The JSON field `no_frame_cap`
+records the choice. Presentation can still block.
+
 The optional reference must be a trusted deployment of the same three programs,
 including their matching plugins under `lib/` and assets. Runs alternate reference
 and candidate. A candidate/reference median elapsed-time ratio above 1.2 fails;

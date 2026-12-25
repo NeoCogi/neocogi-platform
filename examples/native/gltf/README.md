@@ -98,6 +98,19 @@ loads a local compatible asset, and `--help` lists options without creating a wi
 sets a positive linear exposure factor (default 1); `--no-skybox` hides the
 background while retaining HDR reflections and material illumination.
 
+For profiling, pass `--no-frame-cap` to either viewer. By default the viewer
+sleeps for 8 ms between completed frames. The flag skips that delay while
+keeping input polling, presentation and the wait on suspension or retry.
+The driver or compositor may still limit frame rate. Rebuild the viewer plugin
+and applications together when using dynamic loading.
+
+For example, with the min-size Vulkan library staged and assets installed,
+run the following command from the repository root.
+
+```sh
+cargo run --locked --profile min-size -p neocogi-platform-examples --bin gltf_brainstem --no-default-features --features dynamic -- --backend vulkan --no-frame-cap --frames 1000 --time 1
+```
+
 Before normalization the fragment shader divides the eye ray and geometric
 normal by their largest absolute component. This keeps lighting stable when
 the fitted scene changes units. For very large fitted views (absolute clip-w

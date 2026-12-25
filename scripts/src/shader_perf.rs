@@ -26,6 +26,8 @@ pub(crate) struct Options {
     pub reference: Option<PathBuf>,
     /// Fixed number of frames, with a fixed animation pose in the glTF workloads.
     pub frames: u32,
+    /// Skip the glTF viewer delay in every variant, including warmups.
+    pub no_frame_cap: bool,
     /// Repetitions used for medians, alternating reference and candidate.
     pub runs: u32,
     /// Configured acceptable candidate/reference elapsed-time ratio.
@@ -93,6 +95,8 @@ struct Measurements {
     rustc: String,
     /// Rendered frames for each measured process, after an unmeasured warmup.
     frames: u32,
+    /// Whether the glTF viewers skipped their post-frame delay.
+    no_frame_cap: bool,
     /// Number of repeated samples per variant.
     runs: u32,
     /// Profile used for the candidate provider and executables.
@@ -120,12 +124,15 @@ struct Measurements {
 }
 
 /// Correct application arguments, with runtime backend verification on both compared deployments.
-fn arguments(command: &mut Command, name: &str, backend: Backend, frames: u32) {
+fn arguments(command: &mut Command, name: &str, backend: Backend, frames: u32, no_frame_cap: bool) {
     command.args(["--backend", backend.name()]);
     if name == "triangle" {
         command.arg(frames.to_string());
     } else {
         command.args(["--frames", &frames.to_string(), "--time", &GLTF_TIME.to_string()]);
+        if no_frame_cap {
+            command.arg("--no-frame-cap");
+        }
     }
 }
 /// A successful interactive close may have produced fewer than the requested frames.
@@ -150,7 +157,7 @@ fn execute(options: &Options, root: &Path, name: &str, frames: u32, log: &Path, 
     } else {
         Command::new(executable(root, name))
     };
-    arguments(&mut command, name, options.backend, frames);
+    arguments(&mut command, name, options.backend, frames, options.no_frame_cap);
     command.current_dir(root).env_remove("INTEL_DEBUG").env_remove("MESA_SHADER_CACHE_DISABLE");
     if diagnostic {
         command.env("INTEL_DEBUG", "vs,fs").env("MESA_SHADER_CACHE_DISABLE", "true");
@@ -281,6 +288,7 @@ pub(crate) fn run(workspace: &Workspace, options: Options) -> Result<()> {
         shader_python: options.shader_python,
         rustc,
         frames: options.frames,
+        no_frame_cap: options.no_frame_cap,
         runs: options.runs,
         profile: deployment::PROFILE,
         warmup_frames: WARMUP_FRAMES,
@@ -386,6 +394,27 @@ pub(crate) fn run(workspace: &Workspace, options: Options) -> Result<()> {
 #[cfg(test)]
 mod tests {
     use super::*;
+    /// A reference and a candidate use the same command builder at every stage.
+    #[test]
+    fn frame_cap_option_only_changes_viewer_arguments() {
+        for name in APPLICATIONS {
+            for uncapped in [false, true] {
+                let mut command = Command::new(name);
+                arguments(&mut command, name, Backend::Vulkan, 42, uncapped);
+                let mut expected = vec!["--backend", "vulkan"];
+                if name == "triangle" {
+                    expected.push("42");
+                } else {
+                    expected.extend(["--frames", "42", "--time", "1"]);
+                    if uncapped {
+                        expected.push("--no-frame-cap");
+                    }
+                }
+                assert_eq!(command.get_args().collect::<Vec<_>>(), expected);
+            }
+        }
+    }
+
     /// Interactive success alone cannot qualify a short workload.
     #[test]
     fn qualification_requires_every_requested_frame() {

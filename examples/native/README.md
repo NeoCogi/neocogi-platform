@@ -79,6 +79,9 @@ backends or restore a deleted Platform, repeat `cargo tools stage-platform`
 with the desired backend and profile. Raw library builds leave the deployment
 unchanged. A plain application build never installs a Platform library.
 
+Both [glTF viewers](gltf/README.md) accept `--no-frame-cap` to skip their 8 ms
+delay between completed frames. Triangle has no such delay.
+
 For repeatable shader performance checks, use `cargo tools profile-shaders
 --backend vulkan --output /tmp/shaders-current` after fetching the assets. It
 validates the exact Triangle, mesh and skybox sources for all three shader outputs,

@@ -19,6 +19,9 @@ struct ViewerOptions {
     exposure: f32,
     /// Initial background visibility, independent of material lighting.
     skybox: bool,
+    /// Skip the viewer delay after a completed frame. Suspended and retrying
+    /// windows still wait, and the backend controls presentation timing.
+    no_frame_cap: bool,
     /// Live playback or a fixed time.
     playback: Playback,
 }

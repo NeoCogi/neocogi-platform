@@ -55,6 +55,9 @@ enum Operation {
         /// Rendered frames per timed application invocation; startup is included explicitly.
         #[arg(long, default_value_t = 300)]
         frames: u32,
+        /// Skip the 8 ms delay between completed frames in both glTF viewers.
+        #[arg(long)]
+        no_frame_cap: bool,
         /// Alternating repetitions per application and variant, after warmup.
         #[arg(long, default_value_t = 3)]
         runs: u32,
@@ -125,6 +128,7 @@ fn main() -> Result<()> {
             output,
             reference,
             frames,
+            no_frame_cap,
             runs,
             max_slowdown,
             perf,
@@ -137,6 +141,7 @@ fn main() -> Result<()> {
                 output,
                 reference,
                 frames,
+                no_frame_cap,
                 runs,
                 max_slowdown,
                 perf,

@@ -298,6 +298,7 @@ fn staged_viewer_shares_material_uploads_across_draws() {
                     frames: 2,
                     exposure: 1.,
                     skybox: false,
+                    no_frame_cap: false,
                     playback: Playback::Fixed(0.),
                 },
             )

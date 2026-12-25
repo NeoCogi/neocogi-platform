@@ -42,6 +42,7 @@ fn run(window: WindowParts, source: Source, asset: &Path) -> Result<u64, (NcStat
                 playback: Playback::Fixed(0.),
                 exposure: 1.,
                 skybox: false,
+                no_frame_cap: false,
             },
         )
         .into_result();
