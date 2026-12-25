@@ -176,14 +176,16 @@ fn compile_timings() {
         samples[4]
     }
 
+    // Both the direct and generated paths must use the same enabled dialects.
+    const SOURCES: &[(&str, &str)] = &[
+        ("sexp", TEXTURED),
+        #[cfg(feature = "shader-python")]
+        ("python", include_str!("../../examples/triangle.pysh")),
+    ];
     for target in targets() {
         let direct = Compiler::new(target).unwrap();
         let com: ComArc<ShaderCompilerAbi> = ComArc::new(CompilerObject::new(target).unwrap());
-        for (name, source) in [
-            ("sexp", TEXTURED),
-            #[cfg(feature = "shader-python")]
-            ("python", include_str!("../../examples/triangle.pysh")),
-        ] {
+        for &(name, source) in SOURCES {
             let stage = GpuShaderStage::Vertex;
             let rust_ns = median_ns(|| {
                 std::hint::black_box(direct.compile(stage, source, "vs", MAX_SHADER_ARTIFACT_BYTES).unwrap());

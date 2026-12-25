@@ -1247,3 +1247,83 @@ fn pipeline_rechecks_group_between_descriptor_callbacks() {
     assert_eq!(err, NC_E_DROPPED);
     assert_eq!(account.live_bytes(), before);
 }
+
+/// Exercise all paths through collection. An old drop can precede, follow
+/// or coincide with a temporary handle's release, even at the quota limit.
+#[test]
+fn temporary_and_out_of_order_releases_reclaim_exactly_the_dead_entries() {
+    let mut device = new_device(ComArc::new(
+        neocogi_platform::render::compiler::CompilerObject::new(neocogi_platform::render::shader::ShaderTarget::Wgsl).unwrap(),
+    ));
+    let (_controller, resources) = resource_group(
+        &mut device,
+        RenderGroupLimits {
+            resources: 3,
+            live_bytes: 12,
+            ..Default::default()
+        },
+    );
+    let oldest = buffer(&mut device, &resources, &[1; 4]);
+    let middle = buffer(&mut device, &resources, &[2; 4]);
+    for _ in 0..16 {
+        drop(buffer(&mut device, &resources, &[3; 4]));
+    }
+    let newest = buffer(&mut device, &resources, &[4; 4]);
+    drop(oldest);
+    let next = buffer(&mut device, &resources, &[5; 4]);
+    assert_eq!(
+        device.buffer_snapshot(resources.as_com_ref(), newest.as_com_ref()).unwrap().bytes().as_slice(),
+        &[4; 4]
+    );
+    drop((middle, next));
+    assert_eq!(device.live_bytes(resources.as_com_ref()).unwrap(), 4);
+    assert_eq!(device.tables().buffers.entries.len(), 1);
+    drop(newest);
+    assert_eq!(device.live_bytes(resources.as_com_ref()).unwrap(), 0);
+}
+
+/// A byte limit rejects before bulk reads. A late registration error must
+/// return both reservations so the identical request can immediately retry.
+#[test]
+fn static_byte_limit_and_final_reservation_failure_refund_the_candidate() {
+    let mut device = new_device(ComArc::new(
+        neocogi_platform::render::compiler::CompilerObject::new(neocogi_platform::render::shader::ShaderTarget::Wgsl).unwrap(),
+    ));
+    let (_controller, resources) = resource_group(
+        &mut device,
+        RenderGroupLimits {
+            resources: 1,
+            live_bytes: 8,
+            ..Default::default()
+        },
+    );
+    let (too_large, reads, _) = source(vec![7; 12], ReadMode::Exact);
+    assert_eq!(
+        device
+            .create_static_buffer(resources.as_com_ref(), GpuBufferDesc::Vertex { byte_len: 12 }, too_large.as_com_ref())
+            .into_result()
+            .err(),
+        Some(NC_E_OUT_OF_RANGE)
+    );
+    assert_eq!(reads.get(), 0);
+    let (bytes, reads, _) = source(vec![8; 8], ReadMode::Exact);
+    let desc = GpuBufferDesc::Vertex { byte_len: 8 };
+    device.fail_next_buffer_registration();
+    assert_eq!(
+        device
+            .create_static_buffer(resources.as_com_ref(), desc, bytes.as_com_ref())
+            .into_result()
+            .err(),
+        Some(NC_E_OUT_OF_MEMORY)
+    );
+    assert_eq!(reads.get(), 1);
+    assert_eq!(device.live_bytes(resources.as_com_ref()).unwrap(), 0);
+    let owner = device
+        .create_static_buffer(resources.as_com_ref(), desc, bytes.as_com_ref())
+        .into_result()
+        .unwrap();
+    assert_eq!(device.live_bytes(resources.as_com_ref()).unwrap(), 8);
+    assert_eq!(reads.get(), 2);
+    drop(owner);
+    assert_eq!(device.live_bytes(resources.as_com_ref()).unwrap(), 0);
+}

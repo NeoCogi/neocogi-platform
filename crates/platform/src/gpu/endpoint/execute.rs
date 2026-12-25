@@ -62,7 +62,6 @@ impl NativeDevice {
     /// The owner must supply matching live handles or dedicated GLES
     /// dispatch and keep them valid through its last release on this thread.
     #[cfg(not(target_arch = "wasm32"))]
-
     pub(crate) unsafe fn open(
         drawable: ComArc<IDrawableAbi>,
         actual: Size,

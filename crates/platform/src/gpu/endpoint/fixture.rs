@@ -125,9 +125,15 @@ impl<B: NativeResources> TestDevice<B> {
         // SAFETY: with_compiler established the exact type, the original allocation
         // is still live and the exclusive owner still has that same address.
         // The exclusive borrow of self outlives this SDK reborrow and precludes ABI calls.
-        Ok(unsafe { Device::<B, Cpu<B>>::borrow_abi_mut(object) }?)
+        unsafe { Device::<B, Cpu<B>>::borrow_abi_mut(object) }
     }
 
+    /// Force the next generated buffer creation through the allocation
+    /// failure path after all data and quota checks have succeeded.
+    #[cfg(test)]
+    pub(crate) fn fail_next_buffer_registration(&mut self) {
+        self.local().unwrap().resources.buffers.fail_next_reservation = true;
+    }
     /// Observe registrations only after releasing all unreachable owners.
     #[cfg(test)]
     pub(crate) fn tables(&mut self) -> &ResourceManager<B> {

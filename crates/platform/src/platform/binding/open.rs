@@ -30,7 +30,7 @@ struct Pending<'a> {
 }
 impl Drop for Pending<'_> {
     fn drop(&mut self) {
-        drop(self.gate.0.take());
+        self.gate.0.set(None);
     }
 }
 

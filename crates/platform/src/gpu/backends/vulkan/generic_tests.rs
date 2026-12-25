@@ -841,6 +841,9 @@ fn indexed_texture_case(operation: GpuBlendEquation, imported: bool) {
     let snapshot = gpu.block_snapshot(owner.as_com_ref()).unwrap();
     let prepared = executor.prepare(&snapshot, target.pass, target.signature).unwrap();
     drop((snapshot, owner, view, recording, vertices, indices, pipeline, image, sampler, vs, fs));
+    // This fixture separates the CPU recorder and the native executor.
+    // Release dead registrations before executing with only prepared owners.
+    gpu.maintain().unwrap();
 
     let clear = if operation == GpuBlendEquation::Min { [1.; 4] } else { [0., 0., 0., 1.] };
     target.render_color(&mut executor, vec![prepared], Size { width: 8, height: 8 }, clear);
@@ -1034,9 +1037,11 @@ fn logical_images_exceeding_native_dimensions_reject_before_native_allocation() 
         .unwrap();
     assert_eq!(core.memory_count.get(), 1);
     drop(native);
+    drop(valid);
+    gpu.maintain().unwrap();
     drop(executor);
     assert_eq!(core.memory_count.get(), 1, "returned version owns native storage beyond the driver");
-    drop((version, valid));
+    drop(version);
     assert_eq!(core.memory_count.get(), 0);
 }
 
@@ -1311,6 +1316,7 @@ fn observed_device_loss_rejects_previously_realized_native_storage() {
             .is_err()
     );
     drop((source, buffer, native));
+    gpu.maintain().unwrap();
     assert!(executor.collect().is_err());
     assert_eq!(core.live_allocations(), 0, "terminal admission must still drain safe native retirement");
 }
@@ -1352,6 +1358,7 @@ fn descriptor_capacity_reuses_only_after_final_prepared_and_completion_ownership
     target.render_color(&mut executor, vec![reused], Size { width: 8, height: 8 }, [0., 0., 0., 1.]);
     assert_eq!(target.read(&target.pixels), expected);
     drop((second, snapshot, owner));
+    gpu.maintain().unwrap();
     executor.collect().unwrap();
     assert_eq!(gpu.live_bytes(resources.as_com_ref()).unwrap(), 0);
     assert!(executor.pools.sets <= IDLE_DESCRIPTOR_SETS);
@@ -1567,6 +1574,7 @@ fn uncertain_texture_rewrites_exclude_uploads_and_other_compatible_executors() {
             .unwrap();
         assert_eq!(native.native.raw, handle);
         drop((native, changed, image));
+        gpu.maintain().unwrap();
         compatible.collect().unwrap();
         assert_eq!(core.live_allocations(), 0);
         assert_eq!(gpu.live_bytes(resources.as_com_ref()).unwrap(), 0);

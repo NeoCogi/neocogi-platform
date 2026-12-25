@@ -177,6 +177,9 @@ impl FrameCounters {
 }
 
 /// The sole CPU recording. Entering Idle releases the view, commands and counters together.
+/// The device owns one such value. Keep its storage across frames to avoid
+/// allocating the active variant on every begin_frame.
+#[allow(clippy::large_enum_variant)]
 enum Recording<B: NativeResources> {
     /// No active frame. Native submission is permitted.
     Idle,

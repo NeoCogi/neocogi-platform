@@ -447,6 +447,9 @@ fn indexed_texture_case(operation: GpuBlendEquation, imported: bool) {
     let snapshot = gpu.block_snapshot(owner.as_com_ref()).unwrap();
     let prepared = executor.prepare(&snapshot, wgpu::TextureFormat::Rgba8Unorm, true).unwrap();
     drop((snapshot, owner, view, recording, vertices, indices, pipeline, image, sampler, vs, fs));
+    // This fixture separates the CPU recorder and the native executor.
+    // Release dead registrations before executing with only prepared owners.
+    gpu.maintain().unwrap();
     let target = native.create_texture(&wgpu::TextureDescriptor {
         label: Some("indexed acceptance color"),
         size: wgpu::Extent3d {
@@ -746,6 +749,7 @@ fn partial_preparation_failure_keeps_resource_versions_charged_through_upload_co
             .prepare_texture(gpu.texture_snapshot(resources.as_com_ref(), retry.as_com_ref()).unwrap())
             .unwrap();
         drop(retry);
+        gpu.maintain().unwrap();
         native.poll(wgpu::PollType::wait_indefinitely()).unwrap();
         executor.collect().unwrap();
         assert_eq!(gpu.live_bytes(resources.as_com_ref()).unwrap(), 0);

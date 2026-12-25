@@ -132,6 +132,12 @@ impl<I> Binding<I> {
 pub(crate) struct Table<I, T> {
     /// Values are released on collection or when the device dies.
     entries: HashMap<usize, (Weak<Registration>, T)>,
+    /// Try the most recent address first when callers repeatedly replace a
+    /// temporary resource. This hint never determines identity or liveness.
+    recent: Option<usize>,
+    /// Unit tests can force try_reserve to fail without exhausting memory.
+    #[cfg(test)]
+    pub(crate) fail_next_reservation: bool,
     /// The table owns one reference, each live handle one more.
     live: Rc<()>,
     /// Only canonical addresses of this interface are accepted.
@@ -141,6 +147,9 @@ impl<I, T> Default for Table<I, T> {
     fn default() -> Self {
         Self {
             entries: HashMap::new(),
+            recent: None,
+            #[cfg(test)]
+            fail_next_reservation: false,
             live: Rc::new(()),
             interface: std::marker::PhantomData,
         }
@@ -154,8 +163,16 @@ impl<I: ComInterface, T> Table<I, T> {
     /// Register only an object this device just constructed. A failure drops the provisional value.
     pub(crate) fn insert(&mut self, handle: ComRef<'_, I>, marker: Weak<Registration>, value: T) -> Result<Binding<I>, NcStatus> {
         let object = handle.as_raw().object as usize;
-        self.entries.try_reserve(1).map_err(|_| NC_E_OUT_OF_MEMORY)?;
+        let additional = 1;
+        #[cfg(test)]
+        let additional = if std::mem::take(&mut self.fail_next_reservation) {
+            usize::MAX
+        } else {
+            additional
+        };
+        self.entries.try_reserve(additional).map_err(|_| NC_E_OUT_OF_MEMORY)?;
         self.entries.insert(object, (marker.clone(), value));
+        self.recent = Some(object);
         Ok(Binding {
             object,
             lifetime: marker,
@@ -205,6 +222,17 @@ impl<I: ComInterface, T> Table<I, T> {
     pub(crate) fn collect(&mut self) {
         // Clean tables take constant time, including during bulk creation.
         // Dropping an allocation can in turn release another public handle.
+        if self.entries.len() + 1 == Rc::strong_count(&self.live) {
+            return;
+        }
+        // Scanning capacity on every temporary release is costly after a
+        // large batch. Only a dead generation is eligible for removal.
+        if let Some(object) = self.recent.take()
+            && let std::collections::hash_map::Entry::Occupied(entry) = self.entries.entry(object)
+            && entry.get().0.strong_count() == 0
+        {
+            entry.remove();
+        }
         while self.entries.len() + 1 > Rc::strong_count(&self.live) {
             self.entries.retain(|_, (m, _)| m.strong_count() != 0);
         }
