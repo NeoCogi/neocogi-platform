@@ -23,7 +23,7 @@ fn uploaded_resource_slots_keep_native_names_across_uploads() {
     let foreign = super::super::tests::ForeignState::new(gl.clone());
     // Both upload paths must detach the target from neutral state. Exercise
     // the second write only after the first backing is reusable.
-    for desc in [GpuBufferDesc::Vertex { byte_len: 16 }, GpuBufferDesc::Index { byte_len: 16 }] {
+    for desc in [GpuBufferDesc::Vertex { element_count: 4, stride: 4 }, GpuBufferDesc::Index { byte_len: 16 }] {
         let mut buffer = gpu.create_dynamic_buffer(resources.as_com_ref(), desc).into_result().unwrap();
         let mut first = None;
         for fill in [1, 2] {

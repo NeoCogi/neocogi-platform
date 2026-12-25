@@ -71,7 +71,7 @@ fn selection_rechecks_group_before_publication_or_transfer() {
     let (mut device, probe, counts) = fixture();
     let image = device.create_texture(Size { width: 1, height: 1 }, InitialGpuData::None).unwrap();
     let (_sibling, other) = group(&mut device);
-    let desc = GpuBufferDesc::Vertex { byte_len: 4 };
+    let desc = GpuBufferDesc::Vertex { element_count: 1, stride: 4 };
     let sibling = device.create_dynamic_buffer(other.as_com_ref(), desc).into_result().unwrap();
     for close in [false, true] {
         for op in [Dynamic, Streamed, Static, Upload, Info, Read, Import, Prepare] {

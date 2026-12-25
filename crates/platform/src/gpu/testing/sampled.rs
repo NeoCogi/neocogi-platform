@@ -208,7 +208,7 @@ pub fn zero_storage_block(gpu: &mut IRenderDeviceWrapper, resources: &ComArc<IRe
         .into_result()
         .unwrap();
     let mut vertices = gpu
-        .create_streamed_buffer(resources.as_com_ref(), GpuBufferDesc::Vertex { byte_len: 48 })
+        .create_streamed_buffer(resources.as_com_ref(), GpuBufferDesc::Vertex { element_count: 3, stride: 16 })
         .into_result()
         .unwrap();
     let mut indices = gpu

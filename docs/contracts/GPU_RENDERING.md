@@ -94,6 +94,13 @@ or texture data. Pass the group's `IRenderResources` handle first. Static
 creation requires exact initial contents and forbids uploads. Dynamic and
 streamed creation take a descriptor and initialize storage to zero.
 
+A Vertex buffer contains `element_count` complete records with a fixed byte
+`stride` (4 through 252, divisible by four). Supply the final record's padding
+too. The product is the logical byte capacity and must fit the 64 MiB limit.
+The pipeline defines the attributes and must agree with the stored stride.
+Typed vertex buffers require the record size to equal `size_of::<T>()`.
+Untyped transfers can still update any valid byte interval within the buffer.
+
 The group controller holds the only strong reference to its open state.
 Closing or dropping it revokes admission even when clients retain resources.
 Each operation checks the group and physical owner before selecting storage

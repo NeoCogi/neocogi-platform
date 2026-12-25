@@ -753,17 +753,38 @@ fn normals_preserve_rotation_mirroring_and_skin_interpolation() {
         let expected = reference_normal_pixel(primitive, &palette, projection, clip_xy, fallback);
         let mut vertices = Vec::new();
         primitive.vertices.iter().for_each(|vertex| scene::encode_vertex(vertex, &mut vertices));
-        let vertices = buffer(target.device.query_mut().unwrap(), &resources, GpuBufferRole::Vertex, vertices).unwrap();
+        let vertices = buffer(
+            target.device.query_mut().unwrap(),
+            &resources,
+            GpuBufferDesc::Vertex {
+                element_count: primitive.vertices.len().try_into().unwrap(),
+                stride: VERTEX_STRIDE,
+            },
+            vertices,
+        )
+        .unwrap();
         let mut skin = Vec::new();
         palette.into_iter().for_each(|matrix| matrix_bytes(&mut skin, matrix));
         skin.resize(MAX_JOINTS * 64, 0);
-        let skin = buffer(target.device.query_mut().unwrap(), &resources, GpuBufferRole::Uniform, skin).unwrap();
+        let skin = buffer(
+            target.device.query_mut().unwrap(),
+            &resources,
+            GpuBufferDesc::Uniform { byte_len: skin.len() as u64 },
+            skin,
+        )
+        .unwrap();
         let mut frame = Vec::new();
         floats(
             &mut frame,
             [projection, 0., 0., 0., 0., projection, 0., 0., 0., 0., projection, 0., 0., 0., 0., 1.],
         );
-        let frame = buffer(target.device.query_mut().unwrap(), &resources, GpuBufferRole::Uniform, frame).unwrap();
+        let frame = buffer(
+            target.device.query_mut().unwrap(),
+            &resources,
+            GpuBufferDesc::Uniform { byte_len: frame.len() as u64 },
+            frame,
+        )
+        .unwrap();
         target
             .submit(size, (index + 1) as u64, |mut encoder, mut view| {
                 encoder.bind_pipeline(view.as_com_mut(), pipeline.as_com_ref()).into_result()?;

@@ -131,7 +131,7 @@ fn uploads_obey_permission_independently_of_creation_and_drawing() {
         let mut immutable = device
             .create_static_buffer(
                 resources.as_com_ref(),
-                GpuBufferDesc::Vertex { byte_len: 4 },
+                GpuBufferDesc::Vertex { element_count: 1, stride: 4 },
                 crate::gpu::source::Bytes::source(vec![1, 2, 3, 4]).as_com_ref(),
             )
             .into_result()
@@ -141,7 +141,7 @@ fn uploads_obey_permission_independently_of_creation_and_drawing() {
             neocogi_com_sdk::ComResult::Err(RENDER_E_PERMISSION)
         );
         let mut linear = device
-            .create_dynamic_buffer(resources.as_com_ref(), GpuBufferDesc::Vertex { byte_len: 4 })
+            .create_dynamic_buffer(resources.as_com_ref(), GpuBufferDesc::Vertex { element_count: 1, stride: 4 })
             .into_result()
             .unwrap();
         let mut texture = device
@@ -299,7 +299,7 @@ fn denied_upload_preserves_initialized_storage_and_logical_capacity() {
     let target = surface(&mut device, RenderSurfaceKind::Framebuffer).unwrap();
     let (_owner, resources) = group(&mut device, target, RenderGroupPermissions::none());
     let mut linear = device
-        .create_dynamic_buffer(resources.as_com_ref(), GpuBufferDesc::Vertex { byte_len: 4 })
+        .create_dynamic_buffer(resources.as_com_ref(), GpuBufferDesc::Vertex { element_count: 1, stride: 4 })
         .into_result()
         .unwrap();
     let mut texture = device

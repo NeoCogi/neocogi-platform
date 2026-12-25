@@ -625,7 +625,7 @@ impl<B: crate::gpu::native::NativeResources> Recorder<B> {
                 same_domain(&self.domain, &buffer.domain)?;
                 buffer.linear().cloned()
             }?;
-            if buffer.desc.role() != GpuBufferRole::Vertex || bound.offset % 4 != 0 {
+            if !matches!(buffer.desc, GpuBufferDesc::Vertex { stride, .. } if stride == layout.stride && bound.offset.is_multiple_of(u64::from(stride))) {
                 return Err(NC_E_INVALID_ARG);
             }
             let element_count = if count == 0 || instances == 0 {

@@ -217,10 +217,12 @@ enum RenderViewState: u8 {
 
 /// Exact fixed shape; the variant determines the immutable binding role.
 enum GpuBufferDesc {
-    /// Vertex/instance attributes with an explicit pipeline-defined stride.
+    /// Fixed-size complete records for a vertex or instance stream.
     Vertex {
-        /// Fixed positive byte capacity; at most 64 MiB in the baseline profile.
-        byte_len: u64,
+        /// Number of complete elements.
+        element_count: u32,
+        /// Bytes per record, including all padding.
+        stride: u32,
     },
     /// Index elements whose u16/u32 interpretation is selected when binding.
     Index {

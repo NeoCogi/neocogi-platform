@@ -160,7 +160,10 @@ fn buffer(device: &mut Fixture, factory: &ComArc<IRenderResourcesAbi>, bytes: &[
     device
         .create_static_buffer(
             factory.as_com_ref(),
-            GpuBufferDesc::Vertex { byte_len: bytes.len() as u64 },
+            GpuBufferDesc::Vertex {
+                element_count: (bytes.len() / 4) as u32,
+                stride: 4,
+            },
             source.as_com_ref(),
         )
         .into_result()
@@ -174,12 +177,15 @@ fn exclusive_buffer_creation_reads_bounded_chunks_and_exposes_no_renderer() {
         neocogi_platform::render::compiler::CompilerObject::new(neocogi_platform::render::shader::ShaderTarget::Wgsl).unwrap(),
     ));
     let (_owner, factory) = resource_group(&mut device, RenderGroupLimits::default());
-    let bytes: Vec<_> = (0..SOURCE_CHUNK * 2 + 17).map(|n| n as u8).collect();
+    let bytes: Vec<_> = (0..SOURCE_CHUNK * 2 + 20).map(|n| n as u8).collect();
     let (source, reads, largest) = source(bytes.clone(), ReadMode::Exact);
     let owner = device
         .create_static_buffer(
             factory.as_com_ref(),
-            GpuBufferDesc::Vertex { byte_len: bytes.len() as u64 },
+            GpuBufferDesc::Vertex {
+                element_count: (bytes.len() / 4) as u32,
+                stride: 4,
+            },
             source.as_com_ref(),
         )
         .into_result()
@@ -203,7 +209,7 @@ fn weak_expiry_does_not_invalidate_snapshots_or_refund_retained_versions() {
     ));
     let (_controller, factory) = resource_group(&mut device, Default::default());
     let mut owner = device
-        .create_streamed_buffer(factory.as_com_ref(), GpuBufferDesc::Vertex { byte_len: 4 })
+        .create_streamed_buffer(factory.as_com_ref(), GpuBufferDesc::Vertex { element_count: 1, stride: 4 })
         .into_result()
         .unwrap();
     crate::gpu::testing::write_buffer(&mut device, owner.as_com_mut(), 0, &[1, 2, 3, 4]).unwrap();
@@ -233,7 +239,7 @@ fn logical_vertex_ownership_survives_handle_expiry_and_permits_writes() {
     ));
     let (_controller, factory) = resource_group(&mut device, Default::default());
     let mut owner = device
-        .create_dynamic_buffer(factory.as_com_ref(), GpuBufferDesc::Vertex { byte_len: 4 })
+        .create_dynamic_buffer(factory.as_com_ref(), GpuBufferDesc::Vertex { element_count: 1, stride: 4 })
         .into_result()
         .unwrap();
     let tables = device.tables();
@@ -264,7 +270,7 @@ fn failed_vertex_registration_leaves_neither_entry() {
     for fail in [Fixture::fail_next_buffer_registration, Fixture::fail_next_vertex_registration] {
         fail(&mut device);
         assert!(matches!(
-            device.create_streamed_buffer(factory.as_com_ref(), GpuBufferDesc::Vertex { byte_len: 4 }),
+            device.create_streamed_buffer(factory.as_com_ref(), GpuBufferDesc::Vertex { element_count: 1, stride: 4 }),
             ComResult::Err(NC_E_OUT_OF_MEMORY)
         ));
         assert_eq!(group.account.live_bytes(), 0);
@@ -311,7 +317,7 @@ fn quota_admission_precedes_bulk_copy_and_retained_versions_keep_their_charge() 
         },
     );
     let mut owner = device
-        .create_dynamic_buffer(factory.as_com_ref(), GpuBufferDesc::Vertex { byte_len: 4 })
+        .create_dynamic_buffer(factory.as_com_ref(), GpuBufferDesc::Vertex { element_count: 1, stride: 4 })
         .into_result()
         .unwrap();
     crate::gpu::testing::write_buffer(&mut device, owner.as_com_mut(), 0, &[1; 4]).unwrap();
@@ -348,7 +354,7 @@ fn failed_sources_preserve_current_buffer_and_release_candidate_charges() {
         let (input, _, _) = source(vec![9; 4], mode);
         assert!(
             device
-                .create_static_buffer(factory.as_com_ref(), GpuBufferDesc::Vertex { byte_len: 4 }, input.as_com_ref())
+                .create_static_buffer(factory.as_com_ref(), GpuBufferDesc::Vertex { element_count: 1, stride: 4 }, input.as_com_ref())
                 .into_result()
                 .is_err()
         );
@@ -407,7 +413,7 @@ fn close_during_source_read_rejects_publication_and_drop_closes_shared_factories
     let account = device.domain(factory.as_com_ref()).unwrap().account.clone();
     let (input, _, _) = source(vec![1; 4], ReadMode::Close(RefCell::new(controller)));
     assert!(matches!(
-        device.create_static_buffer(factory.as_com_ref(), GpuBufferDesc::Vertex { byte_len: 4 }, input.as_com_ref()),
+        device.create_static_buffer(factory.as_com_ref(), GpuBufferDesc::Vertex { element_count: 1, stride: 4 }, input.as_com_ref()),
         ComResult::Err(NC_E_DROPPED)
     ));
     assert_eq!(account.live_bytes(), 0);
@@ -438,7 +444,7 @@ fn owner_removal_during_static_creation_does_not_pin_another_public_value() {
     let owner = Rc::new(RefCell::new(Some(owner)));
     let (input, _, _) = source(vec![2; 4], ReadMode::DropBuffer(owner.clone()));
     let created = device
-        .create_static_buffer(factory.as_com_ref(), GpuBufferDesc::Vertex { byte_len: 4 }, input.as_com_ref())
+        .create_static_buffer(factory.as_com_ref(), GpuBufferDesc::Vertex { element_count: 1, stride: 4 }, input.as_com_ref())
         .into_result()
         .unwrap();
     assert!(owner.borrow().is_none());
@@ -459,7 +465,7 @@ fn resources_cannot_expose_an_encoder_and_the_outer_copy_remains_valid() {
     let status = Rc::new(Cell::new(None));
     let (input, _, _) = source(vec![7; 4], ReadMode::Reenter(factory.clone(), status.clone()));
     let owner = device
-        .create_static_buffer(factory.as_com_ref(), GpuBufferDesc::Vertex { byte_len: 4 }, input.as_com_ref())
+        .create_static_buffer(factory.as_com_ref(), GpuBufferDesc::Vertex { element_count: 1, stride: 4 }, input.as_com_ref())
         .into_result()
         .unwrap();
     assert_eq!(status.get(), Some(neocogi_com_sdk::NC_E_NOINTERFACE));
@@ -514,8 +520,8 @@ fn malformed_shapes_and_overflowing_uploads_reject_before_state_changes() {
     let (_controller, factory) = resource_group(&mut device, Default::default());
     let (input, reads, _) = source(vec![0; 4], ReadMode::Exact);
     for desc in [
-        GpuBufferDesc::Vertex { byte_len: 0 },
-        GpuBufferDesc::Vertex { byte_len: u64::MAX },
+        GpuBufferDesc::Vertex { element_count: 0, stride: 4 },
+        GpuBufferDesc::Vertex { element_count: u32::MAX, stride: 4 },
         GpuBufferDesc::Texture {
             size: Size { width: 0, height: 1 },
             format: GpuTextureFormat::Rgba8Unorm,
@@ -536,7 +542,7 @@ fn malformed_shapes_and_overflowing_uploads_reject_before_state_changes() {
     }
     assert_eq!(reads.get(), 0);
     let mut owner = device
-        .create_dynamic_buffer(factory.as_com_ref(), GpuBufferDesc::Vertex { byte_len: 4 })
+        .create_dynamic_buffer(factory.as_com_ref(), GpuBufferDesc::Vertex { element_count: 1, stride: 4 })
         .into_result()
         .unwrap();
     for (offset, bytes) in [(1, &[1; 4][..]), (u64::MAX, &[2; 2][..]), (5, &[][..])] {
@@ -945,7 +951,7 @@ fn shape_wire_tags_and_static_lengths_are_checked_before_publication() {
     ));
     let (_controller, factory) = resource_group(&mut device, Default::default());
     let (input, reads, _) = source(vec![1; 4], ReadMode::Exact);
-    let mut wire = neocogi_com_sdk::encode_inline(&GpuBufferDesc::Vertex { byte_len: 4 }).unwrap();
+    let mut wire = neocogi_com_sdk::encode_inline(&GpuBufferDesc::Vertex { element_count: 1, stride: 4 }).unwrap();
     wire.tag = 255;
     let encoder = device.encoder();
     let raw = encoder.as_raw();
@@ -961,7 +967,7 @@ fn shape_wire_tags_and_static_lengths_are_checked_before_publication() {
     for len in [0, 3, 5] {
         let (input, reads, _) = source(vec![4; len], ReadMode::Exact);
         for desc in [
-            GpuBufferDesc::Vertex { byte_len: 4 },
+            GpuBufferDesc::Vertex { element_count: 1, stride: 4 },
             GpuBufferDesc::Texture {
                 size: Size { width: 1, height: 1 },
                 format: GpuTextureFormat::Rgba8Unorm,
@@ -990,7 +996,7 @@ fn driver_identity_is_stable_without_owning_the_driver() {
     let second_id = second.driver_identity().into_result().unwrap();
     let (_owner, factory) = resource_group(&mut first, RenderGroupLimits::default());
     let resource = first
-        .create_dynamic_buffer(factory.as_com_ref(), GpuBufferDesc::Vertex { byte_len: 4 })
+        .create_dynamic_buffer(factory.as_com_ref(), GpuBufferDesc::Vertex { element_count: 1, stride: 4 })
         .into_result()
         .unwrap();
     assert_eq!(first_id.as_raw().object, factory.driver_identity().into_result().unwrap().as_raw().object);
@@ -1252,7 +1258,14 @@ fn static_creation_stops_at_the_first_observed_revocation() {
         let len = SOURCE_CHUNK * 2;
         let (data, reads, _) = source(vec![1; len], mode);
         let error = device
-            .create_static_buffer(r.as_com_ref(), GpuBufferDesc::Vertex { byte_len: len as u64 }, data.as_com_ref())
+            .create_static_buffer(
+                r.as_com_ref(),
+                GpuBufferDesc::Vertex {
+                    element_count: (len / 4) as u32,
+                    stride: 4,
+                },
+                data.as_com_ref(),
+            )
             .into_result()
             .unwrap_err();
         assert_eq!(error, NC_E_DROPPED);
@@ -1351,14 +1364,18 @@ fn static_byte_limit_and_final_reservation_failure_refund_the_candidate() {
     let (too_large, reads, _) = source(vec![7; 12], ReadMode::Exact);
     assert_eq!(
         device
-            .create_static_buffer(resources.as_com_ref(), GpuBufferDesc::Vertex { byte_len: 12 }, too_large.as_com_ref())
+            .create_static_buffer(
+                resources.as_com_ref(),
+                GpuBufferDesc::Vertex { element_count: 3, stride: 4 },
+                too_large.as_com_ref()
+            )
             .into_result()
             .err(),
         Some(NC_E_OUT_OF_RANGE)
     );
     assert_eq!(reads.get(), 0);
     let (bytes, reads, _) = source(vec![8; 8], ReadMode::Exact);
-    let desc = GpuBufferDesc::Vertex { byte_len: 8 };
+    let desc = GpuBufferDesc::Vertex { element_count: 2, stride: 4 };
     device.fail_next_buffer_registration();
     assert_eq!(
         device

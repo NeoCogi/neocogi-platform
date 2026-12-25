@@ -750,7 +750,11 @@ fn indexed_texture_case(operation: GpuBlendEquation, imported: bool) {
     }
     let source = Bytes::source(vertex_bytes);
     let vertices = gpu
-        .create_static_buffer(resources.as_com_ref(), GpuBufferDesc::Vertex { byte_len: 48 }, source.as_com_ref())
+        .create_static_buffer(
+            resources.as_com_ref(),
+            GpuBufferDesc::Vertex { element_count: 4, stride: 12 },
+            source.as_com_ref(),
+        )
         .into_result()
         .unwrap();
     let source = Bytes::source([0u16, 1, 2, 0, 2, 3].into_iter().flat_map(u16::to_le_bytes).collect());
@@ -1290,7 +1294,7 @@ fn observed_device_loss_rejects_previously_realized_native_storage() {
         .unwrap();
     let resources = domain.resources().into_result().unwrap();
     let buffer = gpu
-        .create_dynamic_buffer(resources.as_com_ref(), GpuBufferDesc::Vertex { byte_len: 16 })
+        .create_dynamic_buffer(resources.as_com_ref(), GpuBufferDesc::Vertex { element_count: 4, stride: 4 })
         .into_result()
         .unwrap();
     let source = gpu.buffer_snapshot(resources.as_com_ref(), buffer.as_com_ref()).unwrap();

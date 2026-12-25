@@ -35,15 +35,6 @@ pub const RENDER_E_PERMISSION: NcStatus = NcStatus::from_code(-1006);
 pub const RENDER_E_WINDOW_RETRY: NcStatus = NcStatus::from_code(-1007);
 
 impl GpuBufferDesc {
-    /// Builds a linear shape from a selected binding role; textures require dimensions.
-    pub fn linear(role: GpuBufferRole, byte_len: u64) -> Result<Self, NcStatus> {
-        match role {
-            GpuBufferRole::Vertex => Ok(Self::Vertex { byte_len }),
-            GpuBufferRole::Index => Ok(Self::Index { byte_len }),
-            GpuBufferRole::Uniform => Ok(Self::Uniform { byte_len }),
-            _ => Err(NC_E_INVALID_ARG),
-        }
-    }
     /// Derives binding authority from the shape, avoiding a contradictory role field.
     pub fn role(self) -> GpuBufferRole {
         match self {
@@ -57,9 +48,14 @@ impl GpuBufferDesc {
     /// Returns the checked unpadded upload length; native storage may require alignment.
     pub fn byte_len(self) -> Result<usize, NcStatus> {
         let len = match self {
-            Self::Vertex { byte_len } | Self::Index { byte_len } | Self::Uniform { byte_len } => {
-                usize::try_from(byte_len).map_err(|_| neocogi_com_sdk::NC_E_OUT_OF_RANGE)?
+            Self::Vertex { element_count, stride } => {
+                // Full records make capacity independent of which attributes a shader reads.
+                if stride == 0 || stride > 252 || !stride.is_multiple_of(4) {
+                    return Err(NC_E_INVALID_ARG);
+                }
+                usize::try_from(u64::from(element_count) * u64::from(stride)).map_err(|_| neocogi_com_sdk::NC_E_OUT_OF_RANGE)?
             }
+            Self::Index { byte_len } | Self::Uniform { byte_len } => usize::try_from(byte_len).map_err(|_| neocogi_com_sdk::NC_E_OUT_OF_RANGE)?,
             Self::Texture { size, format, mip_count } => {
                 if mip_count != 1 || !matches!(format, GpuTextureFormat::Rgba8Unorm | GpuTextureFormat::Rgba8Srgb) {
                     return Err(NC_E_INVALID_ARG);

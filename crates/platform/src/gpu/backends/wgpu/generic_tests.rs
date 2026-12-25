@@ -356,7 +356,11 @@ fn indexed_texture_case(operation: GpuBlendEquation, imported: bool) {
     }
     let source = Bytes::source(vertex_bytes);
     let vertices = gpu
-        .create_static_buffer(resources.as_com_ref(), GpuBufferDesc::Vertex { byte_len: 48 }, source.as_com_ref())
+        .create_static_buffer(
+            resources.as_com_ref(),
+            GpuBufferDesc::Vertex { element_count: 4, stride: 12 },
+            source.as_com_ref(),
+        )
         .into_result()
         .unwrap();
     let source = Bytes::source([0u16, 1, 2, 0, 2, 3].into_iter().flat_map(u16::to_le_bytes).collect());
@@ -676,7 +680,7 @@ fn partial_preparation_failure_keeps_resource_versions_charged_through_upload_co
         let vertices = gpu
             .create_static_buffer(
                 resources.as_com_ref(),
-                GpuBufferDesc::Vertex { byte_len: 36 },
+                GpuBufferDesc::Vertex { element_count: 3, stride: 12 },
                 Bytes::source(vec![0; 36]).as_com_ref(),
             )
             .into_result()
@@ -944,7 +948,7 @@ fn uploaded_resource_slots_keep_native_storage_across_queue_updates() {
     let domain = gpu.group(Default::default(), Default::default()).unwrap();
     let resources = domain.resources().into_result().unwrap();
     let mut buffer = gpu
-        .create_dynamic_buffer(resources.as_com_ref(), GpuBufferDesc::Vertex { byte_len: 17 })
+        .create_dynamic_buffer(resources.as_com_ref(), GpuBufferDesc::Uniform { byte_len: 17 })
         .into_result()
         .unwrap();
     let mut image = gpu

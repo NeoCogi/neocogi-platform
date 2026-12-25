@@ -73,7 +73,10 @@ impl TypedGpuBufferDesc {
         element_layout::<T>()?;
         let bytes = |count: u64| count.checked_mul(mem::size_of::<T>() as u64).ok_or(NC_E_OUT_OF_RANGE);
         let desc = match self {
-            Self::Vertex { element_count } => GpuBufferDesc::Vertex { byte_len: bytes(element_count)? },
+            Self::Vertex { element_count } => GpuBufferDesc::Vertex {
+                element_count: u32::try_from(element_count).map_err(|_| NC_E_OUT_OF_RANGE)?,
+                stride: u32::try_from(mem::size_of::<T>()).map_err(|_| NC_E_OUT_OF_RANGE)?,
+            },
             Self::Index { element_count } => {
                 if !matches!(
                     (T::INDEX_FORMAT, mem::size_of::<T>()),
@@ -174,6 +177,12 @@ impl<T: GpuElement> TypedGpuBuffer<T> {
                 (T::INDEX_FORMAT, mem::size_of::<T>()),
                 (Some(GpuIndexFormat::U16), 2) | (Some(GpuIndexFormat::U32), 4)
             )
+        {
+            return Err(NC_E_INVALID_ARG);
+        }
+        // A byte-compatible divisor may still address only part of each record.
+        if let GpuBufferDesc::Vertex { stride, .. } = info.desc
+            && stride as usize != mem::size_of::<T>()
         {
             return Err(NC_E_INVALID_ARG);
         }

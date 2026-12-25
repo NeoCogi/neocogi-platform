@@ -163,8 +163,16 @@ fn resource_group(device: &mut Fixture, limits: RenderGroupLimits) -> (ComBox<IR
 /// Publishes GPU bytes through the actual resource factory ABI.
 fn buffer(device: &mut Fixture, factory: &ComArc<IRenderResourcesAbi>, role: GpuBufferRole, data: Vec<u8>) -> ComBox<IGpuBufferAbi> {
     let len = data.len();
+    let desc = match role {
+        GpuBufferRole::Vertex => GpuBufferDesc::Vertex {
+            element_count: (len / 12) as u32,
+            stride: 12,
+        },
+        GpuBufferRole::Index => GpuBufferDesc::Index { byte_len: len as u64 },
+        _ => panic!("expected vertex or index data"),
+    };
     device
-        .create_static_buffer(factory.as_com_ref(), GpuBufferDesc::linear(role, len as u64).unwrap(), bytes(data).as_com_ref())
+        .create_static_buffer(factory.as_com_ref(), desc, bytes(data).as_com_ref())
         .into_result()
         .unwrap()
 }
@@ -353,7 +361,7 @@ fn draws_snapshot_versions_in_order_and_finished_owner_drop_preserves_the_block(
     let (_controller, factory) = resource_group(&mut device, RenderGroupLimits::default());
     let pipeline = vertex_pipeline(&mut device, &factory);
     let mut vertices = device
-        .create_streamed_buffer(factory.as_com_ref(), GpuBufferDesc::Vertex { byte_len: 36 })
+        .create_streamed_buffer(factory.as_com_ref(), GpuBufferDesc::Vertex { element_count: 3, stride: 12 })
         .into_result()
         .unwrap();
 
@@ -829,7 +837,11 @@ fn instance_streams_are_validated_independently_and_capture_each_binding() {
             Vec::new(),
         );
         let vertices = buffer(&mut device, &factory, GpuBufferRole::Vertex, floats(&[0.0; 9]));
-        let offsets = buffer(&mut device, &factory, GpuBufferRole::Vertex, floats(&vec![0.0; if valid { 4 } else { 2 }]));
+        let count = if valid { 2 } else { 1 };
+        let offsets = device
+            .create_dynamic_buffer(factory.as_com_ref(), GpuBufferDesc::Vertex { element_count: count, stride: 8 })
+            .into_result()
+            .unwrap();
         let mut frame = device.begin_frame().into_result().unwrap();
         let mut view = device.begin_view(frame.as_com_mut(), root(), factory.as_com_ref()).into_result().unwrap();
 

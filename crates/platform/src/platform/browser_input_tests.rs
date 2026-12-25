@@ -483,7 +483,7 @@ fn buffer_publication_requires_live_storage() {
 
     let headers = Rc::new(Cell::new(0));
     let source: ComArc<IGpuDataSourceAbi> = ComArc::new(LosingBufferSource { context, headers: headers.clone() });
-    let desc = GpuBufferDesc::Vertex { byte_len: 4 };
+    let desc = GpuBufferDesc::Vertex { element_count: 1, stride: 4 };
     assert!(matches!(
         device.create_static_buffer(resources.as_com_ref(), desc, source.as_com_ref()),
         ComResult::Err(RENDER_E_BACKEND)
@@ -503,7 +503,7 @@ fn buffer_publication_requires_live_storage() {
         ComResult::Err(RENDER_E_BACKEND)
     ));
     assert!(matches!(
-        device.create_dynamic_buffer(resources.as_com_ref(), GpuBufferDesc::Vertex { byte_len: 0 }),
+        device.create_dynamic_buffer(resources.as_com_ref(), GpuBufferDesc::Vertex { element_count: 0, stride: 4 }),
         ComResult::Err(neocogi_com_sdk::NC_E_OUT_OF_RANGE)
     ));
     let failure = device.import_texture(resources.as_com_ref(), image.as_com_ref()).err().unwrap();

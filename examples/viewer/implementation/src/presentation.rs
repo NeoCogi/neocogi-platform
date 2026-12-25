@@ -320,12 +320,16 @@ impl Graphics {
             let mut vertices = Vec::with_capacity(primitive.vertices.len() * VERTEX_STRIDE as usize);
             primitive.vertices.iter().for_each(|v| scene::encode_vertex(v, &mut vertices));
             let indices: Vec<_> = primitive.indices.iter().flat_map(|i| i.to_le_bytes()).collect();
+            let shape = GpuBufferDesc::Vertex {
+                element_count: primitive.vertices.len().try_into().map_err(|_| neocogi_com_sdk::NC_E_OUT_OF_RANGE)?,
+                stride: VERTEX_STRIDE,
+            };
             meshes.push(Mesh {
                 material: primitive.material,
                 joints: primitive.joints,
                 skin: uniform(encoder.as_com_mut(), (MAX_JOINTS * 64) as u64)?,
-                vertices: buffer(encoder.as_com_mut(), resources, GpuBufferRole::Vertex, vertices)?,
-                indices: buffer(encoder.as_com_mut(), resources, GpuBufferRole::Index, indices)?,
+                vertices: buffer(encoder.as_com_mut(), resources, shape, vertices)?,
+                indices: buffer(encoder.as_com_mut(), resources, GpuBufferDesc::Index { byte_len: indices.len() as u64 }, indices)?,
                 count: primitive.indices.len().try_into().map_err(|_| neocogi_com_sdk::NC_E_OUT_OF_RANGE)?,
             });
         }
@@ -521,13 +525,13 @@ impl Graphics {
 fn buffer(
     mut encoder: ComMut<'_, IRenderEncoderAbi>,
     resources: &ComArc<IRenderResourcesAbi>,
-    role: GpuBufferRole,
+    desc: GpuBufferDesc,
     bytes: Vec<u8>,
 ) -> Result<ComBox<IGpuBufferAbi>, NcStatus> {
     encoder
         .create_static_buffer(
             resources.as_com_ref(),
-            GpuBufferDesc::linear(role, bytes.len() as u64)?,
+            desc,
             Bytes::source(bytes).as_com_ref(),
         )
         .into_result()
