@@ -1320,13 +1320,20 @@ fn each_geometry_attempt_is_charged_once_before_capture() {
             .unwrap();
         assert_eq!(device.draw_geometry(view.as_com_mut(), mesh.as_com_ref(), ordinal, instances), result);
         assert_eq!(device.cancel_view(view.as_com_mut()), result);
-        let Recording::Recording { work: counters, .. } = &device.render_state().recording else {
-            panic!("frame still open")
-        };
-        assert_eq!(counters.work.len(), 1);
-        let budget = counters.work.values().next().unwrap();
         // Automatic depth initialization consumes the first draw and three elements.
-        assert_eq!((budget.draws, budget.elements), (2, 3 + work));
+        assert_eq!(device.render_state().audit_attempts(), (2, 3 + work));
         device.abort_frame(frame.as_com_mut()).into_result().unwrap();
+    }
+}
+
+impl<B: NativeResources> RenderState<B> {
+    /// Read the sole group's cumulative debit even after a rejected command.
+    pub(crate) fn audit_attempts(&self) -> (u32, u64) {
+        let Recording::Recording { work, .. } = &self.recording else {
+            panic!("expected an open frame")
+        };
+        assert_eq!(work.work.len(), 1);
+        let budget = work.work.values().next().unwrap();
+        (budget.draws, budget.elements)
     }
 }

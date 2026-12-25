@@ -198,6 +198,36 @@ fn construction_limits_permissions_and_revocation_apply_to_both_widths() {
         TRIANGLE,
     )
     .unwrap();
+    let mut wide = create_geometry(
+        gpu.encoder(),
+        r.as_com_ref(),
+        GeometryDesc::IndexedU32 {
+            streams: &[],
+            indices: &[0, 1, 2],
+            usage: GpuBufferUsage::Streamed,
+        },
+        TRIANGLE,
+    )
+    .unwrap();
+    // Do not hold a capture. Either update would succeed with write permission.
+    let prior = gpu.live_bytes(r.as_com_ref()).unwrap();
+    let narrow_before = gpu.tables().geometries.get(mesh.as_com_ref()).unwrap().audit_indices();
+    let wide_before = gpu.tables().geometries.get(wide.as_com_ref()).unwrap().audit_indices();
+    assert_eq!(
+        gpu.update_indices_u16(mesh.as_com_mut(), NcCopyFromBufferOffset::new(1, &[2])),
+        ComResult::Err(RENDER_E_PERMISSION)
+    );
+    assert_eq!(
+        gpu.update_indices_u32(wide.as_com_mut(), NcCopyFromBufferOffset::new(1, &[2])),
+        ComResult::Err(RENDER_E_PERMISSION)
+    );
+    assert_eq!(
+        gpu.update_indices_u32(wide.as_com_mut(), NcCopyFromBufferOffset::new(0, &[])),
+        ComResult::Err(RENDER_E_PERMISSION)
+    );
+    assert_eq!(gpu.tables().geometries.get(mesh.as_com_ref()).unwrap().audit_indices(), narrow_before);
+    assert_eq!(gpu.tables().geometries.get(wide.as_com_ref()).unwrap().audit_indices(), wide_before);
+    assert_eq!(gpu.live_bytes(r.as_com_ref()).unwrap(), prior);
     let empty = || NcCopyFromBufferOffset::new(0, &[] as &[u16]);
     assert_eq!(gpu.update_indices_u16(mesh.as_com_mut(), empty()), ComResult::Err(RENDER_E_PERMISSION));
     assert_eq!(foreign.update_indices_u16(mesh.as_com_mut(), empty()), ComResult::Err(RENDER_E_OWNER));

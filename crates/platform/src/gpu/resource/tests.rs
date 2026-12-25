@@ -13,6 +13,8 @@ enum ReadMode {
     Short,
     /// Return a normal provider error.
     Fail,
+    /// Transfer the sole frame out of the shared source on its first failed read.
+    AbandonFrame(Cell<Option<ComBox<IRenderRecordingFrameAbi>>>),
     /// Change the total header between admission and final validation.
     Changing,
     /// Close the domain during a foreign read.
@@ -58,6 +60,10 @@ impl IGpuDataSource for Bytes {
             self.largest.set(self.largest.get().max(output.capacity()));
             match &self.mode {
                 ReadMode::Fail => return Err(NC_E_INVALID_ARG),
+                ReadMode::AbandonFrame(frame) => {
+                    drop(frame.take());
+                    return Err(NC_E_INVALID_ARG);
+                }
                 ReadMode::Close(controller) => controller.borrow_mut().close().into_result()?,
                 ReadMode::DropBuffer(owner) => {
                     let removed = owner.borrow_mut().take();
@@ -401,6 +407,32 @@ fn different_domains_devices_and_forged_buffers_reject() {
         Err(RENDER_E_OWNER)
     ));
     assert!(matches!(device.buffer_snapshot(factory.as_com_ref(), forged.as_com_ref()), Err(RENDER_E_OWNER)));
+}
+
+/// A provider error bypasses final selection. It still has to release a
+/// recording abandoned by the provider before the factory returns.
+#[test]
+fn failed_static_read_discards_an_abandoned_frame() {
+    let mut device = new_device(ComArc::new(
+        neocogi_platform::render::compiler::CompilerObject::new(neocogi_platform::render::shader::ShaderTarget::Wgsl).unwrap(),
+    ));
+    let (_owner, factory) = resource_group(&mut device, RenderGroupLimits::default());
+    let account = device.domain(factory.as_com_ref()).unwrap().account.clone();
+    let mut frame = device.begin_frame().into_result().unwrap();
+    let rect = Rect { x: 0, y: 0, width: 4, height: 4 };
+    let mut view = device
+        .begin_view(frame.as_com_mut(), RenderViewRoot { local: rect, target: rect }, factory.as_com_ref())
+        .into_result()
+        .unwrap();
+    device.clear_color(view.as_com_mut(), 0).into_result().unwrap();
+    assert!(account.pending_bytes() > 0);
+    let (input, reads, _) = source(vec![1; 4], ReadMode::AbandonFrame(Cell::new(Some(frame))));
+    assert!(matches!(
+        device.create_static_buffer(factory.as_com_ref(), GpuBufferDesc::Vertex { element_count: 1, stride: 4 }, input.as_com_ref()),
+        ComResult::Err(NC_E_INVALID_ARG)
+    ));
+    assert_eq!(reads.get(), 1);
+    assert_eq!(account.pending_bytes(), 0);
 }
 
 /// Closing can happen inside a source callback; publication rechecks it with no borrowed account.

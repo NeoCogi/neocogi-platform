@@ -107,7 +107,10 @@ Each operation checks the group and physical owner before selecting storage
 and the group again when selection succeeds. A provider failure keeps its
 own status. A successful selection that closes the group returns
 `NC_E_DROPPED` before writing data, filling caller output or registering a
-new owner. A draw also checks that the recording frame survived selection.
+new owner. When storage selection or a static buffer source callback drops
+the recording frame, the resource operation releases its pending commands
+before returning, including on failure. A draw also checks that the recording
+frame survived selection and preserves the first draw error.
 
 Static creation reserves count and byte quotas before any bulk read. It
 reads the exact length into the candidate's storage and checks the length,
@@ -556,7 +559,8 @@ widgets in painter order.
 identify one registration generation. The state machine replaces them on a
 transition and releases them on reset. A dropped frame invalidates all its
 pending work. The next device operation that checks recording state discards
-it, including when the frame disappears in a callback. Dropping a view alone
+it. Resource calls perform this check after storage selection and static
+buffer reads, before propagating any failure. Dropping a view alone
 frees a live-view slot. The frame still knows whether the view was unfinished,
 committed, cancelled or rejected. An expired view that a caller retains still
 counts against the group's live-view limit.

@@ -101,6 +101,7 @@ fn selection_rechecks_group_before_publication_or_transfer() {
             let texture = device.import_texture(resources.as_com_ref(), image.as_com_ref()).unwrap();
             let mut mesh = indexed_mesh(&mut device, &resources).unwrap();
             let before = probe.local(&mut device).unwrap().audit_buffer(buffer.as_com_ref());
+            let indices = probe.local(&mut device).unwrap().audit_indices(mesh.as_com_ref());
             let mut output = NcOutputBuffer::new();
             let source = Bytes::source(vec![8; 4]);
             // In the explicit-close case keep the closed controller alive
@@ -118,7 +119,7 @@ fn selection_rechecks_group_before_publication_or_transfer() {
             let err = match op {
                 Geometry => indexed_mesh(&mut device, &resources).unwrap_err(),
                 Indices => device
-                    .update_indices_u16(mesh.as_com_mut(), NcCopyFromBufferOffset::new(0, &[0]))
+                    .update_indices_u16(mesh.as_com_mut(), NcCopyFromBufferOffset::new(0, &[1]))
                     .into_result()
                     .unwrap_err(),
                 Dynamic => device.create_dynamic_buffer(resources.as_com_ref(), desc).into_result().unwrap_err(),
@@ -141,10 +142,74 @@ fn selection_rechecks_group_before_publication_or_transfer() {
             assert!(output.is_empty());
             assert_eq!(retained.take().is_some(), close);
             assert_eq!(probe.local(&mut device).unwrap().audit_buffer(buffer.as_com_ref()), before);
+            assert_eq!(probe.local(&mut device).unwrap().audit_indices(mesh.as_com_ref()), indices);
             device.buffer_info(sibling.as_com_ref()).into_result().unwrap();
         }
     }
     assert_eq!(counts.swaps.get(), 0);
+}
+
+/// A resource operation must release the recording in the same call, even
+/// when its context callback revokes the group or reports a driver failure.
+#[test]
+#[ignore = "requires Mesa surfaceless EGL with ES3"]
+fn resource_selection_releases_abandoned_frames_before_returning() {
+    use Operation::*;
+    let _session = native_session();
+    let desc = GpuBufferDesc::Vertex { element_count: 1, stride: 4 };
+    for op in [Geometry, Indices, Dynamic, Static, Upload] {
+        for (fail, revoke, expected) in [
+            (false, false, Ok(())),
+            (false, true, Err(NC_E_DROPPED)),
+            (true, false, Err(RENDER_E_BACKEND)),
+            (true, true, Err(RENDER_E_BACKEND)),
+        ] {
+            // A failed make_current can leave this device unavailable.
+            let (mut device, probe, counts) = fixture();
+            let (owner, resources) = group(&mut device);
+            let mut mesh = indexed_mesh(&mut device, &resources).unwrap();
+            let mut buffer = device.create_dynamic_buffer(resources.as_com_ref(), desc).into_result().unwrap();
+            let mut frame = device.begin_frame().into_result().unwrap();
+            let mut view = device
+                .begin_view(frame.as_com_mut(), RenderViewRoot { local: ROOT, target: ROOT }, resources.as_com_ref())
+                .into_result()
+                .unwrap();
+            device.clear_color(view.as_com_mut(), INFO.clear).into_result().unwrap();
+            let local = probe.local(&mut device).unwrap();
+            assert!(local.audit_pending(mesh.as_com_ref()) > 0);
+            let before = local.audit_indices(mesh.as_com_ref());
+            let release = if revoke { Some(owner) } else { None };
+            let selected = counts.clone();
+            counts.select.arm(if matches!(op, Static) { 2 } else { 1 }, move || {
+                selected.fail_select.set(fail);
+                drop(frame);
+                drop(release);
+            });
+            let status = match op {
+                Geometry => indexed_mesh(&mut device, &resources).map(drop),
+                Indices => device.update_indices_u16(mesh.as_com_mut(), NcCopyFromBufferOffset::new(0, &[1])).into_result(),
+                Dynamic => device.create_dynamic_buffer(resources.as_com_ref(), desc).into_result().map(drop),
+                Static => device
+                    .create_static_buffer(resources.as_com_ref(), desc, Bytes::source(vec![0; 4]).as_com_ref())
+                    .into_result()
+                    .map(drop),
+                Upload => device.upload(buffer.as_com_mut(), NcCopyFromBufferOffset::new(0, &[9; 4])).into_result(),
+                _ => unreachable!(),
+            };
+            // A second device call could mask delayed cleanup.
+            let local = probe.local(&mut device).unwrap();
+            assert_eq!(counts.select.remaining.get(), 0);
+            assert_eq!(status, expected, "{op:?}, fail={fail}, revoke={revoke}");
+            assert_eq!(local.audit_pending(mesh.as_com_ref()), 0, "{op:?}, fail={fail}, revoke={revoke}");
+            let after = local.audit_indices(mesh.as_com_ref());
+            if matches!(op, Indices) && status.is_ok() {
+                assert_ne!(after.1, before.1);
+                assert!(after.2);
+            } else {
+                assert_eq!(after, before);
+            }
+        }
+    }
 }
 
 /// A draw borrows only a view. Its independently held frame can disappear
@@ -429,7 +494,7 @@ fn preflight_observation_and_maintenance_are_serialized() {
 #[ignore = "requires Mesa surfaceless EGL with ES3"]
 fn failed_selection_preserves_the_first_draw_error() {
     let _session = native_session();
-    let (mut device, _, counts) = fixture();
+    let (mut device, probe, counts) = fixture();
     let (owner, r) = group(&mut device);
     let mesh = indexed_mesh(&mut device, &r).unwrap();
     let mut f = device.begin_frame().into_result().unwrap();
@@ -437,9 +502,11 @@ fn failed_selection_preserves_the_first_draw_error() {
         .begin_view(f.as_com_mut(), RenderViewRoot { local: ROOT, target: ROOT }, r.as_com_ref())
         .into_result()
         .unwrap();
+    let before = probe.local(&mut device).unwrap().audit_attempts();
     counts.fail_select.set(true);
     counts.select.arm(1, move || drop(owner));
-    assert_eq!(device.draw_geometry(v.as_com_mut(), mesh.as_com_ref(), 0, 1), ComResult::Err(RENDER_E_BACKEND));
+    assert_eq!(device.draw_geometry(v.as_com_mut(), mesh.as_com_ref(), 0, 2), ComResult::Err(RENDER_E_BACKEND));
+    assert_eq!(probe.local(&mut device).unwrap().audit_attempts(), (before.0 + 1, before.1 + 6));
     assert_eq!(device.cancel_view(v.as_com_mut()), ComResult::Err(RENDER_E_BACKEND));
     assert_eq!(device.end_frame(f.as_com_mut()), ComResult::Err(RENDER_E_BACKEND));
     device.abort_frame(f.as_com_mut()).into_result().unwrap();

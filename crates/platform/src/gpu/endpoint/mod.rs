@@ -127,6 +127,15 @@ impl<B: NativeResources, D: Driver<B>> Device<B, D> {
         Ok(())
     }
 
+    /// A resource callback can abandon a recording even on failure. Release
+    /// its commands before propagating the original selection result. Draws
+    /// handle selection separately so rejection can retain the first error.
+    fn select_resource_storage(&mut self, group: &ResourceGroup<B>) -> Result<(), RenderError> {
+        let result = self.check_group_and_storage(group);
+        self.render.discard_dropped_frame();
+        result
+    }
+
     /// Mutable browser synchronization is a device operation, separate from observation.
     fn synchronize(&mut self) -> Result<Size, RenderError> {
         self.render.require_idle()?;
@@ -311,7 +320,7 @@ impl<B: NativeResources, D: Driver<B>> IRenderHost for Device<B, D> {
             if !Rc::ptr_eq(self.driver.core_ref(), B::image_core(&image)) {
                 return Err(RENDER_E_OWNER.into());
             }
-            self.check_group_and_storage(&group)?;
+            self.select_resource_storage(&group)?;
             self.collect();
             group.ensure_open()?;
             Ok(self.resources.import_texture(self.identity.clone(), group, image)?)
@@ -332,7 +341,7 @@ impl<B: NativeResources, D: Driver<B>> IRenderHost for Device<B, D> {
             let buffer = self.resources.buffer(texture)?;
             same_domain(&group, &buffer.domain)?;
             let version = buffer.texture()?.clone();
-            self.check_group_and_storage(&group)?;
+            self.select_resource_storage(&group)?;
             let result = self.driver.prepare_image(version).map_err(failure);
             self.cleanup(result)?;
             group.ensure_open()?;
@@ -369,6 +378,21 @@ impl NativeDevice {
     /// Inspect a sealed block for a test-only native measurement.
     pub(crate) fn snapshot(&self, block: ComRef<'_, IRenderViewBlockAbi>) -> Result<Rc<Block<execute::Backend>>, NcStatus> {
         self.resources.block_snapshot(block)
+    }
+    /// Observe pending commands without entering the device or triggering collection.
+    #[cfg(all(test, feature = "glow", target_os = "linux"))]
+    pub(crate) fn audit_pending(&self, mesh: ComRef<'_, IGpuGeometryAbi>) -> u64 {
+        self.resources.geometries.get(mesh).unwrap().domain.account.pending_bytes()
+    }
+    /// Copy the index identity, contents and dirty bit even after group revocation.
+    #[cfg(all(test, feature = "glow", target_os = "linux"))]
+    pub(crate) fn audit_indices(&self, mesh: ComRef<'_, IGpuGeometryAbi>) -> (usize, Vec<u8>, bool) {
+        self.resources.geometries.get(mesh).unwrap().audit_indices()
+    }
+    /// Check draw accounting before abort discards the rejected frame.
+    #[cfg(all(test, feature = "glow", target_os = "linux"))]
+    pub(crate) fn audit_attempts(&self) -> (u32, u64) {
+        self.render.audit_attempts()
     }
     /// Inspect an already revoked group without reopening it. Only the native
     /// regression test may compare bytes and charges across a failed operation.

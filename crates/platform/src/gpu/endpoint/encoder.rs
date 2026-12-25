@@ -23,13 +23,13 @@ impl<B: NativeResources, D: Driver<B>> Device<B, D> {
         self.render.discard_dropped_frame();
         let group = self.resources.resource_group(resources)?;
         desc.byte_len()?;
-        self.check_group_and_storage(&group).map_err(|e| e.status)?;
+        self.select_resource_storage(&group).map_err(|e| e.status)?;
         self.collect();
         group.ensure_open()?;
-        let buffer = BufferObject::create(&group, desc, usage, source)?;
+        // A failed source read skips the second storage selection.
+        let buffer = BufferObject::create(&group, desc, usage, source).inspect_err(|_| self.render.discard_dropped_frame())?;
         if source.is_some() {
-            self.check_group_and_storage(&group).map_err(|e| e.status)?;
-            self.render.discard_dropped_frame();
+            self.select_resource_storage(&group).map_err(|e| e.status)?;
         }
         group.ensure_open()?;
         self.resources.register_buffer(self.identity.clone(), buffer)
@@ -40,8 +40,7 @@ impl<B: NativeResources, D: Driver<B>> Device<B, D> {
     fn check_buffer(&mut self, buffer: ComRef<'_, IGpuBufferAbi>) -> Result<(), NcStatus> {
         self.render.discard_dropped_frame();
         let group = self.resources.buffer(buffer)?.domain.clone();
-        self.check_group_and_storage(&group).map_err(|e| e.status)?;
-        self.render.discard_dropped_frame();
+        self.select_resource_storage(&group).map_err(|e| e.status)?;
         group.ensure_open()
     }
 
@@ -74,7 +73,7 @@ impl<B: NativeResources, D: Driver<B>> Device<B, D> {
         if ranges.offset() != 0 {
             return Err(NC_E_INVALID_ARG);
         }
-        self.check_group_and_storage(&group).map_err(|e| e.status)?;
+        self.select_resource_storage(&group).map_err(|e| e.status)?;
         self.collect();
         let geometry = Geometry::new(&self.resources, group, inputs, first, ranges.as_slice(), indices)?;
         self.resources.register_geometry(self.identity.clone(), geometry)
@@ -84,8 +83,7 @@ impl<B: NativeResources, D: Driver<B>> Device<B, D> {
     fn update_indices(&mut self, geometry: ComRef<'_, IGpuGeometryAbi>, first: u64, data: IndexData<'_>) -> Result<(), NcStatus> {
         self.render.discard_dropped_frame();
         let group = self.resources.geometries.get(geometry)?.domain.clone();
-        self.check_group_and_storage(&group).map_err(|e| e.status)?;
-        self.render.discard_dropped_frame();
+        self.select_resource_storage(&group).map_err(|e| e.status)?;
         self.resources.geometries.get_mut(geometry)?.update_indices(first, data)
     }
 

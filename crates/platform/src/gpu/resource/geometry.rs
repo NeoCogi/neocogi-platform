@@ -131,6 +131,14 @@ impl<B: NativeResources> Geometry<B> {
         })
     }
 
+    /// Snapshot the selected index slot without keeping it busy across a test write.
+    #[cfg(test)]
+    pub(crate) fn audit_indices(&self) -> (usize, Vec<u8>, bool) {
+        let indices = self.indices.as_ref().unwrap();
+        let buffer = &indices.slots[indices.current];
+        (Rc::as_ptr(buffer) as usize, buffer.bytes.as_slice().to_vec(), buffer.dirty.get())
+    }
+
     /// Compare against the number of unique vertex slots visited by the pipeline.
     pub(crate) fn stream_count(&self) -> usize {
         self.streams.iter().flatten().count()
