@@ -134,6 +134,11 @@ impl<B: NativeResources> TestDevice<B> {
     pub(crate) fn fail_next_buffer_registration(&mut self) {
         self.local().unwrap().resources.buffers.fail_next_reservation = true;
     }
+    /// Fail the second reservation of a vertex allocation before either entry is installed.
+    #[cfg(test)]
+    pub(crate) fn fail_next_vertex_registration(&mut self) {
+        self.local().unwrap().resources.fail_next_vertex_registration();
+    }
     /// Observe registrations only after releasing all unreachable owners.
     #[cfg(test)]
     pub(crate) fn tables(&mut self) -> &ResourceManager<B> {
@@ -188,7 +193,7 @@ impl<B: NativeResources> TestDevice<B> {
     /// Capture the same immutable version used in command validation.
     pub fn buffer_snapshot(&mut self, resources: ComRef<'_, IRenderResourcesAbi>, handle: ComRef<'_, IGpuBufferAbi>) -> Result<Rc<BufferVersion<B>>, NcStatus> {
         let group = self.domain(resources)?;
-        let value = self.local()?.resources.buffers.get(handle)?;
+        let value = self.local()?.resources.buffer(handle)?;
         same_domain(&group, &value.domain)?;
         value.linear().cloned()
     }
@@ -199,7 +204,7 @@ impl<B: NativeResources> TestDevice<B> {
         handle: ComRef<'_, IGpuBufferAbi>,
     ) -> Result<Rc<TextureVersion<B>>, NcStatus> {
         let group = self.domain(resources)?;
-        let value = self.local()?.resources.buffers.get(handle)?;
+        let value = self.local()?.resources.buffer(handle)?;
         same_domain(&group, &value.domain)?;
         value.texture().cloned()
     }

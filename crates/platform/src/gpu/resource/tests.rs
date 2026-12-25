@@ -224,6 +224,57 @@ fn weak_expiry_does_not_invalidate_snapshots_or_refund_retained_versions() {
     assert_eq!(device.live_bytes(factory.as_com_ref()).unwrap(), 0);
 }
 
+/// A shared logical buffer keeps the resource alive without keeping its
+/// public writer or a particular version alive.
+#[test]
+fn logical_vertex_ownership_survives_handle_expiry_and_permits_writes() {
+    let mut device = new_device(ComArc::new(
+        neocogi_platform::render::compiler::CompilerObject::new(neocogi_platform::render::shader::ShaderTarget::Wgsl).unwrap(),
+    ));
+    let (_controller, factory) = resource_group(&mut device, Default::default());
+    let mut owner = device
+        .create_dynamic_buffer(factory.as_com_ref(), GpuBufferDesc::Vertex { byte_len: 4 })
+        .into_result()
+        .unwrap();
+    let tables = device.tables();
+    let binding = tables.buffers.binding(owner.as_com_ref()).unwrap();
+    let BufferEntry::Vertex(key) = tables.buffers.get(owner.as_com_ref()).unwrap() else {
+        panic!()
+    };
+    let shared = key.clone();
+    crate::gpu::testing::write_buffer(&mut device, owner.as_com_mut(), 0, &[7; 4]).unwrap();
+    drop(owner);
+    let tables = device.tables();
+    assert!(matches!(tables.resolve_buffer(&binding), Err(NC_E_DROPPED)));
+    assert_eq!(tables.vertices.storage(&shared).unwrap().linear().unwrap().bytes().as_slice(), &[7; 4]);
+    assert_eq!(device.live_bytes(factory.as_com_ref()).unwrap(), 4);
+    drop(shared);
+    assert_eq!(device.live_bytes(factory.as_com_ref()).unwrap(), 0);
+    assert!(device.tables().vertices.entries.is_empty());
+}
+
+/// Both reservations are fallible. Check refunds without triggering collection.
+#[test]
+fn failed_vertex_registration_leaves_neither_entry() {
+    let mut device = new_device(ComArc::new(
+        neocogi_platform::render::compiler::CompilerObject::new(neocogi_platform::render::shader::ShaderTarget::Wgsl).unwrap(),
+    ));
+    let (_controller, factory) = resource_group(&mut device, RenderGroupLimits { resources: 1, ..Default::default() });
+    let group = device.domain(factory.as_com_ref()).unwrap();
+    for fail in [Fixture::fail_next_buffer_registration, Fixture::fail_next_vertex_registration] {
+        fail(&mut device);
+        assert!(matches!(
+            device.create_streamed_buffer(factory.as_com_ref(), GpuBufferDesc::Vertex { byte_len: 4 }),
+            ComResult::Err(NC_E_OUT_OF_MEMORY)
+        ));
+        assert_eq!(group.account.live_bytes(), 0);
+        drop(group.account.resource().unwrap());
+        let tables = device.tables();
+        assert!(tables.buffers.entries.is_empty());
+        assert!(tables.vertices.entries.is_empty());
+    }
+}
+
 /// Simulate reuse deterministically without relying on an allocator to recycle an address.
 /// A binding resolves its original state, even when the next lookup finds a different one.
 #[test]

@@ -1,0 +1,88 @@
+//! Vertex buffers have two lifetimes. A public handle permits transfers, while
+//! a private identity keeps all slots available without pinning a specific version.
+use super::*;
+
+/// Clones share only the storage generation. The public registration is distinct.
+#[derive(Clone)]
+pub(crate) struct VertexBuffer(Rc<Registration>);
+
+/// Non-vertex resources still use a single lookup and expire with their handle.
+pub(crate) enum BufferEntry<B: NativeResources> {
+    /// Shared logical storage, without a strong or weak reference to an upload slot.
+    Vertex(VertexBuffer),
+    /// Uniform, index or texture storage owned directly by its registration.
+    Other(BufferObject<B>),
+}
+
+impl<B: NativeResources> Table<VertexBuffer, BufferObject<B>> {
+    /// The table's weak marker reserves the address until collection. The integer
+    /// serves only as a lookup key and never crosses the public interface.
+    pub(super) fn storage(&self, vertex: &VertexBuffer) -> Result<&BufferObject<B>, NcStatus> {
+        let ptr = Rc::as_ptr(&vertex.0);
+        self.entries
+            .get(&(ptr as usize))
+            .filter(|(m, _)| m.as_ptr() == ptr)
+            .map(|(_, v)| v)
+            .ok_or(RENDER_E_OWNER)
+    }
+
+    /// Only the device with a live public buffer borrow can modify slots.
+    fn storage_mut(&mut self, vertex: &VertexBuffer) -> Result<&mut BufferObject<B>, NcStatus> {
+        let ptr = Rc::as_ptr(&vertex.0);
+        self.entries
+            .get_mut(&(ptr as usize))
+            .filter(|(m, _)| m.as_ptr() == ptr)
+            .map(|(_, v)| v)
+            .ok_or(RENDER_E_OWNER)
+    }
+}
+
+impl<B: NativeResources> ResourceManager<B> {
+    /// Reserve both tables and construct the exclusive owner before installing
+    /// either entry. Errors release the complete candidate and its receipts.
+    pub(crate) fn register_buffer(&mut self, identity: DriverIdentity, value: BufferObject<B>) -> Result<ComBox<IGpuBufferAbi>, NcStatus> {
+        self.buffers.collect();
+        self.vertices.collect();
+        value.domain.ensure_open()?;
+        let lifetime = self.buffers.registration();
+        let marker = Rc::downgrade(&lifetime);
+        let handle: ComBox<IGpuBufferAbi> = ComBox::try_new(BufferHandle { identity, _lifetime: lifetime })?;
+        self.buffers.reserve()?;
+        let entry = if value.info().desc.role() == GpuBufferRole::Vertex {
+            self.vertices.reserve()?;
+            let vertex = self.vertices.registration();
+            self.vertices.install(Rc::as_ptr(&vertex) as usize, Rc::downgrade(&vertex), value);
+            BufferEntry::Vertex(VertexBuffer(vertex))
+        } else {
+            BufferEntry::Other(value)
+        };
+        self.buffers.install(handle.as_com_ref().as_raw().object as usize, marker, entry);
+        Ok(handle)
+    }
+
+    /// Read storage only after resolving an original handle or its exact weak generation.
+    fn storage<'a>(&'a self, entry: &'a BufferEntry<B>) -> Result<&'a BufferObject<B>, NcStatus> {
+        match entry {
+            BufferEntry::Vertex(vertex) => self.vertices.storage(vertex),
+            BufferEntry::Other(buffer) => Ok(buffer),
+        }
+    }
+
+    /// Resolve a direct input without calling any methods on it.
+    pub(crate) fn buffer(&self, handle: ComRef<'_, IGpuBufferAbi>) -> Result<&BufferObject<B>, NcStatus> {
+        self.storage(self.buffers.get(handle)?)
+    }
+
+    /// Resolve the weak generation even if another owner still retains the bytes.
+    pub(crate) fn resolve_buffer(&self, key: &Binding<IGpuBufferAbi>) -> Result<&BufferObject<B>, NcStatus> {
+        self.storage(self.buffers.resolve(key)?)
+    }
+
+    /// Uploads require both exclusive device access and a checked public handle.
+    pub(crate) fn buffer_mut(&mut self, handle: ComRef<'_, IGpuBufferAbi>) -> Result<&mut BufferObject<B>, NcStatus> {
+        match self.buffers.get_mut(handle)? {
+            BufferEntry::Vertex(vertex) => self.vertices.storage_mut(vertex),
+            BufferEntry::Other(buffer) => Ok(buffer),
+        }
+    }
+}

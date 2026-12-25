@@ -39,7 +39,7 @@ impl<B: NativeResources, D: Driver<B>> Device<B, D> {
     /// the frame holding the last busy slot, or close the group itself.
     fn check_buffer(&mut self, buffer: ComRef<'_, IGpuBufferAbi>) -> Result<(), NcStatus> {
         self.render.discard_dropped_frame();
-        let group = self.resources.buffers.get(buffer)?.domain.clone();
+        let group = self.resources.buffer(buffer)?.domain.clone();
         self.check_group_and_storage(&group).map_err(|e| e.status)?;
         self.render.discard_dropped_frame();
         group.ensure_open()
@@ -205,19 +205,19 @@ impl<B: NativeResources, D: Driver<B>> IRenderEncoder for Device<B, D> {
     fn buffer_info(&mut self, buffer: ComRef<'_, IGpuBufferAbi>) -> ComResult<GpuBufferInfo, NcStatus> {
         ComResult::from_fn(|| {
             self.check_buffer(buffer)?;
-            Ok(self.resources.buffers.get(buffer)?.info())
+            Ok(self.resources.buffer(buffer)?.info())
         })
     }
     fn read(&mut self, buffer: ComRef<'_, IGpuBufferAbi>, output: NcOutputWriter<'_, u8>) -> ComResult<(), NcStatus> {
         ComResult::from_fn(|| {
             self.check_buffer(buffer)?;
-            self.resources.buffers.get(buffer)?.read_bytes(output)
+            self.resources.buffer(buffer)?.read_bytes(output)
         })
     }
     fn upload(&mut self, buffer: ComMut<'_, IGpuBufferAbi>, data: NcCopyFromBufferOffset<'_, u8>) -> ComResult<(), NcStatus> {
         ComResult::from_fn(|| {
             self.check_buffer(buffer.as_com_ref())?;
-            self.resources.buffers.get_mut(buffer.as_com_ref())?.write_bytes(data.offset(), data.as_slice())
+            self.resources.buffer_mut(buffer.as_com_ref())?.write_bytes(data.offset(), data.as_slice())
         })
     }
     fn begin_view(

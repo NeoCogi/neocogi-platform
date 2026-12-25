@@ -2,6 +2,8 @@
 //! A handle owns a lifetime marker. The manager owns the mutable storage.
 //! Recorded draws keep only the exact immutable versions that they use.
 mod buffer;
+mod vertex;
+use vertex::{BufferEntry, VertexBuffer};
 pub(crate) use buffer::BufferObject;
 
 use crate::gpu::{
@@ -140,7 +142,7 @@ pub(crate) struct Table<I, T> {
     pub(crate) fail_next_reservation: bool,
     /// The table owns one reference, each live handle one more.
     live: Rc<()>,
-    /// Only canonical addresses of this interface are accepted.
+    /// Distinguish interface registrations from private storage keys.
     interface: std::marker::PhantomData<fn() -> I>,
 }
 impl<I, T> Default for Table<I, T> {
@@ -155,14 +157,13 @@ impl<I, T> Default for Table<I, T> {
         }
     }
 }
-impl<I: ComInterface, T> Table<I, T> {
+impl<I, T> Table<I, T> {
     /// Mint one distinct generation. No public handle exposes this marker.
     pub(crate) fn registration(&self) -> Rc<Registration> {
         Rc::new(Registration { _live: self.live.clone() })
     }
-    /// Register only an object this device just constructed. A failure drops the provisional value.
-    pub(crate) fn insert(&mut self, handle: ComRef<'_, I>, marker: Weak<Registration>, value: T) -> Result<Binding<I>, NcStatus> {
-        let object = handle.as_raw().object as usize;
+    /// Reserve before installing either half of a two-table registration.
+    fn reserve(&mut self) -> Result<(), NcStatus> {
         let additional = 1;
         #[cfg(test)]
         let additional = if std::mem::take(&mut self.fail_next_reservation) {
@@ -171,8 +172,20 @@ impl<I: ComInterface, T> Table<I, T> {
             additional
         };
         self.entries.try_reserve(additional).map_err(|_| NC_E_OUT_OF_MEMORY)?;
-        self.entries.insert(object, (marker.clone(), value));
+        Ok(())
+    }
+    /// Install a unique key after reservation. No callback may intervene.
+    fn install(&mut self, object: usize, marker: Weak<Registration>, value: T) {
+        self.entries.insert(object, (marker, value));
         self.recent = Some(object);
+    }
+}
+impl<I: ComInterface, T> Table<I, T> {
+    /// Register only an object this device just constructed. A failure drops the provisional value.
+    pub(crate) fn insert(&mut self, handle: ComRef<'_, I>, marker: Weak<Registration>, value: T) -> Result<Binding<I>, NcStatus> {
+        let object = handle.as_raw().object as usize;
+        self.reserve()?;
+        self.install(object, marker.clone(), value);
         Ok(Binding {
             object,
             lifetime: marker,
@@ -218,6 +231,8 @@ impl<I: ComInterface, T> Table<I, T> {
     pub(crate) fn contains(&self, key: usize) -> bool {
         self.entries.get(&key).is_some_and(|(m, _)| m.strong_count() > 0)
     }
+}
+impl<I, T> Table<I, T> {
     /// Remove dead registrations before charging more resources.
     pub(crate) fn collect(&mut self) {
         // Clean tables take constant time, including during bulk creation.
@@ -253,8 +268,10 @@ pub(crate) struct SurfaceRecord<B: NativeResources> {
 pub(crate) struct ResourceManager<B: NativeResources> {
     /// Controllers and delegated handles share the same account and permissions.
     groups: Table<IRenderResourcesAbi, Rc<ResourceGroup<B>>>,
-    /// Mutable, fixed-capacity CPU slots.
-    pub(crate) buffers: Table<IGpuBufferAbi, BufferObject<B>>,
+    /// Public buffer authority expires independently of logical vertex storage.
+    pub(crate) buffers: Table<IGpuBufferAbi, BufferEntry<B>>,
+    /// Private identities survive while any mesh still references them.
+    vertices: Table<VertexBuffer, BufferObject<B>>,
     /// Native images have independent public ownership.
     pub(crate) textures: HashMap<usize, Weak<TextureRecord<B>>>,
     /// Immutable sampler registrations.
@@ -322,6 +339,7 @@ impl<B: NativeResources> ResourceManager<B> {
         Self {
             groups: Table::default(),
             buffers: Table::default(),
+            vertices: Table::default(),
             textures: HashMap::new(),
             samplers: Table::default(),
             shaders: Table::default(),
@@ -332,11 +350,18 @@ impl<B: NativeResources> ResourceManager<B> {
             views: Table::default(),
         }
     }
+    /// Inject a failure before installing either half of a vertex registration.
+    #[cfg(test)]
+    pub(crate) fn fail_next_vertex_registration(&mut self) {
+        self.vertices.fail_next_reservation = true;
+    }
+
     /// Reclaim dead entries before quota-sensitive operations and during maintenance.
     /// Submitted versions carry their own receipts through native completion.
     pub(crate) fn remove_dropped_handles(&mut self) {
         self.groups.collect();
         self.buffers.collect();
+        self.vertices.collect();
         self.samplers.collect();
         self.shaders.collect();
         self.pipelines.collect();
@@ -382,7 +407,7 @@ impl<B: NativeResources> ResourceManager<B> {
         }
         Ok(value.current.clone())
     }
-    register!(register_buffer, BufferHandle, IGpuBufferAbi, buffers, BufferObject);
+
     register!(register_sampler, SamplerHandle, IGpuSamplerAbi, samplers, SamplerObject);
     register!(register_shader, ShaderHandle, IGpuShaderAbi, shaders, ShaderObject);
     register!(register_pipeline, PipelineHandle, IGpuPipelineAbi, pipelines, PipelineObject);

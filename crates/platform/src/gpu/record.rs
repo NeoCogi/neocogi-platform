@@ -560,7 +560,7 @@ impl<B: crate::gpu::native::NativeResources> Recorder<B> {
             DrawRange::Indices { first, count, .. } => {
                 let bound = self.index.as_ref().ok_or(RENDER_E_STATE)?;
                 let buffer = {
-                    let buffer = resources.buffers.resolve(&bound.object)?;
+                    let buffer = resources.resolve_buffer(&bound.object)?;
                     same_domain(&self.domain, &buffer.domain)?;
                     buffer.linear().cloned()
                 }?;
@@ -621,7 +621,7 @@ impl<B: crate::gpu::native::NativeResources> Recorder<B> {
         for layout in &pipeline.vertex_buffers {
             let bound = self.vertices.iter().find(|bound| bound.slot == layout.slot).ok_or(RENDER_E_STATE)?;
             let buffer = {
-                let buffer = resources.buffers.resolve(&bound.object)?;
+                let buffer = resources.resolve_buffer(&bound.object)?;
                 same_domain(&self.domain, &buffer.domain)?;
                 buffer.linear().cloned()
             }?;
@@ -671,7 +671,7 @@ impl<B: crate::gpu::native::NativeResources> Recorder<B> {
                         return Err(NC_E_INVALID_ARG);
                     }
                     let buffer = {
-                        let buffer = resources.buffers.resolve(&bound.object)?;
+                        let buffer = resources.resolve_buffer(&bound.object)?;
                         same_domain(&self.domain, &buffer.domain)?;
                         buffer.linear().cloned()
                     }?;
@@ -692,7 +692,7 @@ impl<B: crate::gpu::native::NativeResources> Recorder<B> {
                         .find(|bound| bound.stage == binding.stage && bound.slot == binding.slot)
                         .ok_or(RENDER_E_STATE)?;
                     let texture = {
-                        let texture = resources.buffers.resolve(&bound.texture)?;
+                        let texture = resources.resolve_buffer(&bound.texture)?;
                         same_domain(&self.domain, &texture.domain)?;
                         texture.texture().cloned()
                     }?;
@@ -765,7 +765,7 @@ impl<B: crate::gpu::native::NativeResources> Recorder<B> {
         }
         let object = resources.buffers.binding(buffer)?;
         {
-            let buffer = resources.buffers.resolve(&object)?;
+            let buffer = resources.resolve_buffer(&object)?;
             same_domain(&self.domain, &buffer.domain)?;
             let current = buffer.linear()?;
             if current.desc.role() != GpuBufferRole::Vertex || offset > current.bytes.len() as u64 {
@@ -793,7 +793,7 @@ impl<B: crate::gpu::native::NativeResources> Recorder<B> {
         }
         let object = resources.buffers.binding(buffer)?;
         {
-            let buffer = resources.buffers.resolve(&object)?;
+            let buffer = resources.resolve_buffer(&object)?;
             same_domain(&self.domain, &buffer.domain)?;
             let current = buffer.linear()?;
             if current.desc.role() != GpuBufferRole::Index || offset > current.bytes.len() as u64 {
@@ -816,7 +816,7 @@ impl<B: crate::gpu::native::NativeResources> Recorder<B> {
         let texture = resources.buffers.binding(texture)?;
         let sampler = resources.samplers.binding(sampler)?;
         {
-            let texture = resources.buffers.resolve(&texture)?;
+            let texture = resources.resolve_buffer(&texture)?;
             same_domain(&self.domain, &texture.domain)?;
             texture.texture()?;
         }
@@ -845,7 +845,7 @@ impl<B: crate::gpu::native::NativeResources> Recorder<B> {
         }
         let object = resources.buffers.binding(buffer)?;
         {
-            let buffer = resources.buffers.resolve(&object)?;
+            let buffer = resources.resolve_buffer(&object)?;
             same_domain(&self.domain, &buffer.domain)?;
             let current = buffer.linear()?;
             if current.desc.role() != GpuBufferRole::Uniform || offset.checked_add(byte_len).filter(|end| *end <= current.bytes.len() as u64).is_none() {

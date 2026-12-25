@@ -329,7 +329,7 @@ impl<B: NativeResources, D: Driver<B>> IRenderHost for Device<B, D> {
             if !group.permissions.import_images {
                 return Err(RENDER_E_PERMISSION.into());
             }
-            let buffer = self.resources.buffers.get(texture)?;
+            let buffer = self.resources.buffer(texture)?;
             same_domain(&group, &buffer.domain)?;
             let version = buffer.texture()?.clone();
             self.check_group_and_storage(&group)?;
@@ -374,7 +374,7 @@ impl NativeDevice {
     /// regression test may compare bytes and charges across a failed operation.
     #[cfg(all(test, feature = "glow", target_os = "linux"))]
     pub(crate) fn audit_buffer(&self, buffer: ComRef<'_, IGpuBufferAbi>) -> (u64, Vec<u8>) {
-        let storage = self.resources.buffers.get(buffer).unwrap();
+        let storage = self.resources.buffer(buffer).unwrap();
         let account = &storage.domain.account;
         (account.live_bytes(), storage.committed_bytes())
     }
