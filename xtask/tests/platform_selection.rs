@@ -24,10 +24,15 @@ fn switches(split: bool) {
         .lines()
         .find_map(|line| line.strip_prefix("host: "))
         .unwrap();
-    let profile = if split { target.join(triple) } else { target.clone() }.join("debug");
-    fs::create_dir_all(&profile).unwrap();
+    let profile_dir = |root: &Path| if split { root.join(triple) } else { root.to_path_buf() }.join("debug");
+    let profile = profile_dir(&target);
+    if split {
+        // The explicit profile assertion must name an existing directory.
+        fs::create_dir_all(&profile).unwrap();
+    }
     let provider = "libnc_platform.so";
-    let source = profile.join(provider);
+    let direct = profile.join(provider);
+    let source = profile_dir(&target.join(".neocogi-platform")).join(provider);
     let staged = profile.join("lib").join(provider);
     let command = |program: &str| {
         let mut command = Command::new(program);
@@ -93,8 +98,16 @@ fn switches(split: bool) {
         let mut cargo = command(env!("CARGO"));
         cargo.args(["clean", "--locked", "--offline", "-p", "neocogi-platform-dylib"]);
         run(&mut for_target(cargo));
-        assert!(!source.exists());
+        assert!(!direct.exists());
+        assert!(source.is_file(), "partial Cargo clean reached the private Platform cache");
     };
+    // Standalone installation also works before an application has been built.
+    if !split {
+        assert!(!profile.exists());
+        stage("glow");
+        assert!(!direct.exists());
+        fs::remove_file(&staged).unwrap();
+    }
     let codec = profile.join("lib/libnc_serialization.so");
     // The first build can generate inputs that invalidate the next build.
     // Establish a fresh baseline before testing either deployment transition.
@@ -103,6 +116,7 @@ fn switches(split: bool) {
     assert!(app(), "a raw build with no deployment must settle");
     assert!(!staged.exists() && !codec.exists());
     deploy("glow");
+    assert!(!direct.exists() && !profile.join("libnc_platform.d").exists());
     app();
     assert!(app(), "the raw build must settle with all plugins deployed");
     let codec_bytes = fs::read(&codec).unwrap();
@@ -116,6 +130,27 @@ fn switches(split: bool) {
     assert!(staged.exists(), "compilation cannot retire a deployment");
     stage("glow");
     stage("vulkan");
+    assert!(!direct.exists());
+    // An independent Cargo invocation must still produce its normal output. Neither
+    // task may overwrite or remove it, even when deploying a different backend.
+    let mut cargo = command(env!("CARGO"));
+    cargo.args([
+        "build",
+        "--locked",
+        "--offline",
+        "-p",
+        "neocogi-platform-dylib",
+        "--lib",
+        "--no-default-features",
+        "--features",
+        "glow",
+    ]);
+    run(&mut for_target(cargo));
+    let original = fs::read(&direct).unwrap();
+    let modified = direct.metadata().unwrap().modified().unwrap();
+    assert!(original != fs::read(&staged).unwrap(), "direct Glow replaced deployed Vulkan");
+    deploy("vulkan");
+    assert!(original == fs::read(&direct).unwrap());
     for (index, backend) in ["glow", "glow", "vulkan", "vulkan", "glow"].into_iter().enumerate() {
         let before = staged.metadata().unwrap().modified().unwrap();
         stage(backend);
@@ -125,6 +160,8 @@ fn switches(split: bool) {
         app();
         assert!(app(), "the unchanged loader must be fresh");
         assert!(fs::read(&source).unwrap() == fs::read(&staged).unwrap());
+        assert!(original == fs::read(&direct).unwrap());
+        assert_eq!(direct.metadata().unwrap().modified().unwrap(), modified);
         let other = if backend == "glow" { "vulkan" } else { "glow" };
         for expected in [None, Some(backend), Some(other)] {
             let mut probe = Command::new(profile.join("deployment_probe"));
@@ -151,6 +188,7 @@ fn switches(split: bool) {
     app();
     assert!(staged.exists(), "a partial Cargo clean does not withdraw a deployment");
     deploy("glow");
+    assert!(!direct.exists());
 }
 
 /// Requires the native Linux CI dependencies for both renderer implementations.

@@ -46,6 +46,9 @@ It selects Cargo artifacts and reapplies the complete file inventory on each
 invocation, even on a cache hit. This replaces automatic artwork staging,
 the example plugin macro and build-script retirement of the Platform mirror.
 Raw compilation and partial Cargo cleanup leave staged plugins and artwork alone.
+The deployment tasks now build Platform in a private Cargo cache. Scripts
+packaging their output should take all five shared libraries from `lib/`.
+Direct Cargo builds of `neocogi-platform-dylib` keep their usual output path.
 
 SDK consumers should call `stage_resources` and `stage_file_slots` from their
 deployment task. Both return `io::Result<()>`. The former watch lists could

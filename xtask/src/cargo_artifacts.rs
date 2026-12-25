@@ -8,7 +8,7 @@ use std::{
     process::Command,
 };
 
-/// One Cargo phase's final outputs and disposable intermediate state.
+/// One Cargo phase's final outputs and intermediate state.
 pub(crate) struct CargoDirectories {
     /// Directory holding final libraries and executables reported by Cargo.
     pub(crate) target: PathBuf,
@@ -50,7 +50,7 @@ impl CargoDirectories {
 
 /// Resolve existing components in traversal order and retain nonexistent components as a physical tail.
 /// A parent segment applies after resolving a preceding symlink, as it does when opening the path.
-fn physical_path(path: &Path) -> Result<PathBuf> {
+pub(crate) fn physical_path(path: &Path) -> Result<PathBuf> {
     ensure!(path.is_absolute(), "expected absolute path: {}", path.display());
     let mut resolved = PathBuf::new();
     for component in path.components() {

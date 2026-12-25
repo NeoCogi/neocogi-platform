@@ -26,6 +26,11 @@ work outside a workspace without Cargo discovery.
 | `cargo xtask lldb-source-map EXECUTABLE [--output FILE]` | Translate Cargo's adjacent `.trim-paths.json` into native LLDB commands; absent sidecars produce no commands. |
 | `cargo xtask local-sources --platform CHECKOUT` | Print a temporary Cargo patch overlay for published libraries without modifying manifests, lockfiles or global configuration. |
 
+The two native deployment commands share a private Platform build cache in
+`<target-dir>/.neocogi-platform/`. Use the library under the application's
+`lib/` directory for launch and packaging. A direct Cargo build of
+`neocogi-platform-dylib` still produces its usual profile-level library.
+
 Tools require Cargo and Rust, without Python, curl, shell command evaluation or
 external tar/gzip programs. Browser execution additionally requires Chrome or
 Chromium and the matching wasm-bindgen CLI. Package builds retain their ordinary

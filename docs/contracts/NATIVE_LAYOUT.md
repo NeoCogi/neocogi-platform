@@ -23,6 +23,22 @@ individual packages. Only explicit fetching uses the network for artwork.
 Use `cargo xtask stage-platform --backend glow` to replace just the Platform
 library of an existing dynamic deployment. It checks the artifact and deployed
 bytes, including for a cached build. Match the application's profile and target.
+This command can also prepare the library before the application exists.
+
+Both tasks build Platform with Cargo's target and build directories set to
+`.neocogi-platform/` under the active target directory. This cache is shared
+across task invocations. Its first build can recompile dependencies already
+present in the application's cache. Cargo reports the selected library path.
+The task preserves the target and profile directories relative to the cache
+when locating the application. A full build also checks that location against
+the executable paths reported by Cargo.
+
+For example, a dynamic Linux `min-size` deployment uses
+`target/min-size/lib/libnc_platform.so`. A direct
+`cargo build -p neocogi-platform-dylib --profile min-size` still produces
+`target/min-size/libnc_platform.so`. The tasks leave that file alone, including
+one left by an older task. Package the copy under `lib/`. A full `cargo clean`
+removes both caches and any deployment inside the target directory.
 
 The selected CPU writer and graphics implementation ship inside that same
 library. Linked applications can also [supply a window or context](RENDER_SURFACES.md#linked-host-attachment).
@@ -122,6 +138,7 @@ triple. The optional override also supplies a profile name for loader hints
 when a build script cannot infer it.
 
 Set `NEOCOGI_NATIVE_OUTPUT_DIR` to an absolute directory for a detached export.
+Choose a directory outside the private Platform cache.
 The task copies the requested executables alongside their libraries and assets.
 An alias for the profile selects that same deployment. A separate export persists
 after Cargo cleanup. Use a fresh export for a different inventory or assembly.
@@ -233,7 +250,9 @@ previous deployment. Partial Cargo cleanup may leave a working older library.
 Run the task again before launching. Both tasks use `stage_library` to install
 Platform in `lib/` and verify the installed bytes. They create no mirror receipt.
 SDK callers can still pair `mirror_library` with `observe_library` to retire
-their own unchanged copy after removing its source. A pre-deployment compilation failure
+their own unchanged copy after removing its source. Give such mirrors their
+own destination so an old receipt cannot retire an identical task deployment.
+A pre-deployment compilation failure
 does not copy any new plugins or resources. After an interrupted deployment
 rerun the task to finish. Missing libraries allow compilation and help.
 

@@ -81,6 +81,9 @@ an optional backend pair. To change
 backends or restore a deleted Platform, repeat `cargo xtask stage-platform`
 with the desired backend and profile. Raw library builds leave the deployment
 unchanged. A plain application build never installs a Platform library.
+Both deployment commands keep their Platform build in a private Cargo cache.
+On Linux, distribute `lib/libnc_platform.so` alongside the other plugins.
+Any `libnc_platform.so` beside the executables can belong to a separate build.
 
 Both [glTF viewers](gltf/README.md) accept `--no-frame-cap` to skip their 8 ms
 delay between completed frames. Triangle has no such delay.

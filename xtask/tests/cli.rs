@@ -150,6 +150,32 @@ fn discovery_requires_the_platform_workspace() {
     assert!(stderr.contains("must contain the neocogi-platform-contracts member at"), "{stderr}");
 }
 
+/// Reject a redirected private cache before invoking the Platform compiler or
+/// writing to the application profile, even when a separate build root is set.
+#[cfg(unix)]
+#[test]
+fn stage_platform_rejects_redirected_cache() {
+    let directory = tempfile::tempdir().unwrap();
+    let target = directory.path().join("target");
+    let other = directory.path().join("other");
+    fs::create_dir(&target).unwrap();
+    fs::create_dir(&other).unwrap();
+    std::os::unix::fs::symlink(&other, target.join(".neocogi-platform")).unwrap();
+    let output = Command::new(BINARY)
+        .current_dir(env!("CARGO_MANIFEST_DIR"))
+        .env("CARGO_TARGET_DIR", &target)
+        .env("CARGO_BUILD_BUILD_DIR", directory.path().join("build"))
+        .env("CARGO_NET_OFFLINE", "true")
+        .args(["stage-platform", "--backend", "glow", "--offline"])
+        .output()
+        .unwrap();
+    assert!(!output.status.success());
+    let stderr = String::from_utf8_lossy(&output.stderr);
+    assert!(stderr.contains("redirected Platform cache"), "{stderr}");
+    assert!(!target.join("debug").exists());
+    assert!(fs::read_dir(other).unwrap().next().is_none());
+}
+
 /// Admission uses both developer directories, and ordinary Cargo cleanup preserves the retained paths.
 #[test]
 fn profiler_rejects_split_cargo_roots_before_creation() {

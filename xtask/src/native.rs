@@ -1,7 +1,7 @@
 //! Select exact Cargo outputs for deployment and native shader qualification.
 use crate::{
     assets::digest,
-    cargo_artifacts::{ArtifactReceipt, owned_artifact, receipts},
+    cargo_artifacts::{ArtifactReceipt, CargoDirectories, owned_artifact, physical_path, receipts},
     workspace::{Member, Workspace},
 };
 use anyhow::{Context, Result, ensure};
@@ -15,6 +15,10 @@ use std::{
 
 /// The normal library provider is a separate package from the measured applications.
 pub(crate) const SHIM: &str = "neocogi-platform-dylib";
+
+/// Reuse Platform builds between tasks without writing a Cargo library beside the apps.
+/// Both Cargo roots for the shim live here, even when the application's roots are split.
+const PLATFORM_CACHE: &str = ".neocogi-platform";
 
 /// Exactly the build-selected native platform implementations.
 #[derive(Clone, Copy, clap::ValueEnum)]
@@ -225,12 +229,13 @@ impl BuildExamples {
         let plugins = Plugins::select(workspace, &records, &dirs.build.canonicalize()?)?;
         let platform = if self.dynamic {
             let library = options.build_platform(workspace, &target)?;
-            ensure!(library.path.parent() == Some(profile), "different application and Platform profiles");
+            ensure!(library.application_profile == profile, "different application and Platform profiles");
             Some(library)
         } else {
             None
         };
         let root = destination(
+            &target,
             profile,
             std::env::var_os("NEOCOGI_CARGO_PROFILE_DIR").map(PathBuf::from),
             std::env::var_os("NEOCOGI_NATIVE_OUTPUT_DIR").map(PathBuf::from),
@@ -256,7 +261,7 @@ impl BuildExamples {
         )?;
         plugins.stage(&root)?;
         if let Some(library) = platform {
-            install(&library.path, &root)?;
+            install(&library.source, &root)?;
         }
         println!("Staged {features} examples in {}", root.display());
         Ok(())
@@ -312,21 +317,42 @@ fn selection_lock(target: &Path) -> Result<(fs::File, PathBuf)> {
     Ok((lock, target))
 }
 
+/// One private Cargo output and its corresponding public application profile.
+struct PlatformLibrary {
+    /// Verified cdylib reported by this invocation, including on cache hits.
+    source: PathBuf,
+    /// Destination for the selected target and profile before an optional export override.
+    application_profile: PathBuf,
+}
+
+impl PlatformLibrary {
+    /// Preserve Cargo's exact target and profile suffix, including explicit targets
+    /// and custom profiles. Standalone staging can precede the first application build.
+    fn new(target: &Path, source: PathBuf) -> Result<Self> {
+        let relative = source.parent().context("missing Platform profile")?.strip_prefix(target.join(PLATFORM_CACHE))?;
+        ensure!(!relative.as_os_str().is_empty(), "missing Platform profile");
+        let application_profile = target.join(relative);
+        ensure!(physical_path(&application_profile)? == application_profile, "redirected application profile");
+        Ok(Self { source, application_profile })
+    }
+}
+
 impl StagePlatform {
     /// Build and verify exactly one selected Platform even if no application is requested.
     pub(crate) fn run(self, workspace: &Workspace) -> Result<()> {
         let (_lock, target) = selection_lock(&workspace.developer_directories()?.target)?;
         let library = self.build_platform(workspace, &target)?;
         let root = destination(
-            library.path.parent().context("missing Platform profile")?,
+            &target,
+            &library.application_profile,
             std::env::var_os("NEOCOGI_CARGO_PROFILE_DIR").map(PathBuf::from),
             std::env::var_os("NEOCOGI_NATIVE_OUTPUT_DIR").map(PathBuf::from),
         )?;
-        let path = install(&library.path, &root)?;
+        let path = install(&library.source, &root)?;
         println!(
             "Staged {} from {} to {}",
             self.backend.features(self.shader_python),
-            library.path.display(),
+            library.source.display(),
             path.display()
         );
         Ok(())
@@ -355,14 +381,21 @@ impl StagePlatform {
         build
     }
 
-    /// Choose the shim from this invocation's Cargo output before touching the deployment.
-    fn build_platform(&self, workspace: &Workspace, target: &Path) -> Result<ProducedArtifact> {
+    /// Keep the shim's final and intermediate artifacts in one persistent private
+    /// directory. A direct Cargo build owns any library at the application root.
+    fn build_platform(&self, workspace: &Workspace, target: &Path) -> Result<PlatformLibrary> {
         let member = workspace.member(SHIM, "crates/platform-dylib/Cargo.toml")?;
         let features = self.backend.features(self.shader_python);
-        let output = crate::process::capture(self.command(workspace, SHIM, &features).arg("--lib"))?;
-        Ok(select(&output, member, &features, Kind::Provider, &["nc_platform"], target)?
+        let cache = target.join(PLATFORM_CACHE);
+        fs::create_dir_all(&cache)?;
+        ensure!(cache.canonicalize()? == cache, "redirected Platform cache: {}", cache.display());
+        let dirs = CargoDirectories { target: cache.clone(), build: cache };
+        let mut command = dirs.command(self.command(workspace, SHIM, &features));
+        let output = crate::process::capture(command.arg("--lib"))?;
+        let artifact = select(&output, member, &features, Kind::Provider, &["nc_platform"], &dirs.target)?
             .remove("nc_platform")
-            .expect("validated Platform receipt"))
+            .expect("validated Platform receipt");
+        PlatformLibrary::new(target, artifact.path)
     }
 }
 
@@ -383,9 +416,9 @@ fn serialization_artifact(bytes: &[u8], build: &Path) -> Result<ProducedArtifact
     Ok(ProducedArtifact { receipt, path })
 }
 
-/// A profile override is an assertion about the producing Cargo command.
-/// Only a physically separate output may receive a detached, persistent copy.
-fn destination(profile: &Path, claimed: Option<PathBuf>, destination: Option<PathBuf>) -> Result<PathBuf> {
+/// A profile override asserts the application's Cargo location. A detached export
+/// may be elsewhere, but no deployment may write into the private Platform cache.
+fn destination(target: &Path, profile: &Path, claimed: Option<PathBuf>, destination: Option<PathBuf>) -> Result<PathBuf> {
     if let Some(expected) = claimed {
         ensure!(
             expected.is_absolute() && expected.canonicalize().is_ok_and(|root| root == profile),
@@ -393,14 +426,10 @@ fn destination(profile: &Path, claimed: Option<PathBuf>, destination: Option<Pat
             profile.display()
         );
     }
-    let root = match destination {
-        Some(root) => {
-            ensure!(root.is_absolute(), "NEOCOGI_NATIVE_OUTPUT_DIR must be absolute");
-            fs::create_dir_all(&root)?;
-            root.canonicalize()?
-        }
-        None => profile.to_path_buf(),
-    };
+    let root = destination.as_deref().unwrap_or(profile);
+    ensure!(root.is_absolute(), "NEOCOGI_NATIVE_OUTPUT_DIR must be absolute");
+    let root = physical_path(root)?;
+    ensure!(!root.starts_with(target.join(PLATFORM_CACHE)), "cannot deploy into the Platform cache");
     Ok(root)
 }
 
@@ -481,14 +510,20 @@ mod tests {
     #[test]
     fn publication_validates_overrides_and_preserves_detached_exports() {
         let dir = tempfile::tempdir().unwrap();
-        let profile = dir.path().canonicalize().unwrap();
-        let source = profile.join("libnc_platform.so");
+        let target = dir.path().canonicalize().unwrap();
+        let profile = target.join("debug");
+        let private = target.join(PLATFORM_CACHE).join("debug");
+        fs::create_dir_all(&private).unwrap();
+        let source = private.join("libnc_platform.so");
         let export = profile.join("separate");
-        fs::create_dir(&export).unwrap();
+        fs::create_dir_all(&export).unwrap();
         fs::write(&source, b"shim").unwrap();
-        let publish = |source: &Path, claimed, output| install(source, &destination(&profile, claimed, output)?);
+        let publish = |source: &Path, claimed, output| install(source, &destination(&target, &profile, claimed, output)?);
         assert!(publish(&source, Some(export.clone()), None).is_err());
+        assert!(publish(&source, Some(private.clone()), None).is_err());
+        assert!(publish(&source, None, Some(private.clone())).is_err());
         assert!(publish(&source, None, Some("relative".into())).is_err());
+        assert!(!private.join("lib").exists());
         assert!(!profile.join("lib").exists());
         let alias = export.join("..");
         let path = publish(&source, Some(alias.clone()), Some(alias)).unwrap();
@@ -503,6 +538,39 @@ mod tests {
         neocogi_platform_contracts::build::layout::observe_library(&profile, "libnc_platform.so").unwrap();
         assert_eq!(fs::read(path).unwrap(), b"shim");
         assert_eq!(fs::read(detached).unwrap(), b"shim");
+    }
+
+    /// Map Cargo's actual output suffix without inferring directory names from
+    /// command-line flags or creating an application profile for detached staging.
+    #[test]
+    fn private_library_preserves_target_and_profile() {
+        let dir = tempfile::tempdir().unwrap();
+        let target = dir.path().canonicalize().unwrap();
+        let cache = target.join(PLATFORM_CACHE);
+        for suffix in ["debug", "min-size", "aarch64-unknown-linux-gnu/release"] {
+            let source = cache.join(suffix).join("libnc_platform.so");
+            let library = PlatformLibrary::new(&target, source).unwrap();
+            assert_eq!(library.application_profile, target.join(suffix));
+            assert!(!library.application_profile.exists());
+        }
+        assert!(PlatformLibrary::new(&target, cache.join("libnc_platform.so")).is_err());
+        assert!(PlatformLibrary::new(&target, target.join("debug/libnc_platform.so")).is_err());
+    }
+
+    /// Missing profile components are allowed. Existing directory links must
+    /// never redirect installation or turn an export into a cache write.
+    #[cfg(unix)]
+    #[test]
+    fn rejects_redirected_profile_and_export_into_cache() {
+        let dir = tempfile::tempdir().unwrap();
+        let target = dir.path().canonicalize().unwrap();
+        let cache = target.join(PLATFORM_CACHE);
+        fs::create_dir(&cache).unwrap();
+        let redirected = target.join("triple");
+        std::os::unix::fs::symlink(&cache, &redirected).unwrap();
+        assert!(PlatformLibrary::new(&target, cache.join("triple/debug/libnc_platform.so")).is_err());
+        assert!(destination(&target, &target.join("debug"), None, Some(redirected.join("export"))).is_err());
+        assert!(fs::read_dir(cache).unwrap().next().is_none());
     }
 
     /// Existing files with equal lengths cannot pass deployment verification if their bytes differ.
