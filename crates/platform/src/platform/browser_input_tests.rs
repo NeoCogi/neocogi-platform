@@ -5,7 +5,7 @@
 //! serves the checked-in page and requires actual browser PASS.
 
 use super::*;
-use crate::platform::{PlatformObject, identity};
+use crate::platform::{PlatformObject, identity, testing};
 use neocogi_com_sdk::{ComResult, ComArc, NC_E_INVALID_ARG, com_object};
 use neocogi_platform::render::abi::*;
 use std::cell::Cell;
@@ -35,26 +35,25 @@ impl IRenderStream for SurfaceBlocks {
 
 /// Records a regional color clear with depth disabled; no automatic depth command may be required.
 fn surface_clear_block(
-    host: &ComArc<IRenderHostAbi>,
+    host: &mut IRenderDeviceWrapper,
     group: &neocogi_com_sdk::ComBox<IRenderResourceGroupAbi>,
 ) -> neocogi_com_sdk::ComBox<IRenderViewBlockAbi> {
     let bounds = Rect { x: 0, y: 0, width: 4, height: 4 };
-    let mut frame = host.recording_broker().into_result().unwrap().begin_frame().into_result().unwrap();
+    let mut frame = host.begin_frame().into_result().unwrap();
     let resources = group.resources().into_result().unwrap();
-    let mut session = frame
-        .begin_view(RenderViewRoot { local: bounds, target: bounds }, resources.as_com_ref())
+    let mut view = host
+        .begin_view(frame.as_com_mut(), RenderViewRoot { local: bounds, target: bounds }, resources.as_com_ref())
         .into_result()
         .unwrap();
-    let mut view = session.view().into_result().unwrap();
-    view.clear_color(0xff0000ff).into_result().unwrap();
-    view.finish().into_result().unwrap();
-    let block = session.take_block().into_result().unwrap();
-    frame.finish().into_result().unwrap();
+    host.clear_color(view.as_com_mut(), 0xff0000ff).into_result().unwrap();
+    host.end_view(view.as_com_mut()).into_result().unwrap();
+    let block = host.take_block(frame.as_com_mut()).into_result().unwrap();
+    host.end_frame(frame.as_com_mut()).into_result().unwrap();
     block
 }
 
 /// Wraps one regional clear block for a normal synchronous submission.
-fn surface_clear(host: &ComArc<IRenderHostAbi>, group: &neocogi_com_sdk::ComBox<IRenderResourceGroupAbi>) -> ComArc<IRenderStreamAbi> {
+fn surface_clear(host: &mut IRenderDeviceWrapper, group: &neocogi_com_sdk::ComBox<IRenderResourceGroupAbi>) -> ComArc<IRenderStreamAbi> {
     ComArc::new(SurfaceBlocks {
         blocks: vec![surface_clear_block(host, group)],
     })
@@ -66,15 +65,14 @@ fn browser_surface_targets() {
     use glow::HasContext;
     let size = Size { width: 8, height: 8 };
     let platform = PlatformObject::new();
-    let object = platform.window("browser target contract", size).unwrap();
+    let (object, mut device) = platform.window("browser target contract", size).unwrap();
     object.window.style().set_css_text("width:8px;height:8px");
-    let gl = object.device.access().unwrap().state().gpu.core().dispatch().clone();
+    // SAFETY: this fixture called the built-in constructor in this binary.
+    let probe = unsafe { testing::NativeProbe::observe(&mut device) };
+    let gl = probe.local(&mut device).unwrap().physical().dispatch().clone();
     let window: ComArc<IPlatformWindowAbi> = ComArc::new(object);
-    let drawable = window.size().into_result().unwrap();
-    let host = window.graphics_host().into_result().unwrap();
-    let groups: ComArc<IRenderResourceGroupFactoryAbi> = host.query().unwrap();
-    let surfaces: ComArc<IRenderSurfaceFactoryAbi> = host.query().unwrap();
-    assert!(host.query::<IRendererAbi>().is_err());
+    let drawable = device.synchronize_size().into_result().unwrap();
+    assert!(window.query::<IRenderDeviceAbi>().is_err());
     let permissions = RenderGroupPermissions {
         clear_color: true,
         write_color: true,
@@ -82,44 +80,47 @@ fn browser_surface_targets() {
         import_images: true,
         ..RenderGroupPermissions::none()
     };
-    let framebuffer = surfaces.create_surface(RenderSurfaceDesc::Framebuffer).into_result().unwrap();
-    assert_eq!(framebuffer.size().into_result().unwrap(), drawable);
-    assert!(framebuffer.query::<IRendererAbi>().is_err());
-    let window_group = groups
+    let framebuffer = device.create_surface(RenderSurfaceDesc::Framebuffer).into_result().unwrap();
+    assert_eq!(device.surface_size(framebuffer.as_com_ref(),).into_result().unwrap(), drawable);
+    assert!(framebuffer.query::<IRenderDeviceAbi>().is_err());
+    let window_group = device
         .create_group(Default::default(), framebuffer.as_com_ref(), permissions)
         .into_result()
         .unwrap();
-    let image = surfaces.create_surface(RenderSurfaceDesc::Image(size)).into_result().unwrap();
-    let image_group = groups.create_group(Default::default(), image.as_com_ref(), permissions).into_result().unwrap();
-    let image_renderer: ComArc<IRendererAbi> = image.query().unwrap();
-    let image_stream = surface_clear(&host, &image_group);
+    let image = device.create_surface(RenderSurfaceDesc::Image(size)).into_result().unwrap();
+    let image_group = device.create_group(Default::default(), image.as_com_ref(), permissions).into_result().unwrap();
+    let image_stream = surface_clear(&mut device, &image_group);
     let info = RenderInfo {
         size,
         clear: 0xff00ff00,
         invocation: 1,
         block_count: 1,
     };
-    image_renderer.render(info, image_stream.as_com_ref()).map_err(|error| error.status).unwrap();
-    let old = image.completed_image().into_result().unwrap();
-    let other = surfaces.create_surface(RenderSurfaceDesc::Image(size)).into_result().unwrap();
+    device
+        .render_image(image.as_com_ref(), info, image_stream.as_com_ref())
+        .map_err(|error| error.status)
+        .unwrap();
+    let old = device.completed_image(image.as_com_ref()).into_result().unwrap();
+    let other = device.create_surface(RenderSurfaceDesc::Image(size)).into_result().unwrap();
     assert_eq!(
-        other
-            .query::<IRendererAbi>()
-            .unwrap()
-            .render(info, image_stream.as_com_ref())
+        device
+            .render_image(other.as_com_ref(), info, image_stream.as_com_ref())
             .map_err(|error| error.status),
         Err(RENDER_E_OWNER)
     );
-    assert!(matches!(other.completed_image(), ComResult::Err(neocogi_com_sdk::NC_E_NOT_FOUND)));
-    let renderer: ComArc<IRendererAbi> = window.query().unwrap();
+    assert!(matches!(
+        device.completed_image(other.as_com_ref(),),
+        ComResult::Err(neocogi_com_sdk::NC_E_NOT_FOUND)
+    ));
     assert_eq!(
-        renderer
-            .render(RenderInfo { size: drawable, ..info }, image_stream.as_com_ref())
+        device
+            .render_window(RenderInfo { size: drawable, ..info }, image_stream.as_com_ref())
             .map_err(|error| error.status),
         Err(RENDER_E_OWNER)
     );
-    renderer
-        .render(RenderInfo { size: drawable, ..info }, surface_clear(&host, &window_group).as_com_ref())
+    let clear = surface_clear(&mut device, &window_group);
+    device
+        .render_window(RenderInfo { size: drawable, ..info }, clear.as_com_ref())
         .map_err(|error| error.status)
         .unwrap();
     let mut inside = [0u8; 4];
@@ -151,8 +152,9 @@ fn browser_surface_targets() {
     assert_eq!(inside, [255, 0, 0, 255]);
     assert_eq!(outside, [0, 255, 0, 255]);
     let empty: ComArc<IRenderStreamAbi> = ComArc::new(SurfaceBlocks { blocks: vec![] });
-    image_renderer
-        .render(
+    device
+        .render_image(
+            image.as_com_ref(),
             RenderInfo {
                 block_count: 0,
                 clear: 0xff00ffff,
@@ -162,20 +164,22 @@ fn browser_surface_targets() {
         )
         .map_err(|error| error.status)
         .unwrap();
-    assert_ne!(identity(&old), identity(&image.completed_image().into_result().unwrap()));
+    assert_ne!(identity(&old), identity(&device.completed_image(image.as_com_ref(),).into_result().unwrap()));
     let resources = window_group.resources().into_result().unwrap();
-    let imported = host.import_texture(resources.as_com_ref(), old.as_com_ref()).unwrap();
-    host.prepare_texture(resources.as_com_ref(), imported.as_com_ref()).unwrap();
+    let imported = device.import_texture(resources.as_com_ref(), old.as_com_ref()).unwrap();
+    device.prepare_texture(resources.as_com_ref(), imported.as_com_ref()).unwrap();
 }
 
 /// The Chromium software adapter clamps a tall drawing buffer below its
 /// requested attributes. Check admission and input against that actual allocation.
 fn clamped_drawing_buffer_uses_physical_coordinates() {
     use glow::HasContext;
-    let object = PlatformObject::new().window("clamped drawing buffer", Size { width: 64, height: 64 }).unwrap();
+    let (object, mut device) = PlatformObject::new().window("clamped drawing buffer", Size { width: 64, height: 64 }).unwrap();
     let canvas = object.window.clone();
     let text = object.input.text.clone();
-    let core = object.device.drawable.clone();
+    // SAFETY: this fixture called the built-in constructor in this binary.
+    let probe = unsafe { testing::NativeProbe::observe(&mut device) };
+    let core = probe.local(&mut device).unwrap().physical().clone();
     let gl = core.dispatch();
     let mut limits = [0; 2];
     // SAFETY: This test reads the viewport limits of the live owning context.
@@ -186,7 +190,7 @@ fn clamped_drawing_buffer_uses_physical_coordinates() {
         .set_css_text(&format!("width:64px;height:{content_height}px;border:3px solid black;padding:9px"));
     let window: ComArc<IPlatformWindowAbi> = ComArc::new(object);
     let actual = core.drawable_size().unwrap();
-    let size = window.size().into_result().unwrap();
+    let size = device.synchronize_size().into_result().unwrap();
     assert_eq!(size, core.drawable_size().unwrap());
     assert_ne!(size, actual);
     let requested = Size {
@@ -194,19 +198,9 @@ fn clamped_drawing_buffer_uses_physical_coordinates() {
         height: canvas.height() as i32,
     };
     assert!(requested.height > size.height);
-    let surfaces: ComArc<IRenderSurfaceFactoryAbi> = window.graphics_host().into_result().unwrap().query().unwrap();
-    assert_eq!(
-        surfaces
-            .create_surface(RenderSurfaceDesc::Framebuffer)
-            .into_result()
-            .unwrap()
-            .size()
-            .into_result()
-            .unwrap(),
-        size
-    );
+    let fb = device.create_surface(RenderSurfaceDesc::Framebuffer).into_result().unwrap();
+    assert_eq!(device.surface_size(fb.as_com_ref()).into_result().unwrap(), size);
 
-    let renderer: ComArc<IRendererAbi> = window.query().unwrap();
     let stream: ComArc<IRenderStreamAbi> = ComArc::new(SurfaceBlocks { blocks: Vec::new() });
     let info = RenderInfo {
         size,
@@ -215,10 +209,13 @@ fn clamped_drawing_buffer_uses_physical_coordinates() {
         block_count: 0,
     };
     assert_eq!(
-        renderer.render(RenderInfo { size: requested, ..info }, stream.as_com_ref()).unwrap_err().status,
+        device
+            .render_window(RenderInfo { size: requested, ..info }, stream.as_com_ref())
+            .unwrap_err()
+            .status,
         NC_E_INVALID_ARG
     );
-    renderer.render(info, stream.as_com_ref()).unwrap();
+    device.render_window(info, stream.as_com_ref()).unwrap();
     let mut top = [0; 4];
     // SAFETY: The renderer just cleared this live drawing buffer. The actual
     // top row is inside its reported extent and fits this one-pixel output.
@@ -284,7 +281,7 @@ impl IRenderStream for LosingStream {
 
 /// Context loss reaches both final admission and preflight as an owned renderer error.
 fn drawable_loss_keeps_render_diagnostics() {
-    let object = PlatformObject::new().window("lost drawing buffer", Size { width: 8, height: 8 }).unwrap();
+    let (object, mut device) = PlatformObject::new().window("lost drawing buffer", Size { width: 8, height: 8 }).unwrap();
     object.window.style().set_css_text("width:8px;height:8px");
     let context = object
         .window
@@ -294,12 +291,9 @@ fn drawable_loss_keeps_render_diagnostics() {
         .dyn_into::<web_sys::WebGl2RenderingContext>()
         .unwrap();
     let window: ComArc<IPlatformWindowAbi> = ComArc::new(object);
-    let size = window.size().into_result().unwrap();
-    let host = window.graphics_host().into_result().unwrap();
-    let surfaces: ComArc<IRenderSurfaceFactoryAbi> = host.query().unwrap();
-    let framebuffer = surfaces.create_surface(RenderSurfaceDesc::Framebuffer).into_result().unwrap();
-    let groups: ComArc<IRenderResourceGroupFactoryAbi> = host.query().unwrap();
-    let group = groups
+    let size = device.synchronize_size().into_result().unwrap();
+    let framebuffer = device.create_surface(RenderSurfaceDesc::Framebuffer).into_result().unwrap();
+    let group = device
         .create_group(
             Default::default(),
             framebuffer.as_com_ref(),
@@ -310,19 +304,18 @@ fn drawable_loss_keeps_render_diagnostics() {
         )
         .into_result()
         .unwrap();
-    let block = surface_clear_block(&host, &group);
+    let block = surface_clear_block(&mut device, &group);
     let stream: ComArc<IRenderStreamAbi> = ComArc::new(LosingStream { context, block });
-    let renderer: ComArc<IRendererAbi> = window.query().unwrap();
     let info = RenderInfo {
         size,
         invocation: 1,
         clear: 0,
         block_count: 1,
     };
-    let post_callback = renderer.render(info, stream.as_com_ref()).unwrap_err();
-    assert_eq!(window.size(), ComResult::Err(PLATFORM_E_BACKEND));
-    assert_eq!(framebuffer.size(), ComResult::Err(PLATFORM_E_BACKEND));
-    let preflight = renderer.render(RenderInfo { invocation: 2, ..info }, stream.as_com_ref()).unwrap_err();
+    let post_callback = device.render_window(info, stream.as_com_ref()).unwrap_err();
+    assert_eq!(window.size(), ComResult::Err(RENDER_E_BACKEND));
+    assert_eq!(device.surface_size(framebuffer.as_com_ref(),), ComResult::Err(RENDER_E_BACKEND));
+    let preflight = device.render_window(RenderInfo { invocation: 2, ..info }, stream.as_com_ref()).unwrap_err();
     assert_eq!(post_callback.status, RENDER_E_BACKEND);
     assert_eq!(preflight.status, RENDER_E_BACKEND);
     assert!(post_callback.message.contains("WebGL context was lost; recreate the driver and its resources"));
@@ -331,48 +324,48 @@ fn drawable_loss_keeps_render_diagnostics() {
 
 /// A native restoration between SDK calls ends the old COM driver's authority.
 async fn restoration_requires_a_fresh_driver() {
-    let object = PlatformObject::new().window("WebGL generation", Size { width: 8, height: 8 }).unwrap();
+    let (object, mut device) = PlatformObject::new().window("WebGL generation", Size { width: 8, height: 8 }).unwrap();
     let canvas = object.window.clone();
     canvas.style().set_css_text("width:8px;height:8px");
     let window: ComArc<IPlatformWindowAbi> = ComArc::new(object);
-    let renderer: ComArc<IRendererAbi> = window.query().unwrap();
-    let surfaces: ComArc<IRenderSurfaceFactoryAbi> = window.query().unwrap();
-    let framebuffer = surfaces.create_surface(RenderSurfaceDesc::Framebuffer).into_result().unwrap();
-    let bound: ComArc<IRenderDriverBoundAbi> = renderer.query().unwrap();
-    let original = bound.driver_identity().into_result().unwrap();
+    let framebuffer = device.create_surface(RenderSurfaceDesc::Framebuffer).into_result().unwrap();
+    let original = device.driver_identity().into_result().unwrap();
     let stream: ComArc<IRenderStreamAbi> = ComArc::new(SurfaceBlocks { blocks: Vec::new() });
     let info = RenderInfo {
         invocation: 1,
-        size: window.size().into_result().unwrap(),
+        size: device.synchronize_size().into_result().unwrap(),
         clear: 0xff123456,
         block_count: 0,
     };
-    renderer.render(info, stream.as_com_ref()).unwrap();
+    device.render_window(info, stream.as_com_ref()).unwrap();
 
     // The page opts into restoration. No Platform method can observe the intermediate loss.
     wasm_bindgen_futures::JsFuture::from(restore_test_context(&canvas, false)).await.unwrap();
     let attributes = (canvas.width(), canvas.height());
     canvas.style().set_css_text("width:11px;height:13px");
-    let failure = renderer.render(RenderInfo { invocation: 2, ..info }, stream.as_com_ref()).unwrap_err();
+    let failure = device.render_window(RenderInfo { invocation: 2, ..info }, stream.as_com_ref()).unwrap_err();
     assert_eq!(failure.status, RENDER_E_BACKEND);
     assert!(failure.message.contains("WebGL context was lost"));
     assert_eq!((canvas.width(), canvas.height()), attributes, "the stale renderer must not reset the canvas");
-    assert_eq!(window.size(), ComResult::Err(PLATFORM_E_BACKEND));
-    assert_eq!(framebuffer.size(), ComResult::Err(PLATFORM_E_BACKEND));
-    assert_eq!(identity(&original), identity(&bound.driver_identity().into_result().unwrap()));
+    assert_eq!(window.size(), ComResult::Err(RENDER_E_BACKEND));
+    assert_eq!(device.surface_size(framebuffer.as_com_ref(),), ComResult::Err(RENDER_E_BACKEND));
+    assert_eq!(identity(&original), identity(&device.driver_identity().into_result().unwrap()));
     assert_eq!((canvas.width(), canvas.height()), attributes, "the stale window must not resize the canvas");
 
-    let mut replacement = gpu::Gpu::from_canvas(canvas, None).unwrap();
-    let core = replacement.core();
-    assert_ne!(identity(&original), identity(core.identity()));
-    assert_eq!(core.drawable_size().unwrap(), info.size);
-    replacement.render(info, &crate::platform::Prepared::default()).unwrap();
-    assert_eq!(window.size(), ComResult::Err(PLATFORM_E_BACKEND));
+    let mut replacement = crate::platform::window::attach_canvas(&PlatformObject::new(), &canvas)
+        .unwrap()
+        .take_device()
+        .into_result()
+        .unwrap();
+    assert_ne!(identity(&original), identity(&replacement.driver_identity().into_result().unwrap()));
+    let size = replacement.synchronize_size().into_result().unwrap();
+    replacement.render_window(RenderInfo { size, ..info }, stream.as_com_ref()).unwrap();
+    assert_eq!(window.size(), ComResult::Err(RENDER_E_BACKEND));
 }
 
 /// Explicit finish preserves a primary error while latching loss during a real sync observation.
 async fn explicit_finish_latches_webgl_loss() {
-    use crate::gpu::backends::webgl::{Core, WebGlCanvasRenderer};
+    use crate::gpu::backends::glow::{Core, GLRenderer};
     use crate::render::{
         FrameInfo, RendererBackend, RendererFrame,
         prelude::{Dimensioni, color},
@@ -389,12 +382,11 @@ async fn explicit_finish_latches_webgl_loss() {
         .dyn_into::<web_sys::WebGl2RenderingContext>()
         .unwrap();
     let original = Core::from_canvas(canvas.clone(), native.clone()).unwrap();
-    let mut renderer = WebGlCanvasRenderer::new(original.clone(), 8, 8).unwrap();
-    let gpu = crate::gpu::GpuDevice::new(original.clone()).unwrap();
+    let mut renderer = GLRenderer::new(original.clone(), 8, 8).unwrap();
+    let mut gpu = crate::gpu::testing::TestDevice::<crate::gpu::backends::glow::Backend>::new(original.clone()).unwrap();
     let group = gpu
-        .create_group(
+        .group(
             Default::default(),
-            gpu.surface_target(RenderSurfaceKind::Framebuffer).unwrap(),
             RenderGroupPermissions {
                 write_color: true,
                 ..RenderGroupPermissions::none()
@@ -402,7 +394,7 @@ async fn explicit_finish_latches_webgl_loss() {
         )
         .unwrap();
     let case = derivatives::cases().into_iter().next().unwrap();
-    let owner = derivatives::block(&gpu, &group.resources().into_result().unwrap(), &case.source);
+    let owner = derivatives::block(&mut gpu, &group.resources().into_result().unwrap(), &case.source);
     let prepared = renderer.prepare_block(&gpu.block_snapshot(owner.as_com_ref()).unwrap(), false).unwrap();
     let size = Size { width: 8, height: 8 };
     let info = FrameInfo::try_new(Dimensioni::new(8, 8), color(0, 0, 0, 255)).unwrap();
@@ -423,8 +415,8 @@ async fn explicit_finish_latches_webgl_loss() {
     );
 
     let replacement = Core::from_canvas(canvas, native).unwrap();
-    assert_ne!(identity(original.identity()), identity(replacement.identity()));
-    let mut renderer = WebGlCanvasRenderer::new(replacement, 8, 8).unwrap();
+    assert!(!std::rc::Rc::ptr_eq(&original, &replacement));
+    let mut renderer = GLRenderer::new(replacement, 8, 8).unwrap();
     let output = renderer.create_render_texture(size).unwrap();
     assert!(renderer.texture_frame(info, output).unwrap().finish().unwrap().is_some());
 }
@@ -457,8 +449,9 @@ impl IGpuDataSource for LosingBufferSource {
 /// Public buffer creation/import rejects observed loss before publication and refunds failed reservations.
 fn buffer_publication_requires_live_storage() {
     let size = Size { width: 1, height: 1 };
-    let object = PlatformObject::new().window("WebGL buffer publication", size).unwrap();
-    let device = object.device.clone();
+    let (object, mut device) = PlatformObject::new().window("WebGL buffer publication", size).unwrap();
+    // SAFETY: this fixture called the built-in constructor in this binary.
+    let probe = unsafe { testing::NativeProbe::observe(&mut device) };
     let context = object
         .window
         .get_context("webgl2")
@@ -466,15 +459,11 @@ fn buffer_publication_requires_live_storage() {
         .unwrap()
         .dyn_into::<web_sys::WebGl2RenderingContext>()
         .unwrap();
-    let window: ComArc<IPlatformWindowAbi> = ComArc::new(object);
-    let images: ComArc<ITextureFactoryAbi> = window.query().unwrap();
-    let image = images.create_texture(size, InitialGpuData::None).unwrap();
-    let host = window.graphics_host().into_result().unwrap();
-    let groups: ComArc<IRenderResourceGroupFactoryAbi> = host.query().unwrap();
-    let surfaces: ComArc<IRenderSurfaceFactoryAbi> = host.query().unwrap();
-    let framebuffer = surfaces.create_surface(RenderSurfaceDesc::Framebuffer).into_result().unwrap();
+    let _window: ComArc<IPlatformWindowAbi> = ComArc::new(object);
+    let image = device.create_texture(size, InitialGpuData::None).unwrap();
+    let framebuffer = device.create_surface(RenderSurfaceDesc::Framebuffer).into_result().unwrap();
     let limits = RenderGroupLimits { resources: 1, ..Default::default() };
-    let owner = groups
+    let owner = device
         .create_group(
             limits,
             framebuffer.as_com_ref(),
@@ -485,46 +474,55 @@ fn buffer_publication_requires_live_storage() {
         )
         .into_result()
         .unwrap();
-    let denied = groups
+    let denied = device
         .create_group(limits, framebuffer.as_com_ref(), RenderGroupPermissions::none())
         .into_result()
         .unwrap();
     let resources = owner.resources().into_result().unwrap();
     let denied_resources = denied.resources().into_result().unwrap();
-    let account = device.logical.domain(resources.as_com_ref()).unwrap().account.clone();
+
     let headers = Rc::new(Cell::new(0));
     let source: ComArc<IGpuDataSourceAbi> = ComArc::new(LosingBufferSource { context, headers: headers.clone() });
     let desc = GpuBufferDesc::Vertex { byte_len: 4 };
     assert!(matches!(
-        resources.create_static_buffer(desc, source.as_com_ref()),
+        device.create_static_buffer(resources.as_com_ref(), desc, source.as_com_ref()),
         ComResult::Err(RENDER_E_BACKEND)
     ));
     assert_eq!(headers.get(), 2, "the final header caused context loss");
     assert!(matches!(
-        resources.create_static_buffer(desc, source.as_com_ref()),
+        device.create_static_buffer(resources.as_com_ref(), desc, source.as_com_ref()),
         ComResult::Err(RENDER_E_BACKEND)
     ));
     assert_eq!(headers.get(), 2, "known loss stops before calling the source");
-    assert!(matches!(resources.create_dynamic_buffer(desc), ComResult::Err(RENDER_E_BACKEND)));
-    assert!(matches!(resources.create_streamed_buffer(desc), ComResult::Err(RENDER_E_BACKEND)));
     assert!(matches!(
-        resources.create_dynamic_buffer(GpuBufferDesc::Vertex { byte_len: 0 }),
+        device.create_dynamic_buffer(resources.as_com_ref(), desc),
+        ComResult::Err(RENDER_E_BACKEND)
+    ));
+    assert!(matches!(
+        device.create_streamed_buffer(resources.as_com_ref(), desc),
+        ComResult::Err(RENDER_E_BACKEND)
+    ));
+    assert!(matches!(
+        device.create_dynamic_buffer(resources.as_com_ref(), GpuBufferDesc::Vertex { byte_len: 0 }),
         ComResult::Err(neocogi_com_sdk::NC_E_OUT_OF_RANGE)
     ));
-    let failure = host.import_texture(resources.as_com_ref(), image.as_com_ref()).err().unwrap();
+    let failure = device.import_texture(resources.as_com_ref(), image.as_com_ref()).err().unwrap();
     assert_eq!(failure.status, RENDER_E_BACKEND);
     assert!(failure.message.contains("WebGL context was lost"));
-    let permission = host.import_texture(denied_resources.as_com_ref(), image.as_com_ref()).err().unwrap();
+    let permission = device.import_texture(denied_resources.as_com_ref(), image.as_com_ref()).err().unwrap();
     assert_eq!(permission.status, RENDER_E_PERMISSION);
-    assert_eq!(account.live_bytes(), 0);
-    assert!(account.resource().is_ok(), "the only owner slot was refunded");
+    assert_eq!(probe.live_bytes(&mut device, resources.as_com_ref()).unwrap(), 0);
+    assert!(
+        probe.local(&mut device).unwrap().can_allocate(resources.as_com_ref()),
+        "the only owner slot was refunded"
+    );
 }
 
 /// Mutable native slots must ignore application unpack addressing on every reuse.
 async fn browser_texture_refresh(
-    gpu: &crate::gpu::GpuDevice<crate::gpu::backends::webgl::Backend>,
+    gpu: &mut crate::gpu::testing::TestDevice<crate::gpu::backends::webgl::Backend>,
     resources: &ComArc<IRenderResourcesAbi>,
-    renderer: &mut crate::gpu::backends::webgl::WebGlCanvasRenderer,
+    renderer: &mut crate::gpu::backends::glow::GLRenderer,
     gl: &glow::Context,
     native: &web_sys::WebGl2RenderingContext,
 ) {
@@ -543,9 +541,9 @@ async fn browser_texture_refresh(
             mip_count: 1,
         };
         let mut buffer = if usage == GpuBufferUsage::Dynamic {
-            resources.create_dynamic_buffer(desc)
+            gpu.create_dynamic_buffer(resources.as_com_ref(), desc)
         } else {
-            resources.create_streamed_buffer(desc)
+            gpu.create_streamed_buffer(resources.as_com_ref(), desc)
         }
         .into_result()
         .unwrap();
@@ -558,7 +556,7 @@ async fn browser_texture_refresh(
             // WebGL exposes completed fences only after a browser task boundary. Keep
             // the real in-flight exclusion and wait for ordinary maintenance to retire it.
             for attempt in 0..200 {
-                match buffer.upload(neocogi_com_sdk::NcCopyFromBufferOffset::new(0, &bytes)) {
+                match gpu.upload(buffer.as_com_mut(), neocogi_com_sdk::NcCopyFromBufferOffset::new(0, &bytes)) {
                     ComResult::Ok(()) => break,
                     ComResult::Err(crate::render::abi::RENDER_E_BUSY) if attempt < 199 => {
                         wasm_bindgen_futures::JsFuture::from(next_test_task()).await.unwrap();
@@ -668,7 +666,7 @@ async fn canonical_browser_derivatives() {
         .unwrap();
     let core = neocogi_platform::gpu::backends::webgl::Core::from_canvas(canvas, native.clone()).unwrap();
     let gl = core.dispatch().clone();
-    let mut renderer = neocogi_platform::gpu::backends::webgl::WebGlCanvasRenderer::new(core, 8, 8).unwrap();
+    let mut renderer = neocogi_platform::gpu::backends::glow::GLRenderer::new(core, 8, 8).unwrap();
     let size = Size { width: 1, height: 1 };
     for len in [0, 1, 3, 5] {
         assert!(matches!(
@@ -677,11 +675,10 @@ async fn canonical_browser_derivatives() {
         ));
     }
     renderer.create_texture(size, Some(&[0; 4])).unwrap();
-    let gpu = neocogi_platform::gpu::GpuDevice::new(renderer.core()).unwrap();
+    let mut gpu = crate::gpu::testing::TestDevice::<crate::gpu::backends::glow::Backend>::new(renderer.core()).unwrap();
     let domain = gpu
-        .create_group(
+        .group(
             Default::default(),
-            gpu.surface_target(neocogi_platform::render::abi::RenderSurfaceKind::Framebuffer).unwrap(),
             neocogi_platform::render::abi::RenderGroupPermissions {
                 clear_color: true,
                 write_color: true,
@@ -692,22 +689,24 @@ async fn canonical_browser_derivatives() {
         )
         .unwrap();
     let resources = domain.resources().into_result().unwrap();
-    browser_texture_refresh(&gpu, &resources, &mut renderer, &gl, &native).await;
+    browser_texture_refresh(&mut gpu, &resources, &mut renderer, &gl, &native).await;
     use crate::gpu::testing::uniforms;
-    uniforms::verify_separate_stages(&gpu, &resources, |owner| uniforms::center_pixel(&gpu, &mut renderer, owner.as_com_ref()));
+    uniforms::verify_separate_stages(&mut gpu, &resources, |gpu, owner| {
+        uniforms::center_pixel(gpu, &mut renderer, owner.as_com_ref())
+    });
     // Strict WebGL validates the complete native std140 block, unlike lenient native drivers.
     // Exercise the real compiler, COM buffer/pipeline/recording and actual renderer path.
     for usage in [GpuBufferUsage::Static, GpuBufferUsage::Dynamic, GpuBufferUsage::Streamed] {
         for members in 1..=8 {
             for offset in [0, 256] {
-                let fixture = crate::gpu::testing::uniforms::fixture(&gpu, &resources, members, offset, usage);
-                let pixel = uniforms::center_pixel(&gpu, &mut renderer, fixture.block.as_com_ref());
+                let fixture = crate::gpu::testing::uniforms::fixture(&mut gpu, &resources, members, offset, usage);
+                let pixel = uniforms::center_pixel(&mut gpu, &mut renderer, fixture.block.as_com_ref());
                 assert_eq!(pixel, [255, 0, 0, 255], "members={members}, offset={offset}, usage={usage:?}");
             }
         }
     }
     for case in derivatives::cases() {
-        let owner = derivatives::block(&gpu, &resources, &case.source);
+        let owner = derivatives::block(&mut gpu, &resources, &case.source);
         let snapshot = gpu.block_snapshot(owner.as_com_ref()).unwrap();
         for offscreen in [false, true] {
             let prepared = renderer.prepare_block(&snapshot, offscreen).unwrap();
@@ -743,7 +742,7 @@ async fn canonical_browser_derivatives() {
     // Strict WebGL links the same aggregate corpus as native GLES3. Read every
     // texel from an RGBA target so zero bounds results include their alpha.
     for case in crate::gpu::testing::optimization::cases() {
-        let owner = crate::gpu::testing::optimization::block(&gpu, &resources, &case);
+        let owner = crate::gpu::testing::optimization::block(&mut gpu, &resources, &case);
         let snapshot = gpu.block_snapshot(owner.as_com_ref()).unwrap();
         let prepared = renderer.prepare_block(&snapshot, true).unwrap();
         let output = renderer.create_render_texture(Size { width: 8, height: 8 }).unwrap();
@@ -765,7 +764,7 @@ async fn canonical_browser_derivatives() {
     }
     // Real ES300 image reads exercise the same guarded compiler artifacts as native GL.
     for case in sampled::load_cases() {
-        let owner = sampled::load_block(&gpu, &resources, &case);
+        let owner = sampled::load_block(&mut gpu, &resources, &case);
         let snapshot = gpu.block_snapshot(owner.as_com_ref()).unwrap();
         let prepared = renderer.prepare_block(&snapshot, true).unwrap();
         let output = renderer.create_render_texture(Size { width: 8, height: 8 }).unwrap();
@@ -791,13 +790,13 @@ async fn canonical_browser_derivatives() {
     }
     // Upload and defined-zero storage cross the same actual WebGL fetch boundary.
     let white = sampled::block(
-        &gpu,
+        &mut gpu,
         &resources,
         Rect { x: 0, y: 0, width: 8, height: 8 },
         Size { width: 1, height: 1 },
         &[255; 4],
     );
-    let zero = sampled::zero_storage_block(&gpu, &resources);
+    let zero = sampled::zero_storage_block(&mut gpu, &resources);
     for (owner, expected) in [(white, Some([255u8; 4])), (zero, None)] {
         let prepared = renderer.prepare_block(&gpu.block_snapshot(owner.as_com_ref()).unwrap(), true).unwrap();
         let output = renderer.create_render_texture(Size { width: 8, height: 8 }).unwrap();
@@ -819,15 +818,18 @@ async fn canonical_browser_derivatives() {
             None => sampled::assert_zero_storage_pixels(&pixels),
         }
     }
-    let mut image = resources
-        .create_dynamic_buffer(GpuBufferDesc::Texture {
-            size: Size { width: 1, height: 1 },
-            format: GpuTextureFormat::Rgba8Unorm,
-            mip_count: 1,
-        })
+    let mut image = gpu
+        .create_dynamic_buffer(
+            resources.as_com_ref(),
+            GpuBufferDesc::Texture {
+                size: Size { width: 1, height: 1 },
+                format: GpuTextureFormat::Rgba8Unorm,
+                mip_count: 1,
+            },
+        )
         .into_result()
         .unwrap();
-    let version = gpu.imported_texture_snapshot(resources.as_com_ref(), image.as_com_ref()).unwrap();
+    let version = gpu.texture_snapshot(resources.as_com_ref(), image.as_com_ref()).unwrap();
     renderer.prepare_texture(version.clone()).unwrap();
     lose_test_context(&native);
     let late = renderer.core().check_error("WebGL diagnostic").unwrap_err();
@@ -835,7 +837,7 @@ async fn canonical_browser_derivatives() {
     assert_eq!(renderer.make_current(), Err(late), "the first diagnosis survives later health checks");
     assert!(renderer.prepare_texture(version).is_err(), "a Ready image cannot bypass terminal context loss");
     assert_eq!(
-        image.upload(neocogi_com_sdk::NcCopyFromBufferOffset::new(0, &[0; 4])),
+        gpu.upload(image.as_com_mut(), neocogi_com_sdk::NcCopyFromBufferOffset::new(0, &[0; 4])),
         ComResult::Err(neocogi_platform::render::abi::RENDER_E_BACKEND),
         "uploads must observe actual WebGL loss"
     );
@@ -1009,7 +1011,7 @@ impl IInputSink for ShortcutSink {
 /// Ordinary and keypad operators/Enter cross production DOM listeners and public window COM polling.
 /// Synthetic location/code values cover logical normalization, not trusted physical keyboard input.
 fn browser_shortcuts_through_com() {
-    let native = PlatformObject::new().window("browser shortcut contract", Size { width: 8, height: 8 }).unwrap();
+    let (native, _device) = PlatformObject::new().window("browser shortcut contract", Size { width: 8, height: 8 }).unwrap();
     let canvas = native.window.clone();
     let window: ComArc<IPlatformWindowAbi> = ComArc::new(native);
     let received = Rc::new(RefCell::new(Vec::new()));
@@ -1044,7 +1046,7 @@ fn browser_shortcuts_through_com() {
 
 /// Full UTF-8 payloads reach the COM sink once. Either size refusal keeps its FIFO slot.
 fn browser_text_commit_limit_through_com() {
-    let object = PlatformObject::new().window("text commit admission", Size { width: 8, height: 8 }).unwrap();
+    let (object, _device) = PlatformObject::new().window("text commit admission", Size { width: 8, height: 8 }).unwrap();
     let text = object.input.text.clone();
     let window = ComArc::<IPlatformWindowAbi>::new(object);
     window
@@ -1103,8 +1105,8 @@ impl IInputSink for OverflowSink {
 /// Reserves one cancellation on aggregate byte loss and resumes DOM/COM delivery in order.
 fn browser_text_backlog_recovers_through_com() {
     let platform = PlatformObject::new();
-    let object = platform.window("bounded browser input", Size { width: 8, height: 8 }).unwrap();
-    let sibling = platform.window("unaffected browser input", Size { width: 8, height: 8 }).unwrap();
+    let (object, _device) = platform.window("bounded browser input", Size { width: 8, height: 8 }).unwrap();
+    let (sibling, _sibling_device) = platform.window("unaffected browser input", Size { width: 8, height: 8 }).unwrap();
     let sibling_canvas = sibling.window.clone();
     let sibling = ComArc::<IPlatformWindowAbi>::new(sibling);
     let text = object.input.text.clone();
@@ -1278,11 +1280,11 @@ pub async fn run_platform_input_tests() {
         assert_eq!(map_key(native), expected);
     }
     // Keep only the physical generation after DOM and endpoint teardown.
-    let window = PlatformObject::new().window("drawable lifetime", Size { width: 8, height: 8 }).unwrap();
+    let (window, device) = PlatformObject::new().window("drawable lifetime", Size { width: 8, height: 8 }).unwrap();
     let canvas = window.window.clone();
     let target = window.target.clone();
-    let core = window.device.drawable.clone();
-    drop(window);
+    let core = device.extent().into_result().unwrap();
+    drop((window, device));
     assert!(canvas.parent_node().is_none());
     assert!(target.upgrade().unwrap().is_some());
     drop(core);
@@ -1309,8 +1311,12 @@ pub async fn run_platform_input_tests() {
     canvas.set_height(200);
     canvas.style().set_css_text("width:100px;height:100px");
     document.body().unwrap().append_child(&canvas).unwrap();
-    let gpu = gpu::Gpu::from_canvas(canvas.clone(), None).unwrap();
-    let host = BrowserInputHost::new(&canvas, gpu.core()).unwrap();
+    let gpu = crate::platform::window::attach_canvas(&PlatformObject::new(), &canvas)
+        .unwrap()
+        .take_device()
+        .into_result()
+        .unwrap();
+    let host = BrowserInputHost::new(&canvas, gpu.extent().into_result().unwrap()).unwrap();
     canvas.focus().unwrap();
     host.synchronize(&canvas, Some(Rect { x: 10, y: 10, width: 80, height: 20 })).unwrap();
     assert_eq!(document.active_element(), Some(host.text.clone().into()));
@@ -1402,24 +1408,22 @@ async fn supplied_canvas() {
     canvas.style().set_css_text("width:24px;height:16px");
     document.body().unwrap().append_child(&canvas).unwrap();
     let attach = || attach_canvas(&root, &canvas).unwrap();
-    let busy = || assert_eq!(attach().take_endpoint().into_result().err(), Some(PLATFORM_E_BUSY));
+    let busy = || assert_eq!(attach().take_device().into_result().err(), Some(PLATFORM_E_BUSY));
     let unused = attach();
     check_outcome(&unused, "canvas").unwrap();
     busy();
     drop(unused);
     assert!(canvas.is_connected());
-    let endpoint = attach().take_endpoint().into_result().unwrap();
+    let mut endpoint = attach().take_device().into_result().unwrap();
     busy();
     let original = endpoint.driver_identity().into_result().unwrap();
-    let initial = endpoint.drawable_size().into_result().unwrap();
+    let initial = endpoint.synchronize_size().into_result().unwrap();
     canvas.style().set_css_text("width:48px;height:16px");
-    let size = endpoint.drawable_size().into_result().unwrap();
+    let size = endpoint.synchronize_size().into_result().unwrap();
     assert!(size.width > initial.width);
     let stream: ComArc<IRenderStreamAbi> = ComArc::new(SurfaceBlocks { blocks: Vec::new() });
     endpoint
-        .query::<IRendererAbi>()
-        .unwrap()
-        .render(
+        .render_window(
             RenderInfo {
                 size,
                 clear: 0xff00ff00,
@@ -1430,8 +1434,8 @@ async fn supplied_canvas() {
         )
         .unwrap();
     wasm_bindgen_futures::JsFuture::from(restore_test_context(&canvas, false)).await.unwrap();
-    assert_eq!(endpoint.drawable_size(), ComResult::Err(PLATFORM_E_BACKEND));
-    let fresh = attach().take_endpoint().into_result().unwrap();
+    assert_eq!(endpoint.synchronize_size(), ComResult::Err(RENDER_E_BACKEND));
+    let fresh = attach().take_device().into_result().unwrap();
     assert_ne!(identity(&original), identity(&fresh.driver_identity().into_result().unwrap()));
     drop(endpoint);
     busy();

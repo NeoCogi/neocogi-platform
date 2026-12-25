@@ -27,9 +27,9 @@ impl IInputSink for InputSink {
 }
 
 /// A terminal drawable failure does not consume later non-positional events.
-fn check_surface_loss_input(device: &Device, host: &NativeHost, window_id: u32, window: &ComArc<IPlatformWindowAbi>) {
-    device.drawable.inject_surface_loss();
-    assert_eq!(window.size(), ComResult::Err(PLATFORM_E_BACKEND));
+fn check_surface_loss_input(device: &endpoint::NativeDevice, host: &NativeHost, window_id: u32, window: &ComArc<IPlatformWindowAbi>) {
+    device.inject_surface_loss();
+    assert_eq!(window.size(), ComResult::Err(RENDER_E_BACKEND));
 
     let event = |win_event| Event::Window { timestamp: 0, window_id, win_event };
     {
@@ -63,7 +63,7 @@ fn check_surface_loss_input(device: &Device, host: &NativeHost, window_id: u32, 
     }
     let events = Rc::new(RefCell::new(Vec::new()));
     let sink = ComArc::<IInputSinkAbi>::new(InputSink { events: events.clone() });
-    assert_eq!(window.poll(sink.as_com_ref()), ComResult::Err(PLATFORM_E_BACKEND));
+    assert_eq!(window.poll(sink.as_com_ref()), ComResult::Err(RENDER_E_BACKEND));
     assert!(events.borrow().is_empty());
     assert_eq!(window.poll(sink.as_com_ref()), ComResult::Ok(PollStatus::Event));
     assert_eq!(window.poll(sink.as_com_ref()), ComResult::Ok(PollStatus::Event));
@@ -114,19 +114,16 @@ impl IRenderStream for Stream {
 fn vulkan_com_window_prepares_the_selected_generation_and_retries_rejected_present() {
     let _native = NATIVE_SESSION.lock().unwrap_or_else(|error| error.into_inner());
     let _scope = WindowScope::start();
-    let object = PlatformObject::new()
+    let (object, mut device) = PlatformObject::new()
         .window("Vulkan COM presentation generations", Size { width: 64, height: 64 })
         .unwrap();
     let native = object.sdl().window.clone();
     let events = object.sdl().host.clone();
-    let device = object.device.clone();
+    // SAFETY: this fixture called the built-in constructor in this binary.
+    let probe = unsafe { testing::NativeProbe::observe(&mut device) };
     let window: ComArc<IPlatformWindowAbi> = ComArc::new(object);
-    let renderer: ComArc<IRendererAbi> = window.query().unwrap();
-    let host = window.graphics_host().into_result().unwrap();
-    let surfaces: ComArc<IRenderSurfaceFactoryAbi> = host.query().unwrap();
-    let surface = surfaces.create_surface(RenderSurfaceDesc::Framebuffer).into_result().unwrap();
-    let groups: ComArc<IRenderResourceGroupFactoryAbi> = host.query().unwrap();
-    let group = groups
+    let surface = device.create_surface(RenderSurfaceDesc::Framebuffer).into_result().unwrap();
+    let group = device
         .create_group(
             Default::default(),
             surface.as_com_ref(),
@@ -141,18 +138,18 @@ fn vulkan_com_window_prepares_the_selected_generation_and_retries_rejected_prese
         .into_result()
         .unwrap();
     let resources = group.resources().into_result().unwrap();
-    let make_stream = |size: Size, resize| {
+    let make_stream = |device: &mut IRenderDeviceWrapper, size: Size, resize| {
         let root = Rect {
             x: 0,
             y: 0,
             width: size.width,
             height: size.height,
         };
-        let block = sampled::block(&device.logical, &resources, root, Size { width: 1, height: 1 }, &[255; 4]);
+        let block = sampled::block(device, &resources, root, Size { width: 1, height: 1 }, &[255; 4]);
         ComArc::<IRenderStreamAbi>::new(Stream { block, resize })
     };
     let old = window.size().into_result().unwrap();
-    let previous = make_stream(old, None);
+    let previous = make_stream(&mut device, old, None);
     let info = RenderInfo {
         size: old,
         clear: 0xff111111,
@@ -160,7 +157,7 @@ fn vulkan_com_window_prepares_the_selected_generation_and_retries_rejected_prese
         block_count: 1,
     };
     let queries_before = WINDOW_PROBE.with_borrow(|slot| slot.as_ref().unwrap().capability_queries);
-    renderer.render(info, previous.as_com_ref()).unwrap();
+    device.render_window(info, previous.as_com_ref()).unwrap();
     let (mut acquires, format) = WINDOW_PROBE.with_borrow(|slot| {
         let probe = slot.as_ref().unwrap();
         assert_eq!(probe.capability_queries - queries_before, 2, "COM observes before and after callbacks");
@@ -172,12 +169,11 @@ fn vulkan_com_window_prepares_the_selected_generation_and_retries_rejected_prese
         window: window.clone(),
         observed: Cell::new(None),
     });
-    let stale = renderer
-        .render(RenderInfo { invocation: 2, ..info }, make_stream(old, Some(resize.clone())).as_com_ref())
-        .unwrap_err();
+    let resizing = make_stream(&mut device, old, Some(resize.clone()));
+    let stale = device.render_window(RenderInfo { invocation: 2, ..info }, resizing.as_com_ref()).unwrap_err();
     let current = window.size().into_result().unwrap();
     assert_ne!(old, current);
-    assert_eq!(surface.size().into_result().unwrap(), current);
+    assert_eq!(device.surface_size(surface.as_com_ref()).into_result().unwrap(), current);
     assert_eq!(resize.observed.get(), Some(current));
     assert_eq!(stale.status, NC_E_INVALID_ARG);
     WINDOW_PROBE.with_borrow_mut(|slot| {
@@ -187,9 +183,9 @@ fn vulkan_com_window_prepares_the_selected_generation_and_retries_rejected_prese
         probe.exclude_format = Some(format);
     });
 
-    let next = make_stream(current, None);
+    let next = make_stream(&mut device, current, None);
     let info = RenderInfo { size: current, invocation: 3, ..info };
-    renderer.render(info, next.as_com_ref()).unwrap();
+    device.render_window(info, next.as_com_ref()).unwrap();
     WINDOW_PROBE.with_borrow_mut(|slot| {
         let probe = slot.as_mut().unwrap();
         acquires += 1;
@@ -199,15 +195,17 @@ fn vulkan_com_window_prepares_the_selected_generation_and_retries_rejected_prese
         probe.reject_present = true;
     });
 
-    let rejected = renderer.render(RenderInfo { invocation: 4, ..info }, next.as_com_ref()).unwrap_err();
+    let rejected = device.render_window(RenderInfo { invocation: 4, ..info }, next.as_com_ref()).unwrap_err();
     assert_eq!(rejected.status, RENDER_E_WINDOW_RETRY);
     assert!(rejected.message.contains("Vulkan presentation rejected an out-of-date swapchain"));
     WINDOW_PROBE.with_borrow(|slot| assert_eq!(slot.as_ref().unwrap().formats.len(), 3));
     let current = window.size().into_result().unwrap();
-    let retry = make_stream(current, None);
+    let retry = make_stream(&mut device, current, None);
     // Finish through both slots, including the one used by the rejected call.
     for invocation in [5, 6] {
-        renderer.render(RenderInfo { size: current, invocation, ..info }, retry.as_com_ref()).unwrap();
+        device
+            .render_window(RenderInfo { size: current, invocation, ..info }, retry.as_com_ref())
+            .unwrap();
     }
     WINDOW_PROBE.with_borrow(|slot| {
         let probe = slot.as_ref().unwrap();
@@ -220,14 +218,14 @@ fn vulkan_com_window_prepares_the_selected_generation_and_retries_rejected_prese
         probe.reject_present = true;
         probe.fail_retirement = true;
     });
-    let retired = renderer
-        .render(RenderInfo { size: current, invocation: 7, ..info }, retry.as_com_ref())
+    let retired = device
+        .render_window(RenderInfo { size: current, invocation: 7, ..info }, retry.as_com_ref())
         .unwrap_err();
     assert_eq!(retired.status, RENDER_E_BACKEND);
     assert!(retired.message.contains("observe graphics completion") && retired.message.contains("ERROR_OUT_OF_HOST_MEMORY"));
     WINDOW_PROBE.with_borrow(|slot| assert_eq!(slot.as_ref().unwrap().retirement_errors, 1));
-    renderer
-        .render(RenderInfo { size: current, invocation: 8, ..info }, retry.as_com_ref())
+    device
+        .render_window(RenderInfo { size: current, invocation: 8, ..info }, retry.as_com_ref())
         .unwrap();
 
     let acquires = WINDOW_PROBE.with_borrow_mut(|slot| {
@@ -235,14 +233,14 @@ fn vulkan_com_window_prepares_the_selected_generation_and_retries_rejected_prese
         probe.reject_acquire = true;
         probe.acquires
     });
-    let rejected = renderer
-        .render(RenderInfo { size: current, invocation: 9, ..info }, retry.as_com_ref())
+    let rejected = device
+        .render_window(RenderInfo { size: current, invocation: 9, ..info }, retry.as_com_ref())
         .unwrap_err();
     assert_eq!(rejected.status, RENDER_E_WINDOW_RETRY);
     assert!(rejected.message.contains("Vulkan swapchain changed during frame acquisition"));
     WINDOW_PROBE.with_borrow(|slot| assert_eq!(slot.as_ref().unwrap().acquires, acquires));
-    renderer
-        .render(RenderInfo { size: current, invocation: 10, ..info }, retry.as_com_ref())
+    device
+        .render_window(RenderInfo { size: current, invocation: 10, ..info }, retry.as_com_ref())
         .unwrap();
 
     WINDOW_PROBE.with_borrow_mut(|slot| {
@@ -250,13 +248,13 @@ fn vulkan_com_window_prepares_the_selected_generation_and_retries_rejected_prese
         probe.fail_submit = true;
         probe.fail_retirement = true;
     });
-    let terminal = renderer
-        .render(RenderInfo { size: current, invocation: 11, ..info }, retry.as_com_ref())
+    let terminal = device
+        .render_window(RenderInfo { size: current, invocation: 11, ..info }, retry.as_com_ref())
         .unwrap_err();
     assert_eq!(terminal.status, RENDER_E_BACKEND);
     assert!(terminal.message.contains("queue_submit") && terminal.message.contains("ERROR_OUT_OF_DEVICE_MEMORY"));
-    let later = renderer
-        .render(RenderInfo { size: current, invocation: 12, ..info }, retry.as_com_ref())
+    let later = device
+        .render_window(RenderInfo { size: current, invocation: 12, ..info }, retry.as_com_ref())
         .unwrap_err();
     assert_eq!(later.status, RENDER_E_BACKEND);
     assert!(later.message.contains("unavailable"));
@@ -265,5 +263,5 @@ fn vulkan_com_window_prepares_the_selected_generation_and_retries_rejected_prese
         assert_eq!(probe.acquires, acquires + 2);
         assert_eq!(probe.retirement_errors, 2);
     });
-    check_surface_loss_input(&device, &events, native.id(), &window);
+    check_surface_loss_input(probe.local(&mut device).unwrap(), &events, native.id(), &window);
 }

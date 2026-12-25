@@ -110,10 +110,19 @@ fn import_binds_default_and_failed_swap_is_terminal() {
         hooks.fault.set(Fault::None);
         hooks.selections.set(0);
         // SAFETY: same selected SDL dispatch as the acquisition probes.
-        let gpu =
-            unsafe { crate::gpu::endpoint::execute::Gpu::open(probe.clone(), binding::profile().drawable, probe.pixel_size().into_result().unwrap()) }.unwrap();
+        let mut device = unsafe {
+            crate::gpu::endpoint::NativeDevice::open(
+                probe.clone(),
+                probe.pixel_size().into_result().unwrap(),
+                binding::profile(),
+                binding::Selection::Direct.compiler().unwrap(),
+            )
+        }
+        .unwrap();
         assert_eq!(hooks.selections.get(), 1);
-        let core = gpu.core();
+        // SAFETY: the device above was constructed by NativeDevice::open here.
+        let observer = unsafe { crate::platform::testing::NativeProbe::observe(&mut device) };
+        let core = observer.local(&mut device).unwrap().physical().clone();
         // SAFETY: successful import leaves the same generation current.
         unsafe {
             assert_eq!(gl.get_parameter_i32(glow::FRAMEBUFFER_BINDING), 0);

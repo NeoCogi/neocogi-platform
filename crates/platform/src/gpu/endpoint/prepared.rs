@@ -1,82 +1,34 @@
-//! Complete generic-frame validation before native target acquisition.
-use neocogi_platform::render::abi::*;
-use neocogi_com_sdk::{ComRef, NcStatus, NC_E_INVALID_ARG, NC_E_OUT_OF_MEMORY};
-use neocogi_platform::gpu::{record::Block, native::NativeResources, target::SubmissionTarget};
-use std::rc::Rc;
+//! Ordered snapshots belong to a single submission. No caller holds the driver.
+use super::*;
 
-/// Trusted device assembly authenticates canonical block identities without calling drawing code.
-pub trait Resources {
-    /// Concrete binary-local resource family authenticated by this provider.
-    type Backend: NativeResources;
-    /// Resolve one weak exclusive observer to immutable data, retaining its domain admission gate.
-    fn view(&self, view: ComRef<'_, IRenderViewBlockAbi>) -> Result<Rc<Block<Self::Backend>>, NcStatus>;
+/// A malformed envelope must not trigger provider calls or allocation.
+pub(super) fn validate_info(info: RenderInfo) -> Result<(), NcStatus> {
+    if info.invocation == 0 || info.size.width <= 0 || info.size.height <= 0 || info.block_count > MAX_RENDER_BLOCKS {
+        return Err(NC_E_INVALID_ARG);
+    }
+    Ok(())
 }
 
-/// Reusable ordered block storage. Foreign callbacks finish before any native frame is acquired.
-pub struct PreparedFrame<B: NativeResources> {
-    /// Each snapshot retains its original domain and immutable resource versions through preparation.
-    blocks: Vec<Rc<Block<B>>>,
+/// Borrow only the recording scratch vector for the duration of one call.
+/// No device field is moved out. Dropping this borrow releases snapshots
+/// on success, partial reads, driver errors and Rust unwinding.
+pub(super) struct Submission<'a, B: NativeResources>(&'a mut Vec<Rc<Block<B>>>);
+
+impl<B: NativeResources> Drop for Submission<'_, B> {
+    fn drop(&mut self) {
+        self.0.clear()
+    }
 }
-impl<B: NativeResources> Default for PreparedFrame<B> {
-    fn default() -> Self {
-        Self { blocks: Vec::new() }
+impl<'a, B: NativeResources> Submission<'a, B> {
+    /// The previous call released its snapshots but kept vector capacity.
+    pub(super) fn new(storage: &'a mut Vec<Rc<Block<B>>>) -> Self {
+        debug_assert!(storage.is_empty());
+        Self(storage)
     }
-}
-impl<B: NativeResources> PreparedFrame<B> {
-    /// Complete authenticated contributions in painter order.
-    pub fn blocks(&self) -> &[Rc<Block<B>>] {
-        &self.blocks
-    }
-
-    /// Release CPU ownership outside native/device-state borrow guards, keeping vector capacity.
-    pub fn clear(&mut self) {
-        self.blocks.clear();
-    }
-
-    /// Validates the whole envelope and admits every snapshot for one native target.
-    /// On any failure, release every partially prepared contribution. Callers own this storage
-    /// across foreign callbacks. A closure failure takes precedence over a target mismatch.
-    pub(super) fn read<R: Resources<Backend = B>>(
-        &mut self,
-        info: RenderInfo,
-        stream: ComRef<'_, IRenderStreamAbi>,
-        resources: &R,
-        target: SubmissionTarget<'_, B>,
-    ) -> Result<(), RenderError> {
-        self.clear();
-        let result = self
-            .read_once(info, stream, resources)
-            .map_err(Self::preparation_error)
-            .and_then(|()| self.admit(target));
-        if result.is_err() {
-            self.clear();
-        }
-        result
-    }
-
-    /// Foreign envelope, identity and closure failures belong to the preparation phase.
-    fn preparation_error(status: NcStatus) -> RenderError {
-        RenderError::from(status).context("frame preparation")
-    }
-
-    /// Sole stream admission gate, before native acquisition. A final callback
-    /// can close an earlier group. Delay any target mismatch until every domain
-    /// passes its lifetime check so a closure wins in either block order.
-    fn admit(&self, target: SubmissionTarget<'_, B>) -> Result<(), RenderError> {
-        let mut target_status = Ok(());
-        for block in &self.blocks {
-            block.admit().map_err(Self::preparation_error)?;
-            target_status = target_status.and_then(|()| target.check(block.target()));
-        }
-        target_status.map_err(RenderError::from)
-    }
-
-    /// Count limits precede reservations and callbacks; roots cannot extend beyond the drawable.
-    fn read_once<R: Resources<Backend = B>>(&mut self, info: RenderInfo, stream: ComRef<'_, IRenderStreamAbi>, resources: &R) -> Result<(), NcStatus> {
-        if info.invocation == 0 || info.size.width <= 0 || info.size.height <= 0 || info.block_count > MAX_RENDER_BLOCKS {
-            return Err(NC_E_INVALID_ARG);
-        }
-        self.blocks.try_reserve(info.block_count as usize).map_err(|_| NC_E_OUT_OF_MEMORY)?;
+    /// Consume each interface while its stream borrow is live. Only immutable
+    /// snapshots survive the next provider call.
+    pub(super) fn read(&mut self, info: RenderInfo, stream: ComRef<'_, IRenderStreamAbi>, resources: &ResourceManager<B>) -> Result<(), RenderError> {
+        self.0.try_reserve(info.block_count as usize).map_err(|_| NC_E_OUT_OF_MEMORY)?;
         let bounds = Rect {
             x: 0,
             y: 0,
@@ -84,13 +36,50 @@ impl<B: NativeResources> PreparedFrame<B> {
             height: info.size.height,
         };
         for index in 0..info.block_count {
-            let block = resources.view(stream.view(info.invocation, index).into_result()?)?;
-            if !neocogi_platform::gpu::scope::contains(bounds, block.root().target) {
-                return Err(NC_E_INVALID_ARG);
+            let token = stream.view(info.invocation, index).into_result().map_err(preparation_error)?;
+            let block = resources.block_snapshot(token).map_err(preparation_error)?;
+            if !crate::gpu::scope::contains(bounds, block.root().target) {
+                return Err(preparation_error(NC_E_INVALID_ARG));
             }
-            self.blocks.push(block);
+            self.0.push(block);
         }
         Ok(())
+    }
+    /// This check is deliberately separate from intake. Even the last size
+    /// callback can revoke a group used by the first block. A closed group
+    /// takes precedence over any target mismatch regardless of painter order.
+    pub(super) fn validate(&self, core: &Rc<B::Core>, target: SubmissionTarget<'_, B>) -> Result<ValidatedBlocks<'_, B>, RenderError> {
+        ValidatedBlocks::new(self.0, core, target)
+    }
+}
+
+/// Only this module can construct a batch. Its lifetime prevents releasing
+/// any snapshot before native execution has consumed the entire frame.
+pub(crate) struct ValidatedBlocks<'a, B: NativeResources> {
+    /// Accepted blocks in stream order.
+    blocks: &'a [Rc<Block<B>>],
+    /// Derived from the same target used for every compatibility check.
+    offscreen: bool,
+}
+impl<'a, B: NativeResources> ValidatedBlocks<'a, B> {
+    /// The test-only measurement path also receives immutable snapshots.
+    /// Check the entire list before either caller selects a context.
+    pub(super) fn new(blocks: &'a [Rc<Block<B>>], core: &Rc<B::Core>, target: SubmissionTarget<'_, B>) -> Result<Self, RenderError> {
+        for block in blocks {
+            block.admit().map_err(preparation_error)?;
+        }
+        for block in blocks {
+            block.admit_on(core)?;
+            target.check(block.target())?;
+        }
+        Ok(ValidatedBlocks {
+            blocks,
+            offscreen: matches!(target, SubmissionTarget::Exact(_)),
+        })
+    }
+    /// Hand the accepted list and destination class to the selected renderer.
+    pub(super) fn into_parts(self) -> (&'a [Rc<Block<B>>], bool) {
+        (self.blocks, self.offscreen)
     }
 }
 

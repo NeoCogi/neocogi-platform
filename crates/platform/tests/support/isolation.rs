@@ -17,7 +17,10 @@ pub(super) fn assert_no_bootstrap(owner: &ComArc<IUnknown>) {
     assert_eq!(owner.query::<IDrawableAbi>().err(), Some(NC_E_NOINTERFACE));
     assert_eq!(owner.query::<INativeWindowTargetAbi>().err(), Some(NC_E_NOINTERFACE));
     assert_eq!(owner.query::<IGlesContextAbi>().err(), Some(NC_E_NOINTERFACE));
-    assert_eq!(owner.query::<IRenderEndpointAbi>().err(), Some(NC_E_NOINTERFACE));
+    assert_eq!(
+        owner.query::<neocogi_platform_contracts::render::abi::IRenderDeviceAbi>().err(),
+        Some(NC_E_NOINTERFACE)
+    );
     assert_eq!(owner.query::<IShaderWriterV1Abi>().err(), Some(NC_E_NOINTERFACE));
     assert_eq!(owner.query::<IShaderEmissionAbi>().err(), Some(NC_E_NOINTERFACE));
     assert_eq!(owner.query::<IShaderProgramV1Abi>().err(), Some(NC_E_NOINTERFACE));

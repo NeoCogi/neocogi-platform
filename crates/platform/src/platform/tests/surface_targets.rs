@@ -1,4 +1,4 @@
-//! Native COM acceptance for explicit target selection and independently permissioned groups.
+//! Native COM acceptance for explicit target selection and independently permissioned device.
 use neocogi_com_sdk::ComResult;
 use super::*;
 
@@ -33,24 +33,23 @@ fn window() -> crate::platform::testing::NativeWindow {
 
 #[cfg(feature = "glow")]
 /// Acceptance coordinates are top-left; the GL readback rows are bottom-up.
-fn pixel(probe: &crate::platform::testing::NativeProbe, x: usize, y: usize) -> [u8; 4] {
-    let pixels = probe.pixels().unwrap();
+fn pixel(device: &mut ComBox<IRenderDeviceAbi>, probe: &crate::platform::testing::NativeProbe, x: usize, y: usize) -> [u8; 4] {
+    let pixels = probe.pixels(device).unwrap();
     let offset = ((SIZE.height as usize - 1 - y) * SIZE.width as usize + x) * 4;
     pixels[offset..offset + 4].try_into().unwrap()
 }
 
 /// Record a regional clear. Its group grants clearing separately from shader writes or depth access.
-fn clear_block(host: &ComArc<IRenderHostAbi>, resources: &ComArc<IRenderResourcesAbi>, bounds: Rect, rgba: u32) -> ComBox<IRenderViewBlockAbi> {
-    let mut frame = host.recording_broker().into_result().unwrap().begin_frame().into_result().unwrap();
-    let mut session = frame
-        .begin_view(RenderViewRoot { local: bounds, target: bounds }, resources.as_com_ref())
+fn clear_block(host: &mut IRenderDeviceWrapper, resources: &ComArc<IRenderResourcesAbi>, bounds: Rect, rgba: u32) -> ComBox<IRenderViewBlockAbi> {
+    let mut frame = host.begin_frame().into_result().unwrap();
+    let mut view = host
+        .begin_view(frame.as_com_mut(), RenderViewRoot { local: bounds, target: bounds }, resources.as_com_ref())
         .into_result()
         .unwrap();
-    let mut view = session.view().into_result().unwrap();
-    view.clear_color(rgba).into_result().unwrap();
-    view.finish().into_result().unwrap();
-    let block = session.take_block().into_result().unwrap();
-    frame.finish().into_result().unwrap();
+    host.clear_color(view.as_com_mut(), rgba).into_result().unwrap();
+    host.end_view(view.as_com_mut()).into_result().unwrap();
+    let block = host.take_block(frame.as_com_mut()).into_result().unwrap();
+    host.end_frame(frame.as_com_mut()).into_result().unwrap();
     block
 }
 
@@ -60,12 +59,12 @@ fn stream(blocks: Vec<ComBox<IRenderViewBlockAbi>>) -> ComArc<IRenderStreamAbi> 
 }
 
 /// Import a completed image using the group's explicit permission, then sample it through ordinary shaders.
-fn image_block(host: &ComArc<IRenderHostAbi>, resources: &ComArc<IRenderResourcesAbi>, image: &ComArc<ITextureAbi>) -> ComBox<IRenderViewBlockAbi> {
+fn image_block(host: &mut IRenderDeviceWrapper, resources: &ComArc<IRenderResourcesAbi>, image: &ComArc<ITextureAbi>) -> ComBox<IRenderViewBlockAbi> {
     let imported = host
         .import_texture(resources.as_com_ref(), image.as_com_ref())
         .map_err(|error| error.status)
         .unwrap();
-    let sampler = resources.create_sampler(GpuSamplerDesc::default()).into_result().unwrap();
+    let sampler = host.create_sampler(resources.as_com_ref(), GpuSamplerDesc::default()).into_result().unwrap();
     let source = Bytes::source(
         br#"(module
   (texture image fragment 0)
@@ -76,11 +75,21 @@ fn image_block(host: &ComArc<IRenderHostAbi>, resources: &ComArc<IRenderResource
     (return (sample image (/ (. p xy) (vec2 64.0 64.0))))))"#
             .to_vec(),
     );
-    let vs = resources
-        .create_shader(GpuShaderStage::Vertex, source.as_com_ref(), NcCopyFromBufferOffset::new(0, b"vs"))
+    let vs = host
+        .create_shader(
+            resources.as_com_ref(),
+            GpuShaderStage::Vertex,
+            source.as_com_ref(),
+            NcCopyFromBufferOffset::new(0, b"vs"),
+        )
         .unwrap();
-    let fs = resources
-        .create_shader(GpuShaderStage::Fragment, source.as_com_ref(), NcCopyFromBufferOffset::new(0, b"fs"))
+    let fs = host
+        .create_shader(
+            resources.as_com_ref(),
+            GpuShaderStage::Fragment,
+            source.as_com_ref(),
+            NcCopyFromBufferOffset::new(0, b"fs"),
+        )
         .unwrap();
     let description = PipelineDesc {
         bindings: vec![GpuShaderBinding {
@@ -92,25 +101,24 @@ fn image_block(host: &ComArc<IRenderHostAbi>, resources: &ComArc<IRenderResource
     }
     .source()
     .unwrap();
-    let pipeline = resources
-        .create_pipeline(description.as_com_ref(), vs.as_com_ref(), fs.as_com_ref())
+    let pipeline = host
+        .create_pipeline(resources.as_com_ref(), description.as_com_ref(), vs.as_com_ref(), fs.as_com_ref())
         .into_result()
         .unwrap();
-    let mut frame = host.recording_broker().into_result().unwrap().begin_frame().into_result().unwrap();
+    let mut frame = host.begin_frame().into_result().unwrap();
     let bounds = Rect { x: 0, y: 0, width: 64, height: 64 };
-    let mut session = frame
-        .begin_view(RenderViewRoot { local: bounds, target: bounds }, resources.as_com_ref())
+    let mut view = host
+        .begin_view(frame.as_com_mut(), RenderViewRoot { local: bounds, target: bounds }, resources.as_com_ref())
         .into_result()
         .unwrap();
-    let mut view = session.view().into_result().unwrap();
-    view.bind_pipeline(pipeline.as_com_ref()).into_result().unwrap();
-    view.bind_texture(GpuShaderStage::Fragment, 0, imported.as_com_ref(), sampler.as_com_ref())
+    host.bind_pipeline(view.as_com_mut(), pipeline.as_com_ref()).into_result().unwrap();
+    host.bind_texture(view.as_com_mut(), GpuShaderStage::Fragment, 0, imported.as_com_ref(), sampler.as_com_ref())
         .into_result()
         .unwrap();
-    view.draw(3, 1, 0).into_result().unwrap();
-    view.finish().into_result().unwrap();
-    let block = session.take_block().into_result().unwrap();
-    frame.finish().into_result().unwrap();
+    host.draw(view.as_com_mut(), 3, 1, 0).into_result().unwrap();
+    host.end_view(view.as_com_mut()).into_result().unwrap();
+    let block = host.take_block(frame.as_com_mut()).into_result().unwrap();
+    host.end_frame(frame.as_com_mut()).into_result().unwrap();
     block
 }
 
@@ -128,43 +136,46 @@ fn framebuffer_views_and_image_targets_select_actual_surfaces_without_ui_roles()
     let native = window();
     let window = native.window;
     let probe = native.probe;
-    let host = window.graphics_host().into_result().unwrap();
-    let surfaces: ComArc<IRenderSurfaceFactoryAbi> = window.query().unwrap();
-    let groups: ComArc<IRenderResourceGroupFactoryAbi> = window.query().unwrap();
-    let renderer: ComArc<IRendererAbi> = window.query().unwrap();
-    let framebuffer = surfaces.create_surface(RenderSurfaceDesc::Framebuffer).into_result().unwrap();
+    let mut device = native.device;
+    let framebuffer = device.create_surface(RenderSurfaceDesc::Framebuffer).into_result().unwrap();
     assert_eq!(framebuffer.kind().into_result().unwrap(), RenderSurfaceKind::Framebuffer);
-    assert_eq!(framebuffer.size().into_result().unwrap(), window.size().into_result().unwrap());
+    assert_eq!(
+        device.surface_size(framebuffer.as_com_ref(),).into_result().unwrap(),
+        window.size().into_result().unwrap()
+    );
     assert!(
-        framebuffer.query::<IRendererAbi>().is_err(),
+        framebuffer.query::<IRenderDeviceAbi>().is_err(),
         "the view has no independent frame/presentation authority"
     );
-    assert!(matches!(framebuffer.completed_image(), ComResult::Err(neocogi_com_sdk::NC_E_NOT_FOUND)));
-    assert_eq!(framebuffer.resize(SIZE), ComResult::Err(NC_E_INVALID_ARG));
-    let first = groups
+    assert!(matches!(
+        device.completed_image(framebuffer.as_com_ref(),),
+        ComResult::Err(neocogi_com_sdk::NC_E_NOT_FOUND)
+    ));
+    assert_eq!(device.resize(framebuffer.as_com_ref(), SIZE), ComResult::Err(NC_E_INVALID_ARG));
+    let first = device
         .create_group(Default::default(), framebuffer.as_com_ref(), color_permissions())
         .into_result()
         .unwrap();
-    let second = groups
+    let second = device
         .create_group(Default::default(), framebuffer.as_com_ref(), color_permissions())
         .into_result()
         .unwrap();
     let blocks = stream(vec![
         clear_block(
-            &host,
+            &mut device,
             &first.resources().into_result().unwrap(),
             Rect { x: 0, y: 0, width: 32, height: 64 },
             0xff0000ff,
         ),
         clear_block(
-            &host,
+            &mut device,
             &second.resources().into_result().unwrap(),
             Rect { x: 8, y: 8, width: 16, height: 16 },
             0xffff0000,
         ),
     ]);
-    renderer
-        .render(
+    device
+        .render_window(
             RenderInfo {
                 size: SIZE,
                 clear: 0xff00ff00,
@@ -178,10 +189,10 @@ fn framebuffer_views_and_image_targets_select_actual_surfaces_without_ui_roles()
     #[cfg(feature = "glow")]
     {
         assert_eq!(SWAPS.get(), before + 1);
-        assert_eq!(pixel(&probe, 4, 32), [255, 0, 0, 255]);
-        assert_eq!(pixel(&probe, 12, 12), [0, 0, 255, 255]);
+        assert_eq!(pixel(&mut device, &probe, 4, 32), [255, 0, 0, 255]);
+        assert_eq!(pixel(&mut device, &probe, 12, 12), [0, 0, 255, 255]);
         assert_eq!(
-            pixel(&probe, 50, 32),
+            pixel(&mut device, &probe, 50, 32),
             [0, 255, 0, 255],
             "view clears preserve the rest of the enclosing framebuffer"
         );
@@ -189,39 +200,42 @@ fn framebuffer_views_and_image_targets_select_actual_surfaces_without_ui_roles()
     let key = identity(&framebuffer);
     drop(framebuffer);
     assert!(
-        !probe.contains_surface(key),
+        !probe.contains_surface(&mut device, key),
         "group target metadata must not keep a released surface address registered"
     );
 
     let extent = Size { width: 32, height: 32 };
-    let image = surfaces.create_surface(RenderSurfaceDesc::Image(extent)).into_result().unwrap();
+    let image = device.create_surface(RenderSurfaceDesc::Image(extent)).into_result().unwrap();
     assert_eq!(image.kind().into_result().unwrap(), RenderSurfaceKind::Image);
-    assert!(matches!(image.completed_image(), ComResult::Err(neocogi_com_sdk::NC_E_NOT_FOUND)));
-    let image_renderer: ComArc<IRendererAbi> = image.query().unwrap();
-    let first_image_group = groups
+    assert!(matches!(
+        device.completed_image(image.as_com_ref(),),
+        ComResult::Err(neocogi_com_sdk::NC_E_NOT_FOUND)
+    ));
+    let first_image_group = device
         .create_group(Default::default(), image.as_com_ref(), color_permissions())
         .into_result()
         .unwrap();
-    let second_image_group = groups
+    let second_image_group = device
         .create_group(Default::default(), image.as_com_ref(), color_permissions())
         .into_result()
         .unwrap();
     let image_blocks = stream(vec![
         clear_block(
-            &host,
+            &mut device,
             &first_image_group.resources().into_result().unwrap(),
             Rect { x: 0, y: 0, width: 16, height: 32 },
             0xff0000ff,
         ),
         clear_block(
-            &host,
+            &mut device,
             &second_image_group.resources().into_result().unwrap(),
             Rect { x: 4, y: 4, width: 8, height: 8 },
             0xffff0000,
         ),
     ]);
-    image_renderer
-        .render(
+    device
+        .render_image(
+            image.as_com_ref(),
             RenderInfo {
                 size: extent,
                 clear: 0xff00ff00,
@@ -232,25 +246,25 @@ fn framebuffer_views_and_image_targets_select_actual_surfaces_without_ui_roles()
         )
         .map_err(|error| error.status)
         .unwrap();
-    let old = image.completed_image().into_result().unwrap();
+    let old = device.completed_image(image.as_com_ref()).into_result().unwrap();
     // Descriptor rejection uses the shared InvalidArg mapping before any output allocation.
     // A failed resize must preserve both committed dimensions and the last immutable image.
     let oversized = Size { width: 8193, height: 2048 };
     assert_eq!(
-        surfaces.create_surface(RenderSurfaceDesc::Image(oversized)).into_result().err(),
+        device.create_surface(RenderSurfaceDesc::Image(oversized)).into_result().err(),
         Some(NC_E_INVALID_ARG)
     );
-    assert_eq!(image.resize(oversized), ComResult::Err(NC_E_INVALID_ARG));
-    assert_eq!(image.size().into_result().unwrap(), extent);
-    assert_eq!(identity(&image.completed_image().into_result().unwrap()), identity(&old));
+    assert_eq!(device.resize(image.as_com_ref(), oversized), ComResult::Err(NC_E_INVALID_ARG));
+    assert_eq!(device.surface_size(image.as_com_ref(),).into_result().unwrap(), extent);
+    assert_eq!(identity(&device.completed_image(image.as_com_ref(),).into_result().unwrap()), identity(&old));
 
     let old_identity = identity(&old);
     // A group cannot substitute another image merely because its size and device match.
-    let other = surfaces.create_surface(RenderSurfaceDesc::Image(extent)).into_result().unwrap();
-    let other_renderer: ComArc<IRendererAbi> = other.query().unwrap();
+    let other = device.create_surface(RenderSurfaceDesc::Image(extent)).into_result().unwrap();
     assert_eq!(
-        other_renderer
-            .render(
+        device
+            .render_image(
+                other.as_com_ref(),
                 RenderInfo {
                     size: extent,
                     clear: 0xff000000,
@@ -262,10 +276,13 @@ fn framebuffer_views_and_image_targets_select_actual_surfaces_without_ui_roles()
             .map_err(|error| error.status),
         Err(RENDER_E_OWNER)
     );
-    assert!(matches!(other.completed_image(), ComResult::Err(neocogi_com_sdk::NC_E_NOT_FOUND)));
+    assert!(matches!(
+        device.completed_image(other.as_com_ref(),),
+        ComResult::Err(neocogi_com_sdk::NC_E_NOT_FOUND)
+    ));
     assert_eq!(
-        renderer
-            .render(
+        device
+            .render_window(
                 RenderInfo {
                     size: SIZE,
                     clear: 0xff000000,
@@ -281,8 +298,9 @@ fn framebuffer_views_and_image_targets_select_actual_surfaces_without_ui_roles()
     // preparation may present the default framebuffer.
     #[cfg(feature = "glow")]
     assert_eq!(SWAPS.get(), before + 1);
-    image_renderer
-        .render(
+    device
+        .render_image(
+            image.as_com_ref(),
             RenderInfo {
                 size: extent,
                 clear: 0xff00ffff,
@@ -293,11 +311,11 @@ fn framebuffer_views_and_image_targets_select_actual_surfaces_without_ui_roles()
         )
         .map_err(|error| error.status)
         .unwrap();
-    assert_ne!(old_identity, identity(&image.completed_image().into_result().unwrap()));
+    assert_ne!(old_identity, identity(&device.completed_image(image.as_com_ref(),).into_result().unwrap()));
     assert_eq!(old.size().into_result().unwrap(), extent);
-    let picture = stream(vec![image_block(&host, &first.resources().into_result().unwrap(), &old)]);
-    renderer
-        .render(
+    let picture = stream(vec![image_block(&mut device, &first.resources().into_result().unwrap(), &old)]);
+    device
+        .render_window(
             RenderInfo {
                 size: SIZE,
                 clear: 0xff000000,
@@ -310,17 +328,20 @@ fn framebuffer_views_and_image_targets_select_actual_surfaces_without_ui_roles()
         .unwrap();
     #[cfg(feature = "glow")]
     {
-        assert_eq!(pixel(&probe, 4, 32), [255, 0, 0, 255]);
-        assert_eq!(pixel(&probe, 12, 12), [0, 0, 255, 255]);
+        assert_eq!(pixel(&mut device, &probe, 4, 32), [255, 0, 0, 255]);
+        assert_eq!(pixel(&mut device, &probe, 12, 12), [0, 0, 255, 255]);
         assert_eq!(
-            pixel(&probe, 50, 32),
+            pixel(&mut device, &probe, 50, 32),
             [0, 255, 0, 255],
             "the previous immutable image survives a later yellow image render"
         );
     }
-    image.resize(Size { width: 16, height: 16 }).into_result().unwrap();
+    device.resize(image.as_com_ref(), Size { width: 16, height: 16 }).into_result().unwrap();
     assert_eq!(old.size().into_result().unwrap(), extent);
-    assert_eq!(image.completed_image().into_result().unwrap().size().into_result().unwrap(), extent);
+    assert_eq!(
+        device.completed_image(image.as_com_ref(),).into_result().unwrap().size().into_result().unwrap(),
+        extent
+    );
 }
 
 #[com_object(persist = false, interfaces(IRenderSurface))]
@@ -336,21 +357,6 @@ impl IRenderSurface for ForgedSurface {
     fn kind(&self) -> ComResult<RenderSurfaceKind, NcStatus> {
         self.metadata_calls.set(self.metadata_calls.get() + 1);
         ComResult::Ok(RenderSurfaceKind::Framebuffer)
-    }
-    /// Matching drawable dimensions must not make an external allocation a local surface.
-    fn size(&self) -> ComResult<Size, NcStatus> {
-        self.metadata_calls.set(self.metadata_calls.get() + 1);
-        ComResult::Ok(SIZE)
-    }
-    /// No mutation is expected while authenticating a group-creation argument.
-    fn resize(&self, _: Size) -> ComResult<(), NcStatus> {
-        self.metadata_calls.set(self.metadata_calls.get() + 1);
-        ComResult::Err(NC_E_INVALID_ARG)
-    }
-    /// The foreign object supplies no image; rejection must precede this method too.
-    fn completed_image(&self) -> ComResult<ComArc<ITextureAbi>, NcStatus> {
-        self.metadata_calls.set(self.metadata_calls.get() + 1);
-        ComResult::Err(neocogi_com_sdk::NC_E_NOT_FOUND)
     }
 }
 impl IRenderDriverBound for ForgedSurface {
@@ -368,24 +374,17 @@ impl IRenderDriverBound for ForgedSurface {
 fn group_creation_authenticates_surface_ownership_and_attachment_permissions() {
     let _session = native_session();
     let platform = PlatformObject::new();
-    let local: ComArc<IPlatformWindowAbi> = ComArc::new(platform.window("local surface", SIZE).unwrap());
-    let foreign: ComArc<IPlatformWindowAbi> = ComArc::new(platform.window("other device", SIZE).unwrap());
-    let surfaces: ComArc<IRenderSurfaceFactoryAbi> = local.graphics_host().into_result().unwrap().query().unwrap();
-    let groups: ComArc<IRenderResourceGroupFactoryAbi> = local.graphics_host().into_result().unwrap().query().unwrap();
+    let (_local, mut device) = platform.window("local surface", SIZE).unwrap();
+    let (_other, mut foreign) = platform.window("other device", SIZE).unwrap();
     let metadata_calls = Rc::new(Cell::new(0));
     let forged: ComArc<IRenderSurfaceAbi> = ComArc::new(ForgedSurface {
-        driver: groups.driver_identity().into_result().unwrap(),
+        driver: device.driver_identity().into_result().unwrap(),
         metadata_calls: metadata_calls.clone(),
     });
-    let other_surface = foreign
-        .query::<IRenderSurfaceFactoryAbi>()
-        .unwrap()
-        .create_surface(RenderSurfaceDesc::Framebuffer)
-        .into_result()
-        .unwrap();
+    let other_surface = foreign.create_surface(RenderSurfaceDesc::Framebuffer).into_result().unwrap();
     for invalid in [&forged, &other_surface] {
         assert!(matches!(
-            groups.create_group(Default::default(), invalid.as_com_ref(), color_permissions()),
+            device.create_group(Default::default(), invalid.as_com_ref(), color_permissions()),
             ComResult::Err(RENDER_E_OWNER)
         ));
     }
@@ -394,13 +393,13 @@ fn group_creation_authenticates_surface_ownership_and_attachment_permissions() {
         (RenderSurfaceDesc::Image(Size { width: -1, height: 1 }), NC_E_INVALID_ARG),
         (RenderSurfaceDesc::Image(Size { width: 1, height: -1 }), NC_E_INVALID_ARG),
     ] {
-        let result = surfaces.create_surface(invalid);
+        let result = device.create_surface(invalid);
         assert!(
             matches!(result, ComResult::Err(actual) if actual == expected),
             "descriptor {invalid:?}: {result:?}"
         );
     }
-    let image = surfaces.create_surface(RenderSurfaceDesc::Image(SIZE)).into_result().unwrap();
+    let image = device.create_surface(RenderSurfaceDesc::Image(SIZE)).into_result().unwrap();
     for depth in [
         RenderGroupPermissions { read_depth: true, ..color_permissions() },
         RenderGroupPermissions { write_depth: true, ..color_permissions() },
@@ -412,13 +411,13 @@ fn group_creation_authenticates_surface_ownership_and_attachment_permissions() {
         },
     ] {
         assert!(matches!(
-            groups.create_group(Default::default(), image.as_com_ref(), depth),
+            device.create_group(Default::default(), image.as_com_ref(), depth),
             ComResult::Err(NC_E_INVALID_ARG)
         ));
     }
     // Rejections must not poison factory state; a correct color-only group remains constructible.
     assert!(
-        groups
+        device
             .create_group(Default::default(), image.as_com_ref(), color_permissions())
             .into_result()
             .is_ok()
@@ -453,16 +452,13 @@ impl IRenderStream for ClosingStream {
 fn image_submission_rechecks_group_closure_after_the_final_stream_callback() {
     let _session = native_session();
     let native = window();
-    let host = native.window.graphics_host().into_result().unwrap();
-    let surfaces: ComArc<IRenderSurfaceFactoryAbi> = host.query().unwrap();
-    let groups: ComArc<IRenderResourceGroupFactoryAbi> = host.query().unwrap();
-    let image = surfaces.create_surface(RenderSurfaceDesc::Image(SIZE)).into_result().unwrap();
-    let renderer: ComArc<IRendererAbi> = image.query().unwrap();
-    let first = groups
+    let mut device = native.device;
+    let image = device.create_surface(RenderSurfaceDesc::Image(SIZE)).into_result().unwrap();
+    let first = device
         .create_group(Default::default(), image.as_com_ref(), color_permissions())
         .into_result()
         .unwrap();
-    let second = groups
+    let second = device
         .create_group(Default::default(), image.as_com_ref(), color_permissions())
         .into_result()
         .unwrap();
@@ -473,26 +469,35 @@ fn image_submission_rechecks_group_closure_after_the_final_stream_callback() {
         height: SIZE.height,
     };
     let blocks = vec![
-        clear_block(&host, &first.resources().into_result().unwrap(), bounds, 0xff0000ff),
-        clear_block(&host, &second.resources().into_result().unwrap(), bounds, 0xffff0000),
+        clear_block(&mut device, &first.resources().into_result().unwrap(), bounds, 0xff0000ff),
+        clear_block(&mut device, &second.resources().into_result().unwrap(), bounds, 0xffff0000),
     ];
-    renderer
-        .render(RenderInfo { block_count: 0, ..info() }, stream(Vec::new()).as_com_ref())
+    device
+        .render_image(image.as_com_ref(), RenderInfo { block_count: 0, ..info() }, stream(Vec::new()).as_com_ref())
         .map_err(|error| error.status)
         .unwrap();
-    let completed = image.completed_image().into_result().unwrap();
+    let completed = device.completed_image(image.as_com_ref()).into_result().unwrap();
     let source: ComArc<IRenderStreamAbi> = ComArc::new(ClosingStream { blocks, close: RefCell::new(Some(first)) });
     assert_eq!(
-        renderer
-            .render(RenderInfo { block_count: 2, ..info() }, source.as_com_ref())
+        device
+            .render_image(image.as_com_ref(), RenderInfo { block_count: 2, ..info() }, source.as_com_ref())
             .map_err(|error| error.status),
         Err(neocogi_com_sdk::NC_E_DROPPED)
     );
-    assert_eq!(identity(&completed), identity(&image.completed_image().into_result().unwrap()));
+    assert_eq!(
+        identity(&completed),
+        identity(&device.completed_image(image.as_com_ref(),).into_result().unwrap())
+    );
     // The other group and the surface remain usable after the failed frame.
-    let valid = stream(vec![clear_block(&host, &second.resources().into_result().unwrap(), bounds, 0xff00ffff)]);
-    renderer.render(info(), valid.as_com_ref()).map_err(|error| error.status).unwrap();
-    assert_ne!(identity(&completed), identity(&image.completed_image().into_result().unwrap()));
+    let valid = stream(vec![clear_block(&mut device, &second.resources().into_result().unwrap(), bounds, 0xff00ffff)]);
+    device
+        .render_image(image.as_com_ref(), info(), valid.as_com_ref())
+        .map_err(|error| error.status)
+        .unwrap();
+    assert_ne!(
+        identity(&completed),
+        identity(&device.completed_image(image.as_com_ref(),).into_result().unwrap())
+    );
 }
 
 /// The generated COM result returns the first Glow retirement error before replacing any completed pixels.
@@ -504,14 +509,12 @@ fn glow_image_publication_requires_successful_finish_retirement() {
     use glow::HasContext;
 
     let _session = native_session();
-    let object = PlatformObject::new().window("COM GL retirement", SIZE).unwrap();
-    let device = object.device.clone();
-    let core = device.access().unwrap().state().gpu.core();
-    let window = ComArc::<neocogi_com_sdk::IUnknown>::new(object);
-    let surfaces: ComArc<IRenderSurfaceFactoryAbi> = window.query().unwrap();
+    let (_window, mut device) = PlatformObject::new().window("COM GL retirement", SIZE).unwrap();
+    // SAFETY: this fixture called the built-in constructor in this binary.
+    let probe = unsafe { testing::NativeProbe::observe(&mut device) };
+    let core = probe.local(&mut device).unwrap().physical().clone();
     let size = Size { width: 4, height: 4 };
-    let image = surfaces.create_surface(RenderSurfaceDesc::Image(size)).into_result().unwrap();
-    let renderer: ComArc<IRendererAbi> = image.query().unwrap();
+    let image = device.create_surface(RenderSurfaceDesc::Image(size)).into_result().unwrap();
     let empty = stream(Vec::new());
     let before = RenderInfo {
         size,
@@ -519,14 +522,13 @@ fn glow_image_publication_requires_successful_finish_retirement() {
         invocation: 1,
         block_count: 0,
     };
-    renderer.render(before, empty.as_com_ref()).unwrap();
-    let previous = image.completed_image().into_result().unwrap();
-    let old_pixels = device.texture(previous.as_com_ref()).unwrap();
+    device.render_image(image.as_com_ref(), before, empty.as_com_ref()).unwrap();
+    let previous = device.completed_image(image.as_com_ref()).into_result().unwrap();
+    let old_pixels = probe.local(&mut device).unwrap().image(previous.as_com_ref()).unwrap();
     core.current().unwrap();
     // SAFETY: The selected context owns the just-submitted image and is still live.
     unsafe { core.dispatch().finish() };
-    let platform_window: ComArc<IPlatformWindowAbi> = window.query().unwrap();
-    platform_window.graphics_host().into_result().unwrap().maintain().unwrap();
+    device.maintain().unwrap();
 
     let after = RenderInfo {
         clear: 0xff776655,
@@ -534,20 +536,20 @@ fn glow_image_publication_requires_successful_finish_retirement() {
         ..before
     };
     let first_wait = WaitOverride::first(glow::WAIT_FAILED);
-    let error = renderer.render(after, empty.as_com_ref()).unwrap_err();
+    let error = device.render_image(image.as_com_ref(), after, empty.as_com_ref()).unwrap_err();
     assert_eq!(error.status, RENDER_E_BACKEND);
     assert!(error.message.contains("failed to observe graphics completion"));
     assert_eq!(first_wait.calls(), 2, "COM must retire detached state after explicit finish fails");
     drop(first_wait);
 
-    let published = image.completed_image().into_result().unwrap();
+    let published = device.completed_image(image.as_com_ref()).into_result().unwrap();
     assert_eq!(identity(&published), identity(&previous));
-    assert_eq!(read_image(core.dispatch(), &old_pixels.image, 4, 4), [17, 34, 51, 255].repeat(16));
+    assert_eq!(read_image(core.dispatch(), &old_pixels, 4, 4), [17, 34, 51, 255].repeat(16));
 
-    renderer.render(after, empty.as_com_ref()).unwrap();
-    let published = image.completed_image().into_result().unwrap();
+    device.render_image(image.as_com_ref(), after, empty.as_com_ref()).unwrap();
+    let published = device.completed_image(image.as_com_ref()).into_result().unwrap();
     assert_ne!(identity(&published), identity(&previous));
-    let pixels = device.texture(published.as_com_ref()).unwrap();
-    assert_eq!(read_image(core.dispatch(), &pixels.image, 4, 4), [85, 102, 119, 255].repeat(16));
-    assert_eq!(read_image(core.dispatch(), &old_pixels.image, 4, 4), [17, 34, 51, 255].repeat(16));
+    let pixels = probe.local(&mut device).unwrap().image(published.as_com_ref()).unwrap();
+    assert_eq!(read_image(core.dispatch(), &pixels, 4, 4), [85, 102, 119, 255].repeat(16));
+    assert_eq!(read_image(core.dispatch(), &old_pixels, 4, 4), [17, 34, 51, 255].repeat(16));
 }

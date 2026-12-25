@@ -3,7 +3,6 @@ use crate::gpu::{
     abi::Size,
     resource::{BufferVersion, TextureVersion, SamplerVersion, PipelineVersion},
 };
-use neocogi_platform::render::source::DriverIdentity;
 use std::{cell::RefCell, rc::Rc};
 
 /// Statically selected native resource family. No backend type or Rust callback crosses COM.
@@ -30,8 +29,6 @@ pub trait NativeResources: Sized + 'static {
     /// Immutable device format selected before foreign compilation; no callback may change it.
     fn shader_target(core: &Self::Core) -> crate::render::shader::ShaderTarget;
 
-    /// Retained opaque identity minted exactly once for the actual compatible native core.
-    fn identity(core: &Self::Core) -> &DriverIdentity;
     /// Rejects terminal physical-device/context loss before CPU transfers.
     fn storage_available(core: &Self::Core) -> Result<(), String>;
     /// Actual native core selected by this exclusive preparation transaction.

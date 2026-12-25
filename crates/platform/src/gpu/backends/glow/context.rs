@@ -9,7 +9,6 @@ use crate::render::{
 use neocogi_com_sdk::{ComArc, NcCopyFromBufferOffset};
 #[cfg(not(target_arch = "wasm32"))]
 use crate::gpu::attachment::OpenError;
-use neocogi_platform::render::source::{DriverIdentity, new_driver_identity};
 use std::{cell::RefCell, rc::Rc};
 #[cfg(target_arch = "wasm32")]
 use std::cell::Cell;
@@ -33,8 +32,6 @@ pub struct Core {
     /// Shared allocations can encounter terminal native failure from Drop through &self.
     /// Interior mutability covers that authoritative lifetime transition only; no borrow crosses COM.
     state: RefCell<State>,
-    /// Comparison metadata has no reverse edge to this core or any rendering capability.
-    identity: DriverIdentity,
     /// COM attachments pin the exact drawable until the final GL allocation
     /// drops, even after loss. Standalone WebGL callers own the DOM pair.
     #[cfg(target_arch = "wasm32")]
@@ -159,7 +156,6 @@ impl Core {
         Rc::new(Self {
             gl,
             state: RefCell::new(State::Live(Physical { context })),
-            identity: new_driver_identity(),
         })
     }
 
@@ -262,8 +258,8 @@ impl Core {
     }
 
     /// Constructs dispatch and observes terminal loss on the exact canvas owned by the context.
-    #[cfg(target_arch = "wasm32")]
-    pub fn from_canvas(canvas: HtmlCanvasElement, context: WebGl2RenderingContext) -> Result<Rc<Self>, String> {
+    #[cfg(all(target_arch = "wasm32", any(test, feature = "test-support")))]
+    pub(crate) fn from_canvas(canvas: HtmlCanvasElement, context: WebGl2RenderingContext) -> Result<Rc<Self>, String> {
         Self::from_drawable(canvas, context, None)
     }
 
@@ -290,7 +286,6 @@ impl Core {
             gl: Rc::new(glow::Context::from_webgl2_context(context.clone())),
             state: RefCell::new(State::Live(Physical { context, loss })),
             _drawable: drawable,
-            identity: new_driver_identity(),
         });
         core.current()?;
         Ok(core)
@@ -299,11 +294,6 @@ impl Core {
     /// Read-only dispatch for trusted native execution; allocation lifetime stays with this Core.
     pub fn dispatch(&self) -> &Rc<glow::Context> {
         &self.gl
-    }
-
-    /// Stable retained metadata. Holding the returned token cannot retain this core.
-    pub fn identity(&self) -> &DriverIdentity {
-        &self.identity
     }
 
     /// Observes the actual WebGL drawing buffer without depending on the renderer's

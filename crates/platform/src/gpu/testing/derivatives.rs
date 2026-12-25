@@ -1,7 +1,6 @@
 //! Shared canonical derivative pixels, exercised through real compiler/resource COM calls.
 use neocogi_com_sdk::{ComBox, ComArc, NcCopyFromBufferOffset};
 use neocogi_platform::gpu::{
-    GpuDevice,
     abi::*,
     source::{Bytes, PipelineDesc},
 };
@@ -62,34 +61,39 @@ pub fn cases() -> Vec<Case> {
 }
 
 /// Records a real sealed block without a mesh, test renderer or native callback.
-pub fn block<B: neocogi_platform::gpu::native::NativeResources>(
-    gpu: &GpuDevice<B>,
-    resources: &ComArc<IRenderResourcesAbi>,
-    source: &str,
-) -> ComBox<IRenderViewBlockAbi> {
+pub fn block(gpu: &mut IRenderDeviceWrapper, resources: &ComArc<IRenderResourcesAbi>, source: &str) -> ComBox<IRenderViewBlockAbi> {
     let source = Bytes::source(source.as_bytes().to_vec());
-    let vs = resources
-        .create_shader(GpuShaderStage::Vertex, source.as_com_ref(), NcCopyFromBufferOffset::new(0, b"vs"))
+    let vs = gpu
+        .create_shader(
+            resources.as_com_ref(),
+            GpuShaderStage::Vertex,
+            source.as_com_ref(),
+            NcCopyFromBufferOffset::new(0, b"vs"),
+        )
         .unwrap();
-    let fs = resources
-        .create_shader(GpuShaderStage::Fragment, source.as_com_ref(), NcCopyFromBufferOffset::new(0, b"fs"))
+    let fs = gpu
+        .create_shader(
+            resources.as_com_ref(),
+            GpuShaderStage::Fragment,
+            source.as_com_ref(),
+            NcCopyFromBufferOffset::new(0, b"fs"),
+        )
         .unwrap();
     let descriptor = PipelineDesc::default().source().unwrap();
-    let pipeline = resources
-        .create_pipeline(descriptor.as_com_ref(), vs.as_com_ref(), fs.as_com_ref())
+    let pipeline = gpu
+        .create_pipeline(resources.as_com_ref(), descriptor.as_com_ref(), vs.as_com_ref(), fs.as_com_ref())
         .into_result()
         .unwrap();
-    let mut recording = gpu.broker().begin_frame().into_result().unwrap();
+    let mut frame = gpu.begin_frame().into_result().unwrap();
     let root = Rect { x: 0, y: 0, width: 8, height: 8 };
-    let mut session = recording
-        .begin_view(RenderViewRoot { local: root, target: root }, resources.as_com_ref())
+    let mut view = gpu
+        .begin_view(frame.as_com_mut(), RenderViewRoot { local: root, target: root }, resources.as_com_ref())
         .into_result()
         .unwrap();
-    let mut view = session.view().into_result().unwrap();
-    view.bind_pipeline(pipeline.as_com_ref()).into_result().unwrap();
-    view.draw(3, 1, 0).into_result().unwrap();
-    view.finish().into_result().unwrap();
-    let block = session.take_block().into_result().unwrap();
-    recording.finish().into_result().unwrap();
+    gpu.bind_pipeline(view.as_com_mut(), pipeline.as_com_ref()).into_result().unwrap();
+    gpu.draw(view.as_com_mut(), 3, 1, 0).into_result().unwrap();
+    gpu.end_view(view.as_com_mut()).into_result().unwrap();
+    let block = gpu.take_block(frame.as_com_mut()).into_result().unwrap();
+    gpu.end_frame(frame.as_com_mut()).into_result().unwrap();
     block
 }

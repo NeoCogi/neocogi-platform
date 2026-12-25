@@ -45,9 +45,6 @@ impl NativeResources for Backend {
     type Pipeline = Pipeline;
     type PipelineKey = Signature;
     type Preparation<'a> = Preparation<'a>;
-    fn identity(core: &Core) -> &neocogi_platform::render::source::DriverIdentity {
-        &core.identity
-    }
     fn storage_available(core: &Core) -> Result<(), String> {
         core.check()
     }
@@ -159,8 +156,6 @@ macro_rules! notifying {
 
 /// Raw device/instance ownership is independent of presentation, caches and resource groups.
 pub struct Core {
-    /// Retained metadata token has no native back-edge.
-    identity: neocogi_platform::render::source::DriverIdentity,
     /// A native device-loss observation permanently invalidates every old slot.
     lost: Cell<bool>,
     /// Loader must remain live until instance and device destruction completes.
@@ -229,7 +224,6 @@ impl Core {
         let limits = unsafe { instance.get_physical_device_properties(physical) }.limits;
         let queue = unsafe { device.get_device_queue(family, 0) };
         Rc::new(Self {
-            identity: neocogi_platform::render::source::new_driver_identity(),
             lost: Cell::new(false),
             _entry: entry,
             instance,

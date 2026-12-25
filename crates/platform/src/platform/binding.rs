@@ -71,7 +71,7 @@ impl IRenderBackend for Builtin {
         &self,
         drawable: SharedBorrow<'_, IDrawableAbi>,
         compiler: SharedBorrow<'_, ShaderCompilerAbi>,
-    ) -> ComResult<ComBox<IRenderEndpointResultAbi>, NcStatus> {
+    ) -> ComResult<ComBox<IRenderDeviceResultAbi>, NcStatus> {
         self.gate.open(drawable, compiler).into()
     }
 }

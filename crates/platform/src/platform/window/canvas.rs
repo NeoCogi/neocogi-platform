@@ -10,32 +10,30 @@ pub fn requirements(_root: &PlatformObject) -> Result<DrawableRequest, NcStatus>
 }
 
 /// Attach graphics to a dedicated existing canvas. Its owner keeps the
-/// element in the DOM and handles all input. The endpoint synchronizes
-/// the backing size from CSS on size queries and submission. Set both CSS
+/// element in the DOM and handles all input. The device synchronizes
+/// the backing size from CSS on synchronize_size and submission. Set both CSS
 /// dimensions independently of the canvas width and height attributes.
 /// Existing WebGL2 contexts must have a default depth buffer. Do not draw
-/// to or independently manipulate the context while the endpoint or its
+/// to or independently manipulate the context while the device or its
 /// allocations are live. Allow context loss events to reach the canvas.
 /// One Wasm instance rejects a second active attachment. The host must
 /// ensure exclusive use across independent Wasm instances and JavaScript.
 ///
 /// A ready result transfers once. After context loss the old renderer is
 /// terminal. Observe loss on it before attaching a restored generation.
-pub fn attach_canvas(root: &PlatformObject, canvas: &HtmlCanvasElement) -> Result<ComBox<IRenderEndpointResultAbi>, NcStatus> {
+pub fn attach_canvas(root: &PlatformObject, canvas: &HtmlCanvasElement) -> Result<ComBox<IRenderDeviceResultAbi>, NcStatus> {
     let services = root.selection.services()?;
     if crate::gpu::backends::webgl::Core::attached(canvas) {
-        return render_endpoint_result(Err(RenderError::new(PLATFORM_E_BUSY, "canvas already attached")));
+        return render_device_result(Err(RenderError::new(PLATFORM_E_BUSY, "canvas already attached")));
     }
     let target = target(canvas)?;
     // SAFETY: the DOM reference and target refer to the same element.
     // Core checks identity and exclusive use before installing its listener.
     let result = match unsafe { services.open(&target, canvas) } {
-        Ok(opened) => browser::resize(canvas)
-            .map(|()| opened.attached.endpoint)
-            .map_err(|message| RenderError::new(PLATFORM_E_BACKEND, message)),
+        Ok(opened) => Ok(opened.device),
         Err(error) => Err(error.report()?),
     };
-    render_endpoint_result(result)
+    render_device_result(result)
 }
 
 /// Physical target shared by mounted and externally supplied canvases.

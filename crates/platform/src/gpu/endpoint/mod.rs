@@ -1,335 +1,414 @@
-//! Native execution, resource registries and the renderer's COM endpoint.
-//! Host input and event lifetimes are independent of this device.
+//! The exclusive COM owner is also the only execution path.
+//! The native driver is selected at compile time. Test fixtures can substitute
+//! a CPU driver while exercising the same generated interfaces and validator.
 use crate::{
-    render::{abi::*, backend::abi::*, platform::PLATFORM_E_BACKEND},
-    gpu::target::SubmissionTarget,
+    render::{
+        abi::*,
+        backend::abi::*,
+        source::{read_initial, DriverIdentity},
+    },
+    gpu::{
+        native::NativeResources,
+        record::{Block, RenderState},
+        target::{SubmissionTarget, SurfaceTarget},
+        resource::{ResourceManager, ResourceGroup, TextureVersion, TextureRecord, SurfaceRecord, same_domain},
+    },
 };
-use neocogi_com_sdk::{com_object, ComArc, ComInterface, ComRef, ComResult, NcStatus, NC_E_INVALID_ARG};
-use std::{
-    cell::{Cell, RefCell},
-    collections::HashMap,
-    rc::{Rc, Weak},
-};
+use neocogi_com_sdk::{com_object, ComBox, ComArc, ComInterface, ComRef, ComResult, NcStatus, NC_E_INVALID_ARG, NC_E_OUT_OF_MEMORY, NC_E_NOT_FOUND};
+use std::rc::{Rc, Weak};
 
+mod encoder;
 pub(crate) mod execute;
-use execute as gpu;
+#[cfg(any(test, feature = "test-support"))]
+pub(crate) mod fixture;
 mod prepared;
+use prepared::{ValidatedBlocks, Submission};
 mod resources;
 mod surface;
-use prepared::{PreparedFrame, Resources};
-use resources::TextureRecord;
+pub(crate) use execute::NativeDevice;
 
-/// Reusable typed preparation storage for exactly one native family.
-pub(crate) type Prepared = PreparedFrame<gpu::Backend>;
+#[com_object(persist = false, interfaces(IRenderDriverIdentity))]
+/// A retained token owns no execution, drawable or native resources.
+struct Identity;
+impl IRenderDriverIdentity for Identity {}
 
-/// Assemble a single device after the host has bound its compiler and the
-/// physical provider has successfully constructed a renderer.
-pub(crate) fn assemble(gpu: gpu::Gpu, target: ShaderTarget, compiler: ComArc<ShaderCompilerAbi>) -> Result<Rc<Device>, NcStatus> {
-    let logical = crate::gpu::GpuDevice::from_fixed(gpu.core(), target, compiler)?;
-    Ok(Rc::new(Device {
-        logical,
-        success: operation_result(Ok(())),
-        #[cfg(feature = "vulkan")]
-        drawable: gpu.drawable(),
-        #[cfg(target_arch = "wasm32")]
-        drawable: gpu.core(),
-        #[cfg(target_arch = "wasm32")]
-        window: gpu.window(),
-        #[cfg(any(feature = "glow", feature = "wgpu"))]
-        drawable: gpu.drawable.clone(),
-        render: RefCell::new(Some(RenderState { gpu, prepared: Prepared::default() })),
-        textures: Rc::default(),
-        surfaces: RefCell::default(),
-    }))
+/// Minted exactly once when a device is assembled.
+fn new_driver_identity() -> DriverIdentity {
+    ComArc::new(Identity)
 }
 
-/// Publish a separate backend identity. No endpoint projection can
-/// recover input, the public window, a drawable or the private backend.
-pub(crate) fn export(device: Rc<Device>) -> Result<ComArc<IRenderEndpointAbi>, NcStatus> {
-    ComArc::try_new(Endpoint { device })
-}
-
-#[com_object(
-    persist = false,
-    interfaces(IRenderEndpoint, IRenderer, IRenderResourceGroupFactory, ITextureFactory, IRenderSurfaceFactory)
-)]
-/// Own the render facade while any of its projections is reachable.
-struct Endpoint {
-    /// Shared with resources and independent host projections.
-    device: Rc<Device>,
-}
-
-impl IRenderEndpoint for Endpoint {
-    /// The actual surface extent remains observable while state is detached.
-    fn drawable_size(&self) -> ComResult<Size, NcStatus> {
-        self.device.synchronized_drawable_size().map_err(|_| PLATFORM_E_BACKEND).into()
+/// Static dispatch over the build-selected renderer and a CPU test fixture.
+/// No independently constructed driver crosses the COM boundary.
+pub(crate) trait Driver<B: NativeResources>: Sized + 'static {
+    /// Borrow the real physical owner without caching a second core.
+    fn core_ref(&self) -> &Rc<B::Core>;
+    /// Select the owning context before destruction, including early failure.
+    fn select(&self) -> Result<(), String>;
+    /// Vulkan performs the final drawable check when preparing the swapchain.
+    const VALIDATES_WINDOW_SIZE: bool = false;
+    /// Preserve backend-specific loss diagnostics where a report is available.
+    fn window_size(&self, extent: &IRenderExtentWrapper) -> Result<Size, RenderError> {
+        Ok(extent.size().into_result()?)
     }
-    /// A new narrow graphics identity never has the window's authority.
-    fn graphics_host(&self) -> ComResult<ComArc<IRenderHostAbi>, NcStatus> {
-        GraphicsHost::for_device(self.device.clone()).into()
-    }
-}
-
-/// Native renderer and reusable preparation storage are detached together across all foreign stream calls.
-pub(crate) struct RenderState {
-    /// Owns the generic native backend, context and presentation surface.
-    pub(crate) gpu: gpu::Gpu,
-    /// Resource references are cleared before restoring this state, preventing a Device ownership cycle.
-    prepared: Prepared,
-}
-
-/// Existing driver facade retained by active window/surface/host capabilities; images retain only Core.
-pub(crate) struct Device {
-    /// None throughout preparation and submission; reentrant GPU operations receive RENDER_E_BUSY.
-    render: RefCell<Option<RenderState>>,
-    /// Immutable device-free success report reused by successful frame and maintenance calls.
-    success: ComArc<IRenderOutcomeAbi>,
-    /// Generic resource provenance and CPU recording shared with this native device.
-    pub(crate) logical: neocogi_platform::gpu::GpuDevice<gpu::Backend>,
-    /// Canonical COM identity maps contain weak native records and never own their COM objects.
-    pub(crate) textures: Rc<RefCell<HashMap<usize, Weak<TextureRecord>>>>,
-    /// Weak construction records authenticate surface parameters without querying caller metadata.
-    /// COM uses shared receivers, so registration/retirement use short interior borrows; no registry
-    /// borrow spans foreign calls. Public surfaces remove their entry before address reuse.
-    pub(crate) surfaces: RefCell<HashMap<usize, Weak<surface::SurfaceRecord>>>,
-    /// The static browser adapter synchronizes CSS on explicit requests.
+    /// Reclaim work only when completion is proven.
+    fn retire(&mut self) -> Result<(), String>;
+    /// Allocate and initialize an immutable native image.
+    fn upload_image(&mut self, size: Size, pixels: Option<&[u8]>) -> Result<Rc<B::Image>, String>;
+    /// Prepare an imported version without acquiring a target.
+    fn prepare_image(&mut self, texture: Rc<TextureVersion<B>>) -> Result<(), String>;
+    /// Execute a fully accepted list, retaining no stream or caller borrows.
+    fn execute(
+        &mut self,
+        info: RenderInfo,
+        blocks: ValidatedBlocks<'_, B>,
+        #[cfg(all(feature = "glow", any(test, feature = "test-support")))] pixels: &mut Vec<u8>,
+    ) -> Result<Option<Rc<B::Image>>, RenderError>;
+    /// Check the canvas generation before a backing resize.
     #[cfg(target_arch = "wasm32")]
-    window: gpu::Window,
-    /// Extent observation remains live when render state is detached.
-    #[cfg(any(target_arch = "wasm32", feature = "vulkan"))]
-    pub(crate) drawable: Rc<gpu::Drawable>,
-    /// Physical pixels of one native generation without an input owner.
-    #[cfg(any(feature = "glow", feature = "wgpu"))]
-    drawable: ComArc<IDrawableAbi>,
+    fn synchronize(&self, canvas: &web_sys::HtmlCanvasElement) -> Result<(), String>;
 }
 
-/// Private ownership transaction, never a RefCell guard held while foreign code runs.
-pub(crate) struct RenderAccess<'a> {
-    /// Native owner remains alive until restoration and pending destruction finish.
-    device: &'a Device,
-    /// Owned state is taken exactly once and restored by Drop on every Result path.
-    pub(crate) state: Option<RenderState>,
+#[com_object(persist=false,interfaces(IRenderDevice),ownership=exclusive)]
+/// Own one renderer directly. Field order keeps the driver and extent alive
+/// until command payloads and resource tables have released their references.
+pub(crate) struct Device<B: NativeResources, D: Driver<B>> {
+    /// Exclusive CPU recorder and frame scratch space.
+    render: RenderState<B>,
+    /// All mutable resource storage and handle registrations.
+    resources: ResourceManager<B>,
+    /// The concrete renderer, fixed for the lifetime of this object.
+    driver: D,
+    /// Stable child metadata, minted only by this device.
+    identity: DriverIdentity,
+    /// Bound to the selected writer before opening this device.
+    compiler: ComArc<ShaderCompilerAbi>,
+    /// Separate projection for callback-safe metadata observation.
+    extent: ComArc<IRenderExtentAbi>,
+    /// Reuse the immutable empty success result.
+    success: ComArc<IRenderOutcomeAbi>,
+    /// DOM element owned by this WebGL generation.
+    #[cfg(target_arch = "wasm32")]
+    canvas: Option<web_sys::HtmlCanvasElement>,
+    /// Only a locally created test observer knows this allocation lifetime.
+    #[cfg(any(test, feature = "test-support"))]
+    alive: Rc<()>,
+    /// Native test readback before presentation.
+    #[cfg(all(feature = "glow", any(test, feature = "test-support")))]
+    last_pixels: Vec<u8>,
 }
-impl Device {
-    /// Verify post-submit retirement without exposing the detached state slot.
-    #[cfg(all(test, not(target_arch = "wasm32")))]
-    pub(crate) fn prepared_is_empty(&self) -> bool {
-        self.render.borrow().as_ref().is_some_and(|state| state.prepared.blocks().is_empty())
+impl<B: NativeResources, D: Driver<B>> Drop for Device<B, D> {
+    fn drop(&mut self) {
+        // GL needs the owning context while releasing native allocations.
+        // Loss paths remain responsible for abandoning invalid native handles.
+        let _ = self.driver.select();
+        self.render = RenderState::new();
+        self.resources = ResourceManager::new();
+        let _ = self.driver.retire();
+    }
+}
+
+impl<B: NativeResources, D: Driver<B>> Device<B, D> {
+    /// Release an abandoned frame before returning quota to the next caller.
+    fn collect(&mut self) {
+        self.render.discard_dropped_frame();
+        self.resources.remove_dropped_handles();
+        self.render.discard_dropped_frame();
     }
 
-    /// Observes the actual drawable without synchronizing browser CSS or acquiring a frame.
-    /// Metadata queries and final submission admission share this owner even while render state is detached.
-    pub(crate) fn drawable_size(&self) -> Result<Size, RenderError> {
-        #[cfg(not(any(target_arch = "wasm32", feature = "vulkan")))]
-        {
-            let size = self.drawable.pixel_size().into_result()?;
-            if size.width < 0 || size.height < 0 {
-                return Err(NC_E_INVALID_ARG.into());
-            }
-            Ok(size)
+    /// Both the controller and the physical device can disappear during
+    /// context selection. A physical failure retains its own diagnostic.
+    fn check_group_and_storage(&self, group: &ResourceGroup<B>) -> Result<(), RenderError> {
+        group.ensure_open()?;
+        if !Rc::ptr_eq(self.driver.core_ref(), &group.target.core) {
+            return Err(RENDER_E_OWNER.into());
         }
+        B::storage_available(self.driver.core_ref()).map_err(failure)?;
+        group.ensure_open()?;
+        Ok(())
+    }
+
+    /// Mutable browser synchronization is a device operation, separate from observation.
+    fn synchronize(&mut self) -> Result<Size, RenderError> {
+        self.render.require_idle()?;
         #[cfg(target_arch = "wasm32")]
-        {
-            self.drawable.drawable_size().map_err(|error| self.failure(error))
+        if let Some(canvas) = &self.canvas {
+            self.driver.synchronize(canvas).map_err(failure)?;
         }
-        #[cfg(feature = "vulkan")]
-        {
-            self.drawable.size().map_err(|error| self.failure(error))
-        }
+        self.driver.window_size(&self.extent)
     }
 
-    /// Metadata getters expose the platform status, while renderer outcomes retain native detail.
-    fn drawable_size_status(&self) -> Result<Size, NcStatus> {
-        self.drawable_size().map_err(|_| PLATFORM_E_BACKEND)
-    }
-
-    /// Applies the browser's requested canvas size only while this core still owns the drawable.
-    fn synchronized_drawable_size(&self) -> Result<Size, RenderError> {
-        #[cfg(target_arch = "wasm32")]
-        {
-            self.drawable.current().map_err(|error| self.failure(error))?;
-            crate::platform::browser::resize(&self.window).map_err(|error| self.failure(error))?;
-        }
-        self.drawable_size()
-    }
-
-    /// Takes the complete native state; nested render/upload attempts cannot borrow its internals.
-    pub(crate) fn access(&self) -> Result<RenderAccess<'_>, NcStatus> {
-        let state = self.render.try_borrow_mut().map_err(|_| RENDER_E_BUSY)?.take().ok_or(RENDER_E_BUSY)?;
-        Ok(RenderAccess { device: self, state: Some(state) })
-    }
-    /// Preserves backend text directly in the operation's returned error.
-    pub(crate) fn failure(&self, error: impl std::fmt::Display) -> RenderError {
-        RenderError::new(RENDER_E_BACKEND, error.to_string())
-    }
-    /// Reuses only immutable success; each failure has an independent owned report.
+    /// Keep failures per call. A successful frame allocates no diagnostic data.
     fn complete(&self, result: Result<(), RenderError>, operation: &str) -> ComArc<IRenderOutcomeAbi> {
         match result {
             Ok(()) => self.success.clone(),
             Err(error) => operation_result(Err(error.context(operation))),
         }
     }
-    /// Retires submitted snapshots before completing an operation. A primary
-    /// failure wins over a cleanup failure. Success and a recoverable window
-    /// rejection both depend on successful cleanup.
-    /// No native/registry borrow spans a foreign stream, source, or destructor.
-    fn execute<T>(&self, operation: impl FnOnce(&mut RenderState) -> Result<T, RenderError>) -> Result<T, RenderError> {
-        let mut access = self.access()?;
-        let result = operation(access.state());
-        let cleanup = access.retire();
+    /// A real failure wins over cleanup. Retry is legal only after successful cleanup.
+    fn cleanup<T>(&mut self, result: Result<T, RenderError>) -> Result<T, RenderError> {
+        self.collect();
+        self.resources.blocks.retain(|_, v| v.strong_count() != 0);
+        self.resources.textures.retain(|_, v| v.strong_count() != 0);
+        let cleanup = self.driver.retire().map_err(failure);
+        self.render.discard_dropped_frame();
         match result {
             Err(error) if error.status == RENDER_E_WINDOW_RETRY => cleanup.and(Err(error)),
             result => result.and_then(|value| cleanup.map(|()| value)),
         }
     }
-}
-impl RenderAccess<'_> {
-    /// Borrow the render state mutably within this local Rust transaction. The borrow never crosses COM.
-    pub(crate) fn state(&mut self) -> &mut RenderState {
-        self.state.as_mut().expect("live render transaction")
+
+    /// Validate the envelope before provider calls, then snapshot each block.
+    /// The final size read can revoke any group, even one seen in the first block.
+    fn submit(&mut self, target: SubmissionTarget<'_, B>, info: RenderInfo, stream: ComRef<'_, IRenderStreamAbi>) -> Result<Option<Rc<B::Image>>, RenderError> {
+        self.render.require_idle()?;
+        prepared::validate_info(info)?;
+        let window = matches!(target, SubmissionTarget::Framebuffer);
+        if window && self.synchronize()? != info.size {
+            return Err(RenderError::new(NC_E_INVALID_ARG, "submitted frame size differs from the window drawable size"));
+        }
+        let result = (|| {
+            let mut submission = Submission::new(&mut self.render.prepared);
+            submission.read(info, stream, &self.resources)?;
+            // Vulkan validates authoritative swapchain dimensions during prepare_window.
+            if window && !D::VALIDATES_WINDOW_SIZE && self.driver.window_size(&self.extent)? != info.size {
+                return Err(RenderError::new(NC_E_INVALID_ARG, "window drawable size changed during frame preparation"));
+            }
+            let batch = submission.validate(self.driver.core_ref(), target)?;
+            self.driver.execute(
+                info,
+                batch,
+                #[cfg(all(feature = "glow", any(test, feature = "test-support")))]
+                &mut self.last_pixels,
+            )
+        })();
+        self.cleanup(result)
     }
-    /// Restores native ownership on both cleanup outcomes; a completed retirement is idempotent.
-    fn retire(&mut self) -> Result<(), RenderError> {
-        let Some(mut state) = self.state.take() else {
-            return Ok(());
-        };
-        state.prepared.clear();
-        let result = state.gpu.maintain().map_err(|error| self.device.failure(error));
-        *self.device.render.borrow_mut() = Some(state);
-        result
+}
+/// Classify validation errors independently from driver failures.
+fn preparation_error(status: NcStatus) -> RenderError {
+    RenderError::from(status).context("frame preparation")
+}
+/// Copy a driver failure into the operation's owned outcome.
+fn failure(message: String) -> RenderError {
+    RenderError::new(RENDER_E_BACKEND, message)
+}
+
+/// Canonical address for retained COM identities.
+pub(crate) fn identity<I: ComInterface>(value: &ComArc<I>) -> usize {
+    value.as_raw().object as usize
+}
+
+impl<B: NativeResources, D: Driver<B>> IRenderDriverBound for Device<B, D> {
+    fn driver_identity(&self) -> ComResult<DriverIdentity, NcStatus> {
+        ComResult::Ok(self.identity.clone())
     }
 }
-impl Drop for RenderAccess<'_> {
-    /// Panic and status-only metadata paths still restore ownership and attempt
-    /// cleanup. Result-bearing native operations call retire explicitly so their
-    /// cleanup failure is returned. Destructors cannot deliver a new error.
-    fn drop(&mut self) {
-        let _ = self.retire();
+impl<B: NativeResources, D: Driver<B>> IRenderDevice for Device<B, D> {
+    fn extent(&self) -> ComResult<ComArc<IRenderExtentAbi>, NcStatus> {
+        ComResult::Ok(self.extent.clone())
+    }
+    fn synchronize_size(&mut self) -> ComResult<Size, NcStatus> {
+        self.synchronize().map_err(|e| e.status).into()
+    }
+    fn render_window_result(&mut self, info: RenderInfo, stream: ComRef<'_, IRenderStreamAbi>) -> ComResult<ComArc<IRenderOutcomeAbi>, NcStatus> {
+        let result = self.submit(SubmissionTarget::Framebuffer, info, stream).map(|_| ());
+        ComResult::Ok(self.complete(result, "render window"))
+    }
+    fn create_texture_result(&mut self, size: Size, pixels: InitialGpuData<'_>) -> ComResult<ComBox<ITextureCreationResultAbi>, NcStatus> {
+        self.render.discard_dropped_frame();
+        let result = (|| -> Result<_, RenderError> {
+            let bytes = read_initial(pixels, rgba_bytes(size)?)?;
+            self.driver.upload_image(size, bytes.as_deref()).map_err(failure)
+        })();
+        let result = self
+            .cleanup(result)
+            .and_then(|image| Ok(self.resources.register_texture(self.identity.clone(), image)?));
+        ComResult::Ok(texture_creation_result(result.map_err(|e| e.context("create native texture"))))
     }
 }
-impl Device {
-    /// Resolve the selected surface before constructing its independently controlled resource group.
-    /// The live surface borrow identifies the registration without acquiring an owner.
-    /// Only locally registered surfaces are accepted; the logical device then validates permissions/limits.
+impl<B: NativeResources, D: Driver<B>> IRenderHost for Device<B, D> {
+    fn maintain_result(&mut self) -> ComResult<ComArc<IRenderOutcomeAbi>, NcStatus> {
+        let result = self.cleanup(Ok(()));
+        ComResult::Ok(self.complete(result, "maintain renderer"))
+    }
+    fn create_surface(&mut self, desc: RenderSurfaceDesc) -> ComResult<ComArc<IRenderSurfaceAbi>, NcStatus> {
+        self.collect();
+        self.resources
+            .create_surface(self.identity.clone(), self.driver.core_ref().clone(), desc)
+            .into()
+    }
+    fn surface_size(&mut self, surface: ComRef<'_, IRenderSurfaceAbi>) -> ComResult<Size, NcStatus> {
+        self.render.discard_dropped_frame();
+        match self.resources.surfaces.get(surface) {
+            Ok(record) => match record.image_size {
+                Some(size) => ComResult::Ok(size),
+                None => self.extent.size(),
+            },
+            Err(error) => ComResult::Err(error),
+        }
+    }
+    fn resize(&mut self, surface: ComRef<'_, IRenderSurfaceAbi>, size: Size) -> ComResult<(), NcStatus> {
+        ComResult::from_fn(|| {
+            self.render.require_idle()?;
+            let record = self.resources.surfaces.get_mut(surface)?;
+            let extent = record.image_size.as_mut().ok_or(NC_E_INVALID_ARG)?;
+            surface::validate_size(size)?;
+            *extent = size;
+            Ok(())
+        })
+    }
+    fn completed_image(&mut self, surface: ComRef<'_, IRenderSurfaceAbi>) -> ComResult<ComArc<ITextureAbi>, NcStatus> {
+        self.render.discard_dropped_frame();
+        ComResult::from_fn(|| self.resources.surfaces.get(surface)?.completed.clone().ok_or(NC_E_NOT_FOUND))
+    }
+    fn render_image_result(
+        &mut self,
+        surface: ComRef<'_, IRenderSurfaceAbi>,
+        info: RenderInfo,
+        stream: ComRef<'_, IRenderStreamAbi>,
+    ) -> ComResult<ComArc<IRenderOutcomeAbi>, NcStatus> {
+        let result = (|| -> Result<(), RenderError> {
+            self.render.require_idle()?;
+            let record = self.resources.surfaces.get(surface)?;
+            if record.image_size != Some(info.size) || info.clear.to_le_bytes()[3] != 255 {
+                return Err(NC_E_INVALID_ARG.into());
+            }
+            let target = record.target.clone();
+            let image = self.submit(SubmissionTarget::Exact(&target), info, stream)?.ok_or(RENDER_E_BACKEND)?;
+            let image = self.resources.register_texture(self.identity.clone(), image)?;
+            self.resources.surfaces.get_mut(surface)?.completed = Some(image);
+            Ok(())
+        })();
+        ComResult::Ok(self.complete(result, "render image"))
+    }
     fn create_group(
-        &self,
+        &mut self,
         limits: RenderGroupLimits,
         surface: ComRef<'_, IRenderSurfaceAbi>,
         permissions: RenderGroupPermissions,
-    ) -> Result<neocogi_com_sdk::ComBox<IRenderResourceGroupAbi>, NcStatus> {
-        let _access = self.access()?;
-        let record = self.surface(surface)?;
-        self.logical.create_group(limits, record.target.clone(), permissions)
+    ) -> ComResult<ComBox<IRenderResourceGroupAbi>, NcStatus> {
+        ComResult::from_fn(|| {
+            self.collect();
+            let target = self.resources.surfaces.get(surface)?.target.clone();
+            if !Rc::ptr_eq(self.driver.core_ref(), &target.core) {
+                return Err(RENDER_E_OWNER);
+            }
+            self.resources.create_group(self.identity.clone(), target, limits, permissions)
+        })
     }
-}
-impl IRenderResourceGroupFactory for Endpoint {
-    /// Application setup selects the actual target and delegates only the resulting restricted factory.
-    fn create_group(
-        &self,
-        limits: RenderGroupLimits,
-        surface: ComRef<'_, IRenderSurfaceAbi>,
-        permissions: RenderGroupPermissions,
-    ) -> ComResult<neocogi_com_sdk::ComBox<IRenderResourceGroupAbi>, NcStatus> {
-        self.device.create_group(limits, surface, permissions).into()
-    }
-}
-impl IRenderResourceGroupFactory for GraphicsHost {
-    /// Grants the same group assembly as the window without exposing window presentation or OS interfaces.
-    fn create_group(
-        &self,
-        limits: RenderGroupLimits,
-        surface: ComRef<'_, IRenderSurfaceAbi>,
-        permissions: RenderGroupPermissions,
-    ) -> ComResult<neocogi_com_sdk::ComBox<IRenderResourceGroupAbi>, NcStatus> {
-        self.device.create_group(limits, surface, permissions).into()
-    }
-}
-#[com_object(persist = false, interfaces(IRenderHost, IRenderResourceGroupFactory, IRenderSurfaceFactory))]
-/// Trusted graphics assembly retains no window COM object, input registration or UI runtime.
-/// Its surface/group factory projections select targets and permissions; they cannot recover the window
-/// renderer. An independently created image surface exposes only that image's renderer.
-struct GraphicsHost {
-    /// Native resources survive public window release without retaining UI/event authority.
-    device: Rc<Device>,
-}
-impl GraphicsHost {
-    /// Publish a separate allocation so QI cannot turn retained assembly access into a window.
-    fn for_device(device: Rc<Device>) -> Result<ComArc<IRenderHostAbi>, NcStatus> {
-        ComArc::try_new(Self { device })
-    }
-}
-impl IRenderHost for GraphicsHost {
-    /// Reclamation is reachable before GFX lowers and allocates the next frame's resources.
-    fn maintain_result(&self) -> ComResult<ComArc<IRenderOutcomeAbi>, NcStatus> {
-        ComResult::Ok(self.device.complete(self.device.execute(|_| Ok(())), "maintain renderer"))
-    }
-    /// Resolves image provenance while detached; the result exclusively owns the imported texture.
     fn import_texture_result(
-        &self,
+        &mut self,
         resources: ComRef<'_, IRenderResourcesAbi>,
         image: ComRef<'_, ITextureAbi>,
-    ) -> ComResult<neocogi_com_sdk::ComBox<ITextureImportResultAbi>, NcStatus> {
-        let result = self.device.execute(|_| {
-            // Resolve the live allocation before capturing its independent native image.
-            let record = self.device.texture(image)?;
-            self.device.logical.import_texture_with_error(resources, record.image.clone())
-        });
-        ComResult::Ok(texture_import_result(result.map_err(|error| error.context("import texture"))))
+    ) -> ComResult<ComBox<ITextureImportResultAbi>, NcStatus> {
+        let result = (|| -> Result<_, RenderError> {
+            self.render.discard_dropped_frame();
+            let group = self.resources.resource_group(resources)?;
+            if !group.permissions.import_images {
+                return Err(RENDER_E_PERMISSION.into());
+            }
+            let image = self.resources.texture(image)?;
+            if !Rc::ptr_eq(self.driver.core_ref(), B::image_core(&image)) {
+                return Err(RENDER_E_OWNER.into());
+            }
+            self.check_group_and_storage(&group)?;
+            self.collect();
+            group.ensure_open()?;
+            Ok(self.resources.import_texture(self.identity.clone(), group, image)?)
+        })();
+        ComResult::Ok(texture_import_result(result.map_err(|e| e.context("import texture"))))
     }
-    /// Prepares the owned version without acquiring a target and returns its exact native failure.
     fn prepare_texture_result(
-        &self,
+        &mut self,
         resources: ComRef<'_, IRenderResourcesAbi>,
         texture: ComRef<'_, IGpuBufferAbi>,
     ) -> ComResult<ComArc<IRenderOutcomeAbi>, NcStatus> {
-        let result = self.device.execute(|state| {
-            let version = self.device.logical.imported_texture_snapshot(resources, texture)?;
-            state.gpu.prepare_texture(version).map_err(|error| self.device.failure(error))
-        });
-        ComResult::Ok(self.device.complete(result, "prepare texture"))
-    }
-
-    /// Separate broker identity prevents indirect QueryInterface access to the window.
-    fn recording_broker(&self) -> ComResult<ComArc<IRenderViewBrokerAbi>, NcStatus> {
-        ComResult::Ok(self.device.logical.broker())
-    }
-}
-
-impl IRenderer for Endpoint {
-    /// Prepares the complete frame without borrowing native state, then executes and explicitly finishes it.
-    fn render_result(&self, info: RenderInfo, stream: ComRef<'_, IRenderStreamAbi>) -> ComResult<ComArc<IRenderOutcomeAbi>, NcStatus> {
-        let result = (|| -> Result<(), RenderError> {
-            if info.size != self.device.synchronized_drawable_size()? {
-                return Err(RenderError::new(NC_E_INVALID_ARG, "submitted frame size differs from the window drawable size"));
+        let result = (|| -> Result<_, RenderError> {
+            self.render.discard_dropped_frame();
+            let group = self.resources.resource_group(resources)?;
+            if !group.permissions.import_images {
+                return Err(RENDER_E_PERMISSION.into());
             }
-            self.device.execute(|state| {
-                let _operation = self.device.logical.operation()?;
-                state.prepared.read(info, stream, self.device.as_ref(), SubmissionTarget::Framebuffer)?;
-                // A final callback may also have resized the physical drawable.
-                #[cfg(not(feature = "vulkan"))]
-                if info.size != self.device.drawable_size()? {
-                    return Err(RenderError::new(NC_E_INVALID_ARG, "window drawable size changed during frame preparation"));
-                }
-                state.gpu.render(info, &state.prepared)
-            })
+            let buffer = self.resources.buffers.get(texture)?;
+            same_domain(&group, &buffer.domain)?;
+            let version = buffer.texture()?.clone();
+            self.check_group_and_storage(&group)?;
+            let result = self.driver.prepare_image(version).map_err(failure);
+            self.cleanup(result)?;
+            group.ensure_open()?;
+            Ok(())
         })();
-        ComResult::Ok(self.device.complete(result, "render window"))
+        ComResult::Ok(self.complete(result, "prepare texture"))
+    }
+    fn begin_frame(&mut self) -> ComResult<ComBox<IRenderRecordingFrameAbi>, NcStatus> {
+        ComResult::from_fn(|| {
+            self.render.require_idle()?;
+            let (handle, frame) = self.resources.create_frame_handle()?;
+            self.render.begin_frame(frame)?;
+            Ok(handle)
+        })
     }
 }
 
-impl IRenderDriverBound for Endpoint {
-    fn driver_identity(&self) -> ComResult<ComArc<IRenderDriverIdentityAbi>, NcStatus> {
-        ComResult::Ok(self.device.logical.driver_identity())
+#[cfg(any(test, feature = "test-support"))]
+impl NativeDevice {
+    /// Weak observations cannot submit, select a context, or delay teardown.
+    pub(crate) fn observe(&self) -> (Weak<()>, Weak<<execute::Backend as NativeResources>::Core>) {
+        (Rc::downgrade(&self.alive), Rc::downgrade(self.driver.core_ref()))
     }
-}
-
-impl IRenderDriverBound for GraphicsHost {
-    fn driver_identity(&self) -> ComResult<ComArc<IRenderDriverIdentityAbi>, NcStatus> {
-        ComResult::Ok(self.device.logical.driver_identity())
+    /// Inspect quota after releasing objects whose public handles were dropped.
+    pub(crate) fn live_bytes(&mut self, handle: ComRef<'_, IRenderResourcesAbi>) -> Result<u64, NcStatus> {
+        self.collect();
+        Ok(self.resources.resource_group(handle)?.account.live_bytes())
     }
-}
-
-/// ABI v4 keeps one allocation address across interface projections.
-pub(crate) fn identity<I: ComInterface>(interface: &ComArc<I>) -> usize {
-    interface.as_raw().object as usize
+    /// Check the final resource slot after a WebGL publication failure.
+    #[cfg(target_arch = "wasm32")]
+    pub(crate) fn can_allocate(&self, handle: ComRef<'_, IRenderResourcesAbi>) -> bool {
+        self.resources.resource_group(handle).and_then(|g| g.account.resource()).is_ok()
+    }
+    /// Inspect a sealed block for a test-only native measurement.
+    pub(crate) fn snapshot(&self, block: ComRef<'_, IRenderViewBlockAbi>) -> Result<Rc<Block<execute::Backend>>, NcStatus> {
+        self.resources.block_snapshot(block)
+    }
+    /// Inspect an already revoked group without reopening it. Only the native
+    /// regression test may compare bytes and charges across a failed operation.
+    #[cfg(all(test, feature = "glow", target_os = "linux"))]
+    pub(crate) fn audit_buffer(&self, buffer: ComRef<'_, IGpuBufferAbi>) -> (u64, Vec<u8>) {
+        let storage = self.resources.buffers.get(buffer).unwrap();
+        let account = &storage.domain.account;
+        (account.live_bytes(), storage.committed_bytes())
+    }
+    /// Inspect the completed physical image for a native pixel comparison.
+    #[cfg(all(test, feature = "glow"))]
+    pub(crate) fn image(&self, handle: ComRef<'_, ITextureAbi>) -> Result<Rc<<execute::Backend as NativeResources>::Image>, NcStatus> {
+        self.resources.texture(handle)
+    }
+    /// Check whether this image registration is still live.
+    pub(crate) fn contains_image(&self, key: usize) -> bool {
+        self.resources.textures.get(&key).is_some_and(|v| v.strong_count() > 0)
+    }
+    /// A surface owner may drop while its target and previous image remain valid.
+    pub(crate) fn contains_surface(&self, key: usize) -> bool {
+        self.resources.surfaces.contains(key)
+    }
+    /// Inspect CPU ownership after submission returns.
+    #[cfg(test)]
+    pub(crate) fn prepared_is_empty(&self) -> bool {
+        self.render.prepared.is_empty()
+    }
+    /// Simulate a permanent surface failure through the real Vulkan observer.
+    #[cfg(all(test, feature = "vulkan"))]
+    pub(crate) fn inject_surface_loss(&self) {
+        self.driver.surface_observer().inject_surface_loss();
+    }
+    /// The physical owner is accessible only through an exclusive, authenticated test borrow.
+    #[cfg(any(feature = "glow", feature = "webgl"))]
+    pub(crate) fn physical(&self) -> &Rc<<execute::Backend as NativeResources>::Core> {
+        self.driver.core_ref()
+    }
+    /// Read a copy of the captured framebuffer before swap.
+    #[cfg(feature = "glow")]
+    pub(crate) fn pixels(&self) -> Vec<u8> {
+        self.last_pixels.clone()
+    }
 }

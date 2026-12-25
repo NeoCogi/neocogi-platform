@@ -33,9 +33,9 @@ pub fn requirements(root: &PlatformObject) -> Result<DrawableRequest, NcStatus> 
     factory(root)?.requirements().into_result()
 }
 
-/// Obtain a one-shot renderer endpoint result without registering input.
+/// Obtain a one-shot renderer device result without registering input.
 /// Failed COM calls have no report. Inspect a completed report before
-/// taking its endpoint. An untaken result releases its attachment on drop.
+/// taking its device. An untaken result releases its attachment on drop.
 ///
 /// # Safety
 /// Only pass a trusted, owner-thread source. A successful acquisition must
@@ -48,7 +48,7 @@ pub fn requirements(root: &PlatformObject) -> Result<DrawableRequest, NcStatus> 
 /// release must leave the selected context current. Never destroy, migrate
 /// or independently use these objects while attached. After terminal loss
 /// use a fresh generation. Keep input and render authority out of the drawable.
-pub unsafe fn attach_graphics(root: &PlatformObject, source: ComRef<'_, IDrawableSourceAbi>) -> Result<ComBox<IRenderEndpointResultAbi>, NcStatus> {
+pub unsafe fn attach_graphics(root: &PlatformObject, source: ComRef<'_, IDrawableSourceAbi>) -> Result<ComBox<IRenderDeviceResultAbi>, NcStatus> {
     factory(root)?.attach_graphics_result(source).into_result()
 }
 
@@ -83,14 +83,14 @@ impl IWindowAttachmentFactory for Factory {
     fn requirements(&self) -> ComResult<DrawableRequest, NcStatus> {
         ComResult::Ok(binding::profile().drawable)
     }
-    fn attach_graphics_result(&self, source: ComRef<'_, IDrawableSourceAbi>) -> ComResult<ComBox<IRenderEndpointResultAbi>, NcStatus> {
+    fn attach_graphics_result(&self, source: ComRef<'_, IDrawableSourceAbi>) -> ComResult<ComBox<IRenderDeviceResultAbi>, NcStatus> {
         ComResult::from_fn(|| {
             // SAFETY: only the unsafe linked entry point has this factory.
-            let endpoint = match unsafe { self.services.acquire(source) } {
-                Ok(opened) => Ok(opened.attached.endpoint),
+            let device = match unsafe { self.services.acquire(source) } {
+                Ok(opened) => Ok(opened.device),
                 Err(error) => Err(error.report()?),
             };
-            render_endpoint_result(endpoint)
+            render_device_result(device)
         })
     }
     fn attach_window_result(&self, host: SharedBorrow<'_, IHostWindowAbi>) -> ComResult<ComBox<IWindowCreationResultAbi>, NcStatus> {
@@ -98,7 +98,7 @@ impl IWindowAttachmentFactory for Factory {
             let owner = host.try_retain()?;
             // SAFETY: the calling entry point vouches for this retained host.
             let result = match unsafe { assemble(&self.services, owner) } {
-                Ok(window) => Ok(ComArc::try_new(window)?),
+                Ok((window, device)) => Ok(WindowParts { window: ComArc::try_new(window)?, device }),
                 Err(error) => Err(error.report()?),
             };
             try_window_creation_result(result)
@@ -111,37 +111,35 @@ impl IWindowAttachmentFactory for Factory {
 ///
 /// # Safety
 /// The host is dedicated, trusted and meets [`attach_window`]'s contract.
-pub(super) unsafe fn assemble(services: &binding::Services, host: ComArc<IHostWindowAbi>) -> Result<WindowObject, OpenError> {
+pub(super) unsafe fn assemble(services: &binding::Services, host: ComArc<IHostWindowAbi>) -> Result<(WindowObject, ComBox<IRenderDeviceAbi>), OpenError> {
     let source = host.drawable_source().into_result()?;
     // SAFETY: the host owns the generation and implements exclusive acquisition.
     let opened = unsafe { services.acquire(source.as_com_ref()) }?;
     drop(source);
-    let extent = ComArc::try_new(Extent {
-        endpoint: opened.attached.endpoint.clone(),
-    })?;
+    let extent = ComArc::try_new(Extent { observer: opened.extent })?;
     let registration = host.register_input().into_result()?;
-    Ok(WindowObject {
-        _registration: registration,
-        extent,
-        attached: opened.attached,
-        #[cfg(any(test, feature = "test-support"))]
-        device: opened.device,
-        owner: host,
-        #[cfg(test)]
-        observed: None,
-        polling: Cell::new(false),
-    })
+    Ok((
+        WindowObject {
+            _registration: registration,
+            extent,
+            owner: host,
+            #[cfg(test)]
+            observed: None,
+            polling: Cell::new(false),
+        },
+        opened.device,
+    ))
 }
 
 /// A host's event callbacks borrow only this distinct read-only identity.
 #[com_object(persist = false, interfaces(IWindowExtent))]
 struct Extent {
     /// May observe physical dimensions during a rendering callback.
-    endpoint: ComArc<IRenderEndpointAbi>,
+    observer: ComArc<IRenderExtentAbi>,
 }
 impl IWindowExtent for Extent {
     fn size(&self) -> ComResult<Size, NcStatus> {
-        self.endpoint.drawable_size()
+        self.observer.size()
     }
 }
 
@@ -173,14 +171,11 @@ fn clipboard_only(clipboard: &ComArc<ITextClipboardAbi>) -> Result<(), NcStatus>
         IShaderWriterV1Abi,
         PlatformAbi,
         IPlatformWindowAbi,
-        IRenderEndpointAbi,
+        IRenderDeviceAbi,
         IRenderHostAbi,
-        IRendererAbi,
-        IRenderViewBrokerAbi,
+        IRenderEncoderAbi,
+        IRenderExtentAbi,
         IRenderResourcesAbi,
-        IRenderResourceGroupFactoryAbi,
-        ITextureFactoryAbi,
-        IRenderSurfaceFactoryAbi,
         ShaderCompilerFactoryAbi,
         ShaderCompilerAbi,
         IWindowExtentAbi
@@ -189,10 +184,6 @@ fn clipboard_only(clipboard: &ComArc<ITextClipboardAbi>) -> Result<(), NcStatus>
 }
 
 impl IPlatformWindow for WindowObject {
-    /// No input or host authority is reachable through this projection.
-    fn graphics_host(&self) -> ComResult<ComArc<IRenderHostAbi>, NcStatus> {
-        ComResult::Ok(self.attached.host.clone())
-    }
     /// Validate each returned object before exposing it to an application.
     fn clipboard(&self) -> ComResult<ComArc<ITextClipboardAbi>, NcStatus> {
         ComResult::from_fn(|| {
@@ -204,9 +195,9 @@ impl IPlatformWindow for WindowObject {
             Ok(clipboard)
         })
     }
-    /// Poll and IME use the same endpoint as the public size query.
+    /// Poll and IME use the same observer as the public size query.
     fn size(&self) -> ComResult<Size, NcStatus> {
-        self.attached.endpoint.drawable_size()
+        self.extent.size()
     }
     /// Release the reentrancy guard on success, rejection or transport failure.
     fn poll(&self, destination: ComRef<'_, IInputSinkAbi>) -> ComResult<PollStatus, NcStatus> {

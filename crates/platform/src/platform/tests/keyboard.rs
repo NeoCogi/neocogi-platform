@@ -23,7 +23,7 @@ fn drain(window: &ComArc<IPlatformWindowAbi>, sink: &ComArc<IInputSinkAbi>) {
 #[ignore = "requires SDL graphics; run with SDL_VIDEODRIVER=offscreen"]
 fn keypad_shortcuts_preserve_actions_modifiers_and_text_through_com() {
     let _session = native_session();
-    let native = PlatformObject::new().window("keypad shortcut contract", Size { width: 8, height: 8 }).unwrap();
+    let (native, _native_device) = PlatformObject::new().window("keypad shortcut contract", Size { width: 8, height: 8 }).unwrap();
     let id = native.sdl().window.id();
     let events = sdl2::init().unwrap().event().unwrap();
     let window: ComArc<IPlatformWindowAbi> = ComArc::new(native);
@@ -98,8 +98,8 @@ fn dormant_route_bounds_input_and_preserves_close_through_com() {
     use super::super::input_backlog::MAX_ENTRIES;
     let _session = native_session();
     let platform = PlatformObject::new();
-    let a = platform.window("dormant input", Size { width: 8, height: 8 }).unwrap();
-    let b = platform.window("input pump", Size { width: 8, height: 8 }).unwrap();
+    let (a, _a_device) = platform.window("dormant input", Size { width: 8, height: 8 }).unwrap();
+    let (b, _b_device) = platform.window("input pump", Size { width: 8, height: 8 }).unwrap();
     let a_id = a.sdl().window.id();
     let b_id = b.sdl().window.id();
     let a = ComArc::<IPlatformWindowAbi>::new(a);

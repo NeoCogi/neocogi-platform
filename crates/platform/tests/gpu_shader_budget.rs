@@ -54,16 +54,15 @@ const EXPANDING: &str = r#"(module
 /// The factory must stop output expansion before allocating the artifact it cannot admit.
 #[test]
 fn generated_output_obeys_remaining_domain_quota_before_large_allocation() {
-    let device = neocogi_platform::gpu::testing::device_with_target(
+    let mut device = neocogi_platform::gpu::testing::device_with_target(
         neocogi_com_sdk::ComArc::new(
             neocogi_platform::render::compiler::CompilerObject::new(neocogi_platform::render::shader::ShaderTarget::GlslEs300).unwrap(),
         ),
         neocogi_platform::render::shader::ShaderTarget::GlslEs300,
     );
     let domain = device
-        .create_group(
+        .group(
             RenderGroupLimits { live_bytes: 8192, ..Default::default() },
-            device.surface_target(neocogi_platform::render::abi::RenderSurfaceKind::Framebuffer).unwrap(),
             neocogi_platform::render::abi::RenderGroupPermissions::default(),
         )
         .unwrap();
@@ -71,8 +70,13 @@ fn generated_output_obeys_remaining_domain_quota_before_large_allocation() {
     let source = Bytes::source(EXPANDING.as_bytes().to_vec());
     LARGEST.with(|largest| largest.set(0));
     OBSERVING.with(|observing| observing.set(true));
-    let result = factory
-        .create_shader(GpuShaderStage::Fragment, source.as_com_ref(), NcCopyFromBufferOffset::new(0, b"fs"))
+    let result = device
+        .create_shader(
+            factory.as_com_ref(),
+            GpuShaderStage::Fragment,
+            source.as_com_ref(),
+            NcCopyFromBufferOffset::new(0, b"fs"),
+        )
         .map_err(|error| error.status);
     OBSERVING.with(|observing| observing.set(false));
     let largest = LARGEST.with(Cell::get);

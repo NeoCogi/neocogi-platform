@@ -1,8 +1,6 @@
 //! Exact logical uniform spans shared by native GL and strict browser WebGL acceptance.
 use crate::gpu::{
-    GpuDevice,
     abi::*,
-    native::NativeResources,
     source::{Bytes, PipelineDesc},
 };
 use neocogi_com_sdk::{ComBox, ComArc, NcCopyFromBufferOffset, NcOutputBuffer};
@@ -17,7 +15,7 @@ pub struct Fixture {
 
 /// Compile and record a scalar-member block ending exactly at public capacity.
 /// The final member supplies red=1; a prefix before an offset binding contains sentinel bytes.
-pub fn fixture<B: NativeResources>(gpu: &GpuDevice<B>, resources: &ComArc<IRenderResourcesAbi>, members: u32, offset: u64, usage: GpuBufferUsage) -> Fixture {
+pub fn fixture(gpu: &mut IRenderDeviceWrapper, resources: &ComArc<IRenderResourcesAbi>, members: u32, offset: u64, usage: GpuBufferUsage) -> Fixture {
     assert!((1..=8).contains(&members));
     let fields = (0..members).map(|index| format!("(v{index} f32)")).collect::<String>();
     let source = Bytes::source(
@@ -33,11 +31,21 @@ pub fn fixture<B: NativeResources>(gpu: &GpuDevice<B>, resources: &ComArc<IRende
         )
         .into_bytes(),
     );
-    let vertex = resources
-        .create_shader(GpuShaderStage::Vertex, source.as_com_ref(), NcCopyFromBufferOffset::new(0, b"vs"))
+    let vertex = gpu
+        .create_shader(
+            resources.as_com_ref(),
+            GpuShaderStage::Vertex,
+            source.as_com_ref(),
+            NcCopyFromBufferOffset::new(0, b"vs"),
+        )
         .unwrap();
-    let fragment = resources
-        .create_shader(GpuShaderStage::Fragment, source.as_com_ref(), NcCopyFromBufferOffset::new(0, b"fs"))
+    let fragment = gpu
+        .create_shader(
+            resources.as_com_ref(),
+            GpuShaderStage::Fragment,
+            source.as_com_ref(),
+            NcCopyFromBufferOffset::new(0, b"fs"),
+        )
         .unwrap();
     let span = members * 4;
     let descriptor = PipelineDesc {
@@ -50,8 +58,8 @@ pub fn fixture<B: NativeResources>(gpu: &GpuDevice<B>, resources: &ComArc<IRende
     }
     .source()
     .unwrap();
-    let pipeline = resources
-        .create_pipeline(descriptor.as_com_ref(), vertex.as_com_ref(), fragment.as_com_ref())
+    let pipeline = gpu
+        .create_pipeline(resources.as_com_ref(), descriptor.as_com_ref(), vertex.as_com_ref(), fragment.as_com_ref())
         .into_result()
         .unwrap();
     let capacity = offset + u64::from(span);
@@ -60,66 +68,72 @@ pub fn fixture<B: NativeResources>(gpu: &GpuDevice<B>, resources: &ComArc<IRende
     bytes[offset as usize..].fill(0);
     bytes[capacity as usize - 4..].copy_from_slice(&1f32.to_le_bytes());
     let buffer = match usage {
-        GpuBufferUsage::Static => resources
-            .create_static_buffer(desc, Bytes::source(bytes.clone()).as_com_ref())
+        GpuBufferUsage::Static => gpu
+            .create_static_buffer(resources.as_com_ref(), desc, Bytes::source(bytes.clone()).as_com_ref())
             .into_result()
             .unwrap(),
         GpuBufferUsage::Dynamic => {
-            let mut buffer = resources.create_dynamic_buffer(desc).into_result().unwrap();
-            buffer.upload(NcCopyFromBufferOffset::new(0, &bytes)).into_result().unwrap();
+            let mut buffer = gpu.create_dynamic_buffer(resources.as_com_ref(), desc).into_result().unwrap();
+            gpu.upload(buffer.as_com_mut(), NcCopyFromBufferOffset::new(0, &bytes)).into_result().unwrap();
             buffer
         }
         GpuBufferUsage::Streamed => {
-            let mut buffer = resources.create_streamed_buffer(desc).into_result().unwrap();
-            buffer.upload(NcCopyFromBufferOffset::new(0, &bytes)).into_result().unwrap();
+            let mut buffer = gpu.create_streamed_buffer(resources.as_com_ref(), desc).into_result().unwrap();
+            gpu.upload(buffer.as_com_mut(), NcCopyFromBufferOffset::new(0, &bytes)).into_result().unwrap();
             buffer
         }
         _ => panic!("fixture usage must be known"),
     };
     let mut read = NcOutputBuffer::new();
-    buffer.read(read.output(0, capacity as usize)).into_result().unwrap();
+    gpu.read(buffer.as_com_ref(), read.output(0, capacity as usize)).into_result().unwrap();
     assert_eq!(read.as_slice(), bytes, "native padding must not enter public contents");
     let root = Rect { x: 0, y: 0, width: 8, height: 8 };
-    let mut frame = gpu.broker().begin_frame().into_result().unwrap();
-    let mut session = frame
-        .begin_view(RenderViewRoot { local: root, target: root }, resources.as_com_ref())
+    let mut frame = gpu.begin_frame().into_result().unwrap();
+    let mut view = gpu
+        .begin_view(frame.as_com_mut(), RenderViewRoot { local: root, target: root }, resources.as_com_ref())
         .into_result()
         .unwrap();
-    let mut view = session.view().into_result().unwrap();
-    view.bind_pipeline(pipeline.as_com_ref()).into_result().unwrap();
+    gpu.bind_pipeline(view.as_com_mut(), pipeline.as_com_ref()).into_result().unwrap();
     // Enlarging the public range to native padding remains invalid.
     if !span.is_multiple_of(16) {
         assert!(
-            view.bind_uniform_buffer(GpuShaderStage::Fragment, 0, buffer.as_com_ref(), offset, u64::from(span.next_multiple_of(16)))
-                .into_result()
-                .is_err()
+            gpu.bind_uniform_buffer(
+                view.as_com_mut(),
+                GpuShaderStage::Fragment,
+                0,
+                buffer.as_com_ref(),
+                offset,
+                u64::from(span.next_multiple_of(16))
+            )
+            .into_result()
+            .is_err()
         );
         // A rejected view is terminal, so use a fresh session for the accepted exact range.
         drop(view);
-        session.expire().into_result().unwrap();
-        session = frame
-            .begin_view(RenderViewRoot { local: root, target: root }, resources.as_com_ref())
+        gpu.abort_frame(frame.as_com_mut()).into_result().unwrap();
+        frame = gpu.begin_frame().into_result().unwrap();
+        view = gpu
+            .begin_view(frame.as_com_mut(), RenderViewRoot { local: root, target: root }, resources.as_com_ref())
             .into_result()
             .unwrap();
-        view = session.view().into_result().unwrap();
-        view.bind_pipeline(pipeline.as_com_ref()).into_result().unwrap();
+        gpu.bind_pipeline(view.as_com_mut(), pipeline.as_com_ref()).into_result().unwrap();
     }
-    view.bind_uniform_buffer(GpuShaderStage::Fragment, 0, buffer.as_com_ref(), offset, u64::from(span))
+    gpu.bind_uniform_buffer(view.as_com_mut(), GpuShaderStage::Fragment, 0, buffer.as_com_ref(), offset, u64::from(span))
         .into_result()
         .unwrap();
-    view.draw(3, 1, 0).into_result().unwrap();
-    view.finish().into_result().unwrap();
-    let block = session.take_block().into_result().unwrap();
-    frame.finish().into_result().unwrap();
+    gpu.draw(view.as_com_mut(), 3, 1, 0).into_result().unwrap();
+    gpu.end_view(view.as_com_mut()).into_result().unwrap();
+    let block = gpu.take_block(frame.as_com_mut()).into_result().unwrap();
+    gpu.end_frame(frame.as_com_mut()).into_result().unwrap();
     Fixture { block, buffer }
 }
 
 /// Link two independently compiled modules with the first uniform in slot zero in
 /// each. A fresh command must respond to each binding without aliasing the other.
-pub fn verify_separate_stages<B: NativeResources>(
-    gpu: &GpuDevice<B>,
+pub fn verify_separate_stages<B: crate::gpu::native::NativeResources>(
+    gpu: &mut super::TestDevice<B>,
     resources: &ComArc<IRenderResourcesAbi>,
-    mut pixel: impl FnMut(ComBox<IRenderViewBlockAbi>) -> [u8; 4],
+    mut pixel: impl FnMut(&mut super::TestDevice<B>, ComBox<IRenderViewBlockAbi>) -> [u8; 4],
 ) {
     let vertex = Bytes::source(
         br#"(module
@@ -135,11 +149,21 @@ pub fn verify_separate_stages<B: NativeResources>(
       (fragment fs () (returns vec4 (location 0)) (return (. tint color))))"#
             .to_vec(),
     );
-    let vs = resources
-        .create_shader(GpuShaderStage::Vertex, vertex.as_com_ref(), NcCopyFromBufferOffset::new(0, b"vs"))
+    let vs = gpu
+        .create_shader(
+            resources.as_com_ref(),
+            GpuShaderStage::Vertex,
+            vertex.as_com_ref(),
+            NcCopyFromBufferOffset::new(0, b"vs"),
+        )
         .unwrap();
-    let fs = resources
-        .create_shader(GpuShaderStage::Fragment, fragment.as_com_ref(), NcCopyFromBufferOffset::new(0, b"fs"))
+    let fs = gpu
+        .create_shader(
+            resources.as_com_ref(),
+            GpuShaderStage::Fragment,
+            fragment.as_com_ref(),
+            NcCopyFromBufferOffset::new(0, b"fs"),
+        )
         .unwrap();
     let stages = [GpuShaderStage::Vertex, GpuShaderStage::Fragment];
     let descriptor = PipelineDesc {
@@ -154,8 +178,8 @@ pub fn verify_separate_stages<B: NativeResources>(
     }
     .source()
     .unwrap();
-    let pipeline = resources
-        .create_pipeline(descriptor.as_com_ref(), vs.as_com_ref(), fs.as_com_ref())
+    let pipeline = gpu
+        .create_pipeline(resources.as_com_ref(), descriptor.as_com_ref(), vs.as_com_ref(), fs.as_com_ref())
         .into_result()
         .unwrap();
     let root = Rect { x: 0, y: 0, width: 8, height: 8 };
@@ -164,30 +188,28 @@ pub fn verify_separate_stages<B: NativeResources>(
         (4., [1., 0., 0., 1.], [0, 0, 0, 255]),
         (0., [0., 1., 0., 1.], [0, 255, 0, 255]),
     ] {
-        let mut frame = gpu.broker().begin_frame().into_result().unwrap();
-        let mut session = frame
-            .begin_view(RenderViewRoot { local: root, target: root }, resources.as_com_ref())
+        let mut frame = gpu.begin_frame().into_result().unwrap();
+        let mut view = gpu
+            .begin_view(frame.as_com_mut(), RenderViewRoot { local: root, target: root }, resources.as_com_ref())
             .into_result()
             .unwrap();
-        let mut view = session.view().into_result().unwrap();
-        view.bind_pipeline(pipeline.as_com_ref()).into_result().unwrap();
+        gpu.bind_pipeline(view.as_com_mut(), pipeline.as_com_ref()).into_result().unwrap();
         let bytes = |v: [f32; 4]| v.into_iter().flat_map(f32::to_le_bytes).collect::<Vec<_>>();
-        let _shift = super::bind_uniform(resources.as_com_ref(), &mut view, stages[0], 0, &bytes([x, 0., 0., 0.])).unwrap();
-        let _tint = super::bind_uniform(resources.as_com_ref(), &mut view, stages[1], 0, &bytes(color)).unwrap();
-        view.draw(3, 1, 0).into_result().unwrap();
-        view.finish().into_result().unwrap();
-        let block = session.take_block().into_result().unwrap();
-        frame.finish().into_result().unwrap();
-        assert_eq!(pixel(block), expected);
+        let _shift = super::bind_uniform(gpu, resources.as_com_ref(), &mut view, stages[0], 0, &bytes([x, 0., 0., 0.])).unwrap();
+        let _tint = super::bind_uniform(gpu, resources.as_com_ref(), &mut view, stages[1], 0, &bytes(color)).unwrap();
+        gpu.draw(view.as_com_mut(), 3, 1, 0).into_result().unwrap();
+        gpu.end_view(view.as_com_mut()).into_result().unwrap();
+        let block = gpu.take_block(frame.as_com_mut()).into_result().unwrap();
+        gpu.end_frame(frame.as_com_mut()).into_result().unwrap();
+        assert_eq!(pixel(gpu, block), expected);
     }
 }
 
 /// Execute one uniform fixture in the same 8x8 window target on native GL and WebGL.
 #[cfg(any(feature = "glow", feature = "webgl"))]
 pub fn center_pixel(
-    gpu: &GpuDevice<crate::gpu::backends::glow::Backend>,
-    #[cfg(feature = "glow")] renderer: &mut crate::gpu::backends::glow::GLRenderer,
-    #[cfg(not(feature = "glow"))] renderer: &mut crate::gpu::backends::webgl::WebGlCanvasRenderer,
+    gpu: &mut super::TestDevice<crate::gpu::backends::glow::Backend>,
+    renderer: &mut crate::gpu::backends::glow::GLRenderer,
     owner: neocogi_com_sdk::ComRef<'_, IRenderViewBlockAbi>,
 ) -> [u8; 4] {
     use crate::render::{

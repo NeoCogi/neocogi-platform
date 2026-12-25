@@ -134,18 +134,16 @@ fn supplied_xlib_window_presents_and_resizes() {
     let weak = Rc::downgrade(&owner);
     let source = source(owner.clone()).unwrap();
     // SAFETY: one retained owner controls this exact dedicated display pair.
-    let endpoint = unsafe { super::super::tests::exercise(&root, &source) };
+    let mut endpoint = unsafe { super::super::tests::exercise(&root, &source) };
     let token = endpoint.driver_identity().into_result().unwrap();
     let size = Size { width: 80, height: 72 };
     owner.resize(size);
     drop((root, source, owner));
     assert!(weak.upgrade().is_some());
-    assert_eq!(endpoint.drawable_size().into_result().unwrap(), size);
+    assert_eq!(endpoint.extent().into_result().unwrap().size().into_result().unwrap(), size);
     let stream: ComArc<IRenderStreamAbi> = ComArc::new(crate::platform::tests::Empty);
     endpoint
-        .query::<IRendererAbi>()
-        .unwrap()
-        .render(
+        .render_window(
             RenderInfo {
                 invocation: 3,
                 size,

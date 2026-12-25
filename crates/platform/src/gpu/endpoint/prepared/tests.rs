@@ -1,16 +1,12 @@
-//! Real COM streams exercise generic provenance, bounded intake, closure and cleanup.
+//! Stream validation owns no public handles and cannot leak snapshots.
 use super::*;
-use neocogi_com_sdk::{ComResult, com_object, ComBox, ComArc, NC_E_DROPPED};
-type GpuDevice = neocogi_platform::gpu::GpuDevice<neocogi_platform::gpu::testing::Backend>;
+use crate::gpu::testing::{Backend, TestDevice};
+use neocogi_com_sdk::NC_E_DROPPED;
 use std::cell::{Cell, RefCell};
+type Fixture = TestDevice<Backend>;
 
-/// Assembly resolves only canonical blocks registered on this exact logical device.
-struct Resolver(GpuDevice);
-impl Resources for Resolver {
-    type Backend = neocogi_platform::gpu::testing::Backend;
-    fn view(&self, block: ComRef<'_, IRenderViewBlockAbi>) -> Result<Rc<Block<neocogi_platform::gpu::testing::Backend>>, NcStatus> {
-        self.0.block_snapshot(block)
-    }
+fn fixture() -> Fixture {
+    Fixture::new(crate::gpu::testing::Core::new()).unwrap()
 }
 #[com_object(persist = false, interfaces(IRenderStream))]
 /// A foreign source may fail or close an earlier domain from a later accessor.
@@ -40,21 +36,21 @@ struct Forged;
 impl IRenderViewBlock for Forged {}
 
 /// Capture a real bounded contribution through generated recording calls.
-fn block(device: &GpuDevice, resources: &ComArc<IRenderResourcesAbi>, target: Rect) -> ComBox<IRenderViewBlockAbi> {
-    let mut frame = device.broker().begin_frame().into_result().unwrap();
+fn block(device: &mut Fixture, resources: &ComArc<IRenderResourcesAbi>, target: Rect) -> ComBox<IRenderViewBlockAbi> {
+    let mut frame = device.begin_frame().into_result().unwrap();
     let local = Rect {
         x: 0,
         y: 0,
         width: target.width,
         height: target.height,
     };
-    let mut session = frame
-        .begin_view(RenderViewRoot { local, target }, resources.as_com_ref())
+    let mut view = device
+        .begin_view(frame.as_com_mut(), RenderViewRoot { local, target }, resources.as_com_ref())
         .into_result()
         .unwrap();
-    session.view().into_result().unwrap().finish().into_result().unwrap();
-    let block = session.take_block().into_result().unwrap();
-    frame.finish().into_result().unwrap();
+    device.end_view(view.as_com_mut()).into_result().unwrap();
+    let block = device.take_block(frame.as_com_mut()).into_result().unwrap();
+    device.end_frame(frame.as_com_mut()).into_result().unwrap();
     block
 }
 /// Publish owned blocks with independently observed foreign callback counts.
@@ -78,61 +74,11 @@ fn info(block_count: u32) -> RenderInfo {
 }
 const ROOT: Rect = Rect { x: 0, y: 0, width: 10, height: 10 };
 
-/// Preparation owns real snapshots after public block expiry, until receiver cleanup.
-#[test]
-fn prepared_blocks_preserve_order_and_release_resources_on_clear() {
-    let device = neocogi_platform::gpu::testing::device(ComArc::new(
-        neocogi_platform::render::compiler::CompilerObject::new(neocogi_platform::render::shader::ShaderTarget::Wgsl).unwrap(),
-    ));
-    let domain = device
-        .create_group(
-            Default::default(),
-            device.surface_target(neocogi_platform::render::abi::RenderSurfaceKind::Framebuffer).unwrap(),
-            neocogi_platform::render::abi::RenderGroupPermissions::default(),
-        )
-        .unwrap();
-    let resources = domain.resources().into_result().unwrap();
-    let first = block(&device, &resources, ROOT);
-    let first_key = first.as_raw().object as usize;
-    let second_root = Rect { x: 2, y: 3, width: 4, height: 5 };
-    let second_domain = device
-        .create_group(
-            Default::default(),
-            device.surface_target(RenderSurfaceKind::Framebuffer).unwrap(),
-            RenderGroupPermissions::none(),
-        )
-        .unwrap();
-    let other = second_domain.resources().into_result().unwrap();
-    let second = block(&device, &other, second_root);
-    let (stream, calls) = source(vec![first, second], None);
-    let mut frame = PreparedFrame::default();
-    frame
-        .read(info(2), stream.as_com_ref(), &Resolver(device.clone()), SubmissionTarget::Framebuffer)
-        .unwrap();
-    assert_eq!(calls.get(), 2);
-    assert_eq!(frame.blocks().iter().map(|block| block.root().target).collect::<Vec<_>>(), [ROOT, second_root]);
-    drop(stream);
-    assert!(device.inner.blocks.borrow()[&first_key].upgrade().is_none());
-    assert!(device.recording_usage(resources.as_com_ref()).unwrap().0 > 0);
-    frame.clear();
-    assert_eq!(device.recording_usage(resources.as_com_ref()).unwrap(), (0, 0));
-    assert_eq!(device.recording_usage(other.as_com_ref()).unwrap(), (0, 0));
-    let (empty, calls) = source(Vec::new(), None);
-    frame
-        .read(info(0), empty.as_com_ref(), &Resolver(device), SubmissionTarget::Framebuffer)
-        .unwrap();
-    assert_eq!(calls.get(), 0);
-    assert!(frame.blocks().is_empty());
-}
-
-/// Invalid envelopes reject before the first callback or allocation driven by an unbounded count.
+/// Empty, malformed and oversized frames are checked before any stream entry.
 #[test]
 fn envelope_limits_precede_stream_callbacks() {
-    let device = neocogi_platform::gpu::testing::device(ComArc::new(
-        neocogi_platform::render::compiler::CompilerObject::new(neocogi_platform::render::shader::ShaderTarget::Wgsl).unwrap(),
-    ));
+    let mut device = fixture();
     let (stream, calls) = source(vec![], None);
-    let mut frame = PreparedFrame::default();
     for bad in [
         RenderInfo { invocation: 0, ..info(0) },
         RenderInfo {
@@ -141,155 +87,111 @@ fn envelope_limits_precede_stream_callbacks() {
         },
         info(MAX_RENDER_BLOCKS + 1),
     ] {
-        assert_eq!(
-            frame
-                .read(bad, stream.as_com_ref(), &Resolver(device.clone()), SubmissionTarget::Framebuffer)
-                .map_err(|error| error.status),
-            Err(NC_E_INVALID_ARG)
-        );
-        assert!(frame.blocks().is_empty());
+        assert_eq!(device.render_window(bad, stream.as_com_ref()).unwrap_err().status, NC_E_INVALID_ARG);
     }
     assert_eq!(calls.get(), 0);
-    frame
-        .read(info(0), stream.as_com_ref(), &Resolver(device), SubmissionTarget::Framebuffer)
-        .unwrap();
+    let mut storage = Vec::new();
+    let mut batch = Submission::new(&mut storage);
+    batch.read(info(0), stream.as_com_ref(), device.tables()).unwrap();
+    assert!(batch.validate(&device.core(), SubmissionTarget::Framebuffer).unwrap().blocks.is_empty());
 }
 
-/// Later failure cannot leave an earlier valid prefix ready for native execution.
+/// A source can die during native execution. Its command quota then belongs
+/// to the scratch list until the call returns or unwinds.
 #[test]
-fn short_foreign_and_outside_blocks_clear_the_entire_preparation() {
-    let device = neocogi_platform::gpu::testing::device(ComArc::new(
-        neocogi_platform::render::compiler::CompilerObject::new(neocogi_platform::render::shader::ShaderTarget::Wgsl).unwrap(),
-    ));
-    let other = neocogi_platform::gpu::testing::device(ComArc::new(
-        neocogi_platform::render::compiler::CompilerObject::new(neocogi_platform::render::shader::ShaderTarget::Wgsl).unwrap(),
-    ));
-    let domain = device
-        .create_group(
-            Default::default(),
-            device.surface_target(neocogi_platform::render::abi::RenderSurfaceKind::Framebuffer).unwrap(),
-            neocogi_platform::render::abi::RenderGroupPermissions::default(),
-        )
-        .unwrap();
-    let alien = other
-        .create_group(
-            Default::default(),
-            other.surface_target(neocogi_platform::render::abi::RenderSurfaceKind::Framebuffer).unwrap(),
-            neocogi_platform::render::abi::RenderGroupPermissions::default(),
-        )
-        .unwrap();
-    let resources = domain.resources().into_result().unwrap();
-    let mut frame = PreparedFrame::default();
-    let (short, _) = source(vec![block(&device, &resources, ROOT)], None);
-    assert_eq!(
-        frame
-            .read(info(2), short.as_com_ref(), &Resolver(device.clone()), SubmissionTarget::Framebuffer)
-            .map_err(|error| error.status),
-        Err(NC_E_INVALID_ARG)
-    );
-    assert!(frame.blocks().is_empty());
-    for bad in [
-        block(&other, &alien.resources().into_result().unwrap(), ROOT),
-        ComBox::new(Forged),
-        block(&device, &resources, Rect { x: 9, ..ROOT }),
-    ] {
-        let (stream, _) = source(vec![block(&device, &resources, ROOT), bad], None);
-        assert!(
-            frame
-                .read(info(2), stream.as_com_ref(), &Resolver(device.clone()), SubmissionTarget::Framebuffer)
-                .is_err()
+fn ordered_snapshots_clear_after_a_driver_unwind() {
+    let mut device = fixture();
+    let owner = device.group(Default::default(), Default::default()).unwrap();
+    let r = owner.resources().into_result().unwrap();
+    let other = Rect { width: 4, ..ROOT };
+    let (stream, calls) = source(vec![block(&mut device, &r, ROOT), block(&mut device, &r, other)], None);
+    let mut storage = Vec::new();
+    let unwind = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+        let mut submission = Submission::new(&mut storage);
+        submission.read(info(2), stream.as_com_ref(), device.tables()).unwrap();
+        let batch = submission.validate(&device.core(), SubmissionTarget::Framebuffer).unwrap();
+        drop(stream);
+        assert_eq!(batch.blocks.iter().map(|b| b.root().target).collect::<Vec<_>>(), [ROOT, other]);
+        assert!(device.recording_usage(r.as_com_ref()).unwrap().0 > 0);
+        panic!("injected driver failure");
+    }));
+    assert_eq!(unwind.unwrap_err().downcast_ref::<&str>(), Some(&"injected driver failure"));
+    assert_eq!(calls.get(), 2);
+    assert!(storage.is_empty() && storage.capacity() >= 2);
+    assert_eq!(device.recording_usage(r.as_com_ref()).unwrap(), (0, 0));
+}
+
+/// A malformed second item may never retain the valid prefix.
+#[test]
+fn short_forged_foreign_and_outside_blocks_clear_the_prefix() {
+    let mut device = fixture();
+    let mut other = fixture();
+    let owner = device.group(Default::default(), Default::default()).unwrap();
+    let foreign = other.group(Default::default(), Default::default()).unwrap();
+    let r = owner.resources().into_result().unwrap();
+    let f = foreign.resources().into_result().unwrap();
+    let mut storage = Vec::new();
+    for case in 0..4 {
+        // Construct one candidate at a time so a later test case cannot
+        // hold pending command quota while this case is being checked.
+        let (bad, expected) = match case {
+            0 => (None, NC_E_INVALID_ARG),
+            1 => (Some(ComBox::new(Forged)), RENDER_E_OWNER),
+            2 => (Some(block(&mut other, &f, ROOT)), RENDER_E_OWNER),
+            _ => (Some(block(&mut device, &r, Rect { x: 1, ..ROOT })), NC_E_INVALID_ARG),
+        };
+        let mut blocks = vec![block(&mut device, &r, ROOT)];
+        blocks.extend(bad);
+        let (stream, calls) = source(blocks, None);
+        assert_eq!(
+            Submission::new(&mut storage)
+                .read(info(2), stream.as_com_ref(), device.tables())
+                .unwrap_err()
+                .status,
+            expected
         );
-        assert!(frame.blocks().is_empty());
+        assert_eq!(calls.get(), 2);
+        drop(stream);
+        assert!(storage.is_empty());
+        assert_eq!(device.recording_usage(r.as_com_ref()).unwrap(), (0, 0));
     }
 }
 
-/// Closing the first controller in a later accessor must fail the final admission gate.
+/// A later callback can invalidate either group. Check every group before
+/// reporting target mismatch even when the bad target appears first.
 #[test]
-fn all_domains_are_rechecked_after_the_last_foreign_call() {
-    let device = neocogi_platform::gpu::testing::device(ComArc::new(
-        neocogi_platform::render::compiler::CompilerObject::new(neocogi_platform::render::shader::ShaderTarget::Wgsl).unwrap(),
-    ));
-    let first = device
-        .create_group(
-            Default::default(),
-            device.surface_target(neocogi_platform::render::abi::RenderSurfaceKind::Framebuffer).unwrap(),
-            neocogi_platform::render::abi::RenderGroupPermissions::default(),
-        )
-        .unwrap();
-    let second = device
-        .create_group(
-            Default::default(),
-            device.surface_target(neocogi_platform::render::abi::RenderSurfaceKind::Framebuffer).unwrap(),
-            neocogi_platform::render::abi::RenderGroupPermissions::default(),
-        )
-        .unwrap();
-    let a = block(&device, &first.resources().into_result().unwrap(), ROOT);
-    let b = block(&device, &second.resources().into_result().unwrap(), ROOT);
-    let (stream, calls) = source(vec![a, b], Some(first));
-    let mut frame = PreparedFrame::default();
-    assert_eq!(
-        frame
-            .read(info(2), stream.as_com_ref(), &Resolver(device), SubmissionTarget::Framebuffer)
-            .map_err(|error| error.status),
-        Err(NC_E_DROPPED)
-    );
-    assert_eq!(calls.get(), 2);
-    assert!(frame.blocks().is_empty());
-}
-
-/// A target mismatch yields to group closure in either contribution order.
-/// Both target selections keep the status, diagnostic phase, and full cleanup.
-#[test]
-fn callback_closed_group_takes_precedence_over_earlier_target_mismatch() {
-    let device = neocogi_platform::gpu::testing::device(ComArc::new(
-        neocogi_platform::render::compiler::CompilerObject::new(neocogi_platform::render::shader::ShaderTarget::Wgsl).unwrap(),
-    ));
-    let resolver = Resolver(device.clone());
-    for (image, reverse) in [(false, false), (false, true), (true, false), (true, true)] {
-        let kind = if image { RenderSurfaceKind::Image } else { RenderSurfaceKind::Framebuffer };
-        let target = device.surface_target(kind).unwrap();
-        let other = device.surface_target(RenderSurfaceKind::Image).unwrap();
-        let select = || {
-            if image {
-                SubmissionTarget::Exact(&target)
-            } else {
-                SubmissionTarget::Framebuffer
+fn closure_precedes_target_mismatch_in_either_order() {
+    for reverse in [true, false] {
+        for close in [false, true] {
+            let mut device = fixture();
+            let image = device.create_surface(RenderSurfaceDesc::Image(info(1).size)).into_result().unwrap();
+            let wrong = device
+                .create_group(Default::default(), image.as_com_ref(), RenderGroupPermissions::none())
+                .into_result()
+                .unwrap();
+            let owner = device.group(Default::default(), Default::default()).unwrap();
+            let r = owner.resources().into_result().unwrap();
+            let group = device.domain(r.as_com_ref()).unwrap();
+            let mut blocks = vec![
+                block(&mut device, &wrong.resources().into_result().unwrap(), ROOT),
+                block(&mut device, &r, ROOT),
+            ];
+            if reverse {
+                blocks.reverse()
             }
-        };
-        let group = |target| device.create_group(Default::default(), target, RenderGroupPermissions::none()).unwrap();
-        let wrong = group(other);
-        let closing = group(target.clone());
-        let open = group(target.clone());
-        let open_resources = open.resources().into_result().unwrap();
-        let wrong_resources = wrong.resources().into_result().unwrap();
-        let closing_resources = closing.resources().into_result().unwrap();
-        let account = device.domain(closing_resources.as_com_ref()).unwrap().account.clone();
-        let blocks = || {
-            let wrong = block(&device, &wrong_resources, ROOT);
-            let closing = block(&device, &closing_resources, ROOT);
-            // Trigger closure only after both snapshots passed block_snapshot's
-            // own lifetime check. Only final stream admission can catch it now.
-            let last = block(&device, &open_resources, ROOT);
-            if reverse { vec![closing, wrong, last] } else { vec![wrong, closing, last] }
-        };
-        let mut frame = PreparedFrame::default();
-        let (control, calls) = source(blocks(), None);
-        let error = frame.read(info(3), control.as_com_ref(), &resolver, select()).unwrap_err();
-        assert_eq!(error.status, RENDER_E_OWNER);
-        assert!(!error.message.contains("frame preparation"));
-        assert_eq!(calls.get(), 3);
-        assert!(frame.blocks().is_empty());
-        drop(control);
-
-        let (mixed, calls) = source(blocks(), Some(closing));
-        let error = frame.read(info(3), mixed.as_com_ref(), &resolver, select()).unwrap_err();
-        assert_eq!(error.status, NC_E_DROPPED);
-        assert!(error.message.contains("frame preparation"));
-        assert_eq!(calls.get(), 3);
-        assert!(frame.blocks().is_empty());
-        drop(mixed);
-        assert_eq!(device.recording_usage(wrong_resources.as_com_ref()).unwrap(), (0, 0));
-        assert_eq!(device.recording_usage(open_resources.as_com_ref()).unwrap(), (0, 0));
-        assert_eq!((account.pending_bytes(), account.live_views()), (0, 0));
+            let (stream, calls) = source(blocks, if close { Some(owner) } else { None });
+            let mut storage = Vec::new();
+            {
+                let mut submission = Submission::new(&mut storage);
+                submission.read(info(2), stream.as_com_ref(), device.tables()).unwrap();
+                let error = submission.validate(&device.core(), SubmissionTarget::Framebuffer).err().unwrap();
+                assert_eq!(error.status, if close { NC_E_DROPPED } else { RENDER_E_OWNER });
+                assert_eq!(error.message.contains("frame preparation"), close);
+            }
+            drop(stream);
+            assert_eq!(calls.get(), 2);
+            assert!(storage.is_empty());
+            assert_eq!(group.account.pending_bytes(), 0);
+        }
     }
 }

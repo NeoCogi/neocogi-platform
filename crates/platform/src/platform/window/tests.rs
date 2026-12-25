@@ -177,7 +177,7 @@ fn linked_window_and_graphics_share_reservation_but_not_input() {
     let unused = attach().unwrap();
     check_outcome(&unused, "attach").unwrap();
     assert!(state.active.get());
-    assert_eq!(graphics().take_endpoint().into_result().err(), Some(PLATFORM_E_BUSY));
+    assert_eq!(graphics().take_device().into_result().err(), Some(PLATFORM_E_BUSY));
     assert_eq!(attach().unwrap().take_window().into_result().err(), Some(PLATFORM_E_BUSY));
     assert_eq!(state.attempts.get(), 2);
     drop(unused);
@@ -197,17 +197,18 @@ fn linked_window_and_graphics_share_reservation_but_not_input() {
     assert_eq!(window.poll(sink.as_com_ref()).into_result().unwrap(), PollStatus::Event);
     window.text_input(TextInputArea::None).into_result().unwrap();
     assert_eq!(state.ime.get(), Some(size));
-    let retained = window.graphics_host().into_result().unwrap();
+    crate::platform::tests::assert_no_bootstrap(&window.query().unwrap());
+    let retained = result.take_device().into_result().unwrap();
     let first = retained.driver_identity().into_result().unwrap();
     drop((sink, window));
     assert!(!state.active.get());
     assert_eq!(state.released.get(), 2);
-    assert_eq!(graphics().take_endpoint().into_result().err(), Some(PLATFORM_E_BUSY));
+    assert_eq!(graphics().take_device().into_result().err(), Some(PLATFORM_E_BUSY));
     drop(retained);
-    let endpoint = graphics().take_endpoint().into_result().unwrap();
+    let endpoint = graphics().take_device().into_result().unwrap();
     assert_ne!(identity(&first), identity(&endpoint.driver_identity().into_result().unwrap()));
-    assert!(endpoint.query::<IPlatformWindowAbi>().is_err());
-    assert!(endpoint.query::<IHostWindowAbi>().is_err());
+    assert!(endpoint.query_ref::<IPlatformWindowAbi>().is_err());
+    assert!(endpoint.query_ref::<IHostWindowAbi>().is_err());
     assert_eq!(state.attempts.get(), 4);
     assert!(root.host.borrow().is_none());
     let weak = source.downgrade();
@@ -217,7 +218,7 @@ fn linked_window_and_graphics_share_reservation_but_not_input() {
     let receipt: ComArc<IClipboardCompletionAbi> = ComArc::new(Receipt { calls: calls.clone() });
     clipboard.read(SharedBorrow::from_arc(&receipt)).into_result().unwrap();
     assert_eq!(calls.get(), 1);
-    assert_eq!(endpoint.drawable_size().into_result().unwrap(), size);
+    assert_eq!(endpoint.extent().into_result().unwrap().size().into_result().unwrap(), size);
 }
 
 /// Attach and present using the same COM API for EGL and native WSI.
@@ -226,25 +227,25 @@ fn linked_window_and_graphics_share_reservation_but_not_input() {
 /// # Safety
 /// The fixture must satisfy attach_graphics on this thread.
 #[cfg(target_os = "linux")]
-pub(super) unsafe fn exercise(root: &PlatformObject, source: &ComArc<IDrawableSourceAbi>) -> ComArc<IRenderEndpointAbi> {
+pub(super) unsafe fn exercise(root: &PlatformObject, source: &ComArc<IDrawableSourceAbi>) -> ComBox<IRenderDeviceAbi> {
     // SAFETY: the fixture supplies a dedicated physical generation.
     let attach = || unsafe { attach_graphics(root, source.as_com_ref()) }.unwrap();
     let mut result = attach();
     check_outcome(&result, "external graphics").unwrap();
-    assert_eq!(attach().take_endpoint().into_result().err(), Some(PLATFORM_E_BUSY));
-    let endpoint = result.take_endpoint().into_result().unwrap();
-    assert_eq!(result.take_endpoint().into_result().err(), Some(RENDER_E_STATE));
-    let renderer = endpoint.query::<IRendererAbi>().unwrap();
+    assert_eq!(attach().take_device().into_result().err(), Some(PLATFORM_E_BUSY));
+    let mut endpoint = result.take_device().into_result().unwrap();
+    assert_eq!(result.take_device().into_result().err(), Some(RENDER_E_STATE));
+
     let stream: ComArc<IRenderStreamAbi> = ComArc::new(crate::platform::tests::Empty);
-    let size = endpoint.drawable_size().into_result().unwrap();
+    let size = endpoint.extent().into_result().unwrap().size().into_result().unwrap();
     let info = RenderInfo {
         size,
         invocation: 1,
         block_count: 0,
         clear: 0xff2030a0,
     };
-    assert!(renderer.render(RenderInfo { block_count: 1, ..info }, stream.as_com_ref()).is_err());
-    renderer.render(RenderInfo { invocation: 2, ..info }, stream.as_com_ref()).unwrap();
+    assert!(endpoint.render_window(RenderInfo { block_count: 1, ..info }, stream.as_com_ref()).is_err());
+    endpoint.render_window(RenderInfo { invocation: 2, ..info }, stream.as_com_ref()).unwrap();
     assert!(root.host.borrow().is_none());
     endpoint
 }

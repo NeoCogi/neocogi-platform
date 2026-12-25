@@ -1,11 +1,10 @@
 //! Explicit opt-in CPU probe family for common ownership/code-generation tests, never a renderer fallback.
+pub use crate::gpu::endpoint::fixture::TestDevice;
 use crate::gpu::{
-    GpuDevice,
     native::NativeResources,
     resource::{BackingCharge, BufferVersion, TextureVersion, SamplerVersion, PipelineVersion},
     abi::*,
 };
-use neocogi_platform::render::source::{DriverIdentity, new_driver_identity};
 use std::{cell::Cell, rc::Rc};
 
 thread_local! {
@@ -41,8 +40,6 @@ pub(crate) fn uniform_uploaded(len: usize) {
 pub struct Core {
     /// Explicit immutable format for compiler transfer regressions.
     target: crate::render::shader::ShaderTarget,
-    /// One retained identity for the virtual compatible device.
-    identity: DriverIdentity,
     /// Number of successfully constructed virtual native allocations.
     created: Cell<usize>,
     /// Number of last-owner native destruction observations.
@@ -54,14 +51,24 @@ pub struct Core {
 }
 
 /// Copies a fixture range through the production synchronous buffer ABI.
-pub fn write_buffer(mut buffer: neocogi_com_sdk::ComMut<'_, IGpuBufferAbi>, offset: u64, bytes: &[u8]) -> Result<(), neocogi_com_sdk::NcStatus> {
-    buffer.upload(neocogi_com_sdk::NcCopyFromBufferOffset::new(offset, bytes)).into_result()
+pub fn write_buffer(
+    gpu: &mut IRenderDeviceWrapper,
+    buffer: neocogi_com_sdk::ComMut<'_, IGpuBufferAbi>,
+    offset: u64,
+    bytes: &[u8],
+) -> Result<(), neocogi_com_sdk::NcStatus> {
+    gpu.upload(buffer, neocogi_com_sdk::NcCopyFromBufferOffset::new(offset, bytes)).into_result()
 }
 
 /// Fixture-only rectangle composition above the flat row-major byte transfer API.
 /// A single upload publishes the completed image, including preserving dynamic pixels.
-pub fn write_pixels(mut buffer: neocogi_com_sdk::ComMut<'_, IGpuBufferAbi>, rect: Rect, bytes: &[u8]) -> Result<(), neocogi_com_sdk::NcStatus> {
-    let info = buffer.info().into_result()?;
+pub fn write_pixels(
+    gpu: &mut IRenderDeviceWrapper,
+    buffer: neocogi_com_sdk::ComMut<'_, IGpuBufferAbi>,
+    rect: Rect,
+    bytes: &[u8],
+) -> Result<(), neocogi_com_sdk::NcStatus> {
+    let info = gpu.buffer_info(buffer.as_com_ref()).into_result()?;
     let GpuBufferDesc::Texture { size, .. } = info.desc else {
         return Err(neocogi_com_sdk::NC_E_INVALID_ARG);
     };
@@ -81,7 +88,7 @@ pub fn write_pixels(mut buffer: neocogi_com_sdk::ComMut<'_, IGpuBufferAbi>, rect
     let mut pixels = neocogi_com_sdk::NcOutputBuffer::new();
     let mut image = vec![0; info.desc.byte_len()?];
     if info.usage == GpuBufferUsage::Dynamic {
-        buffer.read(pixels.output(0, image.len())).into_result()?;
+        gpu.read(buffer.as_com_ref(), pixels.output(0, image.len())).into_result()?;
         image.copy_from_slice(pixels.as_slice());
     }
     let pitch = size.width as usize * 4;
@@ -89,22 +96,23 @@ pub fn write_pixels(mut buffer: neocogi_com_sdk::ComMut<'_, IGpuBufferAbi>, rect
         let first = (rect.y as usize + y) * pitch + rect.x as usize * 4;
         image[first..first + row].copy_from_slice(&bytes[y * row..(y + 1) * row]);
     }
-    buffer.upload(neocogi_com_sdk::NcCopyFromBufferOffset::new(0, &image)).into_result()
+    gpu.upload(buffer, neocogi_com_sdk::NcCopyFromBufferOffset::new(0, &image)).into_result()
 }
 
 /// Keeps the public uniform owner explicit until the consuming fixture draw captures it.
 pub fn bind_uniform(
+    gpu: &mut IRenderDeviceWrapper,
     resources: neocogi_com_sdk::ComRef<'_, IRenderResourcesAbi>,
-    view: &mut IRenderViewWrapper,
+    view: &mut neocogi_com_sdk::ComBox<IRenderViewAbi>,
     stage: GpuShaderStage,
     slot: u32,
     bytes: &[u8],
 ) -> Result<neocogi_com_sdk::ComBox<IGpuBufferAbi>, neocogi_com_sdk::NcStatus> {
     let source = neocogi_platform::render::source::Bytes::source(bytes.to_vec());
-    let buffer = resources
-        .create_static_buffer(GpuBufferDesc::Uniform { byte_len: bytes.len() as u64 }, source.as_com_ref())
+    let buffer = gpu
+        .create_static_buffer(resources, GpuBufferDesc::Uniform { byte_len: bytes.len() as u64 }, source.as_com_ref())
         .into_result()?;
-    view.bind_uniform_buffer(stage, slot, buffer.as_com_ref(), 0, bytes.len() as u64)
+    gpu.bind_uniform_buffer(view.as_com_mut(), stage, slot, buffer.as_com_ref(), 0, bytes.len() as u64)
         .into_result()?;
     Ok(buffer)
 }
@@ -117,7 +125,6 @@ impl Core {
     pub fn with_target(target: crate::render::shader::ShaderTarget) -> Rc<Self> {
         Rc::new(Self {
             target,
-            identity: new_driver_identity(),
             created: Cell::new(0),
             destroyed: Cell::new(0),
             fail_next: Cell::new(false),
@@ -229,9 +236,6 @@ impl NativeResources for Backend {
     type Pipeline = Pipeline;
     type PipelineKey = u8;
     type Preparation<'a> = Preparation<'a>;
-    fn identity(core: &Core) -> &DriverIdentity {
-        &core.identity
-    }
     fn storage_available(core: &Core) -> Result<(), String> {
         if core.available.get() {
             Ok(())
@@ -296,8 +300,8 @@ impl NativeResources for Backend {
     }
 }
 /// Explicit fixture constructor used by common CPU tests; production always supplies a real core.
-pub fn device(compiler: neocogi_com_sdk::ComArc<neocogi_platform::render::abi::ShaderCompilerAbi>) -> GpuDevice<Backend> {
-    GpuDevice::with_compiler(Core::new(), compiler)
+pub fn device(compiler: neocogi_com_sdk::ComArc<neocogi_platform::render::abi::ShaderCompilerAbi>) -> TestDevice<Backend> {
+    TestDevice::with_compiler(Core::new(), compiler)
 }
 
 /// Canonical derivative inputs and recorders shared by native and browser acceptance.
@@ -313,6 +317,6 @@ pub mod uniforms;
 pub fn device_with_target(
     compiler: neocogi_com_sdk::ComArc<crate::render::abi::ShaderCompilerAbi>,
     target: crate::render::shader::ShaderTarget,
-) -> GpuDevice<Backend> {
-    GpuDevice::with_compiler(Core::with_target(target), compiler)
+) -> TestDevice<Backend> {
+    TestDevice::with_compiler(Core::with_target(target), compiler)
 }

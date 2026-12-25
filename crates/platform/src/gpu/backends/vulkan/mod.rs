@@ -313,6 +313,10 @@ impl VulkanRenderer {
     pub fn core(&self) -> Rc<Core> {
         self.context.core.clone()
     }
+    /// Borrow the physical owner without adding a second core to the device.
+    pub(crate) fn core_ref(&self) -> &Rc<Core> {
+        &self.context.core
+    }
     /// Every public native-work entry checks the genuine retained lifecycle owners.
     /// Collection, diagnostics and destruction remain available after terminal failure.
     fn ensure_usable(&self) -> Result<()> {

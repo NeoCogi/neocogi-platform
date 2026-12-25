@@ -4,12 +4,6 @@ use neocogi_platform::render::platform::*;
 use neocogi_platform_contracts::audio::{AudioConfig, AudioDirection, IAudioCapabilitiesAbi, IAudioOpenRequestAbi};
 use neocogi_platform::render::abi::*;
 use crate::gpu::endpoint::{self, identity};
-#[cfg(any(target_arch = "wasm32", test, feature = "test-support"))]
-use crate::gpu::endpoint::Device;
-#[cfg(all(target_arch = "wasm32", any(test, feature = "test-support")))]
-use crate::gpu::endpoint::Prepared;
-#[cfg(any(target_arch = "wasm32", all(test, feature = "glow")))]
-use crate::gpu::endpoint::execute as gpu;
 use forward::Attached;
 use neocogi_com_sdk::{ComResult, ComArc, ComRef, NcCopyFromBufferOffset, NcStatus, RuntimeHandle, NC_E_INVALID_ARG, com_object};
 use std::cell::Cell;
@@ -110,7 +104,7 @@ impl Platform for PlatformObject {
         })();
         ComResult::from_fn(|| {
             let result = match result {
-                Ok(window) => Ok(ComArc::try_new(window)?),
+                Ok((window, device)) => Ok(WindowParts { window: ComArc::try_new(window)?, device }),
                 Err(error) => Err(error.context("create window")),
             };
             try_window_creation_result(result)
@@ -118,11 +112,8 @@ impl Platform for PlatformObject {
     }
 }
 
-#[com_object(
-    persist = false,
-    interfaces(IPlatformWindow, IRenderer, IRenderResourceGroupFactory, ITextureFactory, IRenderSurfaceFactory)
-)]
-/// One COM identity exposes OS polling, rendering and concrete resource factories.
+#[com_object(persist = false, interfaces(IPlatformWindow))]
+/// Shared input and observation only. Rendering belongs to the separate device.
 struct WindowObject {
     /// Revoke input before any renderer projection or host is dropped.
     #[cfg(not(target_arch = "wasm32"))]
@@ -133,11 +124,9 @@ struct WindowObject {
     /// DOM registrations and committed text queue belong to the canvas COM object.
     #[cfg(target_arch = "wasm32")]
     input: input::BrowserInputHost,
-    /// Complete renderer projections. No native rendering state lives in this facade.
-    attached: Attached,
-    /// Only test helpers can inspect the native driver directly.
-    #[cfg(any(test, feature = "test-support"))]
-    device: Rc<Device>,
+    /// The device and the input listener observe the same WebGL generation.
+    #[cfg(target_arch = "wasm32")]
+    extent: ComArc<IRenderExtentAbi>,
     /// Browser DOM object, independent of renderer state.
     #[cfg(target_arch = "wasm32")]
     window: browser::MountedCanvas,

@@ -1,25 +1,25 @@
 //! Complete copied pipeline validation; no semantic material or vertex type is imposed.
 use crate::gpu::{
     abi::*,
-    resource::{self, Domain},
+    resource::{self, ResourceGroup},
 };
 use crate::render::shader::IoShape;
-use neocogi_com_sdk::{ComBox, ComRef, NcOutputBuffer, NcStatus, NC_E_INVALID_ARG, NC_E_OUT_OF_RANGE};
+use neocogi_com_sdk::{ComRef, NcOutputBuffer, NcStatus, NC_E_INVALID_ARG, NC_E_OUT_OF_RANGE};
 use std::rc::Rc;
 
-/// Reads bounded descriptor arrays before taking any resource gate, then captures shader snapshots.
+/// Reads bounded descriptor arrays then captures shader snapshots.
 /// Checks requested color/depth operations against the group's immutable permissions before reading
 /// descriptor arrays or allocating a pipeline owner. Permissions allow operations without enabling
 /// them: a UI pipeline still chooses `Always` comparison and disables depth writes explicitly.
 pub(crate) fn create<B: crate::gpu::native::NativeResources>(
-    domain: &Rc<Domain<B>>,
+    manager: &resource::ResourceManager<B>,
+    domain: &Rc<ResourceGroup<B>>,
+    info: GpuPipelineInfo,
     source: ComRef<'_, IGpuPipelineSourceAbi>,
     vertex: ComRef<'_, IGpuShaderAbi>,
     fragment: ComRef<'_, IGpuShaderAbi>,
-) -> Result<ComBox<IGpuPipelineAbi>, NcStatus> {
-    let _operation = domain.device.operation()?;
-    domain.open()?;
-    let info = source.info().into_result()?;
+) -> Result<resource::PipelineObject<B>, NcStatus> {
+    domain.ensure_open()?;
     validate_state(info)?;
     // Validate syntax first, then authorization. A zero color mask and Always/no-write depth state
     // need no attachment permissions; this permits color-only composition and independent depth work.
@@ -40,23 +40,17 @@ pub(crate) fn create<B: crate::gpu::native::NativeResources>(
     let mut attributes = NcOutputBuffer::new();
     let mut bindings = NcOutputBuffer::new();
     source.vertex_buffers(layouts.output(0, info.vertex_buffer_count as usize)).into_result()?;
+    domain.ensure_open()?;
     source.attributes(attributes.output(0, info.attribute_count as usize)).into_result()?;
+    domain.ensure_open()?;
     source.bindings(bindings.output(0, info.binding_count as usize)).into_result()?;
     if layouts.len() != info.vertex_buffer_count as usize || attributes.len() != info.attribute_count as usize || bindings.len() != info.binding_count as usize
     {
         return Err(NC_E_INVALID_ARG);
     }
-    domain.open()?;
-    let vertex_observer = resource::observe(&domain.device.inner.shaders, vertex)?;
-    let fragment_observer = resource::observe(&domain.device.inner.shaders, fragment)?;
-    let vertex = vertex_observer.with(|shader| {
-        resource::same_domain(domain, &shader.domain)?;
-        Ok::<_, NcStatus>(shader.current.clone())
-    })?;
-    let fragment = fragment_observer.with(|shader| {
-        resource::same_domain(domain, &shader.domain)?;
-        Ok::<_, NcStatus>(shader.current.clone())
-    })?;
+    domain.ensure_open()?;
+    let vertex = manager.shader(domain, vertex)?;
+    let fragment = manager.shader(domain, fragment)?;
     if vertex.artifact.stage != GpuShaderStage::Vertex || fragment.artifact.stage != GpuShaderStage::Fragment {
         return Err(NC_E_INVALID_ARG);
     }
@@ -129,7 +123,7 @@ pub(crate) fn create<B: crate::gpu::native::NativeResources>(
         }
     }
     let version = resource::PipelineVersion {
-        core: domain.device.inner.core.clone(),
+        core: domain.target.core.clone(),
         variants: std::cell::RefCell::new(Vec::new()),
         info,
         vertex_buffers: layouts,
@@ -139,7 +133,11 @@ pub(crate) fn create<B: crate::gpu::native::NativeResources>(
         fragment,
         _charge: Rc::new(charge),
     };
-    resource::publish_pipeline(domain, version, owner)
+    Ok(resource::PipelineObject {
+        domain: domain.clone(),
+        current: Rc::new(version),
+        _owner: owner,
+    })
 }
 
 /// Returns packed size/alignment and shader interpretation for an admitted attribute format.

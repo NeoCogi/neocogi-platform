@@ -17,23 +17,17 @@ fn uploaded_resource_slots_keep_native_names_across_uploads() {
     // SAFETY: This unique context and its actual parent window become Core-owned.
     let core = unsafe { Core::from_sdl(gl.clone(), window, context) }.unwrap();
     let mut executor = Executor::new(core.clone());
-    let gpu = crate::gpu::GpuDevice::<Backend>::new(core).unwrap();
-    let domain = gpu
-        .create_group(
-            Default::default(),
-            gpu.surface_target(RenderSurfaceKind::Framebuffer).unwrap(),
-            Default::default(),
-        )
-        .unwrap();
+    let mut gpu = crate::gpu::testing::TestDevice::<crate::gpu::backends::glow::Backend>::new(core).unwrap();
+    let domain = gpu.group(Default::default(), Default::default()).unwrap();
     let resources = domain.resources().into_result().unwrap();
     let foreign = super::super::tests::ForeignState::new(gl.clone());
     // Both upload paths must detach the target from neutral state. Exercise
     // the second write only after the first backing is reusable.
     for desc in [GpuBufferDesc::Vertex { byte_len: 16 }, GpuBufferDesc::Index { byte_len: 16 }] {
-        let mut buffer = resources.create_dynamic_buffer(desc).into_result().unwrap();
+        let mut buffer = gpu.create_dynamic_buffer(resources.as_com_ref(), desc).into_result().unwrap();
         let mut first = None;
         for fill in [1, 2] {
-            crate::gpu::testing::write_buffer(buffer.as_com_mut(), 0, &[fill; 16]).unwrap();
+            crate::gpu::testing::write_buffer(&mut gpu, buffer.as_com_mut(), 0, &[fill; 16]).unwrap();
             let source = gpu.buffer_snapshot(resources.as_com_ref(), buffer.as_com_ref()).unwrap();
             foreign.bind();
             let backing = source.native(&mut Preparation { executor: &mut executor }).unwrap();
@@ -53,11 +47,11 @@ fn uploaded_resource_slots_keep_native_names_across_uploads() {
     }
     executor.collect().unwrap();
     for usage in [GpuBufferUsage::Dynamic, GpuBufferUsage::Streamed] {
-        let create = |desc| {
+        let mut create = |desc| {
             if usage == GpuBufferUsage::Dynamic {
-                resources.create_dynamic_buffer(desc)
+                gpu.create_dynamic_buffer(resources.as_com_ref(), desc)
             } else {
-                resources.create_streamed_buffer(desc)
+                gpu.create_streamed_buffer(resources.as_com_ref(), desc)
             }
             .into_result()
             .unwrap()
@@ -72,8 +66,8 @@ fn uploaded_resource_slots_keep_native_names_across_uploads() {
         let mut expected = Vec::new();
         let mut retained_versions = Vec::new();
         for fill in 1..=8u8 {
-            crate::gpu::testing::write_buffer(buffer.as_com_mut(), 0, &[fill; 260]).unwrap();
-            crate::gpu::testing::write_pixels(image.as_com_mut(), Rect { x: 0, y: 0, width: 2, height: 2 }, &[fill; 16]).unwrap();
+            crate::gpu::testing::write_buffer(&mut gpu, buffer.as_com_mut(), 0, &[fill; 260]).unwrap();
+            crate::gpu::testing::write_pixels(&mut gpu, image.as_com_mut(), Rect { x: 0, y: 0, width: 2, height: 2 }, &[fill; 16]).unwrap();
             let source = gpu.buffer_snapshot(resources.as_com_ref(), buffer.as_com_ref()).unwrap();
             let pixels = gpu.texture_snapshot(resources.as_com_ref(), image.as_com_ref()).unwrap();
             // A valid application's PBO/strides must not change the CPU source addressed on creation or refresh.
@@ -110,8 +104,14 @@ fn uploaded_resource_slots_keep_native_names_across_uploads() {
             assert_eq!(super::super::tests::read_image(&gl, &texture, 2, 2), [fill; 16]);
             drop((source, pixels));
             if usage == GpuBufferUsage::Dynamic {
-                assert_eq!(crate::gpu::testing::write_buffer(buffer.as_com_mut(), 0, &[fill; 4]), Err(RENDER_E_BUSY));
-                assert_eq!(crate::gpu::testing::write_buffer(image.as_com_mut(), 0, &[fill; 4]), Err(RENDER_E_BUSY));
+                assert_eq!(
+                    crate::gpu::testing::write_buffer(&mut gpu, buffer.as_com_mut(), 0, &[fill; 4]),
+                    Err(RENDER_E_BUSY)
+                );
+                assert_eq!(
+                    crate::gpu::testing::write_buffer(&mut gpu, image.as_com_mut(), 0, &[fill; 4]),
+                    Err(RENDER_E_BUSY)
+                );
             }
             drop((backing, texture));
             executor.complete().unwrap();
@@ -121,10 +121,11 @@ fn uploaded_resource_slots_keep_native_names_across_uploads() {
             if retained_versions.len() == slots {
                 retained_versions.clear();
             }
-            crate::gpu::testing::write_buffer(buffer.as_com_mut(), 0, &[fill; 4]).unwrap();
-            crate::gpu::testing::write_buffer(image.as_com_mut(), 0, &[fill; 4]).unwrap();
+            crate::gpu::testing::write_buffer(&mut gpu, buffer.as_com_mut(), 0, &[fill; 4]).unwrap();
+            crate::gpu::testing::write_buffer(&mut gpu, image.as_com_mut(), 0, &[fill; 4]).unwrap();
         }
         drop((buffer, image));
+        gpu.tables();
         executor.collect().unwrap();
         assert_eq!(gpu.live_bytes(resources.as_com_ref()).unwrap(), 0);
     }
@@ -146,21 +147,17 @@ fn logical_uniform_spans_use_private_native_extents() {
     let gl = Rc::new(unsafe { glow::Context::from_loader_function(|name| video.gl_get_proc_address(name).cast()) });
     let core = unsafe { Core::from_sdl(gl.clone(), window, context) }.unwrap();
     let mut renderer = super::super::GLRenderer::new(core.clone(), 8, 8).unwrap();
-    let gpu = crate::gpu::GpuDevice::<Backend>::new(core).unwrap();
-    let domain = gpu
-        .create_group(
-            Default::default(),
-            gpu.surface_target(RenderSurfaceKind::Framebuffer).unwrap(),
-            Default::default(),
-        )
-        .unwrap();
+    let mut gpu = crate::gpu::testing::TestDevice::<crate::gpu::backends::glow::Backend>::new(core).unwrap();
+    let domain = gpu.group(Default::default(), Default::default()).unwrap();
     let resources = domain.resources().into_result().unwrap();
     use crate::gpu::testing::uniforms;
-    uniforms::verify_separate_stages(&gpu, &resources, |owner| uniforms::center_pixel(&gpu, &mut renderer, owner.as_com_ref()));
+    uniforms::verify_separate_stages(&mut gpu, &resources, |gpu, owner| {
+        uniforms::center_pixel(gpu, &mut renderer, owner.as_com_ref())
+    });
     for usage in [GpuBufferUsage::Static, GpuBufferUsage::Dynamic, GpuBufferUsage::Streamed] {
         for members in 1..=8 {
             for offset in [0, 256] {
-                let fixture = crate::gpu::testing::uniforms::fixture(&gpu, &resources, members, offset, usage);
+                let fixture = crate::gpu::testing::uniforms::fixture(&mut gpu, &resources, members, offset, usage);
                 let logical_len = offset as usize + members as usize * 4;
                 let native_len = logical_len.next_multiple_of(16);
                 let source = gpu.buffer_snapshot(resources.as_com_ref(), fixture.buffer.as_com_ref()).unwrap();
@@ -176,7 +173,7 @@ fn logical_uniform_spans_use_private_native_extents() {
                     assert!(bytes[logical_len..].iter().all(|value| *value == 0));
                     gl.unmap_buffer(glow::UNIFORM_BUFFER);
                 }
-                let pixel = uniforms::center_pixel(&gpu, &mut renderer, fixture.block.as_com_ref());
+                let pixel = uniforms::center_pixel(&mut gpu, &mut renderer, fixture.block.as_com_ref());
                 assert_eq!(pixel, [255, 0, 0, 255], "members={members}, offset={offset}, usage={usage:?}");
                 drop((backing, source, fixture));
                 // SAFETY: complete this context's issued work before retiring the fixture.

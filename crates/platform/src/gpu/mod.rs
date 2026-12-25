@@ -38,8 +38,6 @@ pub mod target;
 #[cfg(any(test, feature = "test-support"))]
 pub mod testing;
 
-pub use resource::GpuDevice;
-
 /// Canonical generated graphics contracts, without duplicated ABI definitions.
 pub use neocogi_platform::render::abi;
 /// Canonical upload producers live beside the contracts, independently of resource realization.

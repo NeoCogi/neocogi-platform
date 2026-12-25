@@ -166,7 +166,8 @@ pub struct GLRenderer {
 }
 impl GLRenderer {
     /// Starts a concrete executor using already owned compatible physical context lifetime.
-    pub fn new(core: Rc<Core>, width: u32, height: u32) -> Result<Self, String> {
+    #[cfg(any(test, feature = "webgl"))]
+    pub(crate) fn new(core: Rc<Core>, width: u32, height: u32) -> Result<Self, String> {
         core.current()?;
         Ok(Self::from_current(core, width, height))
     }
@@ -191,6 +192,10 @@ impl GLRenderer {
     /// Shares hardware lifetime without rendering/submission or input authority.
     pub fn core(&self) -> Rc<Core> {
         self.core.clone()
+    }
+    /// Borrow the physical owner without adding a second core to the device.
+    pub(crate) fn core_ref(&self) -> &Rc<Core> {
+        &self.core
     }
     /// Native supported entries reselect the physical context after foreign activity or late drops.
     pub fn make_current(&self) -> Result<(), String> {

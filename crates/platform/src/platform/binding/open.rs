@@ -21,10 +21,6 @@ struct Permit {
     /// Wasm side instead of manufacturing an address from a JS handle.
     #[cfg(target_arch = "wasm32")]
     canvas: web_sys::HtmlCanvasElement,
-    /// Native tests observe the actual driver. The static WebGL host
-    /// also needs its exact context for event-time size observation.
-    #[cfg(any(test, feature = "test-support", target_arch = "wasm32"))]
-    observed: Rc<Cell<Weak<Device>>>,
 }
 
 /// Clear unused authorization if argument encoding or the call itself fails.
@@ -48,15 +44,6 @@ pub(in crate::platform) struct Services {
     gate: Gate,
 }
 
-/// A successful transfer carries the independent rendering projections.
-pub(in crate::platform) struct Opened {
-    /// All required identities were verified before input registration.
-    pub(in crate::platform) attached: Attached,
-    /// Short-lived typed access for the static DOM adapter or native tests.
-    #[cfg(any(test, feature = "test-support", target_arch = "wasm32"))]
-    pub(in crate::platform) device: Rc<Device>,
-}
-
 impl Selection {
     /// Query the factory through the verified writer, keeping the compiler
     /// paired with precisely that allocation until open_result returns.
@@ -78,7 +65,7 @@ impl Services {
     /// # Safety
     /// Each successful acquisition must satisfy the native contract of open.
     #[cfg(not(target_arch = "wasm32"))]
-    pub(in crate::platform) unsafe fn acquire(&self, source: ComRef<'_, IDrawableSourceAbi>) -> Result<Opened, OpenError> {
+    pub(in crate::platform) unsafe fn acquire(&self, source: ComRef<'_, IDrawableSourceAbi>) -> Result<Attached, OpenError> {
         let mut report = source.acquire_result(profile().drawable).into_result()?;
         OpenError::check(&report, "acquire drawable")?;
         let drawable = report.take_drawable().into_result()?;
@@ -98,16 +85,12 @@ impl Services {
         &self,
         drawable: &ComArc<IDrawableAbi>,
         #[cfg(target_arch = "wasm32")] canvas: &web_sys::HtmlCanvasElement,
-    ) -> Result<Opened, OpenError> {
-        #[cfg(any(test, feature = "test-support", target_arch = "wasm32"))]
-        let observed: Rc<Cell<Weak<Device>>> = Rc::default();
+    ) -> Result<Attached, OpenError> {
         let permit = Permit {
             compiler: identity(&self.compiler),
             drawable: identity(drawable),
             #[cfg(target_arch = "wasm32")]
             canvas: canvas.clone(),
-            #[cfg(any(test, feature = "test-support", target_arch = "wasm32"))]
-            observed: observed.clone(),
         };
         self.gate.0.set(Some(permit));
         let pending = Pending { gate: &self.gate };
@@ -118,13 +101,7 @@ impl Services {
         drop(pending);
         let mut report = report?;
         OpenError::check(&report, "open renderer")?;
-        let endpoint = report.take_endpoint().into_result()?;
-        let attached = Attached::bind(endpoint)?;
-        Ok(Opened {
-            attached,
-            #[cfg(any(test, feature = "test-support", target_arch = "wasm32"))]
-            device: observed.take().upgrade().ok_or(RENDER_E_EXPIRED)?,
-        })
+        Attached::bind(report.take_device().into_result()?).map_err(OpenError::from)
     }
 }
 
@@ -135,7 +112,7 @@ impl Gate {
         &self,
         drawable: SharedBorrow<'_, IDrawableAbi>,
         compiler: SharedBorrow<'_, ShaderCompilerAbi>,
-    ) -> Result<ComBox<IRenderEndpointResultAbi>, NcStatus> {
+    ) -> Result<ComBox<IRenderDeviceResultAbi>, NcStatus> {
         let permit = self.0.take().ok_or(NC_E_INVALID_ARG)?;
         if permit.compiler != compiler.allocation_key().as_ptr() as usize || permit.drawable != drawable.allocation_key().as_ptr() as usize {
             return Err(NC_E_INVALID_ARG);
@@ -147,17 +124,13 @@ impl Gate {
         #[cfg(not(target_arch = "wasm32"))]
         // SAFETY: the one-shot permit checked both retained arguments,
         // whose live owners span the entire private call.
-        let gpu = unsafe { endpoint::execute::Gpu::open(drawable, profile().drawable, actual) };
+        let device = unsafe { endpoint::NativeDevice::open(drawable, actual, profile(), compiler) };
         #[cfg(target_arch = "wasm32")]
-        let gpu = endpoint::execute::Gpu::from_canvas(permit.canvas, Some(drawable)).map_err(OpenError::from);
-        let gpu = match gpu {
-            Ok(gpu) => gpu,
-            Err(error) => return render_endpoint_result(Err(error.report()?)),
-        };
-        let device = endpoint::assemble(gpu, profile().writer.target, compiler)?;
-        #[cfg(any(test, feature = "test-support", target_arch = "wasm32"))]
-        permit.observed.set(Rc::downgrade(&device));
-        render_endpoint_result(Ok(endpoint::export(device)?))
+        let device = endpoint::NativeDevice::open_canvas(permit.canvas, drawable, profile(), compiler);
+        render_device_result(match device {
+            Ok(device) => Ok(device),
+            Err(e) => Err(e.report()?),
+        })
     }
 }
 
@@ -202,7 +175,6 @@ mod tests {
             services.gate.0.set(Some(Permit {
                 drawable: identity(drawable),
                 compiler: identity(&services.compiler),
-                observed: Rc::default(),
             }))
         };
         let compiler = &services.compiler;
@@ -219,7 +191,7 @@ mod tests {
         let mut report = open(&first, compiler).unwrap();
         for _ in 0..2 {
             assert_eq!(report.status().into_result().unwrap(), PLATFORM_E_BACKEND.code());
-            assert_eq!(report.take_endpoint().into_result().err(), Some(PLATFORM_E_BACKEND));
+            assert_eq!(report.take_device().into_result().err(), Some(PLATFORM_E_BACKEND));
         }
         assert_eq!(calls.get(), 2);
     }
@@ -234,7 +206,7 @@ mod tests {
         let root = activate().unwrap();
         let first = root.create_window(NcCopyFromBufferOffset::new(0, b"registered"), size).unwrap();
         drop(root);
-        assert!(first.size().into_result().unwrap().width > 0);
+        assert!(first.window.size().into_result().unwrap().width > 0);
         drop(first);
         let sdl = sdl2::init().unwrap();
         let video = sdl.video().unwrap();
@@ -245,30 +217,29 @@ mod tests {
             #[cfg(not(feature = "glow"))]
             let drawable = window::sdl::native::drawable(&window).unwrap();
             let services = Selection::Direct.services().unwrap();
-            let observed: Rc<Cell<Weak<Device>>> = Rc::default();
             services.gate.0.set(Some(Permit {
                 compiler: identity(&services.compiler),
                 drawable: identity(&drawable),
-                observed: observed.clone(),
             }));
             let mut report = services
                 .backend
                 .open_result(SharedBorrow::from_arc(&drawable), SharedBorrow::from_arc(&services.compiler))
                 .into_result()
                 .unwrap();
+            let observed = drawable.downgrade();
             drop((services, drawable, window));
-            let device = observed.take();
-            assert!(device.upgrade().is_some());
+
+            assert!(observed.upgrade().unwrap().is_some());
             if take {
-                let endpoint = report.take_endpoint().into_result().unwrap();
-                assert_eq!(report.take_endpoint().into_result().err(), Some(RENDER_E_STATE));
+                let endpoint = report.take_device().into_result().unwrap();
+                assert_eq!(report.take_device().into_result().err(), Some(RENDER_E_STATE));
                 drop(report);
-                assert!(device.upgrade().is_some());
+                assert!(observed.upgrade().unwrap().is_some());
                 drop(endpoint);
             } else {
                 drop(report);
             }
-            assert!(device.upgrade().is_none());
+            assert!(observed.upgrade().unwrap().is_none());
         }
     }
 }

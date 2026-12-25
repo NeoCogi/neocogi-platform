@@ -148,11 +148,10 @@ fn canonical_signed_derivatives_match_window_and_texture_pixels() {
         8,
     )
     .unwrap();
-    let gpu = crate::gpu::GpuDevice::new(renderer.core()).unwrap();
+    let mut gpu = crate::gpu::testing::TestDevice::<crate::gpu::backends::glow::Backend>::new(renderer.core()).unwrap();
     let domain = gpu
-        .create_group(
+        .group(
             Default::default(),
-            gpu.surface_target(neocogi_platform::render::abi::RenderSurfaceKind::Framebuffer).unwrap(),
             neocogi_platform::render::abi::RenderGroupPermissions {
                 clear_color: true,
                 write_color: true,
@@ -164,7 +163,7 @@ fn canonical_signed_derivatives_match_window_and_texture_pixels() {
         .unwrap();
     let resources = domain.resources().into_result().unwrap();
     for case in derivatives::cases() {
-        let owner = derivatives::block(&gpu, &resources, &case.source);
+        let owner = derivatives::block(&mut gpu, &resources, &case.source);
         let snapshot = gpu.block_snapshot(owner.as_com_ref()).unwrap();
         for offscreen in [false, true] {
             let prepared = renderer.prepare_block(&snapshot, offscreen).unwrap();
@@ -193,7 +192,7 @@ fn canonical_signed_derivatives_match_window_and_texture_pixels() {
         }
     }
     for case in crate::gpu::testing::optimization::cases() {
-        let owner = crate::gpu::testing::optimization::block(&gpu, &resources, &case);
+        let owner = crate::gpu::testing::optimization::block(&mut gpu, &resources, &case);
         let snapshot = gpu.block_snapshot(owner.as_com_ref()).unwrap();
         for offscreen in [false, true] {
             let prepared = renderer.prepare_block(&snapshot, offscreen).unwrap();
@@ -255,11 +254,10 @@ fn ui_draws_clears_and_uploads_survive_application_gl_state() {
         8,
     )
     .unwrap();
-    let gpu = crate::gpu::GpuDevice::new(renderer.core()).unwrap();
+    let mut gpu = crate::gpu::testing::TestDevice::<crate::gpu::backends::glow::Backend>::new(renderer.core()).unwrap();
     let domain = gpu
-        .create_group(
+        .group(
             Default::default(),
-            gpu.surface_target(neocogi_platform::render::abi::RenderSurfaceKind::Framebuffer).unwrap(),
             neocogi_platform::render::abi::RenderGroupPermissions {
                 clear_color: true,
                 write_color: true,
@@ -271,7 +269,7 @@ fn ui_draws_clears_and_uploads_survive_application_gl_state() {
         .unwrap();
     let resources = domain.resources().into_result().unwrap();
     let root = crate::gpu::abi::Rect { x: 1, y: 1, width: 6, height: 6 };
-    let block = sampled::block(&gpu, &resources, root, crate::gpu::abi::Size { width: 1, height: 1 }, &[255, 0, 0, 255]);
+    let block = sampled::block(&mut gpu, &resources, root, crate::gpu::abi::Size { width: 1, height: 1 }, &[255, 0, 0, 255]);
     foreign.bind();
     let prepared = renderer.prepare_block(&gpu.block_snapshot(block.as_com_ref()).unwrap(), false).unwrap();
     let info = FrameInfo::try_new(Dimensioni::new(8, 8), color(17, 19, 23, 255)).unwrap();
@@ -308,7 +306,6 @@ fn native_completion_owns_resource_and_command_charges() {
     let _session = NATIVE_SESSION.lock().unwrap_or_else(|error| error.into_inner());
     use neocogi_com_sdk::NcCopyFromBufferOffset;
     use crate::gpu::{
-        GpuDevice,
         abi::*,
         source::{Bytes, PipelineDesc},
     };
@@ -340,13 +337,9 @@ fn native_completion_owns_resource_and_command_charges() {
         UploadOnly,
     }
     for path in [CompletionPath::Finish, CompletionPath::Abandon, CompletionPath::UploadOnly] {
-        let device = GpuDevice::new(renderer.core()).unwrap();
+        let mut device = crate::gpu::testing::TestDevice::<crate::gpu::backends::glow::Backend>::new(renderer.core()).unwrap();
         let controller = device
-            .create_group(
-                RenderGroupLimits::default(),
-                device.surface_target(neocogi_platform::render::abi::RenderSurfaceKind::Framebuffer).unwrap(),
-                neocogi_platform::render::abi::RenderGroupPermissions::default(),
-            )
+            .group(RenderGroupLimits::default(), neocogi_platform::render::abi::RenderGroupPermissions::default())
             .unwrap();
         let resources = controller.resources().into_result().unwrap();
         let source = Bytes::source(
@@ -359,11 +352,21 @@ fn native_completion_owns_resource_and_command_charges() {
   (fragment fs () (returns vec4 (location 0)) (return (vec4 1.0 0.0 0.0 1.0))))"#
                 .to_vec(),
         );
-        let vs = resources
-            .create_shader(GpuShaderStage::Vertex, source.as_com_ref(), NcCopyFromBufferOffset::new(0, b"vs"))
+        let vs = device
+            .create_shader(
+                resources.as_com_ref(),
+                GpuShaderStage::Vertex,
+                source.as_com_ref(),
+                NcCopyFromBufferOffset::new(0, b"vs"),
+            )
             .unwrap();
-        let fs = resources
-            .create_shader(GpuShaderStage::Fragment, source.as_com_ref(), NcCopyFromBufferOffset::new(0, b"fs"))
+        let fs = device
+            .create_shader(
+                resources.as_com_ref(),
+                GpuShaderStage::Fragment,
+                source.as_com_ref(),
+                NcCopyFromBufferOffset::new(0, b"fs"),
+            )
             .unwrap();
         let desc = PipelineDesc {
             bindings: vec![GpuShaderBinding {
@@ -375,32 +378,31 @@ fn native_completion_owns_resource_and_command_charges() {
         }
         .source()
         .unwrap();
-        let pipeline = resources
-            .create_pipeline(desc.as_com_ref(), vs.as_com_ref(), fs.as_com_ref())
+        let pipeline = device
+            .create_pipeline(resources.as_com_ref(), desc.as_com_ref(), vs.as_com_ref(), fs.as_com_ref())
             .into_result()
             .unwrap();
-        let mut recording = device.broker().begin_frame().into_result().unwrap();
+        let mut recording = device.begin_frame().into_result().unwrap();
         let rect = Rect { x: 1, y: 1, width: 6, height: 6 };
-        let mut session = recording
-            .begin_view(RenderViewRoot { local: rect, target: rect }, resources.as_com_ref())
+        let mut view = device
+            .begin_view(recording.as_com_mut(), RenderViewRoot { local: rect, target: rect }, resources.as_com_ref())
             .into_result()
             .unwrap();
-        let mut view = session.view().into_result().unwrap();
-        view.bind_pipeline(pipeline.as_com_ref()).into_result().unwrap();
-        let _uniform = crate::gpu::testing::bind_uniform(resources.as_com_ref(), &mut view, GpuShaderStage::Vertex, 0, &[0; 16]).unwrap();
-        view.draw(3, 1, 0).into_result().unwrap();
+        device.bind_pipeline(view.as_com_mut(), pipeline.as_com_ref()).into_result().unwrap();
+        let _uniform = crate::gpu::testing::bind_uniform(&mut device, resources.as_com_ref(), &mut view, GpuShaderStage::Vertex, 0, &[0; 16]).unwrap();
+        device.draw(view.as_com_mut(), 3, 1, 0).into_result().unwrap();
         drop(_uniform);
-        view.finish().into_result().unwrap();
-        let owner = session.take_block().into_result().unwrap();
-        recording.finish().into_result().unwrap();
+        device.end_view(view.as_com_mut()).into_result().unwrap();
+        let owner = device.take_block(recording.as_com_mut()).into_result().unwrap();
+        device.end_frame(recording.as_com_mut()).into_result().unwrap();
         let block = device.block_snapshot(owner.as_com_ref()).unwrap();
         let prepared = renderer.prepare_block(&block, false).unwrap();
-        drop((view, session, recording, owner, block, pipeline, vs, fs));
+        drop((view, recording, owner, block, pipeline, vs, fs));
         let pending = device.recording_usage(resources.as_com_ref()).unwrap().0;
         assert!(pending > 0);
         // The executor must own issued work after the last public/prepared owner
         // disappears, before any subsequent fence poll is allowed to release it.
-        let assert_retained = || {
+        let mut assert_retained = || {
             assert!(device.live_bytes(resources.as_com_ref()).unwrap() > 0, "{path:?}");
             assert_eq!(device.recording_usage(resources.as_com_ref()).unwrap(), (pending, 0), "{path:?}");
         };
@@ -450,7 +452,6 @@ fn dynamic_shader_indices_cannot_escape_uniform_or_private_storage() {
     let _session = NATIVE_SESSION.lock().unwrap_or_else(|error| error.into_inner());
     use neocogi_com_sdk::NcCopyFromBufferOffset;
     use crate::gpu::{
-        GpuDevice,
         abi::*,
         source::{Bytes, PipelineDesc},
     };
@@ -469,13 +470,9 @@ fn dynamic_shader_indices_cannot_escape_uniform_or_private_storage() {
         8,
     )
     .unwrap();
-    let gpu = GpuDevice::new(renderer.core()).unwrap();
+    let mut gpu = crate::gpu::testing::TestDevice::<crate::gpu::backends::glow::Backend>::new(renderer.core()).unwrap();
     let controller = gpu
-        .create_group(
-            RenderGroupLimits::default(),
-            gpu.surface_target(neocogi_platform::render::abi::RenderSurfaceKind::Framebuffer).unwrap(),
-            neocogi_platform::render::abi::RenderGroupPermissions::default(),
-        )
+        .group(RenderGroupLimits::default(), neocogi_platform::render::abi::RenderGroupPermissions::default())
         .unwrap();
     let resources = controller.resources().into_result().unwrap();
     let source = Bytes::source(
@@ -491,11 +488,21 @@ fn dynamic_shader_indices_cannot_escape_uniform_or_private_storage() {
     (return (+ (index (. data items) (. (. data indices) y)) (index local 0)))))"#
             .to_vec(),
     );
-    let vs = resources
-        .create_shader(GpuShaderStage::Vertex, source.as_com_ref(), NcCopyFromBufferOffset::new(0, b"vs"))
+    let vs = gpu
+        .create_shader(
+            resources.as_com_ref(),
+            GpuShaderStage::Vertex,
+            source.as_com_ref(),
+            NcCopyFromBufferOffset::new(0, b"vs"),
+        )
         .unwrap();
-    let fs = resources
-        .create_shader(GpuShaderStage::Fragment, source.as_com_ref(), NcCopyFromBufferOffset::new(0, b"fs"))
+    let fs = gpu
+        .create_shader(
+            resources.as_com_ref(),
+            GpuShaderStage::Fragment,
+            source.as_com_ref(),
+            NcCopyFromBufferOffset::new(0, b"fs"),
+        )
         .unwrap();
     let desc = PipelineDesc {
         bindings: vec![GpuShaderBinding {
@@ -507,28 +514,27 @@ fn dynamic_shader_indices_cannot_escape_uniform_or_private_storage() {
     }
     .source()
     .unwrap();
-    let pipeline = resources
-        .create_pipeline(desc.as_com_ref(), vs.as_com_ref(), fs.as_com_ref())
+    let pipeline = gpu
+        .create_pipeline(resources.as_com_ref(), desc.as_com_ref(), vs.as_com_ref(), fs.as_com_ref())
         .into_result()
         .unwrap();
-    let mut recording = gpu.broker().begin_frame().into_result().unwrap();
+    let mut recording = gpu.begin_frame().into_result().unwrap();
     let root = Rect { x: 0, y: 0, width: 8, height: 8 };
-    let mut session = recording
-        .begin_view(RenderViewRoot { local: root, target: root }, resources.as_com_ref())
+    let mut view = gpu
+        .begin_view(recording.as_com_mut(), RenderViewRoot { local: root, target: root }, resources.as_com_ref())
         .into_result()
         .unwrap();
-    let mut view = session.view().into_result().unwrap();
-    view.bind_pipeline(pipeline.as_com_ref()).into_result().unwrap();
+    gpu.bind_pipeline(view.as_com_mut(), pipeline.as_com_ref()).into_result().unwrap();
     let mut bytes = vec![0; 32];
     for index in [2u32, 999, 0, 0] {
         bytes.extend_from_slice(&index.to_le_bytes());
     }
-    let _uniform = crate::gpu::testing::bind_uniform(resources.as_com_ref(), &mut view, GpuShaderStage::Fragment, 0, &bytes).unwrap();
-    view.draw(3, 1, 0).into_result().unwrap();
+    let _uniform = crate::gpu::testing::bind_uniform(&mut gpu, resources.as_com_ref(), &mut view, GpuShaderStage::Fragment, 0, &bytes).unwrap();
+    gpu.draw(view.as_com_mut(), 3, 1, 0).into_result().unwrap();
     drop(_uniform);
-    view.finish().into_result().unwrap();
-    let owner = session.take_block().into_result().unwrap();
-    recording.finish().into_result().unwrap();
+    gpu.end_view(view.as_com_mut()).into_result().unwrap();
+    let owner = gpu.take_block(recording.as_com_mut()).into_result().unwrap();
+    gpu.end_frame(recording.as_com_mut()).into_result().unwrap();
     let prepared = renderer.prepare_block(&gpu.block_snapshot(owner.as_com_ref()).unwrap(), false).unwrap();
     let info = FrameInfo::try_new(Dimensioni::new(8, 8), color(0, 0, 0, 255)).unwrap();
     let mut frame = renderer.frame(info).unwrap();
@@ -545,7 +551,6 @@ fn fragment_identifiers_containing_builtin_names_compile_and_render() {
     let _session = NATIVE_SESSION.lock().unwrap_or_else(|error| error.into_inner());
     use neocogi_com_sdk::NcCopyFromBufferOffset;
     use crate::gpu::{
-        GpuDevice,
         abi::*,
         source::{Bytes, PipelineDesc},
     };
@@ -564,13 +569,9 @@ fn fragment_identifiers_containing_builtin_names_compile_and_render() {
         8,
     )
     .unwrap();
-    let gpu = GpuDevice::new(renderer.core()).unwrap();
+    let mut gpu = crate::gpu::testing::TestDevice::<crate::gpu::backends::glow::Backend>::new(renderer.core()).unwrap();
     let controller = gpu
-        .create_group(
-            RenderGroupLimits::default(),
-            gpu.surface_target(neocogi_platform::render::abi::RenderSurfaceKind::Framebuffer).unwrap(),
-            neocogi_platform::render::abi::RenderGroupPermissions::default(),
-        )
+        .group(RenderGroupLimits::default(), neocogi_platform::render::abi::RenderGroupPermissions::default())
         .unwrap();
     let resources = controller.resources().into_result().unwrap();
     let source = Bytes::source(
@@ -582,29 +583,38 @@ fn fragment_identifiers_containing_builtin_names_compile_and_render() {
   (fragment fs () (returns vec4 (location 0)) (return (my_gl_FragCoord_color (vec4 0.25 0.5 0.75 1.0)))))"#
             .to_vec(),
     );
-    let vs = resources
-        .create_shader(GpuShaderStage::Vertex, source.as_com_ref(), NcCopyFromBufferOffset::new(0, b"vs"))
+    let vs = gpu
+        .create_shader(
+            resources.as_com_ref(),
+            GpuShaderStage::Vertex,
+            source.as_com_ref(),
+            NcCopyFromBufferOffset::new(0, b"vs"),
+        )
         .unwrap();
-    let fs = resources
-        .create_shader(GpuShaderStage::Fragment, source.as_com_ref(), NcCopyFromBufferOffset::new(0, b"fs"))
+    let fs = gpu
+        .create_shader(
+            resources.as_com_ref(),
+            GpuShaderStage::Fragment,
+            source.as_com_ref(),
+            NcCopyFromBufferOffset::new(0, b"fs"),
+        )
         .unwrap();
     let desc = PipelineDesc::default().source().unwrap();
-    let pipeline = resources
-        .create_pipeline(desc.as_com_ref(), vs.as_com_ref(), fs.as_com_ref())
+    let pipeline = gpu
+        .create_pipeline(resources.as_com_ref(), desc.as_com_ref(), vs.as_com_ref(), fs.as_com_ref())
         .into_result()
         .unwrap();
-    let mut recording = gpu.broker().begin_frame().into_result().unwrap();
+    let mut recording = gpu.begin_frame().into_result().unwrap();
     let root = Rect { x: 0, y: 0, width: 8, height: 8 };
-    let mut session = recording
-        .begin_view(RenderViewRoot { local: root, target: root }, resources.as_com_ref())
+    let mut view = gpu
+        .begin_view(recording.as_com_mut(), RenderViewRoot { local: root, target: root }, resources.as_com_ref())
         .into_result()
         .unwrap();
-    let mut view = session.view().into_result().unwrap();
-    view.bind_pipeline(pipeline.as_com_ref()).into_result().unwrap();
-    view.draw(3, 1, 0).into_result().unwrap();
-    view.finish().into_result().unwrap();
-    let owner = session.take_block().into_result().unwrap();
-    recording.finish().into_result().unwrap();
+    gpu.bind_pipeline(view.as_com_mut(), pipeline.as_com_ref()).into_result().unwrap();
+    gpu.draw(view.as_com_mut(), 3, 1, 0).into_result().unwrap();
+    gpu.end_view(view.as_com_mut()).into_result().unwrap();
+    let owner = gpu.take_block(recording.as_com_mut()).into_result().unwrap();
+    gpu.end_frame(recording.as_com_mut()).into_result().unwrap();
     let prepared = renderer.prepare_block(&gpu.block_snapshot(owner.as_com_ref()).unwrap(), false).unwrap();
     let info = FrameInfo::try_new(Dimensioni::new(8, 8), color(0, 0, 0, 255)).unwrap();
     let mut frame = renderer.frame(info).unwrap();
@@ -661,16 +671,16 @@ fn shader_handoff_adapts_varied_glsl_and_culling() {
     }
 }
 
-/// One adapter realizes independently valid logical producers without numeric cache aliasing.
+/// One device keeps allocations from two independent resource groups distinct.
 #[test]
 #[ignore = "requires native GL ES3; run with SDL_VIDEODRIVER=offscreen"]
-fn independent_logical_devices_keep_distinct_native_resources() {
+fn independent_groups_keep_distinct_native_resources() {
     let _session = NATIVE_SESSION.lock().unwrap_or_else(|error| error.into_inner());
     let sdl = sdl2::init().unwrap();
     let video = sdl.video().unwrap();
     video.gl_attr().set_context_profile(sdl2::video::GLProfile::GLES);
     video.gl_attr().set_context_version(3, 0);
-    let window = video.window("independent logical producers", 8, 8).opengl().hidden().build().unwrap();
+    let window = video.window("independent resource groups", 8, 8).opengl().hidden().build().unwrap();
     let _context = window.gl_create_context().unwrap();
     // SAFETY: all native resources are released before the owning current SDL context.
     let gl = Rc::new(unsafe { glow::Context::from_loader_function(|name| video.gl_get_proc_address(name).cast()) });
@@ -684,19 +694,15 @@ fn independent_logical_devices_keep_distinct_native_resources() {
     let mut owners = Vec::new();
     let mut snapshots = Vec::new();
     let root = crate::gpu::abi::Rect { x: 0, y: 0, width: 8, height: 8 };
+    let mut gpu = crate::gpu::testing::TestDevice::<crate::gpu::backends::glow::Backend>::new(renderer.core()).unwrap();
     for rgba in [[255, 0, 0, 255], [0, 0, 255, 255]] {
-        let gpu = crate::gpu::GpuDevice::new(renderer.core()).unwrap();
         let domain = gpu
-            .create_group(
-                Default::default(),
-                gpu.surface_target(neocogi_platform::render::abi::RenderSurfaceKind::Framebuffer).unwrap(),
-                neocogi_platform::render::abi::RenderGroupPermissions::default(),
-            )
+            .group(Default::default(), neocogi_platform::render::abi::RenderGroupPermissions::default())
             .unwrap();
         let resources = domain.resources().into_result().unwrap();
-        let owner = sampled::block(&gpu, &resources, root, crate::gpu::abi::Size { width: 1, height: 1 }, &rgba);
+        let owner = sampled::block(&mut gpu, &resources, root, crate::gpu::abi::Size { width: 1, height: 1 }, &rgba);
         snapshots.push(gpu.block_snapshot(owner.as_com_ref()).unwrap());
-        owners.push((gpu, domain, resources, owner));
+        owners.push((domain, resources, owner));
     }
     for (snapshot, expected) in snapshots.iter().zip([[255, 0, 0, 255], [0, 0, 255, 255]]) {
         let prepared = renderer.prepare_block(snapshot, false).unwrap();
@@ -862,7 +868,7 @@ fn explicit_finish_reports_retirement_and_preserves_primary_errors() {
 #[test]
 #[ignore = "requires native GL ES3; run with SDL_VIDEODRIVER=offscreen"]
 fn absent_initial_images_are_native_zero_without_a_cpu_zero_payload() {
-    use crate::gpu::{GpuDevice, abi::*};
+    use crate::gpu::{abi::*};
     let _session = NATIVE_SESSION.lock().unwrap_or_else(|error| error.into_inner());
     let sdl = sdl2::init().unwrap();
     let video = sdl.video().unwrap();
@@ -880,17 +886,13 @@ fn absent_initial_images_are_native_zero_without_a_cpu_zero_payload() {
         4,
     )
     .unwrap();
-    let device = GpuDevice::new(renderer.core()).unwrap();
+    let mut device = crate::gpu::testing::TestDevice::<crate::gpu::backends::glow::Backend>::new(renderer.core()).unwrap();
     let owner = device
-        .create_group(
-            RenderGroupLimits::default(),
-            device.surface_target(neocogi_platform::render::abi::RenderSurfaceKind::Framebuffer).unwrap(),
-            neocogi_platform::render::abi::RenderGroupPermissions::default(),
-        )
+        .group(RenderGroupLimits::default(), neocogi_platform::render::abi::RenderGroupPermissions::default())
         .unwrap();
     let resources = owner.resources().into_result().unwrap();
     let block = sampled::block_initial(
-        &device,
+        &mut device,
         &resources,
         crate::gpu::abi::Rect { x: 0, y: 0, width: 4, height: 4 },
         Size { width: 2, height: 2 },
@@ -938,20 +940,16 @@ fn late_native_owners_preserve_their_context_and_next_driver_reselects_its_own()
     // SAFETY: Transfer the unique context whose dispatch was just loaded.
     let core_a = unsafe { Core::from_sdl(gl_a, window_a, context_a) }.unwrap();
     let weak_a = Rc::downgrade(&core_a);
-    let metadata_a = core_a.identity().clone();
     let mut renderer_a = GLRenderer::new(core_a, 4, 4).unwrap();
-    let gpu_a = crate::gpu::GpuDevice::new(renderer_a.core()).unwrap();
+    let mut gpu_a = crate::gpu::testing::TestDevice::<crate::gpu::backends::glow::Backend>::new(renderer_a.core()).unwrap();
+    let metadata_a = gpu_a.driver_identity().into_result().unwrap();
     let domain_a = gpu_a
-        .create_group(
-            Default::default(),
-            gpu_a.surface_target(neocogi_platform::render::abi::RenderSurfaceKind::Framebuffer).unwrap(),
-            neocogi_platform::render::abi::RenderGroupPermissions::default(),
-        )
+        .group(Default::default(), neocogi_platform::render::abi::RenderGroupPermissions::default())
         .unwrap();
     let resources_a = domain_a.resources().into_result().unwrap();
     let root = crate::gpu::abi::Rect { x: 0, y: 0, width: 4, height: 4 };
     let size = crate::gpu::abi::Size { width: 1, height: 1 };
-    let block_a = sampled::block(&gpu_a, &resources_a, root, size, &[255, 0, 0, 255]);
+    let block_a = sampled::block(&mut gpu_a, &resources_a, root, size, &[255, 0, 0, 255]);
     let snapshot_a = gpu_a.block_snapshot(block_a.as_com_ref()).unwrap();
     let prepared_a = renderer_a.prepare_block(&snapshot_a, false).unwrap();
     drop((renderer_a, snapshot_a, block_a, resources_a, domain_a, gpu_a));
@@ -963,18 +961,14 @@ fn late_native_owners_preserve_their_context_and_next_driver_reselects_its_own()
     let gl_b = Rc::new(unsafe { glow::Context::from_loader_function(|name| video.gl_get_proc_address(name).cast()) });
     // SAFETY: B's unique physical owner and matching dispatch move together.
     let core_b = unsafe { Core::from_sdl(gl_b.clone(), window_b, context_b) }.unwrap();
-    assert_ne!(metadata_a.as_raw().object, core_b.identity().as_raw().object);
     let mut renderer_b = GLRenderer::new(core_b, 4, 4).unwrap();
-    let gpu_b = crate::gpu::GpuDevice::new(renderer_b.core()).unwrap();
+    let mut gpu_b = crate::gpu::testing::TestDevice::<crate::gpu::backends::glow::Backend>::new(renderer_b.core()).unwrap();
+    assert_ne!(metadata_a.as_raw().object, gpu_b.driver_identity().into_result().unwrap().as_raw().object);
     let domain_b = gpu_b
-        .create_group(
-            Default::default(),
-            gpu_b.surface_target(neocogi_platform::render::abi::RenderSurfaceKind::Framebuffer).unwrap(),
-            neocogi_platform::render::abi::RenderGroupPermissions::default(),
-        )
+        .group(Default::default(), neocogi_platform::render::abi::RenderGroupPermissions::default())
         .unwrap();
     let resources_b = domain_b.resources().into_result().unwrap();
-    let block_b = sampled::block(&gpu_b, &resources_b, root, size, &[0, 255, 0, 255]);
+    let block_b = sampled::block(&mut gpu_b, &resources_b, root, size, &[0, 255, 0, 255]);
     let snapshot_b = gpu_b.block_snapshot(block_b.as_com_ref()).unwrap();
     let prepared_b = renderer_b.prepare_block(&snapshot_b, false).unwrap();
     let rejected_info = FrameInfo::try_new(Dimensioni::new(4, 4), color(0, 0, 0, 255)).unwrap();
@@ -1011,11 +1005,10 @@ fn unsubmitted_target_variants_release_the_source_and_all_charges() {
     let gl = Rc::new(unsafe { glow::Context::from_loader_function(|name| video.gl_get_proc_address(name).cast()) });
     let core = unsafe { Core::from_sdl(gl, window, context) }.unwrap();
     let mut renderer = GLRenderer::new(core, 8, 8).unwrap();
-    let gpu = crate::gpu::GpuDevice::new(renderer.core()).unwrap();
+    let mut gpu = crate::gpu::testing::TestDevice::<crate::gpu::backends::glow::Backend>::new(renderer.core()).unwrap();
     let domain = gpu
-        .create_group(
+        .group(
             Default::default(),
-            gpu.surface_target(neocogi_platform::render::abi::RenderSurfaceKind::Framebuffer).unwrap(),
             neocogi_platform::render::abi::RenderGroupPermissions {
                 clear_color: true,
                 write_color: true,
@@ -1028,7 +1021,7 @@ fn unsubmitted_target_variants_release_the_source_and_all_charges() {
     let resources = domain.resources().into_result().unwrap();
     let shader = &derivatives::cases()[0].source;
     for _ in 0..8 {
-        let owner = derivatives::block(&gpu, &resources, shader);
+        let owner = derivatives::block(&mut gpu, &resources, shader);
         let snapshot = gpu.block_snapshot(owner.as_com_ref()).unwrap();
         let crate::gpu::command::Command::Draw(draw) = &snapshot.commands()[0] else {
             panic!("draw")
@@ -1044,6 +1037,7 @@ fn unsubmitted_target_variants_release_the_source_and_all_charges() {
             "target adaptation needs separate native programs"
         );
         drop((snapshot, owner));
+        gpu.tables();
         assert!(source.upgrade().is_none(), "native programs must not retain their source version");
         assert!(gpu.live_bytes(resources.as_com_ref()).unwrap() > 0);
         drop((window, texture, repeated));
@@ -1051,7 +1045,7 @@ fn unsubmitted_target_variants_release_the_source_and_all_charges() {
         assert_eq!(gpu.live_bytes(resources.as_com_ref()).unwrap(), 0);
         assert_eq!(gpu.recording_usage(resources.as_com_ref()).unwrap(), (0, 0));
     }
-    let owner = sampled::zero_storage_block(&gpu, &resources);
+    let owner = sampled::zero_storage_block(&mut gpu, &resources);
     let prepared = renderer.prepare_block(&gpu.block_snapshot(owner.as_com_ref()).unwrap(), true).unwrap();
     let output = renderer.create_render_texture(Size { width: 8, height: 8 }).unwrap();
     let mut frame = renderer
@@ -1082,11 +1076,10 @@ fn exact_texel_reads_keep_coordinate_bounds_on_both_targets() {
         8,
     )
     .unwrap();
-    let gpu = crate::gpu::GpuDevice::new(renderer.core()).unwrap();
+    let mut gpu = crate::gpu::testing::TestDevice::<crate::gpu::backends::glow::Backend>::new(renderer.core()).unwrap();
     let domain = gpu
-        .create_group(
+        .group(
             Default::default(),
-            gpu.surface_target(neocogi_platform::render::abi::RenderSurfaceKind::Framebuffer).unwrap(),
             neocogi_platform::render::abi::RenderGroupPermissions {
                 clear_color: true,
                 write_color: true,
@@ -1098,7 +1091,7 @@ fn exact_texel_reads_keep_coordinate_bounds_on_both_targets() {
         .unwrap();
     let resources = domain.resources().into_result().unwrap();
     for case in sampled::load_cases() {
-        let owner = sampled::load_block(&gpu, &resources, &case);
+        let owner = sampled::load_block(&mut gpu, &resources, &case);
         let snapshot = gpu.block_snapshot(owner.as_com_ref()).unwrap();
         for offscreen in [false, true] {
             let prepared = renderer.prepare_block(&snapshot, offscreen).unwrap();
@@ -1134,7 +1127,7 @@ fn exact_texel_reads_keep_coordinate_bounds_on_both_targets() {
     }
 }
 
-/// Exercise real VAO deletion on a shared context, including the safe
+/// Exercise real VAO deletion across consecutive frames, including the safe
 /// forgotten-frame path. Fences retain charges independently of VAO state.
 #[test]
 #[ignore = "requires SDL GL; run with SDL_VIDEODRIVER=offscreen"]
@@ -1155,11 +1148,10 @@ fn frame_arrays_end_before_indexed_buffer_retirement() {
         8,
     )
     .unwrap();
-    let gpu = crate::gpu::GpuDevice::new(renderer.core()).unwrap();
+    let mut gpu = crate::gpu::testing::TestDevice::<crate::gpu::backends::glow::Backend>::new(renderer.core()).unwrap();
     let domain = gpu
-        .create_group(
+        .group(
             Default::default(),
-            gpu.surface_target(neocogi_platform::render::abi::RenderSurfaceKind::Framebuffer).unwrap(),
             neocogi_platform::render::abi::RenderGroupPermissions {
                 clear_color: true,
                 write_color: true,
@@ -1185,9 +1177,8 @@ fn frame_arrays_end_before_indexed_buffer_retirement() {
     renderer.fail_begin = true;
     assert!(renderer.frame(info).is_err());
     assert!(renderer.generic.frame_array().is_none());
-    let mut peer = GLRenderer::new(renderer.core(), 8, 8).unwrap();
-    let prepare = |renderer: &mut GLRenderer| {
-        let owner = crate::gpu::testing::sampled::zero_storage_block(&gpu, &resources);
+    let mut prepare = |renderer: &mut GLRenderer| {
+        let owner = crate::gpu::testing::sampled::zero_storage_block(&mut gpu, &resources);
         let block = gpu.block_snapshot(owner.as_com_ref()).unwrap();
         renderer.prepare_block(&block, false).unwrap()
     };
@@ -1218,36 +1209,38 @@ fn frame_arrays_end_before_indexed_buffer_retirement() {
             .into_iter()
             .find(|case| case.name == "subscript_white")
             .unwrap();
-        let owner = crate::gpu::testing::optimization::block(&gpu, &resources, &case);
+        let owner = crate::gpu::testing::optimization::block(&mut gpu, &resources, &case);
         renderer.prepare_block(&gpu.block_snapshot(owner.as_com_ref()).unwrap(), false).unwrap()
     };
     let mut first = renderer.frame(info).unwrap();
     first.execute_block(&prepared);
     let a = name(&first);
-    let mut second = peer.frame(info).unwrap();
+    first.finish().unwrap();
+    assert!(!live(a));
+    // Retire the first submission before injecting a timeout for the next.
+    // SAFETY: the fixture still owns this current context.
+    unsafe { gl.finish() };
+    renderer.maintain().unwrap();
+    let mut second = renderer.frame(info).unwrap();
     second.execute_block(&prepared);
     second.execute_block(&prepared);
     let b = name(&second);
-    assert_ne!(a, b);
-    assert!(live(a) && live(b));
+    assert!(live(b));
     assert_eq!(pixel(&gl, 6, 4), [255, 0, 0, 255]);
     // Narrow to zero attributes without replacing the frame array.
     second.execute_block(&procedural);
     assert_eq!(name(&second), b);
     assert_eq!(pixel(&gl, 6, 4), [255; 4]);
     drop((prepared, procedural));
-    first.finish().unwrap();
-    assert!(!live(a) && live(b));
     std::mem::forget(second);
     let timeout = WaitOverride::first(glow::TIMEOUT_EXPIRED);
-    peer.maintain().unwrap();
+    renderer.maintain().unwrap();
     assert_eq!(timeout.calls(), 1);
     assert!(!live(b));
     drop(timeout);
-    renderer.maintain().unwrap();
     assert!(gpu.live_bytes(resources.as_com_ref()).unwrap() > 0);
     let timeout = WaitOverride::first(glow::TIMEOUT_EXPIRED);
-    let next = peer.frame(info).unwrap();
+    let next = renderer.frame(info).unwrap();
     assert_eq!(timeout.calls(), 1);
     drop(timeout);
     // SAFETY: Only query names on their own current context.
@@ -1255,7 +1248,6 @@ fn frame_arrays_end_before_indexed_buffer_retirement() {
     next.finish().unwrap();
     // SAFETY: All draws and fences belong to this current context.
     unsafe { gl.finish() };
-    peer.maintain().unwrap();
     renderer.maintain().unwrap();
     assert_eq!(gpu.live_bytes(resources.as_com_ref()).unwrap(), 0);
     // SAFETY: GL permits querying previously deleted names on this context.

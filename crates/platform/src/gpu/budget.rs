@@ -69,6 +69,7 @@ impl Account {
     }
 
     /// Current version bytes, useful for host diagnostics and lifetime regressions.
+    #[cfg(any(test, feature = "test-support"))]
     pub(crate) fn live_bytes(&self) -> u64 {
         self.bytes.get()
     }
@@ -106,11 +107,13 @@ impl Account {
     }
 
     /// Actual live command capacity, independent of frame counter resets.
+    #[cfg(any(test, feature = "test-support"))]
     pub(crate) fn pending_bytes(&self) -> u64 {
         self.pending.get()
     }
 
     /// Count handles independently of the state of their sessions.
+    #[cfg(any(test, feature = "test-support"))]
     pub(crate) fn live_views(&self) -> u32 {
         self.views.get()
     }

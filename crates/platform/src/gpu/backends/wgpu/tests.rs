@@ -148,11 +148,10 @@ fn independent_texture_frames_preserve_pixels_and_native_surface_configuration()
     let empty = renderer.create_texture(size, None).unwrap();
     assert_eq!(pixels(&renderer, &empty), [0; 4]);
     let source = [255, 0, 0, 255, 0, 255, 0, 255, 0, 0, 255, 255, 255, 255, 0, 255];
-    let gpu = crate::gpu::GpuDevice::new(renderer.core()).unwrap();
+    let mut gpu = crate::gpu::testing::TestDevice::<crate::gpu::backends::wgpu::Backend>::new(renderer.core()).unwrap();
     let domain = gpu
-        .create_group(
+        .group(
             Default::default(),
-            gpu.surface_target(neocogi_platform::render::abi::RenderSurfaceKind::Framebuffer).unwrap(),
             neocogi_platform::render::abi::RenderGroupPermissions {
                 clear_color: true,
                 write_color: true,
@@ -164,7 +163,7 @@ fn independent_texture_frames_preserve_pixels_and_native_surface_configuration()
         .unwrap();
     let resources = domain.resources().into_result().unwrap();
     let root = crate::gpu::abi::Rect { x: 0, y: 0, width: 2, height: 2 };
-    let block = sampled::block(&gpu, &resources, root, crate::gpu::abi::Size { width: 2, height: 2 }, &source);
+    let block = sampled::block(&mut gpu, &resources, root, crate::gpu::abi::Size { width: 2, height: 2 }, &source);
     let prepared = renderer.prepare_block(&gpu.block_snapshot(block.as_com_ref()).unwrap(), true).unwrap();
     let output = renderer.create_render_texture(Size { width: 2, height: 2 }).unwrap();
     let info = FrameInfo::try_new(Dimensioni::new(2, 2), color(0, 0, 0, 255)).unwrap();
@@ -193,7 +192,7 @@ fn independent_texture_frames_preserve_pixels_and_native_surface_configuration()
     assert_eq!(pixels(&renderer, &first), source);
     // The same original WGSL/COM blocks provide an independent native derivative reference.
     for case in derivatives::cases() {
-        let owner = derivatives::block(&gpu, &resources, &case.source);
+        let owner = derivatives::block(&mut gpu, &resources, &case.source);
         let prepared = renderer.prepare_block(&gpu.block_snapshot(owner.as_com_ref()).unwrap(), true).unwrap();
         let info = FrameInfo::try_new(Dimensioni::new(8, 8), color(0, 0, 0, 255)).unwrap();
         let output = renderer.create_render_texture(Size { width: 8, height: 8 }).unwrap();
@@ -205,7 +204,7 @@ fn independent_texture_frames_preserve_pixels_and_native_surface_configuration()
     }
     // Optimized aggregate views retain exact bounds, snapshot and helper-return semantics.
     for case in crate::gpu::testing::optimization::cases() {
-        let owner = crate::gpu::testing::optimization::block(&gpu, &resources, &case);
+        let owner = crate::gpu::testing::optimization::block(&mut gpu, &resources, &case);
         let prepared = renderer.prepare_block(&gpu.block_snapshot(owner.as_com_ref()).unwrap(), true).unwrap();
         let output = renderer.create_render_texture(Size { width: 8, height: 8 }).unwrap();
         let mut frame = renderer
@@ -222,7 +221,7 @@ fn independent_texture_frames_preserve_pixels_and_native_surface_configuration()
         if case.outside {
             continue;
         }
-        let owner = sampled::load_block(&gpu, &resources, &case);
+        let owner = sampled::load_block(&mut gpu, &resources, &case);
         let prepared = renderer.prepare_block(&gpu.block_snapshot(owner.as_com_ref()).unwrap(), true).unwrap();
         let output = renderer.create_render_texture(Size { width: 8, height: 8 }).unwrap();
         let mut frame = renderer
@@ -243,7 +242,7 @@ fn independent_texture_frames_preserve_pixels_and_native_surface_configuration()
         );
     }
     // Defined None contents and later updates are observed through real vertex/index fetches.
-    let owner = sampled::zero_storage_block(&gpu, &resources);
+    let owner = sampled::zero_storage_block(&mut gpu, &resources);
     let prepared = renderer.prepare_block(&gpu.block_snapshot(owner.as_com_ref()).unwrap(), true).unwrap();
     let output = renderer.create_render_texture(Size { width: 8, height: 8 }).unwrap();
     let mut frame = renderer
@@ -253,7 +252,7 @@ fn independent_texture_frames_preserve_pixels_and_native_surface_configuration()
     let image = frame.finish().unwrap().unwrap();
     sampled::assert_zero_storage_pixels(&pixels(&renderer, &image));
     let empty = sampled::block_initial(
-        &gpu,
+        &mut gpu,
         &resources,
         crate::gpu::abi::Rect { x: 0, y: 0, width: 8, height: 8 },
         Size { width: 2, height: 2 },

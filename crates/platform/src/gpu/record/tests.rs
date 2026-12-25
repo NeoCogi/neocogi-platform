@@ -1,7 +1,8 @@
 //! Actual generated recorder ABI tests cover admission, revocation, ordering and immutable draws.
 use super::*;
+use neocogi_com_sdk::ComArc;
 use crate::gpu::testing::device as new_device;
-type GpuDevice = crate::gpu::GpuDevice<crate::gpu::testing::Backend>;
+type Fixture = crate::gpu::testing::TestDevice<crate::gpu::testing::Backend>;
 use neocogi_com_sdk::{ComResult, NcCopyFromBufferOffset, ComInlineValue, NcOutputWriter, NC_E_DROPPED};
 
 #[com_object(persist = false, interfaces(IGpuDataSource))]
@@ -73,100 +74,97 @@ fn root() -> RenderViewRoot {
 /// Dropping a view handle leaves unfinished recording under host control.
 #[test]
 fn dropping_unfinished_view_preserves_recording_until_host_expiry() {
-    let device = new_device(ComArc::new(
+    let mut device = new_device(ComArc::new(
         neocogi_platform::render::compiler::CompilerObject::new(neocogi_platform::render::shader::ShaderTarget::Wgsl).unwrap(),
     ));
-    let (_controller, factory) = resource_group(&device, RenderGroupLimits::default());
-    let mut frame = device.broker().begin_frame().into_result().unwrap();
-    let mut session = frame.begin_view(root(), factory.as_com_ref()).into_result().unwrap();
-    let mut view = session.view().into_result().unwrap();
-    view.clear_color(0xff112233).into_result().unwrap();
+    let (_controller, factory) = resource_group(&mut device, RenderGroupLimits::default());
+    let mut frame = device.begin_frame().into_result().unwrap();
+    let mut view = device.begin_view(frame.as_com_mut(), root(), factory.as_com_ref()).into_result().unwrap();
+
+    device.clear_color(view.as_com_mut(), 0xff112233).into_result().unwrap();
     let pending = device.recording_usage(factory.as_com_ref()).unwrap().0;
     assert!(pending > 0);
     assert_eq!(device.recording_usage(factory.as_com_ref()).unwrap().1, 1);
     drop(view);
-    assert_eq!(session.state().into_result().unwrap(), RenderViewState::Recording);
+    assert_eq!(device.view_state(frame.as_com_mut()).into_result().unwrap(), RenderViewState::Recording);
     assert_eq!(device.recording_usage(factory.as_com_ref()).unwrap(), (pending, 0));
-    assert_eq!(session.view().into_result().err(), Some(RENDER_E_STATE));
-    assert_eq!(frame.finish(), ComResult::Err(RENDER_E_STATE));
-    session.expire().into_result().unwrap();
+    assert_eq!(
+        device.begin_view(frame.as_com_mut(), root(), factory.as_com_ref()).into_result().err(),
+        Some(RENDER_E_BUSY)
+    );
+    assert_eq!(device.end_frame(frame.as_com_mut(),), ComResult::Err(RENDER_E_STATE));
+    device.expire_view(frame.as_com_mut()).into_result().unwrap();
     assert_eq!(device.recording_usage(factory.as_com_ref()).unwrap(), (0, 0));
-    frame.finish().into_result().unwrap();
+    device.end_frame(frame.as_com_mut()).into_result().unwrap();
 }
 
 /// The first command error survives both explicit cancellation and view handle destruction.
 #[test]
 fn cancel_and_drop_preserve_rejection_and_its_first_status() {
-    let device = new_device(ComArc::new(
+    let mut device = new_device(ComArc::new(
         neocogi_platform::render::compiler::CompilerObject::new(neocogi_platform::render::shader::ShaderTarget::Wgsl).unwrap(),
     ));
-    let (_controller, factory) = resource_group(&device, RenderGroupLimits::default());
-    let mut frame = device.broker().begin_frame().into_result().unwrap();
-    let mut session = frame.begin_view(root(), factory.as_com_ref()).into_result().unwrap();
-    let mut view = session.view().into_result().unwrap();
-    view.clear_color(0xff112233).into_result().unwrap();
-    assert_eq!(view.clear_depth(f32::NAN), ComResult::Err(NC_E_INVALID_ARG));
+    let (_controller, factory) = resource_group(&mut device, RenderGroupLimits::default());
+    let mut frame = device.begin_frame().into_result().unwrap();
+    let mut view = device.begin_view(frame.as_com_mut(), root(), factory.as_com_ref()).into_result().unwrap();
+
+    device.clear_color(view.as_com_mut(), 0xff112233).into_result().unwrap();
+    assert_eq!(device.clear_depth(view.as_com_mut(), f32::NAN), ComResult::Err(NC_E_INVALID_ARG));
     assert_eq!(device.recording_usage(factory.as_com_ref()).unwrap().0, 0);
-    view.cancel().into_result().unwrap();
-    view.cancel().into_result().unwrap();
-    assert_eq!(session.state().into_result().unwrap(), RenderViewState::Rejected);
-    assert_eq!(view.clear_color(0), ComResult::Err(NC_E_INVALID_ARG));
-    assert_eq!(view.finish(), ComResult::Err(NC_E_INVALID_ARG));
+    assert_eq!(device.cancel_view(view.as_com_mut(),), ComResult::Err(NC_E_INVALID_ARG));
+    assert_eq!(device.cancel_view(view.as_com_mut(),), ComResult::Err(NC_E_INVALID_ARG));
+    assert_eq!(device.view_state(frame.as_com_mut()).into_result().unwrap(), RenderViewState::Rejected);
+    assert_eq!(device.clear_color(view.as_com_mut(), 0), ComResult::Err(NC_E_INVALID_ARG));
+    assert_eq!(device.end_view(view.as_com_mut(),), ComResult::Err(NC_E_INVALID_ARG));
     drop(view);
-    assert_eq!(session.state().into_result().unwrap(), RenderViewState::Rejected);
+    assert_eq!(device.view_state(frame.as_com_mut()).into_result().unwrap(), RenderViewState::Rejected);
     assert_eq!(device.recording_usage(factory.as_com_ref()).unwrap(), (0, 0));
-    assert_eq!(frame.finish(), ComResult::Err(RENDER_E_STATE));
-    frame.abort().into_result().unwrap();
-    assert_eq!(session.state().into_result().unwrap(), RenderViewState::Expired);
+    assert_eq!(device.end_frame(frame.as_com_mut(),), ComResult::Err(NC_E_INVALID_ARG));
+    device.abort_frame(frame.as_com_mut()).into_result().unwrap();
+    assert_eq!(device.view_state(frame.as_com_mut()), ComResult::Err(NC_E_DROPPED));
 }
 
 /// Healthy cancellation releases payload immediately and is the only view abandonment success.
 #[test]
 fn healthy_cancel_is_idempotent_and_finish_survives_view_handle_drop() {
-    let device = new_device(ComArc::new(
+    let mut device = new_device(ComArc::new(
         neocogi_platform::render::compiler::CompilerObject::new(neocogi_platform::render::shader::ShaderTarget::Wgsl).unwrap(),
     ));
-    let (_controller, factory) = resource_group(&device, RenderGroupLimits::default());
-    let mut frame = device.broker().begin_frame().into_result().unwrap();
-    let mut session = frame.begin_view(root(), factory.as_com_ref()).into_result().unwrap();
-    let mut view = session.view().into_result().unwrap();
-    view.clear_color(0xff112233).into_result().unwrap();
-    view.cancel().into_result().unwrap();
-    view.cancel().into_result().unwrap();
-    assert_eq!(session.state().into_result().unwrap(), RenderViewState::Cancelled);
+    let (_controller, factory) = resource_group(&mut device, RenderGroupLimits::default());
+    let mut frame = device.begin_frame().into_result().unwrap();
+    let mut view = device.begin_view(frame.as_com_mut(), root(), factory.as_com_ref()).into_result().unwrap();
+
+    device.clear_color(view.as_com_mut(), 0xff112233).into_result().unwrap();
+    device.cancel_view(view.as_com_mut()).into_result().unwrap();
+    device.cancel_view(view.as_com_mut()).into_result().unwrap();
+    assert_eq!(device.view_state(frame.as_com_mut()).into_result().unwrap(), RenderViewState::Cancelled);
     assert_eq!(device.recording_usage(factory.as_com_ref()).unwrap().0, 0);
     drop(view);
-    frame.finish().into_result().unwrap();
-    let mut frame = device.broker().begin_frame().into_result().unwrap();
-    let mut session = frame.begin_view(root(), factory.as_com_ref()).into_result().unwrap();
-    let mut view = session.view().into_result().unwrap();
-    view.finish().into_result().unwrap();
-    view.cancel().into_result().unwrap();
+    device.end_frame(frame.as_com_mut()).into_result().unwrap();
+    let mut frame = device.begin_frame().into_result().unwrap();
+    let mut view = device.begin_view(frame.as_com_mut(), root(), factory.as_com_ref()).into_result().unwrap();
+
+    device.end_view(view.as_com_mut()).into_result().unwrap();
+    assert_eq!(device.cancel_view(view.as_com_mut(),), ComResult::Err(RENDER_E_STATE));
     drop(view);
-    assert_eq!(session.state().into_result().unwrap(), RenderViewState::Committed);
-    let block = session.take_block().into_result().unwrap();
-    assert_eq!(session.take_block().into_result().err(), Some(RENDER_E_STATE));
-    frame.finish().into_result().unwrap();
+    assert_eq!(device.view_state(frame.as_com_mut()).into_result().unwrap(), RenderViewState::Committed);
+    let block = device.take_block(frame.as_com_mut()).into_result().unwrap();
+    assert_eq!(device.take_block(frame.as_com_mut()).into_result().err(), Some(RENDER_E_STATE));
+    device.end_frame(frame.as_com_mut()).into_result().unwrap();
     drop(block);
     assert_eq!(device.recording_usage(factory.as_com_ref()).unwrap(), (0, 0));
 }
 /// Retains the host controller while callers share a restricted factory.
-fn resource_group(device: &GpuDevice, limits: RenderGroupLimits) -> (ComBox<IRenderResourceGroupAbi>, ComArc<IRenderResourcesAbi>) {
-    let controller = device
-        .create_group(
-            limits,
-            device.surface_target(neocogi_platform::render::abi::RenderSurfaceKind::Framebuffer).unwrap(),
-            neocogi_platform::render::abi::RenderGroupPermissions::default(),
-        )
-        .unwrap();
+fn resource_group(device: &mut Fixture, limits: RenderGroupLimits) -> (ComBox<IRenderResourceGroupAbi>, ComArc<IRenderResourcesAbi>) {
+    let controller = device.group(limits, neocogi_platform::render::abi::RenderGroupPermissions::default()).unwrap();
     let factory = controller.resources().into_result().unwrap();
     (controller, factory)
 }
 /// Publishes GPU bytes through the actual resource factory ABI.
-fn buffer(factory: &ComArc<IRenderResourcesAbi>, role: GpuBufferRole, data: Vec<u8>) -> ComBox<IGpuBufferAbi> {
+fn buffer(device: &mut Fixture, factory: &ComArc<IRenderResourcesAbi>, role: GpuBufferRole, data: Vec<u8>) -> ComBox<IGpuBufferAbi> {
     let len = data.len();
-    factory
-        .create_static_buffer(GpuBufferDesc::linear(role, len as u64).unwrap(), bytes(data).as_com_ref())
+    device
+        .create_static_buffer(factory.as_com_ref(), GpuBufferDesc::linear(role, len as u64).unwrap(), bytes(data).as_com_ref())
         .into_result()
         .unwrap()
 }
@@ -188,13 +186,12 @@ const PROCEDURAL: &str = r#"(module
 /// Explicit depth permissions control initialization and clearing without assigning a rendering role.
 #[test]
 fn color_only_groups_seal_without_depth_initialization_and_cannot_clear_depth() {
-    let device = new_device(ComArc::new(
+    let mut device = new_device(ComArc::new(
         neocogi_platform::render::compiler::CompilerObject::new(neocogi_platform::render::shader::ShaderTarget::Wgsl).unwrap(),
     ));
     let color_only = device
-        .create_group(
+        .group(
             RenderGroupLimits::default(),
-            device.surface_target(neocogi_platform::render::abi::RenderSurfaceKind::Framebuffer).unwrap(),
             neocogi_platform::render::abi::RenderGroupPermissions {
                 clear_color: true,
                 write_color: true,
@@ -205,19 +202,15 @@ fn color_only_groups_seal_without_depth_initialization_and_cannot_clear_depth() 
         )
         .unwrap();
     let depth_enabled = device
-        .create_group(
-            RenderGroupLimits::default(),
-            device.surface_target(neocogi_platform::render::abi::RenderSurfaceKind::Framebuffer).unwrap(),
-            neocogi_platform::render::abi::RenderGroupPermissions::default(),
-        )
+        .group(RenderGroupLimits::default(), neocogi_platform::render::abi::RenderGroupPermissions::default())
         .unwrap();
     for (controller, initialize_depth) in [(&color_only, false), (&depth_enabled, true)] {
         let resources = controller.resources().into_result().unwrap();
         assert!(resources.query::<IRenderHostAbi>().is_err());
-        let mut frame = device.broker().begin_frame().into_result().unwrap();
-        let mut session = frame.begin_view(root(), resources.as_com_ref()).into_result().unwrap();
-        session.view().into_result().unwrap().finish().into_result().unwrap();
-        let owner = session.take_block().into_result().unwrap();
+        let mut frame = device.begin_frame().into_result().unwrap();
+        let mut view = device.begin_view(frame.as_com_mut(), root(), resources.as_com_ref()).into_result().unwrap();
+        device.end_view(view.as_com_mut()).into_result().unwrap();
+        let owner = device.take_block(frame.as_com_mut()).into_result().unwrap();
         let block = device.block_snapshot(owner.as_com_ref()).unwrap();
         assert_eq!(block.domain.permissions.initialize_depth, initialize_depth);
         if initialize_depth {
@@ -225,25 +218,24 @@ fn color_only_groups_seal_without_depth_initialization_and_cannot_clear_depth() 
         } else {
             assert!(block.commands.is_empty());
         }
-        frame.finish().into_result().unwrap();
+        device.end_frame(frame.as_com_mut()).into_result().unwrap();
     }
     let resources = color_only.resources().into_result().unwrap();
-    let mut frame = device.broker().begin_frame().into_result().unwrap();
-    let mut session = frame.begin_view(root(), resources.as_com_ref()).into_result().unwrap();
-    assert_eq!(session.view().into_result().unwrap().clear_depth(1.0), ComResult::Err(RENDER_E_PERMISSION));
-    assert!(session.take_block().into_result().is_err());
+    let mut frame = device.begin_frame().into_result().unwrap();
+    let mut view = device.begin_view(frame.as_com_mut(), root(), resources.as_com_ref()).into_result().unwrap();
+    assert_eq!(device.clear_depth(view.as_com_mut(), 1.0), ComResult::Err(RENDER_E_PERMISSION));
+    assert!(device.take_block(frame.as_com_mut()).into_result().is_err());
 }
 
 /// A color-only group cannot test or write depth even when its framebuffer target has a depth attachment.
 #[test]
 fn color_only_group_pipeline_admission_excludes_depth_state() {
-    let device = new_device(ComArc::new(
+    let mut device = new_device(ComArc::new(
         neocogi_platform::render::compiler::CompilerObject::new(neocogi_platform::render::shader::ShaderTarget::Wgsl).unwrap(),
     ));
     let controller = device
-        .create_group(
+        .group(
             RenderGroupLimits::default(),
-            device.surface_target(neocogi_platform::render::abi::RenderSurfaceKind::Framebuffer).unwrap(),
             neocogi_platform::render::abi::RenderGroupPermissions {
                 clear_color: true,
                 write_color: true,
@@ -255,11 +247,21 @@ fn color_only_group_pipeline_admission_excludes_depth_state() {
         .unwrap();
     let resources = controller.resources().into_result().unwrap();
     let source = crate::gpu::source::Bytes::source(PROCEDURAL.as_bytes().to_vec());
-    let vs = resources
-        .create_shader(GpuShaderStage::Vertex, source.as_com_ref(), NcCopyFromBufferOffset::new(0, b"vs"))
+    let vs = device
+        .create_shader(
+            resources.as_com_ref(),
+            GpuShaderStage::Vertex,
+            source.as_com_ref(),
+            NcCopyFromBufferOffset::new(0, b"vs"),
+        )
         .unwrap();
-    let fs = resources
-        .create_shader(GpuShaderStage::Fragment, source.as_com_ref(), NcCopyFromBufferOffset::new(0, b"fs"))
+    let fs = device
+        .create_shader(
+            resources.as_com_ref(),
+            GpuShaderStage::Fragment,
+            source.as_com_ref(),
+            NcCopyFromBufferOffset::new(0, b"fs"),
+        )
         .unwrap();
     for state in [
         GpuPipelineInfo { depth_write: true, ..Default::default() },
@@ -270,14 +272,14 @@ fn color_only_group_pipeline_admission_excludes_depth_state() {
     ] {
         let desc = crate::gpu::source::PipelineDesc { state, ..Default::default() }.source().unwrap();
         assert!(matches!(
-            resources.create_pipeline(desc.as_com_ref(), vs.as_com_ref(), fs.as_com_ref()),
+            device.create_pipeline(resources.as_com_ref(), desc.as_com_ref(), vs.as_com_ref(), fs.as_com_ref()),
             ComResult::Err(RENDER_E_PERMISSION)
         ));
     }
     let desc = crate::gpu::source::PipelineDesc::default().source().unwrap();
     assert!(
-        resources
-            .create_pipeline(desc.as_com_ref(), vs.as_com_ref(), fs.as_com_ref())
+        device
+            .create_pipeline(resources.as_com_ref(), desc.as_com_ref(), vs.as_com_ref(), fs.as_com_ref())
             .into_result()
             .is_ok()
     );
@@ -285,6 +287,7 @@ fn color_only_group_pipeline_admission_excludes_depth_state() {
 
 /// Pipeline construction captures shader artifacts while the public shader owners are local.
 fn make_pipeline(
+    device: &mut Fixture,
     factory: &ComArc<IRenderResourcesAbi>,
     code: &str,
     layouts: Vec<GpuVertexBufferLayout>,
@@ -292,11 +295,21 @@ fn make_pipeline(
     bindings: Vec<GpuShaderBinding>,
 ) -> ComBox<IGpuPipelineAbi> {
     let source = bytes(code.as_bytes().to_vec());
-    let vertex = factory
-        .create_shader(GpuShaderStage::Vertex, source.as_com_ref(), NcCopyFromBufferOffset::new(0, b"vs"))
+    let vertex = device
+        .create_shader(
+            factory.as_com_ref(),
+            GpuShaderStage::Vertex,
+            source.as_com_ref(),
+            NcCopyFromBufferOffset::new(0, b"vs"),
+        )
         .unwrap();
-    let fragment = factory
-        .create_shader(GpuShaderStage::Fragment, source.as_com_ref(), NcCopyFromBufferOffset::new(0, b"fs"))
+    let fragment = device
+        .create_shader(
+            factory.as_com_ref(),
+            GpuShaderStage::Fragment,
+            source.as_com_ref(),
+            NcCopyFromBufferOffset::new(0, b"fs"),
+        )
         .unwrap();
     let info = GpuPipelineInfo {
         vertex_buffer_count: layouts.len() as u32,
@@ -305,14 +318,15 @@ fn make_pipeline(
         ..GpuPipelineInfo::default()
     };
     let source: ComArc<IGpuPipelineSourceAbi> = ComArc::new(PipelineSource { info, layouts, attributes, bindings });
-    factory
-        .create_pipeline(source.as_com_ref(), vertex.as_com_ref(), fragment.as_com_ref())
+    device
+        .create_pipeline(factory.as_com_ref(), source.as_com_ref(), vertex.as_com_ref(), fragment.as_com_ref())
         .into_result()
         .unwrap()
 }
 /// Standard float3 test layout, still owned entirely by the test fixture.
-fn vertex_pipeline(factory: &ComArc<IRenderResourcesAbi>) -> ComBox<IGpuPipelineAbi> {
+fn vertex_pipeline(device: &mut Fixture, factory: &ComArc<IRenderResourcesAbi>) -> ComBox<IGpuPipelineAbi> {
     make_pipeline(
+        device,
         factory,
         VERTICES,
         vec![GpuVertexBufferLayout {
@@ -333,31 +347,34 @@ fn vertex_pipeline(factory: &ComArc<IRenderResourcesAbi>) -> ComBox<IGpuPipeline
 /// Captured data survives resource owner removal and a successfully finished CPU frame.
 #[test]
 fn draws_snapshot_versions_in_order_and_finished_owner_drop_preserves_the_block() {
-    let device = new_device(ComArc::new(
+    let mut device = new_device(ComArc::new(
         neocogi_platform::render::compiler::CompilerObject::new(neocogi_platform::render::shader::ShaderTarget::Wgsl).unwrap(),
     ));
-    let (_controller, factory) = resource_group(&device, RenderGroupLimits::default());
-    let pipeline = vertex_pipeline(&factory);
-    let mut vertices = factory.create_streamed_buffer(GpuBufferDesc::Vertex { byte_len: 36 }).into_result().unwrap();
-    let broker = device.broker();
-    let mut frame = broker.begin_frame().into_result().unwrap();
-    let mut session = frame.begin_view(root(), factory.as_com_ref()).into_result().unwrap();
-    let mut view = session.view().into_result().unwrap();
-    view.bind_pipeline(pipeline.as_com_ref()).into_result().unwrap();
-    view.bind_vertex_buffer(0, vertices.as_com_ref(), 0).into_result().unwrap();
-    view.draw(3, 1, 0).into_result().unwrap();
+    let (_controller, factory) = resource_group(&mut device, RenderGroupLimits::default());
+    let pipeline = vertex_pipeline(&mut device, &factory);
+    let mut vertices = device
+        .create_streamed_buffer(factory.as_com_ref(), GpuBufferDesc::Vertex { byte_len: 36 })
+        .into_result()
+        .unwrap();
+
+    let mut frame = device.begin_frame().into_result().unwrap();
+    let mut view = device.begin_view(frame.as_com_mut(), root(), factory.as_com_ref()).into_result().unwrap();
+
+    device.bind_pipeline(view.as_com_mut(), pipeline.as_com_ref()).into_result().unwrap();
+    device.bind_vertex_buffer(view.as_com_mut(), 0, vertices.as_com_ref(), 0).into_result().unwrap();
+    device.draw(view.as_com_mut(), 3, 1, 0).into_result().unwrap();
     let replacement = floats(&[0.25]);
-    crate::gpu::testing::write_buffer(vertices.as_com_mut(), 0, &replacement).unwrap();
-    view.draw(3, 1, 0).into_result().unwrap();
-    view.finish().into_result().unwrap();
-    assert_eq!(session.state().into_result().unwrap(), RenderViewState::Committed);
+    crate::gpu::testing::write_buffer(&mut device, vertices.as_com_mut(), 0, &replacement).unwrap();
+    device.draw(view.as_com_mut(), 3, 1, 0).into_result().unwrap();
+    device.end_view(view.as_com_mut()).into_result().unwrap();
+    assert_eq!(device.view_state(frame.as_com_mut()).into_result().unwrap(), RenderViewState::Committed);
     drop(view);
     drop(vertices);
     drop(pipeline);
-    assert!(frame.finish().into_result().is_err()); // The host still needs to take the sealed block.
-    let owner = session.take_block().into_result().unwrap();
-    assert!(session.take_block().into_result().is_err());
-    frame.finish().into_result().unwrap();
+    assert!(device.end_frame(frame.as_com_mut(),).into_result().is_err()); // The host still needs to take the sealed block.
+    let owner = device.take_block(frame.as_com_mut()).into_result().unwrap();
+    assert!(device.take_block(frame.as_com_mut()).into_result().is_err());
+    device.end_frame(frame.as_com_mut()).into_result().unwrap();
     let block = device.block_snapshot(owner.as_com_ref()).unwrap();
     assert_eq!(block.commands.len(), 3); // One root depth init plus two generic draws.
     let Command::Draw(a) = &block.commands[1] else { panic!("first generic draw") };
@@ -374,23 +391,23 @@ fn draws_snapshot_versions_in_order_and_finished_owner_drop_preserves_the_block(
 /// Native lowering retains capacity without retaining a block, view handle or domain.
 #[test]
 fn command_capacity_stays_reserved_until_the_last_native_copy_drops() {
-    let device = new_device(ComArc::new(
+    let mut device = new_device(ComArc::new(
         neocogi_platform::render::compiler::CompilerObject::new(neocogi_platform::render::shader::ShaderTarget::Wgsl).unwrap(),
     ));
-    let (_controller, factory) = resource_group(&device, RenderGroupLimits::default());
-    let mut frame = device.broker().begin_frame().into_result().unwrap();
-    let mut session = frame.begin_view(root(), factory.as_com_ref()).into_result().unwrap();
-    let mut view = session.view().into_result().unwrap();
-    view.clear_color(0xffabcdef).into_result().unwrap();
-    view.finish().into_result().unwrap();
-    let owner = session.take_block().into_result().unwrap();
-    frame.finish().into_result().unwrap();
+    let (_controller, factory) = resource_group(&mut device, RenderGroupLimits::default());
+    let mut frame = device.begin_frame().into_result().unwrap();
+    let mut view = device.begin_view(frame.as_com_mut(), root(), factory.as_com_ref()).into_result().unwrap();
+
+    device.clear_color(view.as_com_mut(), 0xffabcdef).into_result().unwrap();
+    device.end_view(view.as_com_mut()).into_result().unwrap();
+    let owner = device.take_block(frame.as_com_mut()).into_result().unwrap();
+    device.end_frame(frame.as_com_mut()).into_result().unwrap();
     let block = device.block_snapshot(owner.as_com_ref()).unwrap();
     let charges = block.retain_capacity();
     let before = device.recording_usage(factory.as_com_ref()).unwrap().0;
     assert!(before > 0);
     let retained = charges.clone();
-    drop((block, owner, view, session, frame, charges));
+    drop((block, owner, view, frame, charges));
     assert_eq!(device.recording_usage(factory.as_com_ref()).unwrap(), (before, 0));
     drop(retained);
     assert_eq!(device.recording_usage(factory.as_com_ref()).unwrap(), (0, 0));
@@ -399,76 +416,77 @@ fn command_capacity_stays_reserved_until_the_last_native_copy_drops() {
 /// A binding holds a weak reference. Dropping the owner before drawing makes the draw fail.
 #[test]
 fn weak_bindings_do_not_keep_resource_owners_alive() {
-    let device = new_device(ComArc::new(
+    let mut device = new_device(ComArc::new(
         neocogi_platform::render::compiler::CompilerObject::new(neocogi_platform::render::shader::ShaderTarget::Wgsl).unwrap(),
     ));
-    let (_controller, factory) = resource_group(&device, RenderGroupLimits::default());
-    let pipeline = vertex_pipeline(&factory);
-    let vertices = buffer(&factory, GpuBufferRole::Vertex, floats(&[0.0; 9]));
-    let mut frame = device.broker().begin_frame().into_result().unwrap();
-    let mut session = frame.begin_view(root(), factory.as_com_ref()).into_result().unwrap();
-    let mut view = session.view().into_result().unwrap();
-    view.bind_pipeline(pipeline.as_com_ref()).into_result().unwrap();
-    view.bind_vertex_buffer(0, vertices.as_com_ref(), 0).into_result().unwrap();
+    let (_controller, factory) = resource_group(&mut device, RenderGroupLimits::default());
+    let pipeline = vertex_pipeline(&mut device, &factory);
+    let vertices = buffer(&mut device, &factory, GpuBufferRole::Vertex, floats(&[0.0; 9]));
+    let mut frame = device.begin_frame().into_result().unwrap();
+    let mut view = device.begin_view(frame.as_com_mut(), root(), factory.as_com_ref()).into_result().unwrap();
+
+    device.bind_pipeline(view.as_com_mut(), pipeline.as_com_ref()).into_result().unwrap();
+    device.bind_vertex_buffer(view.as_com_mut(), 0, vertices.as_com_ref(), 0).into_result().unwrap();
     drop(vertices);
     // A later registration must not revive an expired binding, even on address reuse.
-    let _replacement = buffer(&factory, GpuBufferRole::Vertex, floats(&[0.0; 9]));
-    assert!(matches!(view.draw(3, 1, 0), ComResult::Err(NC_E_DROPPED)));
-    assert_eq!(session.state().into_result().unwrap(), RenderViewState::Rejected);
+    let _replacement = buffer(&mut device, &factory, GpuBufferRole::Vertex, floats(&[0.0; 9]));
+    assert!(matches!(device.draw(view.as_com_mut(), 3, 1, 0), ComResult::Err(NC_E_DROPPED)));
+    assert_eq!(device.view_state(frame.as_com_mut()).into_result().unwrap(), RenderViewState::Rejected);
     assert_eq!(device.recording_usage(factory.as_com_ref()).unwrap().0, 0);
-    assert!(view.finish().into_result().is_err());
-    view.cancel().into_result().unwrap();
-    assert_eq!(frame.finish(), ComResult::Err(RENDER_E_STATE));
-    frame.abort().into_result().unwrap();
+    assert!(device.end_view(view.as_com_mut(),).into_result().is_err());
+    assert_eq!(device.cancel_view(view.as_com_mut(),), ComResult::Err(NC_E_DROPPED));
+    assert_eq!(device.end_frame(frame.as_com_mut(),), ComResult::Err(NC_E_DROPPED));
+    device.abort_frame(frame.as_com_mut()).into_result().unwrap();
 }
 
 /// Session expiry releases command storage. Only dropping a handle frees its view slot.
 #[test]
 fn expired_view_handles_count_against_the_limit_until_dropped() {
-    let device = new_device(ComArc::new(
+    let mut device = new_device(ComArc::new(
         neocogi_platform::render::compiler::CompilerObject::new(neocogi_platform::render::shader::ShaderTarget::Wgsl).unwrap(),
     ));
     let (_controller, factory) = resource_group(
-        &device,
+        &mut device,
         RenderGroupLimits {
             live_views: 2,
             ..RenderGroupLimits::default()
         },
     );
-    let broker = device.broker();
+
     let mut retained = Vec::new();
     for expected in 1..=2 {
-        let mut frame = broker.begin_frame().into_result().unwrap();
-        let mut session = frame.begin_view(root(), factory.as_com_ref()).into_result().unwrap();
-        let mut view = session.view().into_result().unwrap();
-        view.clear_color(0xff123456).into_result().unwrap();
+        let mut frame = device.begin_frame().into_result().unwrap();
+        let mut view = device.begin_view(frame.as_com_mut(), root(), factory.as_com_ref()).into_result().unwrap();
+
+        device.clear_color(view.as_com_mut(), 0xff123456).into_result().unwrap();
         assert!(device.recording_usage(factory.as_com_ref()).unwrap().0 > 0);
-        drop(session);
-        frame.finish().into_result().unwrap();
+        device.expire_view(frame.as_com_mut()).into_result().unwrap();
+        device.end_frame(frame.as_com_mut()).into_result().unwrap();
         assert_eq!(device.recording_usage(factory.as_com_ref()).unwrap(), (0, expected));
-        assert!(matches!(view.clear_color(0), ComResult::Err(RENDER_E_EXPIRED)));
+        assert!(matches!(device.clear_color(view.as_com_mut(), 0), ComResult::Err(NC_E_DROPPED)));
         retained.push(view);
     }
-    let mut frame = broker.begin_frame().into_result().unwrap();
-    let mut session = frame.begin_view(root(), factory.as_com_ref()).into_result().unwrap();
-    let pending = device.recording_usage(factory.as_com_ref()).unwrap().0;
-    assert!(pending > 0);
-    assert!(matches!(session.view(), ComResult::Err(NC_E_OUT_OF_RANGE)));
+    let mut frame = device.begin_frame().into_result().unwrap();
+    assert!(matches!(
+        device.begin_view(frame.as_com_mut(), root(), factory.as_com_ref()),
+        ComResult::Err(NC_E_OUT_OF_RANGE)
+    ));
+    let pending = 0;
 
     // Cancelling an expired handle leaves both slots occupied. Dropping it frees just one.
     let mut stale = retained.pop().unwrap();
-    assert_eq!(stale.reset(), ComResult::Err(RENDER_E_EXPIRED));
-    stale.cancel().into_result().unwrap();
+    assert_eq!(device.reset(stale.as_com_mut(),), ComResult::Err(NC_E_DROPPED));
+    assert_eq!(device.cancel_view(stale.as_com_mut(),), ComResult::Err(NC_E_DROPPED));
     assert_eq!(device.recording_usage(factory.as_com_ref()).unwrap(), (pending, 2));
     drop(stale);
     assert_eq!(device.recording_usage(factory.as_com_ref()).unwrap(), (pending, 1));
 
-    // The failed reservation did not consume this session's one opportunity to issue a handle.
-    let mut view = session.view().into_result().unwrap();
-    assert_eq!(device.recording_usage(factory.as_com_ref()).unwrap(), (pending, 2));
-    view.cancel().into_result().unwrap();
+    // Releasing a handle makes its quota available on the same frame.
+    let mut view = device.begin_view(frame.as_com_mut(), root(), factory.as_com_ref()).into_result().unwrap();
+    assert_eq!(device.recording_usage(factory.as_com_ref()).unwrap().1, 2);
+    device.cancel_view(view.as_com_mut()).into_result().unwrap();
     assert_eq!(device.recording_usage(factory.as_com_ref()).unwrap(), (0, 2));
-    frame.finish().into_result().unwrap();
+    device.end_frame(frame.as_com_mut()).into_result().unwrap();
     drop(view);
     assert_eq!(device.recording_usage(factory.as_com_ref()).unwrap(), (0, 1));
     drop(retained);
@@ -478,88 +496,95 @@ fn expired_view_handles_count_against_the_limit_until_dropped() {
 /// Abandoned CPU traversals restore admission without needing a native render call.
 #[test]
 fn frame_drop_aborts_pending_work_and_old_finished_drop_cannot_abort_a_new_frame() {
-    let device = new_device(ComArc::new(
+    let mut device = new_device(ComArc::new(
         neocogi_platform::render::compiler::CompilerObject::new(neocogi_platform::render::shader::ShaderTarget::Wgsl).unwrap(),
     ));
-    let (_controller, factory) = resource_group(&device, RenderGroupLimits::default());
-    let broker = device.broker();
-    let mut first = broker.begin_frame().into_result().unwrap();
-    assert!(broker.begin_frame().into_result().is_err());
-    let mut session = first.begin_view(root(), factory.as_com_ref()).into_result().unwrap();
-    let mut view = session.view().into_result().unwrap();
-    first.abort().into_result().unwrap();
-    assert!(view.info().into_result().is_err());
+    let (_controller, factory) = resource_group(&mut device, RenderGroupLimits::default());
+
+    let mut first = device.begin_frame().into_result().unwrap();
+    assert!(device.begin_frame().into_result().is_err());
+    let mut view = device.begin_view(first.as_com_mut(), root(), factory.as_com_ref()).into_result().unwrap();
+
+    device.abort_frame(first.as_com_mut()).into_result().unwrap();
+    assert!(device.view_info(view.as_com_mut(),).into_result().is_err());
     assert_eq!(device.recording_usage(factory.as_com_ref()).unwrap().0, 0);
-    let mut next = broker.begin_frame().into_result().unwrap();
+    let mut next = device.begin_frame().into_result().unwrap();
     drop(first); // Must not reset the next frame's active flag.
-    assert!(broker.begin_frame().into_result().is_err());
-    next.finish().into_result().unwrap();
-    let mut final_frame = broker.begin_frame().into_result().unwrap();
-    let mut session = final_frame.begin_view(root(), factory.as_com_ref()).into_result().unwrap();
-    let mut final_view = session.view().into_result().unwrap();
+    assert!(device.begin_frame().into_result().is_err());
+    device.end_frame(next.as_com_mut()).into_result().unwrap();
+    let mut final_frame = device.begin_frame().into_result().unwrap();
+    let mut final_view = device.begin_view(final_frame.as_com_mut(), root(), factory.as_com_ref()).into_result().unwrap();
+
     drop(final_frame);
-    assert!(matches!(final_view.clear_color(0), ComResult::Err(RENDER_E_EXPIRED)));
-    assert!(view.finish().into_result().is_err());
+    assert!(matches!(device.clear_color(final_view.as_com_mut(), 0), ComResult::Err(NC_E_DROPPED)));
+    assert!(device.end_view(view.as_com_mut(),).into_result().is_err());
 }
 
 /// Attempts span sessions, including cancelled/empty work and automatic regional depth setup.
 #[test]
 fn attempted_work_counts_across_cancellations_and_sequential_views() {
-    let device = new_device(ComArc::new(
+    let mut device = new_device(ComArc::new(
         neocogi_platform::render::compiler::CompilerObject::new(neocogi_platform::render::shader::ShaderTarget::Wgsl).unwrap(),
     ));
     let (_controller, factory) = resource_group(
-        &device,
+        &mut device,
         RenderGroupLimits {
             frame_draws: 3,
             ..RenderGroupLimits::default()
         },
     );
-    let broker = device.broker();
-    let mut frame = broker.begin_frame().into_result().unwrap();
-    let mut first = frame.begin_view(root(), factory.as_com_ref()).into_result().unwrap();
-    let mut a = first.view().into_result().unwrap();
-    a.clear_color(0).into_result().unwrap(); // Root init + clear = 2 attempts.
-    a.cancel().into_result().unwrap();
-    let mut second = frame.begin_view(root(), factory.as_com_ref()).into_result().unwrap(); // Third attempt.
-    let mut b = second.view().into_result().unwrap();
-    assert!(matches!(b.clear_depth(0.25), ComResult::Err(NC_E_OUT_OF_RANGE)));
-    b.cancel().into_result().unwrap();
-    assert!(frame.begin_view(root(), factory.as_com_ref()).into_result().is_err());
-    frame.abort().into_result().unwrap();
-    let mut next = broker.begin_frame().into_result().unwrap();
-    let mut session = next.begin_view(root(), factory.as_com_ref()).into_result().unwrap();
-    let mut view = session.view().into_result().unwrap();
-    view.clear_depth(0.25).into_result().unwrap();
-    view.cancel().into_result().unwrap();
-    next.finish().into_result().unwrap();
+
+    let mut frame = device.begin_frame().into_result().unwrap();
+    let mut a = device.begin_view(frame.as_com_mut(), root(), factory.as_com_ref()).into_result().unwrap();
+
+    device.clear_color(a.as_com_mut(), 0).into_result().unwrap(); // Root init + clear = 2 attempts.
+    device.cancel_view(a.as_com_mut()).into_result().unwrap();
+    let mut b = device.begin_view(frame.as_com_mut(), root(), factory.as_com_ref()).into_result().unwrap(); // Third attempt.
+
+    assert!(matches!(device.clear_depth(b.as_com_mut(), 0.25), ComResult::Err(NC_E_OUT_OF_RANGE)));
+    assert_eq!(device.cancel_view(b.as_com_mut(),), ComResult::Err(NC_E_OUT_OF_RANGE));
+    assert!(device.begin_view(frame.as_com_mut(), root(), factory.as_com_ref()).into_result().is_err());
+    device.abort_frame(frame.as_com_mut()).into_result().unwrap();
+    let mut next = device.begin_frame().into_result().unwrap();
+    let mut view = device.begin_view(next.as_com_mut(), root(), factory.as_com_ref()).into_result().unwrap();
+
+    device.clear_depth(view.as_com_mut(), 0.25).into_result().unwrap();
+    device.cancel_view(view.as_com_mut()).into_result().unwrap();
+    device.end_frame(next.as_com_mut()).into_result().unwrap();
 }
 
 /// Explicit nested depth/color clears carry their bounded target rectangles and exact values.
 #[test]
 fn scoped_clears_flatten_clips_and_reset_does_not_clear_attachment_depth() {
-    let device = new_device(ComArc::new(
+    let mut device = new_device(ComArc::new(
         neocogi_platform::render::compiler::CompilerObject::new(neocogi_platform::render::shader::ShaderTarget::Wgsl).unwrap(),
     ));
-    let (_controller, factory) = resource_group(&device, RenderGroupLimits::default());
-    let mut frame = device.broker().begin_frame().into_result().unwrap();
-    let mut session = frame.begin_view(root(), factory.as_com_ref()).into_result().unwrap();
-    let mut view = session.view().into_result().unwrap();
-    view.push_view(Rect { x: 20, y: 10, width: 50, height: 40 }).into_result().unwrap();
-    view.push_clip(Rect {
-        x: -1000,
-        y: -1000,
-        width: i32::MAX,
-        height: i32::MAX,
-    })
-    .into_result()
-    .unwrap();
-    view.clear_color(0xff332211).into_result().unwrap();
-    view.clear_depth(0.25).into_result().unwrap();
-    view.reset().into_result().unwrap();
-    view.finish().into_result().unwrap();
-    let owner = session.take_block().into_result().unwrap();
-    frame.finish().into_result().unwrap();
+    let (_controller, factory) = resource_group(&mut device, RenderGroupLimits::default());
+    let mut frame = device.begin_frame().into_result().unwrap();
+    let mut view = device.begin_view(frame.as_com_mut(), root(), factory.as_com_ref()).into_result().unwrap();
+
+    device
+        .push_view(view.as_com_mut(), Rect { x: 20, y: 10, width: 50, height: 40 })
+        .into_result()
+        .unwrap();
+    device
+        .push_clip(
+            view.as_com_mut(),
+            Rect {
+                x: -1000,
+                y: -1000,
+                width: i32::MAX,
+                height: i32::MAX,
+            },
+        )
+        .into_result()
+        .unwrap();
+    device.clear_color(view.as_com_mut(), 0xff332211).into_result().unwrap();
+    device.clear_depth(view.as_com_mut(), 0.25).into_result().unwrap();
+    device.reset(view.as_com_mut()).into_result().unwrap();
+    device.end_view(view.as_com_mut()).into_result().unwrap();
+    let owner = device.take_block(frame.as_com_mut()).into_result().unwrap();
+    device.end_frame(frame.as_com_mut()).into_result().unwrap();
     let block = device.block_snapshot(owner.as_com_ref()).unwrap();
     assert_eq!(block.commands.len(), 3);
     let Command::ClearColor { rgba, clip, .. } = block.commands[1] else {
@@ -577,33 +602,33 @@ fn scoped_clears_flatten_clips_and_reset_does_not_clear_attachment_depth() {
 /// Closed-domain commands retire even when committed, and private provenance survives clear-only data.
 #[test]
 fn domain_close_releases_sealed_commands_and_rejects_blocks_already_taken_by_the_host() {
-    let device = new_device(ComArc::new(
+    let mut device = new_device(ComArc::new(
         neocogi_platform::render::compiler::CompilerObject::new(neocogi_platform::render::shader::ShaderTarget::Wgsl).unwrap(),
     ));
-    let (mut controller, factory) = resource_group(&device, RenderGroupLimits::default());
+    let (mut controller, factory) = resource_group(&mut device, RenderGroupLimits::default());
     let account = device.domain(factory.as_com_ref()).unwrap().account.clone();
-    let mut frame = device.broker().begin_frame().into_result().unwrap();
-    let mut session = frame.begin_view(root(), factory.as_com_ref()).into_result().unwrap();
-    let mut view = session.view().into_result().unwrap();
-    view.clear_color(0xff123456).into_result().unwrap();
-    view.finish().into_result().unwrap();
+    let mut frame = device.begin_frame().into_result().unwrap();
+    let mut view = device.begin_view(frame.as_com_mut(), root(), factory.as_com_ref()).into_result().unwrap();
+
+    device.clear_color(view.as_com_mut(), 0xff123456).into_result().unwrap();
+    device.end_view(view.as_com_mut()).into_result().unwrap();
     controller.close().into_result().unwrap();
+    assert_eq!(device.view_state(frame.as_com_mut()).into_result().unwrap(), RenderViewState::Rejected);
     assert_eq!(account.pending_bytes(), 0);
-    assert_eq!(session.state().into_result().unwrap(), RenderViewState::Expired);
-    assert!(session.take_block().into_result().is_err());
-    assert!(view.info().into_result().is_err());
-    frame.abort().into_result().unwrap();
-    let (mut controller, factory) = resource_group(&device, RenderGroupLimits::default());
-    let mut frame = device.broker().begin_frame().into_result().unwrap();
-    let mut session = frame.begin_view(root(), factory.as_com_ref()).into_result().unwrap();
-    let mut view = session.view().into_result().unwrap();
-    view.finish().into_result().unwrap();
-    let owner = session.take_block().into_result().unwrap();
-    frame.finish().into_result().unwrap();
+    assert_eq!(device.take_block(frame.as_com_mut()).into_result().unwrap_err(), NC_E_DROPPED);
+    assert!(device.view_info(view.as_com_mut(),).into_result().is_err());
+    device.abort_frame(frame.as_com_mut()).into_result().unwrap();
+    let (mut controller, factory) = resource_group(&mut device, RenderGroupLimits::default());
+    let mut frame = device.begin_frame().into_result().unwrap();
+    let mut view = device.begin_view(frame.as_com_mut(), root(), factory.as_com_ref()).into_result().unwrap();
+
+    device.end_view(view.as_com_mut()).into_result().unwrap();
+    let owner = device.take_block(frame.as_com_mut()).into_result().unwrap();
+    device.end_frame(frame.as_com_mut()).into_result().unwrap();
     let captured = device.block_snapshot(owner.as_com_ref()).unwrap();
     controller.close().into_result().unwrap();
     assert!(captured.admit().is_err());
-    assert!(device.block_snapshot(owner.as_com_ref()).is_err());
+    assert_eq!(device.block_snapshot(owner.as_com_ref()).unwrap().admit(), Err(NC_E_DROPPED));
 }
 
 /// Runtime authority is object identity, not interface compatibility or a guessed owner number.
@@ -613,98 +638,120 @@ fn other_device_blocks_factories_and_client_qi_cannot_recover_host_authority() {
     /// Correct interface, no registered renderer provenance.
     struct Forged;
     impl IRenderViewBlock for Forged {}
-    let device = new_device(ComArc::new(
+    let mut device = new_device(ComArc::new(
         neocogi_platform::render::compiler::CompilerObject::new(neocogi_platform::render::shader::ShaderTarget::Wgsl).unwrap(),
     ));
-    let other = new_device(ComArc::new(
+    let mut other = new_device(ComArc::new(
         neocogi_platform::render::compiler::CompilerObject::new(neocogi_platform::render::shader::ShaderTarget::Wgsl).unwrap(),
     ));
-    let (_controller, factory) = resource_group(&device, RenderGroupLimits::default());
-    let (_other_controller, foreign) = resource_group(&other, RenderGroupLimits::default());
-    let mut frame = device.broker().begin_frame().into_result().unwrap();
-    assert!(matches!(frame.begin_view(root(), foreign.as_com_ref()), ComResult::Err(RENDER_E_OWNER)));
-    let mut session = frame.begin_view(root(), factory.as_com_ref()).into_result().unwrap();
-    let mut view = session.view().into_result().unwrap();
-    assert!(view.query_ref::<IRenderViewSessionAbi>().is_err());
-    assert!(view.query_ref::<IRenderViewBrokerAbi>().is_err());
-    assert!(view.query_ref::<IRendererAbi>().is_err());
-    view.finish().into_result().unwrap();
-    let owner = session.take_block().into_result().unwrap();
+    let (_controller, factory) = resource_group(&mut device, RenderGroupLimits::default());
+    let (_other_controller, foreign) = resource_group(&mut other, RenderGroupLimits::default());
+    let mut frame = device.begin_frame().into_result().unwrap();
+    assert!(matches!(
+        device.begin_view(frame.as_com_mut(), root(), foreign.as_com_ref()),
+        ComResult::Err(RENDER_E_OWNER)
+    ));
+    let mut view = device.begin_view(frame.as_com_mut(), root(), factory.as_com_ref()).into_result().unwrap();
+
+    assert!(view.query_ref::<IRenderEncoderAbi>().is_err());
+    assert!(view.query_ref::<IRenderHostAbi>().is_err());
+    assert!(view.query_ref::<IRenderDeviceAbi>().is_err());
+    device.end_view(view.as_com_mut()).into_result().unwrap();
+    let owner = device.take_block(frame.as_com_mut()).into_result().unwrap();
     assert!(matches!(other.block_snapshot(owner.as_com_ref()), Err(RENDER_E_OWNER)));
     let forged: ComBox<IRenderViewBlockAbi> = ComBox::new(Forged);
     assert!(matches!(device.block_snapshot(forged.as_com_ref()), Err(RENDER_E_OWNER)));
-    frame.finish().into_result().unwrap();
+    device.end_frame(frame.as_com_mut()).into_result().unwrap();
 }
 
 /// Zero-instance calls still consume CPU scanning budget and cannot bypass bounded index work.
 #[test]
 fn zero_instance_index_work_and_unsupported_restart_values_reject() {
-    let device = new_device(ComArc::new(
+    let mut device = new_device(ComArc::new(
         neocogi_platform::render::compiler::CompilerObject::new(neocogi_platform::render::shader::ShaderTarget::Wgsl).unwrap(),
     ));
     let (_controller, factory) = resource_group(
-        &device,
+        &mut device,
         RenderGroupLimits {
             frame_indices: 6,
             ..RenderGroupLimits::default()
         },
     );
-    let pipeline = make_pipeline(&factory, PROCEDURAL, Vec::new(), Vec::new(), Vec::new());
-    let indices = buffer(&factory, GpuBufferRole::Index, vec![0; 20]);
-    let mut frame = device.broker().begin_frame().into_result().unwrap();
-    let mut session = frame.begin_view(root(), factory.as_com_ref()).into_result().unwrap();
-    let mut view = session.view().into_result().unwrap();
-    view.bind_pipeline(pipeline.as_com_ref()).into_result().unwrap();
-    view.bind_index_buffer(indices.as_com_ref(), GpuIndexFormat::U16, 0).into_result().unwrap();
-    assert!(matches!(view.draw_indexed(10, 0, 0), ComResult::Err(NC_E_OUT_OF_RANGE)));
-    view.cancel().into_result().unwrap();
-    assert_eq!(frame.finish(), ComResult::Err(RENDER_E_STATE));
-    frame.abort().into_result().unwrap();
-    let (_controller, factory) = resource_group(&device, RenderGroupLimits::default());
-    let pipeline = make_pipeline(&factory, PROCEDURAL, Vec::new(), Vec::new(), Vec::new());
-    let indices = buffer(&factory, GpuBufferRole::Index, [u16::MAX, 0, 1].iter().flat_map(|n| n.to_le_bytes()).collect());
-    let mut frame = device.broker().begin_frame().into_result().unwrap();
-    let mut session = frame.begin_view(root(), factory.as_com_ref()).into_result().unwrap();
-    let mut view = session.view().into_result().unwrap();
-    view.bind_pipeline(pipeline.as_com_ref()).into_result().unwrap();
-    view.bind_index_buffer(indices.as_com_ref(), GpuIndexFormat::U16, 0).into_result().unwrap();
-    assert!(matches!(view.draw_indexed(3, 1, 0), ComResult::Err(NC_E_INVALID_ARG)));
+    let pipeline = make_pipeline(&mut device, &factory, PROCEDURAL, Vec::new(), Vec::new(), Vec::new());
+    let indices = buffer(&mut device, &factory, GpuBufferRole::Index, vec![0; 20]);
+    let mut frame = device.begin_frame().into_result().unwrap();
+    let mut view = device.begin_view(frame.as_com_mut(), root(), factory.as_com_ref()).into_result().unwrap();
+
+    device.bind_pipeline(view.as_com_mut(), pipeline.as_com_ref()).into_result().unwrap();
+    device
+        .bind_index_buffer(view.as_com_mut(), indices.as_com_ref(), GpuIndexFormat::U16, 0)
+        .into_result()
+        .unwrap();
+    assert!(matches!(device.draw_indexed(view.as_com_mut(), 10, 0, 0), ComResult::Err(NC_E_OUT_OF_RANGE)));
+    assert_eq!(device.cancel_view(view.as_com_mut(),), ComResult::Err(NC_E_OUT_OF_RANGE));
+    assert_eq!(device.end_frame(frame.as_com_mut(),), ComResult::Err(NC_E_OUT_OF_RANGE));
+    device.abort_frame(frame.as_com_mut()).into_result().unwrap();
+    let (_controller, factory) = resource_group(&mut device, RenderGroupLimits::default());
+    let pipeline = make_pipeline(&mut device, &factory, PROCEDURAL, Vec::new(), Vec::new(), Vec::new());
+    let indices = buffer(
+        &mut device,
+        &factory,
+        GpuBufferRole::Index,
+        [u16::MAX, 0, 1].iter().flat_map(|n| n.to_le_bytes()).collect(),
+    );
+    let mut frame = device.begin_frame().into_result().unwrap();
+    let mut view = device.begin_view(frame.as_com_mut(), root(), factory.as_com_ref()).into_result().unwrap();
+
+    device.bind_pipeline(view.as_com_mut(), pipeline.as_com_ref()).into_result().unwrap();
+    device
+        .bind_index_buffer(view.as_com_mut(), indices.as_com_ref(), GpuIndexFormat::U16, 0)
+        .into_result()
+        .unwrap();
+    assert!(matches!(device.draw_indexed(view.as_com_mut(), 3, 1, 0), ComResult::Err(NC_E_INVALID_ARG)));
 }
 
 /// Pipeline layouts combine independently created buffers; draw admission validates every stream.
 #[test]
 fn index_range_alignment_vertex_coverage_and_invalid_depth_reject_atomically() {
     for case in 0..5 {
-        let device = new_device(ComArc::new(
+        let mut device = new_device(ComArc::new(
             neocogi_platform::render::compiler::CompilerObject::new(neocogi_platform::render::shader::ShaderTarget::Wgsl).unwrap(),
         ));
-        let (_controller, factory) = resource_group(&device, RenderGroupLimits::default());
-        let pipeline = vertex_pipeline(&factory);
-        let vertices = buffer(&factory, GpuBufferRole::Vertex, floats(&[0.0; 9]));
-        let indices = buffer(&factory, GpuBufferRole::Index, [0u32, 1, 3].iter().flat_map(|n| n.to_le_bytes()).collect());
-        let mut frame = device.broker().begin_frame().into_result().unwrap();
-        let mut session = frame.begin_view(root(), factory.as_com_ref()).into_result().unwrap();
-        let mut view = session.view().into_result().unwrap();
-        view.bind_pipeline(pipeline.as_com_ref()).into_result().unwrap();
-        view.bind_vertex_buffer(0, vertices.as_com_ref(), 0).into_result().unwrap();
+        let (_controller, factory) = resource_group(&mut device, RenderGroupLimits::default());
+        let pipeline = vertex_pipeline(&mut device, &factory);
+        let vertices = buffer(&mut device, &factory, GpuBufferRole::Vertex, floats(&[0.0; 9]));
+        let indices = buffer(
+            &mut device,
+            &factory,
+            GpuBufferRole::Index,
+            [0u32, 1, 3].iter().flat_map(|n| n.to_le_bytes()).collect(),
+        );
+        let mut frame = device.begin_frame().into_result().unwrap();
+        let mut view = device.begin_view(frame.as_com_mut(), root(), factory.as_com_ref()).into_result().unwrap();
+
+        device.bind_pipeline(view.as_com_mut(), pipeline.as_com_ref()).into_result().unwrap();
+        device.bind_vertex_buffer(view.as_com_mut(), 0, vertices.as_com_ref(), 0).into_result().unwrap();
         let error = match case {
             0 => {
-                view.bind_index_buffer(indices.as_com_ref(), GpuIndexFormat::U32, 0).into_result().unwrap();
-                view.draw_indexed(3, 1, 0)
+                device
+                    .bind_index_buffer(view.as_com_mut(), indices.as_com_ref(), GpuIndexFormat::U32, 0)
+                    .into_result()
+                    .unwrap();
+                device.draw_indexed(view.as_com_mut(), 3, 1, 0)
             }
-            1 => view.bind_index_buffer(indices.as_com_ref(), GpuIndexFormat::U32, 1),
-            2 => view.draw(4, 1, 0),
-            3 => view.clear_depth(f32::NAN),
-            _ => view.clear_depth(1.25),
+            1 => device.bind_index_buffer(view.as_com_mut(), indices.as_com_ref(), GpuIndexFormat::U32, 1),
+            2 => device.draw(view.as_com_mut(), 4, 1, 0),
+            3 => device.clear_depth(view.as_com_mut(), f32::NAN),
+            _ => device.clear_depth(view.as_com_mut(), 1.25),
         };
         assert!(error.into_result().is_err());
-        assert_eq!(session.state().into_result().unwrap(), RenderViewState::Rejected);
+        let first = error.into_result().unwrap_err();
         assert_eq!(device.recording_usage(factory.as_com_ref()).unwrap().0, 0);
-        assert!(view.reset().into_result().is_err());
-        assert!(view.finish().into_result().is_err());
-        view.cancel().into_result().unwrap();
-        assert_eq!(frame.finish(), ComResult::Err(RENDER_E_STATE));
-        frame.abort().into_result().unwrap();
+        assert!(device.reset(view.as_com_mut(),).into_result().is_err());
+        assert!(device.end_view(view.as_com_mut(),).into_result().is_err());
+        assert_eq!(device.cancel_view(view.as_com_mut(),), ComResult::Err(first));
+        assert_eq!(device.end_frame(frame.as_com_mut(),), ComResult::Err(first));
+        device.abort_frame(frame.as_com_mut()).into_result().unwrap();
     }
 }
 
@@ -712,25 +759,28 @@ fn index_range_alignment_vertex_coverage_and_invalid_depth_reject_atomically() {
 #[test]
 fn unbalanced_stack_and_root_pop_reject_even_after_cancel() {
     for unbalanced in [false, true] {
-        let device = new_device(ComArc::new(
+        let mut device = new_device(ComArc::new(
             neocogi_platform::render::compiler::CompilerObject::new(neocogi_platform::render::shader::ShaderTarget::Wgsl).unwrap(),
         ));
-        let (_controller, factory) = resource_group(&device, RenderGroupLimits::default());
-        let mut frame = device.broker().begin_frame().into_result().unwrap();
-        let mut session = frame.begin_view(root(), factory.as_com_ref()).into_result().unwrap();
-        let mut view = session.view().into_result().unwrap();
+        let (_controller, factory) = resource_group(&mut device, RenderGroupLimits::default());
+        let mut frame = device.begin_frame().into_result().unwrap();
+        let mut view = device.begin_view(frame.as_com_mut(), root(), factory.as_com_ref()).into_result().unwrap();
+
         if unbalanced {
-            view.push_clip(Rect { x: 0, y: 0, width: 10, height: 10 }).into_result().unwrap();
-            assert!(view.finish().into_result().is_err());
+            device
+                .push_clip(view.as_com_mut(), Rect { x: 0, y: 0, width: 10, height: 10 })
+                .into_result()
+                .unwrap();
+            assert!(device.end_view(view.as_com_mut(),).into_result().is_err());
         } else {
-            assert!(view.pop().into_result().is_err());
+            assert!(device.pop(view.as_com_mut(),).into_result().is_err());
         }
-        assert!(session.take_block().into_result().is_err());
-        assert!(frame.finish().into_result().is_err());
-        view.cancel().into_result().unwrap();
-        assert_eq!(session.state().into_result().unwrap(), RenderViewState::Rejected);
-        assert_eq!(frame.finish(), ComResult::Err(RENDER_E_STATE));
-        frame.abort().into_result().unwrap();
+        assert!(device.take_block(frame.as_com_mut()).into_result().is_err());
+        let first = device.end_frame(frame.as_com_mut()).into_result().unwrap_err();
+        assert_eq!(device.cancel_view(view.as_com_mut(),), ComResult::Err(first));
+        assert_eq!(device.view_state(frame.as_com_mut()).into_result().unwrap(), RenderViewState::Rejected);
+        assert_eq!(device.end_frame(frame.as_com_mut(),), ComResult::Err(first));
+        device.abort_frame(frame.as_com_mut()).into_result().unwrap();
     }
 }
 
@@ -742,11 +792,12 @@ fn instance_streams_are_validated_independently_and_capture_each_binding() {
     (return (vec4 (+ (. position xy) offset) (. position z) 1.0)))
   (fragment fs () (returns vec4 (location 0)) (return (vec4 1.0))))"#;
     for valid in [false, true] {
-        let device = new_device(ComArc::new(
+        let mut device = new_device(ComArc::new(
             neocogi_platform::render::compiler::CompilerObject::new(neocogi_platform::render::shader::ShaderTarget::Wgsl).unwrap(),
         ));
-        let (_controller, factory) = resource_group(&device, RenderGroupLimits::default());
+        let (_controller, factory) = resource_group(&mut device, RenderGroupLimits::default());
         let pipeline = make_pipeline(
+            &mut device,
             &factory,
             CODE,
             vec![
@@ -777,18 +828,18 @@ fn instance_streams_are_validated_independently_and_capture_each_binding() {
             ],
             Vec::new(),
         );
-        let vertices = buffer(&factory, GpuBufferRole::Vertex, floats(&[0.0; 9]));
-        let offsets = buffer(&factory, GpuBufferRole::Vertex, floats(&vec![0.0; if valid { 4 } else { 2 }]));
-        let mut frame = device.broker().begin_frame().into_result().unwrap();
-        let mut session = frame.begin_view(root(), factory.as_com_ref()).into_result().unwrap();
-        let mut view = session.view().into_result().unwrap();
-        view.bind_pipeline(pipeline.as_com_ref()).into_result().unwrap();
-        view.bind_vertex_buffer(0, vertices.as_com_ref(), 0).into_result().unwrap();
-        view.bind_vertex_buffer(1, offsets.as_com_ref(), 0).into_result().unwrap();
-        assert_eq!(view.draw(3, 2, 0).into_result().is_ok(), valid);
+        let vertices = buffer(&mut device, &factory, GpuBufferRole::Vertex, floats(&[0.0; 9]));
+        let offsets = buffer(&mut device, &factory, GpuBufferRole::Vertex, floats(&vec![0.0; if valid { 4 } else { 2 }]));
+        let mut frame = device.begin_frame().into_result().unwrap();
+        let mut view = device.begin_view(frame.as_com_mut(), root(), factory.as_com_ref()).into_result().unwrap();
+
+        device.bind_pipeline(view.as_com_mut(), pipeline.as_com_ref()).into_result().unwrap();
+        device.bind_vertex_buffer(view.as_com_mut(), 0, vertices.as_com_ref(), 0).into_result().unwrap();
+        device.bind_vertex_buffer(view.as_com_mut(), 1, offsets.as_com_ref(), 0).into_result().unwrap();
+        assert_eq!(device.draw(view.as_com_mut(), 3, 2, 0).into_result().is_ok(), valid);
         if valid {
-            view.finish().into_result().unwrap();
-            let owner = session.take_block().into_result().unwrap();
+            device.end_view(view.as_com_mut()).into_result().unwrap();
+            let owner = device.take_block(frame.as_com_mut()).into_result().unwrap();
             let block = device.block_snapshot(owner.as_com_ref()).unwrap();
             let Command::Draw(draw) = &block.commands[1] else {
                 panic!("generic instanced draw")
@@ -796,12 +847,12 @@ fn instance_streams_are_validated_independently_and_capture_each_binding() {
             assert_eq!(draw.vertex_buffers.len(), 2);
             assert!(matches!(draw.range, DrawRange::Vertices { instances: 2, .. }));
         } else {
-            view.cancel().into_result().unwrap();
-            assert_eq!(frame.finish(), ComResult::Err(RENDER_E_STATE));
-            frame.abort().into_result().unwrap();
+            assert_eq!(device.cancel_view(view.as_com_mut(),), ComResult::Err(NC_E_OUT_OF_RANGE));
+            assert_eq!(device.end_frame(frame.as_com_mut(),), ComResult::Err(NC_E_OUT_OF_RANGE));
+            device.abort_frame(frame.as_com_mut()).into_result().unwrap();
         }
         if valid {
-            frame.finish().into_result().unwrap();
+            device.end_frame(frame.as_com_mut()).into_result().unwrap();
         }
     }
 }
@@ -817,11 +868,12 @@ fn sampled_and_uniform_versions_are_captured_per_draw() {
   (vertex vs ((position vec3 (location 0))) (returns Out) (return (Out (vec4 position 1.0) (vec2 0.5))))
   (fragment fs ((input Out)) (returns vec4 (location 0))
     (return (* (sample image (. input uv)) (. tint color)))))"#;
-    let device = new_device(ComArc::new(
+    let mut device = new_device(ComArc::new(
         neocogi_platform::render::compiler::CompilerObject::new(neocogi_platform::render::shader::ShaderTarget::Wgsl).unwrap(),
     ));
-    let (_controller, factory) = resource_group(&device, RenderGroupLimits::default());
+    let (_controller, factory) = resource_group(&mut device, RenderGroupLimits::default());
     let pipeline = make_pipeline(
+        &mut device,
         &factory,
         CODE,
         vec![GpuVertexBufferLayout {
@@ -848,42 +900,50 @@ fn sampled_and_uniform_versions_are_captured_per_draw() {
             },
         ],
     );
-    let vertices = buffer(&factory, GpuBufferRole::Vertex, floats(&[0.0; 9]));
-    let mut texture = factory
-        .create_streamed_buffer(GpuBufferDesc::Texture {
-            size: Size { width: 1, height: 1 },
-            format: GpuTextureFormat::Rgba8Unorm,
-            mip_count: 1,
-        })
+    let vertices = buffer(&mut device, &factory, GpuBufferRole::Vertex, floats(&[0.0; 9]));
+    let mut texture = device
+        .create_streamed_buffer(
+            factory.as_com_ref(),
+            GpuBufferDesc::Texture {
+                size: Size { width: 1, height: 1 },
+                format: GpuTextureFormat::Rgba8Unorm,
+                mip_count: 1,
+            },
+        )
         .into_result()
         .unwrap();
-    crate::gpu::testing::write_pixels(texture.as_com_mut(), Rect { x: 0, y: 0, width: 1, height: 1 }, &[255; 4]).unwrap();
-    let sampler = factory.create_sampler(GpuSamplerDesc::default()).into_result().unwrap();
-    let mut frame = device.broker().begin_frame().into_result().unwrap();
-    let mut session = frame.begin_view(root(), factory.as_com_ref()).into_result().unwrap();
-    let mut view = session.view().into_result().unwrap();
-    view.bind_pipeline(pipeline.as_com_ref()).into_result().unwrap();
-    view.bind_vertex_buffer(0, vertices.as_com_ref(), 0).into_result().unwrap();
-    view.bind_texture(GpuShaderStage::Fragment, 0, texture.as_com_ref(), sampler.as_com_ref())
+    crate::gpu::testing::write_pixels(&mut device, texture.as_com_mut(), Rect { x: 0, y: 0, width: 1, height: 1 }, &[255; 4]).unwrap();
+    let sampler = device.create_sampler(factory.as_com_ref(), GpuSamplerDesc::default()).into_result().unwrap();
+    let mut frame = device.begin_frame().into_result().unwrap();
+    let mut view = device.begin_view(frame.as_com_mut(), root(), factory.as_com_ref()).into_result().unwrap();
+
+    device.bind_pipeline(view.as_com_mut(), pipeline.as_com_ref()).into_result().unwrap();
+    device.bind_vertex_buffer(view.as_com_mut(), 0, vertices.as_com_ref(), 0).into_result().unwrap();
+    device
+        .bind_texture(view.as_com_mut(), GpuShaderStage::Fragment, 0, texture.as_com_ref(), sampler.as_com_ref())
         .into_result()
         .unwrap();
     let a = floats(&[1.0; 4]);
-    let mut uniform = factory.create_streamed_buffer(GpuBufferDesc::Uniform { byte_len: 272 }).into_result().unwrap();
-    crate::gpu::testing::write_buffer(uniform.as_com_mut(), 256, &a).unwrap();
-    view.bind_uniform_buffer(GpuShaderStage::Fragment, 0, uniform.as_com_ref(), 256, 16)
+    let mut uniform = device
+        .create_streamed_buffer(factory.as_com_ref(), GpuBufferDesc::Uniform { byte_len: 272 })
         .into_result()
         .unwrap();
-    view.draw(3, 1, 0).into_result().unwrap();
-    view.draw(3, 1, 0).into_result().unwrap();
-    crate::gpu::testing::write_pixels(texture.as_com_mut(), Rect { x: 0, y: 0, width: 1, height: 1 }, &[0; 4]).unwrap();
+    crate::gpu::testing::write_buffer(&mut device, uniform.as_com_mut(), 256, &a).unwrap();
+    device
+        .bind_uniform_buffer(view.as_com_mut(), GpuShaderStage::Fragment, 0, uniform.as_com_ref(), 256, 16)
+        .into_result()
+        .unwrap();
+    device.draw(view.as_com_mut(), 3, 1, 0).into_result().unwrap();
+    device.draw(view.as_com_mut(), 3, 1, 0).into_result().unwrap();
+    crate::gpu::testing::write_pixels(&mut device, texture.as_com_mut(), Rect { x: 0, y: 0, width: 1, height: 1 }, &[0; 4]).unwrap();
     let b = floats(&[0.5; 4]);
-    crate::gpu::testing::write_buffer(uniform.as_com_mut(), 256, &b).unwrap();
-    view.draw(3, 1, 0).into_result().unwrap();
-    view.finish().into_result().unwrap();
-    let owner = session.take_block().into_result().unwrap();
+    crate::gpu::testing::write_buffer(&mut device, uniform.as_com_mut(), 256, &b).unwrap();
+    device.draw(view.as_com_mut(), 3, 1, 0).into_result().unwrap();
+    device.end_view(view.as_com_mut()).into_result().unwrap();
+    let owner = device.take_block(frame.as_com_mut()).into_result().unwrap();
     let block = device.block_snapshot(owner.as_com_ref()).unwrap();
     drop((uniform, texture, sampler, vertices, pipeline));
-    frame.finish().into_result().unwrap();
+    device.end_frame(frame.as_com_mut()).into_result().unwrap();
     let [Command::Draw(first), Command::Draw(repeat), Command::Draw(last)] = &block.commands()[1..] else {
         panic!("expected three sampled draws after depth initialization")
     };
@@ -907,15 +967,15 @@ fn sampled_and_uniform_versions_are_captured_per_draw() {
 fn pending_draw_capacity_tracks_the_selected_binding_kinds() {
     use crate::gpu::testing::Backend;
     use std::mem::size_of;
-    let device = new_device(ComArc::new(crate::render::compiler::CompilerObject::new(ShaderTarget::Wgsl).unwrap()));
+    let mut device = new_device(ComArc::new(crate::render::compiler::CompilerObject::new(ShaderTarget::Wgsl).unwrap()));
     let baseline = {
-        let (_controller, factory) = resource_group(&device, RenderGroupLimits::default());
-        let mut frame = device.broker().begin_frame().into_result().unwrap();
-        let mut session = frame.begin_view(root(), factory.as_com_ref()).into_result().unwrap();
-        let mut view = session.view().into_result().unwrap();
+        let (_controller, factory) = resource_group(&mut device, RenderGroupLimits::default());
+        let mut frame = device.begin_frame().into_result().unwrap();
+        let mut view = device.begin_view(frame.as_com_mut(), root(), factory.as_com_ref()).into_result().unwrap();
+
         let pending = device.recording_usage(factory.as_com_ref()).unwrap().0;
-        view.cancel().into_result().unwrap();
-        frame.finish().into_result().unwrap();
+        device.cancel_view(view.as_com_mut()).into_result().unwrap();
+        device.end_frame(frame.as_com_mut()).into_result().unwrap();
         pending
     };
     for (uniform, sampled, expression) in [
@@ -936,7 +996,7 @@ fn pending_draw_capacity_tracks_the_selected_binding_kinds() {
         let exact = baseline + draw as u64;
         for short in [false, true] {
             let (_controller, factory) = resource_group(
-                &device,
+                &mut device,
                 RenderGroupLimits {
                     pending_bytes: exact - u64::from(short),
                     ..Default::default()
@@ -959,6 +1019,7 @@ fn pending_draw_capacity_tracks_the_selected_binding_kinds() {
                 });
             }
             let pipeline = make_pipeline(
+                &mut device,
                 &factory,
                 &code,
                 vec![GpuVertexBufferLayout {
@@ -974,40 +1035,46 @@ fn pending_draw_capacity_tracks_the_selected_binding_kinds() {
                 }],
                 bindings,
             );
-            let vertices = buffer(&factory, GpuBufferRole::Vertex, vec![0; 36]);
-            let mut frame = device.broker().begin_frame().into_result().unwrap();
-            let mut session = frame.begin_view(root(), factory.as_com_ref()).into_result().unwrap();
-            let mut view = session.view().into_result().unwrap();
-            view.bind_pipeline(pipeline.as_com_ref()).into_result().unwrap();
-            view.bind_vertex_buffer(0, vertices.as_com_ref(), 0).into_result().unwrap();
-            let _uniform = uniform.then(|| crate::gpu::testing::bind_uniform(factory.as_com_ref(), &mut view, stage, 0, &[0; 16]).unwrap());
+            let vertices = buffer(&mut device, &factory, GpuBufferRole::Vertex, vec![0; 36]);
+            let mut frame = device.begin_frame().into_result().unwrap();
+            let mut view = device.begin_view(frame.as_com_mut(), root(), factory.as_com_ref()).into_result().unwrap();
+
+            device.bind_pipeline(view.as_com_mut(), pipeline.as_com_ref()).into_result().unwrap();
+            device.bind_vertex_buffer(view.as_com_mut(), 0, vertices.as_com_ref(), 0).into_result().unwrap();
+            let _uniform = uniform.then(|| crate::gpu::testing::bind_uniform(&mut device, factory.as_com_ref(), &mut view, stage, 0, &[0; 16]).unwrap());
             let _pair = sampled.then(|| {
-                let texture = factory
-                    .create_streamed_buffer(GpuBufferDesc::Texture {
-                        size: Size { width: 1, height: 1 },
-                        format: GpuTextureFormat::Rgba8Unorm,
-                        mip_count: 1,
-                    })
+                let texture = device
+                    .create_streamed_buffer(
+                        factory.as_com_ref(),
+                        GpuBufferDesc::Texture {
+                            size: Size { width: 1, height: 1 },
+                            format: GpuTextureFormat::Rgba8Unorm,
+                            mip_count: 1,
+                        },
+                    )
                     .into_result()
                     .unwrap();
-                let sampler = factory.create_sampler(GpuSamplerDesc::default()).into_result().unwrap();
-                view.bind_texture(stage, 0, texture.as_com_ref(), sampler.as_com_ref()).into_result().unwrap();
+                let sampler = device.create_sampler(factory.as_com_ref(), GpuSamplerDesc::default()).into_result().unwrap();
+                device
+                    .bind_texture(view.as_com_mut(), stage, 0, texture.as_com_ref(), sampler.as_com_ref())
+                    .into_result()
+                    .unwrap();
                 (texture, sampler)
             });
-            let pending = || device.recording_usage(factory.as_com_ref()).unwrap().0;
-            assert_eq!(pending(), baseline);
+            let pending = |device: &mut Fixture| device.recording_usage(factory.as_com_ref()).unwrap().0;
+            assert_eq!(pending(&mut device), baseline);
             if short {
-                assert_eq!(view.draw(3, 1, 0), ComResult::Err(NC_E_OUT_OF_RANGE));
-                assert_eq!(view.finish(), ComResult::Err(NC_E_OUT_OF_RANGE));
-                assert_eq!(session.state().into_result().unwrap(), RenderViewState::Rejected);
-                frame.abort().into_result().unwrap();
+                assert_eq!(device.draw(view.as_com_mut(), 3, 1, 0), ComResult::Err(NC_E_OUT_OF_RANGE));
+                assert_eq!(device.end_view(view.as_com_mut(),), ComResult::Err(NC_E_OUT_OF_RANGE));
+                assert_eq!(device.view_state(frame.as_com_mut()).into_result().unwrap(), RenderViewState::Rejected);
+                device.abort_frame(frame.as_com_mut()).into_result().unwrap();
             } else {
-                view.draw(3, 1, 0).into_result().unwrap();
-                assert_eq!(pending(), exact);
-                view.cancel().into_result().unwrap();
-                frame.finish().into_result().unwrap();
+                device.draw(view.as_com_mut(), 3, 1, 0).into_result().unwrap();
+                assert_eq!(pending(&mut device), exact);
+                device.cancel_view(view.as_com_mut()).into_result().unwrap();
+                device.end_frame(frame.as_com_mut()).into_result().unwrap();
             }
-            assert_eq!(pending(), 0);
+            assert_eq!(pending(&mut device), 0);
         }
     }
 }

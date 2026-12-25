@@ -257,7 +257,7 @@ fn x11_display_name(window: &sdl2::video::Window) -> Result<String, NcStatus> {
 
 impl PlatformObject {
     /// Constructs the concrete native owner used by COM activation and native lifetime acceptance tests.
-    pub(super) fn window(&self, title: &str, size: Size) -> Result<WindowObject, RenderError> {
+    pub(super) fn window(&self, title: &str, size: Size) -> Result<(WindowObject, neocogi_com_sdk::ComBox<IRenderDeviceAbi>), RenderError> {
         let services = self.selection.services()?;
         let mut owner = self.host.try_borrow_mut().map_err(|_| PLATFORM_E_BUSY)?;
         if owner.is_none() {
@@ -281,10 +281,10 @@ impl PlatformObject {
             input: Cell::default(),
         })?;
         // SAFETY: the private SDL adapter owns this exact window and route.
-        let public = unsafe { window::assemble(&services, owner) }?;
+        let (public, device) = unsafe { window::assemble(&services, owner) }?;
         #[cfg(test)]
         let public = WindowObject { observed: Some(observed), ..public };
-        Ok(public)
+        Ok((public, device))
     }
 }
 

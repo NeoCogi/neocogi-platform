@@ -8,23 +8,22 @@ use super::*;
 fn native_operation_errors_and_success_reports_outlive_their_device() {
     let _session = native_session();
     let platform = PlatformObject::new();
-    let native = platform.window("owned native errors", SIZE).unwrap();
-    let device = Rc::downgrade(&native.device);
+    let (native, mut device) = platform.window("owned native errors", SIZE).unwrap();
+    // SAFETY: this fixture called the built-in constructor in this binary.
+    let probe = unsafe { testing::NativeProbe::observe(&mut device) };
     let window: ComArc<IPlatformWindowAbi> = ComArc::new(native);
-    let factory: ComArc<ITextureFactoryAbi> = window.query().unwrap();
     // Four million bytes fit the shared 64 MiB image cap, but the width exceeds
     // the tested native devices' maximum texture dimension. The backend supplies
     // the concrete reason, rather than a generic logical admission error.
-    let failure = factory.create_texture(Size { width: 1_000_000, height: 1 }, InitialGpuData::None).unwrap_err();
+    let failure = device.create_texture(Size { width: 1_000_000, height: 1 }, InitialGpuData::None).unwrap_err();
     assert_eq!(failure.status, RENDER_E_BACKEND);
     assert!(failure.message.contains("create native texture"));
     assert!(!failure.message.ends_with(&RENDER_E_BACKEND.to_string()));
     let text = failure.message.clone();
-    drop(factory.create_texture(Size { width: 1, height: 1 }, InitialGpuData::None).unwrap());
-    let renderer: ComArc<IRendererAbi> = window.query().unwrap();
+    drop(device.create_texture(Size { width: 1, height: 1 }, InitialGpuData::None).unwrap());
     let empty: ComArc<IRenderStreamAbi> = ComArc::new(Empty);
-    let other = renderer
-        .render(
+    let other = device
+        .render_window(
             RenderInfo {
                 size: Size { width: 1, height: 1 },
                 ..info()
@@ -34,12 +33,11 @@ fn native_operation_errors_and_success_reports_outlive_their_device() {
         .unwrap_err();
     assert_eq!(other.status, NC_E_INVALID_ARG);
     assert!(other.message.contains("drawable size"));
-    let host = window.graphics_host().into_result().unwrap();
-    let success = host.maintain_result().into_result().unwrap();
-    let later_success = host.maintain_result().into_result().unwrap();
+    let success = device.maintain_result().into_result().unwrap();
+    let later_success = device.maintain_result().into_result().unwrap();
     assert_eq!(success.as_raw().object, later_success.as_raw().object);
-    drop((host, renderer, factory, window, platform));
-    assert!(device.upgrade().is_none(), "success reports must not retain the device");
+    drop((device, window, platform));
+    assert!(!probe.is_alive(), "success reports must not retain the device");
     check_outcome(&success, "maintain").unwrap();
     check_outcome(&later_success, "maintain").unwrap();
     assert_eq!(failure.message, text);

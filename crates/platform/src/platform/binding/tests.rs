@@ -18,7 +18,7 @@ impl IRenderBackend for Missing {
     fn profile(&self) -> ComResult<BackendProfile, NcStatus> {
         ComResult::Ok(profile())
     }
-    fn open_result(&self, _: SharedBorrow<'_, IDrawableAbi>, _: SharedBorrow<'_, ShaderCompilerAbi>) -> ComResult<ComBox<IRenderEndpointResultAbi>, NcStatus> {
+    fn open_result(&self, _: SharedBorrow<'_, IDrawableAbi>, _: SharedBorrow<'_, ShaderCompilerAbi>) -> ComResult<ComBox<IRenderDeviceResultAbi>, NcStatus> {
         panic!("native setup during activation")
     }
 }
@@ -26,7 +26,7 @@ impl IRenderBackend for Probe {
     fn profile(&self) -> ComResult<BackendProfile, NcStatus> {
         ComResult::Ok(self.backend)
     }
-    fn open_result(&self, _: SharedBorrow<'_, IDrawableAbi>, _: SharedBorrow<'_, ShaderCompilerAbi>) -> ComResult<ComBox<IRenderEndpointResultAbi>, NcStatus> {
+    fn open_result(&self, _: SharedBorrow<'_, IDrawableAbi>, _: SharedBorrow<'_, ShaderCompilerAbi>) -> ComResult<ComBox<IRenderDeviceResultAbi>, NcStatus> {
         panic!("native setup during activation")
     }
 }
@@ -142,13 +142,10 @@ fn registered_and_direct_roots_keep_their_factory_private() {
 /// A profiled compiler for a different family cannot enter this device.
 #[test]
 fn mismatched_device_domain_rejected_before_publication() {
-    use crate::gpu::{
-        GpuDevice,
-        testing::{Backend, Core},
-    };
-    let compiler = Selection::Direct.compiler().unwrap();
+    let mut foreign = profile();
+    foreign.writer.target = other();
     assert_eq!(
-        GpuDevice::<Backend>::from_fixed(Core::with_target(other()), profile().writer.target, compiler).err(),
-        Some(NC_E_INVALID_ARG)
+        crate::gpu::endpoint::execute::validate_target(profile().writer.target, foreign),
+        Err(NC_E_INVALID_ARG)
     );
 }

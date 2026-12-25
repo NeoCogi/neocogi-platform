@@ -56,21 +56,20 @@ pub(super) fn assert_no_bootstrap(owner: &ComArc<IUnknown>) {
     assert!(owner.query::<IWindowAttachmentFactoryAbi>().is_err());
     assert!(owner.query::<IHostWindowAbi>().is_err());
     assert!(owner.query::<IShaderWriterV1Abi>().is_err());
+    assert!(owner.query::<IRenderDeviceAbi>().is_err());
+    assert!(owner.query::<IRenderHostAbi>().is_err());
+    assert!(owner.query::<IRenderEncoderAbi>().is_err());
 }
 
-/// Shared ordered stream fixture can inject native reentry and release a resource during block access.
+/// Stream callbacks may read metadata and release previously created resources.
 struct Input {
-    /// A harmless empty stream supplies nested calls without creating a self-owning COM cycle.
-    empty: ComArc<IRenderStreamAbi>,
-    /// Renderer capability reentered during vertices(), before any native frame may be acquired.
-    renderer: ComArc<IRendererAbi>,
-    /// Resource creation must reject reentry during native frame preparation.
+    /// Separate shared observer of the physical viewport.
+    extent: ComArc<IRenderExtentAbi>,
+    /// The group handle carries no driver access.
     editing: ComArc<IRenderResourcesAbi>,
-    /// Final release occurs while native state is detached, exercising deferred texture deletion.
+    /// Release an image from inside the first callback.
     retire: RefCell<Option<ComArc<ITextureAbi>>>,
-    /// Observes retirement without retaining the device through fixture bookkeeping.
-    device: Weak<Device>,
-    /// Confirms the source actually executed the nested operations.
+    /// Count actual generated calls.
     reentries: Cell<u32>,
 }
 #[com_object(persist = false, interfaces(IRenderStream))]
@@ -97,38 +96,9 @@ impl IRenderStream for Stream {
             if index != 0 {
                 return Err(NC_E_INVALID_ARG);
             }
-            assert_eq!(
-                self.input.renderer.render(info(), self.input.empty.as_com_ref()).map_err(|error| error.status),
-                Err(RENDER_E_BUSY)
-            );
-            let factory: ComArc<ITextureFactoryAbi> = self.input.renderer.query()?;
-            assert_eq!(
-                factory
-                    .create_texture(
-                        Size { width: 1, height: 1 },
-                        InitialGpuData::Some(neocogi_platform::render::source::Bytes::source(vec![0; 4]).as_com_ref())
-                    )
-                    .map_err(|error| error.status)
-                    .unwrap_err(),
-                RENDER_E_BUSY
-            );
-            assert_eq!(
-                self.input
-                    .editing
-                    .create_static_buffer(
-                        GpuBufferDesc::Vertex { byte_len: 4 },
-                        neocogi_platform::render::source::Bytes::source(vec![0; 4]).as_com_ref()
-                    )
-                    .into_result()
-                    .err(),
-                Some(RENDER_E_BUSY)
-            );
-            let retire = self.input.retire.borrow_mut().take();
-            let retired = retire.as_ref().map(identity);
-            drop(retire);
-            if let Some(key) = retired {
-                assert!(!self.input.device.upgrade().unwrap().textures.borrow().contains_key(&key));
-            }
+            assert_eq!(self.input.extent.size().into_result()?, SIZE);
+            assert_no_bootstrap(&self.input.editing.query()?);
+            drop(self.input.retire.borrow_mut().take());
             self.input.reentries.set(self.input.reentries.get() + 1);
             Ok(self.block.as_com_ref())
         })
@@ -146,7 +116,7 @@ fn info() -> RenderInfo {
     }
 }
 /// Captures a generic procedural triangle; all application shader semantics live in this fixture.
-fn graphics(resources: &ComArc<IRenderResourcesAbi>, broker: &ComArc<IRenderViewBrokerAbi>, root: RenderViewRoot) -> ComBox<IRenderViewBlockAbi> {
+fn graphics(resources: &ComArc<IRenderResourcesAbi>, device: &mut IRenderDeviceWrapper, root: RenderViewRoot) -> ComBox<IRenderViewBlockAbi> {
     let code = Bytes::source(
         br#"(module
   (vertex vs ((i u32 (builtin vertex_index))) (returns vec4 (builtin position))
@@ -155,39 +125,43 @@ fn graphics(resources: &ComArc<IRenderResourcesAbi>, broker: &ComArc<IRenderView
   (fragment fs () (returns vec4 (location 0)) (return (vec4 0.0 0.0 1.0 1.0))))"#
             .to_vec(),
     );
-    let vs = resources
-        .create_shader(GpuShaderStage::Vertex, code.as_com_ref(), NcCopyFromBufferOffset::new(0, b"vs"))
+    let vs = device
+        .create_shader(
+            resources.as_com_ref(),
+            GpuShaderStage::Vertex,
+            code.as_com_ref(),
+            NcCopyFromBufferOffset::new(0, b"vs"),
+        )
         .unwrap();
-    let fs = resources
-        .create_shader(GpuShaderStage::Fragment, code.as_com_ref(), NcCopyFromBufferOffset::new(0, b"fs"))
+    let fs = device
+        .create_shader(
+            resources.as_com_ref(),
+            GpuShaderStage::Fragment,
+            code.as_com_ref(),
+            NcCopyFromBufferOffset::new(0, b"fs"),
+        )
         .unwrap();
     let descriptor = PipelineDesc::default().source().unwrap();
-    let pipeline = resources
-        .create_pipeline(descriptor.as_com_ref(), vs.as_com_ref(), fs.as_com_ref())
+    let pipeline = device
+        .create_pipeline(resources.as_com_ref(), descriptor.as_com_ref(), vs.as_com_ref(), fs.as_com_ref())
         .into_result()
         .unwrap();
-    let mut frame = broker.begin_frame().into_result().unwrap();
-    let mut session = frame.begin_view(root, resources.as_com_ref()).into_result().unwrap();
-    let mut view = session.view().into_result().unwrap();
-    view.bind_pipeline(pipeline.as_com_ref()).into_result().unwrap();
-    view.draw(3, 1, 0).into_result().unwrap();
-    view.finish().into_result().unwrap();
-    let block = session.take_block().into_result().unwrap();
-    frame.finish().into_result().unwrap();
+    let mut frame = device.begin_frame().into_result().unwrap();
+    let mut view = device.begin_view(frame.as_com_mut(), root, resources.as_com_ref()).into_result().unwrap();
+    device.bind_pipeline(view.as_com_mut(), pipeline.as_com_ref()).into_result().unwrap();
+    device.draw(view.as_com_mut(), 3, 1, 0).into_result().unwrap();
+    device.end_view(view.as_com_mut()).into_result().unwrap();
+    let block = device.take_block(frame.as_com_mut()).into_result().unwrap();
+    device.end_frame(frame.as_com_mut()).into_result().unwrap();
     block
 }
 /// Construct an explicit framebuffer-view target and independently controlled group through COM.
 fn framebuffer_group(
-    factory: &ComArc<IRenderResourceGroupFactoryAbi>,
+    factory: &mut IRenderDeviceWrapper,
     limits: RenderGroupLimits,
     permissions: RenderGroupPermissions,
 ) -> neocogi_com_sdk::ComBox<IRenderResourceGroupAbi> {
-    let surface = factory
-        .query::<IRenderSurfaceFactoryAbi>()
-        .unwrap()
-        .create_surface(RenderSurfaceDesc::Framebuffer)
-        .into_result()
-        .unwrap();
+    let surface = factory.create_surface(RenderSurfaceDesc::Framebuffer).into_result().unwrap();
     factory.create_group(limits, surface.as_com_ref(), permissions).into_result().unwrap()
 }
 
@@ -197,98 +171,40 @@ fn framebuffer_group(
 fn native_order_ownership_reentry_and_final_release() {
     let _session = native_session();
     let platform = PlatformObject::new();
-    let native = platform.window("COM GPU acceptance", SIZE).unwrap();
-    let device = Rc::downgrade(&native.device);
-    assert_no_bootstrap(&native.extent.query().unwrap());
-    assert!(native.extent.query::<IRendererAbi>().is_err());
-    assert!(native.extent.query::<IPlatformWindowAbi>().is_err());
-    assert!(native.extent.query::<crate::render::backend::abi::IRenderEndpointAbi>().is_err());
-    let endpoint = &native.attached.endpoint;
-    assert_no_bootstrap(&endpoint.query().unwrap());
-    assert!(endpoint.query::<IPlatformWindowAbi>().is_err());
-    let backend_key = identity(endpoint);
+    let (native, mut device) = platform.window("COM GPU acceptance", SIZE).unwrap();
+    // SAFETY: this fixture called the built-in constructor in this binary.
+    let probe = unsafe { testing::NativeProbe::observe(&mut device) };
+    let extent = device.extent().into_result().unwrap();
+    assert_no_bootstrap(&extent.query().unwrap());
+    assert!(extent.query::<IPlatformWindowAbi>().is_err());
+    assert!(device.query_ref::<IPlatformWindowAbi>().is_err());
     let input_route = (native.sdl().window.clone(), native.sdl().host.clone());
-    let unknown = ComArc::<neocogi_com_sdk::IUnknown>::new(native);
-    {
-        let window: ComArc<IPlatformWindowAbi> = unknown.query().unwrap();
-        assert_no_bootstrap(&unknown);
-        assert_ne!(identity(&window), backend_key);
-        assert!(window.query::<crate::render::backend::abi::IRenderEndpointAbi>().is_err());
-        assert!(unknown.query::<IRenderHostAbi>().is_err());
-        let graphics = window.graphics_host().into_result().unwrap();
-        assert_no_bootstrap(&graphics.query().unwrap());
-        let recording = graphics.recording_broker().into_result().unwrap();
-        assert_no_bootstrap(&recording.query().unwrap());
-        assert!(recording.query::<IRendererAbi>().is_err());
-        assert!(graphics.query::<IPlatformWindowAbi>().is_err());
-        assert!(graphics.query::<IRendererAbi>().is_err());
-        assert!(graphics.query::<ITextureFactoryAbi>().is_err());
-        assert!(graphics.query::<IRenderResourceGroupFactoryAbi>().is_ok());
-        assert!(graphics.query::<IRenderSurfaceFactoryAbi>().is_ok());
-        assert!(graphics.query::<ITextClipboardAbi>().is_err());
-        let private_ui = framebuffer_group(
-            &graphics.query().unwrap(),
-            RenderGroupLimits::default(),
-            RenderGroupPermissions {
-                clear_color: true,
-                write_color: true,
-                write_resources: true,
-                import_images: true,
-                ..RenderGroupPermissions::none()
-            },
-        );
-        assert!(private_ui.resources().into_result().unwrap().query::<IRenderHostAbi>().is_err());
-        assert!(unknown.query::<ITextClipboardAbi>().is_err());
-        let clipboard = window.clipboard().into_result().unwrap();
-        assert_no_bootstrap(&clipboard.query().unwrap());
-        assert!(clipboard.query::<IRendererAbi>().is_err());
-        assert!(clipboard.query::<IPlatformWindowAbi>().is_err());
-        assert!(clipboard.query::<ITextureFactoryAbi>().is_err());
-        assert!(clipboard.query::<IRenderSurfaceFactoryAbi>().is_err());
-        assert!(clipboard.query::<IRenderResourceGroupFactoryAbi>().is_err());
-        assert!(clipboard.query::<IRenderHostAbi>().is_err());
-    }
+    let unknown = ComArc::<IUnknown>::new(native);
+    assert_no_bootstrap(&unknown);
+    let window: ComArc<IPlatformWindowAbi> = unknown.query().unwrap();
+    assert_no_bootstrap(&window.clipboard().into_result().unwrap().query().unwrap());
+    drop(window);
     input_delivery(&unknown, input_route);
-    let renderer: ComArc<IRendererAbi> = unknown.query().unwrap();
-    let factory: ComArc<ITextureFactoryAbi> = unknown.query().unwrap();
-    let groups: ComArc<IRenderResourceGroupFactoryAbi> = unknown.query().unwrap();
-    for key in [identity(&renderer), identity(&groups), identity(&factory)] {
-        assert_eq!(key, identity(&unknown));
-    }
-    let controller = framebuffer_group(&groups, RenderGroupLimits::default(), RenderGroupPermissions::default());
+    let controller = framebuffer_group(&mut device, Default::default(), Default::default());
     let resources = controller.resources().into_result().unwrap();
-    let driver = renderer.driver_identity().into_result().unwrap();
-    assert_eq!(identity(&driver), identity(&factory.driver_identity().into_result().unwrap()));
-    assert_eq!(identity(&driver), identity(&groups.driver_identity().into_result().unwrap()));
+    let driver = device.driver_identity().into_result().unwrap();
+    assert_eq!(identity(&driver), identity(&extent.driver_identity().into_result().unwrap()));
     assert_eq!(identity(&driver), identity(&resources.driver_identity().into_result().unwrap()));
-    let initialized = factory
-        .create_texture(Size { width: 1, height: 1 }, InitialGpuData::None)
-        .map_err(|error| error.status)
-        .unwrap();
+    let initialized = device.create_texture(Size { width: 1, height: 1 }, InitialGpuData::None).unwrap();
     assert_eq!(initialized.size().into_result().unwrap(), Size { width: 1, height: 1 });
+    assert_no_bootstrap(&initialized.query().unwrap());
     assert_eq!(identity(&driver), identity(&initialized.driver_identity().into_result().unwrap()));
-    assert!(driver.query::<IRendererAbi>().is_err());
-    assert!(driver.query::<IRenderHostAbi>().is_err());
     drop(initialized);
-    let broker = unknown
-        .query::<IPlatformWindowAbi>()
-        .unwrap()
-        .graphics_host()
-        .into_result()
-        .unwrap()
-        .recording_broker()
-        .into_result()
-        .unwrap();
     let root = Rect { x: 0, y: 0, width: 64, height: 64 };
-    let block = graphics(&resources, &broker, RenderViewRoot { local: root, target: root });
-    let background = factory
+    let block = graphics(&resources, &mut device, RenderViewRoot { local: root, target: root });
+    let background = device
         .create_texture(
             Size { width: 1, height: 1 },
             InitialGpuData::Some(neocogi_platform::render::source::Bytes::source([0, 255, 0, 255].to_vec()).as_com_ref()),
         )
         .map_err(|error| error.status)
         .unwrap();
-    let spare = factory
+    let spare = device
         .create_texture(
             Size { width: 1, height: 1 },
             InitialGpuData::Some(neocogi_platform::render::source::Bytes::source([0; 4].to_vec()).as_com_ref()),
@@ -297,56 +213,35 @@ fn native_order_ownership_reentry_and_final_release() {
         .unwrap();
     let spare_key = identity(&spare);
     let input = Rc::new(Input {
-        empty: ComArc::new(Empty),
-        renderer: renderer.clone(),
+        extent: extent.clone(),
         editing: resources.clone(),
         retire: RefCell::new(Some(spare)),
-        device: device.clone(),
         reentries: Cell::new(0),
     });
     let stream: ComArc<IRenderStreamAbi> = ComArc::new(Stream { block, input: input.clone() });
-    renderer.render(info(), stream.as_com_ref()).map_err(|error| error.status).unwrap();
+    device.render_window(info(), stream.as_com_ref()).map_err(|error| error.status).unwrap();
     assert_eq!(input.reentries.get(), 1);
     {
-        let owner = device.upgrade().unwrap();
-        assert!(!owner.textures.borrow().contains_key(&spare_key));
-        assert!(owner.prepared_is_empty());
+        assert!(!probe.contains_image(&mut device, spare_key));
+        assert!(probe.local(&mut device).unwrap().prepared_is_empty());
         #[cfg(feature = "glow")]
         {
-            let mut access = owner.access().unwrap();
-            let pixels = access.state().gpu.last_pixels();
+            let pixels = probe.pixels(&mut device).unwrap();
             assert_eq!(&pixels[(32 * 64 + 32) * 4..][..4], &[0, 0, 255, 255]);
             assert_eq!(&pixels[(2 * 64 + 2) * 4..][..4], &[0, 255, 0, 255]);
         }
     }
     // The foreign scene has a valid ABI but belongs to a different native window/context.
-    let foreign = platform.window("COM foreign resource owner", SIZE).unwrap();
-    let foreign_device = Rc::downgrade(&foreign.device);
-    let foreign = ComArc::<neocogi_com_sdk::IUnknown>::new(foreign);
-    let foreign_groups: ComArc<IRenderResourceGroupFactoryAbi> = foreign.query().unwrap();
-    let foreign_controller = framebuffer_group(&foreign_groups, RenderGroupLimits::default(), RenderGroupPermissions::default());
+    let (foreign, mut other) = platform.window("COM foreign resource owner", SIZE).unwrap();
+    // SAFETY: the same direct constructor created this second native device.
+    let foreign_device = unsafe { testing::NativeProbe::observe(&mut other) };
+    assert!(probe.local(&mut other).is_err());
+    let foreign_controller = framebuffer_group(&mut other, Default::default(), Default::default());
     let foreign_resources = foreign_controller.resources().into_result().unwrap();
-    let foreign_broker = foreign
-        .query::<IPlatformWindowAbi>()
-        .unwrap()
-        .graphics_host()
-        .into_result()
-        .unwrap()
-        .recording_broker()
-        .into_result()
-        .unwrap();
-    let foreign_block = graphics(&foreign_resources, &foreign_broker, RenderViewRoot { local: root, target: root });
-    let foreign_factory: ComArc<ITextureFactoryAbi> = foreign.query().unwrap();
-    let foreign_texture = foreign_factory
-        .create_texture(
-            Size { width: 1, height: 1 },
-            InitialGpuData::Some(neocogi_platform::render::source::Bytes::source([0; 4].to_vec()).as_com_ref()),
-        )
-        .map_err(|error| error.status)
-        .unwrap();
-    let graphics_host = unknown.query::<IPlatformWindowAbi>().unwrap().graphics_host().into_result().unwrap();
+    let foreign_block = graphics(&foreign_resources, &mut other, RenderViewRoot { local: root, target: root });
+    let foreign_texture = other.create_texture(Size { width: 1, height: 1 }, InitialGpuData::None).unwrap();
     let ui_domain = framebuffer_group(
-        &graphics_host.query().unwrap(),
+        &mut device,
         RenderGroupLimits::default(),
         RenderGroupPermissions {
             import_images: true,
@@ -354,42 +249,43 @@ fn native_order_ownership_reentry_and_final_release() {
         },
     );
     assert!(matches!(
-        graphics_host
+        device
             .import_texture(ui_domain.resources().into_result().unwrap().as_com_ref(), foreign_texture.as_com_ref())
             .map_err(|error| error.status),
         Err(RENDER_E_OWNER)
     ));
-    drop((ui_domain, graphics_host, foreign_texture));
+    drop((ui_domain, foreign_texture));
     let foreign_stream = ComArc::<IRenderStreamAbi>::new(Stream {
         block: foreign_block,
         input: input.clone(),
     });
-    let failure = renderer.render_result(info(), foreign_stream.as_com_ref()).into_result().unwrap();
+    let failure = device.render_window_result(info(), foreign_stream.as_com_ref()).into_result().unwrap();
     let failure = check_outcome(&failure, "render").unwrap_err();
     assert_eq!(failure.status, RENDER_E_OWNER);
     assert!(failure.message.contains("frame preparation"));
     drop(foreign_stream);
     // A failed frame must not poison the next explicit native submission.
-    renderer.render(info(), stream.as_com_ref()).map_err(|error| error.status).unwrap();
+    device.render_window(info(), stream.as_com_ref()).map_err(|error| error.status).unwrap();
     // Replaying sealed data and replacing it with another immutable block must keep ordering
     // and native lifetime valid without retaining any public shader/pipeline owner.
     for _ in 0..4 {
-        renderer.render(info(), stream.as_com_ref()).map_err(|error| error.status).unwrap();
+        device.render_window(info(), stream.as_com_ref()).map_err(|error| error.status).unwrap();
     }
-    let replacement = graphics(&resources, &broker, RenderViewRoot { local: root, target: root });
+    let replacement = graphics(&resources, &mut device, RenderViewRoot { local: root, target: root });
     drop(stream);
     let stream = ComArc::<IRenderStreamAbi>::new(Stream { block: replacement, input: input.clone() });
     for _ in 0..3 {
-        renderer.render(info(), stream.as_com_ref()).map_err(|error| error.status).unwrap();
+        device.render_window(info(), stream.as_com_ref()).map_err(|error| error.status).unwrap();
     }
-    drop((foreign_resources, foreign_controller, foreign_groups, foreign_broker, foreign_factory, foreign));
-    assert!(foreign_device.upgrade().is_none());
-    let physical = Rc::downgrade(&device.upgrade().unwrap().access().unwrap().state().gpu.core());
-    drop((stream, input, resources, controller, groups, broker, factory, renderer, unknown, platform));
-    assert!(device.upgrade().is_none(), "immutable images must release the driver facade");
-    assert!(physical.upgrade().is_some(), "image retains its physical native lifetime");
-    drop(background);
-    assert!(physical.upgrade().is_none(), "metadata and weak registry cannot retain the physical core");
+    drop((foreign_resources, foreign_controller, other, foreign));
+    assert!(!foreign_device.is_alive());
+    drop((stream, input, resources, controller, device, unknown, platform));
+    assert!(!probe.is_alive());
+    assert!(probe.native_alive());
+    assert_eq!(identity(&driver), identity(&background.driver_identity().into_result().unwrap()));
+    assert_eq!(identity(&driver), identity(&extent.driver_identity().into_result().unwrap()));
+    drop((background, extent));
+    assert!(!probe.native_alive());
 }
 
 #[com_object(persist = false, interfaces(IInputSink))]
@@ -500,24 +396,18 @@ fn input_delivery(unknown: &ComArc<IUnknown>, (native, host): (sdl2::video::Wind
 }
 
 #[com_object(persist = false, interfaces(IGpuDataSource))]
-/// Foreign byte callbacks must observe the same detached native transaction as stream callbacks.
-struct InitialReentry {
-    /// Rendering here must reject before acquiring or clearing another target.
-    renderer: ComArc<IRendererAbi>,
-    /// Zero-block stream needs no logical graphics resource ownership.
-    empty: ComArc<IRenderStreamAbi>,
-    /// Proves the actual generated source getter executed, rather than merely receiving Busy early.
+/// A source may observe size while the device copies initial pixels.
+struct InitialSource {
+    /// Independent size observer.
+    extent: ComArc<IRenderExtentAbi>,
+    /// Confirms that the generated callback ran.
     calls: Rc<Cell<u32>>,
 }
-impl IGpuDataSource for InitialReentry {
+impl IGpuDataSource for InitialSource {
     fn byte_count(&self) -> ComResult<u64, NcStatus> {
         self.calls.set(self.calls.get() + 1);
-        assert_eq!(
-            self.renderer
-                .render(RenderInfo { block_count: 0, ..info() }, self.empty.as_com_ref())
-                .map_err(|error| error.status),
-            Err(RENDER_E_BUSY)
-        );
+        assert_eq!(self.extent.size().into_result().unwrap(), SIZE);
+        assert_no_bootstrap(&self.extent.query().unwrap());
         ComResult::Ok(4)
     }
     fn read(&self, mut output: neocogi_com_sdk::NcOutputWriter<'_, u8>) -> ComResult<(), NcStatus> {
@@ -536,25 +426,17 @@ impl IGpuDataSource for InitialReentry {
 fn ordinary_image_source_reentry_cannot_acquire_the_native_renderer() {
     let _session = native_session();
     let platform = PlatformObject::new();
-    let native = platform.window("initial source reentry", SIZE).unwrap();
-    let window = ComArc::<neocogi_com_sdk::IUnknown>::new(native);
-    let renderer: ComArc<IRendererAbi> = window.query().unwrap();
-    let factory: ComArc<ITextureFactoryAbi> = window.query().unwrap();
+    let (_window, mut device) = platform.window("initial source", SIZE).unwrap();
     let empty: ComArc<IRenderStreamAbi> = ComArc::new(Empty);
     let calls = Rc::new(Cell::new(0));
-    let source: ComArc<IGpuDataSourceAbi> = ComArc::new(InitialReentry {
-        renderer: renderer.clone(),
-        empty: empty.clone(),
+    let source: ComArc<IGpuDataSourceAbi> = ComArc::new(InitialSource {
+        extent: device.extent().into_result().unwrap(),
         calls: calls.clone(),
     });
-    let image = factory
+    let image = device
         .create_texture(Size { width: 1, height: 1 }, InitialGpuData::Some(source.as_com_ref()))
-        .map_err(|error| error.status)
         .unwrap();
     assert!(calls.get() > 0);
     assert_eq!(image.size().into_result().unwrap(), Size { width: 1, height: 1 });
-    renderer
-        .render(RenderInfo { block_count: 0, ..info() }, empty.as_com_ref())
-        .map_err(|error| error.status)
-        .unwrap();
+    device.render_window(RenderInfo { block_count: 0, ..info() }, empty.as_com_ref()).unwrap();
 }

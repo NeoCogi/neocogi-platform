@@ -22,22 +22,12 @@ impl IRenderStream for ViewStream {
 fn wide_view_edges_draw_and_recover_through_generated_com() {
     let _session = native_session();
     let size = Size { width: 32, height: 32 };
-    let native = PlatformObject::new().window("wide graphics arithmetic", size).unwrap();
-    let device = Rc::downgrade(&native.device);
-    let window = ComArc::<neocogi_com_sdk::IUnknown>::new(native);
-    let renderer: ComArc<IRendererAbi> = window.query().unwrap();
-    let groups: ComArc<IRenderResourceGroupFactoryAbi> = window.query().unwrap();
-    let controller = framebuffer_group(&groups, RenderGroupLimits::default(), RenderGroupPermissions::default());
+    let (native, mut device) = PlatformObject::new().window("wide graphics arithmetic", size).unwrap();
+    // SAFETY: this fixture called the built-in constructor in this binary.
+    let probe = unsafe { testing::NativeProbe::observe(&mut device) };
+    let _window = native;
+    let controller = framebuffer_group(&mut device, RenderGroupLimits::default(), RenderGroupPermissions::default());
     let resources = controller.resources().into_result().unwrap();
-    let broker = window
-        .query::<IPlatformWindowAbi>()
-        .unwrap()
-        .graphics_host()
-        .into_result()
-        .unwrap()
-        .recording_broker()
-        .into_result()
-        .unwrap();
     let bounds = Rect { x: 0, y: 0, width: 32, height: 32 };
     let info = RenderInfo {
         size,
@@ -46,19 +36,17 @@ fn wide_view_edges_draw_and_recover_through_generated_com() {
         block_count: 1,
     };
     // Capture only after COM render returns and has released its exclusive device access.
-    let draw = |rect: Rect, clip: Rect| {
+    let mut draw = |rect: Rect, clip: Rect| {
         let local = Rect {
             x: (i64::from(clip.x) - i64::from(rect.x)) as i32,
             y: (i64::from(clip.y) - i64::from(rect.y)) as i32,
             width: clip.width,
             height: clip.height,
         };
-        let block = graphics(&resources, &broker, RenderViewRoot { local, target: clip });
+        let block = graphics(&resources, &mut device, RenderViewRoot { local, target: clip });
         let stream: ComArc<IRenderStreamAbi> = ComArc::new(ViewStream { blocks: vec![block] });
-        renderer.render(info, stream.as_com_ref()).map_err(|error| error.status).unwrap();
-        let owner = device.upgrade().unwrap();
-        let mut access = owner.access().unwrap();
-        let pixels = access.state().gpu.last_pixels().to_vec();
+        device.render_window(info, stream.as_com_ref()).map_err(|error| error.status).unwrap();
+        let pixels = probe.pixels(&mut device).unwrap();
         assert_eq!(pixels.len(), 32 * 32 * 4);
         assert!(
             pixels.as_chunks::<4>().0.iter().any(|pixel| *pixel != [0, 0, 0, 255]),

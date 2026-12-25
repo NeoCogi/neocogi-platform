@@ -1,0 +1,309 @@
+//! Real provider callbacks from inside generated device calls.
+use super::*;
+use crate::gpu::source::Bytes;
+use crate::platform::tests::{Empty, assert_no_bootstrap};
+
+const SIZE: Size = Size { width: 32, height: 24 };
+const ROOT: Rect = Rect { x: 3, y: 3, width: 8, height: 8 };
+const INFO: RenderInfo = RenderInfo {
+    size: SIZE,
+    invocation: 1,
+    block_count: 0,
+    clear: 0xff2030a0,
+};
+type Owner = ComBox<IRenderResourceGroupAbi>;
+
+/// Construct a dedicated built-in device, avoiding any external plugin casts.
+fn fixture() -> (ComBox<IRenderDeviceAbi>, NativeProbe, Rc<Counts>) {
+    let root = PlatformObject::new();
+    let DrawableRequest::Gles3 { depth_bits } = requirements(&root).unwrap() else {
+        panic!("GLES required")
+    };
+    let counts = Rc::<Counts>::default();
+    let source = source(Pbuffer::new(counts.clone(), depth_bits)).unwrap();
+    // SAFETY: the pbuffer owns this exact context, its display and original surfaces.
+    let mut report = unsafe { attach_graphics(&root, source.as_com_ref()) }.unwrap();
+    let mut device = report.take_device().into_result().unwrap();
+    // SAFETY: PlatformObject::new uses only this binary's built-in native backend.
+    let probe = unsafe { NativeProbe::observe(&mut device) };
+    (device, probe, counts)
+}
+
+/// Each iteration has its own controller and budget.
+fn group(device: &mut IRenderDeviceWrapper) -> (Owner, ComArc<IRenderResourcesAbi>) {
+    let target = device.create_surface(RenderSurfaceDesc::Framebuffer).into_result().unwrap();
+    assert_no_bootstrap(&target.query().unwrap());
+    let owner = device
+        .create_group(
+            Default::default(),
+            target.as_com_ref(),
+            RenderGroupPermissions {
+                import_images: true,
+                ..Default::default()
+            },
+        )
+        .into_result()
+        .unwrap();
+    let handle = owner.resources().into_result().unwrap();
+    assert_no_bootstrap(&handle.query().unwrap());
+    (owner, handle)
+}
+
+#[derive(Debug, Clone, Copy)]
+enum Operation {
+    Dynamic,
+    Streamed,
+    Static,
+    Upload,
+    Info,
+    Read,
+    Import,
+    Prepare,
+}
+
+/// Close and destruction each invalidate admission even though make_current
+/// succeeds. The old storage and the caller's output must remain untouched.
+#[test]
+#[ignore = "requires Mesa surfaceless EGL with ES3"]
+fn selection_rechecks_group_before_publication_or_transfer() {
+    use Operation::*;
+    let _session = native_session();
+    let (mut device, probe, counts) = fixture();
+    let image = device.create_texture(Size { width: 1, height: 1 }, InitialGpuData::None).unwrap();
+    let (_sibling, other) = group(&mut device);
+    let desc = GpuBufferDesc::Vertex { byte_len: 4 };
+    let sibling = device.create_dynamic_buffer(other.as_com_ref(), desc).into_result().unwrap();
+    for close in [false, true] {
+        for op in [Dynamic, Streamed, Static, Upload, Info, Read, Import, Prepare] {
+            let (mut owner, resources) = group(&mut device);
+            let mut buffer = device.create_dynamic_buffer(resources.as_com_ref(), desc).into_result().unwrap();
+            device
+                .upload(buffer.as_com_mut(), NcCopyFromBufferOffset::new(0, &[4, 3, 2, 1]))
+                .into_result()
+                .unwrap();
+            let texture = device.import_texture(resources.as_com_ref(), image.as_com_ref()).unwrap();
+            let before = probe.local(&mut device).unwrap().audit_buffer(buffer.as_com_ref());
+            let mut output = NcOutputBuffer::new();
+            let source = Bytes::source(vec![8; 4]);
+            // In the explicit-close case keep the closed controller alive
+            // until after all assertions, isolating close from destruction.
+            let retained = Rc::new(Cell::new(None));
+            let keep = retained.clone();
+            counts.select.arm(if matches!(op, Static) { 2 } else { 1 }, move || {
+                if close {
+                    owner.close().into_result().unwrap();
+                    keep.set(Some(owner))
+                } else {
+                    drop(owner)
+                }
+            });
+            let err = match op {
+                Dynamic => device.create_dynamic_buffer(resources.as_com_ref(), desc).into_result().unwrap_err(),
+                Streamed => device.create_streamed_buffer(resources.as_com_ref(), desc).into_result().unwrap_err(),
+                Static => device
+                    .create_static_buffer(resources.as_com_ref(), desc, source.as_com_ref())
+                    .into_result()
+                    .unwrap_err(),
+                Upload => device
+                    .upload(buffer.as_com_mut(), NcCopyFromBufferOffset::new(0, &[9; 4]))
+                    .into_result()
+                    .unwrap_err(),
+                Read => device.read(buffer.as_com_ref(), output.output(0, 4)).into_result().unwrap_err(),
+                Info => device.buffer_info(buffer.as_com_ref()).into_result().unwrap_err(),
+                Import => device.import_texture(resources.as_com_ref(), image.as_com_ref()).unwrap_err().status,
+                Prepare => device.prepare_texture(resources.as_com_ref(), texture.as_com_ref()).unwrap_err().status,
+            };
+            assert_eq!(err, NC_E_DROPPED, "{op:?}, close={close}");
+            assert_eq!(counts.select.remaining.get(), 0);
+            assert!(output.is_empty());
+            assert_eq!(retained.take().is_some(), close);
+            assert_eq!(probe.local(&mut device).unwrap().audit_buffer(buffer.as_com_ref()), before);
+            device.buffer_info(sibling.as_com_ref()).into_result().unwrap();
+        }
+    }
+    assert_eq!(counts.swaps.get(), 0);
+}
+
+/// A draw borrows only a view. Its independently held frame can disappear
+/// before capture, as can the group owning the bound resources.
+#[test]
+#[ignore = "requires Mesa surfaceless EGL with ES3"]
+fn draw_selection_rechecks_the_frame_and_controller() {
+    let _session = native_session();
+    let (mut device, _, counts) = fixture();
+    for drop_frame in [false, true] {
+        let (owner, resources) = group(&mut device);
+        let mut frame = device.begin_frame().into_result().unwrap();
+        let mut view = device
+            .begin_view(frame.as_com_mut(), RenderViewRoot { local: ROOT, target: ROOT }, resources.as_com_ref())
+            .into_result()
+            .unwrap();
+        assert!(view.query_ref::<IRenderEncoderAbi>().is_err());
+        if drop_frame {
+            counts.select.arm(1, move || drop(frame));
+            assert_eq!(device.draw(view.as_com_mut(), 3, 1, 0), ComResult::Err(NC_E_DROPPED));
+            let mut next = device.begin_frame().into_result().unwrap();
+            assert_eq!(device.end_view(view.as_com_mut()), ComResult::Err(NC_E_DROPPED));
+            device.end_frame(next.as_com_mut()).into_result().unwrap();
+        } else {
+            counts.select.arm(1, move || drop(owner));
+            assert_eq!(device.draw(view.as_com_mut(), 3, 1, 0), ComResult::Err(NC_E_DROPPED));
+            assert_eq!(device.take_block(frame.as_com_mut()).into_result().unwrap_err(), NC_E_DROPPED);
+            device.abort_frame(frame.as_com_mut()).into_result().unwrap();
+        }
+        assert_eq!(counts.select.remaining.get(), 0);
+    }
+}
+
+/// Sealed commands affect an interior region so the EGL fixture can verify
+/// the exact outer clear color and count swaps independently of block order.
+fn block(device: &mut IRenderDeviceWrapper, r: &ComArc<IRenderResourcesAbi>, rect: Rect) -> ComBox<IRenderViewBlockAbi> {
+    let mut f = device.begin_frame().into_result().unwrap();
+    let mut v = device
+        .begin_view(f.as_com_mut(), RenderViewRoot { local: rect, target: rect }, r.as_com_ref())
+        .into_result()
+        .unwrap();
+    device.clear_color(v.as_com_mut(), 0xffabc123).into_result().unwrap();
+    device.end_view(v.as_com_mut()).into_result().unwrap();
+    let b = device.take_block(f.as_com_mut()).into_result().unwrap();
+    device.end_frame(f.as_com_mut()).into_result().unwrap();
+    b
+}
+
+#[com_object(persist = false, interfaces(IRenderStream))]
+/// The last accessor may invalidate an earlier block.
+struct Stream {
+    blocks: Vec<ComBox<IRenderViewBlockAbi>>,
+    last: Hook,
+    calls: Rc<Cell<usize>>,
+}
+impl IRenderStream for Stream {
+    fn view(&self, invocation: u64, index: u32) -> ComResult<ComRef<'_, IRenderViewBlockAbi>, NcStatus> {
+        assert_eq!(invocation, 1);
+        self.calls.set(self.calls.get() + 1);
+        if index as usize + 1 == self.blocks.len() {
+            self.last.run();
+        }
+        self.blocks.get(index as usize).map(ComBox::as_com_ref).ok_or(NC_E_INVALID_ARG).into()
+    }
+}
+
+/// Stream and final extent precede acceptance. Context selection happens
+/// after acceptance, and must never turn an accepted frame into half a frame.
+#[test]
+#[ignore = "requires Mesa surfaceless EGL with ES3"]
+fn revocation_covers_whole_frames_in_both_orders() {
+    let _session = native_session();
+    let (mut device, probe, counts) = fixture();
+    for reverse in [false, true] {
+        for phase in 0..3 {
+            let (owner, r) = group(&mut device);
+            let (_other, s) = group(&mut device);
+            let mut blocks = vec![block(&mut device, &r, ROOT), block(&mut device, &s, ROOT)];
+            if reverse {
+                blocks.reverse()
+            }
+            let calls = Rc::new(Cell::new(0));
+            let stream = Stream {
+                blocks,
+                last: Hook::default(),
+                calls: calls.clone(),
+            };
+            let extent = device.extent().into_result().unwrap();
+            let release = move || {
+                assert_no_bootstrap(&extent.query().unwrap());
+                assert_eq!(extent.size().into_result().unwrap(), SIZE);
+                drop(owner)
+            };
+            match phase {
+                0 => stream.last.arm(1, release),
+                1 => counts.extent.arm(2, release),
+                _ => counts.select.arm(1, release),
+            }
+            let stream: ComArc<IRenderStreamAbi> = ComArc::new(stream);
+            let before = counts.swaps.get();
+            let info = RenderInfo { block_count: 2, ..INFO };
+            let result = device.render_window(info, stream.as_com_ref()).map_err(|e| e.status);
+            assert_eq!(result, if phase == 2 { Ok(()) } else { Err(NC_E_DROPPED) });
+            assert_eq!(calls.get(), 2);
+            assert_eq!(counts.swaps.get(), before + usize::from(phase == 2));
+            assert!(probe.local(&mut device).unwrap().prepared_is_empty());
+            assert_eq!(device.render_window(info, stream.as_com_ref()).unwrap_err().status, NC_E_DROPPED);
+            assert_eq!(counts.swaps.get(), before + usize::from(phase == 2));
+        }
+    }
+}
+
+/// Observe both preflight and cleanup while the device is exclusively
+/// borrowed. Early errors do not dispatch to the native driver at all.
+#[test]
+#[ignore = "requires Mesa surfaceless EGL with ES3"]
+fn preflight_observation_and_maintenance_are_serialized() {
+    let _session = native_session();
+    let (mut device, probe, counts) = fixture();
+    let extent = device.extent().into_result().unwrap();
+    let empty: ComArc<IRenderStreamAbi> = ComArc::new(Empty);
+    let before = counts.selections.get();
+    let mut f = device.begin_frame().into_result().unwrap();
+    assert_eq!(device.render_window(INFO, empty.as_com_ref()).unwrap_err().status, RENDER_E_BUSY);
+    assert_eq!(device.synchronize_size(), ComResult::Err(RENDER_E_BUSY));
+    device.abort_frame(f.as_com_mut()).into_result().unwrap();
+    for info in [
+        RenderInfo { invocation: 0, ..INFO },
+        RenderInfo {
+            size: Size { width: 1, height: 1 },
+            ..INFO
+        },
+        RenderInfo { block_count: u32::MAX, ..INFO },
+    ] {
+        assert_eq!(device.render_window(info, empty.as_com_ref()).unwrap_err().status, NC_E_INVALID_ARG);
+    }
+    assert_eq!(counts.selections.get(), before);
+    assert_eq!(counts.swaps.get(), 0);
+    for n in [1, 2] {
+        let observer = extent.clone();
+        counts.extent.arm(n, move || {
+            assert_no_bootstrap(&observer.query().unwrap());
+            assert_eq!(observer.size().into_result().unwrap(), SIZE);
+        });
+        device.render_window(INFO, empty.as_com_ref()).unwrap();
+        assert_eq!(counts.extent.remaining.get(), 0);
+        assert_eq!(counts.swaps.get(), n);
+    }
+    counts.select.arm(1, move || {
+        assert_eq!(extent.size().into_result().unwrap(), SIZE);
+        assert_no_bootstrap(&extent.query().unwrap());
+    });
+    device.maintain().unwrap();
+    assert_eq!(counts.select.remaining.get(), 0);
+    assert_eq!(counts.swaps.get(), 2);
+    counts.fail_select.set(true);
+    let err = device.render_window(INFO, empty.as_com_ref()).unwrap_err();
+    assert_eq!(err.status, RENDER_E_BACKEND);
+    assert!(err.message.contains("fixture selection failed"), "{err:?}");
+    assert!(probe.local(&mut device).unwrap().prepared_is_empty());
+    assert!(device.maintain().is_err());
+    assert_eq!(counts.swaps.get(), 2);
+}
+
+/// A failed native selection wins over a simultaneous close. Later
+/// commands on the rejected view must report exactly that same status.
+#[test]
+#[ignore = "requires Mesa surfaceless EGL with ES3"]
+fn failed_selection_preserves_the_first_draw_error() {
+    let _session = native_session();
+    let (mut device, _, counts) = fixture();
+    let (owner, r) = group(&mut device);
+    let mut f = device.begin_frame().into_result().unwrap();
+    let mut v = device
+        .begin_view(f.as_com_mut(), RenderViewRoot { local: ROOT, target: ROOT }, r.as_com_ref())
+        .into_result()
+        .unwrap();
+    counts.fail_select.set(true);
+    counts.select.arm(1, move || drop(owner));
+    assert_eq!(device.draw(v.as_com_mut(), 3, 1, 0), ComResult::Err(RENDER_E_BACKEND));
+    assert_eq!(device.cancel_view(v.as_com_mut()), ComResult::Err(RENDER_E_BACKEND));
+    assert_eq!(device.end_frame(f.as_com_mut()), ComResult::Err(RENDER_E_BACKEND));
+    device.abort_frame(f.as_com_mut()).into_result().unwrap();
+    assert_eq!(counts.swaps.get(), 0);
+}

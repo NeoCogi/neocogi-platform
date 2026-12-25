@@ -33,78 +33,123 @@ pub struct Sample {
     pub pipelines: usize,
 }
 
-/// Factory-created platform window paired with non-owning acceptance observations.
+use crate::gpu::endpoint::NativeDevice;
+use neocogi_com_sdk::{ComBox, ComExclusiveObject};
+
+/// Separate production owners and an observer with no execution authority.
 pub struct NativeWindow {
-    /// Actual production window capability; dropping it ends input ownership normally.
+    /// Input and extent only.
     pub window: ComArc<IPlatformWindowAbi>,
-    /// Weak observations never extend device or physical context lifetime.
+    /// Borrow this owner explicitly for each diagnostic.
+    pub device: ComBox<IRenderDeviceAbi>,
+    /// Never holds a strong device or core reference.
     pub probe: NativeProbe,
 }
 
-/// Concrete weak observer issued alongside a window, never recovered by downcasting COM.
+/// Test-only construction evidence for one locally created device.
+/// The weak lifetime prevents a recycled allocation from matching an old probe.
 #[derive(Clone)]
 pub struct NativeProbe {
-    /// Does not retain window event ownership or the device facade.
-    device: Weak<Device>,
-    /// Observes the physical graphics context while resources may still retain it.
+    /// Canonical address used only for equality.
+    address: usize,
+    /// Only the original local Device holds this strong marker.
+    alive: Weak<()>,
+    /// Physical lifetime may outlast both input and execution.
     core: Weak<<NativeBackend as NativeResources>::Core>,
 }
 
-/// Constructs the production selected backend, including its own fixed-format compiler.
+/// Construct the direct built-in device. A foreign plugin cannot supply this result.
 pub fn window(title: &str, size: Size) -> Result<NativeWindow, RenderError> {
-    let native = PlatformObject::new().window(title, size)?;
-    let probe = NativeProbe {
-        device: Rc::downgrade(&native.device),
-        core: Rc::downgrade(&native.device.access()?.state().gpu.core()),
-    };
-    Ok(NativeWindow { window: ComArc::try_new(native)?, probe })
+    let (native, mut device) = PlatformObject::new().window(title, size)?;
+    // SAFETY: the direct platform constructs the selected NativeDevice in this library.
+    let probe = unsafe { NativeProbe::observe(&mut device) };
+    Ok(NativeWindow {
+        window: ComArc::try_new(native)?,
+        device,
+        probe,
+    })
 }
 impl NativeProbe {
-    /// Whether public windows, hosts or active renderer calls still retain the device facade.
+    /// Create test evidence from the direct built-in path only.
+    ///
+    /// # Safety
+    /// The sole owner must have been created by NativeDevice in this binary.
+    pub(super) unsafe fn observe(device: &mut ComBox<IRenderDeviceAbi>) -> Self {
+        let object = std::ptr::NonNull::new(device.as_com_mut().as_raw().object).unwrap();
+        // SAFETY: required by the caller. No reference escapes this exclusive borrow.
+        let (alive, core) = unsafe { NativeDevice::borrow_abi_mut(object) }.unwrap().observe();
+        Self {
+            address: object.as_ptr() as usize,
+            alive,
+            core,
+        }
+    }
+
+    /// Construction provenance is checked before using the SDK's typed hook.
+    /// Replacing the owner or dropping the original invalidates this observation.
+    pub(super) fn local<'a>(&self, device: &'a mut ComBox<IRenderDeviceAbi>) -> Result<&'a mut NativeDevice, NcStatus> {
+        let object = std::ptr::NonNull::new(device.as_com_mut().as_raw().object).ok_or(RENDER_E_OWNER)?;
+        if self.address != object.as_ptr() as usize || !self.is_alive() {
+            return Err(RENDER_E_OWNER);
+        }
+        // SAFETY: observe established exact type and allocation. The original remains
+        // live, the checked address matches, and the result exclusively borrows the box.
+        unsafe { NativeDevice::borrow_abi_mut(object) }
+    }
+    /// True only while the original execution owner survives.
     pub fn is_alive(&self) -> bool {
-        self.device.strong_count() != 0
+        self.alive.strong_count() > 0
     }
-    /// Whether immutable native allocations still retain their physical context.
+    /// A native allocation or observer may still retain physical lifetime.
     pub fn native_alive(&self) -> bool {
-        self.core.strong_count() != 0
+        self.core.strong_count() > 0
     }
-    /// Captures ordinary owned logical recording access without extending facade/input ownership.
-    pub fn logical(&self) -> Result<neocogi_platform::gpu::GpuDevice<NativeBackend>, NcStatus> {
-        Ok(self.device.upgrade().ok_or(RENDER_E_EXPIRED)?.logical.clone())
+    /// Count storage still retained by live versions.
+    pub fn live_bytes(&self, device: &mut ComBox<IRenderDeviceAbi>, resources: ComRef<'_, IRenderResourcesAbi>) -> Result<u64, NcStatus> {
+        self.local(device)?.live_bytes(resources)
     }
-    /// Observes registration of a canonical image identity after a caller releases its owner.
-    pub fn contains_image(&self, key: usize) -> bool {
-        self.device.upgrade().is_some_and(|device| device.textures.borrow().contains_key(&key))
+    /// Observe a particular image registration.
+    pub fn contains_image(&self, device: &mut ComBox<IRenderDeviceAbi>, key: usize) -> bool {
+        self.local(device).is_ok_and(|d| d.contains_image(key))
     }
-    /// Returns a copy of completed native GL pixels; acceptance capture is compiled out by default.
+    /// Observe a particular surface registration.
+    pub fn contains_surface(&self, device: &mut ComBox<IRenderDeviceAbi>, key: usize) -> bool {
+        self.local(device).is_ok_and(|d| d.contains_surface(key))
+    }
+    /// Copy test-only readback from this device.
     #[cfg(feature = "glow")]
-    pub fn pixels(&self) -> Result<Vec<u8>, NcStatus> {
-        let device = self.device.upgrade().ok_or(RENDER_E_EXPIRED)?;
-        let access = device.access()?;
-        Ok(access.state.as_ref().expect("admitted access owns native state").gpu.last_pixels().to_vec())
+    pub fn pixels(&self, device: &mut ComBox<IRenderDeviceAbi>) -> Result<Vec<u8>, NcStatus> {
+        Ok(self.local(device)?.pixels())
     }
-    /// Observe canonical surface identity without retaining the public surface or its target metadata.
-    pub fn contains_surface(&self, key: usize) -> bool {
-        self.device.upgrade().is_some_and(|device| device.surfaces.borrow().contains_key(&key))
-    }
-    /// Waits for already issued native commands before an exact retirement-quota assertion.
+    /// Wait for issued commands before checking exact retirement.
     #[cfg(feature = "glow")]
-    pub fn finish(&self) -> Result<(), RenderError> {
+    pub fn finish(&self, device: &mut ComBox<IRenderDeviceAbi>) -> Result<(), RenderError> {
         use glow::HasContext;
-        let device = self.device.upgrade().ok_or(RENDER_E_EXPIRED)?;
-        let core = device.access()?.state().gpu.core();
-        core.current().map_err(|message| device.failure(message))?;
-        // SAFETY: The owned core selected its live context; no foreign handle or memory is accepted.
+        let core = self.local(device)?.physical();
+        core.current().map_err(|e| RenderError::new(RENDER_E_BACKEND, e))?;
+        // SAFETY: the exclusive owner selected the live context for this call.
         unsafe {
             core.dispatch().finish();
         }
         Ok(())
     }
-    /// Measures preparation/execution of owned authenticated snapshots without presentation/readback.
-    #[cfg(all(feature = "glow", not(target_arch = "wasm32")))]
-    pub fn measure(&self, blocks: &[Rc<neocogi_platform::gpu::record::Block<NativeBackend>>], sample: Sample) -> Result<(), NcStatus> {
-        self.device.upgrade().ok_or(RENDER_E_EXPIRED)?.access()?.state().gpu.measure(blocks, sample);
-        Ok(())
+    /// Observe submitted blocks through the device's normal construction checks.
+    pub fn snapshot(
+        &self,
+        device: &mut ComBox<IRenderDeviceAbi>,
+        block: ComRef<'_, IRenderViewBlockAbi>,
+    ) -> Result<Rc<crate::gpu::record::Block<NativeBackend>>, NcStatus> {
+        self.local(device)?.snapshot(block)
+    }
+    /// Measure the selected native device with explicit exclusive access.
+    #[cfg(feature = "glow")]
+    pub fn measure(
+        &self,
+        device: &mut ComBox<IRenderDeviceAbi>,
+        blocks: &[Rc<crate::gpu::record::Block<NativeBackend>>],
+        sample: Sample,
+    ) -> Result<(), NcStatus> {
+        self.local(device)?.measure(blocks, sample)
     }
 }
 #[cfg(target_arch = "wasm32")]

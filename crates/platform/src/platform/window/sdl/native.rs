@@ -255,7 +255,7 @@ fn handles(window: &Window) -> Result<NativeHandlePair, NcStatus> {
 fn retained_native_pair_outlives_application_window() {
     use crate::{
         platform::{tests::native_session, binding},
-        render::{platform::IPlatformWindowAbi, abi::IRendererAbi},
+        render::{platform::IPlatformWindowAbi, abi::IRenderDeviceAbi},
     };
     let _session = native_session();
     let sdl = sdl2::init().unwrap();
@@ -266,7 +266,7 @@ fn retained_native_pair_outlives_application_window() {
     let owner = drawable(&window).unwrap();
     let target = owner.query::<INativeWindowTargetAbi>().unwrap();
     assert!(owner.query::<IPlatformWindowAbi>().is_err());
-    assert!(owner.query::<IRendererAbi>().is_err());
+    assert!(owner.query::<IRenderDeviceAbi>().is_err());
     let pair = target.handles().into_result().unwrap();
     if let NativeHandlePair::Xlib { screen, window, .. } = pair {
         assert!(screen >= 0);

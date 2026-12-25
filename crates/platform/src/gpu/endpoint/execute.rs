@@ -11,41 +11,279 @@ pub(crate) use neocogi_platform::gpu::backends::vulkan::SurfaceObserver as Drawa
 #[cfg(feature = "wgpu")]
 pub(crate) use neocogi_platform::gpu::backends::wgpu::{Backend, WgpuRenderer as Renderer};
 #[cfg(feature = "webgl")]
-pub(crate) use neocogi_platform::gpu::backends::webgl::{Backend, Core, WebGlCanvasRenderer as Renderer};
-/// WebGL observes the drawing buffer through the physical context owner.
-#[cfg(target_arch = "wasm32")]
-pub(crate) type Drawable = Core;
-/// Native immutable image selected with its statically typed resource family.
-pub(crate) type Image = <Renderer as RendererBackend>::Image;
-/// Consumed private output target; cannot be reused after publication.
-type Output = <Renderer as RendererBackend>::Output;
-/// Browser objects stay in the statically assembled platform implementation.
-#[cfg(target_arch = "wasm32")]
-pub(crate) type Window = web_sys::HtmlCanvasElement;
+pub(crate) use neocogi_platform::gpu::backends::glow::{Backend, Core, GLRenderer as Renderer};
 
-/// Concrete native owner. Its field order destroys all UI/application GPU resources before the surface.
-pub(crate) struct Gpu {
-    /// UI and generic application graphics execute on this single concrete backend.
-    renderer: Renderer,
-    /// Uses the selected GL context for test-only readback and measurements.
-    #[cfg(all(any(test, feature = "test-support"), feature = "glow"))]
-    gl: std::rc::Rc<glow::Context>,
-    /// Test-only readback captures completed GPU output before the window swap.
-    #[cfg(all(any(test, feature = "test-support"), feature = "glow"))]
-    last_pixels: Vec<u8>,
-    /// Native observation is retained alongside the execution context.
+use crate::gpu::attachment::OpenError;
+
+/// The selected family is monomorphized directly into the exclusive COM object.
+pub(crate) type NativeDevice = Device<Backend, Renderer>;
+
+#[com_object(persist = false, interfaces(IRenderExtent))]
+/// Narrow owner of only the provider needed to observe this drawable.
+struct Extent {
+    /// Same opaque identity as the device. No authority to execute commands.
+    identity: DriverIdentity,
+    /// Window-system pixel observations, independent of event registration.
     #[cfg(any(feature = "glow", feature = "wgpu"))]
-    pub(super) drawable: ComArc<IDrawableAbi>,
-    /// Browser canvas stays live while its context is active.
-    #[cfg(target_arch = "wasm32")]
-    window: Window,
+    drawable: ComArc<IDrawableAbi>,
+    /// The Vulkan surface is authoritative for the actual drawable size.
+    #[cfg(feature = "vulkan")]
+    drawable: Rc<Drawable>,
+    /// The exact WebGL generation, including its terminal loss observation.
+    #[cfg(feature = "webgl")]
+    drawable: Rc<Core>,
+}
+impl IRenderDriverBound for Extent {
+    fn driver_identity(&self) -> ComResult<DriverIdentity, NcStatus> {
+        ComResult::Ok(self.identity.clone())
+    }
+}
+impl IRenderExtent for Extent {
+    fn size(&self) -> ComResult<Size, NcStatus> {
+        ComResult::from_fn(|| {
+            #[cfg(any(feature = "glow", feature = "wgpu"))]
+            let size = self.drawable.pixel_size().into_result()?;
+            #[cfg(feature = "webgl")]
+            let size = self.drawable.drawable_size().map_err(|_| RENDER_E_BACKEND)?;
+            #[cfg(feature = "vulkan")]
+            let size = self.drawable.size().map_err(|_| RENDER_E_BACKEND)?;
+            if size.width < 0 || size.height < 0 {
+                return Err(NC_E_INVALID_ARG);
+            }
+            Ok(size)
+        })
+    }
 }
 
-impl Gpu {
+impl NativeDevice {
+    /// Create execution state from a trusted presentation generation.
+    ///
+    /// # Safety
+    /// The owner must supply matching live handles or dedicated GLES
+    /// dispatch and keep them valid through its last release on this thread.
+    #[cfg(not(target_arch = "wasm32"))]
+
+    pub(crate) unsafe fn open(
+        drawable: ComArc<IDrawableAbi>,
+        actual: Size,
+        profile: BackendProfile,
+        compiler: ComArc<ShaderCompilerAbi>,
+    ) -> Result<ComBox<IRenderDeviceAbi>, OpenError> {
+        let request = profile.drawable;
+        if actual.width <= 0 || actual.height <= 0 {
+            return Err("initial drawable extent must be positive".into());
+        }
+        #[cfg(feature = "glow")]
+        let driver = {
+            let DrawableRequest::Gles3 { depth_bits } = request else {
+                return Err("incompatible GLES profile".into());
+            };
+            // SAFETY: the trusted adapter owns this dedicated context and all
+            // dispatch entries for the lifetime of the returned projection.
+            let core = unsafe { Core::acquire(&drawable, depth_bits) }?;
+
+            Renderer::from_current(core, actual.width as u32, actual.height as u32)
+        };
+        #[cfg(not(feature = "glow"))]
+        let driver = {
+            #[cfg(feature = "vulkan")]
+            if request != DrawableRequest::VulkanWindow {
+                return Err("Vulkan window required".into());
+            }
+            #[cfg(feature = "wgpu")]
+            if !matches!(request, DrawableRequest::NativeWindow { .. }) {
+                return Err("native window required".into());
+            }
+            // SAFETY: the caller guarantees the exact pair is live for
+            // the whole generation. The renderer retains this owner.
+            let window = unsafe { crate::gpu::native_window::NativeWindow::acquire(drawable.clone()) }?;
+
+            Renderer::from_window(window, actual.width as u32, actual.height as u32)?
+        };
+        #[cfg(feature = "vulkan")]
+        let drawable = driver.surface_observer();
+        let identity = new_driver_identity();
+        let extent = ComArc::try_new(Extent { identity: identity.clone(), drawable })?;
+        let device = Self {
+            #[cfg(any(test, feature = "test-support"))]
+            alive: Rc::new(()),
+            render: RenderState::new(),
+            resources: ResourceManager::new(),
+            driver,
+            identity,
+            compiler,
+            extent,
+            success: operation_result(Ok(())),
+            #[cfg(all(feature = "glow", any(test, feature = "test-support")))]
+            last_pixels: Vec::new(),
+        };
+        device.export(profile)
+    }
+    /// Authorize one verified canvas generation supplied by the static host.
+    #[cfg(target_arch = "wasm32")]
+    pub(crate) fn open_canvas(
+        window: web_sys::HtmlCanvasElement,
+        drawable: ComArc<IDrawableAbi>,
+        profile: BackendProfile,
+        compiler: ComArc<ShaderCompilerAbi>,
+    ) -> Result<ComBox<IRenderDeviceAbi>, OpenError> {
+        if !matches!(profile.drawable, DrawableRequest::WebGl2) {
+            return Err("incompatible canvas profile".into());
+        }
+        use wasm_bindgen::JsCast;
+        let webgl = window
+            .get_context("webgl2")
+            .map_err(|error| format!("{error:?}"))?
+            .ok_or("WebGL 2 is unavailable")?
+            .dyn_into::<web_sys::WebGl2RenderingContext>()
+            .map_err(|_| "canvas context is not WebGL 2")?;
+        let core = Core::from_drawable(window.clone(), webgl, Some(drawable))?;
+        let actual = core.drawable_size()?;
+
+        let driver = Renderer::new(core.clone(), actual.width as u32, actual.height as u32)?;
+        driver.synchronize(&window)?;
+        let identity = new_driver_identity();
+        let extent = ComArc::try_new(Extent {
+            identity: identity.clone(),
+            drawable: core,
+        })?;
+        let device = Self {
+            #[cfg(any(test, feature = "test-support"))]
+            alive: Rc::new(()),
+            render: RenderState::new(),
+            resources: ResourceManager::new(),
+            driver,
+            identity,
+            compiler,
+            extent,
+            success: operation_result(Ok(())),
+            canvas: Some(window),
+        };
+        device.export(profile)
+    }
+    /// Verify the native target against the fixed writer before transferring the owner.
+    fn export(self, profile: BackendProfile) -> Result<ComBox<IRenderDeviceAbi>, OpenError> {
+        validate_target(Backend::shader_target(self.driver.core_ref()), profile)?;
+        Ok(ComBox::try_new(self)?)
+    }
+}
+
+/// Reject a writer incompatible with the actual driver before the device escapes.
+pub(crate) fn validate_target(actual: crate::render::shader::ShaderTarget, profile: BackendProfile) -> Result<(), NcStatus> {
+    if actual == profile.writer.target { Ok(()) } else { Err(NC_E_INVALID_ARG) }
+}
+impl Driver<Backend> for Renderer {
+    fn core_ref(&self) -> &Rc<<Backend as NativeResources>::Core> {
+        Renderer::core_ref(self)
+    }
+    fn select(&self) -> Result<(), String> {
+        #[cfg(any(feature = "glow", feature = "webgl"))]
+        self.make_current()?;
+        Ok(())
+    }
+    #[cfg(target_arch = "wasm32")]
+    fn synchronize(&self, canvas: &web_sys::HtmlCanvasElement) -> Result<(), String> {
+        self.select()?;
+        crate::platform::browser::resize(canvas)
+    }
+    #[cfg(feature = "vulkan")]
+    const VALIDATES_WINDOW_SIZE: bool = true;
+    #[cfg(any(feature = "vulkan", feature = "webgl"))]
+    fn window_size(&self, _: &IRenderExtentWrapper) -> Result<Size, RenderError> {
+        #[cfg(feature = "vulkan")]
+        let size = self.drawable_size();
+        #[cfg(feature = "webgl")]
+        let size = self.core_ref().drawable_size();
+        size.map_err(|e| failure(e.to_string()))
+    }
+    fn retire(&mut self) -> Result<(), String> {
+        self.select()?;
+        self.maintain().map_err(|error| error.to_string())
+    }
+    fn upload_image(&mut self, size: Size, pixels: Option<&[u8]>) -> Result<Rc<<Backend as NativeResources>::Image>, String> {
+        self.select()?;
+        self.create_texture(size, pixels).map_err(|e| e.to_string())
+    }
+    fn prepare_image(&mut self, texture: Rc<TextureVersion<Backend>>) -> Result<(), String> {
+        // The caller just selected and rechecked this resource group.
+        self.prepare_texture(texture)
+    }
+    fn execute(
+        &mut self,
+        info: RenderInfo,
+        batch: ValidatedBlocks<'_, Backend>,
+        #[cfg(all(feature = "glow", any(test, feature = "test-support")))] last_pixels: &mut Vec<u8>,
+    ) -> Result<Option<Rc<<Backend as NativeResources>::Image>>, RenderError> {
+        let (prepared, offscreen) = batch.into_parts();
+        self.select().map_err(FrameError::new)?;
+        #[cfg(feature = "vulkan")]
+        if !offscreen {
+            self.prepare_window(info.size)?;
+        }
+        let target = if offscreen {
+            Some(self.create_render_texture(info.size).map_err(|e| FrameError::new(e.to_string()))?)
+        } else {
+            None
+        };
+        let [r, g, b, a] = info.clear.to_le_bytes();
+        let dimensions = Dimensioni::new(info.size.width, info.size.height);
+        let frame_info = FrameInfo::try_new(dimensions, Color { r, g, b, a }).map_err(|error| FrameError::new(error.to_string()))?;
+        // Resource compilation/upload finishes before any target acquire or attachment clear.
+        let blocks = prepared
+            .iter()
+            .map(|block| self.prepare_block(block, target.is_some()))
+            .collect::<Result<Vec<_>, String>>()
+            .map_err(FrameError::new)?;
+        let mut frame = match target {
+            #[cfg(feature = "vulkan")]
+            None => self.prepared_window_frame(frame_info),
+            #[cfg(not(feature = "vulkan"))]
+            None => self.frame(frame_info),
+            Some(output) => self.texture_frame(frame_info, output),
+        }?;
+        for block in &blocks {
+            frame.execute_block(block);
+        }
+        // Drop abandons; consuming finish alone submits. Vulkan/WGPU also present inside their finish.
+        let completed = frame.finish()?;
+        #[cfg(any(feature = "glow", feature = "webgl"))]
+        {
+            #[cfg(all(any(test, feature = "test-support"), feature = "glow"))]
+            if !offscreen {
+                use glow::HasContext;
+                last_pixels.resize(info.size.width as usize * info.size.height as usize * 4, 0);
+                // SAFETY: The complete RGBA output is allocated, and the live native context remains current.
+                unsafe {
+                    self.core_ref().dispatch().read_pixels(
+                        0,
+                        0,
+                        info.size.width,
+                        info.size.height,
+                        glow::RGBA,
+                        glow::UNSIGNED_BYTE,
+                        glow::PixelPackData::Slice(Some(last_pixels)),
+                    );
+                }
+            }
+            #[cfg(not(target_arch = "wasm32"))]
+            if !offscreen {
+                self.core_ref().present().map_err(FrameError::new)?;
+            }
+        }
+        Ok(completed)
+    }
+}
+
+#[cfg(all(feature = "glow", any(test, feature = "test-support")))]
+impl NativeDevice {
     /// Test-only cost sample separates native preparation from completed execution;
     /// it bypasses acceptance readback and presentation and adds no deployed telemetry.
     #[cfg(all(any(test, feature = "test-support"), feature = "glow", not(target_arch = "wasm32")))]
-    pub(crate) fn measure(&mut self, blocks: &[std::rc::Rc<neocogi_platform::gpu::record::Block<Backend>>], sample: crate::platform::testing::Sample) {
+    pub(crate) fn measure(
+        &mut self,
+        blocks: &[std::rc::Rc<neocogi_platform::gpu::record::Block<Backend>>],
+        sample: crate::platform::testing::Sample,
+    ) -> Result<(), NcStatus> {
         use glow::HasContext;
         use std::time::Instant;
         let crate::platform::testing::Sample {
@@ -58,23 +296,23 @@ impl Gpu {
             textures,
             pipelines,
         } = sample;
-        self.current().unwrap();
+        self.render.require_idle()?;
+        let batch = ValidatedBlocks::new(blocks, self.driver.core_ref(), SubmissionTarget::Framebuffer).map_err(|error| error.status)?;
+        let (blocks, _) = batch.into_parts();
+        self.driver.select().map_err(|_| RENDER_E_BACKEND)?;
         // SAFETY: The live owning GL context is selected throughout this measurement.
-        let adapter = unsafe { self.gl.get_parameter_string(glow::RENDERER) };
+        let adapter = unsafe { self.driver.core_ref().dispatch().get_parameter_string(glow::RENDERER) };
         let setup_calls = crate::platform::testing::calls::take();
         let mut cold = (0, 0);
         let mut cold_calls = crate::platform::testing::calls::Calls::default();
         let mut warm = (0, 0);
         for frame in 0..=100 {
             let start = Instant::now();
-            let prepared = blocks
-                .iter()
-                .map(|block| self.renderer.prepare_block(block, false).unwrap())
-                .collect::<Vec<_>>();
+            let prepared = blocks.iter().map(|block| self.driver.prepare_block(block, false).unwrap()).collect::<Vec<_>>();
             let preparation = start.elapsed().as_nanos();
             let start = Instant::now();
             let mut target = self
-                .renderer
+                .driver
                 .frame(FrameInfo::try_new(Dimensioni::new(64, 64), Color { r: 0, g: 0, b: 0, a: 255 }).unwrap())
                 .unwrap();
             for block in &prepared {
@@ -83,7 +321,7 @@ impl Gpu {
             target.finish().unwrap();
             // SAFETY: Finish completes commands from this test's current context.
             unsafe {
-                self.gl.finish();
+                self.driver.core_ref().dispatch().finish();
             }
             let execution = start.elapsed().as_nanos();
             if frame == 0 {
@@ -104,190 +342,6 @@ impl Gpu {
             warm.0 / 100,
             warm.1 / 100
         );
-    }
-    /// Create execution state from a trusted presentation generation.
-    ///
-    /// # Safety
-    /// The owner must supply matching live handles or dedicated GLES
-    /// dispatch and keep them valid through its last release on this thread.
-    #[cfg(not(target_arch = "wasm32"))]
-    pub(crate) unsafe fn open(drawable: ComArc<IDrawableAbi>, request: DrawableRequest, actual: Size) -> Result<Self, crate::gpu::attachment::OpenError> {
-        if actual.width <= 0 || actual.height <= 0 {
-            return Err("initial drawable extent must be positive".into());
-        }
-        #[cfg(feature = "glow")]
-        {
-            let DrawableRequest::Gles3 { depth_bits } = request else {
-                return Err("incompatible GLES profile".into());
-            };
-            // SAFETY: the trusted adapter owns this dedicated context and all
-            // dispatch entries for the lifetime of the returned projection.
-            let core = unsafe { Core::acquire(&drawable, depth_bits) }?;
-            #[cfg(any(test, feature = "test-support"))]
-            let gl = core.dispatch().clone();
-            let renderer = Renderer::from_current(core, actual.width as u32, actual.height as u32);
-            Ok(Self {
-                renderer,
-                #[cfg(any(test, feature = "test-support"))]
-                gl,
-                drawable,
-                #[cfg(any(test, feature = "test-support"))]
-                last_pixels: Vec::new(),
-            })
-        }
-        #[cfg(not(feature = "glow"))]
-        {
-            #[cfg(feature = "vulkan")]
-            if request != DrawableRequest::VulkanWindow {
-                return Err("Vulkan window required".into());
-            }
-            #[cfg(feature = "wgpu")]
-            if !matches!(request, DrawableRequest::NativeWindow { .. }) {
-                return Err("native window required".into());
-            }
-            // SAFETY: the caller guarantees the exact pair is live for
-            // the whole generation. The renderer retains this owner.
-            let window = unsafe { crate::gpu::native_window::NativeWindow::acquire(drawable.clone()) }?;
-            let renderer = Renderer::from_window(window, actual.width as u32, actual.height as u32)?;
-            Ok(Self {
-                renderer,
-                #[cfg(feature = "wgpu")]
-                drawable,
-            })
-        }
-    }
-    /// Creates the browser renderer using the same common graphics execution path.
-    #[cfg(target_arch = "wasm32")]
-    pub(crate) fn from_canvas(window: Window, drawable: Option<ComArc<IDrawableAbi>>) -> Result<Self, String> {
-        use wasm_bindgen::JsCast;
-        let webgl = window
-            .get_context("webgl2")
-            .map_err(|error| format!("{error:?}"))?
-            .ok_or("WebGL 2 is unavailable")?
-            .dyn_into::<web_sys::WebGl2RenderingContext>()
-            .map_err(|_| "canvas context is not WebGL 2")?;
-        let core = Core::from_drawable(window.clone(), webgl, drawable)?;
-        let actual = core.drawable_size()?;
-        let renderer = Renderer::new(core, actual.width as u32, actual.height as u32)?;
-        Ok(Self { renderer, window })
-    }
-    /// Copy only the shared canvas reference for CSS synchronization.
-    #[cfg(target_arch = "wasm32")]
-    pub(crate) fn window(&self) -> Window {
-        self.window.clone()
-    }
-    /// Vulkan metadata continues to observe the real surface while renderer state is detached.
-    #[cfg(feature = "vulkan")]
-    pub(crate) fn drawable(&self) -> Rc<Drawable> {
-        self.renderer.surface_observer()
-    }
-    /// Selects this GL context before any native resource operation; explicit APIs need no global selection.
-    fn current(&self) -> Result<(), String> {
-        #[cfg(any(feature = "glow", feature = "webgl"))]
-        self.renderer.make_current()?;
         Ok(())
-    }
-
-    /// Runs completion/retirement maintenance on the selected device before CPU quota admission.
-    pub(crate) fn maintain(&mut self) -> Result<(), String> {
-        self.current()?;
-        self.renderer.maintain().map_err(|error| error.to_string())
-    }
-    /// Shares physical device lifetime without retaining this driver or its queues.
-    pub(crate) fn core(&self) -> std::rc::Rc<<Backend as neocogi_platform::gpu::native::NativeResources>::Core> {
-        self.renderer.core()
-    }
-    /// Atlas replacement uses the common immutable image realization before publishing UI metadata.
-    pub(crate) fn prepare_texture(&mut self, texture: std::rc::Rc<neocogi_platform::gpu::resource::TextureVersion<Backend>>) -> Result<(), String> {
-        self.current()?;
-        self.renderer.prepare_texture(texture)
-    }
-    /// Executes only validated owned commands; no foreign method is invoked while a frame is acquired.
-    pub(crate) fn render(&mut self, info: RenderInfo, prepared: &Prepared) -> Result<(), RenderError> {
-        #[cfg(feature = "vulkan")]
-        self.renderer.prepare_window(info.size)?;
-        self.render_target(info, prepared, None).map(|_| ())
-    }
-
-    /// A fresh destination is consumed before a completed immutable image can be published.
-    pub(crate) fn render_surface(&mut self, info: RenderInfo, prepared: &Prepared) -> Result<Image, RenderError> {
-        self.current().map_err(FrameError::new)?;
-        let output = self
-            .renderer
-            .create_render_texture(info.size)
-            .map_err(|error| FrameError::new(error.to_string()))?;
-        self.render_target(info, prepared, Some(output))?
-            .ok_or_else(|| RenderError::from(FrameError::new("offscreen frame returned no image")))
-    }
-
-    /// Shares validated command execution while keeping target acquisition and presentation explicit.
-    fn render_target(&mut self, info: RenderInfo, prepared: &Prepared, target: Option<Output>) -> Result<Option<Image>, RenderError> {
-        self.current().map_err(FrameError::new)?;
-        let [r, g, b, a] = info.clear.to_le_bytes();
-        let dimensions = Dimensioni::new(info.size.width, info.size.height);
-        let frame_info = FrameInfo::try_new(dimensions, Color { r, g, b, a }).map_err(|error| FrameError::new(error.to_string()))?;
-        // Resource compilation/upload finishes before any target acquire or attachment clear.
-        let blocks = prepared
-            .blocks()
-            .iter()
-            .map(|block| self.renderer.prepare_block(block, target.is_some()))
-            .collect::<Result<Vec<_>, String>>()
-            .map_err(FrameError::new)?;
-        #[cfg(all(not(target_arch = "wasm32"), feature = "glow"))]
-        let offscreen = target.is_some();
-        let mut frame = match target {
-            #[cfg(feature = "vulkan")]
-            None => self.renderer.prepared_window_frame(frame_info),
-            #[cfg(not(feature = "vulkan"))]
-            None => self.renderer.frame(frame_info),
-            Some(output) => self.renderer.texture_frame(frame_info, output),
-        }?;
-        for block in &blocks {
-            frame.execute_block(block);
-        }
-        // Drop abandons; consuming finish alone submits. Vulkan/WGPU also present inside their finish.
-        let completed = frame.finish()?;
-        #[cfg(any(feature = "glow", feature = "webgl"))]
-        {
-            #[cfg(all(any(test, feature = "test-support"), feature = "glow"))]
-            if !offscreen {
-                use glow::HasContext;
-                self.last_pixels.resize(info.size.width as usize * info.size.height as usize * 4, 0);
-                // SAFETY: The complete RGBA output is allocated, and the live native context remains current.
-                unsafe {
-                    self.gl.read_pixels(
-                        0,
-                        0,
-                        info.size.width,
-                        info.size.height,
-                        glow::RGBA,
-                        glow::UNSIGNED_BYTE,
-                        glow::PixelPackData::Slice(Some(&mut self.last_pixels)),
-                    );
-                }
-            }
-            #[cfg(not(target_arch = "wasm32"))]
-            if !offscreen {
-                self.renderer.core().present().map_err(FrameError::new)?;
-            }
-        }
-        Ok(completed)
-    }
-    /// Completed GPU output is available only to native acceptance tests, never through a production ABI.
-    #[cfg(all(any(test, feature = "test-support"), feature = "glow"))]
-    pub(crate) fn last_pixels(&self) -> &[u8] {
-        &self.last_pixels
-    }
-    /// Creates an immutable initialized image whose native backing owns its retirement sender.
-    pub(crate) fn create_texture(&mut self, size: Size, pixels: Option<&[u8]>) -> Result<Image, String> {
-        self.current()?;
-        self.renderer.create_texture(size, pixels).map_err(|error| error.to_string())
-    }
-}
-
-impl Drop for Gpu {
-    /// Selects the owning context before field destruction; destruction never submits or presents.
-    fn drop(&mut self) {
-        let _ = self.current();
     }
 }

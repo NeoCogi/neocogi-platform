@@ -72,9 +72,6 @@ impl NativeResources for Backend {
     type Pipeline = Pipeline;
     type PipelineKey = bool;
     type Preparation<'a> = Preparation<'a>;
-    fn identity(core: &Core) -> &neocogi_platform::render::source::DriverIdentity {
-        core.identity()
-    }
     fn storage_available(core: &Core) -> Result<(), String> {
         core.current()
     }

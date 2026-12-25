@@ -6,7 +6,9 @@ use neocogi_com_sdk::{ComRef, NcCopyFromBufferOffset, NcStatus};
 use wasm_bindgen::{JsCast, JsValue, closure::Closure};
 use web_sys::{Event, EventTarget, FocusEvent, HtmlCanvasElement, HtmlTextAreaElement, InputEvent, KeyboardEvent, PointerEvent, WheelEvent};
 use neocogi_platform::platform::wheel::{WheelAccumulator, WheelUnit};
-use super::{browser::CanvasContent, gpu};
+use super::browser::CanvasContent;
+use crate::render::abi::{IRenderExtentAbi, IRenderExtentWrapper};
+use neocogi_com_sdk::ComArc;
 use super::input_backlog::{Backlog, Delivery, KeyRecovery};
 
 /// One FIFO entry, including refusal at the position of a complete oversized commit.
@@ -233,7 +235,7 @@ pub(super) struct BrowserInputHost {
     /// Transparent input anchored inside the focused editor, outside pointer hit testing.
     text: HtmlTextAreaElement,
     /// Physical drawing-buffer lifetime, available while renderer state is detached.
-    drawable: Rc<gpu::Core>,
+    drawable: ComArc<IRenderExtentAbi>,
     /// Registrations are removed when the host is dropped, including partial construction failure.
     listeners: Vec<Listener>,
 }
@@ -248,7 +250,7 @@ impl Drop for BrowserInputHost {
 
 impl BrowserInputHost {
     /// Installs the host's pointer, wheel, keyboard, composition, and focus boundaries.
-    pub(super) fn new(canvas: &HtmlCanvasElement, drawable: Rc<gpu::Core>) -> Result<Self, String> {
+    pub(super) fn new(canvas: &HtmlCanvasElement, drawable: ComArc<IRenderExtentAbi>) -> Result<Self, String> {
         let window = web_sys::window().ok_or("browser window is unavailable")?;
         let document = window.document().ok_or("browser document is unavailable")?;
         let text = document
@@ -588,8 +590,8 @@ struct CanvasCoordinates {
 impl CanvasCoordinates {
     /// Reads both coordinate spaces without resizing or acquiring the drawable.
     /// An empty or unavailable content box has no position conversion.
-    fn observe(canvas: &HtmlCanvasElement, drawable: &gpu::Core) -> Result<Option<Self>, NcStatus> {
-        let size = drawable.drawable_size().map_err(|_| PLATFORM_E_BACKEND)?;
+    fn observe(canvas: &HtmlCanvasElement, drawable: &IRenderExtentWrapper) -> Result<Option<Self>, NcStatus> {
+        let size = drawable.size().into_result()?;
         if size.width <= 0 || size.height <= 0 {
             return Err(PLATFORM_E_BACKEND);
         }
@@ -598,19 +600,34 @@ impl CanvasCoordinates {
             return Ok(None);
         };
         let scale = [extent[0] / content.extent[0], extent[1] / content.extent[1]];
-        Ok(Some(Self { origin: content.origin, extent, css_extent: content.extent, scale }))
+        Ok(Some(Self {
+            origin: content.origin,
+            extent,
+            css_extent: content.extent,
+            scale,
+        }))
     }
 
     /// Test the half-open content box before rounding to signed drawable pixels.
-    fn pointer(canvas: &HtmlCanvasElement, drawable: &gpu::Core, event: &PointerEvent) -> Option<(Point, bool)> {
+    fn pointer(canvas: &HtmlCanvasElement, drawable: &IRenderExtentWrapper, event: &PointerEvent) -> Option<(Point, bool)> {
         let c = Self::observe(canvas, drawable).ok()??;
         // The pinned stable web-sys getter narrows viewport doubles to i32.
-        let client = |key: &str| js_sys::Reflect::get(event.as_ref(), &JsValue::from_str(key))
-            .ok()?.as_f64().filter(|coordinate| coordinate.is_finite());
+        let client = |key: &str| {
+            js_sys::Reflect::get(event.as_ref(), &JsValue::from_str(key))
+                .ok()?
+                .as_f64()
+                .filter(|coordinate| coordinate.is_finite())
+        };
         let x = client("clientX")? - c.origin[0];
         let y = client("clientY")? - c.origin[1];
         let inside = (0.0..c.css_extent[0]).contains(&x) && (0.0..c.css_extent[1]).contains(&y);
-        Some((Point { x: (x * c.scale[0]).round() as i32, y: (y * c.scale[1]).round() as i32 }, inside))
+        Some((
+            Point {
+                x: (x * c.scale[0]).round() as i32,
+                y: (y * c.scale[1]).round() as i32,
+            },
+            inside,
+        ))
     }
 }
 

@@ -1,98 +1,40 @@
-//! Authenticated immutable images retain native pixels and physical lifetime, without a driver facade.
-use neocogi_com_sdk::ComResult;
+//! Immutable textures own their native allocations independently of their device.
 use super::*;
 
-/// Native allocation retained independently of its public COM editing/ownership object.
-pub(crate) struct TextureRecord {
-    /// Exact initialized native allocation, without a facade, public COM image, or CPU version.
-    pub(crate) image: gpu::Image,
-    /// Weak provenance table; retaining pixels cannot retain the renderer or event host.
-    registry: Weak<RefCell<HashMap<usize, Weak<TextureRecord>>>>,
-    /// Registered canonical COM identity, installed before publication and removed on COM final release.
-    key: Cell<usize>,
-}
 #[com_object(persist = false, interfaces(ITexture))]
-/// Immutable image capability; one allocation has one canonical identity in its native registry.
-struct Texture {
-    /// A prepared draw can keep the native image alive after this COM allocation is released.
-    record: Rc<TextureRecord>,
+/// Only this public object keeps the weak registration valid.
+struct Texture<B: NativeResources> {
+    /// Canonical image wrapper, separate from native image references.
+    record: Rc<TextureRecord<B>>,
+    /// Stable metadata survives device destruction.
+    identity: DriverIdentity,
 }
-impl ITexture for Texture {
-    /// Immutable dimensions come from the actual admitted native allocation.
+impl<B: NativeResources> ITexture for Texture<B> {
     fn size(&self) -> ComResult<Size, NcStatus> {
-        ComResult::Ok(<gpu::Backend as neocogi_platform::gpu::native::NativeResources>::image_size(&self.record.image))
+        ComResult::Ok(B::image_size(&self.record.image))
     }
 }
-impl Drop for Texture {
-    /// Remove identity before the COM address can be recycled, even if a frame still retains the native image.
-    fn drop(&mut self) {
-        if let Some(registry) = self.record.registry.upgrade() {
-            registry.borrow_mut().remove(&self.record.key.get());
-        }
+impl<B: NativeResources> IRenderDriverBound for Texture<B> {
+    fn driver_identity(&self) -> ComResult<DriverIdentity, NcStatus> {
+        ComResult::Ok(self.identity.clone())
     }
 }
-impl ITextureFactory for Endpoint {
-    /// Validates exact RGBA length through the common image policy, uploads, then publishes one capability.
-    fn create_texture_result(&self, size: Size, pixels: InitialGpuData<'_>) -> ComResult<neocogi_com_sdk::ComBox<ITextureCreationResultAbi>, NcStatus> {
-        let result = (|| -> Result<_, RenderError> {
-            let len = rgba_bytes(size)?;
-            let image = self.device.execute(|state| {
-                let pixels = neocogi_platform::render::source::read_initial(pixels, len)?;
-                state.gpu.create_texture(size, pixels.as_deref()).map_err(|error| self.device.failure(error))
-            })?;
-            Ok(publish_texture(retain_texture(&self.device, image)))
-        })();
-        ComResult::Ok(texture_creation_result(result.map_err(|error| error.context("create native texture"))))
+impl<B: NativeResources> ResourceManager<B> {
+    /// Install only completed images, never a temporary render target.
+    pub(super) fn register_texture(&mut self, identity: DriverIdentity, image: Rc<B::Image>) -> Result<ComArc<ITextureAbi>, NcStatus> {
+        self.textures.try_reserve(1).map_err(|_| NC_E_OUT_OF_MEMORY)?;
+        let record = Rc::new(TextureRecord::<B> { image });
+        let marker = Rc::downgrade(&record);
+        let handle: ComArc<ITextureAbi> = ComArc::try_new(Texture { record, identity })?;
+        self.textures.insert(handle.as_raw().object as usize, marker);
+        Ok(handle)
     }
-}
-
-/// Retains a successfully allocated native image through the existing retirement path.
-pub(super) fn retain_texture(device: &Device, image: gpu::Image) -> Rc<TextureRecord> {
-    Rc::new(TextureRecord {
-        image,
-        registry: Rc::downgrade(&device.textures),
-        key: Cell::new(0),
-    })
-}
-
-/// Publishes one local native image only after upload or offscreen rendering succeeds.
-pub(super) fn publish_texture(record: Rc<TextureRecord>) -> ComArc<ITextureAbi> {
-    // Register the local allocation before publishing the first shared owner.
-    let texture: ComArc<ITextureAbi> = ComArc::new(Texture { record: record.clone() });
-    let key = identity(&texture);
-    record.key.set(key);
-    if let Some(registry) = record.registry.upgrade() {
-        registry.borrow_mut().insert(key, Rc::downgrade(&record));
-    }
-    texture
-}
-
-impl Resources for Device {
-    type Backend = gpu::Backend;
-    /// Authenticates construction-proven generic blocks before any target is acquired.
-    fn view(&self, view: neocogi_com_sdk::ComRef<'_, IRenderViewBlockAbi>) -> Result<Rc<neocogi_platform::gpu::record::Block<gpu::Backend>>, NcStatus> {
-        self.logical.block_snapshot(view)
-    }
-}
-
-impl Device {
-    /// Resolve ordinary immutable image identity only at trusted UI import, never during native execution.
-    pub(crate) fn texture(&self, texture: ComRef<'_, ITextureAbi>) -> Result<Rc<TextureRecord>, NcStatus> {
-        let key = texture.as_raw().object as usize;
-        let registry = self.textures.try_borrow().map_err(|_| RENDER_E_BUSY)?;
-        let resolved = registry.get(&key).and_then(Weak::upgrade);
-        drop(registry);
-        resolved.ok_or(RENDER_E_OWNER)
-    }
-}
-
-impl IRenderDriverBound for Texture {
-    fn driver_identity(&self) -> ComResult<ComArc<IRenderDriverIdentityAbi>, NcStatus> {
-        ComResult::Ok(
-            <gpu::Backend as neocogi_platform::gpu::native::NativeResources>::identity(
-                <gpu::Backend as neocogi_platform::gpu::native::NativeResources>::image_core(&self.record.image),
-            )
-            .clone(),
-        )
+    /// Retaining the allocation cannot authenticate a later COM object.
+    pub(super) fn texture(&self, image: ComRef<'_, ITextureAbi>) -> Result<Rc<B::Image>, NcStatus> {
+        self.textures
+            .get(&(image.as_raw().object as usize))
+            .and_then(Weak::upgrade)
+            .map(|v| v.image.clone())
+            .ok_or(RENDER_E_OWNER)
     }
 }

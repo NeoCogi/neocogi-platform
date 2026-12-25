@@ -2,10 +2,44 @@
 use super::*;
 use crate::platform::tests::native_session;
 use khronos_egl as api;
+use neocogi_com_sdk::{NC_E_DROPPED, NcOutputBuffer};
+use crate::platform::testing::NativeProbe;
+mod callbacks;
+/// A foreign call can release independently owned values. Take the closure
+/// before invoking it so nested observations cannot invoke it a second time.
+#[derive(Default)]
+struct Hook {
+    /// One-based call number counted from arming.
+    remaining: Cell<usize>,
+    /// Only the provider may run this callback.
+    action: Cell<Option<Box<dyn FnOnce()>>>,
+}
+impl Hook {
+    fn arm(&self, n: usize, action: impl FnOnce() + 'static) {
+        assert!(n > 0 && self.remaining.get() == 0);
+        self.action.set(Some(Box::new(action)));
+        self.remaining.set(n);
+    }
+    fn run(&self) {
+        let n = self.remaining.get();
+        if n > 0 {
+            self.remaining.set(n - 1);
+            if n == 1 {
+                self.action.take().unwrap()()
+            }
+        }
+    }
+}
 
 /// Observations outlive the externally supplied EGL objects.
 #[derive(Default)]
 struct Counts {
+    /// Callback after selecting the actual ES3 context.
+    select: Hook,
+    /// Callback inside a physical size observation.
+    extent: Hook,
+    /// One deliberate selection failure after opening the device.
+    fail_select: Cell<bool>,
     /// Actual successful calls to eglSwapBuffers.
     swaps: Cell<usize>,
     /// Successful selections, including deletion after endpoint release.
@@ -69,6 +103,7 @@ impl Pbuffer {
 }
 impl Binding for Pbuffer {
     fn pixel_size(&self) -> Result<Size, NcStatus> {
+        self.counts.extent.run();
         let dimension = |field| self.egl.query_surface(self.display, self.surface, field).map_err(|_| PLATFORM_E_BACKEND);
         Ok(Size {
             width: dimension(api::WIDTH)?,
@@ -80,6 +115,10 @@ impl Binding for Pbuffer {
             .make_current(self.display, Some(self.surface), Some(self.surface), Some(self.context))
             .map_err(|e| RenderError::new(PLATFORM_E_BACKEND, e.to_string()))?;
         self.counts.selections.set(self.counts.selections.get() + 1);
+        self.counts.select.run();
+        if self.counts.fail_select.replace(false) {
+            return Err(RenderError::new(RENDER_E_BACKEND, "fixture selection failed"));
+        }
         Ok(())
     }
     fn resolve(&self, symbol: &str) -> *const c_void {
@@ -131,14 +170,10 @@ fn supplied_egl_selects_swaps_once_and_outlives_endpoint() {
     let source = source(Pbuffer::new(counts.clone(), depth_bits)).unwrap();
     // SAFETY: the fixture retains its dedicated display, surfaces, dispatch
     // and context until the last allocation is deleted on this thread.
-    let endpoint = unsafe { super::super::tests::exercise(&root, &source) };
+    let mut endpoint = unsafe { super::super::tests::exercise(&root, &source) };
     assert_eq!(counts.swaps.get(), 1);
-    let texture = endpoint
-        .query::<ITextureFactoryAbi>()
-        .unwrap()
-        .create_texture(Size { width: 2, height: 2 }, InitialGpuData::None)
-        .unwrap();
-    let size = endpoint.drawable_size().into_result().unwrap();
+    let texture = endpoint.create_texture(Size { width: 2, height: 2 }, InitialGpuData::None).unwrap();
+    let size = endpoint.extent().into_result().unwrap().size().into_result().unwrap();
     assert_eq!(size, Size { width: 32, height: 24 });
     drop((endpoint, root));
     let mut busy = source.acquire_result(binding::profile().drawable).into_result().unwrap();
@@ -186,7 +221,7 @@ fn supplied_egl_rejection_retires_the_generation() {
     let failure = check_outcome(&report, "open").unwrap_err();
     assert_eq!(failure.status, RENDER_E_EXPIRED);
     assert_eq!(failure.message, "display disconnected");
-    assert_eq!(report.take_endpoint().into_result().err(), Some(RENDER_E_EXPIRED));
+    assert_eq!(report.take_device().into_result().err(), Some(RENDER_E_EXPIRED));
     assert_eq!(
         source.acquire_result(request).into_result().unwrap().take_drawable().into_result().err(),
         Some(PLATFORM_E_BACKEND)

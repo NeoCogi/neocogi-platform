@@ -7,27 +7,25 @@ use web_sys::{CssStyleDeclaration, HtmlCanvasElement};
 impl PlatformObject {
     /// Allocates an independent canvas for each COM window; no two devices accidentally share
     /// one WebGL context. Applications style canvas elements using ordinary page CSS.
-    pub(super) fn window(&self, title: &str, size: Size) -> Result<WindowObject, RenderError> {
+    pub(super) fn window(&self, title: &str, size: Size) -> Result<(WindowObject, neocogi_com_sdk::ComBox<IRenderDeviceAbi>), RenderError> {
         let services = self.selection.services()?;
         let failure = |error: String| RenderError::new(PLATFORM_E_BACKEND, error);
         let window = Self::mount(title, size).map_err(failure)?;
         let target = window::target(&window)?;
         // SAFETY: both handles identify this newly appended, dedicated canvas.
         let opened = unsafe { services.open(&target, &window) }?;
-        let drawable = opened.device.drawable.clone();
+        let drawable = opened.extent.clone();
         let input = input::BrowserInputHost::new(&window, drawable).map_err(failure)?;
         let window = WindowObject {
             window,
-            attached: opened.attached,
-            #[cfg(any(test, feature = "test-support"))]
-            device: opened.device,
+            extent: opened.extent,
             #[cfg(any(test, feature = "test-support"))]
             target: target.downgrade(),
             input,
             polling: Cell::new(false),
         };
         let _ = window.window.focus();
-        Ok(window)
+        Ok((window, opened.device))
     }
 
     /// Own partial DOM construction so failure leaves no orphan canvas.
@@ -67,19 +65,14 @@ impl Drop for MountedCanvas {
 }
 
 impl IPlatformWindow for WindowObject {
-    /// Retaining graphics assembly does not retain this canvas object's DOM registrations.
-    fn graphics_host(&self) -> ComResult<ComArc<IRenderHostAbi>, NcStatus> {
-        ComResult::Ok(self.attached.host.clone())
-    }
-
     /// Returns only the separate delegable clipboard identity.
     fn clipboard(&self) -> ComResult<ComArc<ITextClipboardAbi>, NcStatus> {
         clipboard::Clipboard::browser().into()
     }
 
-    /// Synchronizes CSS/device scaling before returning the physical drawable allocation.
+    /// Observe the current backing size without changing it.
     fn size(&self) -> ComResult<Size, NcStatus> {
-        self.attached.endpoint.drawable_size()
+        self.extent.size()
     }
     /// Borrows one destination during delivery and rejects callback-driven recursive polling.
     fn poll(&self, destination: ComRef<'_, IInputSinkAbi>) -> ComResult<PollStatus, NcStatus> {

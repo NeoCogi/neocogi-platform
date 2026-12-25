@@ -37,10 +37,7 @@ use std::{
         atomic::{AtomicBool, Ordering},
     },
 };
-use neocogi_platform::render::{
-    abi::Size,
-    source::{DriverIdentity, new_driver_identity},
-};
+use neocogi_platform::render::{abi::Size};
 use crate::gpu::resource::BackingCharge;
 use neocogi_platform::render::prelude::*;
 use crate::gpu::native_window::NativeWindow;
@@ -56,8 +53,6 @@ pub struct Core {
     device: wgpu::Device,
     /// Native submission queue belongs to the same compatible device instance.
     queue: wgpu::Queue,
-    /// Inspection token cannot retain this native owner.
-    identity: DriverIdentity,
     /// Native loss or uncertain initialization submission permanently invalidates this compatible core.
     unavailable: Arc<AtomicBool>,
 }
@@ -67,12 +62,7 @@ impl Core {
         let unavailable = Arc::new(AtomicBool::new(false));
         let signal = unavailable.clone();
         device.set_device_lost_callback(move |_, _| signal.store(true, Ordering::Release));
-        Rc::new(Self {
-            device,
-            queue,
-            identity: new_driver_identity(),
-            unavailable,
-        })
+        Rc::new(Self { device, queue, unavailable })
     }
     /// Native loss is terminal: old Ready slots cannot be reused on a replacement device.
     fn check(&self) -> Result<(), String> {
@@ -394,6 +384,10 @@ impl WgpuRenderer {
     /// Shared physical lifetime has no input, renderer, submissions or channel receiver authority.
     pub fn core(&self) -> Rc<Core> {
         self.core.clone()
+    }
+    /// Borrow the physical owner without adding a second core to the device.
+    pub(crate) fn core_ref(&self) -> &Rc<Core> {
+        &self.core
     }
     /// Realizes resources before target acquisition using its concrete attachment signature.
     pub fn prepare_block(&mut self, block: &crate::gpu::record::Block<Backend>, offscreen: bool) -> Result<PreparedBlock, String> {
