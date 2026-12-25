@@ -57,11 +57,7 @@ pub fn preflight(requested: Option<&str>, directory: &Path, serialization: PathB
         .transpose()?;
     let platform = directory.join(library_filename());
     require_library(&platform, || preparation_command(expected.unwrap_or(Backend::Glow)))?;
-    require_library(&serialization, || {
-        let profile = env!("NEOCOGI_PLUGIN_BUILD_PROFILE");
-        let profile = if profile.is_empty() { "dev" } else { profile };
-        format!("cargo build --profile {profile} -p neocogi-platform-examples --no-default-features --features dynamic")
-    })?;
+    require_library(&serialization, || preparation_command(expected.unwrap_or(Backend::Glow)))?;
     Ok(Deployment { platform, serialization, expected })
 }
 
@@ -126,11 +122,11 @@ pub fn preparation_command(backend: Backend) -> String {
     let backend = backend.name();
     if profile.is_empty() {
         format!(
-            "cargo xtask stage-platform --backend {backend} \
-             (use the same Cargo profile and target, then set NEOCOGI_CARGO_PROFILE_DIR to the absolute final profile directory)"
+            "cargo xtask build --dynamic --backend {backend} \
+             (use the same Cargo profile and target)"
         )
     } else {
-        format!("cargo xtask stage-platform --backend {backend} --profile {profile}")
+        format!("cargo xtask build --dynamic --backend {backend} --profile {profile}")
     }
 }
 
@@ -161,7 +157,7 @@ mod tests {
         std::fs::write(&path, []).unwrap();
         let error = check(None).unwrap_err();
         assert!(error.message.contains(&serialization.display().to_string()));
-        assert!(error.message.contains("--features dynamic"));
+        assert!(error.message.contains("cargo xtask build --dynamic"));
         std::fs::write(&serialization, []).unwrap();
         let mut deployment = Deployment {
             platform: path,

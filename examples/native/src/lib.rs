@@ -31,7 +31,7 @@ compile_error!("native backend features are mutually exclusive for static assemb
 #[cfg(all(feature = "dynamic", any(feature = "glow", feature = "vulkan", feature = "wgpu")))]
 compile_error!(
     "backend Cargo features select static implementations; select exactly dynamic.\n\
-     Build the application with --no-default-features --features dynamic and run cargo xtask stage-platform --backend vulkan (or glow/wgpu)."
+     Run cargo xtask build --dynamic --backend vulkan (or glow/wgpu)."
 );
 
 // Invalid selections emit only the diagnostics above, without implementation expansion.

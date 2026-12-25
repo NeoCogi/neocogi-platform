@@ -1,4 +1,4 @@
-//! Target library naming shared with the staging build script.
+//! Target library naming for the native application loader.
 
 /// Library filename convention follows the application target, not its build-script host.
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]

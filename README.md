@@ -53,7 +53,7 @@ vulkan` or `wgpu`; exactly one renderer is required. Browser hosting uses
 `--no-default-features --features webgl` and `wasm32-unknown-unknown`.
 Build scripts and contracts-only callers use `neocogi-platform-contracts`, which
 has no SDK/native implementation dependency. Enable its `build-support` feature
-for generation and resource staging.
+for generation in build scripts and resource staging in a separate task.
 The built-in COM compiler accepts S-expressions and, with the optional
 `shader-python` feature, Python-like shader programs,
 lowers both into a typed arena-backed AST and sends the selected program to
@@ -78,10 +78,11 @@ and ownership types.
 | `static,glow` (default), `static,vulkan` or `static,wgpu` | Linked into the executable | `nc_serialization` for NCB scenes | `nc_gltf` or `nc_scene_ncb` |
 | `dynamic` | Loaded from `nc_platform` | Loaded from `nc_serialization` | `nc_gltf` or `nc_scene_ncb` |
 
-Use `--no-default-features` when changing modes or backends. For a shared
-Platform, select and install the backend with `cargo xtask stage-platform`. Pass
-the same Cargo profile to both commands. The optional `-- --backend vulkan`
-checks that the deployed library uses Vulkan.
+Use `cargo xtask build --backend glow` for the native applications. Add
+`--dynamic` to deploy a shared Platform or choose `--backend vulkan` or
+`--backend wgpu`. Repeat this task whenever inputs change, even if the
+compilation is cached. Plain Cargo compilation does not refresh a deployment.
+The optional application argument `--backend vulkan` checks the selected library.
 
 The native glTF examples include a textured DamagedHelmet and animated GPU-skinned
 BrainStem, both with arcball rotation, pan and zoom.
@@ -99,20 +100,21 @@ is by Greg Zaal ([CC0](examples/native/gltf/Cannon_Exterior-LICENSE.md)).
 
 ```sh
 cargo xtask fetch-gltf-examples
-cargo run --locked -p neocogi-platform-examples --bin gltf_damaged_helmet
-cargo run --locked -p neocogi-platform-examples --bin gltf_brainstem
+cargo xtask build --backend glow
+target/debug/gltf_damaged_helmet
+target/debug/gltf_brainstem
 ```
 
 Run these two commands separately for BrainStem with a linked COM host
 and dynamically loaded serialization, Glow Platform, glTF and viewer plugins.
 
 ~~~sh
-cargo xtask stage-platform --backend glow
-cargo run --locked -p neocogi-platform-examples --bin gltf_brainstem --no-default-features --features dynamic
+cargo xtask build --dynamic --backend glow
+target/debug/gltf_brainstem
 ~~~
 
-The two commands stage five libraries under `target/debug/lib/` on Linux.
-Repeat `stage-platform` to change backend or restore a deleted Platform.
+The task stages five libraries under `target/debug/lib/` on Linux.
+Repeat the build task to restore missing files. Use `cargo xtask stage-platform --backend vulkan` to switch only Platform.
 The host loads one scene provider and passes the scene to [the viewer plugin](examples/viewer/).
 All crates under `examples/` are unpublished. See [native assembly and relocation](examples/native/README.md).
 
@@ -120,8 +122,10 @@ To run the same viewer with a converted scene, run the headless converter once
 and add `--ncb`. The converter embeds the original JPEG or PNG bytes.
 
 ~~~sh
-cargo run --locked -p neocogi-platform-examples --bin gltf_to_ncb -- examples/native/gltf/assets/BrainStem.glb
-cargo run --locked -p neocogi-platform-examples --bin gltf_brainstem -- --ncb
+cargo xtask build --backend glow
+target/debug/gltf_to_ncb examples/native/gltf/assets/BrainStem.glb
+cargo xtask build --backend glow
+target/debug/gltf_brainstem --ncb
 ~~~
 
 Left-drag rotates, right/middle-drag pans, and the wheel zooms. Press R to reset,

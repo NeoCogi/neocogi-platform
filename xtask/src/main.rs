@@ -36,6 +36,8 @@ struct Arguments {
 /// Each operation owns its own files and external tool requirements.
 #[derive(Subcommand)]
 enum Operation {
+    /// Build and deploy the native applications, their plugins and local artwork.
+    Build(native::BuildExamples),
     /// Build one backend and deploy the exact Platform shared library reported by Cargo.
     StagePlatform(native::StagePlatform),
     /// Qualify every example shader and compare min-size native workloads with perf and driver costs.
@@ -121,6 +123,7 @@ fn main() -> Result<()> {
     let arguments = Arguments::parse();
     let workspace = || Workspace::discover(arguments.workspace.as_deref());
     match arguments.command {
+        Operation::Build(options) => options.run(&workspace()?),
         Operation::StagePlatform(options) => options.run(&workspace()?),
         Operation::ProfileShaders {
             backend,
@@ -151,7 +154,7 @@ fn main() -> Result<()> {
         Operation::FetchGltfExamples { output } => {
             let directory = match output {
                 Some(directory) => directory,
-                None => assets::gltf_download_directory(workspace()?.root()),
+                None => assets::gltf_download_directory(workspace()?.root())?,
             };
             assets::fetch(&directory)
         }

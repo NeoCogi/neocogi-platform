@@ -115,10 +115,11 @@ Rust and have no proc-macro tracking or Cargo artifact-dependency requirement.
 
 ## Deployment and publication
 
-Before dynamic acceptance, run `cargo xtask stage-platform --backend glow`
-(or vulkan/wgpu), then build/run applications with the same target/profile and
-dynamic assembly. Repeat the staging command for each backend switch, including
-a return to a cached build. Optional runtime `--backend` verifies that choice. Qualify automatic descriptor identification and
+Before dynamic acceptance, run `cargo xtask build --dynamic --backend glow`
+(or vulkan/wgpu) with the intended target and profile. Repeat the task for
+each backend switch, including a return to a cached build.
+
+Optional runtime `--backend` verifies that choice. Qualify automatic descriptor identification and
 mismatched requests before asset/HDR work. Copy the executable with its `lib` and optional assets
 folders. Verify the linked host loads both `nc_serialization` and the selected
 `nc_platform`, then exercise the NCB and JSON round trips. Exercise `nc_viewer`

@@ -36,7 +36,7 @@ impl Fixture {
         }
     }
     /// Installs the fixture's ordinary complete snapshot.
-    fn stage(&self) -> io::Result<StagedResources> {
+    fn stage(&self) -> io::Result<()> {
         stage_resources(&self.manifest, &self.output, &[self.mapping("assets")])
     }
 }
@@ -47,8 +47,8 @@ fn snapshots_prune_rename_preserve_timestamps_and_restore_deleted_outputs() {
     let f = Fixture::new();
     fs::write(f.source.join("obsolete"), []).unwrap();
     fs::create_dir(f.source.join("empty")).unwrap();
-    let first = f.stage().unwrap();
-    assert!(first.outputs.contains(&f.output.join("assets/empty")));
+    f.stage().unwrap();
+    assert!(f.output.join("assets/empty").is_dir());
     let timestamp = fs::metadata(f.output.join("assets/keep")).unwrap().modified().unwrap();
     f.stage().unwrap();
     assert_eq!(fs::metadata(f.output.join("assets/keep")).unwrap().modified().unwrap(), timestamp);
@@ -314,22 +314,19 @@ fn files_restore_missing_entries_but_never_adopt_manual_changes() {
     };
     let path = f.output.join("assets/model");
     let stage = |present: bool| stage_file_slots(&f.manifest, &layout, &[slot(present.then(|| f.source.join("keep")))]);
-    let none = stage(false).unwrap();
-    assert!(none.inputs.is_empty() && none.outputs.is_empty());
+    stage(false).unwrap();
+    assert!(!path.exists());
     fs::create_dir_all(path.parent().unwrap()).unwrap();
     fs::write(&path, b"manual").unwrap();
     assert!(stage(false).is_err() && stage(true).is_err());
     fs::remove_file(&path).unwrap();
-    // Exercise the copy time even on coarse filesystems. A new timestamp
-    // generated after Cargo started the build would invalidate the next run.
+    // Preserve even old source times across explicit deployments.
     let input = fs::File::options().write(true).open(f.source.join("keep")).unwrap();
     input
         .set_modified(std::time::UNIX_EPOCH + std::time::Duration::from_secs(1_600_000_000))
         .unwrap();
-    let first = stage(true).unwrap();
+    stage(true).unwrap();
     assert_eq!(fs::metadata(&path).unwrap().modified().unwrap(), input.metadata().unwrap().modified().unwrap());
-    assert_eq!(first.inputs, [f.source.join("keep").canonicalize().unwrap()]);
-    assert_eq!(first.outputs, [path.canonicalize().unwrap()]);
     let installed = Stamp::read(&path).unwrap();
     stage(true).unwrap();
     assert!(installed == Stamp::read(&path).unwrap());
@@ -533,4 +530,39 @@ fn omitted_claims_cannot_supply_file_slots() {
     )
     .unwrap();
     assert_eq!(fs::read(f.output.join("B")).unwrap(), b"authored");
+}
+
+/// Each explicit deployment repeats checks on components erased by canonicalization.
+#[cfg(unix)]
+#[test]
+fn switching_an_input_ancestor_to_a_link_rejects_both_deployments() {
+    let f = Fixture::new();
+    let gate = f.manifest.join("gate");
+    fs::create_dir(&gate).unwrap();
+    let source = gate.join("../source");
+    let layout = super::super::CargoLayout {
+        profile: Some(f.output.clone()),
+        destination: Some(f.output.clone()),
+    };
+    let tree = || {
+        stage_resources(
+            &f.manifest,
+            &f.output,
+            &[Resource {
+                source: source.clone(),
+                destination: "tree".into(),
+            }],
+        )
+    };
+    let file = || stage_file_slots(&f.manifest, &layout, &[slot(Some(source.join("keep")))]);
+    tree().unwrap();
+    file().unwrap();
+    let receipts = fs::read(f.output.join(".neocogi-layout.json")).unwrap();
+    fs::remove_dir(&gate).unwrap();
+    std::os::unix::fs::symlink(&f.source, &gate).unwrap();
+    assert!(tree().unwrap_err().to_string().contains("symlink"));
+    assert!(file().unwrap_err().to_string().contains("symlink"));
+    assert_eq!(fs::read(f.output.join(".neocogi-layout.json")).unwrap(), receipts);
+    assert_eq!(fs::read(f.output.join("tree/keep")).unwrap(), b"one");
+    assert_eq!(fs::read(f.output.join("assets/model")).unwrap(), b"one");
 }

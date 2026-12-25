@@ -5,10 +5,9 @@ use neocogi_scene_contracts::abi::ISceneLoaderAbi;
 use neocogi_viewer_contracts::abi::IViewerAbi;
 use std::path::{Path, PathBuf};
 
-neocogi_example_stage::stage_serialization!();
-neocogi_example_stage::stage_gltf!();
-neocogi_example_stage::stage_ncb!();
-neocogi_example_stage::stage_viewer!();
+#[cfg(test)]
+#[path = "../tests/support/plugins.rs"]
+mod plugins;
 
 /// The plugin names and expected descriptor identities are fixed by the example package.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -257,7 +256,7 @@ impl Assembly {
             return Err(RenderError::new(
                 NC_E_LOAD_FAILED,
                 format!(
-                    "Missing or unreadable plugin {}. Rebuild the native examples and deploy their lib directory.",
+                    "Missing or unreadable plugin {}. Run cargo xtask build with the matching backend and assembly.",
                     path.display()
                 ),
             ));
@@ -310,10 +309,10 @@ mod tests {
         assert!(error.message.contains("static application"));
     }
 
-    /// Unit tests must use the non-hashed deployment, just like integration tests.
+    /// Use the harness deployment of this test build’s target artifacts.
     fn staged() -> Assembly {
         // SAFETY: This root contains the known test artifacts of this target build.
-        unsafe { Assembly::from_stage(Path::new(env!("NEOCOGI_PLUGIN_STAGE_DIR"))) }.unwrap()
+        unsafe { Assembly::from_stage(plugins::root()) }.unwrap()
     }
 
     /// Headless conversion and loader-only reads avoid Platform in either assembly mode.

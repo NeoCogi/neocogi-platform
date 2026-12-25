@@ -128,18 +128,19 @@ jobs:
         run: |
           cargo test --locked -p xtask assets::
           cargo xtask fetch-gltf-examples
+          cargo xtask build --backend ${{ matrix.backend }}
       - name: glTF import, arcball and native pixel regressions
         run: |
           cargo test --locked -p neocogi-gltf -p neocogi-gltf-dylib -p neocogi-scene-runtime -p neocogi-scene-ncb -p neocogi-viewer-dylib -- --include-ignored
           xvfb-run -a cargo test --locked -p neocogi-platform-examples --lib --test shader_corpus --test gltf_scene --test gltf_environment --test gltf_material --test gltf_camera --test gltf_viewer --no-default-features --features static,${{ matrix.backend }},test-support -- --include-ignored --test-threads=1
       - name: Standalone glTF applications
         run: |
-          xvfb-run -a cargo run --locked -p neocogi-platform-examples --bin gltf_damaged_helmet --no-default-features --features static,${{ matrix.backend }} -- --frames 3
-          xvfb-run -a cargo run --locked -p neocogi-platform-examples --bin gltf_brainstem --no-default-features --features static,${{ matrix.backend }} -- --frames 3 --time 1
+          xvfb-run -a target/debug/gltf_damaged_helmet --frames 3
+          xvfb-run -a target/debug/gltf_brainstem --frames 3 --time 1
       - name: Dynamic example graphs and relocated shared objects
         run: |
           cargo test --locked -p neocogi-platform-dylib --no-default-features --features ${{ matrix.backend }}
-          cargo xtask stage-platform --backend ${{ matrix.backend }}
+          cargo xtask build --dynamic --backend ${{ matrix.backend }}
           NEOCOGI_TEST_BACKEND=${{ matrix.backend }} xvfb-run -a cargo test --locked -p neocogi-platform-examples --no-default-features --features dynamic --lib --test graphs --test deployment --test gltf_scene --test gltf_viewer --test triangle -- --include-ignored --test-threads=1
       - name: Backend warnings
         run: |

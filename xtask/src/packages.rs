@@ -39,7 +39,6 @@ const PRIVATE: &[&str] = &[
     "neocogi-typed-buffer-tests",
     "neocogi-platform-examples",
     "neocogi-example-plugins",
-    "neocogi-example-stage",
     "neocogi-scene-contracts",
     "neocogi-scene-runtime",
     "neocogi-scene-ncb",

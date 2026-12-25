@@ -1,10 +1,10 @@
 //! Build the profiler input in private Cargo roots and publish one verified native deployment.
 use super::{APPLICATIONS, Backend, Options};
 use crate::{
-    artwork::{CONVERSIONS, DOWNLOADS, LICENSES, STAGED_DIR},
+    artwork::STAGED_DIR,
     assets::{gltf_download_directory, require_gltf_downloads},
-    cargo_artifacts::{CargoDirectories, owned_artifact, receipts},
-    native::{FileCheck, Kind, ProducedArtifact, SHIM, select, verify_staged},
+    cargo_artifacts::CargoDirectories,
+    native::{EXAMPLES, FileCheck, Kind, Plugins, ProducedArtifact, SHIM, select, verify_staged},
     workspace::Workspace,
 };
 use anyhow::{Context, Result, ensure};
@@ -16,8 +16,6 @@ use std::{
     process::{Command, Stdio},
 };
 
-/// The application package declares more bins than the three qualification workloads.
-const EXAMPLES: &str = "neocogi-platform-examples";
 /// All producing native artifacts use this repository profile.
 pub(super) const PROFILE: &str = "min-size";
 
@@ -83,23 +81,6 @@ impl ProducedArtifact {
     }
 }
 
-/// The serialization dependency has no workspace member. Use the locked build's
-/// registry receipt and require its file in the run's private intermediate tree.
-fn serialization_artifact(bytes: &[u8], build: &Path) -> Result<ProducedArtifact> {
-    let mut plugins = receipts(bytes)?
-        .into_iter()
-        .filter(|receipt| receipt.target.name == "nc_serialization" && receipt.target.kind == [Kind::Provider.cargo_name()]);
-    let receipt = plugins.next().context("missing nc_serialization cdylib receipt")?;
-    ensure!(plugins.next().is_none(), "multiple nc_serialization cdylib receipts");
-    ensure!(
-        receipt.package_id.starts_with("registry+") && receipt.package_id.contains("#nc-serialization@") && receipt.features.is_empty(),
-        "unexpected serialization provider or features in {}",
-        receipt.package_id
-    );
-    let path = owned_artifact(&Kind::Provider.output(&receipt)?, build)?;
-    Ok(ProducedArtifact { receipt, path })
-}
-
 /// Preserve both streams through build failures and retain the raw output used for receipt admission.
 fn cargo_log(command: &mut Command, logs: &Path, phase: &str) -> Result<PathBuf> {
     let stdout = logs.join(format!("{phase}.stdout"));
@@ -129,13 +110,10 @@ fn compiler_version(command: &mut Command, logs: &Path) -> Result<String> {
 
 /// Build every input in one isolated Cargo phase and publish only the fully checked candidate.
 pub(super) fn prepare(workspace: &Workspace, options: &Options, output: &Path, logs: &Path) -> Result<Prepared> {
-    let authored = gltf_download_directory(workspace.root());
+    let authored = gltf_download_directory(workspace.root())?;
     require_gltf_downloads(&authored)?;
     let shim = workspace.member(SHIM, "crates/platform-dylib/Cargo.toml")?;
     let examples = workspace.member(EXAMPLES, "examples/native/Cargo.toml")?;
-    let ncb = workspace.member("neocogi-scene-ncb", "examples/scene-ncb/Cargo.toml")?;
-    let viewer = workspace.member("neocogi-viewer-dylib", "examples/viewer/dylib/Cargo.toml")?;
-    let gltf = workspace.member("neocogi-gltf-dylib", "examples/gltf/dylib/Cargo.toml")?;
     let artifacts = tempfile::Builder::new()
         .prefix(".cargo-")
         .tempdir_in(output)
@@ -169,7 +147,7 @@ pub(super) fn prepare(workspace: &Workspace, options: &Options, output: &Path, l
             .arg(format!("static,{backend_features},test-support"))
             .args(["--test", "shader_corpus"])
             .env_remove("NEOCOGI_CARGO_PROFILE_DIR")
-            .env("NEOCOGI_NATIVE_OUTPUT_DIR", artifacts.path().join("corpus-stage"))
+            .env_remove("NEOCOGI_NATIVE_OUTPUT_DIR")
             .env("NEOCOGI_SHADER_ARTIFACT_DIR", output.join("corpus"))
             .env("NEOCOGI_SHADER_VALIDATORS", "1"),
         logs,
@@ -197,8 +175,7 @@ pub(super) fn prepare(workspace: &Workspace, options: &Options, output: &Path, l
     let library = select(&fs::read(library_output)?, shim, &backend_features, Kind::Provider, &["nc_platform"], &target)?
         .remove("nc_platform")
         .expect("validated platform receipt");
-    // The application build stages its own artifact dependencies only. Keep
-    // Platform inside this private deployment and verify it again before publishing.
+    // The task owns all copies into the candidate, including fresh artifact dependencies.
     neocogi_platform_contracts::build::layout::stage_library(&library.path, draft.path())?;
     let mut build = cargo("build");
     build
@@ -213,11 +190,8 @@ pub(super) fn prepare(workspace: &Workspace, options: &Options, output: &Path, l
             application_features,
             "--message-format=json",
         ])
-        .env(
-            "NEOCOGI_CARGO_PROFILE_DIR",
-            library.path.parent().context("library is missing a Cargo profile directory")?,
-        )
-        .env("NEOCOGI_NATIVE_OUTPUT_DIR", draft.path());
+        .env_remove("NEOCOGI_CARGO_PROFILE_DIR")
+        .env_remove("NEOCOGI_NATIVE_OUTPUT_DIR");
     for name in APPLICATIONS {
         build.args(["--bin", name]);
     }
@@ -225,19 +199,16 @@ pub(super) fn prepare(workspace: &Workspace, options: &Options, output: &Path, l
     let records = fs::read(apps_output)?;
     let apps = select(&records, examples, application_features, Kind::Application, &APPLICATIONS, &target)?;
     let intermediate = directories.build.canonicalize()?;
-    let plugin = |member, name: &str| -> Result<BuiltArtifact> {
-        let artifact = select(&records, member, "", Kind::Provider, &[name], &intermediate)?
-            .remove(name)
-            .expect("validated example plugin receipt");
+    let plugins = Plugins::select(workspace, &records, &intermediate)?;
+    plugins.stage(draft.path())?;
+    let plugin = |artifact: ProducedArtifact| -> Result<BuiltArtifact> {
         let relative = Path::new("lib").join(artifact.path.file_name().context("example plugin filename")?);
         artifact.verify(draft.path(), &relative)
     };
-    let scene = plugin(gltf, "nc_gltf")?;
-    let viewer = plugin(viewer, "nc_viewer")?;
-    let ncb = plugin(ncb, "nc_scene_ncb")?;
-    let codec = serialization_artifact(&records, &intermediate)?;
-    let codec_relative = Path::new("lib").join(codec.path.file_name().context("serialization filename")?);
-    let serialization = codec.verify(draft.path(), &codec_relative)?;
+    let scene = plugin(plugins.scene)?;
+    let viewer = plugin(plugins.viewer)?;
+    let ncb = plugin(plugins.ncb)?;
+    let serialization = plugin(plugins.serialization)?;
     let library_relative = Path::new("lib").join(library.path.file_name().context("library filename")?);
     let provider = library.verify(draft.path(), &library_relative)?;
     if matches!(options.backend, Backend::Vulkan) {
@@ -253,14 +224,17 @@ pub(super) fn prepare(workspace: &Workspace, options: &Options, output: &Path, l
         fs::copy(&artifact.path, draft.path().join(&relative))?;
         applications.insert(name, artifact.verify(draft.path(), &relative)?);
     }
+    let slots = crate::assets::inventory(workspace.root())?;
+    let layout = neocogi_platform_contracts::build::layout::CargoLayout {
+        profile: None,
+        destination: Some(draft.path().to_owned()),
+    };
+    neocogi_platform_contracts::build::layout::stage_file_slots(&workspace.root().join("examples/native"), &layout, &slots)?;
     let mut assets = Vec::new();
-    for (name, directory) in DOWNLOADS
-        .into_iter()
-        .chain(CONVERSIONS.into_iter().filter(|name| authored.join(name).is_file()))
-        .map(|name| (name, authored.as_path()))
-        .chain(LICENSES.into_iter().map(|name| (name, authored.parent().expect("glTF source location"))))
-    {
-        assets.push(verify_staged(&directory.join(name), draft.path(), &Path::new(STAGED_DIR).join(name))?);
+    for slot in slots {
+        if let Some(source) = slot.source {
+            assets.push(verify_staged(&source, draft.path(), &slot.destination)?);
+        }
     }
     // Warmup may produce a replacement for a missing or invalid cache. Record any authored cache
     // now and the actual warmed cache independently before measurement.
@@ -293,28 +267,6 @@ mod tests {
     use crate::workspace::Member;
     use super::*;
     use serde_json::{Value, json};
-
-    /// A similarly named library or a second receipt cannot substitute for the plugin Cargo built.
-    #[test]
-    fn requires_one_locked_serialization_artifact() {
-        let directory = tempfile::tempdir().unwrap();
-        let build = directory.path().canonicalize().unwrap();
-        let path = build.join(format!("{}nc_serialization{}", std::env::consts::DLL_PREFIX, std::env::consts::DLL_SUFFIX));
-        fs::write(&path, b"codec").unwrap();
-        let mut record = json!({
-            "reason": "compiler-artifact",
-            "package_id": "registry+https://example.org/index#nc-serialization@1.0.0",
-            "manifest_path": build.join("Cargo.toml"),
-            "target": {"name": "nc_serialization", "kind": ["cdylib"]},
-            "filenames": [path],
-        });
-        let select = |data: &str| serialization_artifact(data.as_bytes(), &build);
-        assert_eq!(select(&record.to_string()).unwrap().path, path);
-        assert!(select("").is_err());
-        assert!(select(&format!("{record}\n{record}")).is_err());
-        record["package_id"] = json!("registry+https://example.org/index#other@1.0.0");
-        assert!(select(&record.to_string()).is_err());
-    }
 
     /// The fixture includes actual files so receipt paths pass the same physical checks as production.
     fn binary_receipt(member: &Member, target: &Path, name: &str) -> Value {

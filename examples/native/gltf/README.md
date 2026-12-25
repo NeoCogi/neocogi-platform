@@ -10,8 +10,9 @@ Khronos PBR Neutral tone mapping.
 
 ```sh
 cargo xtask fetch-gltf-examples
-cargo run --locked -p neocogi-platform-examples --bin gltf_damaged_helmet
-cargo run --locked -p neocogi-platform-examples --bin gltf_brainstem
+cargo xtask build --backend glow
+target/debug/gltf_damaged_helmet
+target/debug/gltf_brainstem
 ```
 
 | Input | Action |
@@ -36,15 +37,17 @@ output is a sibling with the extension `.ncb`. The tool refuses to overwrite an
 existing file. No graphics device or display is needed.
 
 ~~~sh
-cargo run --locked -p neocogi-platform-examples --bin gltf_to_ncb -- examples/native/gltf/assets/BrainStem.glb
-cargo run --locked -p neocogi-platform-examples --bin gltf_to_ncb -- examples/native/gltf/assets/DamagedHelmet.glb
-cargo run --locked -p neocogi-platform-examples --bin gltf_brainstem -- --ncb
-cargo run --locked -p neocogi-platform-examples --bin gltf_damaged_helmet -- --ncb
+cargo xtask build --backend glow
+target/debug/gltf_to_ncb examples/native/gltf/assets/BrainStem.glb
+target/debug/gltf_to_ncb examples/native/gltf/assets/DamagedHelmet.glb
+cargo xtask build --backend glow
+target/debug/gltf_brainstem --ncb
+target/debug/gltf_damaged_helmet --ncb
 ~~~
 
-The next build stages available artwork and all notices if the three original
+The next `cargo xtask build` stages available artwork and all notices if the three original
 downloads are complete or any conversion exists. Otherwise it withdraws the
-whole inventory from the Cargo profile. Removing a conversion and rebuilding
+whole inventory from the Cargo profile. Removing a conversion and rerunning the task
 also removes its staged copy, even when the originals remain. Local caches
 and unrelated files stay in place. An edited staged file stops the build.
 Move it aside before retrying. Use a clean output for older staging receipts
@@ -108,7 +111,8 @@ For example, with the min-size Vulkan library staged and assets installed,
 run the following command from the repository root.
 
 ```sh
-cargo run --locked --profile min-size -p neocogi-platform-examples --bin gltf_brainstem --no-default-features --features dynamic -- --backend vulkan --no-frame-cap --frames 1000 --time 1
+cargo xtask build --dynamic --profile min-size --backend vulkan
+target/min-size/gltf_brainstem --backend vulkan --no-frame-cap --frames 1000 --time 1
 ```
 
 Before normalization the fragment shader divides the eye ray and geometric
@@ -127,12 +131,14 @@ before, between or after complete options. For example,
 `--frames 3 --backend glow` runs three frames and
 `--frames --backend glow 3` fails before loading plugins.
 
-GL is the default. To select Vulkan or WGPU, add
-`--no-default-features --features static,vulkan` or `static,wgpu` **before** the `--` separator:
+Choose `glow`, `vulkan` or `wgpu` with the build task's `--backend` option.
+The executable accepts the same option to verify its backend.
 
 ```sh
-cargo run --locked -p neocogi-platform-examples --bin gltf_brainstem --no-default-features --features static,vulkan -- --frames 3 --time 1
-SDL_VIDEODRIVER=offscreen cargo run --locked -p neocogi-platform-examples --bin gltf_damaged_helmet -- --frames 3
+cargo xtask build --backend vulkan
+target/debug/gltf_brainstem --frames 3 --time 1
+cargo xtask build --backend glow
+SDL_VIDEODRIVER=offscreen target/debug/gltf_damaged_helmet --frames 3
 ```
 
 Vulkan and WGPU need a window-system display; Linux CI uses Xvfb and Mesa drivers. The

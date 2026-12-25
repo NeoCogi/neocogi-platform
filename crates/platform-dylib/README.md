@@ -150,24 +150,22 @@ verifies that choice.
 
 ## Run the repository examples dynamically
 
-From a checkout, install the selected library into `target/<profile>/lib/`
-with `cargo xtask stage-platform`. Run it again to switch backends or restore
-a missing library. The application build stages the assets and private plugins.
+From a checkout, deploy the examples and their libraries together. Repeat
+the task to change backends, switch profiles or restore missing files.
 
 ```sh
 cargo xtask fetch-gltf-examples
-cargo xtask stage-platform --profile min-size --backend vulkan
-cargo run --locked --profile min-size -p neocogi-platform-examples --bin triangle --no-default-features --features dynamic -- --backend vulkan 3
-cargo run --locked --profile min-size -p neocogi-platform-examples --bin gltf_damaged_helmet --no-default-features --features dynamic -- --backend vulkan
-cargo run --locked --profile min-size -p neocogi-platform-examples --bin gltf_brainstem --no-default-features --features dynamic -- --backend vulkan
+cargo xtask build --dynamic --profile min-size --backend vulkan
+target/min-size/triangle --backend vulkan 3
+target/min-size/gltf_damaged_helmet --backend vulkan
+target/min-size/gltf_brainstem --backend vulkan
 ```
 
 Deploy each executable with its `lib/` and `assets/` directories. The example
 loader resolves them relative to the executable and verifies the descriptor.
 Change `vulkan` to `glow` or `wgpu` on the library build and runtime verification;
 the dynamic application uses only `dynamic`, without backend Cargo features.
-For Python-like Triangle, add `shader-python` to both the library build and the
-application's source selection. glTF viewers use S-expressions in either mode.
+For Python-like Triangle, pass `--shader-python` to the build task. glTF viewers use S-expressions in either mode.
 
 Left-drag rotates, right/middle-drag pans and the wheel zooms. R resets, B toggles
 the skybox, Space pauses animation and Escape closes. Add `--frames 3 --time 1`

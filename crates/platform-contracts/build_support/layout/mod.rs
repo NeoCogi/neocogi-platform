@@ -2,13 +2,13 @@
 //!
 //! Resource mappings exclusively own their destination subtree. Ownership receipts
 //! contain an opaque hash of the consuming manifest directory, never checkout paths.
-//! Filesystem locking serializes competing compiler processes, not application state.
+//! Filesystem locking serializes competing deployment tasks, not application state.
 #![deny(missing_docs)]
 
 mod mirror;
 mod resources;
 pub use mirror::{mirror_library, observe_library};
-pub use resources::{FileSlot, Resource, StagedResources, stage_file_slots, stage_resources};
+pub use resources::{FileSlot, Resource, stage_file_slots, stage_resources};
 
 use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
@@ -113,8 +113,8 @@ fn copy_candidate(source: &Path, destination: &Path) -> io::Result<tempfile::Nam
     fs::create_dir_all(directory)?;
     let temporary = tempfile::NamedTempFile::new_in(directory)?;
     fs::copy(source, temporary.path())?;
-    // Cargo checks watched files against the start of the build script.
-    // A new copy time would immediately invalidate both artwork and plugins.
+    // Preserve the authored timestamp on deployment. A copy time would
+    // change the file identity recorded for otherwise identical content.
     temporary.as_file().set_modified(fs::metadata(source)?.modified()?)?;
     Ok(temporary)
 }

@@ -39,10 +39,19 @@ requests retain the shared completion only for asynchronous delivery.
 Native dynamic examples link the COM host as an `rlib` and load plugins
 from the executable's `lib/` directory. Ship `nc_serialization` for NCB and
 JSON alongside `nc_platform` for rendering, shader compilation and audio.
-Use `cargo xtask stage-platform --backend glow` (or `vulkan` or `wgpu`)
-to install the selected Platform from Cargo's exact output. Repeat to switch
-backends, including when reusing a cached build. The application build
-observes source removal and retires only unchanged, owned development copies.
+Run `cargo xtask build --dynamic --backend glow` (or `vulkan` or `wgpu`)
+to prepare a complete deployment. Use the same command without `--dynamic`
+to link Platform. The conventional xtask now owns the former tools commands.
+It selects Cargo artifacts and reapplies the complete file inventory on each
+invocation, even on a cache hit. This replaces automatic artwork staging,
+the example plugin macro and build-script retirement of the Platform mirror.
+Raw compilation and partial Cargo cleanup leave staged plugins and artwork alone.
+
+SDK consumers should call `stage_resources` and `stage_file_slots` from their
+deployment task. Both return `io::Result<()>`. The former watch lists could
+leave older files in a shared output after switching configurations. Keep
+NCIDL generation in `build.rs`.
+
 Cargo now builds the serializer for the viewer's target and profile, including
 the full `min-size` optimizations. Cross-builds no longer need a COM checkout.
 
@@ -50,8 +59,8 @@ Both model hosts load `nc_viewer` with either `nc_gltf` or `nc_scene_ncb`.
 `gltf_to_ncb` converts assets into typed NCB documents with the original JPEG
 or PNG bytes and animation keys. Select the converted model with `--ncb`.
 A viewer session borrows the scene during preparation and retains a pose after
-GPU upload. All new crates are private examples. Cargo stages the scene and
-viewer libraries automatically. Cross-checking native examples requires a target linker.
+GPU upload. All new crates are private examples. The task stages the scene and
+viewer libraries from the target build. Cross-checking native examples requires a target linker.
 
 SDL playback and capture now close the device before releasing the last
 audio subsystem guard. This also applies when an untaken request is cancelled

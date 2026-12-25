@@ -26,7 +26,6 @@ provider = { package = "neocogi-platform", path = "../../crates/platform", defau
 neocogi-example-plugins = { path = "plugins", default-features = false, optional = true }
 neocogi-scene-contracts.workspace = true
 neocogi-viewer-contracts.workspace = true
-neocogi-example-stage = { path = "plugins/stage" }
 # Target artifacts are never Rust link dependencies. The converter and both
 # Platform modes can acquire NCB independently of presentation.
 nc-serialization.workspace = true
@@ -40,7 +39,7 @@ sdl2.workspace = true
 
 [dev-dependencies]
 # The native pixel harness exercises the same presentation code and synthetic PNGs.
-neocogi-platform-contracts.workspace = true
+neocogi-platform-contracts = { workspace = true, features = ["build-support"] }
 rs-math3d.workspace = true
 sha2 = "0.10"
 image = { version = "0.25.10", default-features = false, features = ["png", "hdr"] }
@@ -78,6 +77,3 @@ path = "src/bin/gltf_to_ncb.rs"
 name = "gltf_brainstem"
 path = "src/bin/gltf_brainstem.rs"
 test = false
-
-[build-dependencies]
-neocogi-platform-contracts = { workspace = true, features = ["build-support"] }

@@ -3,6 +3,8 @@
 #![allow(dead_code)]
 #[path = "support/assembly.rs"]
 mod assembly;
+#[path = "support/binary.rs"]
+mod binary;
 #[path = "../../viewer/implementation/src/camera.rs"]
 mod camera;
 #[path = "../../viewer/implementation/src/environment.rs"]

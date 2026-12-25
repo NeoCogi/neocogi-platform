@@ -1182,7 +1182,7 @@ fn headless_conversion_is_self_contained_and_rejects_corruption() {
     let input = tempfile::tempdir().unwrap();
     let source = write_triangle(input.path(), Some([1., 0., 0.]), Some([42, 77, 101, 33]), |_, _, _| {});
     let convert = || {
-        Command::new(env!("CARGO_BIN_EXE_gltf_to_ncb"))
+        Command::new(crate::binary::path(env!("CARGO_BIN_EXE_gltf_to_ncb")))
             .arg(&source)
             .env("SDL_VIDEODRIVER", "invalid")
             .output()
@@ -1310,7 +1310,7 @@ fn small_models_keep_the_same_pixel_coverage_after_reset_and_zoom() {
                 doc["accessors"][0]["max"] = serde_json::json!([scale, scale, 0.]);
             });
             let converted = file.with_extension("ncb");
-            let result = std::process::Command::new(env!("CARGO_BIN_EXE_gltf_to_ncb"))
+            let result = std::process::Command::new(crate::binary::path(env!("CARGO_BIN_EXE_gltf_to_ncb")))
                 .arg(&file)
                 .arg(&converted)
                 .output()

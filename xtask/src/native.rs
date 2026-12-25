@@ -5,7 +5,7 @@ use crate::{
     workspace::{Member, Workspace},
 };
 use anyhow::{Context, Result, ensure};
-use neocogi_platform_contracts::build::layout::{mirror_library, stage_library};
+use neocogi_platform_contracts::build::layout::{CargoLayout, FileSlot, mirror_library, stage_file_slots, stage_library};
 use serde::Serialize;
 use std::{
     collections::{BTreeMap, BTreeSet},
@@ -54,8 +54,6 @@ pub(crate) struct ProducedArtifact {
 /// Distinguish native final outputs from similarly named targets and intermediates.
 #[derive(Clone, Copy)]
 pub(crate) enum Kind {
-    /// A normal Platform build for the selected target, which can differ from this host.
-    Platform,
     /// A provider exposing its discovery entry point as a cdylib.
     Provider,
     /// A named workload's normal executable target.
@@ -66,7 +64,7 @@ impl Kind {
     /// Select the exact target kind declared by the native workspace.
     pub(crate) fn cargo_name(self) -> &'static str {
         match self {
-            Self::Provider | Self::Platform => "cdylib",
+            Self::Provider => "cdylib",
             Self::Application => "bin",
         }
     }
@@ -74,17 +72,15 @@ impl Kind {
     /// Require a single normal final file, with path layout independent of Cargo profile placement.
     pub(crate) fn output(self, receipt: &ArtifactReceipt) -> Result<PathBuf> {
         let name = &receipt.target.name;
-        let native_name = match self {
-            Self::Platform => None,
-            Self::Provider => Some(format!("{}{name}{}", std::env::consts::DLL_PREFIX, std::env::consts::DLL_SUFFIX)),
-            Self::Application => Some(format!("{name}{}", std::env::consts::EXE_SUFFIX)),
+        // Receipts describe the target even when the task is compiled for another OS.
+        let names = match self {
+            Self::Application => vec![name.clone(), format!("{name}.exe")],
+            Self::Provider => vec![format!("lib{name}.so"), format!("lib{name}.dylib"), format!("{name}.dll")],
         };
         let mut files = receipt.filenames.iter().filter(|file| {
-            let basename = file.file_name().and_then(|name| name.to_str());
-            match native_name.as_deref() {
-                Some(expected) => basename == Some(expected),
-                None => matches!(basename, Some("nc_platform.dll" | "libnc_platform.dylib" | "libnc_platform.so")),
-            }
+            file.file_name()
+                .and_then(|value| value.to_str())
+                .is_some_and(|v| names.iter().any(|expected| expected == v))
         });
         let file = files.next().with_context(|| format!("Cargo did not report the final file for {name}"))?;
         ensure!(files.next().is_none(), "Cargo reported multiple final files for {name}");
@@ -173,80 +169,223 @@ pub(crate) fn verify_staged(source: &Path, draft: &Path, relative: &Path) -> Res
 /// Inputs for a single explicit selection, independent of application features.
 #[derive(clap::Args)]
 pub(crate) struct StagePlatform {
-    /// Renderer built into the shared library.
+    /// Renderer selected for Platform.
     #[arg(long, value_enum)]
     backend: Backend,
     /// Match the application profile, including custom profiles such as min-size.
     #[arg(long, default_value = "dev")]
     profile: String,
-    /// Forward the application's explicit target triple to the provider build.
+    /// Build for an explicit target triple.
     #[arg(long)]
     target: Option<String>,
     /// Enable the Python-like frontend in addition to S-expressions.
     #[arg(long)]
     shader_python: bool,
-    /// Require locally cached Cargo dependencies for the provider.
+    /// Use only locally cached Cargo dependencies.
     #[arg(long)]
     offline: bool,
 }
 
-impl StagePlatform {
-    /// Keep competing selectors out from Cargo selection through byte verification.
-    /// Layout locks are acquired only during publication. Independent raw builds
-    /// and cleans must not replace the source until this operation completes.
+/// The native applications own the shared glTF artwork inventory.
+pub(crate) const EXAMPLES: &str = "neocogi-platform-examples";
+
+/// Build a complete runnable set of native examples. Static Platform remains the default.
+#[derive(clap::Args)]
+pub(crate) struct BuildExamples {
+    /// Common target, profile and renderer selection for both builds.
+    #[command(flatten)]
+    options: StagePlatform,
+    /// Load the selected Platform at runtime from the executable's lib directory.
+    #[arg(long)]
+    dynamic: bool,
+}
+
+impl BuildExamples {
+    /// Run deployment on every invocation, including a completely fresh Cargo graph.
+    /// Keep the same selection lock as stage-platform across both builds and deployment.
     pub(crate) fn run(self, workspace: &Workspace) -> Result<()> {
-        let member = workspace.member(SHIM, "crates/platform-dylib/Cargo.toml")?;
-        let target = workspace.developer_directories()?.target;
-        fs::create_dir_all(&target)?;
-        let target = target.canonicalize()?;
-        let lock_path = target.join(".neocogi-platform-selection.lock");
-        ensure!(!lock_path.is_symlink(), "unexpected symlink at {}", lock_path.display());
-        let lock = fs::OpenOptions::new().create(true).truncate(false).read(true).write(true).open(lock_path)?;
-        lock.lock().context("lock Platform selection")?;
-        let features = self.backend.features(self.shader_python);
+        let options = &self.options;
+        let dirs = workspace.developer_directories()?;
+        let (_lock, target) = selection_lock(&dirs.target)?;
+        let examples = workspace.member(EXAMPLES, "examples/native/Cargo.toml")?;
+        let features = if self.dynamic {
+            if options.shader_python { "dynamic,shader-python" } else { "dynamic" }.to_owned()
+        } else {
+            format!("static,{}", options.backend.features(options.shader_python))
+        };
+        let mut command = options.command(workspace, EXAMPLES, &features);
+        let records = crate::process::capture(command.arg("--bins"))?;
+        let mut names = vec!["triangle", "gltf_to_ncb", "gltf_damaged_helmet", "gltf_brainstem"];
+        if self.dynamic {
+            names.push("deployment_probe");
+        }
+        let apps = select(&records, examples, &features, Kind::Application, &names, &target)?;
+        let profile = apps["triangle"].path.parent().context("missing application profile")?;
+        ensure!(apps.values().all(|app| app.path.parent() == Some(profile)), "different application profiles");
+        let plugins = Plugins::select(workspace, &records, &dirs.build.canonicalize()?)?;
+        let platform = if self.dynamic {
+            let library = options.build_platform(workspace, &target)?;
+            ensure!(library.path.parent() == Some(profile), "different application and Platform profiles");
+            Some(library)
+        } else {
+            None
+        };
+        let root = destination(
+            profile,
+            std::env::var_os("NEOCOGI_CARGO_PROFILE_DIR").map(PathBuf::from),
+            std::env::var_os("NEOCOGI_NATIVE_OUTPUT_DIR").map(PathBuf::from),
+        )?;
+        let mut slots = crate::assets::inventory(workspace.root())?;
+        // Detached exports include the exact executables that produced these receipts.
+        // Cargo owns profile binaries. Never reserve or replace those as resources.
+        if root != profile {
+            for app in apps.values() {
+                slots.push(FileSlot {
+                    source: Some(app.path.clone()),
+                    destination: app.path.file_name().context("missing application filename")?.into(),
+                });
+            }
+        }
+        stage_file_slots(
+            &workspace.root().join("examples/native"),
+            &CargoLayout {
+                profile: Some(profile.to_owned()),
+                destination: Some(root.clone()),
+            },
+            &slots,
+        )?;
+        plugins.stage(&root)?;
+        if let Some(library) = platform {
+            install(&library.path, &root)?;
+        }
+        println!("Staged {features} examples in {}", root.display());
+        Ok(())
+    }
+}
+
+/// Private providers always come from the current application's artifact dependencies.
+pub(crate) struct Plugins {
+    /// Registry codec used for NCB conversion and playback.
+    pub(crate) serialization: ProducedArtifact,
+    /// glTF scene importer.
+    pub(crate) scene: ProducedArtifact,
+    /// Native viewer implementation.
+    pub(crate) viewer: ProducedArtifact,
+    /// Converted scene importer.
+    pub(crate) ncb: ProducedArtifact,
+}
+
+impl Plugins {
+    /// Require the correct workspace sources and the unique locked codec before copying.
+    pub(crate) fn select(workspace: &Workspace, records: &[u8], build: &Path) -> Result<Self> {
+        let plugin = |package: &str, manifest: &str, name: &str| -> Result<ProducedArtifact> {
+            Ok(select(records, workspace.member(package, manifest)?, "", Kind::Provider, &[name], build)?
+                .remove(name)
+                .expect("validated plugin receipt"))
+        };
+        Ok(Self {
+            serialization: serialization_artifact(records, build)?,
+            scene: plugin("neocogi-gltf-dylib", "examples/gltf/dylib/Cargo.toml", "nc_gltf")?,
+            viewer: plugin("neocogi-viewer-dylib", "examples/viewer/dylib/Cargo.toml", "nc_viewer")?,
+            ncb: plugin("neocogi-scene-ncb", "examples/scene-ncb/Cargo.toml", "nc_scene_ncb")?,
+        })
+    }
+
+    /// Copy only the selected artifacts, including those reported fresh by Cargo.
+    pub(crate) fn stage(&self, root: &Path) -> Result<()> {
+        for provider in [&self.serialization, &self.scene, &self.viewer, &self.ncb] {
+            stage_library(&provider.path, root)?;
+        }
+        Ok(())
+    }
+}
+
+/// Serialize selection across application and standalone Platform tasks. The
+/// layout lock remains local to each actual staging operation.
+fn selection_lock(target: &Path) -> Result<(fs::File, PathBuf)> {
+    fs::create_dir_all(target)?;
+    let target = target.canonicalize()?;
+    let lock_path = target.join(".neocogi-platform-selection.lock");
+    ensure!(!lock_path.is_symlink(), "unexpected symlink at {}", lock_path.display());
+    let lock = fs::OpenOptions::new().create(true).truncate(false).read(true).write(true).open(lock_path)?;
+    lock.lock().context("lock Platform selection")?;
+    Ok((lock, target))
+}
+
+impl StagePlatform {
+    /// Build and verify exactly one selected Platform even if no application is requested.
+    pub(crate) fn run(self, workspace: &Workspace) -> Result<()> {
+        let (_lock, target) = selection_lock(&workspace.developer_directories()?.target)?;
+        let library = self.build_platform(workspace, &target)?;
+        let root = destination(
+            library.path.parent().context("missing Platform profile")?,
+            std::env::var_os("NEOCOGI_CARGO_PROFILE_DIR").map(PathBuf::from),
+            std::env::var_os("NEOCOGI_NATIVE_OUTPUT_DIR").map(PathBuf::from),
+        )?;
+        let path = install(&library.path, &root)?;
+        println!(
+            "Staged {} from {} to {}",
+            self.backend.features(self.shader_python),
+            library.path.display(),
+            path.display()
+        );
+        Ok(())
+    }
+
+    /// Select identical target and profile settings for the application and shim.
+    fn command(&self, workspace: &Workspace, package: &str, features: &str) -> std::process::Command {
         let mut build = workspace.cargo_workspace("build");
         build.args([
             "--locked",
             "-p",
-            SHIM,
-            "--lib",
+            package,
             "--no-default-features",
             "--features",
-            &features,
+            features,
             "--profile",
             &self.profile,
             "--message-format=json-render-diagnostics",
         ]);
-        if let Some(triple) = self.target {
+        if let Some(triple) = &self.target {
             build.arg("--target").arg(triple);
         }
         if self.offline {
             build.arg("--offline");
         }
-        let output = crate::process::capture(&mut build)?;
-        let library = select(&output, member, &features, Kind::Platform, &["nc_platform"], &target)?
-            .remove("nc_platform")
-            .expect("validated Platform receipt");
-        let path = publish(
-            &library.path,
-            std::env::var_os("NEOCOGI_CARGO_PROFILE_DIR").map(PathBuf::from),
-            std::env::var_os("NEOCOGI_NATIVE_OUTPUT_DIR").map(PathBuf::from),
-        )?;
-        println!("Staged {features} from {} to {}", library.path.display(), path.display());
-        Ok(())
+        build
     }
+
+    /// Choose the shim from this invocation's Cargo output before touching the deployment.
+    fn build_platform(&self, workspace: &Workspace, target: &Path) -> Result<ProducedArtifact> {
+        let member = workspace.member(SHIM, "crates/platform-dylib/Cargo.toml")?;
+        let features = self.backend.features(self.shader_python);
+        let output = crate::process::capture(self.command(workspace, SHIM, &features).arg("--lib"))?;
+        Ok(select(&output, member, &features, Kind::Provider, &["nc_platform"], target)?
+            .remove("nc_platform")
+            .expect("validated Platform receipt"))
+    }
+}
+
+/// The serialization dependency has no workspace member. Use the locked build's
+/// registry receipt and require its file in Cargo's intermediate tree.
+fn serialization_artifact(bytes: &[u8], build: &Path) -> Result<ProducedArtifact> {
+    let mut plugins = receipts(bytes)?
+        .into_iter()
+        .filter(|receipt| receipt.target.name == "nc_serialization" && receipt.target.kind == [Kind::Provider.cargo_name()]);
+    let receipt = plugins.next().context("missing nc_serialization cdylib receipt")?;
+    ensure!(plugins.next().is_none(), "multiple nc_serialization cdylib receipts");
+    ensure!(
+        receipt.package_id.starts_with("registry+") && receipt.package_id.contains("#nc-serialization@") && receipt.features.is_empty(),
+        "unexpected serialization provider or features in {}",
+        receipt.package_id
+    );
+    let path = owned_artifact(&Kind::Provider.output(&receipt)?, build)?;
+    Ok(ProducedArtifact { receipt, path })
 }
 
 /// A profile override is an assertion about the producing Cargo command.
 /// Only a physically separate output may receive a detached, persistent copy.
-fn publish(source: &Path, claimed: Option<PathBuf>, destination: Option<PathBuf>) -> Result<PathBuf> {
-    let profile = source.parent().context("missing Platform profile directory")?;
-    let filename = source.file_name().and_then(|name| name.to_str()).context("missing Platform filename")?;
-    ensure!(
-        fs::symlink_metadata(source)?.is_file() && source.metadata()?.len() > 0,
-        "invalid Platform file {}",
-        source.display()
-    );
+fn destination(profile: &Path, claimed: Option<PathBuf>, destination: Option<PathBuf>) -> Result<PathBuf> {
     if let Some(expected) = claimed {
         ensure!(
             expected.is_absolute() && expected.canonicalize().is_ok_and(|root| root == profile),
@@ -262,13 +401,25 @@ fn publish(source: &Path, claimed: Option<PathBuf>, destination: Option<PathBuf>
         }
         None => profile.to_path_buf(),
     };
+    Ok(root)
+}
+
+/// Only a Cargo profile mirror grants authority to retire a matching Platform copy.
+fn install(source: &Path, root: &Path) -> Result<PathBuf> {
+    let profile = source.parent().context("missing Platform profile directory")?;
+    let filename = source.file_name().and_then(|name| name.to_str()).context("missing Platform filename")?;
+    ensure!(
+        fs::symlink_metadata(source)?.is_file() && source.metadata()?.len() > 0,
+        "invalid Platform file {}",
+        source.display()
+    );
     if root == profile {
         mirror_library(profile, filename)?;
     } else {
-        stage_library(source, &root)?;
+        stage_library(source, root)?;
     }
     let relative = Path::new("lib").join(filename);
-    verify_staged(source, &root, &relative)?;
+    verify_staged(source, root, &relative)?;
     Ok(root.join(relative))
 }
 
@@ -276,6 +427,28 @@ fn publish(source: &Path, claimed: Option<PathBuf>, destination: Option<PathBuf>
 mod tests {
     use super::*;
     use serde_json::json;
+
+    /// A similarly named library or a second receipt cannot substitute for the plugin Cargo built.
+    #[test]
+    fn requires_one_locked_serialization_artifact() {
+        let directory = tempfile::tempdir().unwrap();
+        let build = directory.path().canonicalize().unwrap();
+        let path = build.join(format!("{}nc_serialization{}", std::env::consts::DLL_PREFIX, std::env::consts::DLL_SUFFIX));
+        fs::write(&path, b"codec").unwrap();
+        let mut record = json!({
+            "reason": "compiler-artifact",
+            "package_id": "registry+https://example.org/index#nc-serialization@1.0.0",
+            "manifest_path": build.join("Cargo.toml"),
+            "target": {"name": "nc_serialization", "kind": ["cdylib"]},
+            "filenames": [path],
+        });
+        let select = |data: &str| serialization_artifact(data.as_bytes(), &build);
+        assert_eq!(select(&record.to_string()).unwrap().path, path);
+        assert!(select("").is_err());
+        assert!(select(&format!("{record}\n{record}")).is_err());
+        record["package_id"] = json!("registry+https://example.org/index#other@1.0.0");
+        assert!(select(&record.to_string()).is_err());
+    }
 
     /// A cached target receipt can include import libraries and sidecars. Only one
     /// normal file with the selected package and complete feature set is admitted.
@@ -294,7 +467,7 @@ mod tests {
             "reason": "compiler-artifact", "fresh": true, "package_id": member.id, "manifest_path": manifest,
             "target": {"name":"nc_platform", "kind":["cdylib"]}, "features":["glow", "shader-python"],
         });
-        let check = |record: &str| select(record.as_bytes(), &member, "glow,shader-python", Kind::Platform, &["nc_platform"], &target);
+        let check = |record: &str| select(record.as_bytes(), &member, "glow,shader-python", Kind::Provider, &["nc_platform"], &target);
         for name in ["nc_platform.dll", "libnc_platform.so", "libnc_platform.dylib"] {
             let file = target.join(name);
             fs::write(&file, b"selected").unwrap();
@@ -320,6 +493,7 @@ mod tests {
         let export = profile.join("separate");
         fs::create_dir(&export).unwrap();
         fs::write(&source, b"shim").unwrap();
+        let publish = |source: &Path, claimed, output| install(source, &destination(&profile, claimed, output)?);
         assert!(publish(&source, Some(export.clone()), None).is_err());
         assert!(publish(&source, None, Some("relative".into())).is_err());
         assert!(!profile.join("lib").exists());

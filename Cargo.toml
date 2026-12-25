@@ -17,7 +17,6 @@ members = [
     "examples/gltf/dylib",
     "examples/native",
     "examples/native/plugins",
-    "examples/native/plugins/stage",
     "xtask",
 ]
 default-members = ["crates/platform"]

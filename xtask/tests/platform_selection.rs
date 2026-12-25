@@ -54,6 +54,17 @@ fn switches(split: bool) {
         run(&mut for_target(tools));
         assert!(fs::read(&source).unwrap() == fs::read(&staged).unwrap(), "wrong deployment for {backend}");
     };
+    // Always ask the task to deploy the complete inventory, independent of the
+    // raw application build's fingerprint and of the Platform-only selector.
+    let deploy = |backend: &str| {
+        let mut task = command(env!("CARGO_BIN_EXE_xtask"));
+        task.args(["build", "--dynamic", "--offline", "--backend", backend]);
+        run(&mut for_target(task));
+        assert!(fs::read(&source).unwrap() == fs::read(&staged).unwrap(), "wrong deployment for {backend}");
+        for provider in ["nc_serialization", "nc_viewer", "nc_gltf", "nc_scene_ncb"] {
+            assert!(profile.join(format!("lib/lib{provider}.so")).is_file());
+        }
+    };
     let app = || {
         let mut cargo = command(env!("CARGO"));
         cargo.args([
@@ -84,15 +95,25 @@ fn switches(split: bool) {
         run(&mut for_target(cargo));
         assert!(!source.exists());
     };
-    // If an app only saw absence it must still observe the clean that followed
-    // its first installation, even with no intervening application build.
+    let codec = profile.join("lib/libnc_serialization.so");
+    // The first build can generate inputs that invalidate the next build.
+    // Establish a fresh baseline before testing either deployment transition.
     app();
     app();
-    assert!(app(), "observing absence must settle");
-    stage("glow");
+    assert!(app(), "a raw build with no deployment must settle");
+    assert!(!staged.exists() && !codec.exists());
+    deploy("glow");
+    app();
+    assert!(app(), "the raw build must settle with all plugins deployed");
+    let codec_bytes = fs::read(&codec).unwrap();
+    fs::remove_file(&codec).unwrap();
+    assert!(app(), "a missing plugin is independent of compilation");
+    assert!(!codec.exists());
+    deploy("glow");
+    assert!(fs::read(&codec).unwrap() == codec_bytes);
     clean();
     app();
-    assert!(!staged.exists());
+    assert!(staged.exists(), "compilation cannot retire a deployment");
     stage("glow");
     stage("vulkan");
     for (index, backend) in ["glow", "glow", "vulkan", "vulkan", "glow"].into_iter().enumerate() {
@@ -128,13 +149,14 @@ fn switches(split: bool) {
     stage("glow");
     clean();
     app();
-    assert!(!staged.exists());
+    assert!(staged.exists(), "a partial Cargo clean does not withdraw a deployment");
+    deploy("glow");
 }
 
 /// Requires the native Linux CI dependencies for both renderer implementations.
 #[test]
 #[ignore = "builds Glow, Vulkan and the dynamic application in two isolated Cargo layouts"]
-fn cached_backend_selection_and_missing_source_retirement() {
+fn cached_deployment_and_independent_backend_selection() {
     switches(false);
     switches(true);
 }

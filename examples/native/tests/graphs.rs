@@ -45,7 +45,6 @@ fn cargo_declares_native_providers_as_shared_libraries() {
         "neocogi-viewer-dylib",
         "neocogi-platform-examples",
         "neocogi-example-plugins",
-        "neocogi-example-stage",
         "neocogi-scene-ncb",
         "neocogi-scene-runtime",
         "neocogi-scene-contracts",

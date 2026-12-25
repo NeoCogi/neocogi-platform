@@ -3,6 +3,8 @@
 #![allow(dead_code)]
 #[path = "support/assembly.rs"]
 mod assembly;
+#[path = "support/binary.rs"]
+mod binary;
 use neocogi_platform_examples::{Source, Application, Files};
 #[path = "../src/launch.rs"]
 mod launch;
@@ -50,9 +52,7 @@ fn staged_loader_rejects_malformed_paths() {
     let mut host = assembly::staged();
     let loader = host.files(Files::Load(Source::Gltf)).unwrap();
     let info = host.runtime().plugin_info(guid_from_qualified_name("neocogi.examples.gltf")).unwrap().unwrap();
-    let path = Path::new(env!("NEOCOGI_PLUGIN_STAGE_DIR"))
-        .join("lib")
-        .join(neocogi_platform_examples::gltf_filename());
+    let path = assembly::plugins::root().join("lib").join(neocogi_platform_examples::gltf_filename());
     assert_eq!(info.origin, PluginOrigin::Dynamic { path });
     for (offset, bytes) in [(1, &b"path"[..]), (0, b""), (0, b"a\0b"), (0, b"\xff")] {
         assert_eq!(
@@ -318,7 +318,7 @@ fn ncb_preserves_original_models_and_sampled_animation() {
     for model in ["BrainStem", "DamagedHelmet"] {
         let file = Path::new(env!("CARGO_MANIFEST_DIR")).join(format!("gltf/assets/{model}.glb"));
         let output = temp.path().join(format!("{model}.ncb"));
-        let status = std::process::Command::new(env!("CARGO_BIN_EXE_gltf_to_ncb"))
+        let status = std::process::Command::new(crate::binary::path(env!("CARGO_BIN_EXE_gltf_to_ncb")))
             .arg(&file)
             .arg(&output)
             .output()
@@ -498,9 +498,9 @@ fn file_errors_keep_the_operation_and_cause_before_the_path() {
         if len > 16 {
             assert_eq!(message.len(), neocogi_scene_contracts::MAX_DIAGNOSTIC_BYTES);
         }
-        let mut commands = vec![Command::new(env!("CARGO_BIN_EXE_gltf_to_ncb"))];
+        let mut commands = vec![Command::new(crate::binary::path(env!("CARGO_BIN_EXE_gltf_to_ncb")))];
         if cfg!(feature = "static") || std::env::var_os("NEOCOGI_TEST_BACKEND").is_some() {
-            let mut viewer = Command::new(env!("CARGO_BIN_EXE_gltf_brainstem"));
+            let mut viewer = Command::new(crate::binary::path(env!("CARGO_BIN_EXE_gltf_brainstem")));
             viewer.args(["--frames", "1", "--asset"]);
             commands.push(viewer);
         }

@@ -1,5 +1,5 @@
 [unstable]
-# Native examples stage the target's serialization and scene cdylibs.
+# Build serialization and scene cdylibs for the target. xtask deploys their Cargo artifacts.
 bindeps = true
 # Cargo cannot enable build-std conditionally by profile. Rebuild target std in
 # this nightly development workspace so plain --profile min-size is complete;

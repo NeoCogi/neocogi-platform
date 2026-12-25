@@ -1,13 +1,28 @@
 # Native application staging
 
-`neocogi-platform-dylib` supplies one normal platform shared-library target, including
-its built-in S-expression COM shader compiler. Select the backend with
-`cargo xtask stage-platform --backend glow` (or `vulkan` or `wgpu`). This builds
-the normal library and installs the exact Cargo output under the profile's
-`lib/`, including when the build is fresh. The tool verifies the package,
-features, shared library path and deployed bytes. Run it again to switch
-backends or restore a missing deployment. Independent builds of the raw shim
-remain available for library consumers and leave deployments unchanged.
+Run `cargo xtask build --backend glow` to build and deploy the native applications.
+Choose `glow`, `vulkan` or `wgpu`. By default the application links Platform.
+Add `--dynamic` to build the selected Platform library with the same
+backend, profile and target. The application itself then has no backend feature.
+
+~~~sh
+cargo xtask fetch-gltf-examples
+cargo xtask build --dynamic --backend vulkan --profile min-size
+target/min-size/gltf_brainstem --backend vulkan --frames 3
+~~~
+
+The task requests Cargo JSON messages. It checks the selected workspace members,
+features, target kinds, final executable paths and intermediate plugin paths.
+It requires the locked registry serialization artifact. Each invocation stages
+the target plugins and local artwork, including when Cargo reuses every binary.
+Raw Cargo commands can replace executables and other compiler outputs in
+the profile. They leave deployed libraries and artwork unchanged.
+Repeat the task after changing inputs, switching configuration or cleaning
+individual packages. Only explicit fetching uses the network for artwork.
+
+Use `cargo xtask stage-platform --backend glow` to replace just the Platform
+library of an existing dynamic deployment. It checks the artifact and deployed
+bytes, including for a cached build. Match the application's profile and target.
 
 The selected CPU writer and graphics implementation ship inside that same
 library. Linked applications can also [supply a window or context](RENDER_SURFACES.md#linked-host-attachment).
@@ -31,8 +46,9 @@ target's prefix and extension. No build script invokes Cargo.
 
 Build dynamic applications with only `dynamic`. After command-line parsing,
 each launch uses one runtime handle from the linked COM host and resolves one
-trusted `lib/` directory beside the executable. Integration tests supply Cargo's
-explicit staging root. The host pins loaded code for the process lifetime.
+trusted `lib/` directory beside the executable. Integration tests prepare
+private fixtures from the target artifacts. Relocation tests copy the explicit
+deployment. The host pins loaded code for the process lifetime.
 
 For dynamic applications the loader checks both serialization and Platform
 for readability before loading either library. Assembly loads serialization
@@ -63,19 +79,26 @@ Both modes require `nc_viewer` and the selected importer. NCB playback uses
 requires only `nc_gltf` and `nc_serialization`. Triangle uses no scene or viewer plugins.
 See [scene ownership](../../examples/native/gltf/README.md#scene-ownership-and-rendering).
 
-Resource staging and output policy live in `neocogi_platform_contracts::build::layout`,
-available through the contracts crate's `build-support` feature on a build dependency.
-`stage_resources(manifest, root, &[Resource { source, destination }])` returns
-`StagedResources { inputs, outputs }`. Build scripts must emit
-`cargo::rerun-if-changed` for both sets and track relevant environment overrides
-with `cargo::rerun-if-env-changed`. SDK consumers generate normal Rust code.
+## Deployment tasks for SDK consumers
 
-The unpublished examples use nightly Cargo artifact dependencies. Cargo gives
-the target artifact path to rustc while compiling the loader. The private
-`neocogi-example-stage` procedural macro copies that exact file through
-`stage_library` and tracks both source and destination. The macro emits no
-code or paths into the executable. Published Platform packages remain independent
-of this staging helper.
+Enable `build-support` on the contracts dependency of a separate Rust task.
+Keep NCIDL generation in the consuming application's `build.rs`. An explicit
+task can use the same APIs on stable Cargo without the repository's nightly
+artifact dependencies.
+
+1. Build the requested application and inspect the resulting artifacts.
+2. Select a `CargoLayout` with the actual final profile and destination.
+3. Call `stage_resources(manifest, root, resources)` for exclusive trees and
+   `stage_file_slots(manifest, &layout, slots)` for named files. Both return
+   `io::Result<()>`. Run them every time and propagate any error.
+4. Launch or distribute only after all requested stages succeed.
+
+Cargo may skip an earlier configuration's build script even after a later
+configuration changed the same directory. File timestamps cannot express all
+changes, especially withdrawal. Deployment therefore has no Cargo watch list.
+The task always validates source paths again, including components that
+canonicalization would discard. See the [independent task](../../xtask/package-xtask/src/main.rs)
+used by package qualification.
 
 Keep the example plugins in target dependencies. Cargo's build
 dependencies use host settings, including `opt-level = 0` by default even under
@@ -84,27 +107,26 @@ rebuilt standard library and panic strategy as the viewer.
 
 ## Cross-builds
 
-With `TARGET` set to the target triple, use matching profiles on both commands.
-Cargo builds the serialization, viewer and scene plugins automatically.
-Even `cargo check` of the native examples package needs the target
-linker and native libraries to produce the requested shared libraries.
-
-~~~sh
-cargo xtask stage-platform --backend glow --target "$TARGET"
-cargo build --locked -p neocogi-platform-examples --no-default-features --features dynamic --target "$TARGET"
-~~~
+Use `cargo xtask build --dynamic --backend glow --target "$TARGET"`.
+The linker and native dependencies must be available even when checking
+the example package, since Cargo produces the target cdylibs. Library names
+come from the target artifacts, including Windows DLLs and macOS dylibs.
 
 ## Output selection
 
-An absolute NEOCOGI_NATIVE_OUTPUT_DIR takes precedence and requires no build
-script or OUT_DIR. A relative override rejects. Without an override, automatic
-inference requires the consuming package's OUT_DIR, normally supplied by build.rs.
-The closest ancestor with Cargo's .cargo-lock marker is the output root.
-Missing prerequisites produce a diagnostic naming both supported choices.
-No hashed Cargo path, profile name or target triple is reconstructed.
+By default executables, `lib/` and `assets/gltf/` share the final profile
+directory reported by Cargo. Split build and target directories are supported.
+`NEOCOGI_CARGO_PROFILE_DIR`, when supplied, must name the same existing
+absolute profile directory. Use the full path including an explicit target
+triple. The optional override also supplies a profile name for loader hints
+when a build script cannot infer it.
 
-Runtime code receives library filenames only. It joins those names to the
-executable-relative lib directory. Build-time absolute paths do not enter that code.
+Set `NEOCOGI_NATIVE_OUTPUT_DIR` to an absolute directory for a detached export.
+The task copies the requested executables alongside their libraries and assets.
+An alias for the profile is a development mirror. A separate export persists
+after Cargo cleanup. Use a fresh export for a different inventory or assembly.
+Applications locate their libraries beside the running executable and receive
+no build or checkout paths.
 
 ## Exclusive resource slots
 
@@ -129,7 +151,7 @@ A preexisting destination without an ownership receipt rejects rather than
 silently acquiring authority to delete it. Use a clean staging output when
 migrating from the former additive copier.
 
-The tool serializes ownership checks and publication across build-script processes
+The tool serializes ownership checks and publication across deployment tasks
 using a filesystem lock. Typed versioned receipts contain relative destinations
 and opaque SHA-256 fingerprints of the canonical output and package directories.
 Use a clean output when migrating to resource receipt version 2. An older,
@@ -155,11 +177,9 @@ destinations to preserve rename-based replacement on the same filesystem.
 An already owned input equal to its destination is allowed when its temporary
 sibling is outside that input. Validation does not reject all input/output equality.
 
-Unchanged snapshots preserve deployed file timestamps. Cargo rerun directives
-track source and output files/directories. Removing outputs or changing input
-membership reruns the build script and restores the exact snapshot. Removing a
-mapping entirely requires clean packaging; a build script that no longer invokes
-that mapping cannot retire its old slot automatically.
+Unchanged snapshots preserve deployed timestamps. Every explicit deployment
+restores missing members and reflects input membership changes. Use a fresh
+output if a mapping is removed entirely.
 
 ### Optional file inventories
 
@@ -181,56 +201,40 @@ export root when removing files. A missing file already satisfies withdrawal.
 Staging checks the installed file against its recorded contents, timestamps,
 permissions and available file identity before replacement or removal. Move
 unexpected manual files aside and rebuild. A missing required output is
-restored. Changed copies use the source modification time so watching
-the output does not immediately invalidate the build. An atomic receipt
-records the old and proposed stamps before publication. After interruption
-retry the build to finish from either endpoint or a missing file. Other
+restored. Changed copies retain the source modification time.
+
+An atomic receipt records the old and proposed stamps before publication. After interruption
+retry the task to finish from either endpoint or a missing file. Other
 versions fail closed. Staging assumes cooperating writers and provides
 per-file publication, with no rollback across the inventory.
 
 File equality compares size/permissions and streams bytes through fixed 8 KiB
 buffers per input. New candidates copy directly; unchanged outputs keep their
 timestamps. The no-concurrent-source-mutation and per-mapping publication rules
-still apply. The SDK retains the filesystem/resource regressions, and extracted
-package qualification exercises a real consumer build script on stable Rust.
+still apply. Package qualification runs the independent deployment task with stable and
+nightly Cargo. Switching `A → B → A` in a shared profile must restore A and
+withdraw B's optional file even with older or equal timestamps. An unchanged
+repeat must leave installed files intact.
 
 ## Missing development artifacts
 
 Each required plugin must be a readable regular file. Failed admission returns
-an owned `RenderError` with `NC_E_LOAD_FAILED` and the selected path. For a
-missing scene library, rebuild the native examples and redeploy `lib/`. For
-Platform and serialization, the diagnostic includes a preparation command.
-Unknown backend names reject before loading, and a mismatched requested backend
-reports the actual descriptor and required rebuild.
-The build-script hint records only a known Cargo profile name, without embedding
-private build paths. `debug` maps to Cargo's `dev` profile. For min-size Vulkan, run
-`cargo xtask stage-platform --profile min-size --backend vulkan` before the
-matching `cargo run --profile min-size ... --features dynamic` invocation.
-Both commands default to dev and must select the same profile and target.
-Use `--shader-python` to enable that frontend in the selected provider.
-Use `--offline` to require cached dependencies for its build. The tool serializes
-selections sharing one target root from the provider build through byte
-verification. Avoid independent builds or cleans that could replace the
-source during selection. A build failure preserves the previous installation.
+an owned `RenderError` with `NC_E_LOAD_FAILED` and the selected path.
+Run `cargo xtask build` with the matching assembly, backend, target and profile
+to restore missing plugins. A requested backend must match the deployed
+descriptor. The loader embeds only a known profile name for its diagnostic.
+`debug` maps to `dev`. Use `--shader-python` to enable that frontend and
+`--offline` to require cached build dependencies.
 
-Application builds never install Platform. For a deployment in its own Cargo
-profile, the loader build script observes the source. If a clean removes the
-source, the next build retires only an unchanged mirror identified by the
-profile's ownership receipt. Manual and edited libraries survive this check.
-When the source is absent the script watches an empty marker. Installation
-invalidates the marker, even when the selected bytes are unchanged. The
-marker grants no ownership. Missing libraries allow compilation and help.
-
-For separate Cargo build and target directories, set `NEOCOGI_CARGO_PROFILE_DIR`
-to the existing absolute final profile directory containing the executables.
-Include the target component for explicit targets. The staging command takes
-the profile from Cargo's receipt and checks any override against it. The
-application build needs the override when it cannot infer that profile.
-
-Use an absolute `NEOCOGI_NATIVE_OUTPUT_DIR` on both commands for a detached
-export. Select the same destination for Platform, private plugins and artwork,
-then copy the executable to the export root beside `lib/`. Exports outside the
-profile persist after source cleanup. Aliases of the profile are mirrors.
+The build and Platform-only tasks serialize selections sharing one target
+root from compilation through deployment. Avoid concurrent raw builds or
+cleans that could replace inputs. An application build cannot retire a
+previous deployment. Partial Cargo cleanup may leave a working older library.
+Run the task again before launching. SDK callers that deliberately observe a
+Platform mirror can still call `observe_library` to retire an unchanged owned
+copy after source removal. The example build script never performs this check. A pre-deployment compilation failure
+does not copy any new plugins or resources. After an interrupted deployment
+rerun the task to finish. Missing libraries allow compilation and help.
 
 The SDK separately opens and validates the admitted path, so admission and
 loading are distinct filesystem operations. A readable corrupt or incompatible

@@ -1,5 +1,5 @@
 //! Explicit, independently owned optional files in a shared resource directory.
-use super::{Claim, Ledger, SourceKind, StagedResources, Stamp, check_destination, source};
+use super::{Claim, Ledger, SourceKind, Stamp, check_destination, source};
 use crate::build::layout::{CargoLayout, copy_candidate, files_equal};
 use std::{
     fs, io,
@@ -22,11 +22,13 @@ struct Change {
     candidate: Option<tempfile::NamedTempFile>,
 }
 
-/// Installs a fixed inventory without claiming its directory or other siblings.
+/// Installs the requested inventory without claiming its directory or unrelated siblings.
+/// Run from an explicit deployment task on every invocation, even for cached artifacts.
+/// Cargo can skip a build script when switching back to an earlier feature selection.
 /// Only a proven profile mirror can withdraw a previously installed file.
 /// An edited or foreign output stops staging. Like tree publication, individual
 /// renames can succeed before an I/O failure. Repeat the invocation to converge.
-pub fn stage_file_slots(manifest: &Path, layout: &CargoLayout, slots: &[FileSlot]) -> io::Result<StagedResources> {
+pub fn stage_file_slots(manifest: &Path, layout: &CargoLayout, slots: &[FileSlot]) -> io::Result<()> {
     let root = layout.destination.as_deref().ok_or_else(|| io::Error::other("no native output selected"))?;
     let inputs = slots
         .iter()
@@ -49,10 +51,9 @@ pub fn stage_file_slots(manifest: &Path, layout: &CargoLayout, slots: &[FileSlot
             return Err(io::Error::other(format!("resource input {} is another staged output", input.display())));
         }
     }
-    let mut tracked = StagedResources::default();
     let mut changes = Vec::new();
     for (index, input) in indices.into_iter().zip(inputs) {
-        if let Some(change) = prepare(&mut ledger, index, input, mirror, &mut tracked)? {
+        if let Some(change) = prepare(&mut ledger, index, input, mirror)? {
             changes.push(change);
         }
     }
@@ -65,7 +66,7 @@ pub fn stage_file_slots(manifest: &Path, layout: &CargoLayout, slots: &[FileSlot
         }
         ledger.write()?;
     }
-    Ok(tracked)
+    Ok(())
 }
 
 /// Resolve sources before output setup can create a missing input.
@@ -95,7 +96,7 @@ fn observed(path: &Path) -> io::Result<Option<Stamp>> {
 
 /// Recover any previous intent, then prepare a whole sibling or a verified
 /// withdrawal. Nothing on disk is published until all slots pass this check.
-fn prepare(ledger: &mut Ledger, index: usize, input: Option<PathBuf>, mirror: bool, tracked: &mut StagedResources) -> io::Result<Option<Change>> {
+fn prepare(ledger: &mut Ledger, index: usize, input: Option<PathBuf>, mirror: bool) -> io::Result<Option<Change>> {
     let entry = &mut ledger.receipts.resources[index];
     let path = ledger.root.join(&entry.destination);
     let old = observed(&path)?;
@@ -109,8 +110,6 @@ fn prepare(ledger: &mut Ledger, index: usize, input: Option<PathBuf>, mirror: bo
     }
     let (candidate, next) = match input {
         Some(input) => {
-            tracked.outputs.push(path.clone());
-            tracked.inputs.push(input.clone());
             if old.is_some() && files_equal(&input, &path)? {
                 entry.claim = Claim::File(old);
                 return Ok(None);
@@ -193,9 +192,7 @@ fn retry_after_each_publication_boundary() {
                 fs::write(&input, b"new").unwrap();
                 {
                     let mut ledger = Ledger::open(&root).unwrap();
-                    let change = prepare(&mut ledger, 0, (!remove).then(|| input.clone()), true, &mut StagedResources::default())
-                        .unwrap()
-                        .unwrap();
+                    let change = prepare(&mut ledger, 0, (!remove).then(|| input.clone()), true).unwrap().unwrap();
                     if boundary >= 1 {
                         ledger.write().unwrap();
                     }

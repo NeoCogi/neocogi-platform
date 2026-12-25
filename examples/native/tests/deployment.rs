@@ -31,10 +31,14 @@ impl Deployment {
             env!("CARGO_BIN_EXE_gltf_brainstem"),
             env!("CARGO_BIN_EXE_gltf_to_ncb"),
         ];
+        let profile = std::env::var_os("NEOCOGI_NATIVE_OUTPUT_DIR")
+            .map(PathBuf::from)
+            .unwrap_or_else(|| Path::new(binaries[0]).parent().unwrap().to_owned());
+        assert!(profile.is_absolute());
         for source in binaries {
-            fs::copy(source, before.join(Path::new(source).file_name().unwrap())).unwrap();
+            let name = Path::new(source).file_name().unwrap();
+            fs::copy(profile.join(name), before.join(name)).unwrap();
         }
-        let profile = Path::new(env!("NEOCOGI_PLUGIN_STAGE_DIR"));
         let requested = std::env::var("NEOCOGI_TEST_BACKEND").ok();
         let backend = neocogi_example_plugins::Backend::parse(requested.as_deref().unwrap_or("glow")).expect("known test backend");
         for filename in [
@@ -85,9 +89,8 @@ impl Deployment {
 
     /// Confirms admission failed with the selected path and preparation command before artwork work.
     fn expect_library_admission_error(&self, library: &Path) {
-        let binary = Path::new(env!("CARGO_BIN_EXE_deployment_probe"));
-        let profile = binary.parent().unwrap().file_name().unwrap().to_str().unwrap();
-        let profile = if profile == "debug" { "dev" } else { profile };
+        let hint = neocogi_example_plugins::preparation_command(self.backend);
+        assert!(hint.starts_with("cargo xtask build --dynamic --backend "));
         for (binary, code, args) in [
             ("deployment_probe", 24, &["--backend", self.backend.name()][..]),
             ("gltf_damaged_helmet", 1, &["--frames", "1", "--backend", self.backend.name()][..]),
@@ -98,11 +101,6 @@ impl Deployment {
             assert_eq!(failure.status.code(), Some(code), "{binary}: {error}");
             assert!(error.contains("NC_E_LOAD_FAILED"), "{binary}: {error}");
             assert!(error.contains(&library.display().to_string()), "{binary}: {error}");
-            let hint = if library.ends_with(neocogi_example_plugins::library_filename()) {
-                format!("cargo xtask stage-platform --backend {} --profile {profile}", self.backend.name())
-            } else {
-                format!("cargo build --profile {profile} -p neocogi-platform-examples")
-            };
             assert!(error.contains(&hint), "{binary}: {error}");
             assert!(!error.contains("Preparing HDR") && !String::from_utf8_lossy(&failure.stdout).contains("Preparing HDR"));
         }
@@ -172,7 +170,7 @@ fn relocated_platform_owns_compilation_and_missing_library_reports_setup() {
         let result = app.run("gltf_brainstem", &[key, "--backend", app.backend.name(), "1"], false);
         let error = String::from_utf8_lossy(&result.stderr);
         assert_eq!(result.status.code(), Some(1));
-        assert!(error.contains(key) && !error.contains("stage-platform"), "{error}");
+        assert!(error.contains(key) && !error.contains("cargo xtask build"), "{error}");
     }
     for (binary, code) in [("triangle", 1), ("deployment_probe", 24)] {
         let result = app.run(binary, &["--backend", "metal"], false);

@@ -18,15 +18,6 @@ pub struct Resource {
     pub destination: PathBuf,
 }
 
-/// Actual build-script inputs/outputs to track after successful staging, including directories.
-#[derive(Debug, Default)]
-pub struct StagedResources {
-    /// Authored files and directory membership used to construct the snapshot.
-    pub inputs: Vec<PathBuf>,
-    /// Complete deployed snapshot; changed or missing members invalidate cached build-script execution.
-    pub outputs: Vec<PathBuf>,
-}
-
 /// Versioned build-only receipts; serialized paths are relative and reveal no checkout root.
 #[derive(Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
@@ -204,7 +195,9 @@ impl Plan {
     }
 }
 
-/// Installs exact resource snapshots, serializing compiler processes sharing an output root.
+/// Installs exact resource snapshots, serializing tasks sharing an output root.
+/// Call from the deployment task every time, including after a cached compilation.
+/// This revalidates the complete supplied paths and current directory membership.
 ///
 /// One package may rebuild the same destination with a different source. Distinct slots
 /// must not overlap, including across packages. Existing unclaimed destinations reject:
@@ -213,7 +206,7 @@ impl Plan {
 /// complete mappings installed, but never turn a partial candidate into a valid snapshot.
 /// Supplied input paths reject symlink ancestors before canonicalization. Every temporary
 /// sibling directory must lie outside every directory input, including inputs of other mappings.
-pub fn stage_resources(manifest: &Path, root: &Path, resources: &[Resource]) -> io::Result<StagedResources> {
+pub fn stage_resources(manifest: &Path, root: &Path, resources: &[Resource]) -> io::Result<()> {
     // Resolve all sources before output setup can introduce new directories or files inside an input.
     // Inspect the supplied path first: canonicalization alone would conceal a symlink ancestor.
     let sources = resources.iter().map(|resource| source(&resource.source)).collect::<io::Result<Vec<_>>>()?;
@@ -242,14 +235,13 @@ pub fn stage_resources(manifest: &Path, root: &Path, resources: &[Resource]) -> 
         }
     }
 
-    let mut tracked = StagedResources::default();
     let mut prepared = Vec::new();
     for plan in plans {
         // All containment checks have finished. No earlier candidate can enter any later input,
         // including empty directories or another mapping that copies an existing output subtree.
         fs::create_dir_all(plan.temporary_parent())?;
         let temporary = tempfile::Builder::new().prefix(".neocogi-resource-").tempdir_in(plan.temporary_parent())?;
-        copy_tree(&plan.source.path, &temporary.path().join("payload"), &mut tracked.inputs)?;
+        copy_tree(&plan.source.path, &temporary.path().join("payload"))?;
         prepared.push(Prepared { temporary, destination: plan.destination });
     }
     // Reserve ownership before publication. A failed commit remains retryable by
@@ -277,9 +269,8 @@ pub fn stage_resources(manifest: &Path, root: &Path, resources: &[Resource]) -> 
                 return Err(error);
             }
         }
-        collect_outputs(&prepared.destination, &mut tracked.outputs)?;
     }
-    Ok(tracked)
+    Ok(())
 }
 
 /// Locks one canonical output root across cooperating resource and library writers.
@@ -362,13 +353,12 @@ pub(crate) fn check_destination(root: &Path, destination: &Path) -> io::Result<(
 }
 
 /// Builds a complete candidate with deterministic membership and no symlink traversal.
-fn copy_tree(source: &Path, destination: &Path, inputs: &mut Vec<PathBuf>) -> io::Result<()> {
+fn copy_tree(source: &Path, destination: &Path) -> io::Result<()> {
     let metadata = fs::symlink_metadata(source)?;
-    inputs.push(source.to_owned());
     if metadata.is_dir() {
         fs::create_dir(destination)?;
         for path in children(source)? {
-            copy_tree(&path, &destination.join(path.file_name().expect("directory entry name")), inputs)?;
+            copy_tree(&path, &destination.join(path.file_name().expect("directory entry name")))?;
         }
         Ok(())
     } else if metadata.is_file() {
@@ -418,17 +408,6 @@ fn same_tree(a: &Path, b: &Path) -> io::Result<bool> {
         }
     }
     Ok(true)
-}
-
-/// Tracks directories as well as files, so deleted members and empty trees are visible.
-fn collect_outputs(path: &Path, outputs: &mut Vec<PathBuf>) -> io::Result<()> {
-    outputs.push(path.to_owned());
-    if path.is_dir() {
-        for child in children(path)? {
-            collect_outputs(&child, outputs)?;
-        }
-    }
-    Ok(())
 }
 
 #[cfg(test)]

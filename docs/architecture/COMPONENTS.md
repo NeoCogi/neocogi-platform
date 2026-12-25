@@ -90,10 +90,10 @@ files before assembly registers serialization. The same assembly binds its
 factory once and asks the loader to acquire Platform. The Platform descriptor
 identifies the backend. Optional `--backend` verifies it. Application Cargo backend features select
 static implementations only.
-No build script invokes Cargo. The contracts crate's `build::layout` owns output
-policy and resource snapshots. Build scripts observe provider removal and stage artwork. The
-unpublished examples use a private procedural macro to stage Cargo's target
-serialization, viewer and scene artifacts at compile time. See
+The contracts crate's `build::layout` owns output policy and resource snapshots.
+`cargo xtask build` deploys the selected Cargo artifacts, optional models and
+licenses after compilation, including on a cache hit. No build script invokes
+Cargo or writes a deployment. See
 [native staging](../contracts/NATIVE_LAYOUT.md).
 
 NeoCogi UI remains a separate consumer owning retained trees, widgets, themes,

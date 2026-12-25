@@ -15,7 +15,7 @@ compile_error!("select exactly one renderer feature: glow, vulkan, wgpu, or webg
 compile_error!(
     "renderer features are mutually exclusive; audio and window hosting are builtin.\n\
      If application defaults select Glow, disable them when selecting another backend, e.g. --no-default-features --features vulkan.\n\
-     For the Vulkan platform example: cargo run --locked -p neocogi-platform-examples --bin gltf_damaged_helmet --no-default-features --features static,vulkan"
+     For the Vulkan platform example: cargo xtask build --backend vulkan"
 );
 #[cfg(all(feature = "webgl", not(target_arch = "wasm32")))]
 compile_error!("the webgl platform plugin requires wasm32");

@@ -11,7 +11,7 @@ use neocogi_platform_examples::sdk::gpu::testing::trace_uniform_uploads;
 /// Compare the complete indexed inventory before projecting either scene into viewer slots.
 fn compare_conversion(file: &std::path::Path) -> [ComArc<ISceneAbi>; 2] {
     let output = file.with_extension("ncb");
-    let result = std::process::Command::new(env!("CARGO_BIN_EXE_gltf_to_ncb"))
+    let result = std::process::Command::new(crate::binary::path(env!("CARGO_BIN_EXE_gltf_to_ncb")))
         .arg(file)
         .arg(&output)
         .output()

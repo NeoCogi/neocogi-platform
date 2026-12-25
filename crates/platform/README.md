@@ -134,21 +134,22 @@ are separate from this published SDK:
 
 ```sh
 cargo xtask fetch-gltf-examples
-cargo run --locked -p neocogi-platform-examples --bin triangle --no-default-features --features static,vulkan -- 3
-cargo run --locked -p neocogi-platform-examples --bin gltf_damaged_helmet --no-default-features --features static,vulkan
-cargo run --locked -p neocogi-platform-examples --bin gltf_brainstem --no-default-features --features static,vulkan
+cargo xtask build --backend vulkan
+target/debug/triangle 3
+target/debug/gltf_damaged_helmet
+target/debug/gltf_brainstem
 ```
 
 Substitute `glow` or `wgpu` to select another native backend. Left-drag rotates,
 right/middle-drag pans, and the wheel zooms; R resets, B toggles the skybox, Space
 pauses animation, and Escape closes the window. `--frames 3 --time 1` bounds a
-glTF run at a fixed animation pose. Add `shader-python` to use Python-like Triangle.
+glTF run at a fixed animation pose. Add `--shader-python` to use Python-like Triangle.
 
 ## Contracts and deployment
 
 `neocogi-platform-contracts` owns the canonical schemas, generated ABI and shared
 validation; `render` reexports those exact types. Build scripts depend on that
-crate with `build-support` for schema generation and native resource staging.
+crate with `build-support` for schema generation. A separate deployment task uses the same feature for native staging.
 This source uses COM/IDL `0.5.0-alpha.1`. Regenerate bindings and rebuild
 the linked host, providers and consumers together for ABI v4.
 Exact derived interface identities and signatures still govern individual calls.

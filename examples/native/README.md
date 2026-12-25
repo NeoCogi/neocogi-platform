@@ -28,47 +28,50 @@ For dynamic Python-like Triangle, enable the feature on both the library and the
 application's source selection. The shader compiler stays in the Platform library.
 
 ```sh
-cargo xtask stage-platform --profile min-size --backend vulkan --shader-python
-cargo run --profile min-size -p neocogi-platform-examples --bin triangle --no-default-features --features dynamic,shader-python -- --backend vulkan 3
+cargo xtask build --dynamic --profile min-size --backend vulkan --shader-python
+target/min-size/triangle --backend vulkan 3
 ```
 
 Default features select static registration and Glow:
 
 ~~~sh
 cargo xtask fetch-gltf-examples
-cargo run --locked -p neocogi-platform-examples --bin triangle -- 3
-cargo run --locked -p neocogi-platform-examples --bin gltf_damaged_helmet
-cargo run --locked -p neocogi-platform-examples --bin gltf_brainstem
+cargo xtask build --backend glow
+target/debug/triangle 3
+target/debug/gltf_damaged_helmet
+target/debug/gltf_brainstem
 ~~~
 
 Static builds select one assembly and backend feature. Dynamic examples need only
 `--features dynamic`; the library's build selects its backend. To load shared objects:
 
 ~~~sh
-cargo xtask stage-platform --backend glow
-cargo run --locked -p neocogi-platform-examples --bin triangle --no-default-features --features dynamic -- 3
-cargo xtask stage-platform --backend vulkan
-cargo run --locked -p neocogi-platform-examples --bin gltf_damaged_helmet --no-default-features --features dynamic -- --backend vulkan --frames 3
-cargo xtask stage-platform --backend wgpu
-cargo run --locked -p neocogi-platform-examples --bin gltf_brainstem --no-default-features --features dynamic -- --backend wgpu --frames 3 --time 1
+cargo xtask build --dynamic --backend glow
+target/debug/triangle 3
+cargo xtask build --dynamic --backend vulkan
+target/debug/gltf_damaged_helmet --backend vulkan --frames 3
+cargo xtask build --dynamic --backend wgpu
+target/debug/gltf_brainstem --backend wgpu --frames 3 --time 1
 ~~~
 
 For a min-size dynamic build, prepare the same profile before running:
 
 ~~~sh
-cargo xtask stage-platform --profile min-size --backend vulkan
-cargo run --profile min-size -p neocogi-platform-examples --bin gltf_brainstem --no-default-features --features dynamic
+cargo xtask build --dynamic --profile min-size --backend vulkan
+target/min-size/gltf_brainstem
 ~~~
 
-Both commands must use the same profile and target. The first builds and
-stages `nc_platform` under `lib/` beside the application. The second builds
-and stages the serializer, both scene providers and `nc_viewer` there.
+The build task stages `nc_platform` for dynamic applications. Both assemblies
+get the target serializer, scene providers and viewer under `lib/`, along with
+any local artwork under `assets/gltf/`. Plain Cargo compilation only builds
+artifacts. Repeat the task to update the deployment, even for a cache hit.
+
 The `min-size` profile applies `opt-level = "z"`, fat LTO and immediate abort
 to the viewer and its plugin artifacts. Cross-builds require the target linker
 for these cdylibs, even during `cargo check`. See
 [cross-build staging](../../docs/contracts/NATIVE_LAYOUT.md#cross-builds).
 
-Optional `-- --backend vulkan` verifies the Platform descriptor. Use one
+Optional `--backend vulkan` verifies the Platform descriptor. Use one
 `--backend NAME` pair anywhere between complete options, including before
 or after Triangle's positional frame count. Each value must immediately
 follow its own flag. The deployment probe accepts the same placement
@@ -128,8 +131,8 @@ The viewer plugin owns all presentation code and the rendering loop.
 
 Both modes link `neocogi-com-host` as an `rlib`. The executable initializes
 one runtime and supplies its service tables to the plugins. Both sides use
-`neocogi-com-sdk` for ABI calls and ownership. The dynamic loader and build
-scripts use `neocogi-platform-contracts` for schema types and staging.
+`neocogi-com-sdk` for ABI calls and ownership. The dynamic loader and the deployment
+task use `neocogi-platform-contracts` for schema types and staging.
 Renderer and compiler implementations stay in the selected Platform library.
 
 Platform roots also expose typed PCM capabilities and playback/capture opening.
@@ -150,11 +153,11 @@ are resolved relative to the executable, independently of the current directory.
 | Windows | `nc_serialization.dll` | `nc_platform.dll` | `nc_gltf.dll` | `nc_scene_ncb.dll` | `nc_viewer.dll` |
 
 The explicit asset download remains separate from compilation. With the pinned
-artwork or a converted model present, Cargo stages the available sample assets
+artwork or a converted model present, `cargo xtask build` stages the available sample assets
 and license notices in individual slots. Converted scenes can be deployed
 without their original files. Ordinary builds without artwork still compile. Viewers
 then diagnose missing runtime assets. The sibling source-keyed IBL cache is runtime
-data and is not a build-owned slot, so rebuilding does not prune it. No downloads
+data and stays outside the deployment inventory. No downloads
 or lighting bake occur in build scripts.
 
 See [glTF controls, rendering and asset terms](gltf/README.md) and
@@ -165,6 +168,7 @@ See [glTF controls, rendering and asset terms](gltf/README.md) and
 ~~~sh
 cargo test --locked -p neocogi-platform-examples
 cargo test --locked -p neocogi-platform-examples --test triangle -- --include-ignored --test-threads=1
+cargo xtask build --dynamic --backend glow
 cargo test --locked -p neocogi-platform-examples --no-default-features --features dynamic --test triangle -- --include-ignored --test-threads=1
 cargo test --locked -p neocogi-platform-examples --no-default-features --features dynamic --test graphs --test deployment
 SDL_VIDEODRIVER=offscreen cargo test --locked -p neocogi-platform-examples --test gltf_viewer --features test-support -- --include-ignored --test-threads=1

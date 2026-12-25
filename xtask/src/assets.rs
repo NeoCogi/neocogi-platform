@@ -1,6 +1,7 @@
 //! Explicit, pinned sample downloads; build scripts never perform network I/O.
 use anyhow::{Context, Result, ensure};
 use sha2::{Digest, Sha256};
+use neocogi_platform_contracts::build::layout::FileSlot;
 use std::{
     fs, io,
     path::{Path, PathBuf},
@@ -36,9 +37,48 @@ const ASSETS: &[Asset<'static>] = &[
     },
 ];
 
-/// Local source directory used by both native staging and the default fetch command.
-pub(crate) fn gltf_download_directory(root: &Path) -> PathBuf {
-    root.join("examples/native/gltf/assets")
+/// Resolve the workspace's authored directory without walking through a link.
+/// Missing tails are valid before an explicit download. Fetch, preparation and
+/// native deployment must agree on every existing directory component.
+pub(crate) fn gltf_download_directory(root: &Path) -> Result<PathBuf> {
+    let mut directory = root.to_path_buf();
+    for component in ["examples", "native", "gltf", "assets"] {
+        directory.push(component);
+        match directory.symlink_metadata() {
+            Ok(meta) => ensure!(meta.is_dir(), "expected an ordinary artwork directory: {}", directory.display()),
+            Err(error) if error.kind() == io::ErrorKind::NotFound => {}
+            Err(error) => return Err(error).with_context(|| format!("inspect {}", directory.display())),
+        }
+    }
+    Ok(directory)
+}
+
+/// Declare every managed name on each deployment, including withdrawn files.
+/// An incomplete set of downloads is usable only alongside an independent NCB.
+pub(crate) fn inventory(root: &Path) -> Result<Vec<FileSlot>> {
+    use crate::artwork::{CONVERSIONS, DOWNLOADS, LICENSES, STAGED_DIR};
+    let downloads = gltf_download_directory(root)?;
+    let mut slots = Vec::new();
+    for name in DOWNLOADS.into_iter().chain(CONVERSIONS) {
+        let path = downloads.join(name);
+        slots.push(FileSlot {
+            destination: Path::new(STAGED_DIR).join(name),
+            source: regular_leaf(&path)?.then_some(path),
+        });
+    }
+    let (originals, conversions) = slots.split_at(DOWNLOADS.len());
+    let enabled = originals.iter().all(|slot| slot.source.is_some()) || conversions.iter().any(|slot| slot.source.is_some());
+    if !enabled {
+        for slot in &mut slots {
+            slot.source = None;
+        }
+    }
+    let gltf = downloads.parent().expect("authored glTF directory");
+    slots.extend(LICENSES.into_iter().map(|name| FileSlot {
+        destination: Path::new(STAGED_DIR).join(name),
+        source: enabled.then(|| gltf.join(name)),
+    }));
+    Ok(slots)
 }
 
 /// Return true for a regular file and false for a missing leaf. Inspect links
@@ -243,6 +283,85 @@ mod tests {
         assert_eq!(ASSETS[2].name, "Cannon_Exterior.hdr");
         for asset in ASSETS {
             assert_eq!(asset.digest.len(), 64);
+        }
+    }
+}
+
+#[cfg(test)]
+mod deployment_tests {
+    use super::*;
+    use crate::artwork::{CONVERSIONS, DOWNLOADS, LICENSES, STAGED_DIR};
+    use neocogi_platform_contracts::build::layout::{CargoLayout, stage_file_slots};
+
+    /// A single output hosts other files and the viewer's runtime-generated cache.
+    /// Only the explicit inventory can change on a fresh application build.
+    #[test]
+    fn full_inventory_conversion_only_withdrawal_and_restoration() {
+        let tmp = tempfile::tempdir().unwrap();
+        let root = tmp.path().canonicalize().unwrap();
+        let downloads = gltf_download_directory(&root).unwrap();
+        let gltf = downloads.parent().unwrap();
+        let app = root.join("examples/native");
+        fs::create_dir_all(gltf).unwrap();
+        let profile = root.join("profile");
+        let layout = CargoLayout {
+            profile: Some(profile.clone()),
+            destination: Some(profile.clone()),
+        };
+        let deploy = || stage_file_slots(&app, &layout, &inventory(&root).unwrap());
+        let dest = profile.join(STAGED_DIR);
+        deploy().unwrap();
+        fs::create_dir_all(&downloads).unwrap();
+        fs::create_dir_all(&dest).unwrap();
+        let cache = dest.join("Cannon_Exterior.ibl");
+        fs::write(&cache, b"runtime").unwrap();
+        for name in LICENSES {
+            fs::write(gltf.join(name), name).unwrap();
+        }
+        fs::write(downloads.join(DOWNLOADS[0]), b"partial").unwrap();
+        deploy().unwrap();
+        assert!(!dest.join(DOWNLOADS[0]).exists());
+        for name in DOWNLOADS {
+            fs::write(downloads.join(name), name).unwrap();
+        }
+        deploy().unwrap();
+        for name in DOWNLOADS.into_iter().chain(LICENSES) {
+            assert_eq!(fs::read(dest.join(name)).unwrap(), name.as_bytes());
+        }
+        for name in DOWNLOADS {
+            fs::remove_file(downloads.join(name)).unwrap();
+        }
+        let conversion = CONVERSIONS[0];
+        fs::write(downloads.join(conversion), b"NCB").unwrap();
+        deploy().unwrap();
+        assert_eq!(fs::read(dest.join(conversion)).unwrap(), b"NCB");
+        assert!(dest.join(LICENSES[0]).is_file());
+        assert!(!dest.join(DOWNLOADS[0]).exists());
+        fs::remove_file(dest.join(conversion)).unwrap();
+        deploy().unwrap();
+        assert_eq!(fs::read(dest.join(conversion)).unwrap(), b"NCB");
+        fs::remove_file(downloads.join(conversion)).unwrap();
+        deploy().unwrap();
+        assert!(!dest.join(conversion).exists());
+        assert!(!dest.join(LICENSES[0]).exists());
+        assert_eq!(fs::read(cache).unwrap(), b"runtime");
+    }
+
+    /// Workspace fetch, qualification and deployment reject linked directories before writes.
+    #[cfg(unix)]
+    #[test]
+    fn authored_downloads_reject_links_at_every_level() {
+        for component in ["examples", "examples/native", "examples/native/gltf", "examples/native/gltf/assets"] {
+            let tmp = tempfile::tempdir().unwrap();
+            let root = tmp.path().canonicalize().unwrap();
+            let link = root.join(component);
+            fs::create_dir_all(link.parent().unwrap()).unwrap();
+            let foreign = root.join("other");
+            fs::create_dir(&foreign).unwrap();
+            std::os::unix::fs::symlink(&foreign, link).unwrap();
+            assert!(gltf_download_directory(&root).is_err());
+            assert!(inventory(&root).is_err());
+            assert!(fs::read_dir(foreign).unwrap().next().is_none());
         }
     }
 }

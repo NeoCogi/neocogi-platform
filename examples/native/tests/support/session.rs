@@ -159,7 +159,10 @@ fn lit_view_is_independent_of_scene_units() {
             doc["accessors"][0]["max"] = serde_json::json!([scale, scale, 0.]);
             doc["materials"][0]["pbrMetallicRoughness"] = serde_json::json!({"metallicFactor":1.0,"roughnessFactor":0.1});
         });
-        let converted = std::process::Command::new(env!("CARGO_BIN_EXE_gltf_to_ncb")).arg(&asset).output().unwrap();
+        let converted = std::process::Command::new(crate::binary::path(env!("CARGO_BIN_EXE_gltf_to_ncb")))
+            .arg(&asset)
+            .output()
+            .unwrap();
         assert!(converted.status.success(), "{}", String::from_utf8_lossy(&converted.stderr));
         for (provider, path) in [(Source::Gltf, asset.clone()), (Source::Ncb, asset.with_extension("ncb"))] {
             let native = neocogi_platform_examples::sdk::platform::testing::window("lit scale", Size { width: 64, height: 64 }).unwrap();

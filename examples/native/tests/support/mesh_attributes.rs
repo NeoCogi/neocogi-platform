@@ -83,12 +83,22 @@ fn rejected(reason: &str, change: impl FnOnce(&mut Value, &mut Vec<u8>)) {
     let diagnostic = report.diagnostic().into_result().unwrap().to_string_bounded(4096).unwrap();
     assert!(diagnostic.contains(reason), "expected {reason}: {diagnostic}");
     let output = path.with_extension("ncb");
-    let conversion = Command::new(env!("CARGO_BIN_EXE_gltf_to_ncb")).arg(&path).output().unwrap();
+    let conversion = Command::new(crate::binary::path(env!("CARGO_BIN_EXE_gltf_to_ncb")))
+        .arg(&path)
+        .output()
+        .unwrap();
     let error = String::from_utf8_lossy(&conversion.stderr);
     assert!(!conversion.status.success() && error.contains(&diagnostic), "{error}");
     assert!(!output.exists(), "published archive for {reason}");
     std::fs::write(&output, b"previous").unwrap();
-    assert!(!Command::new(env!("CARGO_BIN_EXE_gltf_to_ncb")).arg(&path).output().unwrap().status.success());
+    assert!(
+        !Command::new(crate::binary::path(env!("CARGO_BIN_EXE_gltf_to_ncb")))
+            .arg(&path)
+            .output()
+            .unwrap()
+            .status
+            .success()
+    );
     assert_eq!(std::fs::read(output).unwrap(), b"previous");
 }
 
@@ -203,7 +213,10 @@ fn accepted(change: impl FnOnce(&mut Value, &mut Vec<u8>), check: impl Fn(&ComAr
     let path = write_triangle(temp.path(), None, None, |_, doc, bytes| change(doc, bytes));
     let gltf = assembly::staged().files(Files::Load(Source::Gltf)).unwrap();
     check(&launch::load_scene(&gltf, &path).unwrap());
-    let conversion = Command::new(env!("CARGO_BIN_EXE_gltf_to_ncb")).arg(&path).output().unwrap();
+    let conversion = Command::new(crate::binary::path(env!("CARGO_BIN_EXE_gltf_to_ncb")))
+        .arg(&path)
+        .output()
+        .unwrap();
     assert!(conversion.status.success(), "{}", String::from_utf8_lossy(&conversion.stderr));
     let ncb = assembly::staged().files(Files::Load(Source::Ncb)).unwrap();
     check(&launch::load_scene(&ncb, &path.with_extension("ncb")).unwrap());
@@ -332,7 +345,12 @@ fn unsupported_animation_encodings_are_owned_errors() {
         let path = write_triangle(temp.path(), None, None, |_, doc, bytes| animation(doc, bytes, property, 5125));
         let destination = path.with_extension("ncb");
         let expected = format!("{property} accessor 4");
-        let convert = || Command::new(env!("CARGO_BIN_EXE_gltf_to_ncb")).arg(&path).output().unwrap();
+        let convert = || {
+            Command::new(crate::binary::path(env!("CARGO_BIN_EXE_gltf_to_ncb")))
+                .arg(&path)
+                .output()
+                .unwrap()
+        };
         let result = convert();
         assert_eq!(result.status.code(), Some(1), "{result:?}");
         assert!(String::from_utf8_lossy(&result.stderr).contains(&expected));
@@ -342,7 +360,7 @@ fn unsupported_animation_encodings_are_owned_errors() {
         assert_eq!(std::fs::read(&destination).unwrap(), b"keep");
         // A dynamic viewer requires a separately installed Platform even for file errors.
         if cfg!(feature = "static") || std::env::var_os("NEOCOGI_TEST_BACKEND").is_some() {
-            let result = Command::new(env!("CARGO_BIN_EXE_gltf_brainstem"))
+            let result = Command::new(crate::binary::path(env!("CARGO_BIN_EXE_gltf_brainstem")))
                 .arg("--asset")
                 .arg(&path)
                 .args(["--frames", "1"])

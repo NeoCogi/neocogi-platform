@@ -16,6 +16,7 @@ work outside a workspace without Cargo discovery.
 
 | Command | Behavior |
 | --- | --- |
+| `cargo xtask build --backend glow [--dynamic] [--profile dev] [--target TRIPLE] [--shader-python] [--offline]` | Build all native applications, then deploy their target plugins, local artwork and optional shared Platform. Repeats deployment on cached builds. [Output selection](../docs/contracts/NATIVE_LAYOUT.md#output-selection) includes detached exports. |
 | `cargo xtask stage-platform --backend glow [--profile dev] [--target TRIPLE] [--shader-python] [--offline]` | Build and install the selected Glow, Vulkan or WGPU Platform from Cargo's reported shared library. Use the application's profile and target. Repeat to switch backends or restore a missing library. See [deployment and output selection](../docs/contracts/NATIVE_LAYOUT.md). |
 | `cargo xtask profile-shaders --backend vulkan --output DIR [--reference DIR] [--perf] [--intel-stats]` | Validate every production shader and aggregate workload, build the normal min-size library and applications, then measure repeated fixed-frame native runs. Retains artifacts, raw logs and a JSON report outside Cargo's build directories. |
 | `cargo xtask fetch-gltf-examples [--output DIR]` | Download the pinned models/HDR over Rust HTTPS, verify SHA-256, then atomically install each file. All three destinations must be missing or regular files before fetching. Move links and other entries aside first. Verified regular files need no network. |
@@ -71,9 +72,10 @@ explicitly named applications. The workspace receipts must match the selected
 package, manifest, target kind and features and point to files in that run's
 final directory for applications and Platform. The serializer, viewer and both
 scene providers each supply a cdylib receipt in the private intermediate
-directory. Qualification stages Platform from its verified receipt.
-The example build stages the other four plugins and artwork. Qualification copies the three executable receipts
-into the same private draft and checks the SHA-256 of each staged file against
+directory. The profiling task stages all five libraries from verified
+receipts and uses the same artwork inventory as the native build task.
+It copies the three executables into the same private draft and checks
+the SHA-256 of each staged file against
 its source before publishing `candidate/`.
 
 The report records the selected compiler, workload options, producing receipts,
