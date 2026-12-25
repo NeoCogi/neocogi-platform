@@ -87,6 +87,9 @@ fn physical_path(path: &Path) -> Result<PathBuf> {
 /// The payload of one Cargo `compiler-artifact` JSON message.
 #[derive(Debug, Deserialize)]
 pub(crate) struct ArtifactReceipt {
+    /// True when Cargo reused this target without recompiling it.
+    #[serde(default)]
+    pub(crate) fresh: bool,
     /// Source-aware package ID in the producing Cargo resolution.
     pub(crate) package_id: String,
     /// Manifest of the producing source package.

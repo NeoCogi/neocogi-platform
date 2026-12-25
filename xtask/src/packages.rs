@@ -355,6 +355,58 @@ fn external_workspace(checkout: &Path, parent: &Path) -> Result<(tempfile::TempD
     Ok((outside, workspace))
 }
 
+/// Reuse the same profile across two runtime configurations and verify the actual
+/// published files. A fresh return to the default build must still execute the task.
+fn qualify_staging(toolchain: &str, workspace: &Path, outputs: &CargoDirectories, flags: &[&str], profile: &Path) -> Result<()> {
+    let asset = workspace.join("consumer/asset.txt");
+    let alternate = workspace.join("consumer/alternate.txt");
+    fs::write(&alternate, b"B")?;
+    let stage = |switch: bool, cached: bool| -> Result<()> {
+        let mut command = extracted_cargo(toolchain, workspace, outputs);
+        command
+            .args(["run", "--locked", "-p", "xtask", "--message-format=json-render-diagnostics"])
+            .args(flags);
+        if switch {
+            command.args(["--", "--switch"]);
+        }
+        let records = receipts(&crate::process::capture(&mut command)?)?;
+        let task = records
+            .iter()
+            .find(|r| r.target.name == "xtask" && r.target.kind == ["bin"])
+            .context("missing deployment task")?;
+        ensure!(!cached || task.fresh, "deployment test requires a fresh Cargo artifact on {toolchain}");
+        let expected = fs::read(if switch { &alternate } else { &asset })?;
+        ensure!(fs::read(profile.join("leaf"))? == expected, "wrong selected file");
+        let opt = profile.join("opt");
+        if switch {
+            ensure!(fs::read(opt)? == expected, "wrong optional file");
+        } else {
+            ensure!(!opt.try_exists()?, "optional file survived withdrawal");
+        }
+        ensure!(fs::read(profile.join("asset.txt"))? == fs::read(&asset)?, "wrong deployed snapshot");
+        Ok(())
+    };
+    // Both inputs predate compilation. Repeat with equal and older source times.
+    let time = std::time::UNIX_EPOCH + std::time::Duration::from_secs(1_600_000_000);
+    fs::File::options().write(true).open(&asset)?.set_modified(time)?;
+    for delta in [0, 60] {
+        fs::File::options()
+            .write(true)
+            .open(&alternate)?
+            .set_modified(time - std::time::Duration::from_secs(delta))?;
+        stage(false, delta != 0)?;
+        stage(true, delta != 0)?;
+        stage(false, true)?;
+        stage(false, true)?;
+    }
+    fs::remove_file(profile.join("asset.txt"))?;
+    stage(false, true)?;
+    fs::write(&asset, format!("changed packaged staging input on {toolchain}\n"))?;
+    stage(false, true)?;
+    println!("PASS: {toolchain} cached A/B/A and absent/B/absent deployment, restoration and changed input");
+    Ok(())
+}
+
 /// Construct, inspect and exercise actual Cargo archives from an isolated temporary workspace.
 pub(crate) fn qualify(source: &Workspace, allow_dirty: bool, offline: bool, stable: Option<&str>) -> Result<()> {
     use crate::process::{capture, run};
@@ -382,7 +434,7 @@ pub(crate) fn qualify(source: &Workspace, allow_dirty: bool, offline: bool, stab
     run(&mut package)?;
     let packages = workspace.join("packages");
     fs::create_dir(&packages)?;
-    let mut members = vec!["consumer".to_owned(), "local-consumer".to_owned()];
+    let mut members = vec!["consumer".to_owned(), "local-consumer".to_owned(), "xtask".to_owned()];
     let mut excluded = Vec::new();
     let mut manifest = toml::toml! { workspace = { resolver = "3" } };
     let mut patches = toml::map::Map::new();
@@ -421,6 +473,7 @@ pub(crate) fn qualify(source: &Workspace, allow_dirty: bool, offline: bool, stab
     fs::write(workspace.join("Cargo.toml"), toml::to_string(&manifest)?)?;
     copy_tree(&root.join("xtask/package-consumer"), &workspace.join("consumer"))?;
     copy_tree(&root.join("xtask/package-local-consumer"), &workspace.join("local-consumer"))?;
+    copy_tree(&root.join("xtask/package-xtask"), &workspace.join("xtask"))?;
     fs::copy(root.join("Cargo.lock"), workspace.join("Cargo.lock"))?;
     let resolve = |toolchain: &str, lock: &[&str]| -> Result<String> {
         let metadata: Metadata = serde_json::from_slice(&capture(
@@ -500,14 +553,21 @@ pub(crate) fn qualify(source: &Workspace, allow_dirty: bool, offline: bool, stab
         )
     };
     let platform = library(toolchain, &shim)?;
-    let consumer = [
-        "run",
-        "-p",
-        "neocogi-package-consumer",
-        "--",
-        platform.to_str().context("platform path is not UTF-8")?,
-    ];
-    execute(toolchain, &consumer)?;
+    let consumer = |toolchain, platform: &Path| -> Result<()> {
+        let profile = platform.parent().context("missing library profile directory")?;
+        qualify_staging(toolchain, &workspace, &outputs, &flags, profile)?;
+        execute(
+            toolchain,
+            &[
+                "run",
+                "-p",
+                "neocogi-package-consumer",
+                "--",
+                platform.to_str().context("platform path is not UTF-8")?,
+            ],
+        )
+    };
+    consumer(toolchain, &platform)?;
     let local_consumer = |toolchain, platform: &Path| {
         execute(
             toolchain,
@@ -521,23 +581,10 @@ pub(crate) fn qualify(source: &Workspace, allow_dirty: bool, offline: bool, stab
         )
     };
     local_consumer(toolchain, &platform)?;
-    fs::remove_file(workspace.join("consumer/staged/asset.txt"))?;
-    execute(toolchain, &consumer)?;
-    fs::write(workspace.join("consumer/asset.txt"), b"changed packaged staging input\n")?;
-    execute(toolchain, &consumer)?;
     if let Some((stable, shim_id)) = stable.zip(stable_shim) {
         // Qualify the actual stable-built plugin as well as the stable-built caller.
         let platform = library(stable, &shim_id)?;
-        execute(
-            stable,
-            &[
-                "run",
-                "-p",
-                "neocogi-package-consumer",
-                "--",
-                platform.to_str().context("stable platform path is not UTF-8")?,
-            ],
-        )?;
+        consumer(stable, &platform)?;
         local_consumer(stable, &platform)?;
     }
     ensure!(!workspace.join("target").exists(), "package qualification created a second target directory");

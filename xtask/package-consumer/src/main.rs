@@ -213,7 +213,7 @@ fn main() {
     drop(factory);
     assert_eq!(code.to_vec().unwrap(), emitted);
     assert_eq!(
-        std::fs::read(std::path::Path::new(env!("NEOCOGI_NATIVE_OUTPUT_DIR")).join("asset.txt")).unwrap(),
+        std::fs::read(std::env::current_exe().unwrap().with_file_name("asset.txt")).unwrap(),
         include_bytes!("../asset.txt")
     );
     println!("PASS: packaged sources, independent COM caller and retained shader exports");

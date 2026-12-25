@@ -86,10 +86,16 @@ same-version developer overlays. The resolved lockfile is used for every build.
 It builds the extracted workspace targets in separate disposable target and
 intermediate directories owned by the qualification run,
 runs the contracts and focused SDK tests, and executes independent generated COM
-consumers. The mixed-projection fixture tests retained shader exports and
-real build-script resource staging, including restoration of deleted outputs and
-propagation of changed authored bytes through Cargo rebuilds. It also builds the
-shim as a nonmember registry-style dependency with ordinary `cargo build --lib`,
+consumers. An independent Rust deployment task uses the extracted contracts
+crate to stage application files after compilation. It switches default, alternate
+and default inventories in a shared profile with equal and older source times.
+Qualification checks the selected bytes, withdrawal of the optional file, recovery
+of a deleted snapshot and propagation of an edited input. Cargo must report a
+fresh task binary on the return and the following unchanged run. The same checks
+run on the optional stable toolchain. The mixed-projection consumer loads the
+deployed file beside its executable and checks retained shader exports.
+
+Qualification also builds the shim as a nonmember registry-style dependency with ordinary `cargo build --lib`,
 reads Cargo's artifact receipt, and inspects the actual library's descriptor
 and root signature against the independently generated COM bindings. The receipt
 must match the selected shim package ID, its extracted manifest and the private
