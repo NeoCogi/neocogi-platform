@@ -547,3 +547,42 @@ fn modf_result_fields_are_available_in_both_frontends() {
         }
     }
 }
+
+/// Shared packing preserves identical byte lengths and shader code.
+#[test]
+fn packed_uniform_values_match_sexpressions() {
+    let py = r#"
+scale: uniform[f32, fragment, 4]
+flags: uniform[bvec2, fragment, 4]
+m: uniform[mat2, fragment, 4]
+
+@fragment
+def fs() -> location[vec4, 0]:
+    uv = m @ vec2(scale)
+    return vec4(uv, select(vec2(0.0), vec2(1.0), flags))
+"#;
+    let sexp = "(module
+        (uniform scale f32 fragment 4)
+        (uniform flags bvec2 fragment 4)
+        (uniform m mat2 fragment 4)
+        (fragment fs () (returns vec4 (location 0))
+            (let uv (* m (vec2 scale)))
+            (return (vec4 uv (select (vec2 0.0) (vec2 1.0) flags)))))";
+    for target in targets() {
+        let stage = GpuShaderStage::Fragment;
+        if cfg!(feature = "extended-rendering") {
+            let shader = compile(target, stage, py, "fs");
+            validate(&shader);
+            assert_eq!(shader.uniforms.len(), 1);
+            assert_eq!((shader.uniforms[0].slot, shader.uniforms[0].byte_len), (4, 48));
+            assert_eq!(shader.code, compile(target, stage, sexp, "fs").code);
+        } else {
+            assert!(
+                Compiler::new(target)
+                    .unwrap()
+                    .compile(stage, &py.replace(", 4]", ", 1]"), "fs", MAX_SHADER_ARTIFACT_BYTES)
+                    .is_err()
+            );
+        }
+    }
+}

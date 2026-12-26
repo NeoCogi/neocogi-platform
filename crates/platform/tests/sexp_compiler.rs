@@ -136,7 +136,7 @@ fn invalid_programs_reject_for_every_target() {
         "(module (compute c () (returns void) (return)))",
         "(module (struct A (x A)))",
         "(module (struct A (x f32) (x f32)))",
-        "(module (uniform u vec4 vertex 0))",
+        "(module (uniform u void vertex 0))",
         "(module (struct A (v mat2)) (uniform u A vertex 0))",
         "(module (struct A (v (array f32 2))) (uniform u A vertex 0))",
         "(module (struct A (v (array vec4 1025))) (uniform u A vertex 0))",
@@ -1830,6 +1830,93 @@ fn modf_results_retain_width_and_use_no_public_declaration() {
         if cfg!(feature = "extended-rendering") {
             let pad = (0..255).map(|i| format!("(struct S{i} (x f32))")).collect::<String>();
             validate(&compile_report(target, stage, "fs", &program("(vec4 1.25)", &pad)));
+        }
+    }
+}
+
+/// Values at one stage and slot form a single explicit block, independent
+/// of declaration interleaving. Even an unused member keeps its offset.
+#[test]
+fn packed_uniform_names_resolve_to_one_stage_local_block() {
+    let source = "(module
+        (uniform scale f32 fragment 2)
+        (uniform matrix mat2 vertex 2)
+        (uniform disabled bool fragment 2)
+        (uniform options bvec2 fragment 2)
+        (struct Item (tint vec4))
+        (uniform list (array Item 2) fragment 2)
+        (uniform unused f32 fragment 1)
+        (uniform tail f32 fragment 2)
+        (vertex vs () (returns vec4 (builtin position))
+            (return (vec4 (* matrix (vec2 1.0)) 0.0 1.0)))
+        (fn gain () (returns f32) (return (select scale 0.0 (any options))))
+        (fragment fs () (returns vec4 (location 0))
+            (return (* (. (index list 1) tint) (+ (gain) tail)))))";
+    for target in targets() {
+        let stage = GpuShaderStage::Fragment;
+        let compiler = Compiler::new(target).unwrap();
+        let reject = |s: &str| assert!(compiler.compile(stage, s, "fs", MAX_SHADER_ARTIFACT_BYTES).is_err(), "{s}");
+        if !cfg!(feature = "extended-rendering") {
+            reject(source);
+            reject("(module (uniform u vec4 fragment 0) (fragment fs () (returns vec4 (location 0)) (return u)))");
+            continue;
+        }
+        for (stage, entry, size) in [(GpuShaderStage::Vertex, "vs", 32), (stage, "fs", 64)] {
+            let shader = compile_report(target, stage, entry, source);
+            validate(&shader);
+            assert_eq!(shader.uniforms.len(), 1);
+            assert_eq!((shader.uniforms[0].slot, shader.uniforms[0].byte_len), (2, size));
+            #[cfg(feature = "wgpu")]
+            if let Some(text) = shader.code.wgsl() {
+                use wgpu::naga::{front::wgsl, valid};
+                let module = wgsl::parse_str(text).unwrap_or_else(|e| panic!("{}\n{text}", e.emit_to_string(text)));
+                valid::Validator::new(valid::ValidationFlags::all(), valid::Capabilities::empty())
+                    .validate(&module)
+                    .unwrap_or_else(|e| panic!("{e:?}\n{text}"));
+            }
+        }
+        for bad in [
+            source.replace("tail f32", "scale f32"),
+            source.replace("tail f32", "tail Item"),
+            source.replace("scale f32 fragment", "scale f32 vertex"),
+            source.replace("(return (select", "(var scale 0.0) (return (select"),
+            source.replace("mat2 vertex", "bool vertex"),
+            source.replace("unused f32", "unused void"),
+            source.replace("(fn gain", "(texture disabled fragment 1) (fn gain"),
+            source.replace("(fn gain", "(uniform big (array vec4 1024) fragment 2) (fn gain"),
+            source.replace("(fn gain", "(uniform old Item fragment 3) (uniform value f32 fragment 3) (fn gain"),
+        ] {
+            reject(&bad);
+        }
+    }
+}
+
+/// Check both limits after packing, with an entry that reads the first
+/// field only. Dead fields still contribute to the shared block layout.
+#[cfg(feature = "extended-rendering")]
+#[test]
+fn packed_uniform_field_and_byte_limits_include_unused_fields() {
+    let stage = GpuShaderStage::Fragment;
+    let source = |fields: &str| format!("(module {fields} (fragment fs () (returns vec4 (location 0)) (return (vec4 item0))))");
+    let fields = |n| (0..n).map(|i| format!("(uniform item{i} f32 fragment 0)")).collect::<String>();
+    let full = "(uniform item0 vec4 fragment 0) (uniform spare (array vec4 1023) fragment 0)";
+    for target in targets() {
+        for (declarations, expected) in [(fields(64), 256), (full.to_owned(), 16384)] {
+            let shader = compile_report(target, stage, "fs", &source(&declarations));
+            assert_eq!(shader.uniforms[0].byte_len, expected);
+            validate(&shader);
+        }
+        for declarations in [
+            fields(65),
+            format!("{full} (uniform extra f32 fragment 0)"),
+            format!("{} (uniform invalid (array f32 4) fragment 0)", fields(1)),
+        ] {
+            assert!(
+                Compiler::new(target)
+                    .unwrap()
+                    .compile(stage, &source(&declarations), "fs", MAX_SHADER_ARTIFACT_BYTES)
+                    .is_err()
+            );
         }
     }
 }

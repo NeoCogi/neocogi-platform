@@ -951,13 +951,23 @@ fn all_bindings(gpu: &mut IRenderDeviceWrapper, resources: &ComArc<IRenderResour
         let bytes = tint.into_iter().flat_map(f32::to_ne_bytes).collect::<Vec<_>>();
         let buffer = super::bind_uniform(gpu, resources.as_com_ref(), view, stage, 0, &bytes).unwrap();
         for slot in 0..uniforms {
-            gpu.bind_uniform_buffer(view.as_com_mut(), stage, slot, buffer.as_com_ref(), 0, 16)
-                .into_result()
-                .unwrap();
+            let size = if slot == 3 {
+                // A mat2 uses two padded columns. A dense read would
+                // leak the nonzero padding into the expected color.
+                let columns = [tint[0], tint[1], -7.0, -7.0, tint[2], tint[3], -7.0, -7.0];
+                let bytes = columns.into_iter().flat_map(f32::to_ne_bytes).collect::<Vec<_>>();
+                buffers.push(super::bind_uniform(gpu, resources.as_com_ref(), view, stage, slot, &bytes).unwrap());
+                32
+            } else {
+                gpu.bind_uniform_buffer(view.as_com_mut(), stage, slot, buffer.as_com_ref(), 0, 16)
+                    .into_result()
+                    .unwrap();
+                16
+            };
             bindings.push(GpuShaderBinding {
                 stage,
                 slot,
-                kind: GpuBindingKind::Uniform(16),
+                kind: GpuBindingKind::Uniform(size),
             });
         }
         buffers.push(buffer);

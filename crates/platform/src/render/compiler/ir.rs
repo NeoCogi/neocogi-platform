@@ -70,6 +70,19 @@ pub(crate) struct Resource {
     /// Declaration offset used for cross-stage diagnostics.
     pub offset: usize,
 }
+/// Lookup information for a single declared value. Both indices refer to
+/// the original module, before selection renumbers the reachable resources.
+#[cfg(feature = "extended-rendering")]
+#[derive(Clone, Debug)]
+pub(super) struct ValueUniform {
+    /// Physical block in the resource list.
+    pub(super) resource: usize,
+    /// Position of this declaration in the block.
+    pub(super) member: usize,
+    /// Type seen by source expressions before physical padding.
+    pub(super) logical: Ty,
+}
+
 /// Lexical local declaration. Parameters occupy the initial indices and are immutable.
 #[derive(Clone, Debug)]
 pub(crate) struct Local {
@@ -148,6 +161,9 @@ pub(crate) struct Module {
     pub modf_base: Option<usize>,
     /// Read-only stage/slot bindings, independent of selected output.
     pub resources: Vec<Resource>,
+    /// Names of fields in stage-local packed uniform blocks.
+    #[cfg(feature = "extended-rendering")]
+    pub(super) values: Vec<ValueUniform>,
     /// All validated helpers and entries, including inactive declarations.
     pub functions: Vec<Function>,
 }

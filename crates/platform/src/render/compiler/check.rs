@@ -4,6 +4,8 @@
 mod control;
 #[cfg(feature = "extended-rendering")]
 mod outputs;
+#[cfg(feature = "extended-rendering")]
+mod uniforms;
 use super::ir::*;
 use super::decimal::decimal;
 use super::{
@@ -224,8 +226,14 @@ impl Module {
         let mut module = Self::default();
 
         let mut bodies = Vec::new();
+        #[cfg(feature = "extended-rendering")]
+        let mut blocks = uniforms::Blocks::default();
         let limits = crate::render::shader::BindingLimits::profile(cfg!(feature = "extended-rendering"));
         let mut slots = [[0u16; 2]; 2];
+        #[cfg(feature = "extended-rendering")]
+        if root.list()?.len() > MAX_DECLARATIONS + 1 {
+            return Err(root.error("module declaration limit is 256").into());
+        }
         for node in &root.list()?[1..] {
             let values = node.list()?;
             if values.len() < 2 {
@@ -240,6 +248,10 @@ impl Module {
                 || builtin(&id).is_some()
             {
                 return Err(values[1].error("duplicate or reserved declaration name").into());
+            }
+            #[cfg(feature = "extended-rendering")]
+            if blocks.contains(&id) {
+                return Err(values[1].error("duplicate uniform value name").into());
             }
             match kind {
                 "struct" => {
@@ -293,22 +305,37 @@ impl Module {
                     let limit = if uniform { limits.uniforms } else { limits.textures };
                     let bits =
                         crate::render::shader::BindingLimits::mask(slot, count, limit).ok_or_else(|| node.error("binding range outside the stage limit"))?;
-                    if *mask & bits != 0 {
-                        return Err(node.error("duplicate resource binding or slot outside the stage limit").into());
+                    if cfg!(feature = "extended-rendering") && uniform && !matches!(ty, Ty::Struct(_)) {
+                        #[cfg(feature = "extended-rendering")]
+                        blocks.add(
+                            Field {
+                                name: id,
+                                ty,
+                                binding: None,
+                                offset: node.offset,
+                            },
+                            stage,
+                            slot,
+                            *mask & bits != 0,
+                        )?;
+                    } else {
+                        if *mask & bits != 0 {
+                            return Err(node.error("duplicate resource binding or slot outside the stage limit").into());
+                        }
+                        if uniform && (!matches!(ty, Ty::Struct(_)) || !module.uniform_type(&ty, true) || module.layout(&ty).1 > 16384) {
+                            return Err(node
+                                .error("uniform requires a named structure with portable std140 layout and at most 16 KiB")
+                                .into());
+                        }
+                        module.resources.push(Resource {
+                            name: id,
+                            ty,
+                            stage,
+                            slot,
+                            offset: node.offset,
+                        });
                     }
                     *mask |= bits;
-                    if uniform && (!matches!(ty, Ty::Struct(_)) || !module.uniform_type(&ty, true) || module.layout(&ty).1 > 16384) {
-                        return Err(node
-                            .error("uniform requires a named structure with portable std140 layout and at most 16 KiB")
-                            .into());
-                    }
-                    module.resources.push(Resource {
-                        name: id,
-                        ty,
-                        stage,
-                        slot,
-                        offset: node.offset,
-                    });
                 }
                 "fn" | "vertex" | "fragment" => {
                     if values.len() < 5 {
@@ -376,6 +403,8 @@ impl Module {
                 return Err(node.error("module declaration limit is 256").into());
             }
         }
+        #[cfg(feature = "extended-rendering")]
+        blocks.finish(&mut module, root)?;
         #[cfg(feature = "extended-rendering")]
         module.output_structures()?;
         #[cfg(feature = "extended-rendering")]
@@ -920,6 +949,10 @@ impl<'a, 'b> Checker<'a, 'b> {
     fn declare(&mut self, node: &Node<'_>, id: String, ty: Ty, mutable: bool, facts: Facts) -> Result<usize, CheckError> {
         let scope = self.scopes.last_mut().unwrap();
         let position = scope.binary_search_by(|&i| self.locals[i].name.cmp(&id));
+        #[cfg(feature = "extended-rendering")]
+        if self.module.value_uniform(&id).is_some() {
+            return Err(node.error("duplicate local or resource name").into());
+        }
         if position.is_ok() || self.module.resources.iter().any(|r| r.name == id) {
             return Err(node.error("duplicate local or resource name").into());
         }
@@ -1216,6 +1249,10 @@ impl<'a, 'b> Checker<'a, 'b> {
                         self.facts[i],
                     ));
                 }
+            }
+            #[cfg(feature = "extended-rendering")]
+            if let Some(uniform) = self.module.value_uniform(value) {
+                return Ok((self.uniform_value(uniform)?, UNKNOWN));
             }
             if let Some(i) = self.module.resources.iter().position(|r| r.name == value) {
                 if matches!(self.module.resources[i].ty, Ty::Texture(2..)) {

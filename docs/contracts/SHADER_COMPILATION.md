@@ -97,7 +97,7 @@ the native entry.
 | Form | Meaning |
 | --- | --- |
 | `(struct NAME (FIELD TYPE [ATTRS...])...)` | Ordered value structure; referenced types are declared first. |
-| `(uniform NAME TYPE STAGE SLOT)` | Named structure with portable WGSL/std140 layout, at most 16 KiB. |
+| `(uniform NAME TYPE STAGE SLOT)` | Named uniform block, or an ordinary value in the extended profile. The resulting block must fit 16 KiB. |
 | `(texture NAME STAGE SLOT [COUNT])` | Read-only float 2D texture with a paired sampler. Extended rendering accepts an optional count of consecutive pairs. |
 | `(fn NAME (PARAMS...) (returns TYPE) BODY...)` | Helper with forward calls and no recursion. Extended builds permit calls to `void` helpers. |
 | `(vertex NAME (PARAMS...) (returns TYPE [ATTRS...]) BODY...)` | Vertex entry requiring exactly one position builtin. |
@@ -162,6 +162,48 @@ portability (structure elements may contain arrays). Uniform matrix rows and arr
 strides must agree with std140; incompatible layouts reject before emission.
 Uniform reflection retains exact WGSL bytes, with native trailing padding private
 to the backend.
+
+### Packed uniform values
+
+A named structure reserves its entire stage-local uniform slot. In the
+extended profile, ordinary declarations with the same stage and slot
+pack into one buffer. The following fragment values all use slot 2.
+
+```lisp
+(uniform scale f32 fragment 2)
+(uniform enabled bool fragment 2)
+(uniform bias vec2 fragment 2)
+(uniform basis mat2 fragment 2)
+```
+
+In Python-like source, write `scale: uniform[f32, fragment, 2]` and
+declare the remaining fields in the same order. Read `scale` directly.
+Bind a single 48-byte range with `GpuBindingKind::Uniform(48)`.
+
+| Field | Byte offset | Host representation |
+|---|---:|---|
+| `scale` | 0 | One `f32` |
+| `enabled` | 4 | One `u32`, zero is false |
+| `bias` | 8 | Two `f32` components |
+| `basis` | 16, 32 | Two `f32` components followed by two padding words per column |
+
+Boolean vectors likewise use one unsigned word per component. Ordinary
+two-row matrices use a 16-byte column stride. Other numeric fields and
+arrays must satisfy the existing shared WGSL/std140 layout rules.
+For example `(array vec4 4)` is portable and `(array f32 4)` requires
+explicit padding in the element type. A named block keeps its own
+declared layout.
+
+The compiler groups declarations in source order even across intervening
+bindings. Each group becomes one private structure and one explicit
+uniform binding before body checking. Source and expanded declarations
+must each fit the 256-declaration bound. A block has at most 64 fields.
+A selected entry retains all fields of any block it reads, preserving
+offsets across entries. Unused blocks disappear. Slot and byte length
+in reflection describe the full block. The vertex and fragment stages
+can use the same slot number with different fields.
+
+### Literal and expression rules
 
 Both frontends use the same [decimal parser](../../crates/platform/src/render/compiler/decimal.rs)
 for binary32 literals. It scans the entire bounded token and stores 45 integer
