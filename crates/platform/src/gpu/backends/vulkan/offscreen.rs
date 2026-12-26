@@ -128,6 +128,14 @@ impl Offscreen {
         let mut pending = Vec::new();
         pending.try_reserve_exact(blocks.len()).map_err(|error| error.to_string())?;
         pending.extend(blocks.iter().cloned());
+        #[cfg(feature = "extended-rendering")]
+        let blit = output
+            .colors
+            .as_ref()
+            .and_then(|set| set.depth.as_ref())
+            .and_then(|depth| depth.init.region.as_ref().map(|transfer| (depth, transfer)))
+            .map(|(depth, transfer)| depth_regions(depth, transfer).map(|regions| (depth, transfer, regions)))
+            .transpose()?;
         let framebuffer = output.framebuffer();
         let size = <Backend as crate::gpu::native::NativeResources>::image_size(&output.image);
         let extent = vk::Extent2D {
@@ -204,6 +212,10 @@ impl Offscreen {
         // SAFETY: Recording began above and every admitted block left this render pass active.
         unsafe {
             device.cmd_end_render_pass(self.command_buffer);
+            #[cfg(feature = "extended-rendering")]
+            if let Some((depth, transfer, regions)) = blit {
+                blit_depth(device, self.command_buffer, depth, transfer, &regions);
+            }
             device
                 .end_command_buffer(self.command_buffer)
                 .map_err(|e| format!("end offscreen commands: {e:?}"))?;
@@ -299,7 +311,7 @@ unsafe fn initialize(device: &ash::Device, command: vk::CommandBuffer, image: &I
             Access::COLOR_ATTACHMENT_READ,
         )
     };
-    let stages = Stage::VERTEX_SHADER | Stage::FRAGMENT_SHADER | tests;
+    let stages = Stage::VERTEX_SHADER | Stage::FRAGMENT_SHADER | tests | Stage::TRANSFER;
     let dst = image.native.raw;
     let src = previous.native.raw;
     let read = Layout::SHADER_READ_ONLY_OPTIMAL;
@@ -307,7 +319,7 @@ unsafe fn initialize(device: &ash::Device, command: vk::CommandBuffer, image: &I
     let to = Layout::TRANSFER_DST_OPTIMAL;
     let before = [
         transition(dst, Layout::UNDEFINED, to, Access::empty(), Access::TRANSFER_WRITE),
-        transition(src, read, from, Access::SHADER_READ | writes, Access::TRANSFER_READ),
+        transition(src, read, from, Access::SHADER_READ | Access::TRANSFER_WRITE | writes, Access::TRANSFER_READ),
     ];
     let after = [
         transition(dst, to, target, Access::TRANSFER_WRITE, reads | writes),
@@ -318,6 +330,85 @@ unsafe fn initialize(device: &ash::Device, command: vk::CommandBuffer, image: &I
     unsafe {
         device.cmd_pipeline_barrier(command, stages, Stage::TRANSFER, vk::DependencyFlags::empty(), &[], &[], &before);
         device.cmd_copy_image(command, src, from, dst, to, &[copy]);
+        device.cmd_pipeline_barrier(command, Stage::TRANSFER, stages, vk::DependencyFlags::empty(), &[], &[], &after);
+    }
+}
+
+/// Convert each bounded rectangle before beginning native recording.
+/// Source endpoints encode both flips. All tiles refer to the same plane.
+#[cfg(feature = "extended-rendering")]
+fn depth_regions(depth: &crate::gpu::blit::DepthTarget<Image>, transfer: &crate::gpu::blit::DepthBlit<Image>) -> Result<Vec<vk::ImageBlit>> {
+    let mut result = Vec::new();
+    let tiles = transfer.regions();
+    result.try_reserve_exact(tiles.len()).map_err(|e| e.to_string())?;
+    let aspect = if depth.init.format.info().is_ok_and(|i| i.class == crate::gpu::abi::GpuTextureClass::Depth) {
+        vk::ImageAspectFlags::DEPTH
+    } else {
+        vk::ImageAspectFlags::DEPTH | vk::ImageAspectFlags::STENCIL
+    };
+    let layers = vk::ImageSubresourceLayers::default().aspect_mask(aspect).layer_count(1);
+    let edges = |x: [i32; 2], y: [i32; 2]| [vk::Offset3D { x: x[0], y: y[0], z: 0 }, vk::Offset3D { x: x[1], y: y[1], z: 1 }];
+    for (x, y) in tiles {
+        result.push(
+            vk::ImageBlit::default()
+                .src_subresource(layers)
+                .dst_subresource(layers)
+                .src_offsets(edges(x.src, y.src))
+                .dst_offsets(edges(x.dst, y.dst)),
+        );
+    }
+    Ok(result)
+}
+
+/// Copy a checked depth or stencil region after the destination's load
+/// and clear operations. Packed storage uses one transition for both aspects.
+///
+/// # Safety
+/// The command buffer belongs to this device, outside a render pass.
+/// Both images are distinct, format-compatible and retained by the
+/// submitted output. Both are in shader-read layout on this queue.
+#[cfg(feature = "extended-rendering")]
+unsafe fn blit_depth(
+    device: &ash::Device,
+    command: vk::CommandBuffer,
+    depth: &crate::gpu::blit::DepthTarget<Image>,
+    transfer: &crate::gpu::blit::DepthBlit<Image>,
+    regions: &[vk::ImageBlit],
+) {
+    use vk::{AccessFlags as Access, ImageLayout as Layout, PipelineStageFlags as Stage};
+    let aspect = regions[0].src_subresource.aspect_mask;
+    let range = vk::ImageSubresourceRange::default().aspect_mask(aspect).level_count(1).layer_count(1);
+    let transition = |image, old, new, before, after| {
+        vk::ImageMemoryBarrier::default()
+            .src_queue_family_index(vk::QUEUE_FAMILY_IGNORED)
+            .dst_queue_family_index(vk::QUEUE_FAMILY_IGNORED)
+            .image(image)
+            .subresource_range(range)
+            .old_layout(old)
+            .new_layout(new)
+            .src_access_mask(before)
+            .dst_access_mask(after)
+    };
+    let dst = depth.image.native.raw;
+    let src = transfer.source.native.raw;
+    let read = Layout::SHADER_READ_ONLY_OPTIMAL;
+    let from = Layout::TRANSFER_SRC_OPTIMAL;
+    let to = Layout::TRANSFER_DST_OPTIMAL;
+    let stages = Stage::VERTEX_SHADER | Stage::FRAGMENT_SHADER | Stage::EARLY_FRAGMENT_TESTS | Stage::LATE_FRAGMENT_TESTS | Stage::TRANSFER;
+    let prior = Access::SHADER_READ | Access::TRANSFER_WRITE | Access::DEPTH_STENCIL_ATTACHMENT_WRITE;
+    let before = [
+        transition(src, read, from, prior, Access::TRANSFER_READ),
+        transition(dst, read, to, prior, Access::TRANSFER_WRITE),
+    ];
+    let after = [
+        transition(src, from, read, Access::TRANSFER_READ, Access::SHADER_READ),
+        transition(dst, to, read, Access::TRANSFER_WRITE, Access::SHADER_READ),
+    ];
+    // SAFETY: the physical device supports BLIT_SRC and BLIT_DST for
+    // this exact format, and both coordinate ranges were checked.
+    unsafe {
+        device.cmd_pipeline_barrier(command, stages, Stage::TRANSFER, vk::DependencyFlags::empty(), &[], &[], &before);
+        device.cmd_blit_image(command, src, from, dst, to, regions, vk::Filter::NEAREST);
         device.cmd_pipeline_barrier(command, Stage::TRANSFER, stages, vk::DependencyFlags::empty(), &[], &[], &after);
     }
 }

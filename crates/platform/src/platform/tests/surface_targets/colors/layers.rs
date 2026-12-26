@@ -208,7 +208,7 @@ fn sparse_outputs_to_one_array_preserve_aliases_and_reject_an_invalid_load_atomi
     assert_eq!(read(&mut device, &second, 0, NC_OK), [RED; 8]);
 
     // Same storage, different planes. A full blit defines the first one.
-    blit_color(&mut device, &second, &first, SCALED, NC_OK);
+    blit(&mut device, &second, &first, SCALED, NC_OK);
     assert_eq!(read(&mut device, &first, 0, NC_OK), [RED; 8]);
     let b = export(&mut device, &attachment).unwrap();
     submit(&mut device, &both, pass(5, 4), vec![], NC_OK);

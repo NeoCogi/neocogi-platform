@@ -1205,16 +1205,36 @@ receipt. The compact profile reports `RENDER_E_UNSUPPORTED`.
 ### Blit between offscreen surfaces
 
 Check `GpuFeature::Blit` and submit a `GpuBlit` through `IRenderTargets`.
-Both surfaces must belong to this device. Select any occupied
-color location on each explicit target, or `Color(0)` on a convenience
+Both surfaces must belong to this device. For color, select any occupied
+location on each explicit target, or `Color(0)` on a convenience
 image surface. Two distinct slots of one target can be the endpoints.
 Only the destination storage advances. The operation rejects the
 window at either endpoint. Like host readback,
 a blit uses the authority of the surface even if the attachment is private.
 
 Check `blit_src` for the source format and `blit_dst` for the destination
-with `IGpuCapabilities::format`. Both endpoints must belong to the same
-numeric class. A transfer can expand an `R16Sint` value to `Rgba8Sint`,
+with `IGpuCapabilities::format`. For depth and stencil these fields
+guarantee a whole-image copy at equal size. Choose the same format and
+point at both ends, use `Nearest` and disable flipping. Select `Depth`
+for a pure depth format, `Stencil` for `Stencil8` and `DepthStencil` for
+a packed format. A packed source with either aspect discarded returns
+`NC_E_NOT_FOUND`. A successful copy stores both aspects together.
+
+GLES and Vulkan with both native blit format flags also support
+subrectangles, scaling and flips for these planes. wgpu requires a
+whole image. Nearest selection uses integer destination pixel centers.
+A regional depth or stencil copy groups these selections into short
+magnifications or consecutive runs so rounding cannot sample an adjacent
+texel at a large offset. Coordinates including the far edge may be at
+most 32,768. At most 4,096 rectangles may be needed after grouping
+both axes. A request beyond these limits returns `RENDER_E_UNSUPPORTED`
+before issuing any commands.
+Overlapping regions of the same plane return `NC_E_INVALID_ARG`.
+Outside a partial write the previous stored values survive. Missing
+depth initializes to one and missing stencil to zero before the result
+becomes visible. These operations do not grant CPU readback.
+
+Both color endpoints must belong to the same numeric class. A transfer can expand an `R16Sint` value to `Rgba8Sint`,
 for example. Missing green and blue channels are zero and missing alpha
 is one. Use `Nearest` for signed and unsigned integers. A class mismatch
 or linear integer filter returns `NC_E_INVALID_ARG` before writing.

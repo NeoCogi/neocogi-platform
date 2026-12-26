@@ -146,6 +146,8 @@ struct MultiColor {
     reads: crate::gpu::blit::Colors<FramebufferAllocation>,
     /// The depth source has no color read buffer.
     depth_read: Option<FramebufferAllocation>,
+    /// Independent source for a regional transfer after preserving the destination.
+    region_read: Option<FramebufferAllocation>,
 }
 
 /// GL draw-buffer index i must name COLOR_ATTACHMENTi or NONE.
@@ -173,7 +175,7 @@ impl Drop for OutputState {
             .colors
             .take()
             .into_iter()
-            .flat_map(|colors| colors.reads.into_iter().flatten().chain(colors.depth_read))
+            .flat_map(|colors| colors.reads.into_iter().flatten().chain(colors.depth_read).chain(colors.region_read))
         {
             if let Err(SendError(packet)) = self.retired.send(generic::Retirement::Framebuffer(read)) {
                 drop(packet);
@@ -420,6 +422,13 @@ impl GLRenderer {
             .map(Output::read_framebuffer)
             .transpose()
             .map_err(|e| e.to_string())?;
+        let region_read = set
+            .depth
+            .as_ref()
+            .and_then(|d| d.init.region.as_ref())
+            .map(|blit| Output::read_framebuffer(&blit.source))
+            .transpose()
+            .map_err(|e| e.to_string())?;
         let allocation = FramebufferAllocation {
             core: self.core.clone(),
             // SAFETY: allocation selected the owning context. The local guard
@@ -463,7 +472,7 @@ impl GLRenderer {
         Ok(Output {
             state: Rc::new(OutputState {
                 image,
-                colors: Some(MultiColor { set, reads, depth_read }),
+                colors: Some(MultiColor { set, reads, depth_read, region_read }),
                 allocation: Some(allocation),
                 retired: self.generic.sender(),
             }),
@@ -613,6 +622,24 @@ impl GLRenderer {
                         self.gl.clear_depth_f32(depth.init.clear);
                         self.gl.clear_stencil(i32::from(depth.init.stencil));
                         self.gl.clear(all & !load);
+                    }
+                    if let Some(transfer) = &depth.init.region {
+                        let read = colors.region_read.as_ref().expect("prepared transfer framebuffer");
+                        self.gl.bind_framebuffer(glow::READ_FRAMEBUFFER, Some(read.raw));
+                        for (x, y) in transfer.regions() {
+                            self.gl.blit_framebuffer(
+                                x.src[0],
+                                y.src[0],
+                                x.src[1],
+                                y.src[1],
+                                x.dst[0],
+                                y.dst[0],
+                                x.dst[1],
+                                y.dst[1],
+                                all,
+                                glow::NEAREST,
+                            );
+                        }
                     }
                 }
                 restore();

@@ -288,6 +288,7 @@ impl NativeResources for Backend {
             if !flags.contains(required) {
                 return None;
             }
+            color.depth_blit_regions = depth && flags.contains(vk::FormatFeatureFlags::BLIT_SRC | vk::FormatFeatureFlags::BLIT_DST);
             core.instance.get_physical_device_image_format_properties(
                 core.physical,
                 native,

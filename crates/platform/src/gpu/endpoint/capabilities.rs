@@ -478,10 +478,10 @@ impl IGpuCapabilities for Capabilities {
             .map_or((0, 1, no), |v| (v.bytes, v.alignment, if v.blend { attachment } else { no }));
         #[cfg(not(feature = "extended-rendering"))]
         let (color_bytes_per_sample, color_alignment, blend) = (0, 1, no);
-        let blit = if attachment == no || !format.info().is_ok_and(|i| i.color_renderable) {
-            no
-        } else {
+        let blit = if attachment != no && format.info().is_ok_and(|i| i.color_renderable) {
             GpuSupport::Emulated
+        } else {
+            attachment
         };
         ComResult::Ok(GpuFormatSupport {
             color_bytes_per_sample,

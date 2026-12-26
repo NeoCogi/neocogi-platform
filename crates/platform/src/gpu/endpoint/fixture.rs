@@ -741,7 +741,11 @@ fn resource_capabilities_are_detached_and_bound_to_the_active_profile() {
                         supported(color || depth_target)
                     }
                 );
-                let blit = if color { GpuSupport::Emulated } else { supported(color) };
+                let blit = if color || stencil_target {
+                    GpuSupport::Emulated
+                } else {
+                    supported(depth_target)
+                };
                 assert_eq!([row.blit_src, row.blit_dst], [blit; 2]);
                 assert_eq!(row.blend, supported(color && !integer));
             }

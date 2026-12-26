@@ -243,7 +243,7 @@ fn exported_images_intersect_rights_and_copy_exact_native_revisions() {
         op.load = GpuLoad::DontCare;
         submit(&mut device, &target, init, vec![], NC_OK);
         if mask == both {
-            blit_color(&mut device, &target, &surface, SCALED, NC_OK);
+            blit(&mut device, &target, &surface, SCALED, NC_OK);
             let snapshot = device.completed_image(surface.as_com_ref()).into_result().unwrap();
             assert_eq!(
                 device

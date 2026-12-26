@@ -1,6 +1,10 @@
 //! Fully checked offscreen color operations. The physical output is always
 //! new, even when the source and old destination share a storage identity.
 use super::abi::*;
+#[cfg(not(feature = "wgpu"))]
+mod nearest;
+#[cfg(not(feature = "wgpu"))]
+pub(crate) use nearest::DepthBlit;
 use neocogi_com_sdk::{NcStatus, NC_E_INVALID_ARG, NC_E_OUT_OF_RANGE};
 use std::rc::Rc;
 
@@ -50,6 +54,10 @@ pub(crate) struct DepthInit<I> {
     pub(crate) stencil: u8,
     /// Copy from previous only for these aspects. Initialize the rest.
     pub(crate) load: Aspects,
+    /// Whole equal-size copies use the existing load path. A regional
+    /// transfer first preserves or initializes the rest of the plane.
+    #[cfg(not(feature = "wgpu"))]
+    pub(crate) region: Option<DepthBlit<I>>,
     /// Load pins a different physical image until the copy retires.
     pub(crate) previous: Option<Rc<I>>,
 }
@@ -139,7 +147,7 @@ impl<I> AttachmentSet<I> {
     }
 }
 
-/// One authenticated color image and checked transform.
+/// One authenticated image and checked transform.
 pub(crate) struct Blit<I> {
     /// The exact source version visible to the host on acceptance.
     pub(crate) source: Rc<I>,
@@ -148,7 +156,7 @@ pub(crate) struct Blit<I> {
 }
 
 /// Prove endpoint additions fit i32 before constructing driver coordinates.
-fn check_rect(r: Rect, size: Size) -> Result<(), NcStatus> {
+pub(crate) fn check_rect(r: Rect, size: Size) -> Result<(), NcStatus> {
     if r.x < 0 || r.y < 0 || r.width <= 0 || r.height <= 0 {
         return Err(NC_E_INVALID_ARG);
     }

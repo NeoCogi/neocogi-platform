@@ -3,6 +3,7 @@
 use super::*;
 use crate::gpu::{blit::Aspects, resource::attachment};
 use neocogi_com_sdk::ComOption;
+mod depth;
 mod present;
 mod snapshot;
 pub(super) use snapshot::Export;
@@ -162,7 +163,18 @@ fn depth_pass<B: NativeResources>(
     }
     let previous = if load.any() { Some(plane.image.clone().ok_or(RENDER_E_STATE)?) } else { None };
     let format = contents.desc.texture.format;
-    Ok((Some(DepthInit { format, clear, stencil, load, previous }), store))
+    Ok((
+        Some(DepthInit {
+            format,
+            clear,
+            stencil,
+            load,
+            previous,
+            #[cfg(not(feature = "wgpu"))]
+            region: None,
+        }),
+        store,
+    ))
 }
 
 /// The window has no history. Both color and depth must be initialized
@@ -319,6 +331,9 @@ impl<B: NativeResources, D: Driver<B>> IRenderTargets for Device<B, D> {
         };
         let result = (|| {
             self.render.require_idle()?;
+            if !matches!(blit.src, GpuAttachmentPoint::Color(_)) || !matches!(blit.dst, GpuAttachmentPoint::Color(_)) {
+                return Ok((self.blit_depth(src, dst, blit)?, None));
+            }
             let source = stored(&self.resources, self.resources.surfaces.get(src)?, blit.src)?.ok_or(NC_E_NOT_FOUND)?;
             let destination = self.resources.surfaces.get(dst)?;
             let size = destination.image_size.ok_or(RENDER_E_UNSUPPORTED)?;

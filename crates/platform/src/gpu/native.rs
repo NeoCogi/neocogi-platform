@@ -18,6 +18,9 @@ pub struct AttachmentLimits {
     pub alignment: u32,
     /// The attachment accepts fixed-function blending.
     pub blend: bool,
+    /// Allow nearest subrectangles and flips on non-color storage.
+    /// Same-size whole-image copies need only the usual load operations.
+    pub depth_blit_regions: bool,
 }
 #[cfg(feature = "extended-rendering")]
 impl AttachmentLimits {
@@ -38,6 +41,7 @@ impl AttachmentLimits {
             bytes: 0,
             alignment: 1,
             blend: info.class == GpuTextureClass::Float,
+            depth_blit_regions: !cfg!(feature = "wgpu"),
         })
     }
 }

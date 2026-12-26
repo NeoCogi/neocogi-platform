@@ -431,11 +431,11 @@ fn color_formats_preserve_clear_load_and_export_bytes() {
         let dest = color_target(&mut device, format);
         let can_blit = support.blit_src != GpuSupport::Unsupported && support.blit_dst != GpuSupport::Unsupported;
         let expected = if can_blit { NC_OK } else { RENDER_E_UNSUPPORTED };
-        blit_color(&mut device, &surface, &dest, SCALED, expected);
+        blit(&mut device, &surface, &dest, SCALED, expected);
         if can_blit {
             check_texels(&mut device, &dest, 0, &pixel);
             if info.class != Class::Float {
-                blit_color(&mut device, &surface, &dest, GpuBlit { filter: GpuFilter::Linear, ..SCALED }, NC_E_INVALID_ARG);
+                blit(&mut device, &surface, &dest, GpuBlit { filter: GpuFilter::Linear, ..SCALED }, NC_E_INVALID_ARG);
                 check_texels(&mut device, &dest, 0, &pixel);
             }
         }
@@ -617,13 +617,7 @@ fn sized_color(device: &mut ComBox<IRenderDeviceAbi>, format: F, extent: Size) -
 
 /// The completion must refer to the newly accepted destination, even
 /// when the previous version was reused as the source of the transfer.
-fn blit_color(
-    device: &mut ComBox<IRenderDeviceAbi>,
-    source: &ComArc<IRenderSurfaceAbi>,
-    dest: &ComArc<IRenderSurfaceAbi>,
-    region: GpuBlit,
-    expected: NcStatus,
-) {
+fn blit(device: &mut ComBox<IRenderDeviceAbi>, source: &ComArc<IRenderSurfaceAbi>, dest: &ComArc<IRenderSurfaceAbi>, region: GpuBlit, expected: NcStatus) {
     let work = device
         .query_mut::<IRenderTargetsAbi>()
         .unwrap()
@@ -664,17 +658,17 @@ fn blit_converts_channels_within_one_color_class_and_preserves_partial_writes() 
         submit(&mut device, &src, init, vec![], NC_OK);
         let left = Rect { width: 2, ..FULL };
         let linear = if from == F::R8Unorm { GpuFilter::Linear } else { GpuFilter::Nearest };
-        blit_color(&mut device, &src, &dst, GpuBlit { dst_rect: left, filter: linear, ..SCALED }, NC_OK);
+        blit(&mut device, &src, &dst, GpuBlit { dst_rect: left, filter: linear, ..SCALED }, NC_OK);
         let zero = [0; 4];
         let half = [result, result, zero, zero, result, result, zero, zero];
         assert_eq!(read(&mut device, &dst, 0, NC_OK), half);
         if from != F::R8Unorm && support(F::Rgba8Unorm).blit_src != GpuSupport::Unsupported {
             let float = color_target(&mut device, F::Rgba8Unorm);
             submit(&mut device, &float, pass(1, 0), vec![], NC_OK);
-            blit_color(&mut device, &float, &dst, SCALED, NC_E_INVALID_ARG);
+            blit(&mut device, &float, &dst, SCALED, NC_E_INVALID_ARG);
             assert_eq!(read(&mut device, &dst, 0, NC_OK), half);
         }
-        blit_color(
+        blit(
             &mut device,
             &dst,
             &dst,
@@ -721,7 +715,7 @@ fn nearest_blit_does_not_leak_the_adjacent_id_at_large_coordinates() {
         op.clear = clear;
         submit(&mut device, &seed, init, vec![], NC_OK);
         let selected = rect(4096, 1);
-        blit_color(
+        blit(
             &mut device,
             &seed,
             &src,
@@ -733,7 +727,7 @@ fn nearest_blit_does_not_leak_the_adjacent_id_at_large_coordinates() {
             NC_OK,
         );
         for flip_x in [false, true] {
-            blit_color(
+            blit(
                 &mut device,
                 &src,
                 &dst,
