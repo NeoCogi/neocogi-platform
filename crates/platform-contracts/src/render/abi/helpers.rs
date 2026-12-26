@@ -150,7 +150,8 @@ impl GpuSampledType {
         self == Self::FLOAT_2D
             || extended
                 && matches!(self.dimension, D::D2 | D::D3 | D::Cube | D::D2Array)
-                && matches!(self.sample, GpuSampleType::Float | GpuSampleType::Sint | GpuSampleType::Uint)
+                && (matches!(self.sample, GpuSampleType::Float | GpuSampleType::Sint | GpuSampleType::Uint)
+                    || self.dimension != D::D3 && matches!(self.sample, GpuSampleType::Depth | GpuSampleType::Shadow))
     }
 
     /// Lanes in a size query or an exact coordinate for this shader type.

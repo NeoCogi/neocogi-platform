@@ -368,11 +368,12 @@ impl Writer<'_> {
             D::D2Array => (spirv::Dim::Dim2D, 1),
             _ => (spirv::Dim::Dim2D, 0),
         };
+        let depth = u32::from(sampled.sample == crate::render::abi::GpuSampleType::Shadow);
         let image = self.id();
         instruction(
             &mut self.declarations,
             Op::TypeImage,
-            &[image, component, dim as u32, 0, array, 0, 1, spirv::ImageFormat::Unknown as u32],
+            &[image, component, dim as u32, depth, array, 0, 1, spirv::ImageFormat::Unknown as u32],
         );
         image
     }
@@ -395,6 +396,17 @@ impl Writer<'_> {
         for r in self.m.bindings() {
             let group = if r.stage == GpuShaderStage::Vertex { 0 } else { 2 };
             let pair = if let ProgramType::Texture { sampled: _sampled, .. } = self.m.rows.kind(r.type_id) {
+                // A raw depth read has the same OpTypeImage as a floating
+                // color read. Avoid duplicate non-aggregate types.
+                #[cfg(feature = "extended-rendering")]
+                let _sampled = if _sampled.sample == crate::render::abi::GpuSampleType::Depth {
+                    crate::render::abi::GpuSampledType {
+                        sample: crate::render::abi::GpuSampleType::Float,
+                        .._sampled
+                    }
+                } else {
+                    _sampled
+                };
                 let (image_type, sampled_type) = (float_image, float_sampled);
                 #[cfg(feature = "extended-rendering")]
                 let (image_type, sampled_type) = if _sampled == crate::render::abi::GpuSampledType::FLOAT_2D {
@@ -1286,19 +1298,33 @@ impl Writer<'_> {
         (p, valid)
     }
 
+    /// The raw depth component occupies lane zero in a vector result.
+    /// Only color operations consume the channel selection table.
+    fn color_or_depth(&mut self, b: &mut Body, _index: usize, op: Op, t: &Ty, args: &[u32]) -> u32 {
+        #[cfg(feature = "extended-rendering")]
+        if t.lanes() == 1 {
+            let read = self.value(b, op, &Ty::Vector(Scalar::Float, 4), args);
+            return self.value(b, Op::CompositeExtract, t, &[read, 0]);
+        }
+        let read = self.value(b, op, t, args);
+        #[cfg(feature = "extended-rendering")]
+        let read = self.channels(b, _index, read, t);
+        read
+    }
+
     /// Emits portable intrinsics or their explicit image guards.
     fn intrinsic(&mut self, b: &mut Body, op: Builtin, t: &Ty, args: &[ExprId]) -> u32 {
         use Builtin::*;
         #[cfg(feature = "extended-rendering")]
-        let (op, args, offset) = if let Texture(image) = op
-            && let Some(base) = image.without_offset()
+        let (args, offset) = if let Texture(image) = op
+            && image.has_offset()
         {
             let (&constant, rest) = args.split_last().expect("checked offset");
-            let append_layer = base == TextureOp::Load
+            let append_layer = image == TextureOp::LoadOffset
                 && matches!(self.m.result(rest[0]), Ty::Texture(s, _) if s.dimension == crate::render::abi::GpuTextureDimension::D2Array);
-            (Texture(base), rest, Some(self.image_offset(constant, append_layer)))
+            (rest, Some(self.image_offset(constant, append_layer)))
         } else {
-            (op, args, None)
+            (args, None)
         };
         let mut values = args.iter().map(|&e| self.expr(b, e)).collect::<Vec<_>>();
         if let Texture(op) = op {
@@ -1312,7 +1338,27 @@ impl Writer<'_> {
             let Ty::Texture(kind, _) = *self.m.result(args[0]) else {
                 unreachable!("validated image")
             };
-            if !matches!(op, Load | Dimensions) {
+            if let Sample {
+                lod, projected: _projected, comparison, ..
+            } = op
+            {
+                #[cfg(feature = "extended-rendering")]
+                if _projected {
+                    // Split a single evaluated position into spatial axes
+                    // and Q. Explicit gradients already describe the result.
+                    let float = Ty::Scalar(Scalar::Float);
+                    let last = u32::from(self.m.result(args[1]).lanes() - 1);
+                    let q = self.value(b, Op::CompositeExtract, &float, &[values[1], last]);
+                    let width = kind.extent_width();
+                    let spatial = Ty::Vector(Scalar::Float, width);
+                    let select = [values[1], values[1], 0, 1, 2];
+                    let uv = self.value(b, Op::VectorShuffle, &spatial, &select[..2 + usize::from(width)]);
+                    let divisor = self.splat(b, q, &spatial);
+                    values[1] = self.value(b, Op::FDiv, &spatial, &[uv, divisor]);
+                    if comparison {
+                        values[2] = self.value(b, Op::FDiv, &float, &[values[2], q]);
+                    }
+                }
                 #[cfg(feature = "extended-rendering")]
                 if kind.dimension == crate::render::abi::GpuTextureDimension::D2Array {
                     // Vulkan may round half layers to even. Apply ES rounding
@@ -1330,46 +1376,56 @@ impl Writer<'_> {
                 let sampler = self.raw_value(b, Op::Load, self.sampler, &[sampler]);
                 let sampled = self.raw_value(b, Op::SampledImage, sampled_type, &[image, sampler]);
                 use spirv::ImageOperands as Flags;
-                let mut operands = [sampled, values[1], 0, 0, 0, 0];
-                let (instruction, count) = match op {
-                    Sample => (Op::ImageSampleImplicitLod, 3),
-                    SampleLevel => {
-                        operands[2] = Flags::LOD.bits();
-                        operands[3] = values[2];
-                        (Op::ImageSampleExplicitLod, 4)
+                // Dref instructions insert the reference immediately before
+                // the image-operands mask. Extra operands follow mask order.
+                let mut operands = [sampled, values[1], 0, 0, 0, 0, 0];
+                let mask = 2 + usize::from(comparison);
+                if comparison {
+                    operands[2] = values[2];
+                }
+                let mut count = mask + 1;
+                match lod {
+                    TextureLod::Implicit => {}
+                    TextureLod::Level => {
+                        operands[mask] = Flags::LOD.bits();
+                        operands[count] = values[mask];
+                        count += 1;
                     }
                     #[cfg(feature = "extended-rendering")]
-                    SampleBias => {
-                        // Device-independent symmetric bias limit.
+                    TextureLod::Bias => {
                         let float = Ty::Scalar(Scalar::Float);
                         let lo = self.constant(&float, (-2.0f32).to_bits());
                         let hi = self.constant(&float, 2.0f32.to_bits());
-                        operands[2] = Flags::BIAS.bits();
-                        operands[3] = self.value(b, Op::ExtInst, &float, &[self.ext, Glsl::FClamp as u32, values[2], lo, hi]);
-                        (Op::ImageSampleImplicitLod, 4)
+                        operands[mask] = Flags::BIAS.bits();
+                        operands[count] = self.value(b, Op::ExtInst, &float, &[self.ext, Glsl::FClamp as u32, values[mask], lo, hi]);
+                        count += 1;
                     }
                     #[cfg(feature = "extended-rendering")]
-                    SampleGrad => {
-                        operands[2] = Flags::GRAD.bits();
-                        operands[3..5].copy_from_slice(&values[2..4]);
-                        (Op::ImageSampleExplicitLod, 5)
+                    TextureLod::Grad => {
+                        operands[mask] = Flags::GRAD.bits();
+                        operands[count..count + 2].copy_from_slice(&values[mask..mask + 2]);
+                        count += 2;
                     }
-                    _ => unreachable!("checked filtered sample"),
-                };
-                // SPIR-V orders operands by ascending mask bit. Omit
-                // the mask entirely for an ordinary implicit sample.
+                    #[cfg(not(feature = "extended-rendering"))]
+                    _ => unreachable!("extended sample"),
+                }
                 #[cfg(feature = "extended-rendering")]
-                let count = if let Some(offset) = offset {
-                    operands[2] |= Flags::CONST_OFFSET.bits();
+                if let Some(offset) = offset {
+                    operands[mask] |= Flags::CONST_OFFSET.bits();
                     operands[count] = offset;
-                    count + 1
-                } else {
-                    count
+                    count += 1;
+                }
+                let count = if operands[mask] == 0 { mask } else { count };
+                let instruction = match (comparison, matches!(lod, TextureLod::Level | TextureLod::Grad)) {
+                    (false, false) => Op::ImageSampleImplicitLod,
+                    (false, true) => Op::ImageSampleExplicitLod,
+                    (true, false) => Op::ImageSampleDrefImplicitLod,
+                    (true, true) => Op::ImageSampleDrefExplicitLod,
                 };
-                let count = if operands[2] == 0 { 2 } else { count };
-                let read = self.value(b, instruction, t, &operands[..count]);
-                #[cfg(feature = "extended-rendering")]
-                let read = self.channels(b, i, read, t);
+                if comparison {
+                    return self.value(b, instruction, t, &operands[..count]);
+                }
+                let read = self.color_or_depth(b, i, instruction, t, &operands[..count]);
                 return read;
             }
             #[cfg(not(feature = "extended-rendering"))]
@@ -1378,7 +1434,7 @@ impl Writer<'_> {
             // comparison. Its bits are never used in a native query.
             #[cfg(feature = "extended-rendering")]
             let (level, guard) = {
-                let pos = if op == Load { 2 } else { 1 };
+                let pos = if op == Dimensions { 1 } else { 2 };
                 if let Some(&lod) = values.get(pos) {
                     let u = if self.m.result(args[pos]) == &Ty::Scalar(Scalar::Uint) {
                         lod
@@ -1425,9 +1481,7 @@ impl Writer<'_> {
                 } else {
                     coordinate
                 };
-                let read = self.value(b, Op::ImageFetch, t, &[image, coordinate, spirv::ImageOperands::LOD.bits(), level]);
-                #[cfg(feature = "extended-rendering")]
-                let read = self.channels(b, i, read, t);
+                let read = self.color_or_depth(b, i, Op::ImageFetch, t, &[image, coordinate, spirv::ImageOperands::LOD.bits(), level]);
                 self.end_image_guard(b, t, before, merge, read, empty)
             };
             #[cfg(feature = "extended-rendering")]

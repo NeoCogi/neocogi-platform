@@ -51,11 +51,15 @@ fn encode(view: ProgramView<'_>, limit: usize, _layout: crate::render::compiler:
         for id in 0..view.tables().resources.len() {
             if let Some(info) = view.sampled_texture(id as u32)
                 && info.uses_sample
-                && info.sampled.sample != crate::render::abi::GpuSampleType::Float
+                && matches!(
+                    info.sampled.sample,
+                    crate::render::abi::GpuSampleType::Sint | crate::render::abi::GpuSampleType::Uint
+                )
             {
                 return Err(CompileError::Invalid("WGSL integer textures require load or dimensions".into()));
             }
         }
+        validate_depth_reads(view.tables())?;
         if view.writes_builtin(ProgramBuiltinIo::PointSize) {
             return Err(CompileError::Invalid("WGSL vertex shaders cannot output point_size".into()));
         }
@@ -172,8 +176,14 @@ impl Dialect for Writer<'_, Wgsl> {
                 } else {
                     "2d"
                 };
+                use crate::render::abi::GpuSampleType as S;
+                let texture = match sampled.sample {
+                    S::Shadow | S::Depth => format!("texture_depth_{dimension}"),
+                    _ => format!("texture_{dimension}<{scalar}>"),
+                };
+                let sampler = if sampled.sample == S::Shadow { "sampler_comparison" } else { "sampler" };
                 self.line(format!(
-                    "@group({group}) @binding({}) var {name}: texture_{dimension}<{scalar}>;\n@group({group}) @binding({}) var nc_sampler{i}: sampler;",
+                    "@group({group}) @binding({}) var {name}: {texture};\n@group({group}) @binding({}) var nc_sampler{i}: {sampler};",
                     r.slot * 2,
                     r.slot * 2 + 1
                 ));
@@ -383,4 +393,37 @@ impl Writer<'_, Wgsl> {
     fn runtime_name(&self, ty: &Ty) -> String {
         format!("nc_runtime_{}", self.ty(ty).replace(['<', '>'], ""))
     }
+}
+
+/// WGSL has no depth gradient or bias overload. Its explicit comparison
+/// level is fixed to zero and raw depth takes an integer level. Keep an
+/// exact subset without silently changing the source's LOD calculation.
+#[cfg(feature = "extended-rendering")]
+fn validate_depth_reads(rows: &neocogi_platform_contracts::render::shader::ast::ProgramTables) -> Result<(), CompileError> {
+    use crate::render::abi::GpuSampleType as S;
+    for expr in &rows.expressions {
+        let ProgramExprKind::Builtin { op, args } = expr.kind else { continue };
+        let Some(TextureOp::Sample { lod, comparison, .. }) = TextureOp::from_tag(op) else {
+            continue;
+        };
+        let ids = rows.arguments(args);
+        let ProgramType::Texture { sampled, .. } = rows.result(ids[0]) else {
+            unreachable!("validated texture")
+        };
+        if !matches!(sampled.sample, S::Depth | S::Shadow) || lod == TextureLod::Implicit {
+            continue;
+        }
+        if lod == TextureLod::Level
+            && let ProgramExprKind::Literal(ProgramLiteral::Float(bits)) = rows.expression(ids[2 + usize::from(comparison)]).kind
+        {
+            let value = f32::from_bits(bits);
+            if value == 0.0 || (!comparison && value.fract() == 0.0 && (i32::MIN as f32..i32::MAX as f32).contains(&value)) {
+                continue;
+            }
+        }
+        return Err(CompileError::Invalid(
+            "WGSL depth sampling requires implicit LOD, a literal integer depth level or comparison level zero".into(),
+        ));
+    }
+    Ok(())
 }

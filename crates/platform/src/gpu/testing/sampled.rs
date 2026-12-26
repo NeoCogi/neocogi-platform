@@ -254,6 +254,12 @@ pub fn load_cases(_gpu: &mut IRenderDeviceWrapper) -> Vec<LoadCase> {
     .collect::<Vec<_>>();
     #[cfg(feature = "extended-rendering")]
     for (name, expression) in [
+        ("projected 2D", "(sample-proj image (vec3 1.5 0.5 2.0))"),
+        ("projected explicit", "(sample-proj-level image (vec4 0.5 1.5 0.1 2.0) 0.0)"),
+        (
+            "projected gradient offset",
+            "(sample-proj-grad-offset image (vec3 1.5 1.5 2.0) (vec2 0.0) (vec2 0.0) (ivec2 -1 0))",
+        ),
         ("implicit offset", "(sample-offset image (vec2 0.25) (ivec2 1 0))"),
         ("level offset", "(sample-level-offset image (vec2 0.25) 0.0 (ivec2 0 1))"),
         ("gradient offset", "(sample-grad-offset image (vec2 0.75) (vec2 0.0) (vec2 0.0) (ivec2 -1 0))"),

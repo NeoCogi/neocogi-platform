@@ -1,7 +1,7 @@
 //! Semantic keys used for checked arithmetic and native type caches.
 //! These hold no syntax, occurrences, renderer state or source names.
 //! Scalar and operation ordering is stable even if arena allocation changes.
-pub(crate) use neocogi_platform_contracts::render::shader::ast::TextureOp;
+pub(crate) use neocogi_platform_contracts::render::shader::ast::{TextureLod, TextureOp};
 use neocogi_platform_contracts::render::shader::{ast::ProgramTables, ir::*, IoLocation, IoShape, ShaderScalar, ShaderQualifier};
 
 /// Scalar families are deliberately limited to portable 32-bit values and booleans.

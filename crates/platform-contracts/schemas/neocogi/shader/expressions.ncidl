@@ -211,6 +211,54 @@ enum ProgramBuiltin: u8 {
     SampleGradOffset,
     /// Integer texel read with a constant spatial texel offset.
     LoadOffset,
+    /// Sample texels after homogeneous division at the implicit level.
+    SampleProj,
+    /// Sample texels after homogeneous division at an explicit level.
+    SampleProjLevel,
+    /// Sample texels after homogeneous division using a level bias.
+    SampleProjBias,
+    /// Sample texels after homogeneous division using explicit gradients.
+    SampleProjGrad,
+    /// Sample texels after homogeneous division at the implicit level with a constant texel offset.
+    SampleProjOffset,
+    /// Sample texels after homogeneous division at an explicit level with a constant texel offset.
+    SampleProjLevelOffset,
+    /// Sample texels after homogeneous division using a level bias with a constant texel offset.
+    SampleProjBiasOffset,
+    /// Sample texels after homogeneous division using explicit gradients with a constant texel offset.
+    SampleProjGradOffset,
+    /// Compare the depth reference at the implicit level.
+    SampleCompare,
+    /// Compare the depth reference at an explicit level.
+    SampleCompareLevel,
+    /// Compare the depth reference using a level bias.
+    SampleCompareBias,
+    /// Compare the depth reference using explicit gradients.
+    SampleCompareGrad,
+    /// Compare the depth reference at the implicit level with a constant texel offset.
+    SampleCompareOffset,
+    /// Compare the depth reference at an explicit level with a constant texel offset.
+    SampleCompareLevelOffset,
+    /// Compare the depth reference using a level bias with a constant texel offset.
+    SampleCompareBiasOffset,
+    /// Compare the depth reference using explicit gradients with a constant texel offset.
+    SampleCompareGradOffset,
+    /// Compare the depth reference after homogeneous division at the implicit level.
+    SampleCompareProj,
+    /// Compare the depth reference after homogeneous division at an explicit level.
+    SampleCompareProjLevel,
+    /// Compare the depth reference after homogeneous division using a level bias.
+    SampleCompareProjBias,
+    /// Compare the depth reference after homogeneous division using explicit gradients.
+    SampleCompareProjGrad,
+    /// Compare the depth reference after homogeneous division at the implicit level with a constant texel offset.
+    SampleCompareProjOffset,
+    /// Compare the depth reference after homogeneous division at an explicit level with a constant texel offset.
+    SampleCompareProjLevelOffset,
+    /// Compare the depth reference after homogeneous division using a level bias with a constant texel offset.
+    SampleCompareProjBiasOffset,
+    /// Compare the depth reference after homogeneous division using explicit gradients with a constant texel offset.
+    SampleCompareProjGradOffset,
 }
 
 /// Operation of one typed expression. Children precede their sole parent.

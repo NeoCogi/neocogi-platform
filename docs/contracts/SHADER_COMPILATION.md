@@ -723,6 +723,51 @@ The label comes from column zero of layer four. The density comes from
 the second separately bound volume. The optional declaration count
 always counts texture and sampler pairs, independent of the layer count.
 
+### Projected sampling and depth
+
+Use `texture_depth` for a raw scalar depth or `texture_shadow` for a
+comparison. The cube and array spellings are `texture_cube_depth`,
+`texture_cube_shadow`, `texture_2d_array_depth` and `texture_2d_array_shadow`.
+Volumes have no depth type. A comparison requires a comparison sampler
+and returns `f32`. Its `f32` reference follows the coordinate. A raw
+read also returns `f32` and requires comparison disabled. Only a raw
+depth image permits `load`, subject to the usual restriction on cubes.
+Both modes permit `dimensions`. Actual storage support is reported by
+the renderer for each format and dimension.
+
+```lisp
+(texture_depth atlas fragment 0)
+(texture_shadow shadow fragment 1)
+(let z (load atlas (ivec2 0)))
+(let pass (sample-compare shadow uv z))
+(let projected (sample-compare-proj-level-offset shadow stq z 0.0 (ivec2 1)))
+```
+
+Compose the operation name in this order. Start with `sample`, append
+`-compare` for shadow reads, `-proj` for projection, then an optional
+`-bias`, `-level` or `-grad`, followed by an optional `-offset`.
+Python uses underscores, for example
+`sample_compare_proj_level_offset(shadow, stq, z, 0.0, ivec2(1))`.
+
+Projection evaluates one homogeneous coordinate. A 2D image accepts
+`vec3(s, t, q)` or `vec4(s, t, unused, q)`. A volume accepts
+`vec4(s, t, r, q)`. Divide the spatial coordinates and any separate
+comparison reference by Q before the sample. Supply explicit
+gradients in the projected coordinate system. Use nonzero Q. Cubes
+and arrays reject projection.
+
+| Comparison target | GLES and SPIR-V operations |
+|---|---|
+| 2D | Implicit, bias, level and gradient, each with optional projection and offset |
+| Cube | Implicit, bias and gradient |
+| 2D array | Implicit without offset, gradient with or without offset |
+
+WGSL accepts implicit depth reads. Explicit raw depth levels must be
+integral floating-point literals representable as `i32`. Explicit comparison
+reads require literal level zero. Depth bias and gradient sample forms
+reject during WGSL emission. Implicit and biased samples require uniform
+fragment control, including when projection or a comparison is present.
+
 ### Integer textures
 
 Use `texture_i32` for signed integer texels and `texture_u32` for unsigned

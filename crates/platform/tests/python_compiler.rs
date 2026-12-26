@@ -799,3 +799,40 @@ def fs() -> location[vec4, 0]:
         }
     }
 }
+
+/// Both frontends must keep the homogeneous position as one expression
+/// through serialization, including an immediately following reference.
+#[test]
+fn projected_and_depth_operations_share_frontends() {
+    let python = "depth: texture_depth[fragment, 0]
+shadow: texture_shadow[fragment, 1]
+@fragment
+def fs(p: location[vec3, 0]) -> location[vec4, 0]:
+    z = load(depth, ivec2(0))
+    k = sample_compare_proj_level_offset(shadow, p, z, 0.0, ivec2(1))
+    return vec4(k)
+";
+    let sexp = "(module
+        (texture_depth depth fragment 0)
+        (texture_shadow shadow fragment 1)
+        (fragment fs ((p vec3 (location 0))) (returns vec4 (location 0))
+            (let z (load depth (ivec2 0)))
+            (let k (sample-compare-proj-level-offset shadow p z 0.0 (ivec2 1)))
+            (return (vec4 k))))";
+    for target in targets() {
+        let fragment = GpuShaderStage::Fragment;
+        let compiler = Compiler::new(target).unwrap();
+        let reject = |s: &str| assert!(compiler.compile(fragment, s, "fs", MAX_SHADER_ARTIFACT_BYTES).is_err());
+        if cfg!(feature = "extended-rendering") {
+            let a = compile(target, fragment, python, "fs");
+            let b = compile(target, fragment, sexp, "fs");
+            assert_eq!(a.code, b.code);
+            assert_eq!(a.textures, b.textures);
+            validate(&a);
+            reject(&python.replace("texture_shadow", "texture_depth"));
+            reject(&python.replace("shadow, p, z,", "shadow, p,"));
+        } else {
+            reject(python);
+        }
+    }
+}

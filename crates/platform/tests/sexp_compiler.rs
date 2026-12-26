@@ -731,6 +731,8 @@ fn generated_wgsl_passes_native_module_validation() {
             programs.push((neocogi_platform_contracts::render::shader::testing::OUTPUT_FRAGMENT.into(), stage, entry));
             programs.push((neocogi_platform_contracts::render::shader::testing::MATH_FRAGMENT.into(), stage, entry));
             programs.push((IMAGE_DIMENSIONS.into(), stage, entry));
+            programs.push((DEPTH_READS.into(), stage, entry));
+            programs.extend(depth_operations().into_iter().filter(|x| x.2).map(|(s, _, _)| (s, stage, entry)));
             programs.push((VOID_CALL.into(), stage, entry));
             programs.push((DISCARD.into(), stage, entry));
             for name in ["fs", "whole", "empty"] {
@@ -2290,6 +2292,142 @@ fn image_dimensions_preserve_spatial_and_layer_operands() {
             let changed = IMAGE_DIMENSIONS.replace(from, to);
             assert_ne!(changed, IMAGE_DIMENSIONS);
             reject(&changed);
+        }
+    }
+}
+
+/// Mix color, raw depth and comparison views so native type interning
+/// has to distinguish every meaningful dimension and comparison flag.
+const DEPTH_READS: &str = "(module
+    (texture color fragment 0)
+    (texture_depth depth fragment 1)
+    (texture_shadow shadow fragment 2)
+    (texture_2d_array_depth layers fragment 3)
+    (texture_2d_array_shadow atlas fragment 4)
+    (texture_cube_shadow sky fragment 5)
+    (texture_cube_depth radial fragment 6)
+    (fn project ((p vec3)) (returns vec3) (return (* p (vec3 2.0))))
+    (fragment fs ((p vec3 (location 0))) (returns vec4 (location 0))
+        (let a (sample-compare-proj-level-offset shadow (project p) 0.7 0.0 (ivec2 1)))
+        (let b (sample-compare atlas p 0.25))
+        (let c (sample-compare sky p 0.5))
+        (let d (load-offset layers (ivec3 -1 0 1) 0 (ivec2 1 0)))
+        (let e (sample-level depth (. p xy) 1.0))
+        (let f (sample radial p))
+        (let g (load depth (ivec2 0) 0))
+        (let h (dimensions shadow 0))
+        (let i (sample-proj color (project p)))
+        (return (+ i (vec4 (+ a b) (+ c d) (+ e f) (+ g (f32 (. h x))))))))";
+
+/// Generate each projected, comparison and raw depth spelling separately.
+/// The allowed set follows the overloads in the ES 3.0 shading language.
+fn depth_operations() -> Vec<(String, bool, bool)> {
+    let mut cases = vec![];
+    for (kind, compare, proj, width) in [
+        ("texture", false, true, 2),
+        ("texture_3d", false, true, 3),
+        ("texture_depth", false, true, 2),
+        ("texture_shadow", true, false, 2),
+        ("texture_shadow", true, true, 2),
+        ("texture_cube_shadow", true, false, 3),
+        ("texture_2d_array_shadow", true, false, 3),
+    ] {
+        let spatial = if kind.contains("array") { 2 } else { width };
+        for (suffix, params) in [
+            ("", String::new()),
+            ("-level", " 0.0".to_owned()),
+            ("-bias", " 0.25".to_owned()),
+            ("-grad", format!(" (vec{spatial} 0.0) (vec{spatial} 0.5)")),
+        ] {
+            for offset in [false, true] {
+                let mut name = "sample".to_owned();
+                if compare {
+                    name.push_str("-compare");
+                }
+                if proj {
+                    name.push_str("-proj");
+                }
+                name.push_str(suffix);
+                let mut args = format!("img (vec{} 1.0)", width + usize::from(proj));
+                if compare {
+                    args.push_str(" 0.5");
+                }
+                args.push_str(&params);
+                if offset {
+                    name.push_str("-offset");
+                    args.push_str(&format!(" (ivec{spatial} 1)"));
+                }
+                let scalar = compare || kind.ends_with("depth");
+                let read = format!("({name} {args})");
+                let read = if scalar { format!("(vec4 {read})") } else { read };
+                let source = format!(
+                    "(module ({kind} img fragment 0)
+                    (fragment fs () (returns vec4 (location 0)) (return {read})))"
+                );
+                let es = match kind {
+                    "texture_cube_shadow" => !offset && suffix != "-level",
+                    "texture_2d_array_shadow" => suffix == "-grad" || (suffix.is_empty() && !offset),
+                    _ => true,
+                };
+                let wgsl = es && (!scalar || matches!(suffix, "" | "-level"));
+                cases.push((source, es, wgsl));
+            }
+        }
+    }
+    cases
+}
+
+/// Depth returns a scalar. A comparison requires a reference immediately
+/// after the coordinate. Only the appropriate depth mode can be fetched.
+#[test]
+fn projected_and_depth_sampling_preserve_overloads() {
+    let stage = GpuShaderStage::Fragment;
+    for target in targets() {
+        let compiler = Compiler::new(target).unwrap();
+        let reject = |s: &str| assert!(compiler.compile(stage, s, "fs", MAX_SHADER_ARTIFACT_BYTES).is_err(), "{s}");
+        for (source, es, wgsl) in depth_operations() {
+            if cfg!(feature = "extended-rendering") && (if target == ShaderTarget::Wgsl { wgsl } else { es }) {
+                validate(&compile_report(target, stage, "fs", &source));
+            } else {
+                reject(&source);
+            }
+        }
+        if !cfg!(feature = "extended-rendering") {
+            reject(DEPTH_READS);
+            continue;
+        }
+        let shader = compile_report(target, stage, "fs", DEPTH_READS);
+        validate(&shader);
+        use neocogi_platform_contracts::render::abi::GpuSampleType as S;
+        assert_eq!(
+            shader.textures.iter().map(|x| x.info.sampled.sample).collect::<Vec<_>>(),
+            [S::Float, S::Depth, S::Shadow, S::Depth, S::Shadow, S::Shadow, S::Depth]
+        );
+        for (from, to) in [
+            ("texture_depth depth", "texture_3d_depth depth"),
+            ("texture_shadow shadow", "texture_3d_shadow shadow"),
+            ("sample-compare sky p 0.5", "sample sky p"),
+            ("sample-compare sky p 0.5", "sample-compare-proj sky (vec4 0.5) 0.5"),
+            ("sample-compare sky p 0.5", "sample-compare sky p"),
+            ("sample-compare sky p 0.5", "sample-compare radial p 0.5"),
+            ("sample-compare sky p 0.5", "sample-compare sky p 1u"),
+            ("sample-compare atlas p 0.25", "sample-compare-proj atlas (vec4 0.0) 0.25"),
+            ("load depth", "load shadow"),
+            ("sample-proj color (project p)", "sample-proj color (. p xy)"),
+        ] {
+            let changed = DEPTH_READS.replace(from, to);
+            assert_ne!(changed, DEPTH_READS);
+            reject(&changed);
+        }
+        for source in [
+            DEPTH_READS.replace("0.7 0.0 (ivec2", "0.7 1.0 (ivec2"),
+            DEPTH_READS.replace("depth (. p xy) 1.0", "depth (. p xy) 0.5"),
+        ] {
+            if target == ShaderTarget::Wgsl {
+                reject(&source);
+            } else {
+                validate(&compile_report(target, stage, "fs", &source));
+            }
         }
     }
 }

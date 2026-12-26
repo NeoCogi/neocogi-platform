@@ -29,7 +29,11 @@ pub(super) fn texture_type(word: &str) -> Option<GpuSampledType> {
     #[cfg(feature = "extended-rendering")]
     {
         use crate::render::abi::{GpuSampleType as S, GpuTextureDimension as D};
-        let (base, sample) = if let Some(base) = word.strip_suffix("_i32") {
+        let (base, sample) = if let Some(base) = word.strip_suffix("_depth") {
+            (base, S::Depth)
+        } else if let Some(base) = word.strip_suffix("_shadow") {
+            (base, S::Shadow)
+        } else if let Some(base) = word.strip_suffix("_i32") {
             (base, S::Sint)
         } else if let Some(base) = word.strip_suffix("_u32") {
             (base, S::Uint)
@@ -43,6 +47,9 @@ pub(super) fn texture_type(word: &str) -> Option<GpuSampledType> {
             "texture_2d_array" => D::D2Array,
             _ => return None,
         };
+        if dimension == D::D3 && matches!(sample, S::Depth | S::Shadow) {
+            return None;
+        }
         Some(GpuSampledType { sample, dimension })
     }
     #[cfg(not(feature = "extended-rendering"))]
@@ -1481,7 +1488,7 @@ impl<'a, 'b> Checker<'a, 'b> {
         let mut args = Vec::new();
         arena::reserve(&mut args, v.len() - 1)?;
         #[cfg(feature = "extended-rendering")]
-        let offset = matches!(op.and_then(builtin),Some(Builtin::Texture(op)) if op.without_offset().is_some());
+        let offset = matches!(op.and_then(builtin),Some(Builtin::Texture(op)) if op.has_offset());
         for (i, arg) in v[1..].iter().enumerate() {
             #[cfg(feature = "extended-rendering")]
             let (expr, facts) = if offset && i + 2 == v.len() {
@@ -1696,21 +1703,75 @@ fn builtin(value: &str) -> Option<Builtin> {
         "dpdx" | "dpdxFine" | "dpdxCoarse" => Dpdx,
         "dpdy" | "dpdyFine" | "dpdyCoarse" => Dpdy,
         "fwidth" | "fwidthFine" | "fwidthCoarse" => Fwidth,
-        "sample" => Texture(ast::TextureOp::Sample),
-        "sample-level" | "sample_level" => Texture(ast::TextureOp::SampleLevel),
+        "sample" => Texture(ast::TextureOp::from_tag(ProgramBuiltin::Sample)?),
+        "sample-level" | "sample_level" => Texture(ast::TextureOp::from_tag(ProgramBuiltin::SampleLevel)?),
         #[cfg(feature = "extended-rendering")]
-        "sample-bias" | "sample_bias" => Texture(ast::TextureOp::SampleBias),
+        "sample-bias" | "sample_bias" => Texture(ast::TextureOp::from_tag(ProgramBuiltin::SampleBias)?),
         #[cfg(feature = "extended-rendering")]
-        "sample-grad" | "sample_grad" => Texture(ast::TextureOp::SampleGrad),
+        "sample-grad" | "sample_grad" => Texture(ast::TextureOp::from_tag(ProgramBuiltin::SampleGrad)?),
+        #[cfg(feature = "extended-rendering")]
+        "sample-offset" | "sample_offset" => Texture(ast::TextureOp::from_tag(ProgramBuiltin::SampleOffset)?),
+        #[cfg(feature = "extended-rendering")]
+        "sample-level-offset" | "sample_level_offset" => Texture(ast::TextureOp::from_tag(ProgramBuiltin::SampleLevelOffset)?),
+        #[cfg(feature = "extended-rendering")]
+        "sample-bias-offset" | "sample_bias_offset" => Texture(ast::TextureOp::from_tag(ProgramBuiltin::SampleBiasOffset)?),
+        #[cfg(feature = "extended-rendering")]
+        "sample-grad-offset" | "sample_grad_offset" => Texture(ast::TextureOp::from_tag(ProgramBuiltin::SampleGradOffset)?),
+        #[cfg(feature = "extended-rendering")]
+        "sample-proj" | "sample_proj" => Texture(ast::TextureOp::from_tag(ProgramBuiltin::SampleProj)?),
+        #[cfg(feature = "extended-rendering")]
+        "sample-proj-level" | "sample_proj_level" => Texture(ast::TextureOp::from_tag(ProgramBuiltin::SampleProjLevel)?),
+        #[cfg(feature = "extended-rendering")]
+        "sample-proj-bias" | "sample_proj_bias" => Texture(ast::TextureOp::from_tag(ProgramBuiltin::SampleProjBias)?),
+        #[cfg(feature = "extended-rendering")]
+        "sample-proj-grad" | "sample_proj_grad" => Texture(ast::TextureOp::from_tag(ProgramBuiltin::SampleProjGrad)?),
+        #[cfg(feature = "extended-rendering")]
+        "sample-proj-offset" | "sample_proj_offset" => Texture(ast::TextureOp::from_tag(ProgramBuiltin::SampleProjOffset)?),
+        #[cfg(feature = "extended-rendering")]
+        "sample-proj-level-offset" | "sample_proj_level_offset" => Texture(ast::TextureOp::from_tag(ProgramBuiltin::SampleProjLevelOffset)?),
+        #[cfg(feature = "extended-rendering")]
+        "sample-proj-bias-offset" | "sample_proj_bias_offset" => Texture(ast::TextureOp::from_tag(ProgramBuiltin::SampleProjBiasOffset)?),
+        #[cfg(feature = "extended-rendering")]
+        "sample-proj-grad-offset" | "sample_proj_grad_offset" => Texture(ast::TextureOp::from_tag(ProgramBuiltin::SampleProjGradOffset)?),
+        #[cfg(feature = "extended-rendering")]
+        "sample-compare" | "sample_compare" => Texture(ast::TextureOp::from_tag(ProgramBuiltin::SampleCompare)?),
+        #[cfg(feature = "extended-rendering")]
+        "sample-compare-level" | "sample_compare_level" => Texture(ast::TextureOp::from_tag(ProgramBuiltin::SampleCompareLevel)?),
+        #[cfg(feature = "extended-rendering")]
+        "sample-compare-bias" | "sample_compare_bias" => Texture(ast::TextureOp::from_tag(ProgramBuiltin::SampleCompareBias)?),
+        #[cfg(feature = "extended-rendering")]
+        "sample-compare-grad" | "sample_compare_grad" => Texture(ast::TextureOp::from_tag(ProgramBuiltin::SampleCompareGrad)?),
+        #[cfg(feature = "extended-rendering")]
+        "sample-compare-offset" | "sample_compare_offset" => Texture(ast::TextureOp::from_tag(ProgramBuiltin::SampleCompareOffset)?),
+        #[cfg(feature = "extended-rendering")]
+        "sample-compare-level-offset" | "sample_compare_level_offset" => Texture(ast::TextureOp::from_tag(ProgramBuiltin::SampleCompareLevelOffset)?),
+        #[cfg(feature = "extended-rendering")]
+        "sample-compare-bias-offset" | "sample_compare_bias_offset" => Texture(ast::TextureOp::from_tag(ProgramBuiltin::SampleCompareBiasOffset)?),
+        #[cfg(feature = "extended-rendering")]
+        "sample-compare-grad-offset" | "sample_compare_grad_offset" => Texture(ast::TextureOp::from_tag(ProgramBuiltin::SampleCompareGradOffset)?),
+        #[cfg(feature = "extended-rendering")]
+        "sample-compare-proj" | "sample_compare_proj" => Texture(ast::TextureOp::from_tag(ProgramBuiltin::SampleCompareProj)?),
+        #[cfg(feature = "extended-rendering")]
+        "sample-compare-proj-level" | "sample_compare_proj_level" => Texture(ast::TextureOp::from_tag(ProgramBuiltin::SampleCompareProjLevel)?),
+        #[cfg(feature = "extended-rendering")]
+        "sample-compare-proj-bias" | "sample_compare_proj_bias" => Texture(ast::TextureOp::from_tag(ProgramBuiltin::SampleCompareProjBias)?),
+        #[cfg(feature = "extended-rendering")]
+        "sample-compare-proj-grad" | "sample_compare_proj_grad" => Texture(ast::TextureOp::from_tag(ProgramBuiltin::SampleCompareProjGrad)?),
+        #[cfg(feature = "extended-rendering")]
+        "sample-compare-proj-offset" | "sample_compare_proj_offset" => Texture(ast::TextureOp::from_tag(ProgramBuiltin::SampleCompareProjOffset)?),
+        #[cfg(feature = "extended-rendering")]
+        "sample-compare-proj-level-offset" | "sample_compare_proj_level_offset" => {
+            Texture(ast::TextureOp::from_tag(ProgramBuiltin::SampleCompareProjLevelOffset)?)
+        }
+        #[cfg(feature = "extended-rendering")]
+        "sample-compare-proj-bias-offset" | "sample_compare_proj_bias_offset" => {
+            Texture(ast::TextureOp::from_tag(ProgramBuiltin::SampleCompareProjBiasOffset)?)
+        }
+        #[cfg(feature = "extended-rendering")]
+        "sample-compare-proj-grad-offset" | "sample_compare_proj_grad_offset" => {
+            Texture(ast::TextureOp::from_tag(ProgramBuiltin::SampleCompareProjGradOffset)?)
+        }
         "load" => Texture(ast::TextureOp::Load),
-        #[cfg(feature = "extended-rendering")]
-        "sample-offset" | "sample_offset" => Texture(ast::TextureOp::SampleOffset),
-        #[cfg(feature = "extended-rendering")]
-        "sample-bias-offset" | "sample_bias_offset" => Texture(ast::TextureOp::SampleBiasOffset),
-        #[cfg(feature = "extended-rendering")]
-        "sample-level-offset" | "sample_level_offset" => Texture(ast::TextureOp::SampleLevelOffset),
-        #[cfg(feature = "extended-rendering")]
-        "sample-grad-offset" | "sample_grad_offset" => Texture(ast::TextureOp::SampleGradOffset),
         #[cfg(feature = "extended-rendering")]
         "load-offset" | "load_offset" => Texture(ast::TextureOp::LoadOffset),
         "dimensions" => Texture(ast::TextureOp::Dimensions),

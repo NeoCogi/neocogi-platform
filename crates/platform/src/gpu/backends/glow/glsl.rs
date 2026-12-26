@@ -183,7 +183,12 @@ impl Dialect for Writer<'_, Glsl> {
                 } else {
                     "2D"
                 };
-                self.line(format!("uniform {precision}{prefix}sampler{dimension} {name};"));
+                let shadow = if sampled.sample == crate::render::abi::GpuSampleType::Shadow {
+                    "Shadow"
+                } else {
+                    ""
+                };
+                self.line(format!("uniform {precision}{prefix}sampler{dimension}{shadow} {name};"));
             } else {
                 self.line(format!("layout(std140) uniform {} {{ {} {name}; }};", block_name(&r), self.ty(ty)));
             }

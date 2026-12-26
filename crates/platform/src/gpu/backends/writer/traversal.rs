@@ -626,6 +626,11 @@ where
     fn channels(&self, _slot: u32, _ty: &Ty, read: String) -> String {
         #[cfg(feature = "extended-rendering")]
         {
+            // A raw depth read is scalar in WGSL and occupies the
+            // red component in ES. Neither form has channel selection.
+            if _ty.lanes() == 1 {
+                return if Self::GLSL { format!("{read}.x") } else { read };
+            }
             let suffix = match _ty.scalar() {
                 Some(Scalar::Sint) => "_i",
                 Some(Scalar::Uint) => "_u",
@@ -657,63 +662,99 @@ where
         };
         #[cfg(not(feature = "extended-rendering"))]
         let (width, array) = (2, false);
-        #[cfg(feature = "extended-rendering")]
-        let (op, a, offset) = if let Some(base) = op.without_offset() {
+        let (a, _offset) = if op.has_offset() {
             let (offset, args) = a.split_last().expect("checked offset");
-            (base, args, Some(offset.as_str()))
+            (args, Some(offset.as_str()))
         } else {
-            (op, a, None)
+            (a, None)
         };
-        if !matches!(op, Load | Dimensions) {
-            // Some native GL samplers round half layers to even. Preserve
-            // ES rounding explicitly. WGSL takes a separate integer layer
-            // and needs clamping before conversion to signed i32.
-            let coords;
-            let uv = if array {
+        if let Sample { lod, projected, comparison, .. } = op {
+            // Array sampling rounds half layers explicitly, and projective
+            // reads divide once before implicit derivative evaluation. Keep
+            // explicit gradients untouched in the already projected basis.
+            let mut reference = comparison.then(|| a[2].clone());
+            let mut uv = if projected {
+                let pos = self.m.result(args[1]);
+                let p = self.snapshot(pos, &a[1]);
+                let spatial = if width == 3 { "xyz" } else { "xy" };
+                let q = if pos.lanes() == 4 { "w" } else { "z" };
+                if let Some(r) = &mut reference {
+                    *r = format!("({r} / {p}.{q})");
+                }
+                format!("({p}.{spatial} / {p}.{q})")
+            } else if array {
                 let p = self.snapshot(self.m.result(args[1]), &a[1]);
-                coords = if Self::GLSL {
+                if Self::GLSL {
                     format!("vec3({p}.xy, floor({p}.z + 0.5))")
                 } else {
                     format!("{p}.xy, i32(clamp(floor({p}.z + 0.5), 0.0, f32(textureNumLayers({image}) - 1u)))")
-                };
-                &coords
+                }
             } else {
-                &a[1]
+                a[1].clone()
             };
-            // GLSL places the bias after a constant offset. WGSL puts
-            // the offset last, after all level or gradient operands.
-            #[cfg(feature = "extended-rendering")]
-            if let Some(offset) = offset {
-                let read = match (Self::GLSL, op) {
-                    (true, Sample) => format!("textureOffset({image}, {uv}, {offset})"),
-                    (true, SampleLevel) => format!("textureLodOffset({image}, {uv}, {}, {offset})", a[2]),
-                    (true, SampleBias) => format!("textureOffset({image}, {uv}, {offset}, clamp({}, -2.0, 2.0))", a[2]),
-                    (true, SampleGrad) => format!("textureGradOffset({image}, {uv}, {}, {}, {offset})", a[2], a[3]),
-                    (false, Sample) => format!("textureSample({image}, nc_sampler{i}, {uv}, {offset})"),
-                    (false, SampleLevel) => format!("textureSampleLevel({image}, nc_sampler{i}, {uv}, {}, {offset})", a[2]),
-                    (false, SampleBias) => format!("textureSampleBias({image}, nc_sampler{i}, {uv}, clamp({}, -2.0, 2.0), {offset})", a[2]),
-                    (false, SampleGrad) => format!("textureSampleGrad({image}, nc_sampler{i}, {uv}, {}, {}, {offset})", a[2], a[3]),
-                    _ => unreachable!("checked offset sample"),
+            if let Some(reference) = reference {
+                uv = if Self::GLSL {
+                    let lanes = self.m.result(args[1]).lanes();
+                    let n = if projected { 3 } else { lanes + 1 };
+                    format!("vec{n}({uv}, {reference})")
+                } else {
+                    format!("{uv}, {reference}")
                 };
-                return self.channels(binding.slot, ty, read);
             }
-            let read = match (Self::GLSL, op) {
-                (true, Sample) => format!("texture({image}, {uv})"),
-                (true, SampleLevel) => format!("textureLod({image}, {uv}, {})", a[2]),
-                (false, Sample) => format!("textureSample({image}, nc_sampler{i}, {uv})"),
-                (false, SampleLevel) => format!("textureSampleLevel({image}, nc_sampler{i}, {uv}, {})", a[2]),
-                #[cfg(feature = "extended-rendering")]
-                (true, SampleBias) => format!("texture({image}, {uv}, clamp({}, -2.0, 2.0))", a[2]),
-                #[cfg(feature = "extended-rendering")]
-                (false, SampleBias) => format!("textureSampleBias({image}, nc_sampler{i}, {uv}, clamp({}, -2.0, 2.0))", a[2]),
-                #[cfg(feature = "extended-rendering")]
-                (true, SampleGrad) => format!("textureGrad({image}, {uv}, {}, {})", a[2], a[3]),
-                #[cfg(feature = "extended-rendering")]
-                (false, SampleGrad) => format!("textureSampleGrad({image}, nc_sampler{i}, {uv}, {}, {})", a[2], a[3]),
-                _ => unreachable!("checked filtered sample"),
+            let params = &a[2 + usize::from(comparison)..];
+            let mut tail = String::new();
+            let mut function = if Self::GLSL {
+                "texture"
+            } else if comparison {
+                "textureSampleCompare"
+            } else {
+                "textureSample"
+            }
+            .to_owned();
+            match lod {
+                TextureLod::Level => {
+                    function.push_str(if Self::GLSL { "Lod" } else { "Level" });
+                    if Self::GLSL || !comparison {
+                        if !Self::GLSL && ty.lanes() == 1 {
+                            write!(tail, ", i32({})", params[0]).unwrap();
+                        } else {
+                            write!(tail, ", {}", params[0]).unwrap();
+                        }
+                    }
+                }
+                TextureLod::Grad => {
+                    function.push_str("Grad");
+                    write!(tail, ", {}, {}", params[0], params[1]).unwrap();
+                }
+                TextureLod::Bias if !Self::GLSL => function.push_str("Bias"),
+                TextureLod::Implicit | TextureLod::Bias => {}
+            }
+            // GLSL takes the offset before a bias. WGSL puts it last.
+            if Self::GLSL
+                && let Some(offset) = _offset
+            {
+                function.push_str("Offset");
+                write!(tail, ", {offset}").unwrap();
+            }
+            if lod == TextureLod::Bias {
+                write!(tail, ", clamp({}, -2.0, 2.0)", params[0]).unwrap();
+            }
+            if !Self::GLSL
+                && let Some(offset) = _offset
+            {
+                write!(tail, ", {offset}").unwrap();
+            }
+            let read = if Self::GLSL {
+                format!("{function}({image}, {uv}{tail})")
+            } else {
+                format!("{function}({image}, nc_sampler{i}, {uv}{tail})")
             };
+            if comparison {
+                return read;
+            }
             return self.channels(binding.slot, ty, read);
         }
+        let op = if op == LoadOffset { Load } else { op };
         let coordinate = (op == Load).then(|| self.snapshot(self.m.result(args[1]), &a[1]));
         #[cfg(feature = "extended-rendering")]
         let lod = {
@@ -759,7 +800,7 @@ where
                 (valid, format!("{s}({coordinate})"))
             };
             #[cfg(feature = "extended-rendering")]
-            let (all, position) = if let Some(offset) = offset {
+            let (all, position) = if let Some(offset) = _offset {
                 // Shift the small bounds, never an unchecked coordinate.
                 // Keep the layer in the comparison but leave it unshifted.
                 let padded;

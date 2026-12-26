@@ -203,7 +203,11 @@ pub use control::{ControlFlow, FunctionEffects, UniformControl, requires_uniform
 mod expression;
 mod scope;
 mod shape;
-pub use expression::{math::Math, texture::TextureOp, binary_type, builtin_type, modf_ordinal, valid_constructor};
+pub use expression::{
+    math::Math,
+    texture::{TextureLod, TextureOp},
+    binary_type, builtin_type, modf_ordinal, valid_constructor,
+};
 mod layout;
 
 /// Immutable, validated program borrowed for one emission. Both the direct
