@@ -257,14 +257,6 @@ impl ImageShape {
 
 impl NativeResources for Backend {
     #[cfg(feature = "extended-rendering")]
-    fn supports_blit(core: &Self::Core) -> bool {
-        // SAFETY: immutable query on the selected instance and physical device.
-        let props = unsafe { core.instance.get_physical_device_format_properties(core.physical, vk::Format::R8G8B8A8_UNORM) };
-        props
-            .optimal_tiling_features
-            .contains(vk::FormatFeatureFlags::BLIT_SRC | vk::FormatFeatureFlags::BLIT_DST | vk::FormatFeatureFlags::SAMPLED_IMAGE_FILTER_LINEAR)
-    }
-    #[cfg(feature = "extended-rendering")]
     fn render_extent(core: &Self::Core) -> [u32; 2] {
         Self::color_limits(core, GpuTextureFormat::Rgba8Unorm).map_or([0; 2], |color| color.extent)
     }

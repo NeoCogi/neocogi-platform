@@ -105,14 +105,14 @@ struct Work<F> {
 
 /// A reserved slot and unique public lifetime. While this is outstanding
 /// the exclusive device may retire work but must not start another issue.
-struct Reservation {
+pub(super) struct Reservation {
     /// Prepared success object, still invisible to application code.
     receipt: ComBox<IGpuSubmissionAbi>,
     /// Authentication expires when the receipt is released.
     marker: Weak<()>,
 }
 /// Failed immediate outcomes never enter the completion table.
-fn rejected(error: RenderError) -> Result<ComBox<IGpuSubmissionAbi>, NcStatus> {
+pub(super) fn rejected(error: RenderError) -> Result<ComBox<IGpuSubmissionAbi>, NcStatus> {
     ComBox::try_new(Receipt {
         immediate: operation_result(Err(error)),
         _lifetime: Rc::new(()),
@@ -162,7 +162,7 @@ impl<F: Fence> Queue<F> {
     }
     /// Reserve both public ownership and device bookkeeping before any
     /// acquisition, swap, or other externally visible operation.
-    fn reserve(&mut self, success: &ComArc<IRenderOutcomeAbi>) -> Result<Option<Reservation>, NcStatus> {
+    pub(super) fn reserve(&mut self, success: &ComArc<IRenderOutcomeAbi>) -> Result<Option<Reservation>, NcStatus> {
         self.maintain();
         if self.0.len() == MAX_SUBMISSIONS {
             return Ok(None);
@@ -177,7 +177,7 @@ impl<F: Fence> Queue<F> {
         Ok(Some(Reservation { receipt, marker }))
     }
     /// On acceptance the reserved slot needs no further allocation.
-    fn register(
+    pub(super) fn register(
         &mut self,
         reservation: Reservation,
         result: Result<(F, Option<transfer::Readback>), RenderError>,

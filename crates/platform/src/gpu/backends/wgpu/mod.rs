@@ -42,8 +42,6 @@ use crate::gpu::resource::BackingCharge;
 use neocogi_platform::render::prelude::*;
 use crate::gpu::native_window::NativeWindow;
 #[cfg(feature = "extended-rendering")]
-mod blit;
-#[cfg(feature = "extended-rendering")]
 mod completion;
 #[cfg(feature = "extended-rendering")]
 pub(crate) use completion::CompletionFence;
@@ -235,35 +233,12 @@ pub struct Output {
     /// An explicit non-default selection includes all occupied images.
     #[cfg(feature = "extended-rendering")]
     colors: Option<Box<crate::gpu::blit::ColorSet<Image>>>,
-    /// Immutable image to copy into the unpublished output before the pass.
-    #[cfg(feature = "extended-rendering")]
-    previous: Option<Rc<Image>>,
-    /// Transformed copy after the load or transparent clear.
-    #[cfg(feature = "extended-rendering")]
-    blit: Option<crate::gpu::blit::Blit<Image>>,
 }
 #[cfg(feature = "extended-rendering")]
 impl Output {
     /// Snapshot private candidates in fragment location order.
     pub(crate) fn images(&self) -> crate::gpu::blit::Images<Image> {
         crate::gpu::blit::ColorSet::snapshots(self.colors.as_deref(), &self.image)
-    }
-
-    /// Retain the exact submitted source until the queue owns it.
-    pub(crate) fn blit_from(&mut self, blit: crate::gpu::blit::Blit<Image>) -> Result<(), FrameError> {
-        if !Rc::ptr_eq(&blit.source.core, &self.image.core) || Rc::ptr_eq(&blit.source, &self.image) {
-            return Err(FrameError::new("incompatible wgpu blit image"));
-        }
-        self.blit = Some(blit);
-        Ok(())
-    }
-    /// Only compatible accepted images can seed this full-size copy.
-    pub(crate) fn load_from(&mut self, previous: Rc<Image>) -> Result<(), FrameError> {
-        if previous.size != self.image.size || !Rc::ptr_eq(&previous.core, &self.image.core) || Rc::ptr_eq(&previous, &self.image) {
-            return Err(FrameError::new("incompatible wgpu load image"));
-        }
-        self.previous = Some(previous);
-        Ok(())
     }
 }
 impl Output {
@@ -340,9 +315,6 @@ pub struct WgpuRenderer {
     present_failure: bool,
     /// Complete realized blocks in painter order; abandonment clears without submission.
     commands: Vec<PreparedBlock>,
-    /// Created only when a host requests an offscreen blit.
-    #[cfg(feature = "extended-rendering")]
-    blit: Option<blit::Pipeline>,
     /// Physical dimensions of the currently selected output.
     width: u32,
     /// Physical dimensions of the currently selected output.
@@ -565,8 +537,6 @@ impl WgpuRenderer {
             #[cfg(test)]
             present_failure: false,
             commands: Vec::new(),
-            #[cfg(feature = "extended-rendering")]
-            blit: None,
             width,
             height,
             clear_color: [0., 0., 0., 1.],
@@ -589,12 +559,7 @@ impl WgpuRenderer {
     #[cfg(feature = "extended-rendering")]
     pub(crate) fn create_colors(&mut self, size: Size, init: crate::gpu::blit::Colors<crate::gpu::blit::ColorInit<Image>>) -> Result<Output, String> {
         let (image, set) = crate::gpu::blit::ColorSet::new(init, |format| self.generic.color_image(size, format))?;
-        Ok(Output {
-            image,
-            colors: Some(Box::new(set)),
-            previous: None,
-            blit: None,
-        })
+        Ok(Output { image, colors: Some(Box::new(set)) })
     }
 
     /// Pipeline cache keys include every active and missing location.
@@ -726,39 +691,11 @@ impl WgpuRenderer {
             }
             FrameTarget::Texture(output) => {
                 attachments.push(output.image.clone());
-                #[cfg(feature = "extended-rendering")]
-                let load = if let Some(source) = &output.previous {
-                    encoder.copy_texture_to_texture(source._texture.as_image_copy(), output.image._texture.as_image_copy(), source._texture.size());
-                    attachments.push(source.clone());
-                    true
-                } else {
-                    false
-                };
-                #[cfg(not(feature = "extended-rendering"))]
-                let load = false;
-                colors[0] = Some(color_attachment(&view, self.clear_color.map(f64::from), load));
+                colors[0] = Some(color_attachment(&view, self.clear_color.map(f64::from), false));
             }
             FrameTarget::Window(_) => colors[0] = Some(color_attachment(&view, self.clear_color.map(f64::from), false)),
         }
-        #[cfg(feature = "extended-rendering")]
-        let blit = match &target {
-            FrameTarget::Texture(output) => output.blit.as_ref(),
-            FrameTarget::Window(_) => None,
-        };
-        #[cfg(feature = "extended-rendering")]
-        if let Some(blit) = blit {
-            attachments.push(blit.source.clone());
-            if self.blit.is_none() {
-                self.blit = Some(blit::Pipeline::new(&self.core).map_err(FrameError::new)?);
-            }
-        }
-        self.record_commands(
-            &mut encoder,
-            &colors[..span],
-            has_depth,
-            #[cfg(feature = "extended-rendering")]
-            blit,
-        )?;
+        self.record_commands(&mut encoder, &colors[..span], has_depth)?;
         #[cfg(feature = "extended-rendering")]
         if let Some(request) = &capture {
             let FrameTarget::Window(frame) = &target else {
@@ -792,7 +729,6 @@ impl WgpuRenderer {
         encoder: &mut wgpu::CommandEncoder,
         colors: &[Option<wgpu::RenderPassColorAttachment<'_>>],
         has_depth: bool,
-        #[cfg(feature = "extended-rendering")] blit: Option<&crate::gpu::blit::Blit<Image>>,
     ) -> Result<(), FrameError> {
         // One pass preserves depth between draws and ordered views. Client regional clears
         // initialize only their own roots; they never become attachment-wide load operations.
@@ -817,10 +753,6 @@ impl WgpuRenderer {
                 occlusion_query_set: None,
                 multiview_mask: None,
             });
-            #[cfg(feature = "extended-rendering")]
-            if let Some(blit) = blit {
-                self.blit.as_ref().expect("prepared blit pipeline").record(&self.core, &mut pass, blit);
-            }
             pass.set_scissor_rect(0, 0, self.width, self.height);
 
             for command in &self.commands {
@@ -845,7 +777,7 @@ impl WgpuRenderer {
 }
 
 /// Load only an image initialized by a preceding full copy. Other colors
-/// receive the exact normalized clear, including transparent DontCare.
+/// receive the exact typed clear, including transparent DontCare.
 fn color_attachment(view: &wgpu::TextureView, clear: [f64; 4], load: bool) -> wgpu::RenderPassColorAttachment<'_> {
     let [r, g, b, a] = clear;
     wgpu::RenderPassColorAttachment {
@@ -949,11 +881,7 @@ impl RendererBackend for WgpuRenderer {
             .map(|image| Output {
                 image,
                 #[cfg(feature = "extended-rendering")]
-                previous: None,
-                #[cfg(feature = "extended-rendering")]
                 colors: None,
-                #[cfg(feature = "extended-rendering")]
-                blit: None,
             })
             .map_err(TextureError::backend)
     }

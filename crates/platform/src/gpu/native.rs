@@ -64,11 +64,6 @@ pub trait NativeResources: Sized + 'static {
     /// Whether a compressed allocation's base extent must consist of
     /// whole blocks. Other mips may still end in a partial block.
     const BLOCK_ALIGNED_TEXTURES: bool = false;
-    /// Both nearest and linear color blits must be available.
-    #[cfg(feature = "extended-rendering")]
-    fn supports_blit(_core: &Self::Core) -> bool {
-        true
-    }
     /// Maximum number of slots with independent preservation for
     /// unbound fragment outputs. GLES 3 guarantees four draw buffers.
     #[cfg(feature = "extended-rendering")]

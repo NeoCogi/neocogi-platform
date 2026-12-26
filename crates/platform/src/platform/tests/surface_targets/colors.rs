@@ -425,6 +425,17 @@ fn color_formats_preserve_clear_load_and_export_bytes() {
             .import_texture(group.resources().into_result().unwrap().as_com_ref(), export.as_com_ref())
             .unwrap();
         assert_eq!(device.texture_info(imported.as_com_ref()).into_result(), Ok(meta));
+        let dest = color_target(&mut device, format);
+        let can_blit = support.blit_src != GpuSupport::Unsupported && support.blit_dst != GpuSupport::Unsupported;
+        let expected = if can_blit { NC_OK } else { RENDER_E_UNSUPPORTED };
+        blit_color(&mut device, &surface, &dest, SCALED, expected);
+        if can_blit {
+            check_texels(&mut device, &dest, 0, &pixel);
+            if info.class != Class::Float {
+                blit_color(&mut device, &surface, &dest, GpuBlit { filter: GpuFilter::Linear, ..SCALED }, NC_E_INVALID_ARG);
+                check_texels(&mut device, &dest, 0, &pixel);
+            }
+        }
     }
     eprintln!("tested {count} renderable color formats");
     assert!(count > 0);
@@ -572,4 +583,185 @@ fn mixed_colors_blend_only_the_normalized_result_and_reuse_an_integer_snapshot()
     assert_eq!(read(&mut device, &surface, 0, NC_OK), [BLUE, BLUE, RED, RED, BLUE, BLUE, RED, RED]);
     check_texels(&mut device, &surface, 2, &[0xdd, 0xcc, 0xbb, 0xaa]);
     check_texels(&mut device, &surface, 3, &2i16.to_le_bytes());
+}
+
+/// A reflected twofold expansion from the source's right half.
+const SCALED: GpuBlit = GpuBlit {
+    src: GpuAttachmentPoint::Color(0),
+    dst: GpuAttachmentPoint::Color(0),
+    src_rect: Rect { x: 2, width: 2, ..FULL },
+    dst_rect: FULL,
+    flip_x: true,
+    flip_y: true,
+    filter: GpuFilter::Nearest,
+};
+
+/// Deliberately omit sampled and copy permissions. The host owns both targets.
+fn color_target(device: &mut ComBox<IRenderDeviceAbi>, format: F) -> ComArc<IRenderSurfaceAbi> {
+    sized_color(device, format, EXTENT)
+}
+
+/// Select one host-only color using the requested physical width and height.
+fn sized_color(device: &mut ComBox<IRenderDeviceAbi>, format: F, extent: Size) -> ComArc<IRenderSurfaceAbi> {
+    let mut desc = GpuAttachmentDesc::color(extent);
+    desc.texture.format = format;
+    desc.texture.usage = GpuTextureUsage::RENDER_ATTACHMENT;
+    let mut targets = device.query_mut::<IRenderTargetsAbi>().unwrap();
+    let attachment = targets.create_attachment(desc).into_result().unwrap();
+    let source = TargetDesc::color(attachment).source().unwrap();
+    targets.create_target(source.as_com_ref()).into_result().unwrap()
+}
+
+/// The completion must refer to the newly accepted destination, even
+/// when the previous version was reused as the source of the transfer.
+fn blit_color(
+    device: &mut ComBox<IRenderDeviceAbi>,
+    source: &ComArc<IRenderSurfaceAbi>,
+    dest: &ComArc<IRenderSurfaceAbi>,
+    region: GpuBlit,
+    expected: NcStatus,
+) {
+    let work = device
+        .query_mut::<IRenderTargetsAbi>()
+        .unwrap()
+        .blit_result(source.as_com_ref(), dest.as_com_ref(), region)
+        .into_result()
+        .unwrap();
+    wait(device, &work, expected);
+}
+
+#[test]
+#[ignore = "requires a native display and graphics adapter"]
+fn blit_converts_channels_within_one_color_class_and_preserves_partial_writes() {
+    let _session = native_session();
+    let native = window();
+    let mut device = native.device;
+    let caps = device.capabilities().into_result().unwrap();
+    let mut tested = 0;
+    for (from, to, clear, result) in [
+        (F::R8Unorm, F::Rgba8Unorm, GpuClearColor::Float([1.; 4]), RED),
+        (F::R8Uint, F::Rgba8Uint, GpuClearColor::Uint([197; 4]), [197, 0, 0, 1]),
+        (F::R16Uint, F::Rgba8Uint, GpuClearColor::Uint([497; 4]), [255, 0, 0, 1]),
+        (F::R16Sint, F::Rgba8Sint, GpuClearColor::Sint([-300; 4]), [128, 0, 0, 1]),
+        (F::R16Sint, F::Rgba8Sint, GpuClearColor::Sint([-123; 4]), [(-123i8) as u8, 0, 0, 1]),
+    ] {
+        let support = |f| caps.format(f, GpuTextureDimension::D2, 1).into_result().unwrap();
+        if support(from).blit_src == GpuSupport::Unsupported
+            || support(to).blit_dst == GpuSupport::Unsupported
+            || support(to).blit_src == GpuSupport::Unsupported
+        {
+            continue;
+        }
+        tested += 1;
+        let src = color_target(&mut device, from);
+        let dst = color_target(&mut device, to);
+        let mut init = pass(1, 0);
+        let ComOption::Some(op) = &mut init.colors[0] else { unreachable!() };
+        op.clear = clear;
+        submit(&mut device, &src, init, vec![], NC_OK);
+        let left = Rect { width: 2, ..FULL };
+        let linear = if from == F::R8Unorm { GpuFilter::Linear } else { GpuFilter::Nearest };
+        blit_color(&mut device, &src, &dst, GpuBlit { dst_rect: left, filter: linear, ..SCALED }, NC_OK);
+        let zero = [0; 4];
+        let half = [result, result, zero, zero, result, result, zero, zero];
+        assert_eq!(read(&mut device, &dst, 0, NC_OK), half);
+        if from != F::R8Unorm && support(F::Rgba8Unorm).blit_src != GpuSupport::Unsupported {
+            let float = color_target(&mut device, F::Rgba8Unorm);
+            submit(&mut device, &float, pass(1, 0), vec![], NC_OK);
+            blit_color(&mut device, &float, &dst, SCALED, NC_E_INVALID_ARG);
+            assert_eq!(read(&mut device, &dst, 0, NC_OK), half);
+        }
+        blit_color(
+            &mut device,
+            &dst,
+            &dst,
+            GpuBlit {
+                src_rect: left,
+                dst_rect: Rect { x: 2, ..left },
+                ..SCALED
+            },
+            NC_OK,
+        );
+        assert_eq!(read(&mut device, &dst, 0, NC_OK), [result; 8]);
+    }
+    eprintln!("tested {tested} cross-format blits");
+}
+
+/// A floating-point texel coordinate of 4096 + 8191.5 / 8192 rounds
+/// to 4097. That texel is outside the one-pixel selection and holds zero.
+#[test]
+#[ignore = "requires a native display and graphics adapter"]
+fn nearest_blit_does_not_leak_the_adjacent_id_at_large_coordinates() {
+    let _session = native_session();
+    let native = window();
+    let mut device = native.device;
+    let caps = device.capabilities().into_result().unwrap();
+    let limits = caps.limits().into_result().unwrap();
+    if limits.max_render_width.min(limits.max_2d) < 8192 {
+        return;
+    }
+    let rect = |x, width| Rect { x, y: 0, width, height: 1 };
+    let size = |width| Size { width, height: 1 };
+    for (format, clear, expected) in [
+        (F::R32Uint, GpuClearColor::Uint([0x1122_3344; 4]), 0x1122_3344u32.to_le_bytes()),
+        (F::Rgba8Unorm, GpuClearColor::Float([1., 0., 0., 1.]), RED),
+    ] {
+        let row = caps.format(format, GpuTextureDimension::D2, 1).into_result().unwrap();
+        if row.blit_src == GpuSupport::Unsupported || row.blit_dst == GpuSupport::Unsupported {
+            continue;
+        }
+        let seed = color_target(&mut device, format);
+        let src = sized_color(&mut device, format, size(4098));
+        let dst = sized_color(&mut device, format, size(8192));
+        let mut init = pass(1, 0);
+        let ComOption::Some(op) = &mut init.colors[0] else { unreachable!() };
+        op.clear = clear;
+        submit(&mut device, &seed, init, vec![], NC_OK);
+        let selected = rect(4096, 1);
+        blit_color(
+            &mut device,
+            &seed,
+            &src,
+            GpuBlit {
+                src_rect: rect(0, 1),
+                dst_rect: selected,
+                ..SCALED
+            },
+            NC_OK,
+        );
+        for flip_x in [false, true] {
+            blit_color(
+                &mut device,
+                &src,
+                &dst,
+                GpuBlit {
+                    src_rect: selected,
+                    dst_rect: rect(0, 8192),
+                    flip_x,
+                    ..SCALED
+                },
+                NC_OK,
+            );
+            let work = device
+                .query_mut::<IRenderTargetsAbi>()
+                .unwrap()
+                .read_pixels_result(
+                    dst.as_com_ref(),
+                    GpuAttachmentPoint::Color(0),
+                    rect(if flip_x { 0 } else { 8191 }, 1),
+                    GpuImageLayout::tightly_packed(4, 1).unwrap(),
+                )
+                .into_result()
+                .unwrap();
+            wait(&mut device, &work, NC_OK);
+            let mut out = NcOutputBuffer::new();
+            device
+                .query_mut::<IRenderCompletionAbi>()
+                .unwrap()
+                .readback(work.as_com_ref(), out.output(0, 4))
+                .into_result()
+                .unwrap();
+            assert_eq!(out.as_slice(), expected, "format {format:?}, flip {flip_x}");
+        }
+    }
 }

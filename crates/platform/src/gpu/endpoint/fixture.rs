@@ -484,7 +484,8 @@ fn initial_capabilities_distinguish_unsupported_operations_from_invalid_tags() {
             }
         } else if cfg!(feature = "extended-rendering")
             && (i == GpuFeature::BufferMapping.0
-                || (cfg!(feature = "wgpu") && (i == GpuFeature::RasterizerDiscard.0 || i == GpuFeature::Blit.0))
+                || (cfg!(feature = "wgpu") && i == GpuFeature::RasterizerDiscard.0)
+                || i == GpuFeature::Blit.0
                 || i == GpuFeature::BufferCopy.0
                 || i == GpuFeature::TextureCopy.0
                 || i == GpuFeature::PrimitiveRestart.0
@@ -495,7 +496,6 @@ fn initial_capabilities_distinguish_unsupported_operations_from_invalid_tags() {
         } else if cfg!(feature = "extended-rendering")
             && (i == GpuFeature::Fence.0
                 || i == GpuFeature::PixelReadback.0
-                || (!cfg!(feature = "wgpu") && i == GpuFeature::Blit.0)
                 || (cfg!(any(feature = "glow", feature = "webgl")) && i == GpuFeature::Dither.0)
                 || (!cfg!(feature = "wgpu") && (i == GpuFeature::IntegerTextureSampling.0 || i == GpuFeature::RasterizerDiscard.0))
                 || i == GpuFeature::BlendConstant.0
@@ -679,6 +679,8 @@ fn resource_capabilities_are_detached_and_bound_to_the_active_profile() {
                 let color = cfg!(feature = "extended-rendering") && info.color_renderable && dimension == D::D2 && samples == 1 && (yes || expanded);
                 let supported = |active| if active { GpuSupport::Native } else { GpuSupport::Unsupported };
                 assert_eq!(row.attachment, supported(color));
+                let blit = if color { GpuSupport::Emulated } else { supported(color) };
+                assert_eq!([row.blit_src, row.blit_dst], [blit; 2]);
                 assert_eq!(row.blend, supported(color && !integer));
             }
         }

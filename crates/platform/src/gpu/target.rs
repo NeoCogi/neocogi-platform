@@ -17,6 +17,10 @@ pub struct SurfaceTarget<B: NativeResources> {
     pub(crate) core: Rc<B::Core>,
     /// Framebuffer view or independently submitted image, validated before publication.
     kind: RenderSurfaceKind,
+    /// Single-color format when no storage selection is attached.
+    /// Presentation and convenience images expose a normalized RGBA target.
+    #[cfg(feature = "extended-rendering")]
+    single_color: GpuTextureFormat,
     /// Selected storage only. The device retains mutable contents separately.
     #[cfg(feature = "extended-rendering")]
     pub(crate) selection: Option<crate::gpu::resource::attachment::Target>,
@@ -51,9 +55,23 @@ impl<B: NativeResources> SurfaceTarget<B> {
                 kind,
                 #[cfg(feature = "extended-rendering")]
                 selection: None,
+                #[cfg(feature = "extended-rendering")]
+                single_color: GpuTextureFormat::Rgba8Unorm,
             })),
             _ => Err(NC_E_INVALID_ARG),
         }
+    }
+
+    /// Private recording target for a host copy into one prevalidated
+    /// output location. This identity never crosses the public surface ABI.
+    #[cfg(feature = "extended-rendering")]
+    pub(crate) fn blit(core: Rc<B::Core>, single_color: GpuTextureFormat) -> Rc<Self> {
+        Rc::new(Self {
+            core,
+            kind: RenderSurfaceKind::Image,
+            selection: None,
+            single_color,
+        })
     }
 
     /// Only a verified attachment set can introduce a Target surface.
@@ -63,6 +81,7 @@ impl<B: NativeResources> SurfaceTarget<B> {
             core,
             kind: RenderSurfaceKind::Target,
             selection: Some(selection),
+            single_color: GpuTextureFormat::Rgba8Unorm,
         })
     }
 
@@ -90,7 +109,7 @@ impl<B: NativeResources> SurfaceTarget<B> {
                 Some(neocogi_com_sdk::ComOption::Some(GpuTargetFormat::Texture(format))) => Ok(*format),
                 _ => Err(NC_E_INVALID_ARG),
             },
-            None if i == 0 => Ok(GpuTextureFormat::Rgba8Unorm),
+            None if i == 0 => Ok(self.single_color),
             None => Err(NC_E_INVALID_ARG),
         }
     }

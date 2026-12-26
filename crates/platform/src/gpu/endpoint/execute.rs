@@ -313,16 +313,6 @@ impl Driver<Backend> for Renderer {
         let target = if offscreen {
             #[cfg(feature = "extended-rendering")]
             match init {
-                Some([Some(color), None, None, None]) if color.format == GpuTextureFormat::Rgba8Unorm => {
-                    let mut output = self.create_render_texture(size).map_err(|e| FrameError::new(e.to_string()))?;
-                    if let Some(previous) = color.previous {
-                        output.load_from(previous)?;
-                    }
-                    if let Some(blit) = color.blit {
-                        output.blit_from(blit)?;
-                    }
-                    Some(output)
-                }
                 Some(colors) => Some(self.create_colors(size, colors).map_err(FrameError::new)?),
                 None => Some(self.create_render_texture(size).map_err(|e| FrameError::new(e.to_string()))?),
             }
@@ -363,6 +353,10 @@ impl Driver<Backend> for Renderer {
         #[cfg(all(feature = "glow", any(test, feature = "test-support")))] last_pixels: &mut Vec<u8>,
     ) -> Result<Option<Rc<<Backend as NativeResources>::Image>>, RenderError> {
         let Prepared { frame_info, blocks, target, .. } = prepared;
+        #[cfg(all(feature = "extended-rendering", any(feature = "glow", feature = "webgl")))]
+        if let Some(output) = target {
+            return self.render_offscreen(frame_info, output, &blocks).map_err(Into::into);
+        }
         #[cfg(feature = "glow")]
         let offscreen = target.is_some();
         #[cfg(all(feature = "extended-rendering", any(feature = "glow", feature = "webgl")))]
@@ -527,7 +521,7 @@ impl NativeDevice {
 
     /// A rejected first blit must leave the private account unallocated.
     pub(crate) fn has_window_blit_resources(&self) -> bool {
-        self.resources.window_blit.is_some()
+        self.resources.blits.contains_key(&None)
     }
 
     /// Exercise cleanup of already allocated staging without issuing work.

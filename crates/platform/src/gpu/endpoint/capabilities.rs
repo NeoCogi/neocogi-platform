@@ -88,9 +88,6 @@ pub(super) struct SampledFormats {
     /// The exact usages of a renderable image can be stricter than sampling.
     #[cfg(feature = "extended-rendering")]
     colors: Rc<[Option<crate::gpu::native::ColorLimits>; GpuTextureFormat::Stencil8.0 as usize + 1]>,
-    /// Both filters are available on stored RGBA8 images.
-    #[cfg(feature = "extended-rendering")]
-    pub(super) blit: bool,
     /// A device restriction on allocated level zero, separate from
     /// the logical rules for partial blocks at lower mips.
     #[cfg(feature = "extended-rendering")]
@@ -116,8 +113,6 @@ impl SampledFormats {
             inferred,
             |format, dimension| B::sampled_limits(_core, format, dimension),
             #[cfg(feature = "extended-rendering")]
-            B::supports_blit(_core),
-            #[cfg(feature = "extended-rendering")]
             |format| B::color_limits(_core, format),
         )
     }
@@ -130,8 +125,6 @@ impl SampledFormats {
             inferred_array,
             query,
             #[cfg(feature = "extended-rendering")]
-            true,
-            #[cfg(feature = "extended-rendering")]
             |format| crate::gpu::native::ColorLimits::new(format, [u32::MAX; 2]),
         )
     }
@@ -141,12 +134,9 @@ impl SampledFormats {
         _block_aligned: bool,
         _inferred_array: bool,
         _query: impl Fn(GpuTextureFormat, GpuTextureDimension) -> Option<[u32; 4]>,
-        #[cfg(feature = "extended-rendering")] blit: bool,
         #[cfg(feature = "extended-rendering")] color: impl Fn(GpuTextureFormat) -> Option<crate::gpu::native::ColorLimits>,
     ) -> Self {
         Self {
-            #[cfg(feature = "extended-rendering")]
-            blit,
             #[cfg(feature = "extended-rendering")]
             colors: Rc::new(std::array::from_fn(|i| color(GpuTextureFormat(i as u8)))),
             #[cfg(feature = "extended-rendering")]
@@ -270,8 +260,8 @@ impl IGpuCapabilities for Capabilities {
             return ComResult::Ok(GpuSupport::Native);
         }
         #[cfg(feature = "extended-rendering")]
-        if feature == GpuFeature::Blit && self.sampled_formats.blit && self.limits.max_render_width > 0 && self.limits.max_render_height > 0 {
-            return ComResult::Ok(if cfg!(feature = "wgpu") { GpuSupport::Emulated } else { GpuSupport::Native });
+        if feature == GpuFeature::Blit && self.limits.max_render_width > 0 && self.limits.max_render_height > 0 {
+            return ComResult::Ok(GpuSupport::Emulated);
         }
         if cfg!(feature = "extended-rendering") && feature == GpuFeature::PixelReadback && self.limits.max_render_width > 0 && self.limits.max_render_height > 0
         {
@@ -438,6 +428,7 @@ impl IGpuCapabilities for Capabilities {
             .map_or((0, 1, no), |v| (v.bytes, v.alignment, if v.blend { attachment } else { no }));
         #[cfg(not(feature = "extended-rendering"))]
         let (color_bytes_per_sample, color_alignment, blend) = (0, 1, no);
+        let blit = if attachment == no { no } else { GpuSupport::Emulated };
         ComResult::Ok(GpuFormatSupport {
             color_bytes_per_sample,
             color_alignment,
@@ -449,6 +440,8 @@ impl IGpuCapabilities for Capabilities {
             },
             attachment,
             blend,
+            blit_src: blit,
+            blit_dst: blit,
             mip_generation: mip,
             comparison: if cfg!(feature = "extended-rendering")
                 && format

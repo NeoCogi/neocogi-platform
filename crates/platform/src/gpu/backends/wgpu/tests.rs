@@ -195,8 +195,9 @@ fn independent_texture_frames_preserve_pixels_and_native_surface_configuration()
         let spot = crate::gpu::abi::Rect { x: 1, y: 0, width: 1, height: 1 };
         let edit = sampled::block(&mut gpu, &resources, spot, Size { width: 1, height: 1 }, &patch);
         let draw = renderer.prepare_block(&gpu.block_snapshot(edit.as_com_ref()).unwrap(), true).unwrap();
-        let mut output = renderer.create_render_texture(Size { width: 2, height: 2 }).unwrap();
-        output.load_from(first.clone()).unwrap();
+        let output = renderer
+            .create_colors(Size { width: 2, height: 2 }, crate::gpu::blit::load_rgba(first.clone()))
+            .unwrap();
         let mut update = renderer.texture_frame(info, output).unwrap();
         update.execute_block(&draw);
         let edited = update.finish().unwrap().unwrap();

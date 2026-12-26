@@ -56,9 +56,10 @@ The reference is native ES 3.0. Each row identifies a minimum distinguishing tes
 | Present an offscreen image with a partial destination, both flips and linear filtering | Emulated, verified pixels | Emulated, verified pixels | Emulated, verified pixels | Pending |
 | Cropped window capture retained past the next present, red/blue corners, midtone and alpha | Native RGBA, read and pack state restored | Native BGRA linear and sRGB, forced render-only rebuild | Native BGRA, verified RGBA result | Pending |
 | Explicit window pass, depth clear, format inspection and receipt exhaustion | Native pixels and swap count | Native, format change and pre-submit retry | Native | Pending |
-| Offscreen RGBA8 blits, both flips, scaling, partial writes and disjoint copies through aliased surfaces | Native pixels | Native pixels | Emulated, verified pixels | Pending |
+| Offscreen RGBA8 blits, both flips, scaling, partial writes and disjoint copies through aliased surfaces | Emulated, verified pixels | Emulated, verified pixels | Emulated, verified pixels | Pending |
 | Typed clear, load, export and pitched pixel reads for all advertised color formats | 27 formats | 27 formats | 24 formats on Vulkan | Pending |
 | Blend color at slot 0, write signed and unsigned IDs at slots 3 and 2 and sample a previous ID after replacement | Native pixels | Native pixels | Vulkan pixels | Pending |
+| Typed offscreen blits, channel expansion, signed and unsigned narrowing, integer filter rejection, partial preservation and one-pixel nearest at x = 4096 | Emulated, verified pixels | Emulated, verified pixels | Emulated on Vulkan, verified pixels | Pending |
 | All 15 RGBA8 target masks, per-slot loads, sparse shader outputs, regional clears and atomic rejection | Native pixels | Native pixels | Vulkan pixels, GL adapter limited to one slot | Pending |
 | Mixed numeric attachments and stencil state | Pending | Pending | Pending | Pending |
 | Packed depth/stencil round trip and BGRA capture before one present | Pending | Pending | Pending | Pending |

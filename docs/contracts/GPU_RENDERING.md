@@ -1008,12 +1008,20 @@ receipt. The compact profile reports `RENDER_E_UNSUPPORTED`.
 ### Blit between offscreen surfaces
 
 Check `GpuFeature::Blit` and submit a `GpuBlit` through `IRenderTargets`.
-Both surfaces must belong to this device. Select any occupied RGBA8
+Both surfaces must belong to this device. Select any occupied
 color location on each explicit target, or `Color(0)` on a convenience
 image surface. Two distinct slots of one target can be the endpoints.
 Only the destination storage advances. The operation rejects the
 window at either endpoint. Like host readback,
 a blit uses the authority of the surface even if the attachment is private.
+
+Check `blit_src` for the source format and `blit_dst` for the destination
+with `IGpuCapabilities::format`. Both endpoints must belong to the same
+numeric class. A transfer can expand an `R16Sint` value to `Rgba8Sint`,
+for example. Missing green and blue channels are zero and missing alpha
+is one. Use `Nearest` for signed and unsigned integers. A class mismatch
+or linear integer filter returns `NC_E_INVALID_ARG` before writing.
+A missing format capability returns `RENDER_E_UNSUPPORTED`.
 
 ```rust
 let point = GpuAttachmentPoint::Color(0);
@@ -1044,11 +1052,21 @@ there is no initialized image of the current size. A full overwrite
 can omit the preservation copy. Rejected submissions leave the previous
 version intact. Keep the receipt to poll or wait for completion.
 
-GLES uses framebuffer blits. Vulkan checks optimal tiling for both
-blit directions and linear filtering, then transitions each distinct
-source once, including disjoint copies on the same image. wgpu reports
-`Emulated` and uses a scissored draw with a cached private pipeline.
-No CPU pixel round trip is required.
+All providers report `Emulated` for color blits. They use a private
+draw clipped to the destination rectangle, with one pipeline per
+destination format and a separate one for presentation. Linear
+filtering uses a clamp sampler at level zero. Nearest filtering uses
+a typed texel load. No CPU pixel round trip is required.
+
+For a source span `n` and destination span `d`, number the destination
+pixels `i = 0..d`, reversing the index for a reflected axis. The source
+index relative to the rectangle is `(i * n + n / 2) / d` using unsigned
+integer division. This keeps a one-pixel source at x = 4096 inside its
+rectangle even when stretched to 8192 pixels. Float rounding in a
+native blit can otherwise read the neighboring ID. The renderer rejects
+a nearest operation if the numerator could exceed 32 bits and rejects
+any destination whose exclusive edge exceeds 2²³, where fragment
+centers lose precision.
 
 ### Read pixels from an offscreen surface
 

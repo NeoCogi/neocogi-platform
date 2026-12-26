@@ -516,8 +516,6 @@ impl VulkanRenderer {
             state: Rc::new(OutputState {
                 image,
                 colors: Some(set),
-                previous: None,
-                blit: None,
                 framebuffer,
                 retired: self.generic.sender(),
             }),
@@ -809,11 +807,7 @@ impl RendererBackend for VulkanRenderer {
             state: Rc::new(OutputState {
                 image,
                 #[cfg(feature = "extended-rendering")]
-                previous: None,
-                #[cfg(feature = "extended-rendering")]
                 colors: None,
-                #[cfg(feature = "extended-rendering")]
-                blit: None,
                 framebuffer: Some(framebuffer),
                 retired: self.generic.sender(),
             }),
@@ -866,32 +860,6 @@ impl Output {
     pub(crate) fn images(&self) -> crate::gpu::blit::Images<Image> {
         crate::gpu::blit::ColorSet::snapshots(self.state.colors.as_ref(), &self.state.image)
     }
-
-    /// Add a validated source to the same lifetime as the framebuffer.
-    pub(crate) fn blit_from(&mut self, blit: crate::gpu::blit::Blit<Image>) -> std::result::Result<(), FrameError> {
-        use crate::gpu::native::NativeResources;
-        let state = Rc::get_mut(&mut self.state).ok_or_else(|| FrameError::new("output is already in use"))?;
-        if !Rc::ptr_eq(Backend::image_core(&blit.source), Backend::image_core(&state.image)) || Rc::ptr_eq(&blit.source.native, &state.image.native) {
-            return Err(FrameError::new("incompatible Vulkan blit image"));
-        }
-        state.blit = Some(blit);
-        Ok(())
-    }
-
-    /// The renderer exclusively owns this new output until frame submission.
-    /// The source must be an earlier stored color image from the same core.
-    pub(crate) fn load_from(&mut self, previous: Rc<Image>) -> std::result::Result<(), FrameError> {
-        use crate::gpu::native::NativeResources;
-        let state = Rc::get_mut(&mut self.state).ok_or_else(|| FrameError::new("output is already in use"))?;
-        if Backend::image_size(&previous) != Backend::image_size(&state.image)
-            || !Rc::ptr_eq(Backend::image_core(&previous), Backend::image_core(&state.image))
-            || Rc::ptr_eq(&previous.native, &state.image.native)
-        {
-            return Err(FrameError::new("incompatible Vulkan load image"));
-        }
-        state.previous = Some(previous);
-        Ok(())
-    }
 }
 /// Private completed/uncertain work shares the actual framebuffer/image aggregate.
 struct OutputState {
@@ -900,12 +868,6 @@ struct OutputState {
     /// All locations for a sparse pass, including the first image.
     #[cfg(feature = "extended-rendering")]
     colors: Option<crate::gpu::blit::ColorSet<Image>>,
-    /// Earlier accepted image retained through successful or uncertain copy.
-    #[cfg(feature = "extended-rendering")]
-    previous: Option<Rc<Image>>,
-    /// Optional transformed copy into the initialized or fresh color image.
-    #[cfg(feature = "extended-rendering")]
-    blit: Option<crate::gpu::blit::Blit<Image>>,
     /// Attachment ownership follows uncertain use, including an empty host clear.
     framebuffer: Option<FramebufferAllocation>,
     /// Only this native target/backing clones the existing driver producer.

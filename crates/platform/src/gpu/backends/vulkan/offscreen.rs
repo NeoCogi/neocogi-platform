@@ -18,9 +18,6 @@ pub(super) struct Offscreen {
     core: Rc<generic::Core>,
     /// RGBA8 attachment contract is compatible with generic color-only pipelines.
     pub(super) render_pass: vk::RenderPass,
-    /// Compatible pass used only after preserving the previous revision.
-    #[cfg(feature = "extended-rendering")]
-    load_pass: vk::RenderPass,
     /// Resettable command storage is independent of all presentation frame slots.
     command_pool: vk::CommandPool,
     /// Only Ready permits resetting this command buffer.
@@ -48,18 +45,6 @@ impl Offscreen {
             // SAFETY: This unpublished pass has no submitted users and belongs to this device.
             |pass| unsafe { device.destroy_render_pass(pass, None) },
         );
-        #[cfg(feature = "extended-rendering")]
-        let load_pass = ResourceGuard::new(
-            pass::with_color_load(
-                device,
-                generic::Signature::single(vk::Format::R8G8B8A8_UNORM, None),
-                vk::ImageLayout::SHADER_READ_ONLY_OPTIMAL,
-                None,
-                1,
-            )?,
-            // SAFETY: construction has not published or submitted this pass.
-            |pass| unsafe { device.destroy_render_pass(pass, None) },
-        );
         let pool_info = vk::CommandPoolCreateInfo::default()
             .queue_family_index(core.family)
             .flags(vk::CommandPoolCreateFlags::RESET_COMMAND_BUFFER);
@@ -84,8 +69,6 @@ impl Offscreen {
         Ok(Self {
             core: core.clone(),
             render_pass: render_pass.into_inner(),
-            #[cfg(feature = "extended-rendering")]
-            load_pass: load_pass.into_inner(),
             command_pool: command_pool.into_inner(),
             command_buffer,
             fence: fence.into_inner(),
@@ -163,22 +146,12 @@ impl Offscreen {
             let pass = if let Some(colors) = &output.colors {
                 for (image, init) in colors.images.iter().zip(&colors.init) {
                     if let (Some(image), Some(init)) = (image, init)
-                        && init.previous.is_some()
+                        && let Some(previous) = &init.previous
                     {
-                        initialize(device, self.command_buffer, image, init.previous.as_deref(), None, extent);
+                        initialize(device, self.command_buffer, image, previous, extent);
                     }
                 }
                 output.color_pass()?
-            } else if output.previous.is_some() || output.blit.is_some() {
-                initialize(
-                    device,
-                    self.command_buffer,
-                    &output.image,
-                    output.previous.as_deref(),
-                    output.blit.as_ref(),
-                    extent,
-                );
-                self.load_pass
             } else {
                 pass
             };
@@ -261,28 +234,19 @@ impl Drop for Offscreen {
         unsafe {
             self.core.device.destroy_fence(self.fence, None);
             self.core.device.destroy_command_pool(self.command_pool, None);
-            #[cfg(feature = "extended-rendering")]
-            self.core.device.destroy_render_pass(self.load_pass, None);
             self.core.device.destroy_render_pass(self.render_pass, None);
         }
     }
 }
 
-/// Initialize a fresh RGBA8 output, then restore every source for sampling.
+/// Preserve the last stored image for Load, then restore it for sampling.
 ///
 /// # Safety
 /// These images must belong to the recording command buffer's device.
 /// The destination is unpublished. All inputs are in shader-read layout
 /// and retained by the submitted OutputState. Bounds were checked at issue.
 #[cfg(feature = "extended-rendering")]
-unsafe fn initialize(
-    device: &ash::Device,
-    command: vk::CommandBuffer,
-    image: &Image,
-    previous: Option<&Image>,
-    blit: Option<&crate::gpu::blit::Blit<Image>>,
-    size: vk::Extent2D,
-) {
+unsafe fn initialize(device: &ash::Device, command: vk::CommandBuffer, image: &Image, previous: &Image, size: vk::Extent2D) {
     use vk::{PipelineStageFlags as Stage, AccessFlags as Access, ImageLayout as Layout};
     let range = vk::ImageSubresourceRange::default()
         .aspect_mask(vk::ImageAspectFlags::COLOR)
@@ -307,69 +271,29 @@ unsafe fn initialize(
     });
     let stages = Stage::VERTEX_SHADER | Stage::FRAGMENT_SHADER | Stage::COLOR_ATTACHMENT_OUTPUT;
     let dst = image.native.raw;
-    let previous = previous.map(|p| p.native.raw);
-    let source = blit.map(|b| b.source.native.raw);
-    // A disjoint self-copy may need the very same image for preservation
-    // and scaling. Transition that shared source exactly once each way.
-    let sources = [previous, source.filter(|&s| Some(s) != previous)];
+    let src = previous.native.raw;
     let read = Layout::SHADER_READ_ONLY_OPTIMAL;
     let from = Layout::TRANSFER_SRC_OPTIMAL;
     let to = Layout::TRANSFER_DST_OPTIMAL;
-    let mut barriers = [transition(dst, Layout::UNDEFINED, to, Access::empty(), Access::TRANSFER_WRITE); 3];
-    let count = 1 + sources.iter().flatten().count();
-    for (index, &src) in sources.iter().flatten().enumerate() {
-        barriers[index + 1] = transition(src, read, from, Access::SHADER_READ | Access::COLOR_ATTACHMENT_WRITE, Access::TRANSFER_READ);
-    }
-    // SAFETY: all operations address the sole admitted color subresource on
-    // one queue. The previous image matches the full destination extent.
-    unsafe {
-        device.cmd_pipeline_barrier(command, stages, Stage::TRANSFER, vk::DependencyFlags::empty(), &[], &[], &barriers[..count]);
-        if let Some(old) = previous {
-            device.cmd_copy_image(command, old, from, dst, to, &[copy]);
-        }
-        if let Some(blit) = blit {
-            let d = blit.region.dst_rect;
-            let partial = d.width as u32 != size.width || d.height as u32 != size.height;
-            if partial {
-                if previous.is_none() {
-                    device.cmd_clear_color_image(command, dst, to, &vk::ClearColorValue { float32: [0.; 4] }, &[range]);
-                }
-                // The transformed rectangle overwrites part of the full
-                // copy or zero clear. Order these two writes explicitly.
-                device.cmd_pipeline_barrier(
-                    command,
-                    Stage::TRANSFER,
-                    Stage::TRANSFER,
-                    vk::DependencyFlags::empty(),
-                    &[],
-                    &[],
-                    &[transition(dst, to, to, Access::TRANSFER_WRITE, Access::TRANSFER_WRITE)],
-                );
-            }
-            let [x0, y0, x1, y1] = blit.source_edges();
-            let rect = |x, y, right, bottom| [vk::Offset3D { x, y, z: 0 }, vk::Offset3D { x: right, y: bottom, z: 1 }];
-            let region = vk::ImageBlit::default()
-                .src_subresource(layers)
-                .dst_subresource(layers)
-                .src_offsets(rect(x0, y0, x1, y1))
-                .dst_offsets(rect(d.x, d.y, d.x + d.width, d.y + d.height));
-            let filter = if blit.region.filter == crate::gpu::abi::GpuFilter::Linear {
-                vk::Filter::LINEAR
-            } else {
-                vk::Filter::NEAREST
-            };
-            device.cmd_blit_image(command, blit.source.native.raw, from, dst, to, &[region], filter);
-        }
-        barriers[0] = transition(
+    let before = [
+        transition(dst, Layout::UNDEFINED, to, Access::empty(), Access::TRANSFER_WRITE),
+        transition(src, read, from, Access::SHADER_READ | Access::COLOR_ATTACHMENT_WRITE, Access::TRANSFER_READ),
+    ];
+    let after = [
+        transition(
             dst,
             to,
             Layout::COLOR_ATTACHMENT_OPTIMAL,
             Access::TRANSFER_WRITE,
             Access::COLOR_ATTACHMENT_READ | Access::COLOR_ATTACHMENT_WRITE,
-        );
-        for (index, &src) in sources.iter().flatten().enumerate() {
-            barriers[index + 1] = transition(src, from, read, Access::TRANSFER_READ, Access::SHADER_READ);
-        }
-        device.cmd_pipeline_barrier(command, Stage::TRANSFER, stages, vk::DependencyFlags::empty(), &[], &[], &barriers[..count]);
+        ),
+        transition(src, from, read, Access::TRANSFER_READ, Access::SHADER_READ),
+    ];
+    // SAFETY: All operations use one queue. The matching images are
+    // distinct, retained by OutputState and cover the same full extent.
+    unsafe {
+        device.cmd_pipeline_barrier(command, stages, Stage::TRANSFER, vk::DependencyFlags::empty(), &[], &[], &before);
+        device.cmd_copy_image(command, src, from, dst, to, &[copy]);
+        device.cmd_pipeline_barrier(command, Stage::TRANSFER, stages, vk::DependencyFlags::empty(), &[], &[], &after);
     }
 }

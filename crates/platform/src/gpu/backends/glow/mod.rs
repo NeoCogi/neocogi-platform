@@ -128,12 +128,6 @@ struct OutputState {
     /// Sparse outputs and the individual read framebuffers for Load.
     #[cfg(feature = "extended-rendering")]
     colors: Option<MultiColor>,
-    /// The old image is attached only as a read source, never for drawing.
-    #[cfg(feature = "extended-rendering")]
-    load: Option<(Rc<Image>, FramebufferAllocation)>,
-    /// Transformed copy after any full-size preservation operation.
-    #[cfg(feature = "extended-rendering")]
-    blit: Option<(crate::gpu::blit::Blit<Image>, FramebufferAllocation)>,
     /// Taken exactly once by final target destruction; packet owns real allocation dependencies.
     allocation: Option<FramebufferAllocation>,
     /// Notifier remains outside the actual owned attachment packet.
@@ -170,13 +164,7 @@ impl OutputState {
 impl Drop for OutputState {
     fn drop(&mut self) {
         #[cfg(feature = "extended-rendering")]
-        for read in self
-            .colors
-            .take()
-            .into_iter()
-            .flat_map(|colors| colors.reads.into_iter().flatten())
-            .chain([self.load.take().map(|v| v.1), self.blit.take().map(|v| v.1)].into_iter().flatten())
-        {
+        for read in self.colors.take().into_iter().flat_map(|colors| colors.reads.into_iter().flatten()) {
             if let Err(SendError(packet)) = self.retired.send(generic::Retirement::Framebuffer(read)) {
                 drop(packet);
             }
@@ -200,36 +188,13 @@ impl Output {
         crate::gpu::blit::ColorSet::snapshots(self.state.colors.as_ref().map(|c| &c.set), &self.state.image)
     }
 
-    /// Attach the previous image to a private read framebuffer during preparation.
-    /// Keep both owners until the driver retires the issued blit.
-    pub(crate) fn load_from(&mut self, previous: Rc<Image>) -> Result<(), FrameError> {
-        let state = Rc::get_mut(&mut self.state).ok_or_else(|| FrameError::new("output is already in use"))?;
-        if previous.size != state.image.size || !Rc::ptr_eq(&previous.core, &state.image.core) || Rc::ptr_eq(&previous, &state.image) {
-            return Err(FrameError::new("incompatible GL load image"));
-        }
-        let read = Self::read_framebuffer(&previous)?;
-        state.load = Some((previous, read));
-        Ok(())
-    }
-
-    /// Retain the source FBO together with the checked transform.
-    pub(crate) fn blit_from(&mut self, blit: crate::gpu::blit::Blit<Image>) -> Result<(), FrameError> {
-        let state = Rc::get_mut(&mut self.state).ok_or_else(|| FrameError::new("output is already in use"))?;
-        if !Rc::ptr_eq(&blit.source.core, &state.image.core) || Rc::ptr_eq(&blit.source, &state.image) {
-            return Err(FrameError::new("incompatible GL blit image"));
-        }
-        let read = Self::read_framebuffer(&blit.source)?;
-        state.blit = Some((blit, read));
-        Ok(())
-    }
-
     /// Validate completeness during preparation before touching the destination.
     fn read_framebuffer(previous: &Image) -> Result<FramebufferAllocation, FrameError> {
         let core = previous.core.clone();
         core.current().map_err(FrameError::new)?;
         let gl = core.dispatch();
         // SAFETY: the owning context is current. The source is a compatible
-        // initialized RGBA8 image and the new FBO is owned before any check.
+        // initialized color image and the new FBO is owned before any check.
         let read = unsafe {
             let read = FramebufferAllocation {
                 core: core.clone(),
@@ -287,6 +252,28 @@ pub struct GLRenderer {
     generic: generic::Executor,
 }
 impl GLRenderer {
+    /// An offscreen transfer may now draw as well as copy. Restore the
+    /// host's draw framebuffer after the last command even if setup or
+    /// finish fails. The read framebuffer is restored by each Load.
+    #[cfg(feature = "extended-rendering")]
+    pub(crate) fn render_offscreen(&mut self, info: FrameInfo, output: Output, blocks: &[PreparedBlock]) -> Result<Option<Rc<Image>>, FrameError> {
+        let core = self.core.clone();
+        core.current().map_err(FrameError::new)?;
+        let restore = bindings::Framebuffer::Draw.save(&core).map_err(FrameError::new)?;
+        let result = (|| {
+            let mut frame = self.texture_frame(info, output)?;
+            for block in blocks {
+                frame.execute_block(block);
+            }
+            frame.finish()
+        })();
+        let restored = core.current().and_then(|()| {
+            restore();
+            core.check_error("restore offscreen draw framebuffer")
+        });
+        result.and_then(|image| restored.map(|()| image).map_err(FrameError::new))
+    }
+
     /// Starts a concrete executor using already owned compatible physical context lifetime.
     #[cfg(any(test, feature = "webgl"))]
     pub(crate) fn new(core: Rc<Core>, width: u32, height: u32) -> Result<Self, String> {
@@ -436,8 +423,6 @@ impl GLRenderer {
             state: Rc::new(OutputState {
                 image,
                 colors: Some(MultiColor { set, reads }),
-                load: None,
-                blit: None,
                 allocation: Some(allocation),
                 retired: self.generic.sender(),
             }),
@@ -574,55 +559,6 @@ impl GLRenderer {
                 restore();
                 return self.generic.check().map_err(FrameError::new);
             }
-            #[cfg(feature = "extended-rendering")]
-            if let DrawTarget::Texture(output) = &self.target
-                && (output.load.is_some() || output.blit.is_some())
-            {
-                let restore = bindings::Framebuffer::Read.save(&self.core).map_err(FrameError::new)?;
-                let restore_draw = output
-                    .blit
-                    .as_ref()
-                    .map(|_| bindings::Framebuffer::Draw.save(&self.core))
-                    .transpose()
-                    .map_err(FrameError::new)?;
-                self.bind_target(self.full_clip());
-                if let Some((_, read)) = &output.load {
-                    self.gl.bind_framebuffer(glow::READ_FRAMEBUFFER, Some(read.raw));
-                    self.gl.blit_framebuffer(
-                        0,
-                        0,
-                        size.width,
-                        size.height,
-                        0,
-                        0,
-                        size.width,
-                        size.height,
-                        glow::COLOR_BUFFER_BIT,
-                        glow::NEAREST,
-                    );
-                } else {
-                    // Newly visible pixels outside a partial transfer are transparent black.
-                    self.gl.clear_color(0., 0., 0., 0.);
-                    self.gl.clear(glow::COLOR_BUFFER_BIT);
-                }
-                if let Some((blit, read)) = &output.blit {
-                    let [x0, y0, x1, y1] = blit.source_edges();
-                    let d = blit.region.dst_rect;
-                    let filter = if blit.region.filter == crate::gpu::abi::GpuFilter::Linear {
-                        glow::LINEAR
-                    } else {
-                        glow::NEAREST
-                    };
-                    self.gl.bind_framebuffer(glow::READ_FRAMEBUFFER, Some(read.raw));
-                    self.gl
-                        .blit_framebuffer(x0, y0, x1, y1, d.x, d.y, d.x + d.width, d.y + d.height, glow::COLOR_BUFFER_BIT, filter);
-                }
-                restore();
-                if let Some(restore_draw) = restore_draw {
-                    restore_draw();
-                }
-                return self.generic.check().map_err(FrameError::new);
-            }
             self.bind_target(self.full_clip());
             self.gl.clear_color(r, g, b, a);
             let mut attachments = glow::COLOR_BUFFER_BIT;
@@ -743,11 +679,7 @@ impl RendererBackend for GLRenderer {
         Ok(Output {
             state: Rc::new(OutputState {
                 #[cfg(feature = "extended-rendering")]
-                load: None,
-                #[cfg(feature = "extended-rendering")]
                 colors: None,
-                #[cfg(feature = "extended-rendering")]
-                blit: None,
                 allocation: Some(FramebufferAllocation {
                     core,
                     raw: framebuffer,

@@ -1,25 +1,52 @@
-//! A window blit is one trusted draw. Using the ordinary sampling and
+//! Every color blit is a private typed draw. Using the ordinary sampling and
 //! presentation path also works when WSI disallows a transfer destination.
 //! No application group or imported texture handle is exposed by the draw.
 use super::*;
-use crate::gpu::{blit::Blit, resource::WindowBlit};
+use crate::gpu::{blit::Blit, resource::BlitResources};
 use crate::render::source::{Bytes, PipelineDesc};
 use neocogi_com_sdk::NcCopyFromBufferOffset;
 
-/// Source and destination edges are measured in pixels. The fragment
-/// position already uses the renderer's top-left pixel-center convention.
-/// Sample level zero explicitly, independently of the scaling ratio.
-const PROGRAM: &[u8] = br#"(module
-  (struct Regions (src vec4) (dst vec4) (extent vec4))
+/// A center at i + 0.5 maps to floor((i * n + floor(n / 2)) / d).
+/// Reverse the destination index before this division for a reflected axis.
+/// This avoids rounding into an adjacent ID at large source coordinates,
+/// including on drivers whose native framebuffer blit uses floats.
+fn program(sample: GpuSampleType) -> Vec<u8> {
+    let (texture, result, linear) = match sample {
+        GpuSampleType::Uint => ("texture_u32", "uvec4", ""),
+        GpuSampleType::Sint => ("texture_i32", "ivec4", ""),
+        _ => (
+            "texture",
+            "vec4",
+            r#"
+    (if (!= (. flags z) 0u)
+      (then
+        (let t (/ (+ (vec2 index2) (vec2 0.5)) (vec2 dst_size)))
+        (let texel (+ (vec2 origin) (* t (vec2 span))))
+        (return (sample-level image (/ texel (vec2 (dimensions image))) 0.0))))"#,
+        ),
+    };
+    format!(
+        r#"(module
+  (struct Regions (src uvec4) (dst uvec4) (control uvec4))
   (uniform regions Regions fragment 0)
-  (texture image fragment 0)
+  ({texture} image fragment 0)
   (vertex vs ((i u32 (builtin vertex_index))) (returns vec4 (builtin position))
     (let corners ((array vec2 3) (vec2 (- 1.0) (- 1.0)) (vec2 3.0 (- 1.0)) (vec2 (- 1.0) 3.0)))
     (return (vec4 (index corners i) 0.5 1.0)))
-  (fragment fs ((p vec4 (builtin position))) (returns vec4 (location 0))
-    (let t (/ (- (. p xy) (. (. regions dst) xy)) (. (. regions dst) zw)))
-    (let texel (+ (. (. regions src) xy) (* t (. (. regions src) zw))))
-    (return (sample-level image (/ texel (. (. regions extent) xy)) 0.0))))"#;
+  (fragment fs ((p vec4 (builtin position))) (returns {result} (location 0))
+    (let origin (. (. regions src) xy))
+    (let span (. (. regions src) zw))
+    (let dst_size (. (. regions dst) zw))
+    (let flags (. regions control))
+    (let offset2 (- (uvec2 (. p xy)) (. (. regions dst) xy)))
+    (let reversed (- (- dst_size (uvec2 1u)) offset2))
+    (let index2 (select offset2 reversed (!= (. flags xy) (uvec2 0u))))
+    {linear}
+    (let mapped (/ (+ (* index2 span) (/ span (uvec2 2u))) dst_size))
+    (return (load image (+ origin mapped)))))"#
+    )
+    .into_bytes()
+}
 
 #[com_object(persist = false, interfaces(IRenderStream))]
 /// Only the private transfer block may participate in this submission.
@@ -38,33 +65,44 @@ impl IRenderStream for Transfer {
 }
 
 impl<B: NativeResources, D: Driver<B>> Device<B, D> {
-    /// Compile once per device using its own profiled writer. A failed
+    /// Compile once per device and output format using the profiled writer. A failed
     /// initialization drops the unpublished controller and all its handles.
-    fn window_blit_resources(&mut self) -> Result<Rc<WindowBlit>, RenderError> {
-        if let Some(resources) = &self.resources.window_blit {
+    pub(super) fn blit_resources(&mut self, output: Option<GpuTextureFormat>) -> Result<Rc<BlitResources>, RenderError> {
+        let key = output.map(|format| format.0);
+        if let Some(resources) = self.resources.blits.get(&key) {
             return Ok(resources.clone());
         }
-        let window = self.create_surface(RenderSurfaceDesc::Framebuffer).into_result()?;
-        let group = self
-            .create_group(
-                RenderGroupLimits::default(),
-                window.as_com_ref(),
-                RenderGroupPermissions {
-                    color_slots: 1,
-                    write_color: true,
-                    write_resources: true,
-                    import_images: true,
-                    ..RenderGroupPermissions::none()
-                },
-            )
-            .into_result()?;
+        self.resources.blits.try_reserve(1).map_err(|_| NC_E_OUT_OF_MEMORY)?;
+        let core = self.driver.core_ref().clone();
+        let target = match output {
+            None => SurfaceTarget::new(core, RenderSurfaceKind::Framebuffer)?,
+            Some(format) => SurfaceTarget::blit(core, format),
+        };
+        let sample = match output.unwrap_or(GpuTextureFormat::Rgba8Unorm).info()?.class {
+            GpuTextureClass::Float => GpuSampleType::Float,
+            GpuTextureClass::Sint => GpuSampleType::Sint,
+            GpuTextureClass::Uint => GpuSampleType::Uint,
+            _ => return Err(NC_E_INVALID_ARG.into()),
+        };
+        let group = self.resources.create_group(
+            self.identity.clone(),
+            target,
+            RenderGroupLimits::default(),
+            RenderGroupPermissions {
+                color_slots: 1,
+                write_color: true,
+                write_resources: true,
+                import_images: true,
+                ..RenderGroupPermissions::none()
+            },
+        )?;
         let resources = group.resources().into_result()?;
-        let code = Bytes::source(PROGRAM.to_vec());
+        let code = Bytes::source(program(sample));
         let mut shader = |stage, name: &[u8]| -> Result<_, RenderError> {
             let mut result = self
                 .create_shader_result(resources.as_com_ref(), stage, code.as_com_ref(), NcCopyFromBufferOffset::new(0, name))
                 .into_result()?;
-            check_outcome(&result, "compile window blit")?;
+            check_outcome(&result, "compile color blit")?;
             Ok(result.take_shader().into_result()?)
         };
         let vs = shader(GpuShaderStage::Vertex, b"vs")?;
@@ -79,7 +117,10 @@ impl<B: NativeResources, D: Driver<B>> Device<B, D> {
                 GpuShaderBinding {
                     stage: GpuShaderStage::Fragment,
                     slot: 0,
-                    kind: GpuBindingKind::SampledTexture(GpuSampledType::FLOAT_2D),
+                    kind: GpuBindingKind::SampledTexture(GpuSampledType {
+                        dimension: GpuTextureDimension::D2,
+                        sample,
+                    }),
                 },
             ],
             ..PipelineDesc::default()
@@ -100,8 +141,8 @@ impl<B: NativeResources, D: Driver<B>> Device<B, D> {
             .into_result()
         };
         let samplers = [sampler(GpuFilter::Nearest)?, sampler(GpuFilter::Linear)?];
-        let cache = Rc::new(WindowBlit { group, pipeline, samplers });
-        self.resources.window_blit = Some(cache.clone());
+        let cache = Rc::new(BlitResources { group, pipeline, samplers });
+        self.resources.blits.insert(key, cache.clone());
         Ok(cache)
     }
 
@@ -118,13 +159,13 @@ impl<B: NativeResources, D: Driver<B>> Device<B, D> {
             return Err(NC_E_INVALID_ARG.into());
         }
         let source = stored(&self.resources, self.resources.surfaces.get(src)?, region.src)?.ok_or(NC_E_NOT_FOUND)?;
-        if B::image_format(&source).info()?.class != GpuTextureClass::Float {
+        let from = B::image_format(&source);
+        if from.info()?.class != GpuTextureClass::Float {
             return Err(RENDER_E_UNSUPPORTED.into());
         }
         let extent = B::image_size(&source);
         let size = self.synchronize()?;
-        let init = ColorInit::blit(source, extent, None, size, region)?;
-        let blit = init.blit.ok_or(NC_E_INVALID_ARG)?;
+        let (_, blit) = ColorInit::blit(source, extent, None, size, [from, GpuTextureFormat::Rgba8Unorm], region)?;
         if self.driver.window_info(size)?.window_blit == GpuSupport::Unsupported {
             return Err(RENDER_E_UNSUPPORTED.into());
         }
@@ -132,7 +173,8 @@ impl<B: NativeResources, D: Driver<B>> Device<B, D> {
         // of public receipts. Reclaim completed packets before charging again,
         // even when a full account would prevent reaching the next frame.
         self.driver.retire().map_err(failure)?;
-        let block = self.window_blit_block(blit, extent, size);
+        let cache = self.blit_resources(None)?;
+        let block = self.blit_block(blit, &cache, size);
         // A failed recording may have dropped the last live frame handle.
         self.render.discard_dropped_frame();
         let stream = ComArc::try_new(Transfer { block: block? })?;
@@ -141,16 +183,10 @@ impl<B: NativeResources, D: Driver<B>> Device<B, D> {
 
     /// The host may copy private attachments. Import only into the private
     /// controller and charge its own quotas for the exact sampled version.
-    fn window_blit_block(&mut self, blit: Blit<B::Image>, extent: Size, size: Size) -> Result<ComBox<IRenderViewBlockAbi>, RenderError> {
-        let cache = self.window_blit_resources()?;
+    pub(super) fn blit_block(&mut self, blit: Blit<B::Image>, cache: &BlitResources, size: Size) -> Result<ComBox<IRenderViewBlockAbi>, RenderError> {
         let resources = cache.group.resources().into_result()?;
-        let [x, y, right, bottom] = blit.source_edges();
         let d = blit.region.dst_rect;
-        let bytes = [x, y, right - x, bottom - y, d.x, d.y, d.width, d.height, extent.width, extent.height, 0, 0]
-            .into_iter()
-            .flat_map(|n| (n as f32).to_le_bytes())
-            .collect();
-        let data = Bytes::source(bytes);
+        let data = Bytes::source(blit.uniforms());
         let uniform = self
             .create_buffer(
                 resources.as_com_ref(),

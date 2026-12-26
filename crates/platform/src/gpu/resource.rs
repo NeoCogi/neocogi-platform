@@ -333,9 +333,10 @@ pub(crate) struct SurfaceRecord<B: NativeResources> {
 pub(crate) struct ResourceManager<B: NativeResources> {
     /// Device-local monotonically allocated storage identities. Never reused on collection.
     last_storage: u64,
-    /// Private host pipeline and samplers for presenting an offscreen image.
+    /// One private group for the window and at most one per output format.
+    /// A window has a distinct coordinate convention and cannot share a group.
     #[cfg(feature = "extended-rendering")]
-    pub(crate) window_blit: Option<Rc<WindowBlit>>,
+    pub(crate) blits: HashMap<Option<u8>, Rc<BlitResources>>,
     /// Bounded converted streams identified by immutable pipeline and source revision.
     #[cfg(feature = "extended-rendering")]
     converted: Vec<fetch::Converted<B>>,
@@ -425,7 +426,7 @@ impl<B: NativeResources> ResourceManager<B> {
         Self {
             last_storage: 0,
             #[cfg(feature = "extended-rendering")]
-            window_blit: None,
+            blits: HashMap::new(),
             #[cfg(feature = "extended-rendering")]
             converted: Vec::new(),
             groups: Table::default(),
@@ -1106,11 +1107,11 @@ impl<B: crate::gpu::native::NativeResources> PipelineVersion<B> {
     }
 }
 
-/// Cached drawing resources for a single device's presentation transfers.
+/// Cached drawing resources for one device's transfers into a specific target format.
 /// The private controller outlives all draws. Only immutable blocks retain
 /// transient source images and the small per-transfer uniform buffer.
 #[cfg(feature = "extended-rendering")]
-pub(crate) struct WindowBlit {
+pub(crate) struct BlitResources {
     /// Keeps the host's private resource account open.
     pub(crate) group: ComBox<IRenderResourceGroupAbi>,
     /// The one program reads a sampler and the source/destination transform.

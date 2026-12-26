@@ -95,7 +95,7 @@ fn color_pass<I>(pass: GpuPassInfo, info: GpuTargetInfo, mut previous: Images<I>
         };
         let checked = FrameInfo::try_new_float(Dimensioni::new(pass.size.width, pass.size.height), primary).map_err(|_| NC_E_INVALID_ARG)?;
         frame.get_or_insert(checked);
-        init[i] = Some(ColorInit { format, clear, previous, blit: None });
+        init[i] = Some(ColorInit { format, clear, previous });
         stores[i] = color.store;
     }
     Ok(ColorPass {
@@ -233,54 +233,63 @@ impl<B: NativeResources, D: Driver<B>> IRenderTargets for Device<B, D> {
         blit: GpuBlit,
     ) -> ComResult<ComBox<IGpuSubmissionAbi>, NcStatus> {
         self.collect();
-        self.work
-            .issue(&self.success, || {
-                self.render.require_idle()?;
-                let source = stored(&self.resources, self.resources.surfaces.get(src)?, blit.src)?.ok_or(NC_E_NOT_FOUND)?;
-                let destination = self.resources.surfaces.get(dst)?;
-                let size = destination.image_size.ok_or(RENDER_E_UNSUPPORTED)?;
-                let surface = destination.target.clone();
-                // A resized destination has no initialized pixels in its new extent.
-                if B::image_format(&source) != GpuTextureFormat::Rgba8Unorm || surface.color_format(blit.dst)? != GpuTextureFormat::Rgba8Unorm {
-                    return Err(RENDER_E_UNSUPPORTED.into());
-                }
-                let previous = match stored(&self.resources, destination, blit.dst) {
-                    Err(RENDER_E_STATE) => None,
-                    value => value?,
-                };
-                let source_size = B::image_size(&source);
-                let init = ColorInit::blit(source, source_size, previous, size, blit)?;
-                if !self.sampled_formats.blit || size.width as u32 > self.limits.max_render_width || size.height as u32 > self.limits.max_render_height {
-                    return Err(RENDER_E_UNSUPPORTED.into());
-                }
-                self.driver.retire().map_err(failure)?;
-                let blocks = ValidatedBlocks::new(&[], self.driver.core_ref(), SubmissionTarget::Exact(&surface))?;
-                let write = surface
-                    .selection
-                    .as_ref()
-                    .map(|target| self.resources.images.contents_mut(target.color(blit.dst)?)?.write())
-                    .transpose()?;
-                let frame = FrameInfo::try_new_float(Dimensioni::new(size.width, size.height), [0.; 4]).map_err(|_| NC_E_INVALID_ARG)?;
-                let (mut images, fence) = execute_offscreen(
-                    &mut self.driver,
-                    frame,
-                    blocks,
-                    [Some(init), None, None, None],
-                    #[cfg(all(feature = "glow", any(test, feature = "test-support")))]
-                    &mut self.last_pixels,
-                )?;
-                // A transfer writes just the chosen destination storage,
-                // using location zero on its private single-color framebuffer.
-                let image = images[0].take().ok_or(RENDER_E_BACKEND)?;
-                if let Some(write) = write {
-                    write.accept(&image, GpuStore::Store);
-                } else {
-                    let handle = self.resources.register_texture(self.identity.clone(), image.clone())?;
-                    self.resources.surfaces.get_mut(dst)?.completed = Some(handle);
-                }
-                Ok(transfer::SubmissionFence::rendered(fence, image))
-            })
-            .into()
+        let reservation = match self.work.reserve(&self.success) {
+            Ok(Some(reservation)) => reservation,
+            Ok(None) => return completion::rejected(RENDER_E_BUSY.into()).into(),
+            Err(error) => return ComResult::Err(error),
+        };
+        let result = (|| {
+            self.render.require_idle()?;
+            let source = stored(&self.resources, self.resources.surfaces.get(src)?, blit.src)?.ok_or(NC_E_NOT_FOUND)?;
+            let destination = self.resources.surfaces.get(dst)?;
+            let size = destination.image_size.ok_or(RENDER_E_UNSUPPORTED)?;
+            let surface = destination.target.clone();
+            let from = B::image_format(&source);
+            let to = surface.color_format(blit.dst)?;
+            // A resized destination has no initialized pixels in its new extent.
+            let previous = match stored(&self.resources, destination, blit.dst) {
+                Err(RENDER_E_STATE) => None,
+                value => value?,
+            };
+            let source_size = B::image_size(&source);
+            let (init, draw) = ColorInit::blit(source, source_size, previous, size, [from, to], blit)?;
+            if size.width as u32 > self.limits.max_render_width || size.height as u32 > self.limits.max_render_height {
+                return Err(RENDER_E_UNSUPPORTED.into());
+            }
+            self.driver.retire().map_err(failure)?;
+            let cache = self.blit_resources(Some(to))?;
+            let resources = cache.group.resources().into_result()?;
+            let domain = self.resources.resource_group(resources.as_com_ref())?;
+            let block = self.blit_block(draw, &cache, size);
+            self.render.discard_dropped_frame();
+            let snapshots = [self.resources.block_snapshot(block?.as_com_ref())?];
+            let blocks = ValidatedBlocks::new(&snapshots, self.driver.core_ref(), SubmissionTarget::Exact(&domain.target))?;
+            let write = surface
+                .selection
+                .as_ref()
+                .map(|target| self.resources.images.contents_mut(target.color(blit.dst)?)?.write())
+                .transpose()?;
+            let frame = FrameInfo::try_new_float(Dimensioni::new(size.width, size.height), [0.; 4]).map_err(|_| NC_E_INVALID_ARG)?;
+            let (mut images, fence) = execute_offscreen(
+                &mut self.driver,
+                frame,
+                blocks,
+                [Some(init), None, None, None],
+                #[cfg(all(feature = "glow", any(test, feature = "test-support")))]
+                &mut self.last_pixels,
+            )?;
+            // A transfer writes just the chosen destination storage,
+            // using location zero on its private single-color framebuffer.
+            let image = images[0].take().ok_or(RENDER_E_BACKEND)?;
+            if let Some(write) = write {
+                write.accept(&image, GpuStore::Store);
+            } else {
+                let handle = self.resources.register_texture(self.identity.clone(), image.clone())?;
+                self.resources.surfaces.get_mut(dst)?.completed = Some(handle);
+            }
+            Ok((transfer::SubmissionFence::rendered(fence, image), None))
+        })();
+        self.work.register(reservation, result).into()
     }
 
     fn read_pixels_result(

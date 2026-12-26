@@ -1511,6 +1511,10 @@ struct GpuFormatSupport {
     attachment: GpuSupport,
     /// Enable blending on the attachment.
     blend: GpuSupport,
+    /// Use as the source of a host blit to an offscreen target.
+    blit_src: GpuSupport,
+    /// Use as the destination of a host blit from an offscreen target.
+    blit_dst: GpuSupport,
     /// Generate lower mip levels.
     mip_generation: GpuSupport,
     /// Depth comparison through a shadow sampler.

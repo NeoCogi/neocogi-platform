@@ -14,7 +14,7 @@ pub(crate) fn color_mask<T>(colors: &Colors<T>) -> u8 {
     colors.iter().enumerate().fold(0, |mask, (i, value)| mask | (u8::from(value.is_some()) << i))
 }
 
-/// A pass may need the previous contents, a rectangular blit, or both.
+/// The destination starts with a typed clear or a previous revision.
 pub(crate) struct ColorInit<I> {
     /// Physical encoding of this destination and all its revisions.
     pub(crate) format: GpuTextureFormat,
@@ -22,8 +22,6 @@ pub(crate) struct ColorInit<I> {
     pub(crate) clear: GpuClearColor,
     /// Full-size immutable image for Load and partial destination preservation.
     pub(crate) previous: Option<Rc<I>>,
-    /// Copy after initialization and before any client draw.
-    pub(crate) blit: Option<Blit<I>>,
 }
 
 /// One allocation per occupied location. The ordinary output allocation
@@ -41,9 +39,6 @@ impl<I> ColorSet<I> {
         let mut images: Images<I> = Default::default();
         for (slot, op) in init.iter().enumerate() {
             if let Some(op) = op {
-                if op.blit.is_some() {
-                    return Err("blits require one destination".into());
-                }
                 images[slot] = Some(allocate(op.format)?);
             }
         }
@@ -86,13 +81,32 @@ impl<I> ColorInit<I> {
     /// Aliasing is determined by the native snapshot, including surfaces
     /// constructed from the same host attachment. Disjoint self-blits read
     /// the old allocation while the driver writes a distinct destination.
-    pub(crate) fn blit(source: Rc<I>, size: Size, previous: Option<Rc<I>>, dst: Size, region: GpuBlit) -> Result<Self, NcStatus> {
+    pub(crate) fn blit(
+        source: Rc<I>,
+        size: Size,
+        previous: Option<Rc<I>>,
+        dst: Size,
+        [from, format]: [GpuTextureFormat; 2],
+        region: GpuBlit,
+    ) -> Result<(Self, Blit<I>), NcStatus> {
         if !matches!(region.src, GpuAttachmentPoint::Color(0..=3))
             || !matches!(region.dst, GpuAttachmentPoint::Color(0..=3))
             || !matches!(region.filter, GpuFilter::Nearest | GpuFilter::Linear)
         {
             return Err(NC_E_INVALID_ARG);
         }
+        // GLES allows conversion within a numeric class. Integer filtering
+        // is undefined except for nearest. Only occupied color points reach here.
+        let class = format.info()?.class;
+        if from.info()?.class != class || (class != GpuTextureClass::Float && region.filter != GpuFilter::Nearest) {
+            return Err(NC_E_INVALID_ARG);
+        }
+        let clear = match class {
+            GpuTextureClass::Float => GpuClearColor::Float([0.; 4]),
+            GpuTextureClass::Sint => GpuClearColor::Sint([0; 4]),
+            GpuTextureClass::Uint => GpuClearColor::Uint([0; 4]),
+            _ => return Err(NC_E_INVALID_ARG),
+        };
         let a = region.src_rect;
         let b = region.dst_rect;
         check_rect(a, size)?;
@@ -105,35 +119,140 @@ impl<I> ColorInit<I> {
         {
             return Err(NC_E_INVALID_ARG);
         }
+        // The nearest path maps destination center i using
+        // (i * src_len + floor(src_len / 2)) / dst_len. Every operation
+        // must fit a shader u32 and every fragment center must be exact.
+        for (src, dst, offset) in [(a.width, b.width, b.x), (a.height, b.height, b.y)] {
+            let last = (dst as u64 - 1) * src as u64 + src as u64 / 2;
+            if offset + dst > 1 << 23 || (region.filter == GpuFilter::Nearest && last > u32::MAX as u64) {
+                return Err(RENDER_E_UNSUPPORTED);
+            }
+        }
         let full = b.width == dst.width && b.height == dst.height;
-        Ok(ColorInit {
-            format: GpuTextureFormat::Rgba8Unorm,
-            clear: GpuClearColor::Float([0.; 4]),
-            previous: if full { None } else { previous },
-            blit: Some(Blit { source, region }),
-        })
+        Ok((
+            ColorInit {
+                format,
+                clear,
+                previous: if full { None } else { previous },
+            },
+            Blit { source, region },
+        ))
     }
 }
 
 impl<I> Blit<I> {
-    /// Directed source edges. The destination always runs left to right,
-    /// top to bottom. No negative sizes cross the public interface.
-    pub(crate) fn source_edges(&self) -> [i32; 4] {
-        let r = self.region.src_rect;
-        let mut edges = [r.x, r.y, r.x + r.width, r.y + r.height];
-        if self.region.flip_x {
-            edges.swap(0, 2);
-        }
-        if self.region.flip_y {
-            edges.swap(1, 3);
-        }
-        edges
+    /// Three uvec4 uniforms shared by offscreen and presentation transfers.
+    /// Keep full integer coordinates and flip flags until texel selection.
+    pub(crate) fn uniforms(&self) -> Vec<u8> {
+        let s = self.region.src_rect;
+        let d = self.region.dst_rect;
+        [
+            s.x,
+            s.y,
+            s.width,
+            s.height,
+            d.x,
+            d.y,
+            d.width,
+            d.height,
+            i32::from(self.region.flip_x),
+            i32::from(self.region.flip_y),
+            i32::from(self.region.filter == GpuFilter::Linear),
+            0,
+        ]
+        .into_iter()
+        .flat_map(i32::to_le_bytes)
+        .collect()
     }
+}
+
+/// Exercise the real host load path in the native frame lifecycle tests.
+#[cfg(all(test, any(feature = "wgpu", feature = "vulkan")))]
+pub(crate) fn load_rgba<I>(image: Rc<I>) -> Colors<ColorInit<I>> {
+    [
+        Some(ColorInit {
+            format: GpuTextureFormat::Rgba8Unorm,
+            clear: GpuClearColor::Float([0.; 4]),
+            previous: Some(image),
+        }),
+        None,
+        None,
+        None,
+    ]
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// Numeric class is independent of the number of stored channels.
+    /// Exercise every pair, including packed formats, on both filters.
+    #[test]
+    fn every_color_pair_uses_its_numeric_class() {
+        let formats = || {
+            (0..=GpuTextureFormat::Stencil8.0)
+                .map(GpuTextureFormat)
+                .filter(|f| f.info().unwrap().color_renderable)
+        };
+        let size = Size { width: 1, height: 1 };
+        let rect = Rect { x: 0, y: 0, width: 1, height: 1 };
+        for from in formats() {
+            for to in formats() {
+                let class = from.info().unwrap().class;
+                for filter in [GpuFilter::Nearest, GpuFilter::Linear] {
+                    let region = GpuBlit {
+                        src: GpuAttachmentPoint::Color(3),
+                        dst: GpuAttachmentPoint::Color(1),
+                        src_rect: rect,
+                        dst_rect: rect,
+                        flip_x: false,
+                        flip_y: true,
+                        filter,
+                    };
+                    let allowed = class == to.info().unwrap().class && (filter == GpuFilter::Nearest || class == GpuTextureClass::Float);
+                    let op = ColorInit::blit(Rc::new(()), size, None, size, [from, to], region);
+                    if allowed {
+                        let (op, _) = op.unwrap();
+                        assert_eq!(op.format, to);
+                        match (class, op.clear) {
+                            (GpuTextureClass::Float, GpuClearColor::Float(v)) => assert_eq!(v, [0.; 4]),
+                            (GpuTextureClass::Uint, GpuClearColor::Uint(v)) => assert_eq!(v, [0; 4]),
+                            (GpuTextureClass::Sint, GpuClearColor::Sint(v)) => assert_eq!(v, [0; 4]),
+                            _ => panic!("invalid initialization for {to:?}"),
+                        }
+                    } else {
+                        assert_eq!(op.err(), Some(NC_E_INVALID_ARG));
+                    }
+                }
+            }
+        }
+    }
+
+    /// The largest numerator is (d - 1) * n + n / 2. The coordinate
+    /// check is separate from the numerator and applies to both filters.
+    #[test]
+    fn nearest_math_rejects_overflow_before_recording() {
+        let size = Size { width: (1 << 23) + 1, height: 1 };
+        let check = |width, x, filter| {
+            let region = GpuBlit {
+                src: GpuAttachmentPoint::Color(0),
+                dst: GpuAttachmentPoint::Color(0),
+                src_rect: Rect { x: 0, y: 0, width, height: 1 },
+                dst_rect: Rect { x, y: 0, width, height: 1 },
+                flip_x: true,
+                flip_y: false,
+                filter,
+            };
+            ColorInit::blit(Rc::new(()), size, None, size, [GpuTextureFormat::Rgba8Unorm; 2], region).err()
+        };
+        assert_eq!(check(65536, 0, GpuFilter::Nearest), None);
+        assert_eq!(check(65537, 0, GpuFilter::Nearest), Some(RENDER_E_UNSUPPORTED));
+        assert_eq!(check(65537, 0, GpuFilter::Linear), None);
+        for filter in [GpuFilter::Nearest, GpuFilter::Linear] {
+            assert_eq!(check(1, (1 << 23) - 1, filter), None);
+            assert_eq!(check(1, 1 << 23, filter), Some(RENDER_E_UNSUPPORTED));
+        }
+    }
 
     /// Exercise touching, overlapping and out-of-bounds regions, flags
     /// and full-overwrite elision before a driver is involved.
@@ -152,10 +271,10 @@ mod tests {
             filter: GpuFilter::Nearest,
         };
         let image = Rc::new(());
-        let checked = |b| ColorInit::blit(image.clone(), size, Some(image.clone()), size, b);
-        let op = checked(region).unwrap();
+        let checked = |b| ColorInit::blit(image.clone(), size, Some(image.clone()), size, [GpuTextureFormat::Rgba8Unorm; 2], b);
+        let (op, draw) = checked(region).unwrap();
         assert!(Rc::ptr_eq(op.previous.as_ref().unwrap(), &image));
-        assert_eq!(op.blit.unwrap().source_edges(), [4, 4, 0, 0]);
+        assert_eq!(draw.uniforms()[32..], [1i32, 1, 0, 0].map(i32::to_le_bytes).concat());
         for b in [
             GpuBlit { dst_rect: Rect { x: 3, ..r }, ..region },
             GpuBlit {
@@ -179,7 +298,15 @@ mod tests {
             assert!(checked(GpuBlit { src_rect: bad, ..region }).is_err());
             assert!(checked(GpuBlit { dst_rect: bad, ..region }).is_err());
         }
-        let op = ColorInit::blit(image.clone(), size, Some(Rc::new(())), size, GpuBlit { dst_rect: full, ..region }).unwrap();
+        let (op, _) = ColorInit::blit(
+            image.clone(),
+            size,
+            Some(Rc::new(())),
+            size,
+            [GpuTextureFormat::Rgba8Unorm; 2],
+            GpuBlit { dst_rect: full, ..region },
+        )
+        .unwrap();
         assert!(op.previous.is_none());
     }
 }
