@@ -53,16 +53,75 @@ impl<B: NativeResources, D: Driver<B>> Device<B, D> {
     }
 }
 
+/// Frozen dimensions for filterable color images. The rows contain no
+/// dispatch or device references. Only the extended profile allocates the
+/// table, shared by the device and any detached capability reports.
+#[derive(Clone)]
+pub(super) struct SampledFormats {
+    /// One exact 2D usage probe per admitted encoding. Each successful
+    /// row bounds width, height and mip count separately.
+    #[cfg(feature = "extended-rendering")]
+    rows: Rc<[Option<[u32; 3]>; GpuTextureFormat::Stencil8.0 as usize + 1]>,
+}
+
+impl SampledFormats {
+    /// Probe before exporting a device. This never calls application code.
+    pub(super) fn probe<B: NativeResources>(_core: &B::Core) -> Self {
+        Self::new(|format| B::sampled_limits(_core, format))
+    }
+
+    /// Keep test probes on the same logical admission path as real hardware.
+    pub(super) fn new(_query: impl Fn(GpuTextureFormat) -> Option<[u32; 3]>) -> Self {
+        Self {
+            #[cfg(feature = "extended-rendering")]
+            rows: Rc::new(std::array::from_fn(|i| {
+                let format = GpuTextureFormat(i as u8);
+                if !crate::gpu::resource::sampled_format(format, GpuTextureDimension::D2, 1) {
+                    return None;
+                }
+                _query(format).filter(|limits| !limits.contains(&0))
+            })),
+        }
+    }
+
+    /// All callers perform structural and logical format checks first.
+    pub(super) fn supports(&self, desc: GpuTextureDesc) -> bool {
+        #[cfg(feature = "extended-rendering")]
+        {
+            self.bounds(desc.format)
+                .is_some_and(|[w, h, n]| desc.width <= w && desc.height <= h && desc.mip_count <= n)
+        }
+        #[cfg(not(feature = "extended-rendering"))]
+        {
+            self.bounds(desc.format).is_some()
+        }
+    }
+
+    /// A compact device opens only under the baseline RGBA8 contract.
+    fn bounds(&self, format: GpuTextureFormat) -> Option<[u32; 3]> {
+        #[cfg(feature = "extended-rendering")]
+        {
+            self.rows.get(usize::from(format.0)).copied().flatten()
+        }
+        #[cfg(not(feature = "extended-rendering"))]
+        {
+            crate::gpu::resource::sampled_format(format, GpuTextureDimension::D2, 1).then_some([u32::MAX; 3])
+        }
+    }
+}
+
 #[com_object(persist = false, interfaces(IGpuCapabilities))]
 /// Owned projection of the same limits used for resource admission.
 struct Capabilities {
+    /// Immutable snapshot of native color format queries.
+    sampled_formats: SampledFormats,
     /// Snapshot only. No back-reference to the physical GPU or execution state.
     limits: GpuLimits,
 }
 
 /// Project on request so users that never inspect capabilities pay no COM allocation.
-pub(super) fn export(limits: GpuLimits) -> Result<ComArc<IGpuCapabilitiesAbi>, NcStatus> {
-    ComArc::try_new(Capabilities { limits })
+pub(super) fn export(limits: GpuLimits, sampled_formats: SampledFormats) -> Result<ComArc<IGpuCapabilitiesAbi>, NcStatus> {
+    ComArc::try_new(Capabilities { limits, sampled_formats })
 }
 
 impl IGpuCapabilities for Capabilities {
@@ -148,7 +207,12 @@ impl IGpuCapabilities for Capabilities {
         }
         let supplied = desc.update == GpuBufferUpdate::Static;
         match crate::gpu::resource::texture_bytes(desc, supplied) {
-            Ok(bytes) if samples == 1 && bytes as u64 <= self.limits.max_texture_bytes && desc.width.max(desc.height) <= self.limits.max_2d => {
+            Ok(bytes)
+                if self.sampled_formats.supports(desc)
+                    && samples == 1
+                    && bytes as u64 <= self.limits.max_texture_bytes
+                    && desc.width.max(desc.height) <= self.limits.max_2d =>
+            {
                 ComResult::Ok(GpuSupport::Native)
             }
             Ok(_) | Err(RENDER_E_UNSUPPORTED) => ComResult::Ok(GpuSupport::Unsupported),
@@ -164,7 +228,7 @@ impl IGpuCapabilities for Capabilities {
             return ComResult::Err(NC_E_INVALID_ARG);
         }
         let no = GpuSupport::Unsupported;
-        let sampled = if crate::gpu::resource::sampled_format(format, dimension, samples) {
+        let sampled = if crate::gpu::resource::sampled_format(format, dimension, samples) && self.sampled_formats.bounds(format).is_some() {
             GpuSupport::Native
         } else {
             no

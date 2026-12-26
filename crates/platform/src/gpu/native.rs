@@ -21,6 +21,12 @@ pub trait NativeResources: Sized + 'static {
     fn point_sizes(_core: &Self::Core) -> [f32; 2] {
         [1.0, 1.0]
     }
+    /// Maximum width, height and level count for sampled 2D storage,
+    /// linear filtering and uploads. The GL ES core and CPU fixtures
+    /// use the global device limit for the admitted core color formats.
+    fn sampled_limits(_core: &Self::Core, _format: crate::gpu::abi::GpuTextureFormat) -> Option<[u32; 3]> {
+        Some([u32::MAX; 3])
+    }
     /// Physical vertex-output and fragment-input component limits. wgpu
     /// counts interface variables, represented here as four lanes each.
     fn interstage_components(_core: &Self::Core) -> (u32, u32) {

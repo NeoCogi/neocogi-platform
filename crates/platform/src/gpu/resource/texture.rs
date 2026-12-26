@@ -34,14 +34,31 @@ pub(crate) fn texture_bytes(desc: GpuTextureDesc, supplied: bool) -> Result<usiz
     }
     buffer::check_initial(desc.update, supplied)?;
     // The complete chain fits MAX_IMAGE_BYTES, which also bounds
-    // every admitted RGBA8 dimension below i32::MAX.
+    // every admitted color dimension below i32::MAX.
     Ok(bytes as usize)
 }
 
 /// Admission shared by creation and the detached report. Restrict
 /// this to encodings realized by every active native driver.
 pub(crate) fn sampled_format(format: GpuTextureFormat, dimension: GpuTextureDimension, samples: u32) -> bool {
-    matches!(format, GpuTextureFormat::Rgba8Unorm | GpuTextureFormat::Rgba8Srgb) && dimension == GpuTextureDimension::D2 && samples == 1
+    if dimension != GpuTextureDimension::D2 || samples != 1 {
+        return false;
+    }
+    matches!(format, GpuTextureFormat::Rgba8Unorm | GpuTextureFormat::Rgba8Srgb)
+        || cfg!(feature = "extended-rendering")
+            && (matches!(
+                format,
+                GpuTextureFormat::R8Unorm | GpuTextureFormat::Rg8Unorm | GpuTextureFormat::R8Snorm | GpuTextureFormat::Rg8Snorm | GpuTextureFormat::Rgba8Snorm
+            ) || cfg!(target_endian = "little")
+                && matches!(
+                    format,
+                    GpuTextureFormat::R16Float
+                        | GpuTextureFormat::Rg16Float
+                        | GpuTextureFormat::Rgba16Float
+                        | GpuTextureFormat::Rgb10A2Unorm
+                        | GpuTextureFormat::R11G11B10Float
+                        | GpuTextureFormat::Rgb9E5Float
+                ))
 }
 /// Classify the admitted storage and sampler once, before replacing a
 /// binding. Neither descriptor changes across uploads. This is independent

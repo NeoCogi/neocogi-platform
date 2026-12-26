@@ -164,7 +164,26 @@ records bytes per texel or block, component count, scalar family, sRGB
 transfer and the color filtering and rendering rules from
 [ES 3.0 tables 3.13 and 3.14](https://registry.khronos.org/OpenGL/specs/es/3.0/es_spec_3.0.pdf#page=143).
 It describes the encoding independently of the driver's supported uses.
-Texture creation currently admits 2D RGBA8 in linear and sRGB encodings.
+The compact profile accepts 2D `Rgba8Unorm` and `Rgba8Srgb`.
+Extended rendering also accepts the following filterable color encodings
+on devices with the required native support.
+
+| Encoded components | Texture formats |
+| --- | --- |
+| Eight-bit unsigned normalized | `R8Unorm`, `Rg8Unorm` |
+| Eight-bit signed normalized | `R8Snorm`, `Rg8Snorm`, `Rgba8Snorm` |
+| Binary16 | `R16Float`, `Rg16Float`, `Rgba16Float` |
+| Packed 32-bit | `Rgb10A2Unorm`, `R11G11B10Float`, `Rgb9E5Float` |
+
+The multi-byte paths require a little-endian host. The device records
+usable formats when it opens. Vulkan checks optimal tiling, linear
+sampling, transfer destination and exact image limits. wgpu uses
+guarantees for the enabled features and actual texture usage. GLES
+uses the core color formats with byte-aligned unpacking. All paths keep
+the original storage encoding. Query `format` for the operation family
+and `texture_support` for an exact descriptor, including width, height
+and level count. Creation applies the same restrictions before any
+data provider callback.
 Compact textures have one level. Extended textures can allocate any
 positive number of levels up to the complete chain. Omitted initial
 data for writable storage zeroes the entire allocation.
@@ -230,9 +249,9 @@ The [shared-exponent encoding](https://registry.khronos.org/OpenGL/specs/es/3.0/
 requires finite RGB, clamps to [0,65408] and rounds half up on the shared
 mantissa grid. Nonfinite normalized inputs fail.
 
-Use `GpuTextureDesc::sampled_2d` for one level of tightly packed RGBA8.
+Use `GpuTextureDesc::sampled_2d` for one level of tightly packed texels.
 Set `mip_count` before creation to include more levels. For example,
-a 5×3 base has room for a 2×1 level and a 1×1 level. Their byte offsets
+a 5×3 RGBA8 base has room for a 2×1 level and a 1×1 level. Their byte offsets
 are 0, 60 and 68. The exact initial payload is 72 bytes.
 
 ```rust

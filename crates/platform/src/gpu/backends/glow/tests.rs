@@ -1143,30 +1143,32 @@ fn exact_texel_reads_keep_coordinate_bounds_on_both_targets() {
             sampled::assert_point_pixels(&pixels, !offscreen);
         }
     }
-    for case in sampled::load_cases() {
-        let owner = sampled::load_block(&mut gpu, &resources, &case);
-        let snapshot = gpu.block_snapshot(owner.as_com_ref()).unwrap();
-        for offscreen in [false, true] {
-            let prepared = renderer.prepare_block(&snapshot, offscreen).unwrap();
-            let info = FrameInfo::try_new(Dimensioni::new(8, 8), color(0, 0, 0, 255)).unwrap();
-            let mut frame = if offscreen {
-                let output = renderer.create_render_texture(Size { width: 8, height: 8 }).unwrap();
-                renderer.texture_frame(info, output).unwrap()
-            } else {
-                renderer.frame(info).unwrap()
-            };
-            frame.execute_block(&prepared);
-            let mut actual = [0; 4];
-            // SAFETY: The owning context/target is current and actual is initialized RGBA storage.
-            unsafe {
-                let target = gl.get_parameter_framebuffer(glow::DRAW_FRAMEBUFFER_BINDING);
-                gl.bind_framebuffer(glow::READ_FRAMEBUFFER, target);
-                gl.read_pixels(4, 4, 1, 1, glow::RGBA, glow::UNSIGNED_BYTE, PixelPackData::Slice(Some(&mut actual)));
-                assert_eq!(gl.get_error(), glow::NO_ERROR);
+    for mut case in sampled::load_cases() {
+        for draw in 0..case.draws() {
+            let owner = sampled::load_block(&mut gpu, &resources, &mut case, draw).unwrap();
+            let snapshot = gpu.block_snapshot(owner.as_com_ref()).unwrap();
+            for offscreen in [false, true] {
+                let prepared = renderer.prepare_block(&snapshot, offscreen).unwrap();
+                let info = FrameInfo::try_new(Dimensioni::new(8, 8), color(0, 0, 0, 255)).unwrap();
+                let mut frame = if offscreen {
+                    let output = renderer.create_render_texture(Size { width: 8, height: 8 }).unwrap();
+                    renderer.texture_frame(info, output).unwrap()
+                } else {
+                    renderer.frame(info).unwrap()
+                };
+                frame.execute_block(&prepared);
+                let mut actual = [0; 4];
+                // SAFETY: The owning context/target is current and actual is initialized RGBA storage.
+                unsafe {
+                    let target = gl.get_parameter_framebuffer(glow::DRAW_FRAMEBUFFER_BINDING);
+                    gl.bind_framebuffer(glow::READ_FRAMEBUFFER, target);
+                    gl.read_pixels(4, 4, 1, 1, glow::RGBA, glow::UNSIGNED_BYTE, PixelPackData::Slice(Some(&mut actual)));
+                    assert_eq!(gl.get_error(), glow::NO_ERROR);
+                }
+                frame.finish().unwrap();
+                // The SDL default framebuffer is opaque; only the RGBA texture target stores alpha.
+                case.assert_pixel(&actual, !offscreen);
             }
-            frame.finish().unwrap();
-            // The SDL default framebuffer is opaque; only the RGBA texture target stores alpha.
-            case.assert_pixel(&actual, !offscreen);
         }
     }
 }

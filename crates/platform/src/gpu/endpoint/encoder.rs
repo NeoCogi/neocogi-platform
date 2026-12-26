@@ -151,7 +151,7 @@ impl<B: NativeResources, D: Driver<B>> Device<B, D> {
 
 impl<B: NativeResources, D: Driver<B>> IRenderEncoder for Device<B, D> {
     fn capabilities(&self) -> ComResult<ComArc<IGpuCapabilitiesAbi>, NcStatus> {
-        capabilities::export(self.limits).into()
+        capabilities::export(self.limits, self.sampled_formats.clone()).into()
     }
     fn create_buffer(
         &mut self,
@@ -173,6 +173,9 @@ impl<B: NativeResources, D: Driver<B>> IRenderEncoder for Device<B, D> {
             let source = Option::from(initial_data);
             let len = crate::gpu::resource::texture_bytes(desc, source.is_some())?;
             self.check_texture_size(desc.size())?;
+            if !self.sampled_formats.supports(desc) {
+                return Err(RENDER_E_UNSUPPORTED);
+            }
             self.select_storage(&domain)?;
             self.collect();
             let value =

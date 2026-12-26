@@ -783,25 +783,40 @@ async fn canonical_browser_derivatives() {
         crate::gpu::testing::optimization::assert_pixels(&case, &pixels);
     }
     // Real ES300 image reads exercise the same guarded compiler artifacts as native GL.
-    for case in sampled::load_cases() {
-        let owner = sampled::load_block(&mut gpu, &resources, &case);
-        let snapshot = gpu.block_snapshot(owner.as_com_ref()).unwrap();
-        let prepared = renderer.prepare_block(&snapshot, true).unwrap();
-        let output = renderer.create_render_texture(Size { width: 8, height: 8 }).unwrap();
-        let mut frame = renderer
-            .texture_frame(FrameInfo::try_new(Dimensioni::new(8, 8), color(0, 0, 0, 255)).unwrap(), output)
-            .unwrap();
-        frame.execute_block(&prepared);
-        let mut actual = [0; 4];
-        // SAFETY: The current WebGL framebuffer and initialized RGBA output remain live.
-        unsafe {
-            let target = gl.get_parameter_framebuffer(glow::DRAW_FRAMEBUFFER_BINDING);
-            gl.bind_framebuffer(glow::READ_FRAMEBUFFER, target);
-            gl.read_pixels(4, 4, 1, 1, glow::RGBA, glow::UNSIGNED_BYTE, glow::PixelPackData::Slice(Some(&mut actual)));
-            assert_eq!(gl.get_error(), glow::NO_ERROR);
+    for mut case in sampled::load_cases() {
+        for draw in 0..case.draws() {
+            // WebGL fences become observable in a later browser task.
+            // Keep both Dynamic slots protected until maintenance retires them.
+            let mut attempts = 0;
+            let owner = loop {
+                attempts += 1;
+                match sampled::load_block(&mut gpu, &resources, &mut case, draw) {
+                    Ok(owner) => break owner,
+                    Err(crate::render::abi::RENDER_E_BUSY) if attempts < 200 => {
+                        wasm_bindgen_futures::JsFuture::from(next_test_task()).await.unwrap();
+                        renderer.maintain().unwrap();
+                    }
+                    Err(error) => panic!("texture draw {draw} could not upload its mip: {error}"),
+                }
+            };
+            let snapshot = gpu.block_snapshot(owner.as_com_ref()).unwrap();
+            let prepared = renderer.prepare_block(&snapshot, true).unwrap();
+            let output = renderer.create_render_texture(Size { width: 8, height: 8 }).unwrap();
+            let mut frame = renderer
+                .texture_frame(FrameInfo::try_new(Dimensioni::new(8, 8), color(0, 0, 0, 255)).unwrap(), output)
+                .unwrap();
+            frame.execute_block(&prepared);
+            let mut actual = [0; 4];
+            // SAFETY: The current WebGL framebuffer and initialized RGBA output remain live.
+            unsafe {
+                let target = gl.get_parameter_framebuffer(glow::DRAW_FRAMEBUFFER_BINDING);
+                gl.bind_framebuffer(glow::READ_FRAMEBUFFER, target);
+                gl.read_pixels(4, 4, 1, 1, glow::RGBA, glow::UNSIGNED_BYTE, glow::PixelPackData::Slice(Some(&mut actual)));
+                assert_eq!(gl.get_error(), glow::NO_ERROR);
+            }
+            frame.finish().unwrap();
+            case.assert_pixel(&actual, false);
         }
-        frame.finish().unwrap();
-        case.assert_pixel(&actual, false);
     }
     // Upload and defined-zero storage cross the same actual WebGL fetch boundary.
     let white = sampled::block(

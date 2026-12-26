@@ -19,6 +19,37 @@ use std::{
     rc::Rc,
 };
 
+/// Exact native storage for a canonical color payload.
+fn sampled_format(format: GpuTextureFormat) -> Option<vk::Format> {
+    Some(match format {
+        GpuTextureFormat::Rgba8Unorm => vk::Format::R8G8B8A8_UNORM,
+        GpuTextureFormat::Rgba8Srgb => vk::Format::R8G8B8A8_SRGB,
+        #[cfg(feature = "extended-rendering")]
+        GpuTextureFormat::R8Unorm => vk::Format::R8_UNORM,
+        #[cfg(feature = "extended-rendering")]
+        GpuTextureFormat::Rg8Unorm => vk::Format::R8G8_UNORM,
+        #[cfg(feature = "extended-rendering")]
+        GpuTextureFormat::R8Snorm => vk::Format::R8_SNORM,
+        #[cfg(feature = "extended-rendering")]
+        GpuTextureFormat::Rg8Snorm => vk::Format::R8G8_SNORM,
+        #[cfg(feature = "extended-rendering")]
+        GpuTextureFormat::Rgba8Snorm => vk::Format::R8G8B8A8_SNORM,
+        #[cfg(feature = "extended-rendering")]
+        GpuTextureFormat::R16Float => vk::Format::R16_SFLOAT,
+        #[cfg(feature = "extended-rendering")]
+        GpuTextureFormat::Rg16Float => vk::Format::R16G16_SFLOAT,
+        #[cfg(feature = "extended-rendering")]
+        GpuTextureFormat::Rgba16Float => vk::Format::R16G16B16A16_SFLOAT,
+        #[cfg(feature = "extended-rendering")]
+        GpuTextureFormat::Rgb10A2Unorm => vk::Format::A2B10G10R10_UNORM_PACK32,
+        #[cfg(feature = "extended-rendering")]
+        GpuTextureFormat::R11G11B10Float => vk::Format::B10G11R11_UFLOAT_PACK32,
+        #[cfg(feature = "extended-rendering")]
+        GpuTextureFormat::Rgb9E5Float => vk::Format::E5B9G9R9_UFLOAT_PACK32,
+        _ => return None,
+    })
+}
+
 type Block = crate::gpu::record::Block<Backend>;
 type Command = crate::gpu::command::Command<Backend>;
 type Draw = crate::gpu::command::Draw<Backend>;
@@ -68,6 +99,38 @@ pub(super) fn device_features(_instance: &ash::Instance, _physical: vk::Physical
 }
 
 impl NativeResources for Backend {
+    #[cfg(feature = "extended-rendering")]
+    fn sampled_limits(core: &Self::Core, format: GpuTextureFormat) -> Option<[u32; 3]> {
+        let format = sampled_format(format)?;
+        let usage = vk::ImageUsageFlags::SAMPLED | vk::ImageUsageFlags::TRANSFER_DST;
+        // SAFETY: Both read-only queries use the physical device of
+        // the live instance. Probe exactly the flags used for allocation.
+        let (flags, properties) = unsafe {
+            let flags = core
+                .instance
+                .get_physical_device_format_properties(core.physical, format)
+                .optimal_tiling_features;
+            let properties = core
+                .instance
+                .get_physical_device_image_format_properties(
+                    core.physical,
+                    format,
+                    vk::ImageType::TYPE_2D,
+                    vk::ImageTiling::OPTIMAL,
+                    usage,
+                    vk::ImageCreateFlags::empty(),
+                )
+                .ok()?;
+            (flags, properties)
+        };
+        if !flags.contains(vk::FormatFeatureFlags::SAMPLED_IMAGE | vk::FormatFeatureFlags::SAMPLED_IMAGE_FILTER_LINEAR | vk::FormatFeatureFlags::TRANSFER_DST)
+            || !properties.sample_counts.contains(vk::SampleCountFlags::TYPE_1)
+        {
+            return None;
+        }
+        Some([properties.max_extent.width, properties.max_extent.height, properties.max_mip_levels])
+    }
+
     #[cfg(feature = "extended-rendering")]
     fn binding_limits(core: &Self::Core) -> crate::render::shader::BindingLimits {
         descriptor_limits(&core.limits)
@@ -136,11 +199,7 @@ impl NativeResources for Backend {
         }
         preparation.executor.create_buffer_image(
             source.desc(),
-            if source.desc().format == GpuTextureFormat::Rgba8Srgb {
-                vk::Format::R8G8B8A8_SRGB
-            } else {
-                vk::Format::R8G8B8A8_UNORM
-            },
+            sampled_format(source.desc().format).ok_or("unsupported sampled texture encoding")?,
             source.pixels().ok_or("missing texture pixels")?,
             Some(source.receipt()),
         )
@@ -1483,7 +1542,8 @@ impl Executor {
                 )],
             );
             // SAFETY: The staging allocation contains this exact canonical
-            // chain. Each RGBA8 level starts on a four-byte boundary.
+            // chain. Each level starts on a complete color texel. This
+            // command runs on the graphics queue, including subword formats.
             for (mip, level) in levels.enumerate() {
                 let [width, height, depth] = level.extent;
                 let region = vk::BufferImageCopy::default()

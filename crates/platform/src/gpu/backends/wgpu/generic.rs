@@ -20,6 +20,37 @@ use std::{
     },
 };
 use super::{Core, Image, ImageAllocation};
+/// Exact native storage for a canonical color payload.
+fn sampled_format(format: GpuTextureFormat) -> Option<wgpu::TextureFormat> {
+    Some(match format {
+        GpuTextureFormat::Rgba8Unorm => wgpu::TextureFormat::Rgba8Unorm,
+        GpuTextureFormat::Rgba8Srgb => wgpu::TextureFormat::Rgba8UnormSrgb,
+        #[cfg(feature = "extended-rendering")]
+        GpuTextureFormat::R8Unorm => wgpu::TextureFormat::R8Unorm,
+        #[cfg(feature = "extended-rendering")]
+        GpuTextureFormat::Rg8Unorm => wgpu::TextureFormat::Rg8Unorm,
+        #[cfg(feature = "extended-rendering")]
+        GpuTextureFormat::R8Snorm => wgpu::TextureFormat::R8Snorm,
+        #[cfg(feature = "extended-rendering")]
+        GpuTextureFormat::Rg8Snorm => wgpu::TextureFormat::Rg8Snorm,
+        #[cfg(feature = "extended-rendering")]
+        GpuTextureFormat::Rgba8Snorm => wgpu::TextureFormat::Rgba8Snorm,
+        #[cfg(feature = "extended-rendering")]
+        GpuTextureFormat::R16Float => wgpu::TextureFormat::R16Float,
+        #[cfg(feature = "extended-rendering")]
+        GpuTextureFormat::Rg16Float => wgpu::TextureFormat::Rg16Float,
+        #[cfg(feature = "extended-rendering")]
+        GpuTextureFormat::Rgba16Float => wgpu::TextureFormat::Rgba16Float,
+        #[cfg(feature = "extended-rendering")]
+        GpuTextureFormat::Rgb10A2Unorm => wgpu::TextureFormat::Rgb10a2Unorm,
+        #[cfg(feature = "extended-rendering")]
+        GpuTextureFormat::R11G11B10Float => wgpu::TextureFormat::Rg11b10Ufloat,
+        #[cfg(feature = "extended-rendering")]
+        GpuTextureFormat::Rgb9E5Float => wgpu::TextureFormat::Rgb9e5Ufloat,
+        _ => return None,
+    })
+}
+
 type Block = crate::gpu::record::Block<Backend>;
 type Command = crate::gpu::command::Command<Backend>;
 type Draw = crate::gpu::command::Draw<Backend>;
@@ -35,6 +66,19 @@ pub struct Preparation<'a> {
     executor: &'a mut Executor,
 }
 impl NativeResources for Backend {
+    #[cfg(feature = "extended-rendering")]
+    fn sampled_limits(core: &Self::Core, format: GpuTextureFormat) -> Option<[u32; 3]> {
+        // Use only guarantees enabled on the actual device. A stronger
+        // adapter feature that was never requested cannot authorize a view.
+        let capabilities = sampled_format(format)?.guaranteed_format_features(core.device.features());
+        let usages = wgpu::TextureUsages::TEXTURE_BINDING | wgpu::TextureUsages::COPY_DST | wgpu::TextureUsages::COPY_SRC;
+        if !capabilities.allowed_usages.contains(usages) || !capabilities.flags.contains(wgpu::TextureFormatFeatureFlags::FILTERABLE) {
+            return None;
+        }
+        let side = core.device.limits().max_texture_dimension_2d;
+        Some([side, side, side.ilog2() + 1])
+    }
+
     #[cfg(feature = "extended-rendering")]
     fn binding_limits(core: &Self::Core) -> crate::render::shader::BindingLimits {
         core.bindings
@@ -128,11 +172,7 @@ impl NativeResources for Backend {
         }
         executor.create_image(
             source.desc(),
-            if source.desc().format == GpuTextureFormat::Rgba8Srgb {
-                wgpu::TextureFormat::Rgba8UnormSrgb
-            } else {
-                wgpu::TextureFormat::Rgba8Unorm
-            },
+            sampled_format(source.desc().format).ok_or("unsupported sampled texture encoding")?,
             source.pixels(),
             Some(source.receipt()),
             false,

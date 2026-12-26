@@ -217,18 +217,20 @@ fn independent_texture_frames_preserve_pixels_and_native_surface_configuration()
         crate::gpu::testing::optimization::assert_pixels(&case, &pixels(&renderer, &image));
     }
     // Generated WGSL guards textureLoad explicitly, independent of native robustness.
-    for case in sampled::load_cases() {
-        let owner = sampled::load_block(&mut gpu, &resources, &case);
-        let prepared = renderer.prepare_block(&gpu.block_snapshot(owner.as_com_ref()).unwrap(), true).unwrap();
-        let output = renderer.create_render_texture(Size { width: 8, height: 8 }).unwrap();
-        let mut frame = renderer
-            .texture_frame(FrameInfo::try_new(Dimensioni::new(8, 8), color(0, 0, 0, 255)).unwrap(), output)
-            .unwrap();
-        frame.execute_block(&prepared);
-        let image = frame.finish().unwrap().unwrap();
-        let actual = pixels(&renderer, &image);
-        let center = (4 * 8 + 4) * 4;
-        case.assert_pixel(&actual[center..center + 4], false);
+    for mut case in sampled::load_cases() {
+        for draw in 0..case.draws() {
+            let owner = sampled::load_block(&mut gpu, &resources, &mut case, draw).unwrap();
+            let prepared = renderer.prepare_block(&gpu.block_snapshot(owner.as_com_ref()).unwrap(), true).unwrap();
+            let output = renderer.create_render_texture(Size { width: 8, height: 8 }).unwrap();
+            let mut frame = renderer
+                .texture_frame(FrameInfo::try_new(Dimensioni::new(8, 8), color(0, 0, 0, 255)).unwrap(), output)
+                .unwrap();
+            frame.execute_block(&prepared);
+            let image = frame.finish().unwrap().unwrap();
+            let actual = pixels(&renderer, &image);
+            let center = (4 * 8 + 4) * 4;
+            case.assert_pixel(&actual[center..center + 4], false);
+        }
     }
     // Defined None contents and later updates are observed through real vertex/index fetches.
     let owner = sampled::zero_storage_block(&mut gpu, &resources);

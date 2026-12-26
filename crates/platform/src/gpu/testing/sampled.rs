@@ -165,6 +165,10 @@ enum Read {
     Fetch(&'static str),
     /// Implicit or explicit LOD with an independently clamped sampler.
     Filter(GpuSamplerDesc, &'static str),
+    /// Nontrivial transfer encoding and a non-four-byte-aligned mip
+    /// position for the single and dual channel formats.
+    #[cfg(feature = "extended-rendering")]
+    Color(GpuTextureFormat, Option<ComBox<IGpuTextureAbi>>),
     /// Three distinguishable NPOT levels including one pitched patch.
     #[cfg(feature = "extended-rendering")]
     Mip(GpuMipmapFilter, &'static str),
@@ -177,6 +181,16 @@ enum Read {
     Pair,
 }
 impl LoadCase {
+    /// Repeat encoded color probes on one live texture across three draws.
+    /// Only the current block is retained while checking the sampled pixel.
+    pub fn draws(&self) -> usize {
+        #[cfg(feature = "extended-rendering")]
+        if matches!(self.operation, Read::Color(..)) {
+            return 3;
+        }
+        1
+    }
+
     /// Guarded failures must give exact zeros. Color rounding may
     /// change an in-range result by one UNORM step.
     pub fn assert_pixel(&self, actual: &[u8], opaque: bool) {
@@ -227,6 +241,32 @@ pub fn load_cases() -> Vec<LoadCase> {
             name,
             operation: Read::Filter(Default::default(), expression),
             expected: [255; 4],
+        });
+    }
+    #[cfg(feature = "extended-rendering")]
+    for (format, name, expected) in [
+        (GpuTextureFormat::R8Unorm, "R8Unorm", [128, 0, 0, 255]),
+        (GpuTextureFormat::Rg8Unorm, "Rg8Unorm", [128, 64, 0, 255]),
+        (GpuTextureFormat::R8Snorm, "R8Snorm", [128, 0, 0, 255]),
+        (GpuTextureFormat::Rg8Snorm, "Rg8Snorm", [128, 64, 0, 255]),
+        (GpuTextureFormat::Rgba8Snorm, "Rgba8Snorm", [128, 64, 191, 255]),
+        #[cfg(target_endian = "little")]
+        (GpuTextureFormat::R16Float, "R16Float", [128, 0, 0, 255]),
+        #[cfg(target_endian = "little")]
+        (GpuTextureFormat::Rg16Float, "Rg16Float", [128, 64, 0, 255]),
+        #[cfg(target_endian = "little")]
+        (GpuTextureFormat::Rgba16Float, "Rgba16Float", [128, 64, 191, 255]),
+        #[cfg(target_endian = "little")]
+        (GpuTextureFormat::Rgb10A2Unorm, "Rgb10A2Unorm", [128, 64, 191, 255]),
+        #[cfg(target_endian = "little")]
+        (GpuTextureFormat::R11G11B10Float, "R11G11B10Float", [128, 64, 191, 255]),
+        #[cfg(target_endian = "little")]
+        (GpuTextureFormat::Rgb9E5Float, "Rgb9E5Float", [128, 64, 191, 255]),
+    ] {
+        cases.push(LoadCase {
+            name,
+            operation: Read::Color(format, None),
+            expected,
         });
     }
     for (min_filter, mag_filter) in [(GpuFilter::Nearest, GpuFilter::Linear), (GpuFilter::Linear, GpuFilter::Nearest)] {
@@ -431,9 +471,67 @@ pub fn load_cases() -> Vec<LoadCase> {
     cases
 }
 /// A fetch alone retains the pair. Filter probes always use a real sampler.
-pub fn load_block(gpu: &mut IRenderDeviceWrapper, resources: &ComArc<IRenderResourcesAbi>, case: &LoadCase) -> ComBox<IRenderViewBlockAbi> {
+/// A busy color upload can be retried with the same draw number after
+/// retirement. Failed attempts must leave the expected pixel unchanged.
+pub fn load_block(
+    gpu: &mut IRenderDeviceWrapper,
+    resources: &ComArc<IRenderResourcesAbi>,
+    case: &mut LoadCase,
+    _draw: usize,
+) -> Result<ComBox<IRenderViewBlockAbi>, neocogi_com_sdk::NcStatus> {
     let root = Rect { x: 0, y: 0, width: 8, height: 8 };
-    match case.operation {
+    Ok(match case.operation {
+        #[cfg(feature = "extended-rendering")]
+        Read::Color(format, ref mut retained) => {
+            let info = format.info().unwrap();
+            let desc = GpuTextureDesc {
+                mip_count: 2,
+                ..GpuTextureDesc::sampled_2d(Size { width: 3, height: 3 }, format, GpuBufferUpdate::Dynamic)
+            };
+            let capabilities = gpu.capabilities().into_result().unwrap();
+            assert_eq!(capabilities.texture_support(desc, 1).into_result(), Ok(GpuSupport::Native), "{format:?}");
+            let support = capabilities.format(format, GpuTextureDimension::D2, 1).into_result().unwrap();
+            assert_eq!((support.sampled, support.linear_filter), (GpuSupport::Native, GpuSupport::Native));
+            let texture = retained.get_or_insert_with(|| {
+                gpu.create_texture(resources.as_com_ref(), desc, neocogi_com_sdk::ComOption::None)
+                    .into_result()
+                    .unwrap()
+            });
+            let mut pixel = vec![0; info.bytes as usize];
+            let signed = matches!(format, GpuTextureFormat::R8Snorm | GpuTextureFormat::Rg8Snorm | GpuTextureFormat::Rgba8Snorm);
+            let red = if _draw == 1 { 1.0 } else { 0.5 };
+            let values = [if signed { -red } else { red }, 0.25, 0.75, 1.0];
+            encode_pixels(PixelSlice::F32(&values[..info.components as usize]), format, &mut pixel).unwrap();
+            let source = Bytes::source(pixel);
+            gpu.upload_texture(
+                texture.as_com_mut(),
+                GpuTextureRegion {
+                    mip: 1,
+                    x: 0,
+                    y: 0,
+                    z: 0,
+                    width: 1,
+                    height: 1,
+                    depth: 1,
+                },
+                GpuImageLayout::tightly_packed(u64::from(info.bytes), 1).unwrap(),
+                source.as_com_ref(),
+            )
+            .into_result()?;
+            case.expected[0] = if _draw == 1 { 255 } else { 128 };
+            record_fragment(
+                gpu,
+                resources,
+                root,
+                texture.as_com_ref(),
+                &[desc.view()],
+                GpuSamplerDesc {
+                    mipmap_filter: GpuMipmapFilter::Nearest,
+                    ..Default::default()
+                },
+                "(abs (sample-level image (vec2 0.5) 1.0))",
+            )
+        }
         Read::Fetch(coordinate) => block_fragment(
             gpu,
             resources,
@@ -534,7 +632,7 @@ pub fn load_block(gpu: &mut IRenderDeviceWrapper, resources: &ComArc<IRenderReso
                 .unwrap();
             record_fragment(gpu, resources, root, texture.as_com_ref(), &[Default::default()], sampler, expression)
         }
-    }
+    })
 }
 
 /// One block exercises direct vertices, streamed U16 and all three index widths on the same instance-only pipeline.

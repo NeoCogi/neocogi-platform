@@ -19,6 +19,56 @@ type TextureVersion = crate::gpu::resource::TextureVersion<Backend>;
 type SamplerVersion = crate::gpu::resource::SamplerVersion<Backend>;
 type PipelineVersion = crate::gpu::resource::PipelineVersion<Backend>;
 type Draw = crate::gpu::command::Draw<Backend>;
+/// WebGL builds a typed view into the byte slice. Verify alignment and
+/// whole element length before glow constructs a borrowed typed slice.
+/// Native GL accepts unaligned byte pointers with UNPACK_ALIGNMENT=1.
+fn unpack_slice(data: &[u8], _element: u32) -> Result<&[u8], String> {
+    #[cfg(target_arch = "wasm32")]
+    {
+        let alignment = match _element {
+            glow::BYTE | glow::UNSIGNED_BYTE => 1,
+            glow::HALF_FLOAT => 2,
+            _ => 4,
+        };
+        if !data.as_ptr().addr().is_multiple_of(alignment) || !data.len().is_multiple_of(alignment) {
+            return Err("misaligned WebGL texture upload".into());
+        }
+    }
+    Ok(data)
+}
+
+/// Exact native storage for a canonical color payload. The unpack
+/// format and element type apply to both creation and replacement.
+fn sampled_format(format: GpuTextureFormat) -> Option<(u32, u32, u32)> {
+    Some(match format {
+        GpuTextureFormat::Rgba8Unorm => (glow::RGBA8, glow::RGBA, glow::UNSIGNED_BYTE),
+        GpuTextureFormat::Rgba8Srgb => (glow::SRGB8_ALPHA8, glow::RGBA, glow::UNSIGNED_BYTE),
+        #[cfg(feature = "extended-rendering")]
+        GpuTextureFormat::R8Unorm => (glow::R8, glow::RED, glow::UNSIGNED_BYTE),
+        #[cfg(feature = "extended-rendering")]
+        GpuTextureFormat::Rg8Unorm => (glow::RG8, glow::RG, glow::UNSIGNED_BYTE),
+        #[cfg(feature = "extended-rendering")]
+        GpuTextureFormat::R8Snorm => (glow::R8_SNORM, glow::RED, glow::BYTE),
+        #[cfg(feature = "extended-rendering")]
+        GpuTextureFormat::Rg8Snorm => (glow::RG8_SNORM, glow::RG, glow::BYTE),
+        #[cfg(feature = "extended-rendering")]
+        GpuTextureFormat::Rgba8Snorm => (glow::RGBA8_SNORM, glow::RGBA, glow::BYTE),
+        #[cfg(feature = "extended-rendering")]
+        GpuTextureFormat::R16Float => (glow::R16F, glow::RED, glow::HALF_FLOAT),
+        #[cfg(feature = "extended-rendering")]
+        GpuTextureFormat::Rg16Float => (glow::RG16F, glow::RG, glow::HALF_FLOAT),
+        #[cfg(feature = "extended-rendering")]
+        GpuTextureFormat::Rgba16Float => (glow::RGBA16F, glow::RGBA, glow::HALF_FLOAT),
+        #[cfg(feature = "extended-rendering")]
+        GpuTextureFormat::Rgb10A2Unorm => (glow::RGB10_A2, glow::RGBA, glow::UNSIGNED_INT_2_10_10_10_REV),
+        #[cfg(feature = "extended-rendering")]
+        GpuTextureFormat::R11G11B10Float => (glow::R11F_G11F_B10F, glow::RGB, glow::UNSIGNED_INT_10F_11F_11F_REV),
+        #[cfg(feature = "extended-rendering")]
+        GpuTextureFormat::Rgb9E5Float => (glow::RGB9_E5, glow::RGB, glow::UNSIGNED_INT_5_9_9_9_REV),
+        _ => return None,
+    })
+}
+
 type Block = crate::gpu::record::Block<Backend>;
 type Command = crate::gpu::command::Command<Backend>;
 
@@ -134,7 +184,8 @@ impl NativeResources for Backend {
         });
         let bytes = source.pixels().ok_or("immutable imported image cannot be updated")?;
         let levels = source.desc().levels().map_err(|e| e.to_string())?;
-        // SAFETY: The full initialized RGBA extent matches this existing image,
+        let (_, channels, element) = sampled_format(source.desc().format).ok_or("unsupported sampled texture encoding")?;
+        // SAFETY: The full initialized level matches this existing image,
         // unpack addressing is reset before the CPU slice reaches GL, and concrete
         // completion/capture ownership ended before slot reuse.
         unsafe {
@@ -150,9 +201,9 @@ impl NativeResources for Backend {
                     0,
                     width as i32,
                     height as i32,
-                    glow::RGBA,
-                    glow::UNSIGNED_BYTE,
-                    glow::PixelUnpackData::Slice(Some(data)),
+                    channels,
+                    element,
+                    glow::PixelUnpackData::Slice(Some(unpack_slice(data, element)?)),
                 );
             }
         }
@@ -175,11 +226,7 @@ impl NativeResources for Backend {
             return Ok(image.clone());
         }
         let desc = source.desc();
-        let format = if desc.format == GpuTextureFormat::Rgba8Srgb {
-            glow::SRGB8_ALPHA8
-        } else {
-            glow::RGBA8
-        };
+        let format = sampled_format(desc.format).ok_or("unsupported sampled texture encoding")?;
         executor.create_texture(
             desc,
             format,
@@ -767,7 +814,7 @@ impl Executor {
             .map_err(|error| error.to_string())?;
         }
         let desc = GpuTextureDesc::sampled_2d(size, GpuTextureFormat::Rgba8Unorm, GpuBufferUpdate::Static);
-        self.create_texture(desc, format, pixels, charge, initialize)
+        self.create_texture(desc, (format, glow::RGBA, glow::UNSIGNED_BYTE), pixels, charge, initialize)
     }
 
     /// Define every level before allowing the image to escape. Only the
@@ -775,7 +822,7 @@ impl Executor {
     fn create_texture(
         &mut self,
         desc: GpuTextureDesc,
-        format: u32,
+        (format, channels, element): (u32, u32, u32),
         pixels: Option<&[u8]>,
         charge: Option<BackingCharge>,
         initialize: bool,
@@ -827,9 +874,9 @@ impl Executor {
                     width as i32,
                     height as i32,
                     0,
-                    glow::RGBA,
-                    glow::UNSIGNED_BYTE,
-                    glow::PixelUnpackData::Slice(data),
+                    channels,
+                    element,
+                    glow::PixelUnpackData::Slice(data.map(|data| unpack_slice(data, element)).transpose()?),
                 );
                 self.check()?;
             }

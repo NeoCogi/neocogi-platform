@@ -88,6 +88,8 @@ pub(crate) trait Driver<B: NativeResources>: Sized + 'static {
 pub(crate) struct Device<B: NativeResources, D: Driver<B>> {
     /// Immutable public ceilings negotiated before the device is exposed.
     limits: GpuLimits,
+    /// Native format limits frozen at device creation.
+    sampled_formats: capabilities::SampledFormats,
     /// Exclusive CPU recorder and frame scratch space.
     render: RenderState<B>,
     /// All mutable resource storage and handle registrations.

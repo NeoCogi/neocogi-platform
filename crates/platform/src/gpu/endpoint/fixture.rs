@@ -124,6 +124,7 @@ impl<B: NativeResources> TestDevice<B> {
         let [min_point_size, max_point_size] = B::point_sizes(&core);
         let bindings = B::binding_limits(&core);
         let device = Device::<B, Cpu<B>> {
+            sampled_formats: capabilities::SampledFormats::probe::<B>(&core),
             limits: GpuLimits {
                 #[cfg(feature = "extended-rendering")]
                 min_point_size,
@@ -403,7 +404,7 @@ fn reduced_texture_limit_is_enforced_and_independent_of_device_lifetime() {
 /// fixed-width tags exercise the generated ABI's rejection path.
 #[test]
 fn initial_capabilities_distinguish_unsupported_operations_from_invalid_tags() {
-    let report = capabilities::export(capabilities::limits(2048)).unwrap();
+    let report = capabilities::export(capabilities::limits(2048), capabilities::SampledFormats::new(|_| Some([u32::MAX; 3]))).unwrap();
     let limits = report.limits().into_result().unwrap();
     assert_eq!((limits.attributes, limits.streams, limits.max_stride), (16, 16, crate::gpu::vertex::MAX_STRIDE));
     assert_eq!(limits.total_bindings, 2 * (limits.textures_per_stage + limits.uniform_blocks_per_stage));
@@ -461,7 +462,7 @@ fn initial_capabilities_distinguish_unsupported_operations_from_invalid_tags() {
 fn vertex_format_capabilities_cover_every_encoding_and_conversion() {
     use GpuVertexConversion as C;
     use GpuVertexFormat as F;
-    let report = capabilities::export(capabilities::limits(512)).unwrap();
+    let report = capabilities::export(capabilities::limits(512), capabilities::SampledFormats::new(|_| Some([u32::MAX; 3]))).unwrap();
     let emulated = if cfg!(feature = "extended-rendering") {
         GpuSupport::Emulated
     } else {
@@ -530,7 +531,15 @@ fn resource_capabilities_are_detached_and_bound_to_the_active_profile() {
         for dimension in [D::D2, D::D3, D::Cube, D::D2Array] {
             for samples in [1, 2, 4, u32::MAX] {
                 let row = report.format(format, dimension, samples).into_result().unwrap();
-                let yes = matches!(format, F::Rgba8Unorm | F::Rgba8Srgb) && dimension == D::D2 && samples == 1;
+                let yes = (matches!(format, F::Rgba8Unorm | F::Rgba8Srgb)
+                    || cfg!(feature = "extended-rendering") && matches!(format, F::R8Unorm | F::Rg8Unorm | F::R8Snorm | F::Rg8Snorm | F::Rgba8Snorm)
+                    || cfg!(all(feature = "extended-rendering", target_endian = "little"))
+                        && matches!(
+                            format,
+                            F::R16Float | F::Rg16Float | F::Rgba16Float | F::Rgb10A2Unorm | F::R11G11B10Float | F::Rgb9E5Float
+                        ))
+                    && dimension == D::D2
+                    && samples == 1;
                 assert_eq!(row.sampled, if yes { GpuSupport::Native } else { GpuSupport::Unsupported });
                 assert_eq!(row.linear_filter, row.sampled);
                 assert_eq!((row.color_bytes_per_sample, row.color_alignment), (0, 1));
@@ -835,4 +844,58 @@ fn mip_view_admission_is_bounded_by_live_bytes() {
     assert_eq!(device.live_bytes(group.as_com_ref()).unwrap(), 80);
     drop(b);
     assert_eq!(device.live_bytes(group.as_com_ref()).unwrap(), 72);
+}
+
+/// The detached report and the allocator apply identical per-format
+/// limits, even when the general texture side would allow a larger image.
+#[cfg(feature = "extended-rendering")]
+#[test]
+fn sampled_format_probes_constrain_creation_and_detached_reports() {
+    use crate::gpu::testing;
+    use neocogi_com_sdk::ComOption;
+    let mut device = TestDevice::<testing::Backend>::new(testing::Core::new()).unwrap();
+    device.local().unwrap().sampled_formats = capabilities::SampledFormats::new(|format| match format {
+        GpuTextureFormat::R8Unorm => Some([8, 4, 2]),
+        GpuTextureFormat::Rg8Unorm => Some([4, 4, 0]),
+        _ => None,
+    });
+    let report = device.encoder().capabilities().into_result().unwrap();
+    let owner = device.group(Default::default(), Default::default()).unwrap();
+    let resources = owner.resources().into_result().unwrap();
+    let base = GpuTextureDesc {
+        mip_count: 2,
+        ..GpuTextureDesc::sampled_2d(Size { width: 8, height: 4 }, GpuTextureFormat::R8Unorm, GpuBufferUpdate::Dynamic)
+    };
+    for (desc, available) in [
+        (base, true),
+        (GpuTextureDesc { width: 9, ..base }, false),
+        (GpuTextureDesc { height: 5, ..base }, false),
+        (GpuTextureDesc { mip_count: 3, ..base }, false),
+        (
+            GpuTextureDesc {
+                format: GpuTextureFormat::Rg8Unorm,
+                width: 4,
+                mip_count: 1,
+                ..base
+            },
+            false,
+        ),
+        (
+            GpuTextureDesc {
+                format: GpuTextureFormat::Rgba8Srgb,
+                ..base
+            },
+            false,
+        ),
+    ] {
+        let support = report.texture_support(desc, 1).into_result().unwrap();
+        assert_eq!(support, if available { GpuSupport::Native } else { GpuSupport::Unsupported });
+        let result = device.create_texture(resources.as_com_ref(), desc, ComOption::None).into_result();
+        assert_eq!(result.err(), (!available).then_some(RENDER_E_UNSUPPORTED));
+    }
+    drop((resources, owner, device));
+    for format in [GpuTextureFormat::R8Unorm, GpuTextureFormat::Rg8Unorm, GpuTextureFormat::Rgba8Srgb] {
+        let row = report.format(format, GpuTextureDimension::D2, 1).into_result().unwrap();
+        assert_eq!(row.sampled == GpuSupport::Native, format == base.format);
+    }
 }
