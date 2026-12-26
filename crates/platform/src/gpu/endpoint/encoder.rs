@@ -682,11 +682,13 @@ impl<B: NativeResources, D: Driver<B>> IRenderEncoder for Device<B, D> {
             self.render.cancel_view(&key)
         })
     }
-}
-
-#[cfg(feature = "extended-rendering")]
-impl<B: NativeResources, D: Driver<B>> IRenderMapping for Device<B, D> {
     fn begin_map(&mut self, buffer: ComMut<'_, IGpuBufferAbi>, info: GpuMapInfo) -> ComResult<ComBox<IGpuMappingAbi>, NcStatus> {
+        #[cfg(not(feature = "extended-rendering"))]
+        {
+            let _ = (buffer, info);
+            ComResult::Err(RENDER_E_UNSUPPORTED)
+        }
+        #[cfg(feature = "extended-rendering")]
         ComResult::from_fn(|| {
             let source = buffer.as_com_ref();
             self.check_buffer(source)?;
@@ -695,15 +697,39 @@ impl<B: NativeResources, D: Driver<B>> IRenderMapping for Device<B, D> {
         })
     }
     fn read_map(&mut self, map: ComRef<'_, IGpuMappingAbi>, output: NcOutputWriter<'_, u8>) -> ComResult<(), NcStatus> {
+        #[cfg(not(feature = "extended-rendering"))]
+        {
+            let _ = (map, output);
+            ComResult::Err(RENDER_E_UNSUPPORTED)
+        }
+        #[cfg(feature = "extended-rendering")]
         ComResult::from_fn(|| self.resources.mapping(map)?.read(output))
     }
     fn write_map(&mut self, map: ComMut<'_, IGpuMappingAbi>, input: NcCopyFromBufferOffset<'_, u8>) -> ComResult<(), NcStatus> {
+        #[cfg(not(feature = "extended-rendering"))]
+        {
+            let _ = (map, input);
+            ComResult::Err(RENDER_E_UNSUPPORTED)
+        }
+        #[cfg(feature = "extended-rendering")]
         ComResult::from_fn(|| self.resources.mapping(map.as_com_ref())?.write(input))
     }
     fn flush_map(&mut self, map: ComMut<'_, IGpuMappingAbi>, offset: u64, byte_len: u64) -> ComResult<(), NcStatus> {
+        #[cfg(not(feature = "extended-rendering"))]
+        {
+            let _ = (map, offset, byte_len);
+            ComResult::Err(RENDER_E_UNSUPPORTED)
+        }
+        #[cfg(feature = "extended-rendering")]
         ComResult::from_fn(|| self.resources.mapping(map.as_com_ref())?.flush(offset, byte_len))
     }
     fn end_map(&mut self, map: ComMut<'_, IGpuMappingAbi>) -> ComResult<(), NcStatus> {
+        #[cfg(not(feature = "extended-rendering"))]
+        {
+            let _ = (map,);
+            ComResult::Err(RENDER_E_UNSUPPORTED)
+        }
+        #[cfg(feature = "extended-rendering")]
         ComResult::from_fn(|| {
             // Expire the token before any fallible selection or version admission.
             let mapping = self.resources.take_mapping(map.as_com_ref())?;
@@ -713,6 +739,12 @@ impl<B: NativeResources, D: Driver<B>> IRenderMapping for Device<B, D> {
         })
     }
     fn cancel_map(&mut self, map: ComMut<'_, IGpuMappingAbi>) -> ComResult<(), NcStatus> {
+        #[cfg(not(feature = "extended-rendering"))]
+        {
+            let _ = (map,);
+            ComResult::Err(RENDER_E_UNSUPPORTED)
+        }
+        #[cfg(feature = "extended-rendering")]
         ComResult::from_fn(|| self.resources.take_mapping(map.as_com_ref()).map(drop))
     }
 }

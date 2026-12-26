@@ -39,24 +39,16 @@
 //! }
 //! ```
 
-//! The optional CPU mapping interface is another exclusive projection. A
-//! borrowed encoder cannot widen itself, and both cannot be used at once.
-//!
-//! ```compile_fail,E0599
-//! use neocogi_com_sdk::ComMut;
-//! use neocogi_platform_contracts::render::abi::*;
-//! fn widen(mut encoder: ComMut<'_, IRenderEncoderAbi>) {
-//!     let _ = encoder.query_mut::<IRenderMappingAbi>();
-//! }
-//! ```
+//! Mapping is part of the exclusive encoder borrow. It cannot overlap
+//! a second borrow from the device for host operations.
 //!
 //! ```compile_fail,E0499
 //! use neocogi_com_sdk::ComBox;
 //! use neocogi_platform_contracts::render::abi::*;
 //! fn overlap(device: &mut ComBox<IRenderDeviceAbi>) {
-//!     let mut mapping = device.query_mut::<IRenderMappingAbi>().unwrap();
-//!     let _ = device.query_mut::<IRenderEncoderAbi>();
-//!     let _ = mapping.as_com_mut();
+//!     let mut encoder = device.query_mut::<IRenderEncoderAbi>().unwrap();
+//!     let _ = device.query_mut::<IRenderHostAbi>();
+//!     let _ = encoder.capabilities();
 //! }
 //! ```
 

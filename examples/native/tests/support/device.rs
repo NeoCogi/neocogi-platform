@@ -105,7 +105,7 @@ impl IGpuCapabilities for ObservedCapabilities {
         self.inner.limits()
     }
     fn feature(&self, feature: GpuFeature) -> ComResult<GpuSupport, NcStatus> {
-        if matches!(feature, GpuFeature::BufferMapping | GpuFeature::BufferCopy | GpuFeature::Fence) {
+        if matches!(feature, GpuFeature::BufferCopy | GpuFeature::Fence) {
             return ComResult::Ok(GpuSupport::Unsupported);
         }
         self.inner.feature(feature)
@@ -134,6 +134,10 @@ impl<T: Observe> IRenderEncoder for Observed<T> {
             })
         })
     }
+    fn read_map(&mut self, map: ComRef<'_, IGpuMappingAbi>, output: NcOutputWriter<'_, u8>) -> ComResult<(), NcStatus> {
+        self.observer.enter("read_map");
+        ComResult::from_fn(|| self.inner.read_map(map, output.forward()?).into_result())
+    }
     fn read_buffer(&mut self, buffer: ComRef<'_, IGpuBufferAbi>, output: NcOutputWriter<'_, u8>) -> ComResult<(), NcStatus> {
         self.observer.enter("read_buffer");
         ComResult::from_fn(|| self.inner.read_buffer(buffer, output.forward()?).into_result())
@@ -156,6 +160,11 @@ impl<T: Observe> IRenderEncoder for Observed<T> {
         self.inner.begin_view(frame, root, resources)
     }
     forward! {
+        begin_map(buffer: ComMut<'_, IGpuBufferAbi>, info: GpuMapInfo) -> ComBox<IGpuMappingAbi>;
+        write_map(map: ComMut<'_, IGpuMappingAbi>, input: NcCopyFromBufferOffset<'_, u8>) -> ();
+        flush_map(map: ComMut<'_, IGpuMappingAbi>, offset: u64, byte_len: u64) -> ();
+        end_map(map: ComMut<'_, IGpuMappingAbi>) -> ();
+        cancel_map(map: ComMut<'_, IGpuMappingAbi>) -> ();
         create_buffer(resources: ComRef<'_,IRenderResourcesAbi>, desc: GpuBufferDesc, initial_data:ComOption<ComRef<'_,IGpuDataSourceAbi>>)->ComBox<IGpuBufferAbi>;
         create_texture(resources: ComRef<'_,IRenderResourcesAbi>, desc:GpuTextureDesc, initial_data:ComOption<ComRef<'_,IGpuDataSourceAbi>>)->ComBox<IGpuTextureAbi>;
         texture_info(texture: ComRef<'_,IGpuTextureAbi>)->GpuTextureDesc;

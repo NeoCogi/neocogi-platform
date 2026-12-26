@@ -760,6 +760,18 @@ interface IRenderEncoder: IRenderDriverBound {
     /// Create a linear resource with checked byte capacity and usage.
     fn create_buffer(&mut self, resources: &IRenderResources, desc: GpuBufferDesc,
                      initial_data: ComOption<&IGpuDataSource>) -> ComResult<ComBox<IGpuBuffer>, Status>;
+    /// Reserve isolated mapping bytes and exclude new conflicting uses.
+    fn begin_map(&mut self, buffer: &mut IGpuBuffer, info: GpuMapInfo) -> ComResult<ComBox<IGpuMapping>, Status>;
+    /// Read map-relative bytes including staged read-write edits.
+    fn read_map(&mut self, map: &IGpuMapping, output: &mut [u8]) -> ComResult<(), Status>;
+    /// Stage map-relative bytes without modifying a published version.
+    fn write_map(&mut self, map: &mut IGpuMapping, input: &[u8]) -> ComResult<(), Status>;
+    /// Snapshot the current bytes of a map-relative interval for explicit commit.
+    fn flush_map(&mut self, map: &mut IGpuMapping, offset: u64, byte_len: u64) -> ComResult<(), Status>;
+    /// Commit exactly once. A failed end still expires the map.
+    fn end_map(&mut self, map: &mut IGpuMapping) -> ComResult<(), Status>;
+    /// Expire the map and discard all pending edits.
+    fn cancel_map(&mut self, map: &mut IGpuMapping) -> ComResult<(), Status>;
     /// Create group-local formatted storage with optional initial contents.
     fn create_texture(&mut self, resources: &IRenderResources, desc: GpuTextureDesc,
                       initial_data: ComOption<&IGpuDataSource>) -> ComResult<ComBox<IGpuTexture>, Status>;
@@ -1223,19 +1235,3 @@ struct GpuMapInfo {
 
 /// Exclusive map registration. Dropping it cancels any uncommitted edits.
 interface IGpuMapping: IRenderDriverBound {}
-
-/// Optional exclusive projection of the same device. Query through the owning device.
-interface IRenderMapping: IRenderDriverBound {
-    /// Reserve isolated mapping bytes and exclude new conflicting uses.
-    fn begin_map(&mut self, buffer: &mut IGpuBuffer, info: GpuMapInfo) -> ComResult<ComBox<IGpuMapping>, Status>;
-    /// Read map-relative bytes including staged read-write edits.
-    fn read_map(&mut self, map: &IGpuMapping, output: &mut [u8]) -> ComResult<(), Status>;
-    /// Stage map-relative bytes without modifying a published version.
-    fn write_map(&mut self, map: &mut IGpuMapping, input: &[u8]) -> ComResult<(), Status>;
-    /// Snapshot the current bytes of a map-relative interval for explicit commit.
-    fn flush_map(&mut self, map: &mut IGpuMapping, offset: u64, byte_len: u64) -> ComResult<(), Status>;
-    /// Commit exactly once. A failed end still expires the map.
-    fn end_map(&mut self, map: &mut IGpuMapping) -> ComResult<(), Status>;
-    /// Expire the map and discard all pending edits.
-    fn cancel_map(&mut self, map: &mut IGpuMapping) -> ComResult<(), Status>;
-}

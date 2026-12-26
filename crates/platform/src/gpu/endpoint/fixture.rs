@@ -182,11 +182,6 @@ impl<B: NativeResources> TestDevice<B> {
     pub(crate) fn completion(&mut self) -> ComMut<'_, IRenderCompletionAbi> {
         self.owner.query_mut().unwrap()
     }
-    /// The device alone lends the optional mapping projection.
-    #[cfg(all(test, feature = "extended-rendering"))]
-    pub(crate) fn mapping(&mut self) -> ComMut<'_, IRenderMappingAbi> {
-        self.owner.query_mut().unwrap()
-    }
     /// Test-only access to the exact object we allocated. There is no cast
     /// of an incoming interface and the saved address is never dereferenced.
     fn local(&mut self) -> Result<&mut Device<B, Cpu<B>>, NcStatus> {
@@ -640,4 +635,59 @@ fn texture_capabilities_reject_malformed_storage_before_profile_checks() {
             Some(error)
         );
     }
+}
+
+/// Compact encoders reject all operations before consulting a token.
+/// A legal foreign COM object makes each method independently testable.
+#[cfg(not(feature = "extended-rendering"))]
+#[test]
+fn compact_encoder_reports_mapping_unsupported_without_side_effects() {
+    use neocogi_com_sdk::{ComResult, NcCopyFromBufferOffset, NcOutputBuffer};
+    #[com_object(persist = false, interfaces(IGpuMapping), ownership = exclusive)]
+    /// No real map can originate on this profile.
+    struct ForeignMap;
+    impl IRenderDriverBound for ForeignMap {
+        fn driver_identity(&self) -> ComResult<DriverIdentity, NcStatus> {
+            ComResult::Err(RENDER_E_OWNER)
+        }
+    }
+    impl IGpuMapping for ForeignMap {}
+    let mut device = TestDevice::<crate::gpu::testing::Backend>::new(crate::gpu::testing::Core::new()).unwrap();
+    let owner = device.group(Default::default(), Default::default()).unwrap();
+    let resources = owner.resources().into_result().unwrap();
+    let mut encoder = device.encoder();
+    let mut buffer = encoder
+        .create_buffer(
+            resources.as_com_ref(),
+            GpuBufferDesc {
+                byte_len: 4,
+                usage: GpuBufferUsage::UNIFORM,
+                update: GpuBufferUpdate::Dynamic,
+            },
+            neocogi_com_sdk::ComOption::None,
+        )
+        .into_result()
+        .unwrap();
+    let info = GpuMapInfo {
+        offset: 0,
+        byte_len: 4,
+        mode: GpuMapMode::Write,
+        invalidate: GpuInvalidate::Preserve,
+        explicit_flush: false,
+        unsynchronized: false,
+    };
+    assert_eq!(encoder.begin_map(buffer.as_com_mut(), info).into_result().err(), Some(RENDER_E_UNSUPPORTED));
+    let mut token: ComBox<IGpuMappingAbi> = ComBox::new(ForeignMap);
+    let mut output = NcOutputBuffer::new();
+    let input = NcCopyFromBufferOffset::new(0, &[1, 2, 3, 4]);
+    let disabled = ComResult::Err(RENDER_E_UNSUPPORTED);
+    assert_eq!(encoder.read_map(token.as_com_ref(), output.output(0, 4)), disabled);
+    assert_eq!(encoder.write_map(token.as_com_mut(), input), disabled);
+    assert_eq!(encoder.flush_map(token.as_com_mut(), 0, 4), disabled);
+    assert_eq!(encoder.end_map(token.as_com_mut()), disabled);
+    assert_eq!(encoder.cancel_map(token.as_com_mut()), disabled);
+    encoder
+        .upload_buffer(buffer.as_com_mut(), NcCopyFromBufferOffset::new(0, &[4; 4]))
+        .into_result()
+        .unwrap();
 }

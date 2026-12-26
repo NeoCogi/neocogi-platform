@@ -1747,7 +1747,7 @@ fn map_after_binding_excludes_geometry_and_instances() {
             explicit_flush: false,
         };
         let buffer = if map_instance { &mut instances } else { &mut vertices };
-        let map = device.mapping().begin_map(buffer.as_com_mut(), info).into_result().unwrap();
+        let map = device.encoder().begin_map(buffer.as_com_mut(), info).into_result().unwrap();
         assert_eq!(
             device.draw_geometry(view.as_com_mut(), geometry.as_com_ref(), 0, 1),
             ComResult::Err(RENDER_E_BUSY)
@@ -2217,7 +2217,7 @@ fn failed_conversion_and_replaced_revisions_release_the_cache_budget() {
             } else if n % 2 == 0 {
                 crate::gpu::testing::write_buffer(&mut device, buffer.as_com_mut(), 1, &[n]).unwrap();
             } else {
-                let mut mapping = device.mapping();
+                let mut mapping = device.encoder();
                 let mut map = mapping
                     .begin_map(
                         buffer.as_com_mut(),

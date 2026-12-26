@@ -174,7 +174,7 @@ fn host_only_writes_and_transfer_authority_cannot_be_bypassed() {
         unsynchronized: false,
         explicit_flush: false,
     };
-    assert!(matches!(gpu.mapping().begin_map(dst.as_com_mut(), info), ComResult::Err(RENDER_E_PERMISSION)));
+    assert!(matches!(gpu.encoder().begin_map(dst.as_com_mut(), info), ComResult::Err(RENDER_E_PERMISSION)));
     let other = gpu.group(Default::default(), Default::default()).unwrap();
     let foreign = other.resources().into_result().unwrap();
     let no_access = buffer(&mut gpu, &foreign, GpuBufferUpdate::Dynamic, GpuBufferUsage::COPY_SRC);
@@ -196,7 +196,7 @@ fn host_only_writes_and_transfer_authority_cannot_be_bypassed() {
         .unwrap();
     rejected(&mut gpu, work, RENDER_E_OWNER);
     let mut src = buffer(&mut gpu, &r, GpuBufferUpdate::Dynamic, GpuBufferUsage::COPY_SRC);
-    let token = gpu.mapping().begin_map(src.as_com_mut(), info).into_result().unwrap();
+    let token = gpu.encoder().begin_map(src.as_com_mut(), info).into_result().unwrap();
     let work = gpu
         .transfer()
         .copy_buffer_result(src.as_com_ref(), dst.as_com_mut(), region)

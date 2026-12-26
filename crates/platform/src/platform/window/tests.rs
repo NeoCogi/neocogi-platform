@@ -209,20 +209,20 @@ fn linked_window_and_graphics_share_reservation_but_not_input() {
     #[cfg(feature = "extended-rendering")]
     use crate::render::abi::{GpuCompletion, RENDER_E_BUSY, RENDER_E_OWNER};
     let fence_support = report.feature(GpuFeature::Fence).into_result().unwrap();
-    use crate::render::abi::IRenderMappingAbi;
+    use crate::render::abi::IRenderEncoderAbi;
     let address = retained.as_raw().object;
     let support = report.feature(GpuFeature::BufferMapping).into_result().unwrap();
     let extent = retained.extent().into_result().unwrap();
-    assert!(extent.query::<IRenderMappingAbi>().is_err());
+    assert!(extent.query::<IRenderEncoderAbi>().is_err());
     assert!(extent.query::<IRenderTransferAbi>().is_err());
     assert_eq!(report.feature(GpuFeature::BufferCopy).into_result().unwrap(), support);
     drop(extent);
     if cfg!(feature = "extended-rendering") {
         assert_eq!(support, GpuSupport::Emulated);
-        let projection = retained.query_mut::<IRenderMappingAbi>().unwrap();
+        let projection = retained.query_mut::<IRenderEncoderAbi>().unwrap();
         assert_eq!(projection.as_raw().object, address);
         assert_eq!(identity(&first), identity(&projection.driver_identity().into_result().unwrap()));
-        // Exercise map-to-encoder transitions on this selected physical device.
+        // Map and read through the same borrowed encoder on this device.
         use crate::render::abi::{GpuBufferDesc, GpuInvalidate, GpuMapInfo, GpuMapMode, RenderSurfaceDesc};
         use neocogi_com_sdk::{NcCopyFromBufferOffset, NcOutputBuffer};
         let target = retained.create_surface(RenderSurfaceDesc::Framebuffer).into_result().unwrap();
@@ -250,8 +250,8 @@ fn linked_window_and_graphics_share_reservation_but_not_input() {
             )
             .into_result()
             .unwrap();
+        let mut encoder = retained.query_mut::<IRenderEncoderAbi>().unwrap();
         for value in 1..=3 {
-            let mut mapping = retained.query_mut::<IRenderMappingAbi>().unwrap();
             let info = GpuMapInfo {
                 offset: 4,
                 byte_len: 8,
@@ -260,15 +260,15 @@ fn linked_window_and_graphics_share_reservation_but_not_input() {
                 explicit_flush: true,
                 unsynchronized: true,
             };
-            let mut token = mapping.begin_map(buffer.as_com_mut(), info).into_result().unwrap();
-            mapping
+            let mut token = encoder.begin_map(buffer.as_com_mut(), info).into_result().unwrap();
+            encoder
                 .write_map(token.as_com_mut(), NcCopyFromBufferOffset::new(2, &[value; 4]))
                 .into_result()
                 .unwrap();
-            mapping.flush_map(token.as_com_mut(), 2, 3).into_result().unwrap();
-            mapping.end_map(token.as_com_mut()).into_result().unwrap();
+            encoder.flush_map(token.as_com_mut(), 2, 3).into_result().unwrap();
+            encoder.end_map(token.as_com_mut()).into_result().unwrap();
             let mut bytes = NcOutputBuffer::new();
-            retained.read_buffer(buffer.as_com_ref(), bytes.output(5, 5)).into_result().unwrap();
+            encoder.read_buffer(buffer.as_com_ref(), bytes.output(5, 5)).into_result().unwrap();
             assert_eq!(bytes.as_slice(), &[0, value, value, value, 0]);
         }
         // Submit an unaligned copy and a disjoint self-copy through the
@@ -363,7 +363,6 @@ fn linked_window_and_graphics_share_reservation_but_not_input() {
     } else {
         assert!(matches!(retained.query_mut::<IRenderTransferAbi>(), Err(neocogi_com_sdk::NC_E_NOINTERFACE)));
         assert_eq!(support, GpuSupport::Unsupported);
-        assert!(matches!(retained.query_mut::<IRenderMappingAbi>(), Err(neocogi_com_sdk::NC_E_NOINTERFACE)));
     }
     #[cfg(not(feature = "extended-rendering"))]
     {

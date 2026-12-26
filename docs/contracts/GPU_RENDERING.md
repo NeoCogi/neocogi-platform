@@ -263,14 +263,13 @@ No caller pointer, reference or output destination survives a transfer call.
 
 ## Transactional CPU mappings
 
-An `extended-rendering` device exposes `IRenderMapping` on the same COM
-object and reports `GpuFeature::BufferMapping` as `Emulated`. The compact
-build reports `Unsupported` and a query returns `NC_E_NOINTERFACE`. Query
-through the owning `ComBox<IRenderDeviceAbi>`. Lend the mapping projection
-and encoder one at a time. A borrowed encoder cannot query its sibling.
+A borrowed `IRenderEncoder` can map local buffers directly. Mapping never
+requires access to a host queue or the device owner. With `extended-rendering`,
+`GpuFeature::BufferMapping` reports `Emulated`. Compact builds report
+`Unsupported` and every mapping method returns `RENDER_E_UNSUPPORTED`.
 
 ```rust
-let mut mapping = device.query_mut::<IRenderMappingAbi>()?;
+let mut encoder = device.query_mut::<IRenderEncoderAbi>()?;
 let info = GpuMapInfo {
     offset: 16,
     byte_len: 8,
@@ -279,10 +278,10 @@ let info = GpuMapInfo {
     explicit_flush: true,
     unsynchronized: true,
 };
-let mut map = mapping.begin_map(buffer.as_com_mut(), info).into_result()?;
-mapping.write_map(map.as_com_mut(), NcCopyFromBufferOffset::new(2, &[4, 5, 6])).into_result()?;
-mapping.flush_map(map.as_com_mut(), 2, 2).into_result()?;
-mapping.end_map(map.as_com_mut()).into_result()?;
+let mut map = encoder.begin_map(buffer.as_com_mut(), info).into_result()?;
+encoder.write_map(map.as_com_mut(), NcCopyFromBufferOffset::new(2, &[4, 5, 6])).into_result()?;
+encoder.flush_map(map.as_com_mut(), 2, 2).into_result()?;
+encoder.end_map(map.as_com_mut()).into_result()?;
 ```
 
 The example commits `4` and `5` at absolute offsets 18 and 19. Offset 20

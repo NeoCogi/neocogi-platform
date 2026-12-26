@@ -142,6 +142,24 @@ impl IRenderEncoder for Device {
     fn buffer_info(&mut self, _buffer: ComRef<'_, IGpuBufferAbi>) -> ComResult<GpuBufferDesc, NcStatus> {
         ComResult::Err(NC_E_INVALID_ARG)
     }
+    fn begin_map(&mut self, _buffer: ComMut<'_, IGpuBufferAbi>, _info: GpuMapInfo) -> ComResult<ComBox<IGpuMappingAbi>, NcStatus> {
+        ComResult::Err(RENDER_E_UNSUPPORTED)
+    }
+    fn read_map(&mut self, _map: ComRef<'_, IGpuMappingAbi>, _output: NcOutputWriter<'_, u8>) -> ComResult<(), NcStatus> {
+        ComResult::Err(RENDER_E_UNSUPPORTED)
+    }
+    fn write_map(&mut self, _map: ComMut<'_, IGpuMappingAbi>, _input: NcCopyFromBufferOffset<'_, u8>) -> ComResult<(), NcStatus> {
+        ComResult::Err(RENDER_E_UNSUPPORTED)
+    }
+    fn flush_map(&mut self, _map: ComMut<'_, IGpuMappingAbi>, _offset: u64, _byte_len: u64) -> ComResult<(), NcStatus> {
+        ComResult::Err(RENDER_E_UNSUPPORTED)
+    }
+    fn end_map(&mut self, _map: ComMut<'_, IGpuMappingAbi>) -> ComResult<(), NcStatus> {
+        ComResult::Err(RENDER_E_UNSUPPORTED)
+    }
+    fn cancel_map(&mut self, _map: ComMut<'_, IGpuMappingAbi>) -> ComResult<(), NcStatus> {
+        ComResult::Err(RENDER_E_UNSUPPORTED)
+    }
     fn read_buffer(&mut self, _buffer: ComRef<'_, IGpuBufferAbi>, _output: NcOutputWriter<'_, u8>) -> ComResult<(), NcStatus> {
         ComResult::Err(NC_E_INVALID_ARG)
     }
