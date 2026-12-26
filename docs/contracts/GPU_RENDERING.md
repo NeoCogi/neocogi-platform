@@ -200,6 +200,38 @@ types. Vulkan checks each corresponding `PACK16` format. The wgpu
 backend reports `Unsupported` for these layouts because its texture
 formats do not include those encodings.
 
+### Sampled depth images
+
+Extended rendering supports raw depth and comparison reads for 2D,
+array and cube images. Query `format(...).comparison` before using
+[shadow reads](SHADER_COMPILATION.md#projected-sampling-and-depth).
+Raw depth requires nearest filtering. The comparison sampler can
+filter comparison results. Both read only the depth aspect. A stencil
+image on its own has no sampled type. These capabilities describe
+CPU-authored images independently of attachment support.
+
+| Backend | CPU-authored depth formats |
+| --- | --- |
+| GLES | `Depth16Unorm`, `Depth24Unorm`, `Depth32Float`, `Depth24Stencil8` and `Depth32FloatStencil8` |
+| WebGL 2 | Same except `Depth32FloatStencil8`, which forbids a non-null upload |
+| Vulkan | Each of the five formats that passes the device's sampled and transfer checks |
+| wgpu | `Depth16Unorm` on adapters with depth copies and comparison samplers |
+
+For raw uploads the depth float must be finite and in [0,1]. Unused
+bits in depth and stencil words must be zero. A malformed active texel
+rejects the entire write before selecting a storage slot. Padding bytes
+are ignored. `encode_pixels` clamps finite inputs during conversion.
+
+The canonical bytes stay available through recording. GLES and WebGL
+expand 24-bit depth to a normalized 32-bit transfer word. Vulkan copies
+the two aspects of a packed image from separate planes and transitions
+them together. Each depth or stencil plane starts at a four-byte boundary,
+including a 16-bit mip after an odd number of texels. A slot that needs
+conversion also reserves the full size of the converted transfer. Each
+representation must fit the image size limit.
+
+### Compressed images
+
 Extended rendering also supports the ten compressed encodings below.
 Each level holds a complete rectangular grid of 4×4 blocks even when
 its last row or column is partial. No component conversion or byte
@@ -1147,7 +1179,7 @@ backend target before requesting that artifact. See
 [shader compilation](SHADER_COMPILATION.md) for the complete boundary. No public native binary bypasses the
 profile. Vertex and fragment stages support read-only uniform blocks and paired
 non-comparison sampled 2D float textures/samplers. Extended rendering also
-supports signed and unsigned integer pairs, volumes, cube maps and 2D arrays. Storage, atomics, compute,
+supports signed and unsigned integer pairs, depth and shadow inputs, volumes, cube maps and 2D arrays. Storage, atomics, compute,
 and workgroup state are rejected, including
 unused declarations. Extended rendering supports statically indexed arrays
 of paired textures through individual bindings, reported as

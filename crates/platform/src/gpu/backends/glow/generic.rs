@@ -180,6 +180,16 @@ fn sampled_format(format: GpuTextureFormat) -> Option<Encoding> {
         #[cfg(feature = "extended-rendering")]
         GpuTextureFormat::Rgb10A2Uint => (glow::RGB10_A2UI, glow::RGBA_INTEGER, glow::UNSIGNED_INT_2_10_10_10_REV),
         #[cfg(feature = "extended-rendering")]
+        GpuTextureFormat::Depth16Unorm => (glow::DEPTH_COMPONENT16, glow::DEPTH_COMPONENT, glow::UNSIGNED_SHORT),
+        #[cfg(feature = "extended-rendering")]
+        GpuTextureFormat::Depth24Unorm => (glow::DEPTH_COMPONENT24, glow::DEPTH_COMPONENT, glow::UNSIGNED_INT),
+        #[cfg(feature = "extended-rendering")]
+        GpuTextureFormat::Depth32Float => (glow::DEPTH_COMPONENT32F, glow::DEPTH_COMPONENT, glow::FLOAT),
+        #[cfg(feature = "extended-rendering")]
+        GpuTextureFormat::Depth24Stencil8 => (glow::DEPTH24_STENCIL8, glow::DEPTH_STENCIL, glow::UNSIGNED_INT_24_8),
+        #[cfg(feature = "extended-rendering")]
+        GpuTextureFormat::Depth32FloatStencil8 => (glow::DEPTH32F_STENCIL8, glow::DEPTH_STENCIL, glow::FLOAT_32_UNSIGNED_INT_24_8_REV),
+        #[cfg(feature = "extended-rendering")]
         GpuTextureFormat::R8Unorm => (glow::R8, glow::RED, glow::UNSIGNED_BYTE),
         #[cfg(feature = "extended-rendering")]
         GpuTextureFormat::Rg8Unorm => (glow::RG8, glow::RG, glow::UNSIGNED_BYTE),
@@ -270,7 +280,8 @@ impl NativeResources for Backend {
     }
     #[cfg(all(feature = "extended-rendering", target_arch = "wasm32"))]
     fn sampled_limits(core: &Self::Core, format: GpuTextureFormat, _dimension: GpuTextureDimension) -> Option<[u32; 4]> {
-        if format.info().ok()?.compressed() && !core.etc2 {
+        // WebGL cannot upload a non-null FLOAT_32_UNSIGNED_INT_24_8_REV source.
+        if format == GpuTextureFormat::Depth32FloatStencil8 || (format.info().ok()?.compressed() && !core.etc2) {
             return None;
         }
         Some([u32::MAX; 4])
@@ -930,6 +941,11 @@ impl Executor {
             #[cfg(feature = "extended-rendering")]
             {
                 self.gl.sampler_parameter_i32(value.raw, glow::TEXTURE_WRAP_R, address(desc.address_w) as i32);
+                if let neocogi_com_sdk::ComOption::Some(function) = desc.compare {
+                    self.gl
+                        .sampler_parameter_i32(value.raw, glow::TEXTURE_COMPARE_MODE, glow::COMPARE_REF_TO_TEXTURE as i32);
+                    self.gl.sampler_parameter_i32(value.raw, glow::TEXTURE_COMPARE_FUNC, compare(function) as i32);
+                }
                 self.gl.sampler_parameter_f32(value.raw, glow::TEXTURE_MIN_LOD, desc.min_lod);
                 self.gl.sampler_parameter_f32(value.raw, glow::TEXTURE_MAX_LOD, desc.max_lod);
             }

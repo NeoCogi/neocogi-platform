@@ -63,6 +63,9 @@ pub struct Core {
     /// The chosen HAL determines which vertex supplies a flat varying.
     #[cfg(feature = "extended-rendering")]
     first_provoking: bool,
+    /// CPU-authored depth needs a legal upload and both sampling modes.
+    #[cfg(feature = "extended-rendering")]
+    depth_copies: bool,
     /// Native loss or uncertain initialization submission permanently invalidates this compatible core.
     unavailable: Arc<AtomicBool>,
 }
@@ -105,8 +108,15 @@ impl Core {
         self.device.limits().max_vertex_buffers.min(16)
     }
 
-    /// Takes one compatible device/queue pair. The device-loss callback belongs exclusively to Core.
-    pub(in crate::gpu::backends::wgpu) fn new(device: wgpu::Device, queue: wgpu::Queue) -> Rc<Self> {
+    /// Tests without an adapter have no optional downlevel capabilities.
+    #[cfg(test)]
+    fn new(device: wgpu::Device, queue: wgpu::Queue) -> Rc<Self> {
+        Self::with_flags(device, queue, wgpu::DownlevelFlags::empty())
+    }
+
+    /// Takes one compatible device/queue pair and the selected adapter's
+    /// capabilities. The device-loss callback belongs exclusively to Core.
+    fn with_flags(device: wgpu::Device, queue: wgpu::Queue, _flags: wgpu::DownlevelFlags) -> Rc<Self> {
         // Record the granted device's backend and driver for native qualification runs.
         #[cfg(any(test, feature = "test-support"))]
         if std::env::var_os("NEOCOGI_REPORT_GPU").is_some() {
@@ -122,6 +132,8 @@ impl Core {
         Rc::new(Self {
             #[cfg(feature = "extended-rendering")]
             first_provoking: first_provoking(device.adapter_info().backend),
+            #[cfg(feature = "extended-rendering")]
+            depth_copies: _flags.contains(wgpu::DownlevelFlags::DEPTH_TEXTURE_AND_BUFFER_COPIES | wgpu::DownlevelFlags::COMPARISON_SAMPLERS),
             #[cfg(feature = "extended-rendering")]
             bindings: binding_limits(&device.limits(), device.adapter_info().backend),
             device,
@@ -425,7 +437,7 @@ impl WgpuRenderer {
         }))
         .map_err(|err| format!("failed to request wgpu device: {err}"))?;
 
-        let core = Core::new(device, queue);
+        let core = Core::with_flags(device, queue, adapter.get_downlevel_capabilities().flags);
         core.extent(width, height)?;
         // Surface configuration defines the swapchain textures wgpu will present into.
         let mut config = surface

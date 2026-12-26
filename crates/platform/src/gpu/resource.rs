@@ -11,6 +11,8 @@ mod mapping;
 #[cfg(feature = "extended-rendering")]
 pub(crate) mod metadata;
 mod texture;
+#[cfg(all(feature = "extended-rendering", feature = "vulkan"))]
+pub(crate) use texture::depth::planes;
 pub(crate) use texture::{TextureObject, TextureUpload, texture_bytes};
 pub(crate) use texture::{sampled_format, sampled_support, sampled_type};
 #[cfg(feature = "extended-rendering")]

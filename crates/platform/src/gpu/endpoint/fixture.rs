@@ -558,7 +558,9 @@ fn resource_capabilities_are_detached_and_bound_to_the_active_profile() {
                 let integer = cfg!(feature = "extended-rendering")
                     && matches!(info.class, GpuTextureClass::Uint | GpuTextureClass::Sint)
                     && (cfg!(target_endian = "little") || (info.bytes == info.components && format != F::Rgb10A2Uint));
+                let depth = matches!(info.class, GpuTextureClass::Depth | GpuTextureClass::DepthStencil);
                 let yes = ((cfg!(feature = "extended-rendering") && info.compressed())
+                    || (cfg!(all(feature = "extended-rendering", target_endian = "little")) && depth && dimension != D::D3)
                     || (integer && info.components != 3)
                     || matches!(format, F::Rgba8Unorm | F::Rgba8Srgb)
                     || cfg!(feature = "extended-rendering") && matches!(format, F::R8Unorm | F::Rg8Unorm | F::R8Snorm | F::Rg8Snorm | F::Rgba8Snorm)
@@ -603,16 +605,9 @@ fn resource_capabilities_are_detached_and_bound_to_the_active_profile() {
                         GpuSupport::Unsupported
                     }
                 );
+                assert_eq!(row.comparison, if depth { row.sampled } else { GpuSupport::Unsupported });
                 assert_eq!((row.color_bytes_per_sample, row.color_alignment), (0, 1));
-                for op in [
-                    row.copy_src,
-                    row.copy_dst,
-                    row.readback,
-                    row.attachment,
-                    row.blend,
-                    row.mip_generation,
-                    row.comparison,
-                ] {
+                for op in [row.copy_src, row.copy_dst, row.readback, row.attachment, row.blend, row.mip_generation] {
                     assert_eq!(op, GpuSupport::Unsupported);
                 }
             }

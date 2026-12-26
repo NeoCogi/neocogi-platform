@@ -1,5 +1,7 @@
 //! A texture owns formatted storage. Linear transfers cannot acquire its registration.
 use super::*;
+#[cfg(feature = "extended-rendering")]
+pub(crate) mod depth;
 
 /// One independently registered texture. Imports are immutable device images.
 pub(crate) struct TextureObject<B: NativeResources> {
@@ -56,14 +58,16 @@ pub(crate) fn sampled_support(_format: GpuTextureFormat) -> GpuSupport {
 /// A direct upload reuses the ordinary backing reservation. For RGB,
 /// cover the canonical payload and the complete expanded upload in one
 /// receipt, pinned through physical retirement. Each has its own limit.
-pub(super) fn slot_bytes(_format: GpuTextureFormat, len: usize) -> Result<usize, NcStatus> {
+pub(super) fn slot_bytes(_desc: GpuTextureDesc, len: usize) -> Result<usize, NcStatus> {
     #[cfg(feature = "extended-rendering")]
-    if expanded(_format).is_some() {
+    if expanded(_desc.format).is_some() {
         // The canonical length is a whole number of RGB texels, each
         // containing three equally sized components.
         let physical = len.checked_add(len / 3).filter(|&n| n <= MAX_IMAGE_BYTES).ok_or(NC_E_OUT_OF_RANGE)?;
         return len.checked_add(physical).ok_or(NC_E_OUT_OF_RANGE);
     }
+    #[cfg(feature = "extended-rendering")]
+    let len = len.checked_add(depth::extra(_desc, len)?).ok_or(NC_E_OUT_OF_RANGE)?;
     Ok(len)
 }
 
@@ -88,6 +92,17 @@ impl<B: NativeResources> TextureVersion<B> {
             debug_assert_eq!(bytes.len(), size);
             return Ok((desc, Cow::Owned(bytes)));
         }
+        #[cfg(all(feature = "extended-rendering", any(feature = "glow", feature = "webgl")))]
+        if self.desc.format == GpuTextureFormat::Depth24Unorm {
+            return Ok((self.desc, Cow::Owned(depth::normalized_words(pixels)?)));
+        }
+        #[cfg(all(feature = "extended-rendering", feature = "vulkan"))]
+        {
+            let size = depth::extra(self.desc, pixels.len()).map_err(|e| e.to_string())?;
+            if size > 0 {
+                return Ok((self.desc, Cow::Owned(depth::split(self.desc, pixels, size)?)));
+            }
+        }
         Ok((self.desc, Cow::Borrowed(pixels)))
     }
 }
@@ -109,7 +124,7 @@ pub(crate) fn texture_bytes(desc: GpuTextureDesc, supplied: bool) -> Result<usiz
     {
         return Err(RENDER_E_UNSUPPORTED);
     }
-    slot_bytes(desc.format, bytes as usize)?;
+    slot_bytes(desc, bytes as usize)?;
     buffer::check_initial(desc.update, supplied)?;
     // The complete chain fits MAX_IMAGE_BYTES, which also bounds
     // every admitted color dimension below i32::MAX.
@@ -129,6 +144,9 @@ pub(crate) fn sampled_format(format: GpuTextureFormat, dimension: GpuTextureDime
     let Ok(info) = format.info() else { return false };
     if dimension.0 > GpuTextureDimension::D2Array.0 || (dimension == GpuTextureDimension::D3 && info.compressed()) {
         return false;
+    }
+    if matches!(info.class, GpuTextureClass::Depth | GpuTextureClass::DepthStencil) {
+        return cfg!(target_endian = "little") && dimension != GpuTextureDimension::D3;
     }
     let byte_channels = info.bytes == info.components && !matches!(format, GpuTextureFormat::Rgb10A2Unorm | GpuTextureFormat::Rgb10A2Uint);
     matches!(info.class, GpuTextureClass::Float | GpuTextureClass::Sint | GpuTextureClass::Uint)
@@ -213,12 +231,14 @@ impl<B: NativeResources> TextureObject<B> {
     ) -> Result<Self, NcStatus> {
         domain.ensure_open()?;
         let owner = domain.account.resource()?;
-        let reservation = slot_bytes(desc.format, len)?;
+        let reservation = slot_bytes(desc, len)?;
         let storage = VersionedStorage::new(
             desc.update,
             reservation,
             || {
                 let (bytes, charge) = buffer::initial_bytes(domain, len, reservation, desc.update, source)?;
+                #[cfg(feature = "extended-rendering")]
+                depth::validate(desc.format, bytes.as_slice())?;
                 Ok(TextureVersion {
                     core: domain.target.core.clone(),
                     key,
@@ -376,6 +396,17 @@ impl TextureUpload {
         let charge = domain.account.bytes(size as usize)?;
         let mut bytes = zeroed(size as usize)?;
         read_bytes(Some(domain), source, &mut bytes)?;
+        #[cfg(feature = "extended-rendering")]
+        if matches!(desc.format.info()?.class, GpuTextureClass::Depth | GpuTextureClass::DepthStencil) {
+            // Pitched padding belongs to the source, not to the image.
+            // Validate all active texels before storage selection.
+            for z in 0..region.depth as u64 {
+                for y in 0..rows {
+                    let start = (layout.offset + z * layout.slice_bytes + y * layout.row_bytes) as usize;
+                    depth::validate(desc.format, &bytes[start..start + width as usize])?;
+                }
+            }
+        }
         Ok(Self {
             _charge: charge,
             bytes,
@@ -445,7 +476,7 @@ impl<B: NativeResources> ResourceManager<B> {
         // In that case reserve the actual uploaded prefix up front.
         let prefixed = B::BLOCK_ALIGNED_TEXTURES && partial_blocks(selected);
         let capacity = if prefixed { bytes.end } else { len };
-        let charge = Rc::new(texture.domain.account.bytes(slot_bytes(selected.format, capacity)?)?);
+        let charge = Rc::new(texture.domain.account.bytes(slot_bytes(selected, capacity)?)?);
         let source = source.clone();
         let current = Rc::new(TextureVersion {
             core: source.core.clone(),

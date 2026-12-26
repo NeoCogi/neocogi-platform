@@ -84,6 +84,8 @@ fn sampled_format(format: GpuTextureFormat) -> Option<wgpu::TextureFormat> {
         #[cfg(feature = "extended-rendering")]
         GpuTextureFormat::Rgb10A2Uint => wgpu::TextureFormat::Rgb10a2Uint,
         #[cfg(feature = "extended-rendering")]
+        GpuTextureFormat::Depth16Unorm => wgpu::TextureFormat::Depth16Unorm,
+        #[cfg(feature = "extended-rendering")]
         GpuTextureFormat::R8Unorm => wgpu::TextureFormat::R8Unorm,
         #[cfg(feature = "extended-rendering")]
         GpuTextureFormat::Rg8Unorm => wgpu::TextureFormat::Rg8Unorm,
@@ -212,6 +214,9 @@ impl NativeResources for Backend {
     fn sampled_limits(core: &Self::Core, format: GpuTextureFormat, dimension: GpuTextureDimension) -> Option<[u32; 4]> {
         // Use only guarantees enabled on the actual device. A stronger
         // adapter feature that was never requested cannot authorize a view.
+        if format == GpuTextureFormat::Depth16Unorm && !core.depth_copies {
+            return None;
+        }
         let native = sampled_format(format)?;
         let enabled = core.device.features();
         if !enabled.contains(native.required_features()) {
@@ -354,7 +359,11 @@ fn write_levels(queue: &wgpu::Queue, texture: &wgpu::Texture, desc: GpuTextureDe
                 texture,
                 mip_level: index as u32,
                 origin: wgpu::Origin3d::ZERO,
-                aspect: wgpu::TextureAspect::All,
+                aspect: if cfg!(feature = "extended-rendering") && desc.format == GpuTextureFormat::Depth16Unorm {
+                    wgpu::TextureAspect::DepthOnly
+                } else {
+                    wgpu::TextureAspect::All
+                },
             },
             level.bytes(pixels).map_err(|e| e.to_string())?,
             wgpu::TexelCopyBufferLayout {
@@ -839,6 +848,11 @@ impl Executor {
             lod_max_clamp: max_lod,
             mag_filter: filter(source.desc().mag_filter),
             min_filter: filter(source.desc().min_filter),
+            #[cfg(feature = "extended-rendering")]
+            compare: match source.desc().compare {
+                neocogi_com_sdk::ComOption::Some(function) => Some(compare(function)),
+                neocogi_com_sdk::ComOption::None => None,
+            },
             ..Default::default()
         });
         Ok(Rc::new(Sampler {
@@ -1078,6 +1092,8 @@ impl Executor {
                                 GpuSampleType::Sint => wgpu::TextureSampleType::Sint,
                                 #[cfg(feature = "extended-rendering")]
                                 GpuSampleType::Uint => wgpu::TextureSampleType::Uint,
+                                #[cfg(feature = "extended-rendering")]
+                                GpuSampleType::Depth | GpuSampleType::Shadow => wgpu::TextureSampleType::Depth,
                                 _ => wgpu::TextureSampleType::Float { filterable },
                             },
                             view_dimension: view_dimension(_sampled.dimension),
@@ -1088,7 +1104,9 @@ impl Executor {
                         binding: binding.slot * 2 + 1,
                         visibility,
                         count: None,
-                        ty: wgpu::BindingType::Sampler(if filterable {
+                        ty: wgpu::BindingType::Sampler(if cfg!(feature = "extended-rendering") && _sampled.sample == GpuSampleType::Shadow {
+                            wgpu::SamplerBindingType::Comparison
+                        } else if filterable {
                             wgpu::SamplerBindingType::Filtering
                         } else {
                             wgpu::SamplerBindingType::NonFiltering

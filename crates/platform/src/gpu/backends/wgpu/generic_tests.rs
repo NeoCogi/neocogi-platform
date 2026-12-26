@@ -1083,7 +1083,8 @@ fn gl_adapter_preserves_flat_primitive_order() {
     assert_fragment_depth(&native, &queue);
     #[cfg(target_endian = "little")]
     assert_float_layouts(&native, &queue);
-    let mut executor = crate::gpu::backends::wgpu::generic::Executor::new(Core::new(native.clone(), queue.clone()));
+    let mut executor =
+        crate::gpu::backends::wgpu::generic::Executor::new(Core::with_flags(native.clone(), queue.clone(), adapter.get_downlevel_capabilities().flags));
     let mut gpu = Fixture::new(executor.core.clone()).unwrap();
     gpu.set_stream_limit(executor.core.max_streams());
     let group = gpu
@@ -1103,6 +1104,7 @@ fn gl_adapter_preserves_flat_primitive_order() {
     let prepared = executor.prepare(&snapshot, wgpu::TextureFormat::Rgba8Unorm, true).unwrap();
     let pixels = render_pixels(&mut executor, &native, &queue, prepared, wgpu::Color::GREEN);
     sampled::assert_primitive_pixels(&pixels, false);
+    depth_limits(&mut gpu, adapter.get_downlevel_capabilities().flags);
     // Fetch-only WGSL must also work through wgpu's GLSL translation.
     for mut case in sampled::load_cases(&mut gpu) {
         for draw in 0..case.draws() {

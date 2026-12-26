@@ -83,6 +83,16 @@ fn sampled_format(format: GpuTextureFormat) -> Option<vk::Format> {
         #[cfg(feature = "extended-rendering")]
         GpuTextureFormat::Rgb10A2Uint => vk::Format::A2B10G10R10_UINT_PACK32,
         #[cfg(feature = "extended-rendering")]
+        GpuTextureFormat::Depth16Unorm => vk::Format::D16_UNORM,
+        #[cfg(feature = "extended-rendering")]
+        GpuTextureFormat::Depth24Unorm => vk::Format::X8_D24_UNORM_PACK32,
+        #[cfg(feature = "extended-rendering")]
+        GpuTextureFormat::Depth32Float => vk::Format::D32_SFLOAT,
+        #[cfg(feature = "extended-rendering")]
+        GpuTextureFormat::Depth24Stencil8 => vk::Format::D24_UNORM_S8_UINT,
+        #[cfg(feature = "extended-rendering")]
+        GpuTextureFormat::Depth32FloatStencil8 => vk::Format::D32_SFLOAT_S8_UINT,
+        #[cfg(feature = "extended-rendering")]
         GpuTextureFormat::R8Unorm => vk::Format::R8_UNORM,
         #[cfg(feature = "extended-rendering")]
         GpuTextureFormat::Rg8Unorm => vk::Format::R8G8_UNORM,
@@ -170,6 +180,19 @@ pub(super) fn device_features(_instance: &ash::Instance, _physical: vk::Physical
         .large_points(supported.large_points == vk::TRUE)
         .texture_compression_etc2(supported.texture_compression_etc2 == vk::TRUE);
     features
+}
+
+/// Depth-stencil sampling always exposes only depth. Barriers still
+/// cover both aspects on Vulkan 1.1, even during a depth-only read.
+fn image_aspects(_format: GpuTextureFormat) -> (vk::ImageAspectFlags, vk::ImageAspectFlags) {
+    use vk::ImageAspectFlags as A;
+    #[cfg(feature = "extended-rendering")]
+    match _format.info().expect("validated image encoding").class {
+        GpuTextureClass::Depth => return (A::DEPTH, A::DEPTH),
+        GpuTextureClass::DepthStencil => return (A::DEPTH, A::DEPTH | A::STENCIL),
+        _ => {}
+    }
+    (A::COLOR, A::COLOR)
 }
 
 /// Vulkan addresses volume slices through depth and array or cube
@@ -1448,21 +1471,26 @@ impl Executor {
     fn sampler(&mut self, source: &SamplerVersion) -> Result<Rc<Sampler>, String> {
         let desc = source.desc();
         let [min_lod, max_lod] = source.lod_bounds();
-        let native = self.core.sampler(
-            &vk::SamplerCreateInfo::default()
-                .mag_filter(filter(desc.mag_filter))
-                .min_filter(filter(desc.min_filter))
-                .mipmap_mode(if desc.mipmap_filter == GpuMipmapFilter::Linear {
-                    vk::SamplerMipmapMode::LINEAR
-                } else {
-                    vk::SamplerMipmapMode::NEAREST
-                })
-                .address_mode_u(address(desc.address_u))
-                .address_mode_v(address(desc.address_v))
-                .address_mode_w(address(desc.address_w))
-                .min_lod(min_lod)
-                .max_lod(max_lod),
-        )?;
+        let info = vk::SamplerCreateInfo::default()
+            .mag_filter(filter(desc.mag_filter))
+            .min_filter(filter(desc.min_filter))
+            .mipmap_mode(if desc.mipmap_filter == GpuMipmapFilter::Linear {
+                vk::SamplerMipmapMode::LINEAR
+            } else {
+                vk::SamplerMipmapMode::NEAREST
+            })
+            .address_mode_u(address(desc.address_u))
+            .address_mode_v(address(desc.address_v))
+            .address_mode_w(address(desc.address_w))
+            .min_lod(min_lod)
+            .max_lod(max_lod);
+        #[cfg(feature = "extended-rendering")]
+        let info = if let neocogi_com_sdk::ComOption::Some(function) = desc.compare {
+            info.compare_enable(true).compare_op(compare(function))
+        } else {
+            info
+        };
+        let native = self.core.sampler(&info)?;
         Ok(Rc::new(Sampler {
             owner: Some(SamplerAllocation { native, _charge: source.receipt() }),
             retired: self.retired_tx.clone(),
@@ -1525,14 +1553,9 @@ impl Executor {
             ImageShape::from_desc(desc),
             format,
             vk::ImageUsageFlags::SAMPLED | vk::ImageUsageFlags::TRANSFER_DST,
-            vk::ImageAspectFlags::COLOR,
+            image_aspects(desc.format).0,
         )?;
-        let staging = Rc::new(Allocation::new(
-            &self.core,
-            desc.texture_bytes(MAX_IMAGE_BYTES as u64).map_err(|e| e.to_string())? as usize,
-            Some(pixels),
-            vk::BufferUsageFlags::TRANSFER_SRC,
-        )?);
+        let staging = Rc::new(Allocation::new(&self.core, pixels.len(), Some(pixels), vk::BufferUsageFlags::TRANSFER_SRC)?);
         self.upload_image_storage(native.clone(), staging.clone(), desc, false, charge.clone(), None)?;
         Ok(Rc::new(Texture {
             owner: Some(TextureAllocation {
@@ -1625,10 +1648,16 @@ impl Executor {
         self.collect()?;
         let core = self.core.clone();
         let device = &core.device;
-        let levels = desc.levels().map_err(|e| e.to_string())?;
+        let (aspect, transition) = image_aspects(desc.format);
+        #[cfg(feature = "extended-rendering")]
+        let levels = crate::gpu::resource::planes(desc)
+            .map_err(|e| e.to_string())?
+            .map(|(level, p)| (level, p.first, p.stencil));
+        #[cfg(not(feature = "extended-rendering"))]
+        let levels = desc.levels().map_err(|e| e.to_string())?.map(|level| (level, level.offset, None));
         let layers = ImageShape::from_desc(desc).layers;
         let range = vk::ImageSubresourceRange::default()
-            .aspect_mask(vk::ImageAspectFlags::COLOR)
+            .aspect_mask(transition)
             .level_count(desc.mip_count)
             .layer_count(layers);
         let command = unsafe {
@@ -1690,22 +1719,25 @@ impl Executor {
                     vk::AccessFlags::TRANSFER_WRITE,
                 )],
             );
-            // SAFETY: The staging allocation contains this exact canonical
-            // chain. Each level starts on a complete texel or block. This
-            // command runs on the graphics queue, including subword formats.
-            for (mip, level) in levels.enumerate() {
+            // SAFETY: The staging allocation uses these exact offsets.
+            // Color regions start on a whole texel or block. Depth and
+            // stencil transfers each start on a four-byte boundary and
+            // specify exactly one aspect of the transitioned image.
+            for (mip, (level, first, stencil)) in levels.enumerate() {
                 let [width, height, slices] = level.extent;
                 let depth = if desc.dimension == GpuTextureDimension::D3 { slices } else { 1 };
-                let region = vk::BufferImageCopy::default()
-                    .buffer_offset(level.offset)
-                    .image_subresource(
-                        vk::ImageSubresourceLayers::default()
-                            .aspect_mask(vk::ImageAspectFlags::COLOR)
-                            .mip_level(mip as u32)
-                            .layer_count(layers),
-                    )
-                    .image_extent(vk::Extent3D { width, height, depth });
-                device.cmd_copy_buffer_to_image(*command.get(), staging.raw, native.raw, vk::ImageLayout::TRANSFER_DST_OPTIMAL, &[region]);
+                for (offset, plane) in std::iter::once((first, aspect)).chain(stencil.map(|offset| (offset, vk::ImageAspectFlags::STENCIL))) {
+                    let region = vk::BufferImageCopy::default()
+                        .buffer_offset(offset)
+                        .image_subresource(
+                            vk::ImageSubresourceLayers::default()
+                                .aspect_mask(plane)
+                                .mip_level(mip as u32)
+                                .layer_count(layers),
+                        )
+                        .image_extent(vk::Extent3D { width, height, depth });
+                    device.cmd_copy_buffer_to_image(*command.get(), staging.raw, native.raw, vk::ImageLayout::TRANSFER_DST_OPTIMAL, &[region]);
+                }
             }
             device.cmd_pipeline_barrier(
                 *command.get(),

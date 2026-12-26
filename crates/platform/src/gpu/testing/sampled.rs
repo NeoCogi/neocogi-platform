@@ -81,6 +81,13 @@ fn record_fragment(
 ) -> ComBox<IRenderViewBlockAbi> {
     let desc = gpu.texture_info(texture).into_result().unwrap();
     let (suffix, sample) = match desc.format.info().unwrap().class {
+        GpuTextureClass::Depth | GpuTextureClass::DepthStencil => {
+            if matches!(sampling.compare, neocogi_com_sdk::ComOption::Some(_)) {
+                ("_shadow", GpuSampleType::Shadow)
+            } else {
+                ("_depth", GpuSampleType::Depth)
+            }
+        }
         GpuTextureClass::Uint => ("_u32", GpuSampleType::Uint),
         GpuTextureClass::Sint => ("_i32", GpuSampleType::Sint),
         _ => ("", GpuSampleType::Float),
@@ -187,6 +194,9 @@ enum Read {
     /// rebases the shader-visible interval to that level.
     #[cfg(feature = "extended-rendering")]
     Stack(GpuTextureDimension, Option<ComBox<IGpuTextureAbi>>),
+    /// Check raw and comparison reads after replacing depth and stencil.
+    #[cfg(feature = "extended-rendering")]
+    Depth(GpuTextureDesc, Option<ComBox<IGpuTextureAbi>>),
     /// Patch a partial compressed block in a mip with a short final row.
     #[cfg(feature = "extended-rendering")]
     Compressed(GpuTextureDesc, Option<ComBox<IGpuTextureAbi>>),
@@ -209,7 +219,7 @@ impl LoadCase {
     /// Only the current block is retained while checking the sampled pixel.
     pub fn draws(&self) -> usize {
         #[cfg(feature = "extended-rendering")]
-        if matches!(self.operation, Read::Color(..) | Read::Compressed(..) | Read::Stack(..)) {
+        if matches!(self.operation, Read::Color(..) | Read::Compressed(..) | Read::Stack(..) | Read::Depth(..)) {
             return 3;
         }
         1
@@ -655,7 +665,144 @@ pub fn load_cases(_gpu: &mut IRenderDeviceWrapper) -> Vec<LoadCase> {
             operation: Read::Stack(dimension, None),
         });
     }
+    #[cfg(all(feature = "extended-rendering", target_endian = "little"))]
+    {
+        use GpuTextureFormat as F;
+        use GpuTextureDimension as D;
+        let caps = _gpu.capabilities().into_result().unwrap();
+        for (format, dimension, depth_or_layers, name) in [
+            (F::Depth16Unorm, D::D2, 1, "Depth16Unorm"),
+            (F::Depth24Unorm, D::D2, 1, "Depth24Unorm"),
+            (F::Depth32Float, D::D2, 1, "Depth32Float"),
+            (F::Depth24Stencil8, D::D2, 1, "Depth24Stencil8"),
+            (F::Depth32FloatStencil8, D::D2, 1, "Depth32FloatStencil8"),
+            (F::Depth16Unorm, D::D2Array, 3, "array shadow"),
+            (F::Depth16Unorm, D::Cube, 6, "cube shadow"),
+        ] {
+            let desc = GpuTextureDesc {
+                dimension,
+                depth_or_layers,
+                mip_count: 2,
+                ..GpuTextureDesc::sampled_2d(Size { width: 3, height: 3 }, format, GpuBufferUpdate::Dynamic)
+            };
+            let row = caps.format(format, dimension, 1).into_result().unwrap();
+            assert_eq!(caps.texture_support(desc, 1).into_result(), Ok(row.sampled), "{name}");
+            if std::env::var_os("NEOCOGI_REPORT_GPU").is_some() {
+                eprintln!("Depth sampling {name}: {:?}", row.sampled);
+            }
+            assert_eq!(row.comparison, row.sampled);
+            assert_eq!(row.linear_filter, GpuSupport::Unsupported);
+            if cfg!(feature = "webgl") {
+                assert_eq!(
+                    row.sampled,
+                    if format == F::Depth32FloatStencil8 {
+                        GpuSupport::Unsupported
+                    } else {
+                        GpuSupport::Native
+                    },
+                    "{name}"
+                );
+            } else if cfg!(feature = "glow") {
+                assert_eq!(row.sampled, GpuSupport::Native, "{name}");
+            }
+            if row.sampled == GpuSupport::Native {
+                cases.push(LoadCase {
+                    name,
+                    operation: Read::Depth(desc, None),
+                    expected: [0; 4],
+                });
+            }
+        }
+    }
     cases
+}
+
+/// Start at one half, then change the last layer of a short mip.
+/// Compare the selected level with two references on opposite sides.
+/// For projected reads the first test only passes after dividing by q.
+#[cfg(feature = "extended-rendering")]
+fn depth_block(
+    gpu: &mut IRenderDeviceWrapper,
+    resources: &ComArc<IRenderResourcesAbi>,
+    root: Rect,
+    desc: GpuTextureDesc,
+    retained: &mut Option<ComBox<IGpuTextureAbi>>,
+    expected: &mut [u8; 4],
+    draw: usize,
+) -> Result<ComBox<IRenderViewBlockAbi>, neocogi_com_sdk::NcStatus> {
+    use GpuTextureDimension as D;
+    let info = desc.format.info().unwrap();
+    let pixel = |depth| {
+        let mut bytes = vec![0; usize::from(info.bytes)];
+        let pair = [(depth, 0xa5)];
+        let scalar = [depth];
+        let value = if info.class == GpuTextureClass::DepthStencil {
+            PixelSlice::DepthStencil(&pair)
+        } else {
+            PixelSlice::F32(&scalar)
+        };
+        encode_pixels(value, desc.format, &mut bytes).unwrap();
+        bytes
+    };
+    let texture = retained.get_or_insert_with(|| {
+        let mut bytes = vec![0; desc.texture_bytes(u64::MAX).unwrap() as usize];
+        let start = bytes.len() - usize::from(info.bytes);
+        bytes[start..].copy_from_slice(&pixel(0.5));
+        let initial = Bytes::source(bytes);
+        gpu.create_texture(resources.as_com_ref(), desc, Some(initial.as_com_ref()).into())
+            .into_result()
+            .unwrap()
+    });
+    let mut sampling = GpuSamplerDesc {
+        mipmap_filter: GpuMipmapFilter::Nearest,
+        ..Default::default()
+    };
+    let mut view = desc.view();
+    if draw != 0 {
+        let mut bytes = vec![0xff; 4];
+        bytes.extend_from_slice(&pixel(if draw == 1 { 0.25 } else { 0.5 }));
+        let source = Bytes::source(bytes);
+        let pitch = u64::from(info.bytes) + 4;
+        gpu.upload_texture(
+            texture.as_com_mut(),
+            GpuTextureRegion {
+                mip: 1,
+                x: 0,
+                y: 0,
+                z: desc.depth_or_layers - 1,
+                width: 1,
+                height: 1,
+                depth: 1,
+            },
+            GpuImageLayout {
+                offset: 4,
+                row_bytes: pitch,
+                slice_bytes: pitch,
+            },
+            source.as_com_ref(),
+        )
+        .into_result()?;
+    }
+    let expression = if draw == 2 {
+        view = GpuTextureView::level(1);
+        sampling.compare = Some(GpuCompare::Less).into();
+        *expected = [255, 0, 0, 255];
+        match desc.dimension {
+            D::D2 => "(vec4 (sample-compare-proj-level image (vec3 1.0 1.0 2.0) 0.6 0.0) (sample-compare image (vec2 0.5) 0.7) 0.0 1.0)",
+            D::D2Array => "(vec4 (sample-compare image (vec3 0.5 0.5 2.0) 0.3) (sample-compare image (vec3 0.5 0.5 2.0) 0.7) 0.0 1.0)",
+            D::Cube => "(vec4 (sample-compare image (vec3 0.0 0.0 -1.0) 0.3) (sample-compare image (vec3 0.0 0.0 -1.0) 0.7) 0.0 1.0)",
+            _ => unreachable!(),
+        }
+    } else {
+        *expected = [if draw == 0 { 128 } else { 64 }, 0, 0, 255];
+        match desc.dimension {
+            D::D2 => "(vec4 (load image (ivec2 0) 1) (load image (ivec2 1) 1) 0.0 1.0)",
+            D::D2Array => "(vec4 (load image (ivec3 0 0 2) 1) (load image (ivec3 0 0 3) 1) 0.0 1.0)",
+            D::Cube => "(vec4 (sample-level image (vec3 0.0 0.0 -1.0) 1.0) 0.0 0.0 1.0)",
+            _ => unreachable!(),
+        }
+    };
+    Ok(record_fragment(gpu, resources, root, texture.as_com_ref(), &[view], sampling, expression))
 }
 
 /// The first mip of 12 by 8 is 6 by 4. Replace only its rightmost
@@ -841,6 +988,8 @@ pub fn load_block(
 ) -> Result<ComBox<IRenderViewBlockAbi>, neocogi_com_sdk::NcStatus> {
     let root = Rect { x: 0, y: 0, width: 8, height: 8 };
     Ok(match case.operation {
+        #[cfg(feature = "extended-rendering")]
+        Read::Depth(desc, ref mut retained) => return depth_block(gpu, resources, root, desc, retained, &mut case.expected, _draw),
         #[cfg(feature = "extended-rendering")]
         Read::Stack(dimension, ref mut retained) => return stack_block(gpu, resources, root, dimension, retained, _draw),
         #[cfg(feature = "extended-rendering")]

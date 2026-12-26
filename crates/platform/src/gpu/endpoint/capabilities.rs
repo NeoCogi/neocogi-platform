@@ -300,7 +300,15 @@ impl IGpuCapabilities for Capabilities {
             attachment: no,
             blend: no,
             mip_generation: no,
-            comparison: no,
+            comparison: if cfg!(feature = "extended-rendering")
+                && format
+                    .info()
+                    .is_ok_and(|i| matches!(i.class, GpuTextureClass::Depth | GpuTextureClass::DepthStencil))
+            {
+                sampled
+            } else {
+                no
+            },
             copy_src: no,
             copy_dst: no,
             readback: no,

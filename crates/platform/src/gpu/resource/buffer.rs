@@ -97,7 +97,7 @@ impl<B: NativeResources> Version for BufferVersion<B> {
 }
 impl<B: NativeResources> Version for TextureVersion<B> {
     fn slot_bytes(&self) -> Result<usize, NcStatus> {
-        texture::slot_bytes(self.desc.format, self.contents()?.len())
+        texture::slot_bytes(self.desc, self.contents()?.len())
     }
     fn key(&self) -> ContentKey {
         self.key

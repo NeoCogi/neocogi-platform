@@ -31,6 +31,11 @@ fn texture_upload_failures_are_returned_without_poisoning_later_uploads() {
     // existing texture remains owned while each invalid replacement candidate is rejected.
     let outer = device.push_error_scope(wgpu::ErrorFilter::Validation);
     let mut executor = crate::gpu::backends::wgpu::generic::Executor::new(Core::new(device.clone(), queue.clone()));
+    #[cfg(feature = "extended-rendering")]
+    depth_limits(
+        &mut crate::gpu::testing::TestDevice::<Backend>::new(executor.core.clone()).unwrap(),
+        wgpu::DownlevelFlags::empty(),
+    );
     let live = executor
         .image(Size { width: 1, height: 1 }, wgpu::TextureFormat::Rgba8Unorm, Some(&[255; 4]), None, false)
         .unwrap();
@@ -152,6 +157,8 @@ fn independent_texture_frames_preserve_pixels_and_native_surface_configuration()
     gpu.set_stream_limit(renderer.core_ref().max_streams());
     #[cfg(feature = "extended-rendering")]
     compressed_limits(&mut gpu, renderer.core_ref().device.features());
+    #[cfg(feature = "extended-rendering")]
+    depth_limits(&mut gpu, renderer._adapter.get_downlevel_capabilities().flags);
     let domain = gpu
         .group(
             Default::default(),
@@ -373,5 +380,21 @@ pub(super) fn compressed_limits(gpu: &mut crate::gpu::testing::TestDevice<Backen
             assert_eq!(gpu.live_bytes(group.as_com_ref()).unwrap(), 152);
         }
         assert_eq!(gpu.live_bytes(group.as_com_ref()).unwrap(), 80);
+    }
+}
+
+/// Predict uploader availability independently from the granted adapter
+/// flags so a missing depth mapping cannot silently disable pixel checks.
+#[cfg(feature = "extended-rendering")]
+fn depth_limits(gpu: &mut crate::gpu::testing::TestDevice<Backend>, flags: wgpu::DownlevelFlags) {
+    use crate::gpu::abi::*;
+    let caps = gpu.capabilities().into_result().unwrap();
+    for dimension in [GpuTextureDimension::D2, GpuTextureDimension::Cube, GpuTextureDimension::D2Array] {
+        let row = caps.format(GpuTextureFormat::Depth16Unorm, dimension, 1).into_result().unwrap();
+        let available = cfg!(target_endian = "little")
+            && flags.contains(wgpu::DownlevelFlags::DEPTH_TEXTURE_AND_BUFFER_COPIES)
+            && flags.contains(wgpu::DownlevelFlags::COMPARISON_SAMPLERS);
+        assert_eq!(row.sampled, if available { GpuSupport::Native } else { GpuSupport::Unsupported });
+        assert_eq!(row.comparison, row.sampled);
     }
 }

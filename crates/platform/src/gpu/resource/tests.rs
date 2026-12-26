@@ -2118,3 +2118,76 @@ fn compressed_edge_patches_use_block_rows_and_keep_prior_captures() {
         }
     }
 }
+
+/// Reject invalid depth payloads before selecting storage. Deliberately
+/// put invalid bytes in both the prefix and the padding of a valid patch.
+#[cfg(all(feature = "extended-rendering", target_endian = "little"))]
+#[test]
+fn depth_uploads_validate_only_active_texels_and_leave_failed_writes_unpublished() {
+    use GpuTextureFormat as F;
+    let mut device = Fixture::new(crate::gpu::testing::Core::new()).unwrap();
+    let (_controller, factory) = resource_group(&mut device, Default::default());
+    for (format, invalid) in [
+        (F::Depth24Unorm, vec![1, 2, 3, 4]),
+        (F::Depth32Float, f32::NAN.to_le_bytes().to_vec()),
+        (F::Depth32Float, f32::INFINITY.to_le_bytes().to_vec()),
+        (F::Depth32Float, (-0.25_f32).to_le_bytes().to_vec()),
+        (F::Depth32Float, 1.1_f32.to_le_bytes().to_vec()),
+        (F::Depth32FloatStencil8, vec![0, 0, 0, 0, 1, 2, 0, 0]),
+        (F::Depth32FloatStencil8, vec![0, 0, 0x80, 0x7f, 0, 0, 0, 0]),
+    ] {
+        let desc = GpuTextureDesc::sampled_2d(Size { width: 1, height: 2 }, format, GpuBufferUpdate::Dynamic);
+        let n = invalid.len();
+        let mut bytes = vec![0; n];
+        bytes.extend_from_slice(&invalid);
+        let (init, _, _) = source(bytes, ReadMode::Exact);
+        assert_eq!(
+            device
+                .create_texture(factory.as_com_ref(), desc, Some(init.as_com_ref()).into())
+                .into_result()
+                .err(),
+            Some(NC_E_INVALID_ARG)
+        );
+        let mut image = device.create_texture(factory.as_com_ref(), desc, None.into()).into_result().unwrap();
+        let previous = device.texture_snapshot(factory.as_com_ref(), image.as_com_ref()).unwrap();
+        let mut bytes = vec![0xff; 4 + n * 2 + 4];
+        bytes[4..4 + n].fill(0);
+        bytes[4] = 1;
+        bytes[8 + n..].copy_from_slice(&invalid);
+        let pitch = n as u64 + 4;
+        let layout = GpuImageLayout {
+            offset: 4,
+            row_bytes: pitch,
+            slice_bytes: pitch * 2,
+        };
+        let region = GpuTextureRegion {
+            mip: 0,
+            x: 0,
+            y: 0,
+            z: 0,
+            width: 1,
+            height: 2,
+            depth: 1,
+        };
+        let (bad, _, _) = source(bytes.clone(), ReadMode::Exact);
+        assert_eq!(
+            device.upload_texture(image.as_com_mut(), region, layout, bad.as_com_ref()).into_result(),
+            Err(NC_E_INVALID_ARG)
+        );
+        let current = device.texture_snapshot(factory.as_com_ref(), image.as_com_ref()).unwrap();
+        assert_eq!(current.key, previous.key);
+        assert_eq!(current.pixels().unwrap(), vec![0; n * 2]);
+        bytes[8 + n..].fill(0);
+        let (good, _, _) = source(bytes, ReadMode::Exact);
+        device
+            .upload_texture(image.as_com_mut(), region, layout, good.as_com_ref())
+            .into_result()
+            .unwrap();
+        let current = device.texture_snapshot(factory.as_com_ref(), image.as_com_ref()).unwrap();
+        let mut expected = vec![0; n * 2];
+        expected[0] = 1;
+        assert_eq!(current.pixels().unwrap(), expected);
+        assert_eq!(current.key.revision, 1);
+        assert_eq!(previous.pixels().unwrap(), vec![0; n * 2]);
+    }
+}
