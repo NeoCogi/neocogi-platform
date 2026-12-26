@@ -389,3 +389,77 @@ fn depth_selection_and_pass_require_an_exact_match() {
     assert_eq!(check(GpuDepthOps { load: GpuLoad::DontCare, ..ops }).unwrap().0.unwrap().clear, 1.);
     assert!(color_pass::<()>(pass, selection.info, Default::default()).is_ok());
 }
+
+/// Packed images occupy both aspects. Standalone stencil is an
+/// attachment-only allocation with an inaccessible physical depth plane.
+#[test]
+fn stencil_requires_the_right_aspect_and_clear_permission() {
+    use GpuAttachmentPoint as Point;
+    use GpuTextureFormat as F;
+    let mut device = TestDevice::<testing::Backend>::new(testing::Core::new()).unwrap();
+    let mut desc = GpuAttachmentDesc::color(SIZE);
+    desc.texture.format = F::Stencil8;
+    assert_eq!(device.targets().create_attachment(desc).into_result().err(), Some(RENDER_E_UNSUPPORTED));
+    desc.texture.usage = GpuTextureUsage::RENDER_ATTACHMENT;
+    let stencil = device.targets().create_attachment(desc).into_result().unwrap();
+    desc.texture.format = F::Depth24Stencil8;
+    let packed = device.targets().create_attachment(desc).into_result().unwrap();
+    desc.texture.format = F::Depth16Unorm;
+    let depth = device.targets().create_attachment(desc).into_result().unwrap();
+    let row = |point| GpuAttachmentInfo { point, mip: 0, layer: 0 };
+    for (attachments, expected) in [
+        (vec![(row(Point::Depth), packed.clone())], NC_E_INVALID_ARG),
+        (vec![(row(Point::Stencil), packed.clone())], NC_E_INVALID_ARG),
+        (vec![(row(Point::DepthStencil), stencil.clone())], NC_E_INVALID_ARG),
+        (
+            vec![(row(Point::DepthStencil), packed.clone()), (row(Point::Stencil), stencil.clone())],
+            NC_E_INVALID_ARG,
+        ),
+        (vec![(row(Point::Depth), depth), (row(Point::Stencil), stencil.clone())], RENDER_E_UNSUPPORTED),
+    ] {
+        let source = TargetDesc { attachments }.source().unwrap();
+        assert_eq!(device.targets().create_target(source.as_com_ref()).into_result().err(), Some(expected));
+    }
+    for (point, attachment) in [(Point::Stencil, stencil), (Point::DepthStencil, packed)] {
+        let source = TargetDesc {
+            attachments: vec![(row(point), attachment)],
+        }
+        .source()
+        .unwrap();
+        let surface = device.targets().create_target(source.as_com_ref()).into_result().unwrap();
+        let resources = device.tables();
+        let target = &resources.surfaces.get(surface.as_com_ref()).unwrap().target;
+        assert!(target.has_stencil());
+        assert_eq!(target.has_depth(), point == Point::DepthStencil);
+        let mut pass = GpuPassInfo::window(SIZE, 7, 0, [0.; 4]);
+        if !target.has_depth() {
+            pass.depth = ComOption::None;
+        }
+        assert_eq!(
+            depth_pass(resources, target.selection.as_ref().unwrap(), &mut pass).err(),
+            Some(NC_E_INVALID_ARG)
+        );
+        let controller = device
+            .create_group(
+                Default::default(),
+                surface.as_com_ref(),
+                RenderGroupPermissions {
+                    write_stencil: true,
+                    read_stencil: true,
+                    ..RenderGroupPermissions::none()
+                },
+            )
+            .into_result()
+            .unwrap();
+        let group = controller.resources().into_result().unwrap();
+        let mut frame = device.begin_frame().into_result().unwrap();
+        let rect = Rect { x: 0, y: 0, width: 4, height: 4 };
+        let mut view = device
+            .begin_view(frame.as_com_mut(), RenderViewRoot { local: rect, target: rect }, group.as_com_ref())
+            .into_result()
+            .unwrap();
+        assert_eq!(device.clear_stencil(view.as_com_mut(), 1, 255).into_result(), Err(RENDER_E_PERMISSION));
+        assert_eq!(device.expire_view(frame.as_com_mut()).into_result(), Err(RENDER_E_PERMISSION));
+        device.abort_frame(frame.as_com_mut()).into_result().unwrap();
+    }
+}

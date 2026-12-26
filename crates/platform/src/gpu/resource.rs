@@ -616,7 +616,7 @@ impl<B: NativeResources> ResourceManager<B> {
         #[cfg(feature = "extended-rendering")]
         let (desc, len) = {
             let mut desc = desc;
-            if desc.format.info()?.class == GpuTextureClass::Depth && !domain.permissions.read_depth {
+            if matches!(desc.format.info()?.class, GpuTextureClass::Depth | GpuTextureClass::DepthStencil) && !domain.permissions.read_depth {
                 return Err(RENDER_E_PERMISSION);
             }
             if !domain.permissions.allow_transfers {

@@ -32,6 +32,9 @@ pub(crate) struct Plane<I> {
     pub(crate) offset: usize,
     /// None before initialization or after a discard.
     pub(crate) image: Option<Rc<I>>,
+    /// Packed images can stay live for only one of their two aspects.
+    /// Color images use image presence alone.
+    pub(crate) stored: crate::gpu::blit::Aspects,
     /// Queued work and old exports can pin at most three physical versions.
     slots: [Weak<I>; 3],
 }
@@ -77,11 +80,21 @@ pub(crate) struct Write<'a, B: NativeResources> {
     /// Checked before any native command can run.
     revision: u64,
 }
+/// Stencil-only targets use a private packed allocation with no exported
+/// depth or sample access. Account for up to eight bytes per pixel on
+/// devices whose physical depth precision is opaque.
+fn layout(mut desc: GpuTextureDesc) -> GpuTextureDesc {
+    if desc.format == GpuTextureFormat::Stencil8 {
+        desc.format = GpuTextureFormat::Depth32FloatStencil8;
+    }
+    desc
+}
+
 impl<B: NativeResources> Contents<B> {
     /// Allocate metadata only after descriptor admission bounds every axis.
     fn new(desc: GpuAttachmentDesc, key: ContentKey) -> Result<Self, NcStatus> {
         let mut planes = Vec::new();
-        for level in desc.texture.levels()? {
+        for level in layout(desc.texture).levels()? {
             let [width, height, depth] = level.extent;
             planes.try_reserve_exact(depth as usize).map_err(|_| NC_E_OUT_OF_MEMORY)?;
             for z in 0..depth {
@@ -92,6 +105,7 @@ impl<B: NativeResources> Contents<B> {
                     },
                     offset: (level.offset + level.slice * u64::from(z)) as usize,
                     image: None,
+                    stored: Default::default(),
                     slots: Default::default(),
                 });
             }
@@ -111,7 +125,7 @@ impl<B: NativeResources> Contents<B> {
         if layer >= d.level_extent(mip)?[2] {
             return Err(NC_E_OUT_OF_RANGE);
         }
-        Ok(d.levels()?.take(mip as usize).map(|l| l.extent[2] as usize).sum::<usize>() + layer as usize)
+        Ok(layout(d).levels()?.take(mip as usize).map(|l| l.extent[2] as usize).sum::<usize>() + layer as usize)
     }
 
     /// No head changes until every participating storage has reserved
@@ -130,6 +144,15 @@ impl<B: NativeResources> Contents<B> {
 }
 
 impl<B: NativeResources> Write<'_, B> {
+    /// Advance the single depth/stencil plane once. Discarded aspects
+    /// cannot be loaded even if the other aspect pins the physical image.
+    pub(crate) fn accept_depth(self, image: Option<Rc<B::Image>>, stored: crate::gpu::blit::Aspects) {
+        let (index, _) = self.slots[0].expect("validated depth or stencil plane");
+        self.contents.planes[index].stored = stored;
+        let store = if stored.any() { GpuStore::Store } else { GpuStore::Discard };
+        self.accept(&[image, None, None, None], [store; 4]);
+    }
+
     /// Infallible after preflight. No intervening observer can see only
     /// some of the writes to this revision.
     pub(crate) fn accept(self, images: &crate::gpu::blit::Images<B::Image>, stores: [GpuStore; 4]) {
@@ -152,7 +175,7 @@ pub(crate) struct Target {
     pub(crate) info: GpuTargetInfo,
     /// Physical storages indexed by shader location, including holes.
     pub(crate) colors: [Option<Selection>; 4],
-    /// Depth can be the only occupied aspect of a target.
+    /// Single backing plane for depth, stencil or both aspects.
     pub(crate) depth: Option<Selection>,
 }
 impl Target {
@@ -175,7 +198,7 @@ pub(crate) fn validate(desc: GpuAttachmentDesc, limits: &GpuLimits, color: Optio
     if desc.samples == 0 || !d.usage.valid() || d.update != GpuBufferUpdate::Device || !d.usage.contains(GpuTextureUsage::RENDER_ATTACHMENT) {
         return Err(NC_E_INVALID_ARG);
     }
-    let bytes = d.texture_bytes(limits.max_texture_bytes)?;
+    let bytes = layout(d).texture_bytes(limits.max_texture_bytes)?;
     if d.width > limits.max_render_width
         || d.height > limits.max_render_height
         || d.width > limits.max_2d
@@ -266,6 +289,8 @@ impl<B: NativeResources> ResourceManager<B> {
             let slot = match info.point {
                 GpuAttachmentPoint::Color(n) if n < 4 && format.color_renderable => 1u8 << n,
                 GpuAttachmentPoint::Depth if format.class == GpuTextureClass::Depth => 16,
+                GpuAttachmentPoint::Stencil if format.class == GpuTextureClass::Stencil => 32,
+                GpuAttachmentPoint::DepthStencil if format.class == GpuTextureClass::DepthStencil => 48,
                 _ => return Err(NC_E_INVALID_ARG),
             };
             let extent = Size { width: w as i32, height: h as i32 };
@@ -276,6 +301,11 @@ impl<B: NativeResources> ResourceManager<B> {
                     .any(|(other, key)| Rc::ptr_eq(&key.0, &id.0) && info.mip == other.mip && info.layer == other.layer)
             {
                 return Err(NC_E_INVALID_ARG);
+            }
+            // All drivers bind one depth/stencil image. Two physically
+            // separate storages cannot satisfy this target on every backend.
+            if slots & 48 != 0 && slot & 48 != 0 {
+                return Err(RENDER_E_UNSUPPORTED);
             }
             slots |= slot;
             size = Some(extent);
@@ -294,11 +324,15 @@ impl<B: NativeResources> ResourceManager<B> {
                     info.colors[n as usize] = format;
                     colors[n as usize] = selected;
                 }
-                GpuAttachmentPoint::Depth => {
-                    info.depth = format;
+                GpuAttachmentPoint::Depth | GpuAttachmentPoint::Stencil | GpuAttachmentPoint::DepthStencil => {
+                    if selection.point != GpuAttachmentPoint::Stencil {
+                        info.depth = format;
+                    }
+                    if selection.point != GpuAttachmentPoint::Depth {
+                        info.stencil = format;
+                    }
                     depth = selected;
                 }
-                _ => return Err(NC_E_INVALID_ARG),
             }
         }
         Ok(Target { colors, depth, info })

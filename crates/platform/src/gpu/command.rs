@@ -141,6 +141,18 @@ pub enum Command<B: crate::gpu::native::NativeResources> {
         /// Retained record-capacity charge.
         charge: CommandCharge,
     },
+    /// Masked replacement inside the effective clip, independent of draw state.
+    #[cfg(feature = "extended-rendering")]
+    ClearStencil {
+        /// Replacement bits.
+        value: u8,
+        /// Only bits present in this mask can change.
+        mask: u8,
+        /// Authorized target clip.
+        clip: Rect,
+        /// Retained record-capacity charge.
+        charge: CommandCharge,
+    },
     /// Exact finite normalized regional depth replacement.
     ClearDepth {
         /// Requested attachment value in the inclusive unit interval.
@@ -164,6 +176,8 @@ impl<B: crate::gpu::native::NativeResources> Command<B> {
     pub fn retain_capacity(&self) -> CommandCharge {
         match self {
             Self::Draw(draw) => CommandCharge { _charge: draw._charge.clone() },
+            #[cfg(feature = "extended-rendering")]
+            Self::ClearStencil { charge, .. } => charge.clone(),
             Self::ClearColor { charge, .. } | Self::ClearDepth { charge, .. } => charge.clone(),
         }
     }

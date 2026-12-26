@@ -289,9 +289,13 @@ impl NativeResources for Backend {
     #[cfg(feature = "extended-rendering")]
     fn attachment_limits(core: &Self::Core, format: GpuTextureFormat) -> Option<crate::gpu::native::AttachmentLimits> {
         let mut limits = crate::gpu::native::AttachmentLimits::new(format, Self::render_extent(core))?;
-        let native = sampled_format(format)?;
+        let native = attachment_format(format)?;
         let depth = native.is_depth_stencil_format();
-        if depth {
+        if native.has_stencil_aspect() {
+            if !core.depth_copies || !core.device.features().contains(native.required_features()) {
+                return None;
+            }
+        } else if depth {
             Self::sampled_limits(core, format, GpuTextureDimension::D2)?;
         } else if !exact_color_io(core.device.adapter_info().backend, native) {
             return None;
@@ -572,6 +576,9 @@ pub struct PipelineAllocation {
     /// Dynamic constant restored for every use of this executable.
     #[cfg(feature = "extended-rendering")]
     constant: wgpu::Color,
+    /// wgpu sets the shared face reference dynamically at draw time.
+    #[cfg(feature = "extended-rendering")]
+    reference: Option<u32>,
     /// Complete target-compatible native executable.
     raw: wgpu::RenderPipeline,
     /// Stage-separated layouts remain with the matching executable.
@@ -601,6 +608,19 @@ impl Drop for Pipeline {
         }
     }
 }
+/// Fixed-function state for each kind of clipped replacement. The
+/// reference is dynamic, but changing the write mask requires a pipeline.
+#[derive(Clone, Copy, Hash, PartialEq, Eq)]
+enum ClearKind {
+    /// Replace location zero.
+    Color,
+    /// Replace depth without color writes.
+    Depth,
+    /// Replace the selected stencil bits without color or depth writes.
+    #[cfg(feature = "extended-rendering")]
+    Stencil(u8),
+}
+
 /// One existing driver owns completion and retirement. Only tiny host clear variants are cached here;
 /// application realizations live in their returned versions and are never indexed globally.
 pub(in crate::gpu::backends::wgpu) struct Executor {
@@ -611,7 +631,7 @@ pub(in crate::gpu::backends::wgpu) struct Executor {
     /// The existing driver is the sole receiver and drains after safe completion.
     retired_rx: Receiver<Retirement>,
     /// Small host clear variants have no application resource/source keys.
-    clears: HashMap<(Signature, bool), Rc<ClearPipeline>>,
+    clears: HashMap<(Signature, ClearKind), Rc<ClearPipeline>>,
     /// Actual native owners follow their real queue completion signals.
     submitted: Vec<Submitted>,
     /// Unpublished storage is retained before its first queued initialization use.
@@ -664,6 +684,8 @@ enum PreparedCommand {
     Clear {
         /// Host pipeline ignores previous draw depth/blend/write state.
         pipeline: Rc<ClearPipeline>,
+        /// Low byte for masked stencil clears.
+        reference: Option<u8>,
         /// Exact initialized replacement value, retained by this group and native buffer.
         group: wgpu::BindGroup,
         /// Native uniform storage survives submission with the prepared command.
@@ -892,12 +914,26 @@ impl Executor {
         for command in block.commands() {
             commands.push(match command {
                 Command::Draw(draw) => PreparedCommand::Draw(self.draw(draw, signature)?),
-                Command::ClearColor { rgba, clip, .. } => self.clear(signature, false, rgba.to_le_bytes().map(|byte| f32::from(byte) / 255.), 0., *clip)?,
+                Command::ClearColor { rgba, clip, .. } => self.clear(
+                    signature,
+                    ClearKind::Color,
+                    rgba.to_le_bytes().map(|byte| f32::from(byte) / 255.),
+                    0.,
+                    None,
+                    *clip,
+                )?,
                 Command::ClearDepth { depth: value, clip, .. } => {
                     if signature.depth.is_none() {
                         return Err("depth commands require a host depth attachment".into());
                     }
-                    self.clear(signature, true, [0.; 4], *value, *clip)?
+                    self.clear(signature, ClearKind::Depth, [0.; 4], *value, None, *clip)?
+                }
+                #[cfg(feature = "extended-rendering")]
+                Command::ClearStencil { value, mask, clip, .. } => {
+                    if !signature.depth.is_some_and(|f| f.has_stencil_aspect()) {
+                        return Err("missing stencil attachment".into());
+                    }
+                    self.clear(signature, ClearKind::Stencil(*mask), [0.; 4], 0., Some(*value), *clip)?
                 }
             });
         }
@@ -1000,7 +1036,7 @@ impl Executor {
     #[cfg(feature = "extended-rendering")]
     pub(super) fn color_image(&mut self, size: Size, format: GpuTextureFormat) -> Result<Rc<Image>, String> {
         let desc = GpuTextureDesc::sampled_2d(size, format, GpuBufferUpdate::Device);
-        let native = sampled_format(format).ok_or("unsupported wgpu color format")?;
+        let native = attachment_format(format).ok_or("unsupported wgpu attachment format")?;
         self.preflight(Vec::new(), |executor| executor.create_image(desc, 0, native, None, None, true))
     }
 
@@ -1340,7 +1376,11 @@ impl Executor {
                 format,
                 depth_write_enabled: Some(state.depth.write),
                 depth_compare: Some(compare(state.depth.compare)),
-                stencil: Default::default(),
+                stencil: match state.stencil {
+                    #[cfg(feature = "extended-rendering")]
+                    neocogi_com_sdk::ComOption::Some(stencil) => stencil_state(stencil),
+                    _ => Default::default(),
+                },
                 bias: match state.depth.bias {
                     #[cfg(feature = "extended-rendering")]
                     neocogi_com_sdk::ComOption::Some(offset) => wgpu::DepthBiasState {
@@ -1373,6 +1413,11 @@ impl Executor {
                         && crate::gpu::resource::primitive_list(state.primitive.topology) == GpuPrimitiveTopology::Triangles),
                 range: [state.depth.near, state.depth.far],
                 #[cfg(feature = "extended-rendering")]
+                reference: match state.stencil {
+                    neocogi_com_sdk::ComOption::Some(stencil) => Some(stencil.front.reference),
+                    _ => None,
+                },
+                #[cfg(feature = "extended-rendering")]
                 constant: {
                     let [r, g, b, a] = crate::gpu::pipeline::wgpu_constant(state.blend).map(f64::from);
                     wgpu::Color { r, g, b, a }
@@ -1388,8 +1433,16 @@ impl Executor {
     }
 
     /// Creates an initialized host-only regional clear independent of any drawing pipeline state.
-    fn clear(&mut self, signature: Signature, depth_only: bool, color: [f32; 4], value: f32, clip: Rect) -> Result<PreparedCommand, String> {
-        let key = (signature, depth_only);
+    fn clear(
+        &mut self,
+        signature: Signature,
+        kind: ClearKind,
+        color: [f32; 4],
+        value: f32,
+        reference: Option<u8>,
+        clip: Rect,
+    ) -> Result<PreparedCommand, String> {
+        let key = (signature, kind);
         let pipeline = if let Some(pipeline) = self.clears.get(&key) {
             pipeline.clone()
         } else {
@@ -1428,23 +1481,39 @@ impl Executor {
                     primitive: Default::default(),
                     depth_stencil: signature.depth.map(|format| wgpu::DepthStencilState {
                         format,
-                        depth_write_enabled: Some(depth_only),
+                        depth_write_enabled: Some(kind == ClearKind::Depth),
                         depth_compare: Some(wgpu::CompareFunction::Always),
-                        stencil: Default::default(),
+                        stencil: match kind {
+                            #[cfg(feature = "extended-rendering")]
+                            ClearKind::Stencil(mask) => {
+                                let face = GpuStencilFace {
+                                    write_mask: u32::from(mask),
+                                    pass: GpuStencilOp::Replace,
+                                    ..Default::default()
+                                };
+                                stencil_state(GpuStencilState { front: face, back: face })
+                            }
+                            _ => Default::default(),
+                        },
                         bias: Default::default(),
                     }),
                     multisample: Default::default(),
                     fragment: Some(wgpu::FragmentState {
                         module: &module,
-                        entry_point: Some(if depth_only { "fs_depth" } else { "fs" }),
+                        entry_point: Some(if kind == ClearKind::Color { "fs" } else { "fs_depth" }),
                         compilation_options: Default::default(),
-                        targets: &signature.targets(u8::from(!depth_only), wgpu::ColorWrites::ALL, None),
+                        targets: &signature.targets(u8::from(kind == ClearKind::Color), wgpu::ColorWrites::ALL, None),
                     }),
                     multiview_mask: None,
                     cache: None,
                 });
                 Ok(Rc::new(ClearPipeline { raw, layout }))
             })?;
+            // Avoid retaining the product of target formats, sparse locations
+            // and all 255 nonzero masks. Prepared commands pin in-flight entries.
+            if self.clears.len() == 64 {
+                self.clears.clear();
+            }
             self.clears.insert(key, pipeline.clone());
             pipeline
         };
@@ -1462,7 +1531,13 @@ impl Executor {
                 resource: buffer.as_entire_binding(),
             }],
         });
-        Ok(PreparedCommand::Clear { pipeline, group, _buffer: buffer, clip })
+        Ok(PreparedCommand::Clear {
+            pipeline,
+            group,
+            _buffer: buffer,
+            clip,
+            reference,
+        })
     }
 
     /// Records complete native state into a host-owned load/store pass with no foreign callbacks.
@@ -1483,8 +1558,11 @@ impl Executor {
             };
             pass.set_scissor_rect(clip.x, clip.y, clip.width, clip.height);
             match command {
-                PreparedCommand::Clear { pipeline, group, .. } => {
+                PreparedCommand::Clear { pipeline, group, reference, .. } => {
                     pass.set_pipeline(&pipeline.raw);
+                    if let Some(value) = reference {
+                        pass.set_stencil_reference(u32::from(*value));
+                    }
                     pass.set_bind_group(0, group, &[]);
                     pass.set_viewport(0., 0., physical.width as f32, physical.height as f32, 0., 1.);
                     pass.draw(0..3, 0..1);
@@ -1501,6 +1579,10 @@ impl Executor {
                     }
                     #[cfg(feature = "extended-rendering")]
                     pass.set_blend_constant(draw.pipeline.constant);
+                    #[cfg(feature = "extended-rendering")]
+                    if let Some(value) = draw.pipeline.reference {
+                        pass.set_stencil_reference(value);
+                    }
                     pass.set_viewport(
                         view.x as f32,
                         view.y as f32,
@@ -1669,4 +1751,60 @@ fn component(value: GpuBlendEquation) -> wgpu::BlendComponent {
         GpuBlendEquation::Max => (wgpu::BlendFactor::One, wgpu::BlendFactor::One, wgpu::BlendOperation::Max),
     };
     wgpu::BlendComponent { src_factor, dst_factor, operation }
+}
+
+/// Expose only formats the device can represent exactly. For a stencil-only
+/// target the physical depth precision is private and never observed.
+#[cfg(feature = "extended-rendering")]
+fn attachment_format(format: GpuTextureFormat) -> Option<wgpu::TextureFormat> {
+    match format {
+        GpuTextureFormat::Stencil8 => Some(wgpu::TextureFormat::Depth24PlusStencil8),
+        GpuTextureFormat::Depth32FloatStencil8 => Some(wgpu::TextureFormat::Depth32FloatStencil8),
+        _ => sampled_format(format),
+    }
+}
+
+/// Map the validated eight stencil operations without changing saturation or wrap semantics.
+#[cfg(feature = "extended-rendering")]
+fn stencil_op(op: GpuStencilOp) -> wgpu::StencilOperation {
+    use GpuStencilOp as Op;
+    match op {
+        Op::Keep => wgpu::StencilOperation::Keep,
+        Op::Zero => wgpu::StencilOperation::Zero,
+        Op::Replace => wgpu::StencilOperation::Replace,
+        Op::IncrementClamp => wgpu::StencilOperation::IncrementClamp,
+        Op::DecrementClamp => wgpu::StencilOperation::DecrementClamp,
+        Op::Invert => wgpu::StencilOperation::Invert,
+        Op::IncrementWrap => wgpu::StencilOperation::IncrementWrap,
+        Op::DecrementWrap => wgpu::StencilOperation::DecrementWrap,
+        _ => unreachable!("validated stencil operation"),
+    }
+}
+
+/// Only the equivalent effective masks reach wgpu pipeline creation.
+#[cfg(feature = "extended-rendering")]
+fn stencil_state(state: GpuStencilState) -> wgpu::StencilState {
+    // wgpu disables stencil testing when both masks vanish. The
+    // comparison still matters in ES. With both operands masked to zero
+    // it is constant, so use that predicate and keep writes disabled.
+    let masked = state.front.read_mask == 0 && state.front.write_mask == 0;
+    let face = |s: GpuStencilFace| wgpu::StencilFaceState {
+        compare: if masked {
+            match s.compare {
+                GpuCompare::Always | GpuCompare::Equal | GpuCompare::LessEqual | GpuCompare::GreaterEqual => wgpu::CompareFunction::Always,
+                _ => wgpu::CompareFunction::Never,
+            }
+        } else {
+            compare(s.compare)
+        },
+        fail_op: stencil_op(s.fail),
+        depth_fail_op: stencil_op(s.depth_fail),
+        pass_op: stencil_op(s.pass),
+    };
+    wgpu::StencilState {
+        front: face(state.front),
+        back: face(state.back),
+        read_mask: if masked { 255 } else { state.front.read_mask },
+        write_mask: state.front.write_mask,
+    }
 }

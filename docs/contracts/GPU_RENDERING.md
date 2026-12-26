@@ -807,7 +807,7 @@ Check `limits().max_render_width` and `max_render_height` as well as
 the byte limit. The framebuffer and viewport can be smaller than a
 sampled texture. Vulkan also checks the exact format and output usage.
 An attachment with neither `SAMPLED` nor `COPY_SRC` is private to the host.
-Select at least one color or depth attachment. Each color uses a distinct
+Select at least one color, depth or stencil attachment. Each color uses a distinct
 location below `GpuLimits.max_color_targets`. GLES 3 exposes
 four. Vulkan and wgpu limit this count to one without independent write
 masks. Check `format(format, GpuTextureDimension::D2, 1).attachment`
@@ -871,6 +871,72 @@ stored depth with `completed_attachment` and import the immutable
 snapshot into a group with `import_images` and `read_depth`. Sample it
 as `texture_depth` or `texture_shadow`. A subsequent discard prevents
 another load or export and leaves existing snapshots readable.
+
+### Stencil and packed depth
+
+`GpuAttachmentPoint::Stencil` accepts `Stencil8`. This is a render-only
+eight-bit plane with a private packed backing allocation. The device
+reserves space for up to eight bytes per pixel. Use only
+`GpuTextureUsage::RENDER_ATTACHMENT`. The hidden depth component is
+inaccessible to groups, host loads and image exports.
+
+For both aspects, select one `Depth24Stencil8` or `Depth32FloatStencil8`
+attachment at `GpuAttachmentPoint::DepthStencil`. Both entries in
+`target_info` report the same format. Selecting separate depth and
+stencil allocations returns `RENDER_E_UNSUPPORTED`. Use one D2 level,
+one layer and one sample. Check `texture_support` with the exact usage.
+
+| Backend | Stencil storage |
+| --- | --- |
+| GLES and Vulkan | Stencil8 via D24S8, D24S8 and D32FS8 where probed |
+| wgpu | Stencil8 via private Depth24PlusStencil8 and render-only D32FS8 if granted |
+
+Specify both `pass.depth` and `pass.stencil` for packed storage. Each
+aspect has independent load, clear and store operations. `DontCare`
+initializes stencil to zero and depth to one. A stored stencil can be
+loaded after discarding depth, and a stored depth can be loaded after
+discarding stencil. Loading either discarded aspect fails before the
+first stream callback. When `SAMPLED` is supported, a packed export
+requires stored depth. The sampling view exposes depth alone. Raw
+packed copies and pixel reads from rendered storage are unavailable.
+
+```rust
+pass.stencil = ComOption::Some(GpuStencilOps {
+    load: GpuLoad::Clear, store: GpuStore::Store, clear: 0xa0,
+});
+let face = GpuStencilFace {
+    compare: GpuCompare::Equal,
+    reference: 0xa5,
+    read_mask: 0xff,
+    write_mask: 0x0f,
+    pass: GpuStencilOp::IncrementClamp,
+    ..Default::default()
+};
+pipeline.stencil = ComOption::Some(GpuStencilState { front: face, back: face });
+```
+
+Record `encoder.clear_stencil(view.as_com_mut(), 5, 0x0f)` before
+drawing. Only pixels in the current clip change from `0xa0` to `0xa5`.
+The example test accepts those pixels and stores `0xa6` on depth
+success. A regional clear uses its own mask independently of the
+current pipeline. Vulkan and wgpu use a private triangle, with color
+and depth writes disabled. GLES uses its masked clear. All three
+apply the same target clip.
+
+The device clamps each face reference to 255 and keeps the low eight
+bits of masks and clear values. Compare the masked reference against
+the masked stored byte. Choose `fail` on a failed stencil comparison,
+`depth_fail` on a failed depth comparison, or `pass` when both pass.
+The selected operation computes a whole byte before merging the write
+mask. `IncrementClamp` and `DecrementClamp` saturate. `IncrementWrap`
+and `DecrementWrap` wrap modulo 256. Other operations keep the byte,
+zero it, replace it with the reference or invert it.
+
+Check `GpuFeature::SeparateStencil` for separate functions and operations.
+Without `SeparateStencilReferenceAndMasks`, the effective face references
+and masks must match. This restriction applies to wgpu and WebGL 2.
+Stencil defaults to disabled. Rebuild all consumers of `GpuPipelineInfo`
+and implement `IRenderEncoder::clear_stencil` in forwarding encoders.
 
 ### Render into a color mip or layer
 

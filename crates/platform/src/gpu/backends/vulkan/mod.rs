@@ -481,7 +481,9 @@ impl VulkanRenderer {
         }
         let (image, set) = crate::gpu::blit::AttachmentSet::new(init, |format| {
             let storage = generic::sampled_format(format).ok_or("unsupported Vulkan attachment format")?;
-            let (usage, aspect) = if format.info().map_err(|_| "invalid attachment format")?.class == crate::gpu::abi::GpuTextureClass::Depth {
+            let (usage, aspect) = if !format.info().map_err(|_| "invalid attachment format")?.color_renderable {
+                // A depth-only view exposes no stencil to samplers. For render
+                // pass attachments Vulkan uses the aspects of the format.
                 (depth_usage(), vk::ImageAspectFlags::DEPTH)
             } else {
                 (output_usage(), vk::ImageAspectFlags::COLOR)
@@ -496,7 +498,7 @@ impl VulkanRenderer {
             .fold(0u8, |mask, (i, op)| mask | (u8::from(op.as_ref().is_some_and(|c| c.previous.is_some())) << i));
         let device = &self.context.device;
         let depth_final = set.depth.as_ref().map(|_| vk::ImageLayout::SHADER_READ_ONLY_OPTIMAL);
-        let load_depth = set.depth.as_ref().is_some_and(|d| d.init.previous.is_some());
+        let load = set.depth.as_ref().map(|d| d.init.load).unwrap_or_default();
         let pass = ResourceGuard::new(
             pass::with_loads(
                 device,
@@ -504,7 +506,8 @@ impl VulkanRenderer {
                 vk::ImageLayout::SHADER_READ_ONLY_OPTIMAL,
                 depth_final,
                 loads,
-                load_depth,
+                load.depth,
+                load.stencil,
             )?,
             // SAFETY: an unpublished pass is not used by any submitted commands.
             |pass| unsafe { device.destroy_render_pass(pass, None) },

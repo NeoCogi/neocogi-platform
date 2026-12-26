@@ -312,6 +312,7 @@ impl<T: Observe> IRenderEncoder for Observed<T> {
         draw(view: ComMut<'_, IRenderViewAbi>, vertices: u32, instances: u32, first_vertex: u32) -> ();
         clear_color(view: ComMut<'_, IRenderViewAbi>, rgba: u32) -> ();
         clear_depth(view: ComMut<'_, IRenderViewAbi>, depth: f32) -> ();
+        clear_stencil(view: ComMut<'_, IRenderViewAbi>, value: u32, mask: u32) -> ();
         end_view(view: ComMut<'_, IRenderViewAbi>) -> ();
         cancel_view(view: ComMut<'_, IRenderViewAbi>) -> ();
     }

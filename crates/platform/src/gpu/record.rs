@@ -958,6 +958,28 @@ impl<B: crate::gpu::native::NativeResources> Recorder<B> {
         });
         Ok(())
     }
+    /// Clear authority does not confer pipeline test or update permissions.
+    #[cfg(feature = "extended-rendering")]
+    pub(crate) fn clear_stencil(&mut self, work: &mut FrameCounters, value: u32, mask: u32) -> Result<(), NcStatus> {
+        work.charge(&self.domain.account, 3)?;
+        if !self.domain.permissions.clear_stencil {
+            return Err(RENDER_E_PERMISSION);
+        }
+        if mask as u8 == 0 {
+            return Ok(());
+        }
+        let charge = CommandCharge {
+            _charge: self.domain.account.pending(std::mem::size_of::<Command<B>>())?,
+        };
+        self.commands.try_reserve_exact(1).map_err(|_| NC_E_OUT_OF_MEMORY)?;
+        self.commands.push(Command::ClearStencil {
+            value: value as u8,
+            mask: mask as u8,
+            clip: self.stack.target(self.stack.current().clip)?,
+            charge,
+        });
+        Ok(())
+    }
     /// The visible portion is independent of the current projection.
     pub(crate) fn info(&self) -> RenderViewInfo {
         self.stack.info()

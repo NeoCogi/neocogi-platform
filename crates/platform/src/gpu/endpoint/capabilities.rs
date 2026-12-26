@@ -186,8 +186,16 @@ impl SampledFormats {
         let texture = desc.texture;
         crate::gpu::resource::attachment::validate(desc, limits, self.attachment(texture.format))?;
         let layered = texture.dimension != GpuTextureDimension::D2 || texture.mip_count != 1;
-        if texture.format.info()?.class == GpuTextureClass::Depth && (layered || texture.usage.contains(GpuTextureUsage::COPY_SRC) || !self.supports(texture)) {
-            return Err(RENDER_E_UNSUPPORTED);
+        let class = texture.format.info()?.class;
+        if matches!(class, GpuTextureClass::Depth | GpuTextureClass::DepthStencil | GpuTextureClass::Stencil) {
+            if layered || texture.usage.contains(GpuTextureUsage::COPY_SRC) || (texture.usage.contains(GpuTextureUsage::SAMPLED) && !self.supports(texture)) {
+                return Err(RENDER_E_UNSUPPORTED);
+            }
+            return Ok(if class == GpuTextureClass::Stencil {
+                GpuSupport::Emulated
+            } else {
+                GpuSupport::Native
+            });
         }
         if layered
             && (check_texture_extent(limits, texture).is_err()
@@ -293,6 +301,19 @@ impl IGpuCapabilities for Capabilities {
         }
         if cfg!(feature = "extended-rendering") && feature == GpuFeature::RasterizerDiscard {
             return ComResult::Ok(if cfg!(feature = "wgpu") { GpuSupport::Emulated } else { GpuSupport::Native });
+        }
+        #[cfg(feature = "extended-rendering")]
+        if (feature == GpuFeature::SeparateStencil
+            || (crate::gpu::pipeline::SEPARATE_STENCIL_VALUES && feature == GpuFeature::SeparateStencilReferenceAndMasks))
+            && [
+                GpuTextureFormat::Stencil8,
+                GpuTextureFormat::Depth24Stencil8,
+                GpuTextureFormat::Depth32FloatStencil8,
+            ]
+            .into_iter()
+            .any(|format| self.sampled_formats.attachment(format).is_some())
+        {
+            return ComResult::Ok(GpuSupport::Native);
         }
         if cfg!(feature = "extended-rendering") && feature == GpuFeature::MixedAttachmentBlend && self.limits.max_color_targets > 1 {
             return ComResult::Ok(GpuSupport::Native);
@@ -435,8 +456,12 @@ impl IGpuCapabilities for Capabilities {
         #[cfg(feature = "extended-rendering")]
         let attachment =
             if self.limits.max_render_width > 0 && self.limits.max_render_height > 0 && samples == 1 && self.sampled_formats.attachment(format).is_some() {
-                if format.info().is_ok_and(|i| i.class == GpuTextureClass::Depth) {
-                    if dimension == GpuTextureDimension::D2 { sampled } else { no }
+                if !format.info().is_ok_and(|i| i.color_renderable) {
+                    match (dimension, format) {
+                        (GpuTextureDimension::D2, GpuTextureFormat::Stencil8) => GpuSupport::Emulated,
+                        (GpuTextureDimension::D2, _) => GpuSupport::Native,
+                        _ => no,
+                    }
                 } else if dimension == GpuTextureDimension::D2 {
                     GpuSupport::Native
                 } else {

@@ -204,7 +204,9 @@ application role. Disabled operations return `RENDER_E_PERMISSION`.
 | Field | Operation permitted |
 | --- | --- |
 | `color_slots` | Bit mask of accessible attachment indices. Windows and convenience images expose bit zero. Explicit targets expose the selected color locations. |
-| `read_stencil`, `write_stencil`, `clear_stencil` | Independent stencil permissions, invalid without a stencil aspect |
+| `read_stencil` | Stencil comparisons other than `Always` and enabled increment, decrement and invert operations |
+| `write_stencil` | A nonzero effective write mask with any operation other than `Keep` |
+| `clear_stencil` | Masked replacement inside the current clip |
 | `allow_queries`, `allow_feedback`, `allow_transfers` | Independent delegation for optional operations, subject to device support and group quotas |
 | `clear_color` | Explicit regional color clears |
 | `clear_depth` | Explicit regional depth clears |
@@ -214,6 +216,10 @@ application role. Disabled operations return `RENDER_E_PERMISSION`.
 | `write_resources` | Buffer, texture and geometry index updates. Initial creation remains allowed without it. |
 | `import_images` | The trusted host may import an authenticated immutable image into this group |
 | `initialize_depth` | Insert a depth-one clear at the start of each recorded view, within its root rectangle |
+
+Stencil permissions require a selected stencil aspect. Each face is
+checked independently. A clear-only group can initialize a region
+without permission to read or update stencil through draws.
 
 A color clear requires `clear_color` and bit zero of `color_slots`. A pipeline
 with enabled color writes requires `write_color` and every declared color

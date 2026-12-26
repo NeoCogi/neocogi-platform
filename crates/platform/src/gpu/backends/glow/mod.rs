@@ -191,6 +191,16 @@ pub struct Output {
     /// Only native work can clone the attachment owner; callers receive no mutable pixels.
     state: Rc<OutputState>,
 }
+/// Packed depth/stencil storage must bind both aspects at the same time.
+#[cfg(feature = "extended-rendering")]
+fn attachment_point(image: &Image) -> u32 {
+    use crate::gpu::abi::GpuTextureClass;
+    match image.format.info().expect("validated attachment").class {
+        GpuTextureClass::Depth => glow::DEPTH_ATTACHMENT,
+        GpuTextureClass::DepthStencil => glow::DEPTH_STENCIL_ATTACHMENT,
+        _ => glow::COLOR_ATTACHMENT0,
+    }
+}
 #[cfg(feature = "extended-rendering")]
 impl Output {
     /// Return all private candidates to the device without publishing them.
@@ -216,8 +226,8 @@ impl Output {
             };
             let restore = bindings::Framebuffer::Read.save(&core).map_err(FrameError::new)?;
             gl.bind_framebuffer(glow::READ_FRAMEBUFFER, Some(read.raw));
-            let depth = previous.format.info().is_ok_and(|i| i.class == crate::gpu::abi::GpuTextureClass::Depth);
-            let point = if depth { glow::DEPTH_ATTACHMENT } else { glow::COLOR_ATTACHMENT0 };
+            let point = attachment_point(previous);
+            let depth = point != glow::COLOR_ATTACHMENT0;
             gl.framebuffer_texture_2d(glow::READ_FRAMEBUFFER, point, glow::TEXTURE_2D, Some(previous.raw), 0);
             gl.read_buffer(if depth { glow::NONE } else { glow::COLOR_ATTACHMENT0 });
             let status = gl.check_framebuffer_status(glow::READ_FRAMEBUFFER);
@@ -434,8 +444,13 @@ impl GLRenderer {
                 );
             }
             if let Some(depth) = &set.depth {
-                self.gl
-                    .framebuffer_texture_2d(glow::DRAW_FRAMEBUFFER, glow::DEPTH_ATTACHMENT, glow::TEXTURE_2D, Some(depth.image.raw), 0);
+                self.gl.framebuffer_texture_2d(
+                    glow::DRAW_FRAMEBUFFER,
+                    attachment_point(&depth.image),
+                    glow::TEXTURE_2D,
+                    Some(depth.image.raw),
+                    0,
+                );
             }
             self.gl.draw_buffers(&draw_buffers(set.mask()));
             self.gl.check_framebuffer_status(glow::DRAW_FRAMEBUFFER)
@@ -584,23 +599,20 @@ impl GLRenderer {
                 self.gl.draw_buffers(&draw_buffers(colors.set.mask()));
                 if let Some(depth) = &colors.set.depth {
                     self.gl.depth_mask(true);
+                    self.gl.stencil_mask(255);
+                    let packed = attachment_point(&depth.image) == glow::DEPTH_STENCIL_ATTACHMENT;
+                    let all = glow::DEPTH_BUFFER_BIT | if packed { glow::STENCIL_BUFFER_BIT } else { 0 };
+                    let load =
+                        if depth.init.load.depth { glow::DEPTH_BUFFER_BIT } else { 0 } | if depth.init.load.stencil { glow::STENCIL_BUFFER_BIT } else { 0 };
                     if let Some(read) = &colors.depth_read {
                         self.gl.bind_framebuffer(glow::READ_FRAMEBUFFER, Some(read.raw));
-                        self.gl.blit_framebuffer(
-                            0,
-                            0,
-                            size.width,
-                            size.height,
-                            0,
-                            0,
-                            size.width,
-                            size.height,
-                            glow::DEPTH_BUFFER_BIT,
-                            glow::NEAREST,
-                        );
-                    } else {
+                        self.gl
+                            .blit_framebuffer(0, 0, size.width, size.height, 0, 0, size.width, size.height, load, glow::NEAREST);
+                    }
+                    if load != all {
                         self.gl.clear_depth_f32(depth.init.clear);
-                        self.gl.clear(glow::DEPTH_BUFFER_BIT);
+                        self.gl.clear_stencil(i32::from(depth.init.stencil));
+                        self.gl.clear(all & !load);
                     }
                 }
                 restore();

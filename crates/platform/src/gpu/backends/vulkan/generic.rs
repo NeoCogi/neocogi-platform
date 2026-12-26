@@ -4,6 +4,8 @@ use crate::gpu::{command::IndexFormat, resource::LinearRole};
 use ash::{Entry, vk};
 #[cfg(feature = "extended-rendering")]
 pub(super) mod readback;
+#[cfg(feature = "extended-rendering")]
+mod stencil;
 use crate::gpu::{
     abi::*,
     command::{DrawRange, CommandCharge},
@@ -93,7 +95,7 @@ pub(super) fn sampled_format(format: GpuTextureFormat) -> Option<vk::Format> {
         #[cfg(feature = "extended-rendering")]
         GpuTextureFormat::Depth32Float => vk::Format::D32_SFLOAT,
         #[cfg(feature = "extended-rendering")]
-        GpuTextureFormat::Depth24Stencil8 => vk::Format::D24_UNORM_S8_UINT,
+        GpuTextureFormat::Depth24Stencil8 | GpuTextureFormat::Stencil8 => vk::Format::D24_UNORM_S8_UINT,
         #[cfg(feature = "extended-rendering")]
         GpuTextureFormat::Depth32FloatStencil8 => vk::Format::D32_SFLOAT_S8_UINT,
         #[cfg(feature = "extended-rendering")]
@@ -265,7 +267,7 @@ impl NativeResources for Backend {
     fn attachment_limits(core: &Self::Core, format: GpuTextureFormat) -> Option<crate::gpu::native::AttachmentLimits> {
         let mut color = crate::gpu::native::AttachmentLimits::new(format, core.framebuffer_extent())?;
         let native = sampled_format(format)?;
-        let depth = format.info().ok()?.class == GpuTextureClass::Depth;
+        let depth = !format.info().ok()?.color_renderable;
         let mut required = if depth {
             vk::FormatFeatureFlags::DEPTH_STENCIL_ATTACHMENT
         } else {
@@ -1237,6 +1239,9 @@ enum PreparedCommand {
     Color(u32, Rect),
     /// Exact regional normalized depth replacement.
     Depth(f32, Rect),
+    /// Independent write mask, value and clip retained across queue submission.
+    #[cfg(feature = "extended-rendering")]
+    Stencil(Rc<stencil::Pipeline>, u8, u8, Rect),
 }
 /// Native descriptor namespace/slot, exact image/sampler owners and this import's independent charge.
 type SampledBinding = (u32, u32, Rc<Texture>, Rc<Sampler>, BackingCharge);
@@ -1338,6 +1343,9 @@ pub(in crate::gpu::backends::vulkan) struct Executor {
     submitted: Vec<Submitted>,
     /// Descriptor capacity follows the same final-owner and completion boundary as buffers.
     pools: DescriptorPools,
+    /// Bounded compatible passes for partial stencil replacement.
+    #[cfg(feature = "extended-rendering")]
+    stencil: std::collections::HashMap<Signature, Rc<stencil::Pipeline>>,
     /// Usually empty because initialization waits before returning; errors retain uncertain use.
     transfers: Vec<Transfer>,
     /// A native submit/wait failure is not a panel-local recoverable recording error.
@@ -1367,6 +1375,8 @@ impl Executor {
             retired_rx,
             submitted: Vec::new(),
             pools: DescriptorPools::default(),
+            #[cfg(feature = "extended-rendering")]
+            stencil: Default::default(),
             transfers: Vec::new(),
             health: Health::Active,
             #[cfg(test)]
@@ -1423,6 +1433,8 @@ impl Executor {
             commands.push(match command {
                 Command::Draw(draw) => PreparedCommand::Draw(self.draw(draw, pass, signature, pool.as_ref().ok_or("missing graphics descriptor pool")?)?),
                 Command::ClearColor { rgba, clip, .. } => PreparedCommand::Color(*rgba, *clip),
+                #[cfg(feature = "extended-rendering")]
+                Command::ClearStencil { value, mask, clip, .. } => PreparedCommand::Stencil(self.stencil_pipeline(signature, pass)?, *value, *mask, *clip),
                 Command::ClearDepth { depth, clip, .. } => {
                     if signature.depth.is_none() {
                         return Err("depth commands require a host depth attachment".into());
@@ -2129,6 +2141,15 @@ impl Executor {
             .depth_test_enable(signature.depth.is_some())
             .depth_write_enable(state.depth.write)
             .depth_compare_op(compare(state.depth.compare));
+        #[cfg(feature = "extended-rendering")]
+        let depth = if let neocogi_com_sdk::ComOption::Some(stencil) = state.stencil {
+            depth
+                .stencil_test_enable(true)
+                .front(stencil::face(stencil.front))
+                .back(stencil::face(stencil.back))
+        } else {
+            depth
+        };
         let color = vk::PipelineColorBlendAttachmentState::default().color_write_mask(vk::ColorComponentFlags::from_raw(u32::from(state.blend.color_write)));
         let color = [match state.blend.blend {
             neocogi_com_sdk::ComOption::None => color.blend_enable(false),
@@ -2242,6 +2263,8 @@ impl Executor {
             let clip = match operation {
                 PreparedCommand::Draw(draw) => draw.clip,
                 PreparedCommand::Color(_, clip) | PreparedCommand::Depth(_, clip) => *clip,
+                #[cfg(feature = "extended-rendering")]
+                PreparedCommand::Stencil(_, _, _, clip) => *clip,
             };
             let Some(clip) = physical_rect(clip, logical, physical).map_err(|error| error.to_string())? else {
                 continue;
@@ -2272,6 +2295,8 @@ impl Executor {
                             }],
                         );
                     }
+                    #[cfg(feature = "extended-rendering")]
+                    PreparedCommand::Stencil(pipeline, value, mask, _) => pipeline.record(command, region, *value, *mask),
                     PreparedCommand::Depth(value, _) => device.cmd_clear_attachments(
                         command,
                         &[vk::ClearAttachment {

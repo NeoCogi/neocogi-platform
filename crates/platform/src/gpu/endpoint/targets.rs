@@ -1,7 +1,7 @@
 //! Explicit offscreen passes share the device's recording, preparation,
 //! execution and completion queue. A failed pass leaves the old image live.
 use super::*;
-use crate::gpu::resource::attachment;
+use crate::gpu::{blit::Aspects, resource::attachment};
 use neocogi_com_sdk::ComOption;
 mod present;
 mod snapshot;
@@ -101,7 +101,7 @@ fn color_pass<I>(pass: GpuPassInfo, info: GpuTargetInfo, mut previous: Images<I>
         stores[i] = color.store;
     }
     // The ordinary frame also supplies dimensions for depth-only work.
-    if frame.is_none() && matches!(info.depth, ComOption::Some(_)) {
+    if frame.is_none() && (matches!(info.depth, ComOption::Some(_)) || matches!(info.stencil, ComOption::Some(_))) {
         frame = Some(FrameInfo::try_new_float(Dimensioni::new(pass.size.width, pass.size.height), [0.; 4]).map_err(|_| NC_E_INVALID_ARG)?);
     }
     Ok(ColorPass {
@@ -114,31 +114,55 @@ fn color_pass<I>(pass: GpuPassInfo, info: GpuTargetInfo, mut previous: Images<I>
 
 /// Initialization for the driver and the independent decision to retain
 /// the result on the device after the submission succeeds.
-type DepthPass<I> = (Option<DepthInit<I>>, GpuStore);
+type DepthPass<I> = (Option<DepthInit<I>>, Aspects);
 
-/// Resolve the selected depth plane before stream callbacks. The default
-/// depth is far. A load always copies from a previously stored image.
+/// Track the validity of both aspects even though they share one image.
+/// A store of one must never make a discarded sibling readable.
 fn depth_pass<B: NativeResources>(
     resources: &ResourceManager<B>,
     target: &attachment::Target,
     pass: &mut GpuPassInfo,
 ) -> Result<DepthPass<B::Image>, NcStatus> {
-    let ops = std::mem::replace(&mut pass.depth, ComOption::None);
-    let (selected, format, ops) = match (&target.depth, target.info.depth, ops) {
-        (None, ComOption::None, ComOption::None) => return Ok((None, GpuStore::Discard)),
-        (Some(selected), ComOption::Some(GpuTargetFormat::Texture(format)), ComOption::Some(ops)) => (selected, format, ops),
-        _ => return Err(NC_E_INVALID_ARG),
+    let mut load = Aspects::default();
+    let mut store = Aspects::default();
+    let mut clear = 1.;
+    let mut stencil = 0;
+    let flags = |load: GpuLoad, store: GpuStore| match (load, store) {
+        (GpuLoad::Clear | GpuLoad::DontCare | GpuLoad::Load, GpuStore::Store | GpuStore::Discard) => Ok((load == GpuLoad::Load, store == GpuStore::Store)),
+        _ => Err(NC_E_INVALID_ARG),
     };
-    if !matches!(ops.store, GpuStore::Store | GpuStore::Discard) {
-        return Err(NC_E_INVALID_ARG);
+    match (target.info.depth, std::mem::replace(&mut pass.depth, ComOption::None)) {
+        (ComOption::None, ComOption::None) => {}
+        (ComOption::Some(_), ComOption::Some(ops)) => {
+            (load.depth, store.depth) = flags(ops.load, ops.store)?;
+            if ops.load == GpuLoad::Clear {
+                if !(0.0..=1.0).contains(&ops.clear) {
+                    return Err(NC_E_INVALID_ARG);
+                }
+                clear = ops.clear;
+            }
+        }
+        _ => return Err(NC_E_INVALID_ARG),
     }
-    let (clear, previous) = match ops.load {
-        GpuLoad::Clear if (0.0..=1.0).contains(&ops.clear) => (ops.clear, None),
-        GpuLoad::DontCare => (1., None),
-        GpuLoad::Load => (1., Some(resources.images.image(selected)?.ok_or(RENDER_E_STATE)?)),
+    match (target.info.stencil, std::mem::replace(&mut pass.stencil, ComOption::None)) {
+        (ComOption::None, ComOption::None) => {}
+        (ComOption::Some(_), ComOption::Some(ops)) => {
+            (load.stencil, store.stencil) = flags(ops.load, ops.store)?;
+            if ops.load == GpuLoad::Clear {
+                stencil = ops.clear as u8;
+            }
+        }
         _ => return Err(NC_E_INVALID_ARG),
-    };
-    Ok((Some(DepthInit { format, clear, previous }), ops.store))
+    }
+    let Some(selected) = &target.depth else { return Ok((None, store)) };
+    let contents = resources.images.contents(&selected.storage)?;
+    let plane = &contents.planes[selected.plane];
+    if (load.depth && !plane.stored.depth) || (load.stencil && !plane.stored.stencil) {
+        return Err(RENDER_E_STATE);
+    }
+    let previous = if load.any() { Some(plane.image.clone().ok_or(RENDER_E_STATE)?) } else { None };
+    let format = contents.desc.texture.format;
+    Ok((Some(DepthInit { format, clear, stencil, load, previous }), store))
 }
 
 /// The window has no history. Both color and depth must be initialized
@@ -260,6 +284,10 @@ impl<B: NativeResources, D: Driver<B>> IRenderTargets for Device<B, D> {
             }
             let desc = GpuTextureDesc { usage, ..contents.desc.texture };
             let record = if desc.dimension == GpuTextureDimension::D2 && desc.mip_count == 1 {
+                // Packed exports expose only depth, even when stencil alone was stored.
+                if desc.format.info()?.class == GpuTextureClass::DepthStencil && !contents.planes[0].stored.depth {
+                    return Err(NC_E_NOT_FOUND);
+                }
                 let image = contents.planes[0].image.clone().ok_or(NC_E_NOT_FOUND)?;
                 TextureRecord::Native { image, usage }
             } else {
@@ -413,7 +441,7 @@ impl<B: NativeResources, D: Driver<B>> IRenderTargets for Device<B, D> {
                 write.accept(&images.colors, stores);
             }
             if let Some(write) = writes.depth {
-                write.accept(&[images.depth.clone(), None, None, None], [depth_store; 4]);
+                write.accept_depth(images.depth.clone(), depth_store);
             }
             Ok(transfer::SubmissionFence::rendered_pass(fence, images))
         });

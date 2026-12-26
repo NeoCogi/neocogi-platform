@@ -299,6 +299,16 @@ impl Core {
         let mut required = [
             ("glBindFramebuffer", std::ptr::null()),
             ("glDepthRangef", std::ptr::null()),
+            #[cfg(feature = "extended-rendering")]
+            ("glStencilMask", std::ptr::null()),
+            #[cfg(feature = "extended-rendering")]
+            ("glClearStencil", std::ptr::null()),
+            #[cfg(feature = "extended-rendering")]
+            ("glStencilFuncSeparate", std::ptr::null()),
+            #[cfg(feature = "extended-rendering")]
+            ("glStencilOpSeparate", std::ptr::null()),
+            #[cfg(feature = "extended-rendering")]
+            ("glStencilMaskSeparate", std::ptr::null()),
             ("glDepthMask", std::ptr::null()),
             ("glDepthFunc", std::ptr::null()),
             ("glClearDepthf", std::ptr::null()),

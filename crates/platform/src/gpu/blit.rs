@@ -24,12 +24,32 @@ pub(crate) struct ColorInit<I> {
     pub(crate) previous: Option<Rc<I>>,
 }
 
-/// Host depth initialization is independent of the first occupied color.
+/// One physical image can hold two independently initialized aspects.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub(crate) struct Aspects {
+    /// Use the depth component of the image.
+    pub(crate) depth: bool,
+    /// Use the low eight stencil bits.
+    pub(crate) stencil: bool,
+}
+
+impl Aspects {
+    /// Whether the pass must retain an image for either aspect.
+    pub(crate) fn any(self) -> bool {
+        self.depth || self.stencil
+    }
+}
+
+/// Host depth and stencil initialization is independent of the first occupied color.
 pub(crate) struct DepthInit<I> {
     /// Exact logical depth precision used to build the native pass.
     pub(crate) format: GpuTextureFormat,
     /// Safe default for DontCare, ignored by a load.
     pub(crate) clear: f32,
+    /// The default is zero. Only the low eight bits are significant.
+    pub(crate) stencil: u8,
+    /// Copy from previous only for these aspects. Initialize the rest.
+    pub(crate) load: Aspects,
     /// Load pins a different physical image until the copy retires.
     pub(crate) previous: Option<Rc<I>>,
 }

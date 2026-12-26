@@ -362,6 +362,31 @@ impl Default for GpuPrimitiveState {
     }
 }
 
+impl Default for GpuStencilFace {
+    /// Always pass and keep every bit. Both masks select the full byte.
+    fn default() -> Self {
+        Self {
+            compare: GpuCompare::Always,
+            reference: 0,
+            read_mask: 255,
+            write_mask: 255,
+            fail: GpuStencilOp::Keep,
+            depth_fail: GpuStencilOp::Keep,
+            pass: GpuStencilOp::Keep,
+        }
+    }
+}
+
+impl Default for GpuStencilState {
+    /// Use identical inert tests on both sides.
+    fn default() -> Self {
+        Self {
+            front: Default::default(),
+            back: Default::default(),
+        }
+    }
+}
+
 impl Default for GpuDepthState {
     /// Identity viewport mapping with no offset, tests or writes.
     fn default() -> Self {
@@ -395,6 +420,7 @@ impl Default for GpuPipelineInfo {
             primitive: GpuPrimitiveState::default(),
             blend: GpuBlendState::default(),
             depth: GpuDepthState::default(),
+            stencil: neocogi_com_sdk::ComOption::None,
             rasterization: GpuRasterizationState::default(),
             vertex_buffer_count: 0,
             attribute_count: 0,

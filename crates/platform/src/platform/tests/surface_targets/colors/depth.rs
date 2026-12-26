@@ -37,6 +37,8 @@ enum Draw<'a> {
     Prepass,
     Test,
     Sample(&'a ComArc<ITextureAbi>),
+    /// Test, update or inspect the stencil plane at a known depth.
+    Stencil(GpuStencilState, GpuFrontFace, GpuCompare),
 }
 fn block(host: &mut Device, resources: &ComArc<IRenderResourcesAbi>, draw: Draw<'_>) -> ComBox<IRenderViewBlockAbi> {
     let source = Bytes::source(SOURCE.to_vec());
@@ -52,6 +54,12 @@ fn block(host: &mut Device, resources: &ComArc<IRenderResourcesAbi>, draw: Draw<
             // Keep the comparison away from the stored value despite depth quantization.
             desc.state.depth.far = 0.75;
             desc.state.depth.compare = GpuCompare::LessEqual;
+            b"test"
+        }
+        Draw::Stencil(state, winding, compare) => {
+            desc.state.stencil = ComOption::Some(state);
+            desc.state.rasterization.front_face = winding;
+            desc.state.depth.compare = compare;
             b"test"
         }
         Draw::Sample(image) => {
@@ -242,3 +250,5 @@ fn depth_only_load_discard_and_sampling_use_the_selected_storage() {
         assert!(tested > 0);
     }
 }
+
+mod stencil;

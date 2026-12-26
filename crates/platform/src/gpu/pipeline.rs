@@ -22,6 +22,15 @@ pub(crate) fn create<B: crate::gpu::native::NativeResources>(
 ) -> Result<resource::PipelineObject<B>, NcStatus> {
     domain.ensure_open()?;
     validate_state(info, limits)?;
+    if let neocogi_com_sdk::ComOption::Some(stencil) = &mut info.stencil {
+        #[cfg(not(feature = "extended-rendering"))]
+        {
+            let _ = stencil;
+            return Err(RENDER_E_UNSUPPORTED);
+        }
+        #[cfg(feature = "extended-rendering")]
+        checked_stencil(stencil, domain.target.has_stencil(), domain.permissions)?;
+    }
     info.blend = checked_blend(info.blend)?;
     info.depth = checked_depth(info.depth, info.primitive.topology)?;
     if cfg!(feature = "extended-rendering") && matches!(info.depth.bias, neocogi_com_sdk::ComOption::Some(_)) && !domain.target.has_depth() {
@@ -203,6 +212,44 @@ pub(crate) fn create<B: crate::gpu::native::NativeResources>(
         current: Rc::new(version),
         _owner: owner,
     })
+}
+
+/// WebGL and wgpu expose one reference and one pair of masks per draw.
+/// Native Vulkan and ES allow those values to differ between faces.
+#[cfg(any(feature = "extended-rendering", test))]
+pub(crate) const SEPARATE_STENCIL_VALUES: bool = cfg!(all(
+    feature = "extended-rendering",
+    any(feature = "glow", feature = "vulkan"),
+    not(target_arch = "wasm32")
+));
+
+/// Reject invalid tags before lowering. Compare the effective values
+/// after converting to the precision shared by all stencil targets.
+#[cfg(feature = "extended-rendering")]
+fn checked_stencil(state: &mut GpuStencilState, attached: bool, permissions: RenderGroupPermissions) -> Result<(), NcStatus> {
+    use GpuStencilOp as Op;
+    if !attached {
+        return Err(NC_E_INVALID_ARG);
+    }
+    for face in [&mut state.front, &mut state.back] {
+        let ops = [face.fail, face.depth_fail, face.pass];
+        if face.compare.0 > GpuCompare::Always.0 || ops.iter().any(|op| op.0 > Op::DecrementWrap.0) {
+            return Err(NC_E_INVALID_ARG);
+        }
+        face.reference = face.reference.min(255);
+        face.read_mask &= 255;
+        face.write_mask &= 255;
+        let write = face.write_mask != 0 && ops.iter().any(|&op| op != Op::Keep);
+        let read = face.compare != GpuCompare::Always || (write && ops.iter().any(|op| !matches!(*op, Op::Keep | Op::Zero | Op::Replace)));
+        if (read && !permissions.read_stencil) || (write && !permissions.write_stencil) {
+            return Err(RENDER_E_PERMISSION);
+        }
+    }
+    let values = |face: GpuStencilFace| (face.reference, face.read_mask, face.write_mask);
+    if !SEPARATE_STENCIL_VALUES && values(state.front) != values(state.back) {
+        return Err(RENDER_E_UNSUPPORTED);
+    }
+    Ok(())
 }
 
 /// Native GLES and Vulkan accept decreasing viewport depth. WebGL
@@ -508,4 +555,69 @@ fn rasterization_rejects_invalid_widths_and_unsupported_state() {
     ] {
         assert_eq!(check(state).is_ok(), cfg!(feature = "extended-rendering"));
     }
+}
+
+/// Exhaust both face choices, all operations, their positions and both
+/// permission bits. The zero write mask never grants comparison access.
+#[cfg(all(test, feature = "extended-rendering"))]
+#[test]
+fn stencil_admission_checks_permissions_masks_and_precision() {
+    use GpuStencilOp as Op;
+    let none = RenderGroupPermissions::none();
+    let all = RenderGroupPermissions {
+        read_stencil: true,
+        write_stencil: true,
+        ..none
+    };
+    let mut state = GpuStencilState::default();
+    assert_eq!(checked_stencil(&mut state, false, all), Err(NC_E_INVALID_ARG));
+    for read_stencil in [false, true] {
+        for write_stencil in [false, true] {
+            let p = RenderGroupPermissions { read_stencil, write_stencil, ..none };
+            for op in (0..=Op::DecrementWrap.0).map(Op) {
+                for write_mask in [0, 1, 255, 256] {
+                    for idx in 0..6 {
+                        let mut state = GpuStencilState::default();
+                        state.front.write_mask = write_mask;
+                        state.back.write_mask = write_mask;
+                        let face = if idx < 3 { &mut state.front } else { &mut state.back };
+                        match idx % 3 {
+                            0 => face.fail = op,
+                            1 => face.depth_fail = op,
+                            _ => face.pass = op,
+                        }
+                        let allowed = op == Op::Keep || write_mask & 255 == 0 || (write_stencil && (read_stencil || matches!(op, Op::Replace | Op::Zero)));
+                        assert_eq!(checked_stencil(&mut state, true, p), if allowed { Ok(()) } else { Err(RENDER_E_PERMISSION) });
+                    }
+                }
+            }
+            let mut state = GpuStencilState::default();
+            state.back.compare = GpuCompare::Equal;
+            assert_eq!(
+                checked_stencil(&mut state, true, p),
+                if read_stencil { Ok(()) } else { Err(RENDER_E_PERMISSION) }
+            );
+        }
+    }
+    state.front.reference = u32::MAX;
+    state.back.reference = 255;
+    state.back.read_mask = 511;
+    state.front.write_mask = 511;
+    checked_stencil(&mut state, true, all).unwrap();
+    assert_eq!(state.front, state.back);
+    let mut different = state;
+    different.back.reference = 7;
+    let expected = if SEPARATE_STENCIL_VALUES { Ok(()) } else { Err(RENDER_E_UNSUPPORTED) };
+    assert_eq!(checked_stencil(&mut different, true, all), expected);
+    different = state;
+    different.front.write_mask = 7;
+    assert_eq!(checked_stencil(&mut different, true, all), expected);
+    different = state;
+    different.back.read_mask = 7;
+    assert_eq!(checked_stencil(&mut different, true, all), expected);
+    state.front.compare = GpuCompare(255);
+    assert_eq!(checked_stencil(&mut state, true, all), Err(NC_E_INVALID_ARG));
+    state.front.compare = GpuCompare::Always;
+    state.back.depth_fail = Op(255);
+    assert_eq!(checked_stencil(&mut state, true, all), Err(NC_E_INVALID_ARG));
 }

@@ -95,9 +95,19 @@ impl<B: NativeResources> SurfaceTarget<B> {
     pub fn has_depth(&self) -> bool {
         #[cfg(feature = "extended-rendering")]
         if let Some(target) = &self.selection {
-            return target.depth.is_some();
+            return matches!(target.info.depth, neocogi_com_sdk::ComOption::Some(_));
         }
         self.kind == RenderSurfaceKind::Framebuffer
+    }
+
+    /// Only explicit targets can grant access to stencil. Window depth
+    /// formats can contain private stencil storage.
+    pub(crate) fn has_stencil(&self) -> bool {
+        #[cfg(feature = "extended-rendering")]
+        if let Some(selected) = &self.selection {
+            return matches!(selected.info.stencil, neocogi_com_sdk::ComOption::Some(_));
+        }
+        false
     }
 
     /// Return the color encoding used for shader validation and host copies.
@@ -131,7 +141,9 @@ impl<B: NativeResources> SurfaceTarget<B> {
     /// Only imported depth samples may be read without a local depth attachment.
     /// These checks grant no operations: immutable permission fields still gate recording/pipelines.
     pub(crate) fn validate(&self, permissions: RenderGroupPermissions) -> Result<(), NcStatus> {
-        if permissions.color_slots & !self.color_mask() != 0 || permissions.read_stencil || permissions.write_stencil || permissions.clear_stencil {
+        if permissions.color_slots & !self.color_mask() != 0
+            || (!self.has_stencil() && (permissions.read_stencil || permissions.write_stencil || permissions.clear_stencil))
+        {
             return Err(NC_E_INVALID_ARG);
         }
         if permissions.initialize_depth && !permissions.clear_depth {

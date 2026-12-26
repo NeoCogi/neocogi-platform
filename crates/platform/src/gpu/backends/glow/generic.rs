@@ -341,7 +341,9 @@ impl NativeResources for Backend {
         if format == GpuTextureFormat::Rgb10A2Unorm {
             return None;
         }
-        sampled_format(format)?;
+        if format != GpuTextureFormat::Stencil8 {
+            sampled_format(format)?;
+        }
         crate::gpu::native::AttachmentLimits::new(format, Self::render_extent(core))
     }
     fn image_size(image: &Image) -> Size {
@@ -633,6 +635,9 @@ enum PreparedCommand {
     Color(u32, Rect),
     /// Regional normalized depth replacement.
     Depth(f32, Rect),
+    /// Low eight bits of the value and write mask.
+    #[cfg(feature = "extended-rendering")]
+    Stencil(u8, u8, Rect),
 }
 /// Existing driver owns work and retirement endpoints; no global resource realization maps remain.
 pub(in crate::gpu::backends::glow) struct Executor {
@@ -811,6 +816,8 @@ impl Executor {
         for command in block.commands() {
             commands.push(match command {
                 Command::ClearColor { rgba, clip, .. } => PreparedCommand::Color(*rgba, *clip),
+                #[cfg(feature = "extended-rendering")]
+                Command::ClearStencil { value, mask, clip, .. } => PreparedCommand::Stencil(*value, *mask, *clip),
                 Command::ClearDepth { depth, clip, .. } => PreparedCommand::Depth(*depth, *clip),
                 Command::Draw(draw) => PreparedCommand::Draw(self.prepare_draw(draw, offscreen)?),
             });
@@ -980,8 +987,13 @@ impl Executor {
     /// Select immutable storage with no upload or temporary RGBA allocation.
     #[cfg(feature = "extended-rendering")]
     pub(super) fn color_image(&mut self, size: Size, format: GpuTextureFormat) -> Result<Rc<Image>, String> {
-        let desc = GpuTextureDesc::sampled_2d(size, format, GpuBufferUpdate::Device);
-        self.create_texture(desc, sampled_format(format).ok_or("unsupported GL color format")?, None, None, false)
+        let physical = if format == GpuTextureFormat::Stencil8 {
+            GpuTextureFormat::Depth24Stencil8
+        } else {
+            format
+        };
+        let desc = GpuTextureDesc::sampled_2d(size, physical, GpuBufferUpdate::Device);
+        self.create_texture(desc, sampled_format(physical).ok_or("unsupported GL attachment format")?, None, None, false)
     }
 
     /// Unified allocation for sampled images, ordinary images and private unpublished output storage.
@@ -1233,6 +1245,8 @@ impl Executor {
         for command in &block.data.commands {
             let clip = match command {
                 PreparedCommand::Draw(draw) => draw.clip,
+                #[cfg(feature = "extended-rendering")]
+                PreparedCommand::Stencil(_, _, clip) => *clip,
                 PreparedCommand::Color(_, clip) | PreparedCommand::Depth(_, clip) => *clip,
             };
             let Some(clip) = physical_rect(clip, logical, physical).map_err(|error| error.to_string())? else {
@@ -1249,6 +1263,13 @@ impl Executor {
                 gl.disable(glow::PRIMITIVE_RESTART_FIXED_INDEX);
                 gl.disable(glow::RASTERIZER_DISCARD);
                 gl.disable(glow::STENCIL_TEST);
+                // WebGL requires common references and masks. Inactive
+                // states may have been installed by other context users.
+                #[cfg(all(feature = "extended-rendering", target_arch = "wasm32"))]
+                {
+                    gl.stencil_func(glow::ALWAYS, 0, 255);
+                    gl.stencil_mask(255);
+                }
                 gl.disable(glow::DITHER);
                 gl.disable(glow::SAMPLE_COVERAGE);
                 gl.disable(glow::SAMPLE_ALPHA_TO_COVERAGE);
@@ -1264,6 +1285,12 @@ impl Executor {
                         }
                         gl.clear_color(r, g, b, a);
                         gl.clear(glow::COLOR_BUFFER_BIT);
+                    }
+                    #[cfg(feature = "extended-rendering")]
+                    PreparedCommand::Stencil(value, mask, _) => {
+                        gl.stencil_mask(u32::from(*mask));
+                        gl.clear_stencil(i32::from(*value));
+                        gl.clear(glow::STENCIL_BUFFER_BIT);
                     }
                     PreparedCommand::Depth(depth, _) => {
                         gl.depth_mask(true);
@@ -1305,6 +1332,15 @@ impl Executor {
             if let neocogi_com_sdk::ComOption::Some(bias) = info.depth.bias {
                 gl.enable(glow::POLYGON_OFFSET_FILL);
                 gl.polygon_offset(bias.factor, bias.units);
+            }
+            #[cfg(feature = "extended-rendering")]
+            if let neocogi_com_sdk::ComOption::Some(stencil) = info.stencil {
+                gl.enable(glow::STENCIL_TEST);
+                for (side, face) in [(glow::FRONT, stencil.front), (glow::BACK, stencil.back)] {
+                    gl.stencil_func_separate(side, compare(face.compare), face.reference as i32, face.read_mask);
+                    gl.stencil_mask_separate(side, face.write_mask);
+                    gl.stencil_op_separate(side, stencil_op(face.fail), stencil_op(face.depth_fail), stencil_op(face.pass));
+                }
             }
             gl.depth_mask(info.depth.write);
             if info.depth.compare == GpuCompare::Always && !info.depth.write {
@@ -1565,3 +1601,20 @@ fn vertex_format(value: crate::gpu::vertex::Format) -> (i32, u32, bool) {
 #[cfg(all(test, not(target_arch = "wasm32")))]
 #[path = "mapping_tests.rs"]
 mod mapping_tests;
+
+/// Map the validated eight stencil operations without changing saturation or wrap semantics.
+#[cfg(feature = "extended-rendering")]
+fn stencil_op(op: GpuStencilOp) -> u32 {
+    use GpuStencilOp as Op;
+    match op {
+        Op::Keep => glow::KEEP,
+        Op::Zero => glow::ZERO,
+        Op::Replace => glow::REPLACE,
+        Op::IncrementClamp => glow::INCR,
+        Op::DecrementClamp => glow::DECR,
+        Op::Invert => glow::INVERT,
+        Op::IncrementWrap => glow::INCR_WRAP,
+        Op::DecrementWrap => glow::DECR_WRAP,
+        _ => unreachable!("validated stencil operation"),
+    }
+}

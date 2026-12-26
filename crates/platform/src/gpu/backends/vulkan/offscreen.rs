@@ -116,7 +116,10 @@ impl Offscreen {
                 };
             }
             if let Some(depth) = &colors.depth {
-                clears[signature.mask.count_ones() as usize].depth_stencil = vk::ClearDepthStencilValue { depth: depth.init.clear, stencil: 0 };
+                clears[signature.mask.count_ones() as usize].depth_stencil = vk::ClearDepthStencilValue {
+                    depth: depth.init.clear,
+                    stencil: u32::from(depth.init.stencil),
+                };
             }
         }
         for block in blocks {
@@ -157,7 +160,14 @@ impl Offscreen {
                 if let Some(depth) = &colors.depth
                     && let Some(previous) = &depth.init.previous
                 {
-                    initialize(device, self.command_buffer, &depth.image, previous, extent, vk::ImageAspectFlags::DEPTH);
+                    // Vulkan 1.1 keeps both aspects of packed storage in the
+                    // same layout. The render pass overwrites every non-loaded
+                    // aspect before it can be observed.
+                    let mut aspects = vk::ImageAspectFlags::DEPTH;
+                    if depth.init.format.info().is_ok_and(|i| i.class != crate::gpu::abi::GpuTextureClass::Depth) {
+                        aspects |= vk::ImageAspectFlags::STENCIL;
+                    }
+                    initialize(device, self.command_buffer, &depth.image, previous, extent, aspects);
                 }
                 output.color_pass()?
             } else {
@@ -274,7 +284,7 @@ unsafe fn initialize(device: &ash::Device, command: vk::CommandBuffer, image: &I
         height: size.height,
         depth: 1,
     });
-    let (target, tests, writes, reads) = if aspect == vk::ImageAspectFlags::DEPTH {
+    let (target, tests, writes, reads) = if aspect.contains(vk::ImageAspectFlags::DEPTH) {
         (
             Layout::DEPTH_STENCIL_ATTACHMENT_OPTIMAL,
             Stage::EARLY_FRAGMENT_TESTS | Stage::LATE_FRAGMENT_TESTS,

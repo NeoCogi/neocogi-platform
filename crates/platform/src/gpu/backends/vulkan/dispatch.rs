@@ -121,6 +121,8 @@ device_commands! {
     cmd_bind_pipeline: PFN_vkCmdBindPipeline,
     cmd_set_viewport: PFN_vkCmdSetViewport,
     cmd_set_scissor: PFN_vkCmdSetScissor,
+    cmd_set_stencil_write_mask: PFN_vkCmdSetStencilWriteMask,
+    cmd_set_stencil_reference: PFN_vkCmdSetStencilReference,
     cmd_bind_descriptor_sets: PFN_vkCmdBindDescriptorSets,
     cmd_bind_index_buffer: PFN_vkCmdBindIndexBuffer,
     cmd_bind_vertex_buffers: PFN_vkCmdBindVertexBuffers,

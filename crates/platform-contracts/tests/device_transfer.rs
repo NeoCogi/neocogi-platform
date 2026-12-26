@@ -391,6 +391,9 @@ impl IRenderEncoder for Device {
     fn clear_depth(&mut self, _view: ComMut<'_, IRenderViewAbi>, _depth: f32) -> ComResult<(), NcStatus> {
         ComResult::Err(NC_E_INVALID_ARG)
     }
+    fn clear_stencil(&mut self, _view: ComMut<'_, IRenderViewAbi>, _value: u32, _mask: u32) -> ComResult<(), NcStatus> {
+        ComResult::Err(NC_E_INVALID_ARG)
+    }
     fn end_view(&mut self, _view: ComMut<'_, IRenderViewAbi>) -> ComResult<(), NcStatus> {
         ComResult::Err(NC_E_INVALID_ARG)
     }

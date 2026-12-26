@@ -10,7 +10,7 @@ pub(super) fn create(
     color_final: vk::ImageLayout,
     depth_final: Option<vk::ImageLayout>,
 ) -> Result<vk::RenderPass> {
-    with_loads(device, signature, color_final, depth_final, 0, false)
+    with_loads(device, signature, color_final, depth_final, 0, false, false)
 }
 
 /// A preserved color starts in attachment layout after a transfer. Format,
@@ -23,6 +23,7 @@ pub(super) fn with_loads(
     depth_final: Option<vk::ImageLayout>,
     loads: u8,
     load_depth: bool,
+    load_stencil: bool,
 ) -> Result<vk::RenderPass> {
     if signature.depth.is_some() != depth_final.is_some() {
         return Err("depth format/final layout mismatch".into());
@@ -73,9 +74,17 @@ pub(super) fn with_loads(
                 } else {
                     vk::AttachmentStoreOp::STORE
                 })
-                .stencil_load_op(vk::AttachmentLoadOp::DONT_CARE)
-                .stencil_store_op(vk::AttachmentStoreOp::DONT_CARE)
-                .initial_layout(if load_depth {
+                .stencil_load_op(if load_stencil {
+                    vk::AttachmentLoadOp::LOAD
+                } else {
+                    vk::AttachmentLoadOp::CLEAR
+                })
+                .stencil_store_op(if final_layout == vk::ImageLayout::DEPTH_STENCIL_ATTACHMENT_OPTIMAL {
+                    vk::AttachmentStoreOp::DONT_CARE
+                } else {
+                    vk::AttachmentStoreOp::STORE
+                })
+                .initial_layout(if load_depth || load_stencil {
                     vk::ImageLayout::DEPTH_STENCIL_ATTACHMENT_OPTIMAL
                 } else {
                     vk::ImageLayout::UNDEFINED

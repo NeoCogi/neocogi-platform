@@ -651,6 +651,53 @@ struct GpuDepthState {
     bias: ComOption<GpuDepthBias>,
 }
 
+/// Per-sample update before applying the eight-bit stencil write mask.
+enum GpuStencilOp: u8 {
+    /// Preserve the stored byte.
+    Keep,
+    /// Set the selected bits to zero.
+    Zero,
+    /// Use the face reference.
+    Replace,
+    /// Saturate at 255.
+    IncrementClamp,
+    /// Saturate at zero.
+    DecrementClamp,
+    /// Complement the stored byte.
+    Invert,
+    /// Increment modulo 256.
+    IncrementWrap,
+    /// Decrement modulo 256.
+    DecrementWrap,
+}
+
+/// Compare the masked reference against the masked stored byte.
+struct GpuStencilFace {
+    /// Test performed before the depth comparison.
+    compare: GpuCompare,
+    /// Clamped to 255 before comparison and replacement.
+    reference: u32,
+    /// Low eight bits select the comparison inputs.
+    read_mask: u32,
+    /// Low eight bits select which bits of the update reach storage.
+    write_mask: u32,
+    /// Update when the stencil comparison fails.
+    fail: GpuStencilOp,
+    /// Update when stencil passes and depth fails.
+    depth_fail: GpuStencilOp,
+    /// Update when both comparisons pass.
+    pass: GpuStencilOp,
+}
+
+/// Independent face functions. Query SeparateStencilReferenceAndMasks
+/// before supplying distinct effective references or masks.
+struct GpuStencilState {
+    /// Front-facing polygons, lines and points.
+    front: GpuStencilFace,
+    /// Back-facing polygons.
+    back: GpuStencilFace,
+}
+
 /// Primitive assembly and graphics state plus exact source-array counts.
 struct GpuPipelineInfo {
     /// Logical primitive assembly, shared with every geometry on the pipeline.
@@ -659,6 +706,8 @@ struct GpuPipelineInfo {
     blend: GpuBlendState,
     /// Depth effects and post-clip viewport mapping.
     depth: GpuDepthState,
+    /// None disables stencil testing and updates.
+    stencil: ComOption<GpuStencilState>,
     /// Culling, winding, line width, dither and rasterizer discard.
     rasterization: GpuRasterizationState,
     /// At most sixteen distinct stream slots, subject to the device limit.
@@ -1029,6 +1078,8 @@ interface IRenderEncoder: IRenderDriverBound {
     fn clear_color(&mut self, view: &mut IRenderView, rgba: u32) -> ComResult<(), Status>;
     /// Replace finite normalized depth only inside the effective clip.
     fn clear_depth(&mut self, view: &mut IRenderView, depth: f32) -> ComResult<(), Status>;
+    /// Replace only selected stencil bits inside the effective clip.
+    fn clear_stencil(&mut self, view: &mut IRenderView, value: u32, mask: u32) -> ComResult<(), Status>;
     /// Seal balanced commands for take_block. A dropped handle alone never seals work.
     fn end_view(&mut self, view: &mut IRenderView) -> ComResult<(), Status>;
     /// Discard a healthy view. Preserve attempted work and the first error.

@@ -496,7 +496,7 @@ impl WgpuRenderer {
         let (device, queue) = pollster::block_on(adapter.request_device(&wgpu::DeviceDescriptor {
             label: Some("neocogi.wgpu.device"),
             required_features: if cfg!(feature = "extended-rendering") {
-                adapter.features() & wgpu::Features::TEXTURE_COMPRESSION_ETC2
+                adapter.features() & (wgpu::Features::TEXTURE_COMPRESSION_ETC2 | wgpu::Features::DEPTH32FLOAT_STENCIL8)
             } else {
                 wgpu::Features::empty()
             },
@@ -677,14 +677,21 @@ impl WgpuRenderer {
                 depth = set.depth.as_ref().map(|d| {
                     let image = &d.image;
                     attachments.push(image.clone());
-                    let load = if let Some(source) = &d.init.previous {
+                    if let Some(source) = &d.init.previous {
                         encoder.copy_texture_to_texture(source._texture.as_image_copy(), image._texture.as_image_copy(), source._texture.size());
                         attachments.push(source.clone());
+                    }
+                    let stencil = image._texture.format().has_stencil_aspect().then_some(if d.init.load.stencil {
+                        wgpu::LoadOp::Load
+                    } else {
+                        wgpu::LoadOp::Clear(u32::from(d.init.stencil))
+                    });
+                    let load = if d.init.load.depth {
                         wgpu::LoadOp::Load
                     } else {
                         wgpu::LoadOp::Clear(d.init.clear)
                     };
-                    (image.view.clone(), load)
+                    (image.view.clone(), load, stencil)
                 });
                 for (slot, (image, init)) in set.images.iter().zip(&set.init).enumerate() {
                     let (Some(image), Some(init)) = (image, init) else { continue };
@@ -710,7 +717,7 @@ impl WgpuRenderer {
                 colors[0] = Some(color_attachment(&view, self.clear_color.map(f64::from), false));
             }
             FrameTarget::Window(_) => {
-                depth = Some((self.presentation.depth()?.view.clone(), wgpu::LoadOp::Clear(self.clear_depth)));
+                depth = Some((self.presentation.depth()?.view.clone(), wgpu::LoadOp::Clear(self.clear_depth), None));
                 colors[0] = Some(color_attachment(&view, self.clear_color.map(f64::from), false));
             }
         }
@@ -747,7 +754,7 @@ impl WgpuRenderer {
         &mut self,
         encoder: &mut wgpu::CommandEncoder,
         colors: &[Option<wgpu::RenderPassColorAttachment<'_>>],
-        depth: Option<(wgpu::TextureView, wgpu::LoadOp<f32>)>,
+        depth: Option<PassDepth>,
     ) -> Result<(), FrameError> {
         // One pass preserves depth between draws and ordered views. Client regional clears
         // initialize only their own roots; they never become attachment-wide load operations.
@@ -755,7 +762,7 @@ impl WgpuRenderer {
             let mut pass = encoder.begin_render_pass(&wgpu::RenderPassDescriptor {
                 label: Some("neocogi.ui.render_pass"),
                 color_attachments: colors,
-                depth_stencil_attachment: if let Some((ref view, load)) = depth {
+                depth_stencil_attachment: if let Some((ref view, load, stencil)) = depth {
                     Some(wgpu::RenderPassDepthStencilAttachment {
                         view,
                         depth_ops: Some(wgpu::Operations {
@@ -763,7 +770,7 @@ impl WgpuRenderer {
                             // Generic views share depth within the pass; only regional commands reset it.
                             store: wgpu::StoreOp::Store,
                         }),
-                        stencil_ops: None,
+                        stencil_ops: stencil.map(|load| wgpu::Operations { load, store: wgpu::StoreOp::Store }),
                     })
                 } else {
                     None
@@ -942,3 +949,7 @@ impl RendererBackend for WgpuRenderer {
 
 #[cfg(test)]
 mod tests;
+
+/// The packed image is copied as a unit, then each aspect is loaded or
+/// cleared independently. The optional stencil load is absent on windows.
+type PassDepth = (wgpu::TextureView, wgpu::LoadOp<f32>, Option<wgpu::LoadOp<u32>>);

@@ -543,6 +543,8 @@ fn initial_capabilities_distinguish_unsupported_operations_from_invalid_tags() {
                 || (!cfg!(feature = "wgpu") && (i == GpuFeature::IntegerTextureSampling.0 || i == GpuFeature::RasterizerDiscard.0))
                 || i == GpuFeature::BlendConstant.0
                 || i == GpuFeature::MixedAttachmentBlend.0
+                || i == GpuFeature::SeparateStencil.0
+                || (crate::gpu::pipeline::SEPARATE_STENCIL_VALUES && i == GpuFeature::SeparateStencilReferenceAndMasks.0)
                 || i == GpuFeature::Discard.0
                 || i == GpuFeature::FragmentDepth.0
                 || i == GpuFeature::DepthRange.0
@@ -729,8 +731,16 @@ fn resource_capabilities_are_detached_and_bound_to_the_active_profile() {
                         GpuSupport::Emulated
                     }
                 };
-                let depth_target = cfg!(feature = "extended-rendering") && dimension == D::D2 && info.class == GpuTextureClass::Depth && yes;
-                assert_eq!(row.attachment, supported(color || depth_target));
+                let depth_target = cfg!(feature = "extended-rendering") && dimension == D::D2 && depth && yes;
+                let stencil_target = cfg!(feature = "extended-rendering") && dimension == D::D2 && samples == 1 && info.class == GpuTextureClass::Stencil;
+                assert_eq!(
+                    row.attachment,
+                    if stencil_target {
+                        GpuSupport::Emulated
+                    } else {
+                        supported(color || depth_target)
+                    }
+                );
                 let blit = if color { GpuSupport::Emulated } else { supported(color) };
                 assert_eq!([row.blit_src, row.blit_dst], [blit; 2]);
                 assert_eq!(row.blend, supported(color && !integer));

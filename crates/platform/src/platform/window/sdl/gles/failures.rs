@@ -116,6 +116,16 @@ fn import_binds_default_and_failed_swap_is_terminal() {
         }
         for symbol in [
             "glDepthRangef",
+            #[cfg(feature = "extended-rendering")]
+            "glStencilMask",
+            #[cfg(feature = "extended-rendering")]
+            "glClearStencil",
+            #[cfg(feature = "extended-rendering")]
+            "glStencilFuncSeparate",
+            #[cfg(feature = "extended-rendering")]
+            "glStencilOpSeparate",
+            #[cfg(feature = "extended-rendering")]
+            "glStencilMaskSeparate",
             "glDepthMask",
             "glDepthFunc",
             "glClearDepthf",

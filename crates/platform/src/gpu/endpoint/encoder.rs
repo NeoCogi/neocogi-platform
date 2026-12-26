@@ -679,6 +679,15 @@ impl<B: NativeResources, D: Driver<B>> IRenderEncoder for Device<B, D> {
     fn clear_depth(&mut self, view: ComMut<'_, IRenderViewAbi>, depth: f32) -> ComResult<(), NcStatus> {
         self.command(view, |_, work, r| r.clear_depth(work, depth))
     }
+    fn clear_stencil(&mut self, view: ComMut<'_, IRenderViewAbi>, value: u32, mask: u32) -> ComResult<(), NcStatus> {
+        #[cfg(feature = "extended-rendering")]
+        return self.command(view, |_, work, r| r.clear_stencil(work, value, mask));
+        #[cfg(not(feature = "extended-rendering"))]
+        {
+            let _ = (value, mask);
+            self.command(view, |_, _, _| Err(RENDER_E_UNSUPPORTED))
+        }
+    }
     fn end_view(&mut self, view: ComMut<'_, IRenderViewAbi>) -> ComResult<(), NcStatus> {
         ComResult::from_fn(|| {
             self.render.discard_dropped_frame();

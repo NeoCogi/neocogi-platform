@@ -28,10 +28,12 @@ impl AttachmentLimits {
         let info = format.info().ok()?;
         // Canonical multi-byte components require a matching native byte
         // layout. Retain the same restriction as texture authoring.
-        if !crate::gpu::resource::sampled_format(format, crate::gpu::abi::GpuTextureDimension::D2, 1) {
+        if info.class != GpuTextureClass::Stencil && !crate::gpu::resource::sampled_format(format, crate::gpu::abi::GpuTextureDimension::D2, 1) {
             return None;
         }
-        ((info.color_renderable || info.class == GpuTextureClass::Depth) && !extent.contains(&0)).then_some(Self {
+        ((info.color_renderable || matches!(info.class, GpuTextureClass::Depth | GpuTextureClass::DepthStencil | GpuTextureClass::Stencil))
+            && !extent.contains(&0))
+        .then_some(Self {
             extent,
             bytes: 0,
             alignment: 1,
