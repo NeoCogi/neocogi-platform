@@ -122,8 +122,9 @@ pub fn valid_mixed_module() -> String {
 
 /// Fill both stage-local namespaces, including the last original resource
 /// ordinal. The vertex contribution and the fragment contribution reach
-/// separate pixel channels in the shared hardware test.
-pub fn binding_source(textures: u32, uniforms: u32) -> String {
+/// separate pixel channels in the shared hardware test. In the extended
+/// variant the fragment tint enables all implicit samples at draw time.
+pub fn binding_source(textures: u32, uniforms: u32, extended: bool) -> String {
     use std::fmt::Write;
     let mut source = String::from("(module (struct U (value vec4)) (struct V (p vec4 (builtin position)) (c vec4 (location 0)))");
     for stage in ["vertex", "fragment"] {
@@ -144,8 +145,16 @@ pub fn binding_source(textures: u32, uniforms: u32) -> String {
             source.push_str(" (fragment fs ((v V)) (returns vec4 (location 0))");
         }
         source.push_str(" (var colors vec4 (vec4 0.0)) (var tints vec4 (vec4 0.0))");
-        for i in 0..textures {
-            write!(source, " (set colors (+ colors (sample-level {stage}tex{i} (vec2 0.5) 0.0)))").unwrap();
+        if extended && stage == "fragment" {
+            source.push_str(" (if (> (. (. fragmentblock0 value) w) 0.5) (then");
+            for i in 0..textures {
+                write!(source, " (set colors (+ colors (sample fragmenttex{i} (vec2 0.5))))").unwrap();
+            }
+            source.push_str("))");
+        } else {
+            for i in 0..textures {
+                write!(source, " (set colors (+ colors (sample-level {stage}tex{i} (vec2 0.5) 0.0)))").unwrap();
+            }
         }
         for i in 0..uniforms {
             write!(source, " (set tints (+ tints (. {stage}block{i} value)))").unwrap();

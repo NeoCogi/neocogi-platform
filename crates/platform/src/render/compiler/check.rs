@@ -383,16 +383,28 @@ impl Module {
         for i in 0..module.functions.len() {
             module.resolve_calls(i, &mut state, &mut order)?;
         }
+        #[cfg(feature = "extended-rendering")]
+        let mut control = ast::UniformControl::default();
+        #[cfg(not(feature = "extended-rendering"))]
         let mut control = ast::ControlFlow::default();
         for index in order {
             let function = &module.functions[index];
-            let effects = control.function(&rows, index).map_err(|status| {
+            #[cfg(feature = "extended-rendering")]
+            let effects = control.function(&rows, index, function.stage.is_some());
+            #[cfg(not(feature = "extended-rendering"))]
+            let effects = control.function(&rows, index);
+            let effects = effects.map_err(|status| {
                 if status == neocogi_com_sdk::NC_E_OUT_OF_MEMORY {
                     CheckError::Build(CompileError::Allocation)
                 } else {
                     CheckError::Source(Diagnostic {
                         offset: function.offset,
-                        message: "derivatives and implicit samples require unconditional control flow, including after discard".into(),
+                        message: if cfg!(feature = "extended-rendering") {
+                            "derivatives and implicit samples require uniform control flow, including after discard"
+                        } else {
+                            "derivatives and implicit samples require unconditional control flow, including after discard"
+                        }
+                        .into(),
                     })
                 }
             })?;

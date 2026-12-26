@@ -343,15 +343,7 @@ fn indexed_stores_prepare_all_operands_in_source_order() {
             }
             let rejected = compile_fragment(target, &store_source(value, path, true));
             assert_eq!(rejected.status().into_result().unwrap(), NC_E_INVALID_ARG.code());
-            assert!(
-                rejected
-                    .diagnostic()
-                    .into_result()
-                    .unwrap()
-                    .to_string()
-                    .unwrap()
-                    .contains("unconditional control flow")
-            );
+            assert!(rejected.diagnostic().into_result().unwrap().to_string().unwrap().contains("control flow"));
         }
     }
 }

@@ -106,6 +106,9 @@ struct Rewrite<'a> {
     depth: usize,
     /// Absolute base of the outer function, used to derive local ordinals.
     base: u32,
+    /// Optional expansion is disabled on a retry after loss of uniformity.
+    #[cfg(feature = "extended-rendering")]
+    inline_aggregates: bool,
     /// Concrete texture arguments of active expansions, in formal order.
     #[cfg(feature = "extended-rendering")]
     bindings: Vec<ResourceId>,
@@ -130,6 +133,13 @@ fn declarations<T: Copy>(src: &[T]) -> Result<Vec<T>> {
 /// Charge the original helper exactly once per expansion. Never use
 /// allocation sizes, argument slot counts or rewritten costs for admission.
 pub(super) fn run(src: &ProgramTables) -> Result<ProgramTables> {
+    rewrite(src, true)
+}
+
+/// The retry still specializes opaque arguments under the original limits.
+pub(super) fn rewrite(src: &ProgramTables, inline_aggregates: bool) -> Result<ProgramTables> {
+    #[cfg(not(feature = "extended-rendering"))]
+    let _ = inline_aggregates;
     let mut dst = ProgramTables {
         types: declarations(&src.types)?,
         fields: declarations(&src.fields)?,
@@ -167,6 +177,8 @@ pub(super) fn run(src: &ProgramTables) -> Result<ProgramTables> {
         remaining: EXPANSION_BUDGET,
         depth: 0,
         base: 0,
+        #[cfg(feature = "extended-rendering")]
+        inline_aggregates,
         #[cfg(feature = "extended-rendering")]
         bindings: Vec::new(),
         #[cfg(feature = "extended-rendering")]
@@ -410,7 +422,7 @@ impl Rewrite<'_> {
                         .iter()
                         .any(|p| self.aggregate[p.type_id.index as usize]);
                 #[cfg(feature = "extended-rendering")]
-                let expand = expand && self.optional_expansion_fits(f);
+                let expand = expand && self.inline_aggregates && self.optional_expansion_fits(f);
                 if expand {
                     self.remaining -= charge;
                     let result = self.expand(f, values, &mut out)?.expect("checked aggregate call");

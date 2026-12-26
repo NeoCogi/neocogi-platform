@@ -742,7 +742,7 @@ fn lexical_visibility_is_independent_of_storage_order() {
     });
     rejects(&rows, |t| t.functions[0].body = first(0, 3));
     rejects(&rows, |t| t.locals[1].symbol_ordinal = 3);
-    // The conditional branch permits ordinary expressions but no derivatives.
+    // A literal branch is uniform. Only the extended checker proves this.
     rows.operands.push(ExprId { index: 7 });
     rows.expressions.push(ProgramExpression {
         kind: ProgramExprKind::Builtin {
@@ -757,7 +757,8 @@ fn lexical_visibility_is_independent_of_storage_order() {
         local,
         initializer: Some(ExprId { index: 8 }).into(),
     };
-    assert_eq!(view(&rows).err(), Some(NC_E_INVALID_ARG));
+    let header = view(&rows).unwrap().header();
+    assert_eq!(ProgramView::for_writer(header, &rows, false).err(), Some(NC_E_INVALID_ARG));
     rows.statements.remove(1);
     rows.functions[0].body = first(0, 2);
     rows.functions[0].statements.count = 2;

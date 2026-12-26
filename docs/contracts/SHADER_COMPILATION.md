@@ -235,11 +235,10 @@ below 0.5.
 `ShaderHeader.uses_discard` and `Shader.uses_discard` describe reachable
 code in the selected entry. Compact artifacts and vertex shaders reject
 the flag. The compiler and V2 reader compute effects independently with
-`shader::ast::ControlFlow`. Callee summaries precede callers. One byte per
-expression and statement in the current body records whether execution
-uses derivatives, exits the function or discards the fragment. Ordered
-composition distinguishes a derivative evaluated before a possible
-discard from one that may execute after it.
+`shader::ast::UniformControl` in extended builds. Callee summaries precede
+callers. An ordinary return rejoins the caller, while discard also removes
+the invocation from the caller's subsequent operations. Ordered evaluation
+distinguishes a derivative before a possible discard from one after it.
 
 The text writers materialize calls and derivative expressions at their
 evaluation sites in shaders with discard. GLSL ES needs a syntactic return
@@ -271,10 +270,38 @@ before a writer runs. The source checker separately evaluates constant
 arithmetic for diagnostics. The receiving writer independently validates
 the table structure, scopes, effects and declared result of each operation.
 Selection is eager in every writer. Derivatives and implicit `sample` operations
-are restricted to unconditional fragment control flow, including transitive
-helpers and paths following a possibly divergent return or discard. Use explicit mip-zero
-sampling in conditional helpers. This conservative rule is deliberate, not a claim
-of a general uniformity analysis.
+require uniform fragment control. The compact `ControlFlow` checker requires
+unconditional execution, including through calls. The extended checker also
+accepts conditions it can prove uniform, for example the following branch.
+
+```lisp
+(struct Flags (data vec4))
+(uniform flags Flags fragment 0)
+(fragment fs ((uv vec2 (location 0))) (returns vec4 (location 0))
+  (let enabled (> (. (. flags data) x) 0.0))
+  (if enabled (then (return (vec4 (dpdx uv) 0.0 1.0))))
+  (return (vec4 0.0)))
+```
+
+Replacing `enabled` with `(> (. uv x) 0.0)` fails the proof. Arguments to
+a derivative may vary. Conditions on the way to that operation must agree.
+Both passes check the right side of `&&` and `||` under the left operand,
+rejoin sibling branches, and propagate predicates on early exits to the
+remaining statements. Loop conditions, breaks, continues and function exits
+can affect the next iteration. Break and continue stop affecting control at
+the end of their own loop. Helpers carry separate dependencies for their
+result, required uniform arguments and discard. A caller substitutes the
+actual arguments after evaluating each once, including unused arguments.
+
+The proof uses a 32-bit set per dependency. Sixteen bits identify formal
+arguments, fifteen track writes to mutable locals and one means unknown
+or varying. Loop-carried updates include data, destination indices and
+controlling conditions. All writes to a local contribute, including writes
+to other members or later in the same function. Remaining mutable locals,
+a reference preceding its initializer in V2 expression table order, entry
+inputs, texture reads and derivative results are conservatively varying.
+Literal values and uniform bindings start uniform. Unproven control produces
+a diagnostic. Explicit `sample-level` remains usable under varying control.
 
 Both frontends check numeric operations in every function before optimization,
 including inactive entries and untaken branches. Facts propagate lane by lane
@@ -630,6 +657,15 @@ checks this bound before entering a suffix and allocates its rows as needed.
 Straight-line statements consume no guards. The optimizer keeps an
 ordinary aggregate call when the callee has more return sites than
 available guards or directly calls a texture helper.
+
+Introducing mutable temporaries during expansion can make a previously
+proven predicate unknown. For extended entries using derivatives or implicit
+sampling the compiler checks the selected generation while the checked
+source rows are still available. If proof fails, it drops that generation
+and retries once with optional aggregate expansion disabled. Required
+texture specialization, store captures and control rewrites still run
+with the same limits. A second failure identifies fragment uniformity at
+the source entry. A writer independently checks the received generation.
 
 The checker computes the expected active
 bindings from the original call graph in callee-first order. Admission

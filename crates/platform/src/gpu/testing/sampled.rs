@@ -881,7 +881,7 @@ fn all_bindings(gpu: &mut IRenderDeviceWrapper, resources: &ComArc<IRenderResour
     assert!((11..=12).contains(&uniforms));
     assert_eq!(limits.total_bindings, 2 * (textures + uniforms));
     eprintln!("granted bindings per stage: {textures} textures and {uniforms} public blocks");
-    let code = Bytes::source(crate::render::shader::testing::binding_source(textures, uniforms).into_bytes());
+    let code = Bytes::source(crate::render::shader::testing::binding_source(textures, uniforms, true).into_bytes());
     let vs = gpu
         .create_shader(
             resources.as_com_ref(),

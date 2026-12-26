@@ -3,6 +3,17 @@
 //! and sub-blocks have earlier rows, so neither walk needs recursion.
 use super::*;
 
+mod uniform;
+pub use uniform::UniformControl;
+
+/// Operations requiring uniform execution among surviving fragment invocations.
+pub fn requires_uniform_control(op: ProgramBuiltin) -> bool {
+    matches!(
+        op,
+        ProgramBuiltin::Sample | ProgramBuiltin::Dpdx | ProgramBuiltin::Dpdy | ProgramBuiltin::Fwidth
+    )
+}
+
 /// One byte per structural occurrence. A discard also exits the current
 /// function, whereas a return has no termination effect on its caller.
 #[derive(Default, Clone, Copy)]
@@ -13,6 +24,8 @@ impl Flow {
     const DERIVATIVE: Self = Self(1);
     /// At least one path leaves the current function.
     const EXIT: Self = Self(2);
+    /// Break or continue inside the nearest loop.
+    const JUMP: Self = Self(8);
     /// Termination persists across calls.
     const DISCARD: Self = Self(Self::EXIT.0 | 4);
 
@@ -27,8 +40,7 @@ impl Flow {
         Ok(Self(self.0 | next.0))
     }
 
-    /// Conservatively check branches and loop bodies until the condition
-    /// and all control edges are known to be uniform.
+    /// Compact artifacts admit unconditional derivatives only.
     fn conditional(self) -> Result<Self> {
         require(!self.contains(Self::DERIVATIVE))?;
         Ok(self)
@@ -44,7 +56,7 @@ pub struct FunctionEffects {
     pub uses_discard: bool,
 }
 
-/// Per-generation call summaries and scratch rows reused for each body.
+/// Compact profile per-generation call summaries and scratch rows reused for each body.
 /// Checked source may have forward calls. Validated V2 rows are callee first.
 #[derive(Default)]
 pub struct ControlFlow {
@@ -98,10 +110,7 @@ impl ControlFlow {
                 E::Call { function, args: span } => args(span)?.then(self.call(function)?)?,
                 E::Builtin { op, args: span } => {
                     let values = args(span)?;
-                    if matches!(
-                        op,
-                        ProgramBuiltin::Sample | ProgramBuiltin::Dpdx | ProgramBuiltin::Dpdy | ProgramBuiltin::Fwidth
-                    ) {
+                    if requires_uniform_control(op) {
                         values.then(Flow::DERIVATIVE)?
                     } else {
                         values

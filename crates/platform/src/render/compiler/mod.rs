@@ -167,11 +167,36 @@ fn prepare(stage: GpuShaderStage, source: &str, entry: &str, budget: usize) -> R
     let resources = checked.module.functions[index].resources;
     #[cfg(feature = "extended-rendering")]
     let resources = select::active_resources(&checked.rows, index)?;
+    #[cfg(feature = "extended-rendering")]
+    let offset = checked.module.functions[index].offset;
     drop(checked.module);
     let rewritten = optimize::run(&checked.rows)?;
+    #[cfg(not(feature = "extended-rendering"))]
     drop(checked.rows);
     let program = select::freeze(&rewritten, index, stage, entry)?;
     drop(rewritten);
+    #[cfg(feature = "extended-rendering")]
+    let program = if program.uniform_control()? {
+        program
+    } else {
+        // Retry at most once. Release the rejected generation before
+        // rebuilding with mandatory transformations only.
+        drop(program);
+        let required = optimize::rewrite(&checked.rows, false)?;
+        drop(checked.rows);
+        let program = select::freeze(&required, index, stage, entry)?;
+        drop(required);
+        if !program.uniform_control()? {
+            return Err(CompileError::Invalid(
+                Diagnostic {
+                    offset,
+                    message: "cannot prove uniform control flow after required fragment shader lowering".into(),
+                }
+                .render(source),
+            ));
+        }
+        program
+    };
     Ok(Prepared { program, available, index, resources })
 }
 

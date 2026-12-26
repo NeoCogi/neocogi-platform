@@ -33,6 +33,31 @@ impl Program {
         Ok(Self { header, rows })
     }
 
+    /// Check the compiler's own selected rows before giving up the source
+    /// generation. An optional expansion can introduce additional mutable
+    /// dependencies. Writer admission still checks all incoming rows afresh.
+    #[cfg(feature = "extended-rendering")]
+    pub(super) fn uniform_control(&self) -> Result<bool, CompileError> {
+        use neocogi_platform_contracts::render::shader::ast::{UniformControl, requires_uniform_control};
+        if !self
+            .rows
+            .expressions
+            .iter()
+            .any(|e| matches!(e.kind, ProgramExprKind::Builtin { op, .. } if requires_uniform_control(op)))
+        {
+            return Ok(true);
+        }
+        let mut proof = UniformControl::default();
+        for i in 0..self.rows.functions.len() {
+            match proof.function(&self.rows, i, i == self.header.entry.index as usize) {
+                Ok(_) => {}
+                Err(NC_E_INVALID_ARG) => return Ok(false),
+                Err(status) => return Err(error(status)),
+            }
+        }
+        Ok(true)
+    }
+
     /// A structurally valid generation can still name the wrong source
     /// function or omit a previously used binding. Compare identity with
     /// facts retained across optimization, before either kind of dispatch.

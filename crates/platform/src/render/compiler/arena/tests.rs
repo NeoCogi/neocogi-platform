@@ -469,3 +469,26 @@ fn imported_discard_changes_control_after_the_call() {
         }
     }
 }
+
+/// A forged argument preserves the expression types, row counts and
+/// declared resources but changes the predicate inside a void helper.
+#[cfg(feature = "extended-rendering")]
+#[test]
+fn imported_uniform_control_depends_on_actual_arguments() {
+    let source = "(module
+        (fn use_derivative ((p f32) (y f32)) (returns void)
+            (if (> p 0.0) (then (let slope (dpdy y)))))
+        (fragment fs ((x f32 (location 0))) (returns void)
+            (call use_derivative 1.0 x)))";
+    let checked = Module::validate(&syntax::parse(source).unwrap()).unwrap();
+    let program: ComArc<IShaderProgramV2Abi> = ComArc::new(select::freeze(&optimize::run(&checked.rows).unwrap(), 1, GpuShaderStage::Fragment, "fs").unwrap());
+    let (header, mut rows) = ProgramTables::read(&program).unwrap();
+    ProgramView::new(header, &rows).unwrap();
+    let f = rows.functions[header.entry.index as usize];
+    let ProgramStatement::Call { args, .. } = rows.block(f.body)[0] else {
+        panic!("missing void call")
+    };
+    let first = args.first as usize;
+    rows.operands.swap(first, first + 1);
+    assert_eq!(ProgramView::new(header, &rows).err(), Some(NC_E_INVALID_ARG));
+}

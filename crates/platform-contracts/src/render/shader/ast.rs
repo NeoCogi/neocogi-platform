@@ -184,7 +184,7 @@ fn filled<T: Copy>(len: usize, value: T) -> Result<Vec<T>> {
 }
 
 mod control;
-pub use control::{ControlFlow, FunctionEffects};
+pub use control::{ControlFlow, FunctionEffects, UniformControl, requires_uniform_control};
 mod expression;
 mod scope;
 mod shape;
@@ -235,10 +235,15 @@ impl<'a> ProgramView<'a> {
             expression::validate(tables, expression)?;
         }
         let images = scope::validate(tables)?;
-        let mut flow = ControlFlow::default();
+        let mut compact = ControlFlow::default();
+        let mut uniform = UniformControl::default();
         let mut discard = false;
         for i in 0..tables.functions.len() {
-            let effects = flow.function(tables, i)?;
+            let effects = if extended {
+                uniform.function(tables, i, i == header.entry.index as usize)?
+            } else {
+                compact.function(tables, i)?
+            };
             require(header.stage == GpuShaderStage::Fragment || !(effects.derivatives || effects.uses_discard))?;
             discard |= effects.uses_discard;
         }

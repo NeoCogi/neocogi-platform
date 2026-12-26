@@ -717,7 +717,7 @@ fn generated_wgsl_passes_native_module_validation() {
         programs.push((PACKED_IO.into(), stage, entry));
         programs.push((MATRIX_IO.into(), stage, entry));
         programs.push((neocogi_platform_contracts::render::shader::testing::array_source(13), stage, entry));
-        programs.push((neocogi_platform_contracts::render::shader::testing::binding_source(16, 12), stage, entry));
+        programs.push((neocogi_platform_contracts::render::shader::testing::binding_source(16, 12, true), stage, entry));
         if stage == GpuShaderStage::Fragment {
             programs.push((VOID_CALL.into(), stage, entry));
             programs.push((DISCARD.into(), stage, entry));
@@ -768,7 +768,8 @@ fn bounded_reader_rejects_adversarial_forms() {
     }
 }
 
-/// Conservative control-flow admission catches invalid derivatives before native shader creation.
+/// Compact builds deliberately omit the extended uniformity analysis.
+#[cfg(not(feature = "extended-rendering"))]
 #[test]
 fn conditional_derivatives_and_transitive_implicit_samples_reject() {
     for body in [
@@ -993,7 +994,7 @@ fn selected_fragment_builtins_survive_report_import() {
 fn binding_namespaces_admit_exactly_the_profile() {
     use neocogi_platform_contracts::render::shader::{BindingLimits, testing::binding_source};
     let limits = BindingLimits::profile(cfg!(feature = "extended-rendering"));
-    let source = binding_source(limits.textures, limits.uniforms);
+    let source = binding_source(limits.textures, limits.uniforms, cfg!(feature = "extended-rendering"));
     for target in targets() {
         for (stage, entry) in [(GpuShaderStage::Vertex, "vs"), (GpuShaderStage::Fragment, "fs")] {
             let shader = compile_report(target, stage, entry, &source);
@@ -1016,8 +1017,8 @@ fn binding_namespaces_admit_exactly_the_profile() {
         }
         let compiler = Compiler::new(target).unwrap();
         for bad in [
-            binding_source(limits.textures + 1, limits.uniforms),
-            binding_source(limits.textures, limits.uniforms + 1),
+            binding_source(limits.textures + 1, limits.uniforms, cfg!(feature = "extended-rendering")),
+            binding_source(limits.textures, limits.uniforms + 1, cfg!(feature = "extended-rendering")),
             source.replace("vertextex1 vertex 1)", "vertextex1 vertex 0)"),
             source.replace("fragmentblock1 U fragment 1)", "fragmentblock1 U fragment 0)"),
         ] {
@@ -1220,7 +1221,17 @@ fn void_fragments_call_helpers_and_keep_live_bindings() {
         reject(&source.replace("(texture image fragment", "(texture image vertex"));
         let derivative = call.replace("(returns void) (return)", "(returns void) (let d (dpdx a))");
         validate(&compile_report(target, stage, "fs", &derivative));
-        reject(&derivative.replace("(call helper 0.5)", "(if true (then (call helper 0.5)))"));
+        validate(&compile_report(
+            target,
+            stage,
+            "fs",
+            &derivative.replace("(call helper 0.5)", "(if true (then (call helper 0.5)))"),
+        ));
+        reject(
+            &derivative
+                .replace("fs ()", "fs ((x f32 (location 0)))")
+                .replace("(call helper 0.5)", "(if (> x 0.0) (then (call helper 0.5)))"),
+        );
         let vertex = derivative.replace(
             "fragment fs () (returns void) (call helper 0.5)",
             "vertex fs () (returns vec4 (builtin position)) (call helper 0.5) (return (vec4 1.0))",
@@ -1316,5 +1327,123 @@ fn discard_only_helpers_survive_wgsl_to_glsl_translation() {
         assert!(text.contains("discard"), "{text}");
         shader.code = ShaderCode::GlslEs300(text);
         validate(&shader);
+    }
+}
+
+/// Apply identical controls to all three native writers. The fragment
+/// input can vary, while the uniform block selects one path for the draw.
+#[cfg(feature = "extended-rendering")]
+#[test]
+fn uniform_control_tracks_arguments_loops_and_survivors() {
+    let module = |body: &str| {
+        format!(
+            "(module
+        (struct Flags (data vec4)) (uniform flags Flags fragment 0)
+        (texture img fragment 0)
+        (fn slope ((pred bool) (a f32)) (returns f32)
+            (if pred (then (return (dpdx a)))) (return 0.0))
+        (fn forward ((v f32) (p bool)) (returns f32) (return (slope p v)))
+        (fn shade ((p bool)) (returns vec4)
+            (if p (then (return (sample img (vec2 0.5))))) (return (vec4 0.0)))
+        (fn cut ((p bool)) (returns void) (if p (then (discard))))
+        (fn guard ((p bool)) (returns bool) (if p (then (return true))) (return false))
+        (fn rejoin ((p bool)) (returns void) (if p (then (return))))
+        (fn skip ((p bool)) (returns void) (if p (then (return))) (discard))
+        (fragment fs ((x f32 (location 0))) (returns vec4 (location 0))
+            (let same (> (. (. flags data) x) 0.0)) (let varying (> x 0.0))
+            {body}))"
+        )
+    };
+    let stage = GpuShaderStage::Fragment;
+    for target in targets() {
+        let compiler = Compiler::new(target).unwrap();
+        let check = |body: &str, valid: bool| {
+            let source = module(body);
+            if valid {
+                let shader = compile_report(target, stage, "fs", &source);
+                validate(&shader);
+                #[cfg(feature = "wgpu")]
+                if let Some(code) = shader.code.wgsl() {
+                    use wgpu::naga::{front::wgsl, valid};
+                    let module = wgsl::parse_str(code).unwrap_or_else(|e| panic!("{e:?}\n{code}"));
+                    valid::Validator::new(valid::ValidationFlags::all(), valid::Capabilities::empty())
+                        .validate(&module)
+                        .unwrap_or_else(|e| panic!("{e:?}\n{code}"));
+                }
+            } else {
+                let failure = compiler.compile(stage, &source, "fs", MAX_SHADER_ARTIFACT_BYTES).unwrap_err();
+                assert!(failure.to_string().contains("uniform control flow"), "{failure}\n{body}");
+            }
+        };
+        for body in [
+            "(return (vec4 (forward x same)))",
+            "(return (shade same))",
+            "(if same (then (return (vec4 0.0)))) (return (vec4 (dpdy x)))",
+            "(call cut same) (return (vec4 (fwidth x)))",
+            "(call skip same) (return (vec4 (dpdy x)))",
+            "(if (guard same) (then (return (vec4 (dpdx x))))) (return (vec4 0.0))",
+            "(let test (&& same (> (dpdx x) 0.0))) (return (vec4 0.0))",
+            "(var acc vec4) (while same (set acc (vec4 (dpdx x))) (break)) (return acc)",
+            "(var i i32 0) (var acc vec4) (while (< i 4) (set i (+ i 1))
+                 (if same (then (continue))) (set acc (vec4 (dpdx x)))) (return acc)",
+            "(var i i32 0) (var acc vec4) (while (< i 4) (set i (+ i 1))
+                 (set acc (vec4 (dpdx x))) (if same (then (break)))) (return acc)",
+            "(var test bool false) (if same (then (set test true))) (return (shade test))",
+            "(var test bool same) (var copy bool test) (set test copy) (return (shade test))",
+        ] {
+            check(body, true);
+            check(&body.replace("same", "varying"), false);
+        }
+        for body in [
+            "(call rejoin varying) (return (vec4 (dpdx x)))",
+            "(var v f32 0.0) (if varying (then (set v x))) (return (vec4 (dpdx v)))",
+            "(while true (if varying (then (break))) (break)) (return (vec4 (dpdy x)))",
+            "(if varying (then (return (sample-level img (vec2 x) 0.0)))) (return (vec4 0.0))",
+        ] {
+            check(body, true);
+        }
+        for body in [
+            "(var i i32 0) (while (< i 4) (let d (dpdx x)) (set i (i32 x))) (return (vec4 x))",
+            "(var test bool false) (var copy bool test) (set test varying) (set copy test) (return (shade copy))",
+            "(let test (|| varying (> (dpdy x) 0.0))) (return (vec4 0.0))",
+            "(if varying (then (call cut true))) (return (shade true))",
+            "(if (> (. (load img (ivec2 0)) x) 0.0) (then (return (shade true)))) (return (vec4 0.0))",
+        ] {
+            check(body, false);
+        }
+    }
+}
+
+/// The checked helper is uniform. The result slot introduced by expansion
+/// no longer fits in the proof, so only mandatory expansion may fail.
+#[cfg(feature = "extended-rendering")]
+#[test]
+fn uniform_control_keeps_calls_when_optional_expansion_loses_proof() {
+    let source = |count: usize, texture: bool| {
+        let locals = (0..count).map(|i| format!("(var n{i} f32 x)")).collect::<String>();
+        let (image, param, arg) = if texture {
+            ("(texture img fragment 0)", "(t texture)", "img")
+        } else {
+            ("", "", "")
+        };
+        format!(
+            "(module {image}
+                (fn ok ({param} (m mat2)) (returns bool)
+                    (if (> (. (index m 0) x) 0.0) (then (return true))) (return false))
+                (fragment fs ((x f32 (location 0))) (returns vec4 (location 0)) {locals}
+                    (if (ok {arg} (mat2 (vec2 1.0) (vec2 0.0))) (then (return (vec4 (dpdx x)))))
+                    (return (vec4 0.0))))"
+        )
+    };
+    for target in targets() {
+        let stage = GpuShaderStage::Fragment;
+        for (count, texture) in [(13, true), (14, false), (15, false)] {
+            validate(&compile_report(target, stage, "fs", &source(count, texture)));
+        }
+        let err = Compiler::new(target)
+            .unwrap()
+            .compile(stage, &source(14, true), "fs", MAX_SHADER_ARTIFACT_BYTES)
+            .unwrap_err();
+        assert!(err.to_string().contains("uniform control flow after"), "{err}");
     }
 }
