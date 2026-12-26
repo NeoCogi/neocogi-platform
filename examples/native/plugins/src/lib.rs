@@ -89,6 +89,18 @@ impl Deployment {
     /// The caller must trust the native library in the preflight directory and
     /// ensure it remains trusted until the host has pinned the implementation.
     pub unsafe fn acquire(self, runtime: neocogi_com_sdk::RuntimeHandle) -> Result<neocogi_com_sdk::ComArc<sdk::render::platform::PlatformAbi>, RenderError> {
+        // SAFETY: the caller provides the same trusted deployment guarantee.
+        unsafe { self.acquire_with_backend(runtime) }.map(|(platform, _)| platform)
+    }
+
+    /// Return the backend authenticated by the loaded plugin descriptor.
+    ///
+    /// # Safety
+    /// The caller must satisfy the trusted deployment conditions of [`Self::acquire`].
+    pub unsafe fn acquire_with_backend(
+        self,
+        runtime: neocogi_com_sdk::RuntimeHandle,
+    ) -> Result<(neocogi_com_sdk::ComArc<sdk::render::platform::PlatformAbi>, Backend), RenderError> {
         let Self { platform, expected, .. } = self;
         // SAFETY: The second trusted Cargo artifact is the deployment's selected
         // Platform. The same host validates and pins its code and metadata.
@@ -111,7 +123,7 @@ impl Deployment {
                 ),
             ));
         }
-        plugin.acquire_root().map_err(Into::into)
+        Ok((plugin.acquire_root()?, backend))
     }
 }
 

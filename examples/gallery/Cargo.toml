@@ -1,0 +1,16 @@
+[package]
+name = "neocogi-render-gallery"
+version.workspace = true
+publish = false
+edition.workspace = true
+license.workspace = true
+repository.workspace = true
+description = "Interactive renderer demonstrations using only public graphics contracts"
+
+[dependencies]
+neocogi-platform-contracts.workspace = true
+neocogi-com-sdk = { workspace = true, features = ["std", "macros", "runtime"] }
+
+[build-dependencies]
+# Decode and downsample once on the build host, including for WebAssembly.
+image = { version = "0.25.10", default-features = false, features = ["png"] }

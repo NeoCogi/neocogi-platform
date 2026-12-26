@@ -1,0 +1,18 @@
+[package]
+name = "neocogi-render-gallery-web"
+version.workspace = true
+publish = false
+edition.workspace = true
+license.workspace = true
+repository.workspace = true
+description = "WebGL 2 host for the portable rendering gallery"
+
+[lib]
+crate-type = ["cdylib"]
+
+[target.'cfg(target_arch = "wasm32")'.dependencies]
+neocogi-render-gallery = { path = ".." }
+neocogi-platform = { workspace = true, features = ["webgl", "extended-rendering"] }
+neocogi-com-host.workspace = true
+neocogi-com-sdk = { workspace = true, features = ["std", "runtime"] }
+wasm-bindgen.workspace = true

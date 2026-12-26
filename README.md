@@ -84,6 +84,10 @@ Use `cargo xtask build --backend glow` for the native applications. Add
 compilation is cached. Plain Cargo compilation does not refresh a deployment.
 The optional application argument `--backend vulkan` checks the selected library.
 
+Add `--extended-rendering` to build the [interactive Render Gallery](examples/gallery/README.md).
+Run `target/debug/gallery --scene glitter` to see occlusion-mapped particle
+billboards, then use **1–8** to explore the other techniques.
+
 The native glTF examples include a textured DamagedHelmet and animated GPU-skinned
 BrainStem, both with arcball rotation, pan and zoom.
 Both use Cannon Exterior HDR lighting, filtered reflections and a skybox.

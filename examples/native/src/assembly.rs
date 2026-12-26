@@ -170,16 +170,22 @@ impl Assembly {
 
     /// Prepare the plugins needed by one Platform application before native work.
     pub fn platform(&mut self, requested: Option<&str>, application: Application) -> Result<ComArc<PlatformAbi>, RenderError> {
+        self.platform_with_backend(requested, application).map(|(platform, _)| platform)
+    }
+
+    /// Return the selected backend alongside the actual platform root.
+    pub fn platform_with_backend(&mut self, requested: Option<&str>, application: Application) -> Result<(ComArc<PlatformAbi>, Backend), RenderError> {
         #[cfg(feature = "static")]
         {
+            let backend = if cfg!(feature = "vulkan") {
+                Backend::Vulkan
+            } else if cfg!(feature = "wgpu") {
+                Backend::Wgpu
+            } else {
+                Backend::Glow
+            };
             if let Some(requested) = requested {
-                let compiled = if cfg!(feature = "vulkan") {
-                    "vulkan"
-                } else if cfg!(feature = "wgpu") {
-                    "wgpu"
-                } else {
-                    "glow"
-                };
+                let compiled = backend.name();
                 if requested != compiled {
                     return Err(RenderError::new(
                         neocogi_com_sdk::NC_E_INVALID_ARG,
@@ -195,7 +201,7 @@ impl Assembly {
             self.attempts.push(Attempt::Platform);
             // SAFETY: The complete descriptor graph and implementation stay linked for process lifetime.
             let plugin = unsafe { self.runtime.register_plugin_descriptor(crate::sdk::platform::plugin_descriptor()) }?;
-            plugin.acquire_root().map_err(Into::into)
+            Ok((plugin.acquire_root()?, backend))
         }
         #[cfg(feature = "dynamic")]
         {
@@ -206,7 +212,7 @@ impl Assembly {
             #[cfg(test)]
             self.attempts.push(Attempt::Platform);
             // SAFETY: Preflight selected the fixed Platform basename in this assembly's trusted directory.
-            unsafe { deployment.acquire(self.runtime) }
+            unsafe { deployment.acquire_with_backend(self.runtime) }
         }
     }
 

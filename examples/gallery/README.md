@@ -1,0 +1,66 @@
+# NeoCogi Render Gallery
+
+Eight interactive scenes use the same public rendering contracts, shaders, controls and procedural artwork in a native window and a WebGL 2 canvas. The application starts in Orbital. Choose **8** for Ring Light and press **Enter** to see the particles that the planet hides.
+
+![Ring Light on native GLES, with the NeoCogi wordmark and the brightness control](assets/ring-light.png)
+
+## Native
+
+From the repository root, build a linked provider or deploy a shared library. Choose `glow` for GLES 3, `vulkan` for Vulkan or `wgpu` for native wgpu.
+
+```sh
+cargo xtask build --backend glow --extended-rendering
+target/debug/gallery --scene glitter
+
+cargo xtask build --dynamic --backend vulkan --extended-rendering --profile release
+target/release/gallery --backend vulkan
+```
+
+The dynamic launch checks the installed provider's descriptor. The executable can switch providers by staging another extended build into the same profile. Keep `lib/nc_serialization` and `lib/nc_platform` with the application, using the platform's shared-library prefixes and extensions. An ordinary compact deployment omits the gallery. A previously built gallery detects a compact provider and explains how to enable the features it needs.
+
+## Controls and techniques
+
+Click a row, use **1–8**, or press **↑** and **↓** to switch scenes. Drag the slider, scroll, or use **←** and **→**. Click the mode button or press **Enter** to toggle the second view. **Space** pauses animation. **R** resets the selected scene, including its camera, and **Esc** closes the gallery.
+
+| Key and launch name | Try this | Rendering techniques |
+|---|---|---|
+| 1 `orbit` | Drag the sculpture, change the twist, toggle wire outlines | 144 mapped instances, normalized colors, indexed strips and fixed-index restart |
+| 2 `coast` | Move the tide line, hide contours, drag to pan | Shader helpers, derivatives, discard, two depth ranges and depth bias |
+| 3 `materials` | Drag the lighting, change roughness and switch ceramic to marble | Cube reflections, array layers, 3D noise, swizzle, explicit mip level and filtering |
+| 4 `garden` | Steer the sun, then inspect the shadow map | Depth-only pass, immutable attachment import, projected comparison and raw D16 sampling |
+| 5 `picking` | Click a flower, adjust spacing and switch to ID colors | RGBA8 and R32Uint outputs, stencil masking, asynchronous one-pixel readback and integer neighbor fetches |
+| 6 `print` | Zoom, tilt the sheet and mirror the output | Padded buffer-to-image transfer, generated mip levels, 4× multisample resolve, scaling and flipped blit |
+| 7 `trails` | Vary spread and switch from comets to sparks | Transform feedback, primitives-written query, interleaved vertex input replay and additive blending |
+| 8 `glitter` | Compare occluded and X-ray views at the same time | 1,360 instanced billboard quads, divisor two, vertex texture sampling, occlusion and additive glints |
+
+Ring Light takes inspiration from NVIDIA's [Shiny Sprites Using Quads](https://download.nvidia.com/developer/SDK/Individual_Samples/samples.html#cg_ShinySprite). The planet pass stores normalized distance alongside RGB. The vertex shader samples the center and four neighboring locations for each particle, fading the whole billboard as it passes behind the planet. Its orbit generator, shaders and images are original to this example. The header uses the complete [NeoCogi artwork](assets/neocogi.png). The build resamples it to a 216-pixel square and embeds the resulting texels.
+
+### Ownership and timing
+
+The window owns one device. Each offscreen pass has a compatible surface and resource group. A stored attachment becomes an immutable texture in the window's group. Printing resolves multisampled color before scaling. Picking reads the last displayed ID image before issuing the next pass. The selected scene owns all its resources and the window holds at most two outstanding presentations. Results from an earlier selection cannot reach a newly selected scene. The host polls pending work on subsequent ticks.
+
+A scene without its required capabilities stays in the list with a reason. Star Trails still runs its primary draw on devices without transform feedback, including native wgpu. Its status explicitly identifies the missing reflected trails. On supported devices the count is the completed query result.
+
+## Repeatable runs
+
+```sh
+target/debug/gallery --tour --frames 5 --capture-dir tmp/gallery
+target/debug/gallery --tour --alternate --frames 5 --capture-dir tmp/gallery-alt
+cargo test -p neocogi-render-gallery
+cargo test -p neocogi-platform-examples --no-default-features --features static,glow,extended-rendering --test gallery -- --ignored --test-threads=1
+```
+
+`--frames N` advances by 1/60 second for each accepted frame and drains outstanding work between frames. `--tour` visits all scenes and requests flower 15 after the first Picking frame. Allow at least three frames to see the completed selection and the captured particle replay. `--capture-dir` writes the last frame of each scene as a top-left RGB PPM. Both the tour and capture options default to 60 frames per scene. A single scene accepts `--alternate` too.
+
+## WebGL 2
+
+Use the workspace version of `wasm-bindgen`, installed by `cargo xtask install-wasm-bindgen`. The web host loads the same gallery from a requestAnimationFrame callback.
+
+```sh
+cargo build --locked --release -p neocogi-render-gallery-web --target wasm32-unknown-unknown
+mkdir -p target/gallery-web
+cp examples/gallery/web/index.html target/gallery-web/
+wasm-bindgen --target web --out-dir target/gallery-web/pkg target/wasm32-unknown-unknown/release/neocogi_render_gallery_web.wasm
+```
+
+Serve `target/gallery-web` as static files with the correct WebAssembly MIME type. Add `?scene=glitter` to the page URL to open Ring Light. WebGL progress requires returning control to the browser between frames. The native blocking capture loop is excluded from the Wasm build.

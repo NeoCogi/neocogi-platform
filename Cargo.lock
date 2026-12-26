@@ -1323,6 +1323,7 @@ dependencies = [
  "neocogi-gltf-dylib",
  "neocogi-platform",
  "neocogi-platform-contracts",
+ "neocogi-render-gallery",
  "neocogi-scene-contracts",
  "neocogi-scene-ncb",
  "neocogi-viewer-contracts",
@@ -1332,6 +1333,26 @@ dependencies = [
  "serde_json",
  "sha2",
  "tempfile",
+]
+
+[[package]]
+name = "neocogi-render-gallery"
+version = "0.5.0-wip"
+dependencies = [
+ "image",
+ "neocogi-com-sdk",
+ "neocogi-platform-contracts",
+]
+
+[[package]]
+name = "neocogi-render-gallery-web"
+version = "0.5.0-wip"
+dependencies = [
+ "neocogi-com-host",
+ "neocogi-com-sdk",
+ "neocogi-platform",
+ "neocogi-render-gallery",
+ "wasm-bindgen",
 ]
 
 [[package]]

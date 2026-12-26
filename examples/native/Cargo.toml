@@ -24,6 +24,7 @@ test-support = ["static", "provider/test-support"]
 [target.'cfg(not(target_arch = "wasm32"))'.dependencies]
 neocogi-com-sdk = { workspace = true, features = ["std", "macros", "runtime"] }
 neocogi-com-host.workspace = true
+neocogi-render-gallery = { path = "../gallery" }
 provider = { package = "neocogi-platform", path = "../../crates/platform", default-features = false, optional = true }
 neocogi-example-plugins = { path = "plugins", default-features = false, optional = true }
 neocogi-scene-contracts.workspace = true
@@ -60,6 +61,10 @@ required-features = ["static", "test-support"]
 name = "deployment_probe"
 path = "tests/support/deployment_probe.rs"
 required-features = ["dynamic"]
+
+[[bin]]
+name = "gallery"
+path = "src/bin/gallery.rs"
 
 [[bin]]
 name = "triangle"

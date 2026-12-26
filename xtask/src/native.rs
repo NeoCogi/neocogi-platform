@@ -217,11 +217,19 @@ impl BuildExamples {
         let examples = workspace.member(EXAMPLES, "examples/native/Cargo.toml")?;
         let features = options.application_features(self.dynamic);
         let mut command = options.command(workspace, EXAMPLES, &features);
-        let records = crate::process::capture(command.arg("--bins"))?;
         let mut names = vec!["triangle", "gltf_to_ncb", "gltf_damaged_helmet", "gltf_brainstem"];
+        // The gallery exercises extended-only APIs. Keep it out of compact
+        // deployments without changing the dynamic client's feature selection.
+        if options.extended_rendering {
+            names.push("gallery");
+        }
         if self.dynamic {
             names.push("deployment_probe");
         }
+        for name in &names {
+            command.args(["--bin", name]);
+        }
+        let records = crate::process::capture(&mut command)?;
         let apps = select(&records, examples, &features, Kind::Application, &names, &target)?;
         let profile = apps["triangle"].path.parent().context("missing application profile")?;
         ensure!(apps.values().all(|app| app.path.parent() == Some(profile)), "different application profiles");

@@ -1,0 +1,34 @@
+<!doctype html>
+<html lang="en"><head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>NeoCogi · Render Gallery</title>
+<style>
+html,body { height:100%; margin:0; overflow:hidden; background:#0d121a; color:#fff; font:16px/1.5 system-ui }
+canvas {touch-action:none} p {margin:2rem; max-width:45em}
+</style>
+</head><body>
+<script type="module">
+import init, {BrowserGallery} from "./pkg/neocogi_render_gallery_web.js";
+let app;
+function fail(reason) {
+    app?.free();
+    const message = document.createElement("p");
+    message.textContent = String(reason);
+    document.body.replaceChildren(message);
+}
+try {
+    await init();
+    app = new BrowserGallery(new URLSearchParams(location.search).get("scene") || "orbit");
+    let last;
+    function frame(now) {
+        try {
+            const dt = last === undefined ? 0 : Math.min(.1,(now-last)/1000);
+            last = now;
+            if (app.tick(dt)) requestAnimationFrame(frame);
+            else app.free();
+        } catch(error) { fail(error) }
+    }
+    requestAnimationFrame(frame);
+} catch(error) { fail(error) }
+</script></body></html>
