@@ -719,6 +719,7 @@ fn generated_wgsl_passes_native_module_validation() {
         programs.push((neocogi_platform_contracts::render::shader::testing::array_source(13), stage, entry));
         programs.push((neocogi_platform_contracts::render::shader::testing::binding_source(16, 12, true), stage, entry));
         if stage == GpuShaderStage::Fragment {
+            programs.push((neocogi_platform_contracts::render::shader::testing::STRUCTURED_FRAGMENT.into(), stage, entry));
             programs.push((VOID_CALL.into(), stage, entry));
             programs.push((DISCARD.into(), stage, entry));
             for name in ["fs", "whole", "empty"] {
@@ -1445,5 +1446,71 @@ fn uniform_control_keeps_calls_when_optional_expansion_loses_proof() {
             .compile(stage, &source(14, true), "fs", MAX_SHADER_ARTIFACT_BYTES)
             .unwrap_err();
         assert!(err.to_string().contains("uniform control flow after"), "{err}");
+    }
+}
+
+/// Compile real calls and check both the low-level writer inputs and the
+/// final shader. The shared fragment also runs as a native pixel test.
+#[test]
+fn structured_iteration_and_switches_share_checked_lowering() {
+    use neocogi_platform_contracts::render::shader::testing::STRUCTURED_FRAGMENT;
+    let stage = GpuShaderStage::Fragment;
+    let module = |body: &str| {
+        format!(
+            "(module
+        (fn select_arm ((v f32)) (returns u32) (return (u32 v)))
+        (fragment fs ((x f32 (location 0))) (returns vec4 (location 0))
+            (var color vec4) {body} (return color)))"
+        )
+    };
+    for target in targets() {
+        let compiler = Compiler::new(target).unwrap();
+        let reject = |s: &str| assert!(compiler.compile(stage, s, "fs", MAX_SHADER_ARTIFACT_BYTES).is_err(), "{s}");
+        for body in [
+            "(do-while false (break))",
+            "(for () true () (break))",
+            "(for (var i i32 0) (< i 4) (set i (+ i 1)) (let i x) (set color (vec4 (dpdx i))))",
+            "(switch (select_arm x) (case 0u) (case 1u (set color (vec4 1.0))) (default (break)))",
+            "(let low -1) (switch 0 (case low (break)) (case (+ low 1) (set color (vec4 (dpdx x)))))",
+            "(switch (i32 x) (case 0 (while true (break))) (default (break))) (set color (vec4 (dpdy x)))",
+            "(for () true () (switch 2 (default (do-while false (continue))) (case 2 (break))) (break))",
+        ] {
+            let source = module(body);
+            if cfg!(feature = "extended-rendering") {
+                validate(&compile_report(target, stage, "fs", &source));
+            } else {
+                reject(&source);
+            }
+        }
+        if cfg!(feature = "extended-rendering") {
+            validate(&compile_report(target, stage, "fs", STRUCTURED_FRAGMENT));
+        } else {
+            reject(STRUCTURED_FRAGMENT);
+        }
+        for body in [
+            "(for () true ())",
+            "(for (break) true () (break))",
+            "(for (var i i32 0) true (var j i32) (break))",
+            "(for (var i i32) true () (break)) (let copy i)",
+            "(for () true (set i 1) (var i i32))",
+            "(for () x () (break))",
+            "(do-while true)",
+            "(do-while 1 (break))",
+            "(do-while later (let later false))",
+            "(switch x (default (break)))",
+            "(switch (i32 x))",
+            "(switch 1 (case))",
+            "(switch 1 (case 1u (break)))",
+            "(switch 1 (case (i32 x)))",
+            "(switch 1 (case 1) (case (- 3 2)))",
+            "(switch 1 (default) (case 1) (default))",
+            "(switch 1 (default (continue)))",
+            "(switch 0 (case 0 (let t x)) (case 1 (set color (vec4 t))))",
+            "(switch (i32 x) (case 0 (set color (vec4 (dpdx x)))))",
+            "(for (var i i32 0) (< i 3) (set i (+ i 1)) (switch (i32 x) (case 1 (continue))) (set color (vec4 (dpdx x))))",
+            "(do-while (> x 0.0) (set color (vec4 (dpdy x))))",
+        ] {
+            reject(&module(body));
+        }
     }
 }

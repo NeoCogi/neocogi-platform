@@ -190,3 +190,34 @@ pub fn array_source(first: u32) -> String {
             (return (+ (+ a (last (index images (+ 1 1)) (vec2 0.5))) (+ (. tint value) (load final_image (ivec2 0)))))))"#
     )
 }
+
+/// White requires ordered fallthrough, default selection, a local break,
+/// two levels of continue forwarding and both loop header rules. The
+/// iteration caps keep a broken continue implementation from hanging a GPU.
+pub const STRUCTURED_FRAGMENT: &str = "(module
+    (fn test ((iteration i32)) (returns bool)
+        (if (== iteration 0) (then (discard)))
+        (return (< iteration 2)))
+    (fn check ((score i32)) (returns f32)
+        (switch score
+            (default (return 0.0))
+            (case (+ 16 4) (return 1.0))))
+    (fragment fs () (returns vec4 (location 0))
+        (var total i32 0) (var visits i32 0)
+        (for (var i i32 0) (< i 4) (set i (+ i 1))
+            (set visits (+ visits 1))
+            (if (> visits 4) (then (break)))
+            (switch i
+                (case 0 (set total (+ total 1)))
+                (default (set total (+ total 2)) (break))
+                (case 2 (switch i (case 2 (continue)) (default (break))) (break))
+                (case 3 (set total (+ total 4)))
+                (case 4 (set total (+ total 8))))
+            (set total (+ total 1)))
+        (var n i32 0)
+        (do-while (test n)
+            (set n (+ n 1))
+            (if (> n 2) (then (break)))
+            (continue))
+        (if (|| (!= visits 4) (!= n 2)) (then (return (vec4 0.0))))
+        (return (vec4 (check total)))))";

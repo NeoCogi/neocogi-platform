@@ -493,7 +493,7 @@ pub(crate) fn primitive_block(gpu: &mut IRenderDeviceWrapper, resources: &ComArc
     (fragment fsflat ((v Out)) (returns vec4 (location 0))
       (let total (+ (+ (+ (+ (+ (+ (+ (+ (+ (+ (+ (+ (+ (+ (+ (+ (. v v0) (. v v1)) (. v v2)) (. v v3)) (. v v4)) (. v v5)) (. v v6)) (. v v7)) (. v v8)) (. v v9)) (. v v10)) (. v v11)) (. v v12)) (. v v13)) (. v v14)) (. v v15)) (. v v16)))
       (return (vec4 (/ (f32 (. v id)) 16.0) (* (/ total 136.0) (. (index (index (. v basis) 1) 2) y)) (/ (- (. v v16) (. v v0)) 16.0) 1.0)))
-    (fragment fs () (returns vec4 (location 0)) (return (vec4 1.0))))"#
+    )"#
             .to_vec(),
     );
     let vs = gpu
@@ -504,11 +504,12 @@ pub(crate) fn primitive_block(gpu: &mut IRenderDeviceWrapper, resources: &ComArc
             NcCopyFromBufferOffset::new(0, b"vs"),
         )
         .unwrap();
+    let control = Bytes::source(crate::render::shader::testing::STRUCTURED_FRAGMENT.as_bytes().to_vec());
     let fs = gpu
         .create_shader(
             resources.as_com_ref(),
             GpuShaderStage::Fragment,
-            source.as_com_ref(),
+            control.as_com_ref(),
             NcCopyFromBufferOffset::new(0, b"fs"),
         )
         .unwrap();

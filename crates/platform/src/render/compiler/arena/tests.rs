@@ -492,3 +492,32 @@ fn imported_uniform_control_depends_on_actual_arguments() {
     rows.operands.swap(first, first + 1);
     assert_eq!(ProgramView::new(header, &rows).err(), Some(NC_E_INVALID_ARG));
 }
+
+/// Rechecking the imported rows also enforces single ownership of every
+/// operand and statement added by structured control lowering.
+#[cfg(feature = "extended-rendering")]
+#[test]
+fn switch_selector_and_iteration_actions_have_one_occurrence() {
+    let source = "(module
+        (fn key ((x i32)) (returns i32) (return x))
+        (fn next ((n i32)) (returns i32) (return (+ n 1)))
+        (fn again ((n i32)) (returns bool) (return (< n 8)))
+        (fragment fs () (returns void)
+            (for (var i i32 0) (again i) (set i (next i))
+                (switch (key i)
+                    (case 0 (continue))
+                    (case 2 (break))
+                    (default (switch i (case 4 (continue)) (case 5 (break))))))))";
+    let checked = Module::validate(&syntax::parse(source).unwrap()).unwrap();
+    let selected = select::freeze(&optimize::run(&checked.rows).unwrap(), 3, GpuShaderStage::Fragment, "fs").unwrap();
+    let program: ComArc<IShaderProgramV2Abi> = ComArc::new(selected);
+    let (header, rows) = ProgramTables::read(&program).unwrap();
+    ProgramView::new(header, &rows).unwrap();
+    let mut calls = [0; 3];
+    for expr in &rows.expressions {
+        if let ProgramExprKind::Call { function, .. } = expr.kind {
+            calls[rows.functions[function.index as usize].symbol_ordinal as usize] += 1;
+        }
+    }
+    assert_eq!(calls, [1, 1, 1]);
+}

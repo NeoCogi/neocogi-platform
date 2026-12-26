@@ -195,6 +195,52 @@ member selection and can use those names. Assignment requires a mutable local or
 single component, or indexed element. Resource writes and mutable globals are
 absent. Conditions are bool; every path of a value-returning function must return.
 
+The extended S-expression frontend also accepts these structured statements.
+
+```lisp
+(var total i32 0)
+(for (var i i32 0) (< i 4) (set i (+ i 1))
+  (switch i
+    (case 0 (set total (+ total 1)))
+    (default (set total (+ total 2)) (break))
+    (case 2 (continue))
+    (case 3 (set total (+ total 8))))
+  (set total (+ total 1)))
+(do-while (< total 20) (set total (+ total 1)))
+```
+
+- `(for INIT CONDITION STEP BODY...)` runs the initializer once. It accepts
+  one `let`, `var`, `set` or `call`. A declaration stays visible through the
+  test, body and step. The step accepts `set` or `call`. Use `()` to omit
+  either action and `true` for an unbounded test. A private first-iteration
+  flag skips the update on entry. Fallthrough and `continue` run it before
+  the next test. A loop-local `break` skips the update and test.
+- `(do-while CONDITION BODY...)` puts the test first in the source like
+  `while`. The body runs once before that test. The generated loop uses
+  `first || condition`, so every `continue` reaches the trailing test.
+- `(switch SELECTOR ARM...)` evaluates one scalar `i32` or `u32` selector.
+  Labels in `(case CONSTANT BODY...)` use distinct constant integers of
+  the same signedness. The optional `(default BODY...)` may appear anywhere.
+  The compiler starts at the matching arm, otherwise at default or the end,
+  and executes subsequent arms in order. Each arm has its own lexical
+  scope. An empty arm falls through. The example reaches 16 before the
+  final loop and 20 after it.
+- A switch-local `break` exits the switch. When needed, the compiler wraps
+  its guarded arms in a single iteration of `While`. A `continue` sets a
+  private flag and breaks out of that wrapper. At its end the compiler
+  forwards the jump through each remaining switch to the surrounding
+  source loop. A real loop nested inside a switch owns its own jumps.
+  Without local jumps an exhaustive switch can end in a terminal return
+  or discard in its final arm.
+
+The compiler lowers these forms into typed locals, conditionals and loops
+before V2 serialization. The selector, test, step and arm bodies each have
+one occurrence. Generated locals count against the same 1,024-local limit
+as other function locals. Short-circuit `&&` and `||` use a conditional
+assignment in the text writers and branch with `OpPhi` in SPIR-V. When
+expansion introduces work before the right operand, the optimizer moves
+that work and its result assignment together inside a guarded block.
+
 With `extended-rendering` a statement can call a void helper. The Python-like
 form is a bare invocation such as `consume(p)`.
 

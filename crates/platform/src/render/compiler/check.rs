@@ -1,5 +1,7 @@
 //! Resolve source declarations and build one typed generation in source order.
 //! Validation finishes for every declaration before optimization or selection.
+#[cfg(feature = "extended-rendering")]
+mod control;
 use super::ir::*;
 use super::decimal::decimal;
 use super::{
@@ -697,8 +699,11 @@ struct Checker<'a, 'b> {
     resources: Declarations,
     /// Direct helper calls, resolved to module indices.
     calls: Declarations,
-    /// Enclosing while depth; break/continue require a positive value.
+    /// Number of surrounding source loops, excluding synthetic switches.
     loops: usize,
+    /// Switch-local breaks and continues propagated to a source loop.
+    #[cfg(feature = "extended-rendering")]
+    switches: Vec<control::Switch>,
 }
 /// Only the Python resolver may generate these prefix forms.
 #[cfg(feature = "shader-python")]
@@ -803,6 +808,8 @@ impl<'a, 'b> Checker<'a, 'b> {
             calls: Declarations::default(),
 
             loops: 0,
+            #[cfg(feature = "extended-rendering")]
+            switches: Vec::new(),
         }
     }
     /// The Python frontend prefixes written parameter indices. Resolve them in a
@@ -965,6 +972,16 @@ impl<'a, 'b> Checker<'a, 'b> {
                         else_block: self.arena.statements(no)?,
                     }
                 }
+                #[cfg(feature = "extended-rendering")]
+                "for" | "do-while" => {
+                    self.iteration(node, v, &mut body)?;
+                    continue;
+                }
+                #[cfg(feature = "extended-rendering")]
+                "switch" => {
+                    returned = self.switch(node, v, &mut body)?;
+                    continue;
+                }
                 "while" => {
                     if v.len() < 3 {
                         return Err(node.error("expected (while CONDITION BODY...)").into());
@@ -997,6 +1014,13 @@ impl<'a, 'b> Checker<'a, 'b> {
                         args: self.call(node, i, &args, true)?,
                     }
                 }
+                #[cfg(feature = "extended-rendering")]
+                "break" | "continue" => {
+                    arity(node, v, 1)?;
+                    self.jump(node, v[0].atom()? == "continue", &mut body)?;
+                    continue;
+                }
+                #[cfg(not(feature = "extended-rendering"))]
                 "break" | "continue" => {
                     arity(node, v, 1)?;
                     if self.loops == 0 {
@@ -1010,6 +1034,8 @@ impl<'a, 'b> Checker<'a, 'b> {
                 }
                 other => return Err(v[0].error(format!("unsupported statement '{other:.80}'")).into()),
             };
+            #[cfg(feature = "extended-rendering")]
+            arena::reserve(&mut body, 1)?;
             body.push(statement);
         }
         self.scopes.pop();
@@ -1037,6 +1063,44 @@ impl<'a, 'b> Checker<'a, 'b> {
     /// Resolves and type-checks expressions; unsupported operators fail here for all targets.
     fn expr(&mut self, node: &Node<'_>) -> Result<Operand, CheckError> {
         self.checked(node).map(|(expr, _)| expr)
+    }
+
+    /// Resolve a case label or sampler index in its lexical scope. Only
+    /// the folded integer survives. Drop temporary expression and operand
+    /// rows together so the frozen generation has no unused occurrences.
+    #[cfg(feature = "extended-rendering")]
+    fn integer_constant(&mut self, node: &Node<'_>, message: &str) -> Result<Literal, CheckError> {
+        let expressions = self.arena.rows.expressions.len();
+        let operands = self.arena.rows.operands.len();
+        let (index, facts) = self.checked(node)?;
+        // A swizzle can be known even when another lane evaluates
+        // a call or reads a resource. Erasing that work would also
+        // erase the corresponding stage and reachability checks.
+        for expr in &self.arena.rows.expressions[expressions..] {
+            let constant = match expr.kind {
+                ProgramExprKind::Literal(_)
+                | ProgramExprKind::Construct(_)
+                | ProgramExprKind::Swizzle { .. }
+                | ProgramExprKind::Unary { .. }
+                | ProgramExprKind::Binary { .. } => true,
+                ProgramExprKind::Local(local) => {
+                    let j = (local.index - self.base) as usize;
+                    let lanes = usize::from(self.locals[j].ty.lanes());
+                    self.facts[j][..lanes].iter().all(Option::is_some)
+                }
+                _ => false,
+            };
+            if !constant {
+                return Err(node.error(message).into());
+            }
+        }
+
+        self.arena.rows.expressions.truncate(expressions);
+        self.arena.rows.operands.truncate(operands);
+        match (index.ty, facts[0]) {
+            (Ty::Scalar(Scalar::Sint), Some(n @ Literal::Sint(_))) | (Ty::Scalar(Scalar::Uint), Some(n @ Literal::Uint(_))) => Ok(n),
+            _ => Err(node.error(message).into()),
+        }
     }
 
     /// Keep temporary lane facts only while checking an operation and its
@@ -1175,44 +1239,14 @@ impl<'a, 'b> Checker<'a, 'b> {
                     .iter()
                     .any(|scope| scope.binary_search_by(|&j| self.locals[j].name.as_str().cmp(name)).is_ok())
             {
-                // Resolve the constant in the same lexical environment as
-                // other expressions. Only the checked element survives in
-                // the selected tree. Discard the temporary expression rows
-                // and their operand lists together to avoid orphan nodes.
-                let expressions = self.arena.rows.expressions.len();
-                let operands = self.arena.rows.operands.len();
-                let (index, facts) = self.checked(&v[2])?;
-                // A swizzle can be known even when another lane evaluates
-                // a call or reads a resource. Erasing that work would also
-                // erase the corresponding stage and reachability checks.
-                for expr in &self.arena.rows.expressions[expressions..] {
-                    let constant = match expr.kind {
-                        ProgramExprKind::Literal(_)
-                        | ProgramExprKind::Construct(_)
-                        | ProgramExprKind::Swizzle { .. }
-                        | ProgramExprKind::Unary { .. }
-                        | ProgramExprKind::Binary { .. } => true,
-                        ProgramExprKind::Local(local) => {
-                            let j = (local.index - self.base) as usize;
-                            let lanes = usize::from(self.locals[j].ty.lanes());
-                            self.facts[j][..lanes].iter().all(Option::is_some)
-                        }
-                        _ => false,
-                    };
-                    if !constant {
-                        return Err(v[2].error("texture index must be a constant expression").into());
-                    }
-                }
-                let element = match (&index.ty, facts[0]) {
-                    (Ty::Scalar(Sint), Some(Literal::Sint(x))) if x >= 0 => x as u32,
-                    (Ty::Scalar(Uint), Some(Literal::Uint(x))) => x,
+                let element = match self.integer_constant(&v[2], "texture index must be a constant integer")? {
+                    Literal::Sint(x) if x >= 0 => x as u32,
+                    Literal::Uint(x) => x,
                     _ => return Err(v[2].error("texture index must be a nonnegative integer constant").into()),
                 };
                 if element >= count {
                     return Err(v[2].error("texture index outside the declaration").into());
                 }
-                self.arena.rows.expressions.truncate(expressions);
-                self.arena.rows.operands.truncate(operands);
                 self.resources.insert(i);
                 let id = ResourceId { index: i as u32, element };
                 return Ok((self.emit(Ty::Texture(count), ProgramExprKind::Resource(id), None)?, UNKNOWN));
