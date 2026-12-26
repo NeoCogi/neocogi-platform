@@ -107,29 +107,9 @@ impl NativeResources for Backend {
             .pixels()
             .map(|bytes| bytes.as_slice())
             .ok_or("immutable imported image cannot be updated")?;
-        let size = source.desc().size();
-        executor.core.scoped(|| {
-            executor.core.queue.write_texture(
-                wgpu::TexelCopyTextureInfo {
-                    texture: &native._texture,
-                    mip_level: 0,
-                    origin: wgpu::Origin3d::ZERO,
-                    aspect: wgpu::TextureAspect::All,
-                },
-                bytes,
-                wgpu::TexelCopyBufferLayout {
-                    offset: 0,
-                    bytes_per_row: Some(size.width as u32 * 4),
-                    rows_per_image: Some(size.height as u32),
-                },
-                wgpu::Extent3d {
-                    width: size.width as u32,
-                    height: size.height as u32,
-                    depth_or_array_layers: 1,
-                },
-            );
-            Ok(())
-        })
+        executor
+            .core
+            .scoped(|| write_levels(&executor.core.queue, &native._texture, source.desc(), bytes))
     }
     fn sampler(source: &SamplerVersion, preparation: &mut Preparation<'_>) -> Result<Rc<Sampler>, String> {
         let core = preparation.executor.core.clone();
@@ -150,7 +130,7 @@ impl NativeResources for Backend {
             return Ok(image.clone());
         }
         executor.create_image(
-            source.desc().size(),
+            source.desc(),
             if source.desc().format == GpuTextureFormat::Rgba8Srgb {
                 wgpu::TextureFormat::Rgba8UnormSrgb
             } else {
@@ -162,6 +142,30 @@ impl NativeResources for Backend {
         )
     }
 }
+/// Queue writes accept tight rows. Use one exact byte slice per
+/// level so the row pitch shrinks independently at each upload.
+fn write_levels(queue: &wgpu::Queue, texture: &wgpu::Texture, desc: GpuTextureDesc, pixels: &[u8]) -> Result<(), String> {
+    for (index, level) in desc.levels().map_err(|e| e.to_string())?.enumerate() {
+        let [width, height, depth_or_array_layers] = level.extent;
+        queue.write_texture(
+            wgpu::TexelCopyTextureInfo {
+                texture,
+                mip_level: index as u32,
+                origin: wgpu::Origin3d::ZERO,
+                aspect: wgpu::TextureAspect::All,
+            },
+            level.bytes(pixels).map_err(|e| e.to_string())?,
+            wgpu::TexelCopyBufferLayout {
+                offset: 0,
+                bytes_per_row: Some(level.row as u32),
+                rows_per_image: Some(height.div_ceil(level.info.block[1])),
+            },
+            wgpu::Extent3d { width, height, depth_or_array_layers },
+        );
+    }
+    Ok(())
+}
+
 /// Sender-free owned packets retain only actual native handles, physical lifetime and reservations.
 pub(in crate::gpu::backends::wgpu) enum Retirement {
     /// Vertex/index/uniform storage and its opaque receipt.
@@ -643,17 +647,19 @@ impl Executor {
         charge: Option<BackingCharge>,
         target: bool,
     ) -> Result<Rc<Image>, String> {
-        self.preflight(Vec::new(), |executor| executor.create_image(size, format, pixels, charge, target))
+        let desc = GpuTextureDesc::sampled_2d(size, GpuTextureFormat::Rgba8Unorm, GpuBufferUpdate::Static);
+        self.preflight(Vec::new(), |executor| executor.create_image(desc, format, pixels, charge, target))
     }
     /// Generic textures, ordinary images and private outputs use exactly one owned native allocation.
     fn create_image(
         &mut self,
-        size: Size,
+        desc: GpuTextureDesc,
         format: wgpu::TextureFormat,
         pixels: Option<&[u8]>,
         charge: Option<BackingCharge>,
         target: bool,
     ) -> Result<Rc<Image>, String> {
+        let size = desc.size();
         self.core.extent(size.width as u32, size.height as u32)?;
         self.uploads.try_reserve(1).map_err(|e| e.to_string())?;
         self.reserve_submission()?;
@@ -667,7 +673,7 @@ impl Executor {
             let raw = core.device.create_texture(&wgpu::TextureDescriptor {
                 label: Some("neocogi.image"),
                 size: extent,
-                mip_level_count: 1,
+                mip_level_count: desc.mip_count,
                 sample_count: 1,
                 dimension: wgpu::TextureDimension::D2,
                 format,
@@ -694,21 +700,7 @@ impl Executor {
             });
             self.uploads.push(Upload::Image { _resource: image.clone(), _receipt: None });
             if let Some(bytes) = pixels {
-                core.queue.write_texture(
-                    wgpu::TexelCopyTextureInfo {
-                        texture: &image._texture,
-                        mip_level: 0,
-                        origin: wgpu::Origin3d::ZERO,
-                        aspect: wgpu::TextureAspect::All,
-                    },
-                    bytes,
-                    wgpu::TexelCopyBufferLayout {
-                        offset: 0,
-                        bytes_per_row: Some(extent.width * 4),
-                        rows_per_image: Some(extent.height),
-                    },
-                    extent,
-                );
+                write_levels(&core.queue, &image._texture, desc, bytes)?;
             }
             Ok(image)
         });

@@ -22,7 +22,10 @@ pub(crate) fn texture_bytes(desc: GpuTextureDesc, supplied: bool) -> Result<usiz
     let bytes = desc.texture_bytes(MAX_IMAGE_BYTES as u64)?;
     // Wider encodings and shapes have a checked CPU representation,
     // but need matching storage and shader support before sampling.
-    if !sampled_format(desc.format, desc.dimension, 1) || desc.usage != GpuTextureUsage::SAMPLED || desc.mip_count != 1 {
+    if !sampled_format(desc.format, desc.dimension, 1)
+        || desc.usage != GpuTextureUsage::SAMPLED
+        || (!cfg!(feature = "extended-rendering") && desc.mip_count != 1)
+    {
         return Err(RENDER_E_UNSUPPORTED);
     }
     buffer::check_initial(desc.update, supplied)?;

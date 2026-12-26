@@ -68,8 +68,19 @@ pub fn write_pixels(
     rect: Rect,
     bytes: &[u8],
 ) -> Result<(), neocogi_com_sdk::NcStatus> {
+    write_mip(gpu, texture, 0, rect, bytes)
+}
+
+/// Write a tight RGBA rectangle into the chosen canonical level through COM.
+pub fn write_mip(
+    gpu: &mut IRenderDeviceWrapper,
+    texture: neocogi_com_sdk::ComMut<'_, IGpuTextureAbi>,
+    mip: u32,
+    rect: Rect,
+    bytes: &[u8],
+) -> Result<(), neocogi_com_sdk::NcStatus> {
     let region = GpuTextureRegion {
-        mip: 0,
+        mip,
         x: rect.x as u32,
         y: rect.y as u32,
         z: 0,

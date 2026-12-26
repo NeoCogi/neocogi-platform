@@ -923,10 +923,17 @@ fn uploaded_resource_slots_keep_native_storage_across_queue_updates() {
         )
         .into_result()
         .unwrap();
+    // Repeated uploads to level one exercise the same native
+    // names and staging capacity with a nonzero byte offset.
+    let mip = u32::from(cfg!(feature = "extended-rendering"));
+    let size = Size { width: 2 << mip, height: 2 << mip };
     let mut image = gpu
         .create_texture(
             resources.as_com_ref(),
-            GpuTextureDesc::sampled_2d(Size { width: 2, height: 2 }, GpuTextureFormat::Rgba8Unorm, GpuBufferUpdate::Dynamic),
+            GpuTextureDesc {
+                mip_count: mip + 1,
+                ..GpuTextureDesc::sampled_2d(size, GpuTextureFormat::Rgba8Unorm, GpuBufferUpdate::Dynamic)
+            },
             neocogi_com_sdk::ComOption::None,
         )
         .into_result()
@@ -940,7 +947,7 @@ fn uploaded_resource_slots_keep_native_storage_across_queue_updates() {
     let mut expected = None;
     for fill in 1..=8u8 {
         crate::gpu::testing::write_buffer(&mut gpu, buffer.as_com_mut(), 0, &[fill; 17]).unwrap();
-        crate::gpu::testing::write_pixels(&mut gpu, image.as_com_mut(), Rect { x: 0, y: 0, width: 2, height: 2 }, &[fill; 16]).unwrap();
+        crate::gpu::testing::write_mip(&mut gpu, image.as_com_mut(), mip, Rect { x: 0, y: 0, width: 2, height: 2 }, &[fill; 16]).unwrap();
         let source = gpu.buffer_snapshot(resources.as_com_ref(), buffer.as_com_ref()).unwrap();
         let pixels = gpu.texture_snapshot(resources.as_com_ref(), image.as_com_ref()).unwrap();
         let backing = source.native(&mut executor.test_preparation()).unwrap();
@@ -1055,6 +1062,7 @@ fn gl_adapter_preserves_flat_primitive_order() {
             RenderGroupPermissions {
                 color_slots: 1,
                 write_color: true,
+                write_resources: true,
                 ..RenderGroupPermissions::none()
             },
         )

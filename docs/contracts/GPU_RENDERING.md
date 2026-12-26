@@ -164,8 +164,10 @@ records bytes per texel or block, component count, scalar family, sRGB
 transfer and the color filtering and rendering rules from
 [ES 3.0 tables 3.13 and 3.14](https://registry.khronos.org/OpenGL/specs/es/3.0/es_spec_3.0.pdf#page=143).
 It describes the encoding independently of the driver's supported uses.
-Texture creation currently admits single-level 2D RGBA8 in linear and
-sRGB encodings. Other encodings cannot fall through to an RGBA8 upload.
+Texture creation currently admits 2D RGBA8 in linear and sRGB encodings.
+Compact textures have one level. Extended textures can allocate any
+positive number of levels up to the complete chain. Omitted initial
+data for writable storage zeroes the entire allocation.
 
 `desc.level_extent(mip)` validates dimensions and the mip chain.
 A cube has six square faces ordered +X, −X, +Y, −Y, +Z, −Z.
@@ -229,8 +231,33 @@ requires finite RGB, clamps to [0,65408] and rounds half up on the shared
 mantissa grid. Nonfinite normalized inputs fail.
 
 Use `GpuTextureDesc::sampled_2d` for one level of tightly packed RGBA8.
+Set `mip_count` before creation to include more levels. For example,
+a 5×3 base has room for a 2×1 level and a 1×1 level. Their byte offsets
+are 0, 60 and 68. The exact initial payload is 72 bytes.
+
+```rust
+let desc = GpuTextureDesc {
+    mip_count: 3,
+    ..GpuTextureDesc::sampled_2d(
+        Size { width: 5, height: 3 },
+        GpuTextureFormat::Rgba8Unorm,
+        GpuBufferUpdate::Dynamic,
+    )
+};
+let mut pixels = vec![0; desc.texture_bytes(MAX_IMAGE_BYTES as u64)? as usize];
+pixels[68..].copy_from_slice(&[0, 0, 255, 255]);
+let last = desc.level(2)?.bytes(&pixels)?;
+assert_eq!(last, &[0, 0, 255, 255]);
+```
+
+`desc.levels()` checks the complete chain before iteration. The
+iterator supplies the extent, offset and tight row and slice strides
+used by all three native upload paths. Each level is defined during
+realization and refreshed on reuse of idle backing storage. Initialization
+never infers lower levels from the base.
+
 `upload_texture(texture, region, layout, source)` accepts a nonempty
-rectangle in level zero with z = 0 and depth = 1. For width W and height H,
+rectangle at the selected level with z = 0 and depth = 1. For width W and height H,
 check row_bytes ≥ 4 × W and slice_bytes ≥ H × row_bytes. The required byte
 extent is `offset + (H - 1) * row_bytes + 4 * W`. Extra bytes are allowed.
 Charge and read the complete bounded source once, recheck its length and
@@ -246,7 +273,7 @@ Magnification and minification are independent. The extended profile
 supports all six combinations of `min_filter` and `mipmap_filter`, all
 three wrap modes on each axis and finite, ordered LOD bounds. A shadow
 comparison can be described independently, but pairing one with a color
-image fails before replacing the previous binding. The compact profile
+image rejects the recording. The compact profile
 requires the default W, mip, LOD and comparison fields.
 
 ```rust

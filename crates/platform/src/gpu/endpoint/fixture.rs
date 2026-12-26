@@ -537,6 +537,13 @@ fn resource_capabilities_are_detached_and_bound_to_the_active_profile() {
     }
     let d = GpuTextureDesc::sampled_2d(Size { width: 4, height: 2 }, F::Rgba8Srgb, GpuBufferUpdate::Dynamic);
     assert_eq!(report.texture_support(d, 1).into_result(), Ok(GpuSupport::Native));
+    let chain = GpuTextureDesc { mip_count: 3, ..d };
+    let expected = if cfg!(feature = "extended-rendering") {
+        GpuSupport::Native
+    } else {
+        GpuSupport::Unsupported
+    };
+    assert_eq!(report.texture_support(chain, 1).into_result(), Ok(expected));
     assert_eq!(report.texture_support(d, 2).into_result(), Ok(GpuSupport::Unsupported));
     assert_eq!(report.texture_support(d, 0).into_result(), Err(NC_E_INVALID_ARG));
     assert_eq!(
@@ -622,7 +629,15 @@ fn texture_capabilities_reject_malformed_storage_before_profile_checks() {
         ),
         (GpuTextureDesc { format: GpuTextureFormat::Stencil8, ..d }, NC_E_INVALID_ARG),
         (GpuTextureDesc { mip_count: 2, ..d }, NC_E_OUT_OF_RANGE),
-        (GpuTextureDesc { width: 2, mip_count: 2, ..d }, RENDER_E_UNSUPPORTED),
+        (
+            GpuTextureDesc {
+                width: 2,
+                mip_count: 2,
+                dimension: GpuTextureDimension::D2Array,
+                ..d
+            },
+            RENDER_E_UNSUPPORTED,
+        ),
     ] {
         let expected = if error == RENDER_E_UNSUPPORTED {
             Ok(GpuSupport::Unsupported)
@@ -690,4 +705,40 @@ fn compact_encoder_reports_mapping_unsupported_without_side_effects() {
         .upload_buffer(buffer.as_com_mut(), NcCopyFromBufferOffset::new(0, &[4; 4]))
         .into_result()
         .unwrap();
+}
+
+/// The chain is one charged allocation. Validate exact constructor
+/// length even if the provided prefix covers the entire first mip.
+#[test]
+fn static_texture_data_covers_exactly_the_declared_levels() {
+    use crate::gpu::testing;
+    use neocogi_com_sdk::ComOption;
+    let mut device = TestDevice::<testing::Backend>::new(testing::Core::new()).unwrap();
+    let owner = device.group(Default::default(), Default::default()).unwrap();
+    let group = owner.resources().into_result().unwrap();
+    for format in [GpuTextureFormat::Rgba8Unorm, GpuTextureFormat::Rgba8Srgb] {
+        for (mip_count, len) in [(1, 60), (2, 68), (3, 72)] {
+            let desc = GpuTextureDesc {
+                mip_count,
+                ..GpuTextureDesc::sampled_2d(Size { width: 5, height: 3 }, format, GpuBufferUpdate::Static)
+            };
+            let enabled = cfg!(feature = "extended-rendering") || mip_count == 1;
+            for n in [59, 60, 67, 68, 71, 72, 73] {
+                let data = crate::gpu::source::Bytes::source(vec![5; n]);
+                let result = device
+                    .create_texture(group.as_com_ref(), desc, ComOption::Some(data.as_com_ref()))
+                    .into_result();
+                if !enabled {
+                    assert_eq!(result.err(), Some(RENDER_E_UNSUPPORTED));
+                } else if n != len {
+                    assert_eq!(result.err(), Some(NC_E_INVALID_ARG));
+                } else {
+                    let texture = result.unwrap();
+                    assert_eq!(device.live_bytes(group.as_com_ref()).unwrap(), len as u64);
+                    let image = device.texture_snapshot(group.as_com_ref(), texture.as_com_ref()).unwrap();
+                    assert_eq!(image.pixels().unwrap().as_slice(), vec![5; n]);
+                }
+            }
+        }
+    }
 }

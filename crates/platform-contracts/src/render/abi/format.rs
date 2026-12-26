@@ -163,20 +163,40 @@ pub struct GpuTextureFootprint {
     pub image_end: u64,
 }
 
-/// Tight level layout after validating all dimensions and the mip chain.
-struct Level {
+/// Tight layout of one mip in a validated canonical payload. Each
+/// image slice starts at `offset + z * slice`. Block rows use `row`.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct GpuTextureLevel {
     /// Encoded storage unit.
-    info: GpuTextureFormatInfo,
+    pub info: GpuTextureFormatInfo,
     /// Level size in texels, including layers or depth.
-    extent: [u32; 3],
+    pub extent: [u32; 3],
     /// Byte offset relative to the start of the complete texture.
-    offset: u64,
+    pub offset: u64,
     /// Tight stride from row to row.
-    row: u64,
+    pub row: u64,
     /// Byte distance between adjacent slices.
-    slice: u64,
+    pub slice: u64,
     /// End of the complete chain, used for quota checks.
-    total: u64,
+    pub total: u64,
+}
+
+impl GpuTextureLevel {
+    /// Borrow the complete level from a tight constructor payload,
+    /// including every layer, face or volume slice. Reject size mismatches
+    /// even when the requested level would fit a shorter buffer.
+    pub fn bytes(self, payload: &[u8]) -> Result<&[u8], NcStatus> {
+        if payload.len() as u64 != self.total {
+            return Err(NC_E_INVALID_ARG);
+        }
+        let end = self
+            .slice
+            .checked_mul(u64::from(self.extent[2]))
+            .and_then(|size| self.offset.checked_add(size))
+            .filter(|end| *end <= self.total)
+            .ok_or(NC_E_OUT_OF_RANGE)?;
+        Ok(&payload[self.offset as usize..end as usize])
+    }
 }
 
 impl GpuTextureDesc {
@@ -199,21 +219,31 @@ impl GpuTextureDesc {
         if mip >= self.mip_count || self.mip_count > u32::BITS - spatial.leading_zeros() {
             return Err(NC_E_OUT_OF_RANGE);
         }
+        Ok(self.mip_extent(mip))
+    }
+
+    /// The caller has bounded the shift and validated each dimension.
+    fn mip_extent(self, mip: u32) -> [u32; 3] {
         let shrink = |n: u32| (n >> mip).max(1);
-        Ok([shrink(w), shrink(h), if self.dimension == D::D3 { shrink(z) } else { z }])
+        let z = self.depth_or_layers;
+        [
+            shrink(self.width),
+            shrink(self.height),
+            if self.dimension == GpuTextureDimension::D3 { shrink(z) } else { z },
+        ]
     }
 
     /// Sum the complete canonical chain and select one level in at most
     /// 32 iterations. Reject incomplete cubes, packed depth on volumes,
     /// compressed volumes and stencil renderbuffer encodings up front.
-    fn level(self, mip: u32) -> Result<Level, NcStatus> {
+    pub fn level(self, mip: u32) -> Result<GpuTextureLevel, NcStatus> {
         let extent = self.level_extent(mip)?;
         let info = self.format.info()?;
         use GpuTextureClass as C;
         if info.class == C::Stencil || (self.dimension == GpuTextureDimension::D3 && (info.compressed() || matches!(info.class, C::Depth | C::DepthStencil))) {
             return Err(NC_E_INVALID_ARG);
         }
-        let mut level = Level {
+        let mut level = GpuTextureLevel {
             info,
             extent,
             offset: 0,
@@ -221,8 +251,8 @@ impl GpuTextureDesc {
             slice: 0,
             total: 0,
         };
-        let [mut w, mut h, mut z] = [self.width, self.height, self.depth_or_layers];
         for index in 0..self.mip_count {
+            let [w, h, z] = self.mip_extent(index);
             let (row, rows) = info.rows(w, h);
             let slice = row.checked_mul(rows).ok_or(NC_E_OUT_OF_RANGE)?;
             if index == mip {
@@ -234,13 +264,25 @@ impl GpuTextureDesc {
                 .checked_mul(u64::from(z))
                 .and_then(|size| level.total.checked_add(size))
                 .ok_or(NC_E_OUT_OF_RANGE)?;
-            w = (w / 2).max(1);
-            h = (h / 2).max(1);
-            if self.dimension == GpuTextureDimension::D3 {
-                z = (z / 2).max(1);
-            }
         }
         Ok(level)
+    }
+
+    /// Iterate through the validated payload in upload order. Check the
+    /// complete chain before yielding the first row. No table allocation.
+    pub fn levels(self) -> Result<impl ExactSizeIterator<Item = GpuTextureLevel>, NcStatus> {
+        let mut current = self.level(0)?;
+        Ok((0..self.mip_count).map(move |mip| {
+            if mip > 0 {
+                // All products and cumulative offsets were checked in level().
+                current.offset += current.slice * u64::from(current.extent[2]);
+                current.extent = self.mip_extent(mip);
+                let (row, rows) = current.info.rows(current.extent[0], current.extent[1]);
+                current.row = row;
+                current.slice = row * rows;
+            }
+            current
+        }))
     }
 
     /// Exact byte size of a tightly packed constructor payload. Caller
@@ -353,6 +395,20 @@ mod tests {
                 };
                 let size = u64::from(blocks) * u64::from(bytes);
                 assert_eq!(d.texture_bytes(size), Ok(size), "{tag}");
+                let payload = (0..size).map(|x| x as u8).collect::<Vec<_>>();
+                let mut offset = 0;
+                let levels = d.levels().unwrap();
+                assert_eq!(levels.len(), 3);
+                for (mip, level) in levels.enumerate() {
+                    assert_eq!(level, d.level(mip as u32).unwrap());
+                    assert_eq!(level.offset, offset);
+                    assert_eq!(level.total, size);
+                    assert_eq!(level.bytes(&payload[1..]), Err(NC_E_INVALID_ARG));
+                    let bytes = level.bytes(&payload).unwrap();
+                    assert_eq!(bytes[0], offset as u8);
+                    offset += bytes.len() as u64;
+                }
+                assert_eq!(offset, size);
                 assert_eq!(d.texture_bytes(size - 1), Err(NC_E_OUT_OF_RANGE));
                 assert_eq!(d.level_extent(2), Ok([1, 1, if dim == D::D3 { 1 } else { slices }]));
                 assert_eq!(d.level_extent(3), Err(NC_E_OUT_OF_RANGE));

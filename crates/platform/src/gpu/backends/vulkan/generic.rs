@@ -135,15 +135,14 @@ impl NativeResources for Backend {
             return Ok(image.clone());
         }
         preparation.executor.create_buffer_image(
-            source.desc().size(),
+            source.desc(),
             if source.desc().format == GpuTextureFormat::Rgba8Srgb {
                 vk::Format::R8G8B8A8_SRGB
             } else {
                 vk::Format::R8G8B8A8_UNORM
             },
-            source.pixels().map(|p| p.as_slice()),
+            source.pixels().ok_or("missing texture pixels")?.as_slice(),
             Some(source.receipt()),
-            source.update(),
         )
     }
 }
@@ -337,8 +336,14 @@ impl Core {
         Ok(NativeSampler { core: self.clone(), raw })
     }
 
-    /// Validate the exact format/usage before an image creation call can violate device limits.
-    pub(in crate::gpu::backends::vulkan) fn image_extent(&self, format: vk::Format, width: u32, height: u32, usage: vk::ImageUsageFlags) -> Result<(), String> {
+    /// Check the exact format and usage and return the supported mip count.
+    pub(in crate::gpu::backends::vulkan) fn image_extent(
+        &self,
+        format: vk::Format,
+        width: u32,
+        height: u32,
+        usage: vk::ImageUsageFlags,
+    ) -> Result<u32, String> {
         if width == 0 || height == 0 || width > self.limits.max_image_dimension2_d || height > self.limits.max_image_dimension2_d {
             return Err("Vulkan image dimensions exceed device limits".into());
         }
@@ -367,7 +372,7 @@ impl Core {
         if width > properties.max_extent.width || height > properties.max_extent.height || !properties.sample_counts.contains(vk::SampleCountFlags::TYPE_1) {
             return Err("Vulkan image dimensions or samples exceed format capabilities".into());
         }
-        Ok(())
+        Ok(properties.max_mip_levels)
     }
 }
 
@@ -562,7 +567,7 @@ pub(in crate::gpu::backends::vulkan) struct Image {
     _memory: Memory,
     /// Parent dispatch has no renderer/cache/domain reverse edge.
     core: Rc<Core>,
-    /// Single-mip fixed image allocation.
+    /// Fixed image allocation containing every selected mip.
     pub(in crate::gpu::backends::vulkan) raw: vk::Image,
     /// Read-only sampling or host-owned attachment view.
     pub(in crate::gpu::backends::vulkan) view: vk::ImageView,
@@ -578,6 +583,19 @@ impl Image {
         usage: vk::ImageUsageFlags,
         aspect: vk::ImageAspectFlags,
     ) -> Result<Rc<Self>, String> {
+        Self::allocate_levels(core, size, format, usage, aspect, 1)
+    }
+
+    /// Publish one view of the entire allocation. No level can be
+    /// sampled until its upload and the final layout transition finish.
+    fn allocate_levels(
+        core: &Rc<Core>,
+        size: Size,
+        format: vk::Format,
+        usage: vk::ImageUsageFlags,
+        aspect: vk::ImageAspectFlags,
+        mips: u32,
+    ) -> Result<Rc<Self>, String> {
         let core = core.clone();
         let device = &core.device;
         let extent = vk::Extent3D {
@@ -585,7 +603,9 @@ impl Image {
             height: size.height as u32,
             depth: 1,
         };
-        core.image_extent(format, extent.width, extent.height, usage)?;
+        if mips == 0 || mips > core.image_extent(format, extent.width, extent.height, usage)? {
+            return Err("unsupported Vulkan mip count".into());
+        }
         let image = ResourceGuard::new(
             unsafe {
                 device.create_image(
@@ -593,7 +613,7 @@ impl Image {
                         .image_type(vk::ImageType::TYPE_2D)
                         .format(format)
                         .extent(extent)
-                        .mip_levels(1)
+                        .mip_levels(mips)
                         .array_layers(1)
                         .samples(vk::SampleCountFlags::TYPE_1)
                         .tiling(vk::ImageTiling::OPTIMAL)
@@ -612,7 +632,7 @@ impl Image {
             .or_else(|_| core.memory_type(requirements.memory_type_bits, vk::MemoryPropertyFlags::empty()))?;
         let memory = core.allocate(&vk::MemoryAllocateInfo::default().allocation_size(requirements.size).memory_type_index(kind))?;
         unsafe { device.bind_image_memory(*image.get(), memory.raw, 0) }.map_err(|error| core.failure("bind graphics image", error))?;
-        let range = vk::ImageSubresourceRange::default().aspect_mask(aspect).level_count(1).layer_count(1);
+        let range = vk::ImageSubresourceRange::default().aspect_mask(aspect).level_count(mips).layer_count(1);
         let view = ResourceGuard::new(
             unsafe {
                 device.create_image_view(
@@ -1277,38 +1297,33 @@ impl Executor {
     }
     /// Fixed texture-buffer storage retains a reusable native upload allocation
     /// only for writable resources; immutable uploads release it after completion.
-    fn create_buffer_image(
-        &mut self,
-        size: Size,
-        format: vk::Format,
-        pixels: Option<&[u8]>,
-        charge: Option<BackingCharge>,
-        update: GpuBufferUpdate,
-    ) -> Result<Rc<Texture>, String> {
+    fn create_buffer_image(&mut self, desc: GpuTextureDesc, format: vk::Format, pixels: &[u8], charge: Option<BackingCharge>) -> Result<Rc<Texture>, String> {
         if self.unusable() {
             return Err("Vulkan graphics executor is unavailable".into());
         }
         self.collect()?;
-        let native = Image::allocate(
+        let size = desc.size();
+        let native = Image::allocate_levels(
             &self.core,
             size,
             format,
             vk::ImageUsageFlags::SAMPLED | vk::ImageUsageFlags::TRANSFER_DST,
             vk::ImageAspectFlags::COLOR,
+            desc.mip_count,
         )?;
         let staging = Rc::new(Allocation::new(
             &self.core,
-            rgba_bytes(size).map_err(|error| error.to_string())?,
-            pixels,
+            desc.texture_bytes(MAX_IMAGE_BYTES as u64).map_err(|e| e.to_string())? as usize,
+            Some(pixels),
             vk::BufferUsageFlags::TRANSFER_SRC,
         )?);
-        self.upload_image_storage(native.clone(), staging.clone(), size, false, charge.clone(), None)?;
+        self.upload_image_storage(native.clone(), staging.clone(), desc, false, charge.clone(), None)?;
         Ok(Rc::new(Texture {
             owner: Some(TextureAllocation {
                 native,
                 size,
                 _charge: charge,
-                upload: (update != GpuBufferUpdate::Static).then_some(staging),
+                upload: (desc.update != GpuBufferUpdate::Static).then_some(staging),
             }),
             retired: self.retired_tx.clone(),
         }))
@@ -1326,7 +1341,7 @@ impl Executor {
         self.upload_image_storage(
             native.native.clone(),
             upload.clone(),
-            source.desc().size(),
+            source.desc(),
             true,
             Some(source.receipt()),
             Some(native.clone()),
@@ -1379,7 +1394,8 @@ impl Executor {
             pixels,
             vk::BufferUsageFlags::TRANSFER_SRC,
         )?);
-        self.upload_image_storage(native.clone(), staging, size, false, receipt, None)?;
+        let desc = GpuTextureDesc::sampled_2d(size, GpuTextureFormat::Rgba8Unorm, GpuBufferUpdate::Static);
+        self.upload_image_storage(native.clone(), staging, desc, false, receipt, None)?;
         Ok(native)
     }
 
@@ -1389,7 +1405,7 @@ impl Executor {
         &mut self,
         native: Rc<Image>,
         staging: Rc<Allocation>,
-        size: Size,
+        desc: GpuTextureDesc,
         initialized: bool,
         receipt: Option<BackingCharge>,
         published: Option<Rc<Texture>>,
@@ -1400,14 +1416,10 @@ impl Executor {
         self.collect()?;
         let core = self.core.clone();
         let device = &core.device;
-        let extent = vk::Extent3D {
-            width: size.width as u32,
-            height: size.height as u32,
-            depth: 1,
-        };
+        let levels = desc.levels().map_err(|e| e.to_string())?;
         let range = vk::ImageSubresourceRange::default()
             .aspect_mask(vk::ImageAspectFlags::COLOR)
-            .level_count(1)
+            .level_count(desc.mip_count)
             .layer_count(1);
         let command = unsafe {
             device.allocate_command_buffers(
@@ -1468,10 +1480,21 @@ impl Executor {
                     vk::AccessFlags::TRANSFER_WRITE,
                 )],
             );
-            let region = vk::BufferImageCopy::default()
-                .image_subresource(vk::ImageSubresourceLayers::default().aspect_mask(vk::ImageAspectFlags::COLOR).layer_count(1))
-                .image_extent(extent);
-            device.cmd_copy_buffer_to_image(*command.get(), staging.raw, native.raw, vk::ImageLayout::TRANSFER_DST_OPTIMAL, &[region]);
+            // SAFETY: The staging allocation contains this exact canonical
+            // chain. Each RGBA8 level starts on a four-byte boundary.
+            for (mip, level) in levels.enumerate() {
+                let [width, height, depth] = level.extent;
+                let region = vk::BufferImageCopy::default()
+                    .buffer_offset(level.offset)
+                    .image_subresource(
+                        vk::ImageSubresourceLayers::default()
+                            .aspect_mask(vk::ImageAspectFlags::COLOR)
+                            .mip_level(mip as u32)
+                            .layer_count(1),
+                    )
+                    .image_extent(vk::Extent3D { width, height, depth });
+                device.cmd_copy_buffer_to_image(*command.get(), staging.raw, native.raw, vk::ImageLayout::TRANSFER_DST_OPTIMAL, &[region]);
+            }
             device.cmd_pipeline_barrier(
                 *command.get(),
                 vk::PipelineStageFlags::TRANSFER,

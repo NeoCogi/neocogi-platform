@@ -763,12 +763,18 @@ fn owned_outputs_retire_attachments_without_rewriting_shared_images() {
 
 /// Reads immutable pixels using a temporary host-owned read attachment.
 pub(crate) fn read_image(gl: &glow::Context, image: &Image, width: i32, height: i32) -> Vec<u8> {
+    read_mip(gl, image, 0, width, height)
+}
+
+/// Attach exactly the level under test. A base-level read would miss
+/// updates to the smaller levels of the same native allocation.
+pub(crate) fn read_mip(gl: &glow::Context, image: &Image, mip: u32, width: i32, height: i32) -> Vec<u8> {
     let mut pixels = vec![19; (width * height * 4) as usize];
     // SAFETY: image belongs to this selected live context and output covers its exact RGBA extent.
     unsafe {
         let fbo = gl.create_framebuffer().unwrap();
         gl.bind_framebuffer(glow::READ_FRAMEBUFFER, Some(fbo));
-        gl.framebuffer_texture_2d(glow::READ_FRAMEBUFFER, glow::COLOR_ATTACHMENT0, glow::TEXTURE_2D, Some(image.raw), 0);
+        gl.framebuffer_texture_2d(glow::READ_FRAMEBUFFER, glow::COLOR_ATTACHMENT0, glow::TEXTURE_2D, Some(image.raw), mip as i32);
         assert_eq!(gl.check_framebuffer_status(glow::READ_FRAMEBUFFER), glow::FRAMEBUFFER_COMPLETE);
         gl.read_pixels(0, 0, width, height, glow::RGBA, glow::UNSIGNED_BYTE, PixelPackData::Slice(Some(&mut pixels)));
         gl.bind_framebuffer(glow::READ_FRAMEBUFFER, None);

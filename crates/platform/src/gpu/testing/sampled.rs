@@ -135,6 +135,9 @@ enum Read {
     Fetch(&'static str),
     /// Implicit or explicit LOD with an independently clamped sampler.
     Filter(GpuSamplerDesc, &'static str),
+    /// Three distinguishable NPOT levels including one pitched patch.
+    #[cfg(feature = "extended-rendering")]
+    Mip(GpuMipmapFilter, &'static str),
 }
 impl LoadCase {
     /// Guarded failures must give exact zeros. Color rounding may
@@ -240,6 +243,20 @@ pub fn load_cases() -> Vec<LoadCase> {
             });
         }
     }
+    #[cfg(feature = "extended-rendering")]
+    for (name, filter, lod, expected) in [
+        ("disabled mip filter", GpuMipmapFilter::None, "2.0", [255, 0, 0, 255]),
+        ("second level", GpuMipmapFilter::Nearest, "1.0", [0, 255, 0, 255]),
+        ("final level", GpuMipmapFilter::Nearest, "2.0", [0, 0, 255, 255]),
+        ("bounded final level", GpuMipmapFilter::Nearest, "8.0", [0, 0, 255, 255]),
+        ("linear mip blend", GpuMipmapFilter::Linear, "1.5", [0, 128, 128, 255]),
+    ] {
+        cases.push(LoadCase {
+            name,
+            operation: Read::Mip(filter, lod),
+            expected,
+        });
+    }
     cases
 }
 /// A fetch alone retains the pair. Filter probes always use a real sampler.
@@ -254,6 +271,53 @@ pub fn load_block(gpu: &mut IRenderDeviceWrapper, resources: &ComArc<IRenderReso
             Some(&[191, 63, 127, 255]),
             &format!("(load image {coordinate})"),
         ),
+        #[cfg(feature = "extended-rendering")]
+        Read::Mip(mipmap_filter, lod) => {
+            let desc = GpuTextureDesc {
+                mip_count: 3,
+                ..GpuTextureDesc::sampled_2d(Size { width: 5, height: 3 }, GpuTextureFormat::Rgba8Unorm, GpuBufferUpdate::Dynamic)
+            };
+            // The 5x3 base is red, the last 1x1 texel is blue. Upload
+            // the intermediate 2x1 level through the public patch path.
+            let mut pixels = [255, 0, 0, 255].repeat(15);
+            pixels.extend([0; 8]);
+            pixels.extend([0, 0, 255, 255]);
+            let data = Bytes::source(pixels);
+            let mut texture = gpu
+                .create_texture(resources.as_com_ref(), desc, neocogi_com_sdk::ComOption::Some(data.as_com_ref()))
+                .into_result()
+                .unwrap();
+            let patch = Bytes::source(vec![5, 6, 7, 8, 0, 255, 0, 255, 0, 255, 0, 255]);
+            let region = GpuTextureRegion {
+                mip: 1,
+                x: 0,
+                y: 0,
+                z: 0,
+                width: 2,
+                height: 1,
+                depth: 1,
+            };
+            gpu.upload_texture(
+                texture.as_com_mut(),
+                region,
+                GpuImageLayout {
+                    offset: 4,
+                    row_bytes: 16,
+                    slice_bytes: 16,
+                },
+                patch.as_com_ref(),
+            )
+            .into_result()
+            .unwrap();
+            record_fragment(
+                gpu,
+                resources,
+                root,
+                texture.as_com_ref(),
+                GpuSamplerDesc { mipmap_filter, ..Default::default() },
+                &format!("(sample-level image (vec2 0.5) {lod})"),
+            )
+        }
         Read::Filter(sampler, expression) => {
             let checker = Bytes::source(vec![0, 0, 0, 255, 255, 255, 255, 255, 255, 255, 255, 255, 0, 0, 0, 255]);
             let texture = gpu

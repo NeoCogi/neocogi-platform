@@ -136,24 +136,28 @@ impl NativeResources for Backend {
             .pixels()
             .map(|bytes| bytes.as_slice())
             .ok_or("immutable imported image cannot be updated")?;
-        let size = source.desc().size();
+        let levels = source.desc().levels().map_err(|e| e.to_string())?;
         // SAFETY: The full initialized RGBA extent matches this existing image,
         // unpack addressing is reset before the CPU slice reaches GL, and concrete
         // completion/capture ownership ended before slot reuse.
         unsafe {
             super::GLRenderer::prepare_upload(&executor.gl);
             executor.gl.bind_texture(glow::TEXTURE_2D, Some(native.raw));
-            executor.gl.tex_sub_image_2d(
-                glow::TEXTURE_2D,
-                0,
-                0,
-                0,
-                size.width,
-                size.height,
-                glow::RGBA,
-                glow::UNSIGNED_BYTE,
-                glow::PixelUnpackData::Slice(Some(bytes)),
-            );
+            for (mip, level) in levels.enumerate() {
+                let [width, height, _] = level.extent;
+                let data = level.bytes(bytes).map_err(|e| e.to_string())?;
+                executor.gl.tex_sub_image_2d(
+                    glow::TEXTURE_2D,
+                    mip as i32,
+                    0,
+                    0,
+                    width as i32,
+                    height as i32,
+                    glow::RGBA,
+                    glow::UNSIGNED_BYTE,
+                    glow::PixelUnpackData::Slice(Some(data)),
+                );
+            }
         }
         executor.check()
     }
@@ -179,8 +183,8 @@ impl NativeResources for Backend {
         } else {
             glow::RGBA8
         };
-        executor.create_image(
-            desc.size(),
+        executor.create_texture(
+            desc,
             format,
             Some(source.pixels().ok_or("missing pixel contents")?.as_slice()),
             Some(source.receipt()),
@@ -752,6 +756,25 @@ impl Executor {
             .validate()
             .map_err(|error| error.to_string())?;
         }
+        let desc = GpuTextureDesc::sampled_2d(size, GpuTextureFormat::Rgba8Unorm, GpuBufferUpdate::Static);
+        self.create_texture(desc, format, pixels, charge, initialize)
+    }
+
+    /// Define every level before allowing the image to escape. Only the
+    /// ordinary, single-level RGBA path accepts an absent payload.
+    fn create_texture(
+        &mut self,
+        desc: GpuTextureDesc,
+        format: u32,
+        pixels: Option<&[u8]>,
+        charge: Option<BackingCharge>,
+        initialize: bool,
+    ) -> Result<Rc<Image>, String> {
+        let size = desc.size();
+        let levels = desc.levels().map_err(|e| e.to_string())?;
+        if pixels.is_none() && desc.mip_count != 1 {
+            return Err("missing texture pixels".into());
+        }
         self.core.current()?;
         self.check()?;
         // SAFETY: Read an immutable limit on the actual current context before allocation.
@@ -779,23 +802,27 @@ impl Executor {
             super::GLRenderer::prepare_upload(&self.gl);
             self.gl.bind_texture(glow::TEXTURE_2D, Some(image.raw));
             self.gl.tex_parameter_i32(glow::TEXTURE_2D, glow::TEXTURE_BASE_LEVEL, 0);
-            self.gl.tex_parameter_i32(glow::TEXTURE_2D, glow::TEXTURE_MAX_LEVEL, 0);
+            self.gl.tex_parameter_i32(glow::TEXTURE_2D, glow::TEXTURE_MAX_LEVEL, desc.mip_count as i32 - 1);
             self.gl.tex_parameter_i32(glow::TEXTURE_2D, glow::TEXTURE_MIN_FILTER, glow::NEAREST as i32);
             self.gl.tex_parameter_i32(glow::TEXTURE_2D, glow::TEXTURE_MAG_FILTER, glow::NEAREST as i32);
             self.gl.tex_parameter_i32(glow::TEXTURE_2D, glow::TEXTURE_WRAP_S, glow::CLAMP_TO_EDGE as i32);
             self.gl.tex_parameter_i32(glow::TEXTURE_2D, glow::TEXTURE_WRAP_T, glow::CLAMP_TO_EDGE as i32);
-            self.gl.tex_image_2d(
-                glow::TEXTURE_2D,
-                0,
-                format as i32,
-                size.width,
-                size.height,
-                0,
-                glow::RGBA,
-                glow::UNSIGNED_BYTE,
-                glow::PixelUnpackData::Slice(pixels),
-            );
-            self.check()?;
+            for (mip, level) in levels.enumerate() {
+                let data = pixels.map(|p| level.bytes(p)).transpose().map_err(|e| e.to_string())?;
+                let [width, height, _] = level.extent;
+                self.gl.tex_image_2d(
+                    glow::TEXTURE_2D,
+                    mip as i32,
+                    format as i32,
+                    width as i32,
+                    height as i32,
+                    0,
+                    glow::RGBA,
+                    glow::UNSIGNED_BYTE,
+                    glow::PixelUnpackData::Slice(data),
+                );
+                self.check()?;
+            }
             if initialize && pixels.is_none() {
                 let zero = &super::ZERO_BYTES;
                 for y in 0..size.height {

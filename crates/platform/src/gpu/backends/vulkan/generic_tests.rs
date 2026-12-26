@@ -1473,10 +1473,17 @@ fn uploaded_buffers_and_textures_reuse_their_own_native_allocations() {
         )
         .into_result()
         .unwrap();
+    // Repeated uploads to level one exercise the same native
+    // names and staging capacity with a nonzero byte offset.
+    let mip = u32::from(cfg!(feature = "extended-rendering"));
+    let size = Size { width: 2 << mip, height: 2 << mip };
     let mut image = gpu
         .create_texture(
             resources.as_com_ref(),
-            GpuTextureDesc::sampled_2d(Size { width: 2, height: 2 }, GpuTextureFormat::Rgba8Unorm, GpuBufferUpdate::Dynamic),
+            GpuTextureDesc {
+                mip_count: mip + 1,
+                ..GpuTextureDesc::sampled_2d(size, GpuTextureFormat::Rgba8Unorm, GpuBufferUpdate::Dynamic)
+            },
             neocogi_com_sdk::ComOption::None,
         )
         .into_result()
@@ -1490,7 +1497,7 @@ fn uploaded_buffers_and_textures_reuse_their_own_native_allocations() {
     let mut handles = None;
     for fill in 1..=8u8 {
         crate::gpu::testing::write_buffer(&mut gpu, buffer.as_com_mut(), 0, &[fill; 16]).unwrap();
-        crate::gpu::testing::write_pixels(&mut gpu, image.as_com_mut(), Rect { x: 0, y: 0, width: 2, height: 2 }, &[fill; 16]).unwrap();
+        crate::gpu::testing::write_mip(&mut gpu, image.as_com_mut(), mip, Rect { x: 0, y: 0, width: 2, height: 2 }, &[fill; 16]).unwrap();
         let source = gpu.buffer_snapshot(resources.as_com_ref(), buffer.as_com_ref()).unwrap();
         let pixels = gpu.texture_snapshot(resources.as_com_ref(), image.as_com_ref()).unwrap();
         let native = source
@@ -1514,8 +1521,14 @@ fn uploaded_buffers_and_textures_reuse_their_own_native_allocations() {
         let bytes = unsafe { std::slice::from_raw_parts(native.allocation.memory.pointer.as_ptr(), 32) };
         assert_eq!(&bytes[..16], &[fill; 16]);
         assert_eq!(&bytes[16..], &[0; 16]);
-        // SAFETY: The successful transfer waits before returning this upload owner.
-        assert_eq!(unsafe { std::slice::from_raw_parts(upload.memory.pointer.as_ptr(), 16) }, &[fill; 16]);
+        let offset = if mip == 0 { 0 } else { 4 * 4 * 4 };
+        assert!(upload.size >= offset + 16);
+        // SAFETY: The synchronous transfer completed. This initialized 2x2
+        // level is inside the live persistent upload allocation checked above.
+        assert_eq!(
+            unsafe { std::slice::from_raw_parts(upload.memory.pointer.as_ptr().add(offset as usize), 16) },
+            &[fill; 16]
+        );
         drop((source, pixels));
         assert_eq!(
             crate::gpu::testing::write_buffer(&mut gpu, buffer.as_com_mut(), 0, &[fill; 4]),
