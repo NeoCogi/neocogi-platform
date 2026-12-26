@@ -1467,7 +1467,10 @@ fn pipeline_rechecks_group_between_descriptor_callbacks() {
     }
     impl IGpuPipelineSource for Layout {
         fn info(&self) -> ComResult<GpuPipelineInfo, NcStatus> {
-            ComResult::Ok(Default::default())
+            ComResult::Ok(GpuPipelineInfo {
+                vertex_buffer_count: 9,
+                ..Default::default()
+            })
         }
         fn vertex_buffers(&self, _: NcOutputWriter<'_, GpuVertexBufferLayout>) -> ComResult<(), NcStatus> {
             drop(self.owner.take());
@@ -1487,6 +1490,18 @@ fn pipeline_rechecks_group_between_descriptor_callbacks() {
     let fs = shader(&mut device, &r, GpuShaderStage::Fragment, b"fs");
     let before = account.live_bytes();
     let layout: ComArc<IGpuPipelineSourceAbi> = ComArc::new(Layout { owner: Cell::new(Some(owner)) });
+    // A reduced device limit rejects the declared count before invoking
+    // the callback that closes this group. The same descriptor then reaches it.
+    device.set_stream_limit(8);
+    assert_eq!(
+        device
+            .create_pipeline(r.as_com_ref(), layout.as_com_ref(), vs.as_com_ref(), fs.as_com_ref())
+            .into_result()
+            .err(),
+        Some(NC_E_OUT_OF_RANGE)
+    );
+    assert_eq!(account.live_bytes(), before);
+    device.set_stream_limit(16);
     let err = device
         .create_pipeline(r.as_com_ref(), layout.as_com_ref(), vs.as_com_ref(), fs.as_com_ref())
         .into_result()

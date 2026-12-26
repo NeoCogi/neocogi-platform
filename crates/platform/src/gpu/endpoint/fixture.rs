@@ -188,6 +188,13 @@ impl<B: NativeResources> TestDevice<B> {
         unsafe { Device::<B, Cpu<B>>::borrow_abi_mut(object) }
     }
 
+    /// Model the enabled limit of a smaller native device.
+    #[cfg(test)]
+    pub(crate) fn set_stream_limit(&mut self, streams: u32) {
+        assert!((1..=16).contains(&streams));
+        self.local().unwrap().limits.streams = streams;
+    }
+
     /// Force the next generated buffer creation through the allocation
     /// failure path after all data and quota checks have succeeded.
     #[cfg(test)]
@@ -386,7 +393,7 @@ fn reduced_texture_limit_is_enforced_and_independent_of_device_lifetime() {
 fn initial_capabilities_distinguish_unsupported_operations_from_invalid_tags() {
     let report = capabilities::export(capabilities::limits(2048)).unwrap();
     let limits = report.limits().into_result().unwrap();
-    assert_eq!((limits.attributes, limits.streams, limits.max_stride), (16, 8, 252));
+    assert_eq!((limits.attributes, limits.streams, limits.max_stride), (16, 16, 252));
     assert_eq!(limits.total_bindings, 2 * (limits.textures_per_stage + limits.uniform_blocks_per_stage));
     for i in 0..=GpuFeature::BufferMapping.0 {
         let expected = if cfg!(feature = "extended-rendering") && (i == GpuFeature::BufferMapping.0 || i == GpuFeature::BufferCopy.0) {

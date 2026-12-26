@@ -23,7 +23,7 @@ fn uploaded_resource_slots_keep_native_names_across_uploads() {
     let foreign = super::super::tests::ForeignState::new(gl.clone());
     // Both upload paths must detach the target from neutral state. Exercise
     // the second write only after the first backing is reusable.
-    use crate::render::geometry::{create_geometry, GeometryDesc};
+    use crate::render::geometry::{create_geometry, GpuGeometryDesc, GpuIndexDesc, GpuIndexData};
     for indexed in [false, true] {
         let mut buffer = gpu
             .create_buffer(
@@ -38,14 +38,17 @@ fn uploaded_resource_slots_keep_native_names_across_uploads() {
             .into_result()
             .unwrap();
         let mut mesh = create_geometry(
-            gpu.encoder(),
+            &mut gpu.encoder(),
             resources.as_com_ref(),
-            GeometryDesc::IndexedU32 {
+            GpuGeometryDesc {
+                primitive: Default::default(),
                 streams: &[],
-                indices: &[0; 4],
-                update: GpuBufferUpdate::Dynamic,
+                indices: Some(GpuIndexDesc {
+                    data: GpuIndexData::U32(&[0; 4]),
+                    update: GpuBufferUpdate::Dynamic,
+                }),
+                ranges: &[GpuDrawRange { first: 0, count: 4 }],
             },
-            &[GpuDrawRange { first: 0, count: 4 }],
         )
         .unwrap();
         let mut first = None;
@@ -249,7 +252,7 @@ fn verify_shared_uniform(
 ) {
     use crate::render::{
         RendererBackend,
-        geometry::{create_geometry, GeometryDesc, VertexStream},
+        geometry::{create_geometry, GpuGeometryDesc, GpuVertexStream},
         source::{Bytes, PipelineDesc},
     };
     use neocogi_com_sdk::{ComOption, NcCopyFromBufferOffset};
@@ -307,16 +310,19 @@ fn verify_shared_uniform(
         .into_result()
         .unwrap();
     let mesh = create_geometry(
-        gpu.encoder(),
+        &mut gpu.encoder(),
         group,
-        GeometryDesc::Vertices {
-            streams: &[VertexStream {
-                slot: 0,
+        GpuGeometryDesc {
+            primitive: Default::default(),
+            streams: &[Some(GpuVertexStream {
                 buffer: buffer.as_com_ref(),
-                stream: GpuVertexStreamInfo { offset: 20, stride: 8, element_count: 3 },
-            }],
+                offset: 20,
+                stride: 8,
+                element_count: 3,
+            })],
+            indices: None,
+            ranges: &[GpuDrawRange { first: 0, count: 3 }],
         },
-        &[GpuDrawRange { first: 0, count: 3 }],
     )
     .unwrap();
     let mut replay = Vec::new();

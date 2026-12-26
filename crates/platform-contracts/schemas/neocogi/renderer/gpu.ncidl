@@ -209,6 +209,48 @@ enum RenderViewState: u8 {
     Expired,
 }
 
+/// Width supplied by the application before any backend conversion.
+enum GpuIndexFormat: u8 {
+    /// One unsigned byte per element.
+    U8,
+    /// One unsigned short per element.
+    U16,
+    /// One unsigned int per element.
+    U32,
+}
+
+/// Logical assembly restarts independently at each range boundary.
+struct GpuPrimitiveState {
+    /// Shape and ordering of the input primitives.
+    topology: GpuPrimitiveTopology,
+    /// Treat the maximum value of the source width as a segment break.
+    restart: bool,
+}
+
+/// Logical indices owned exclusively by one geometry.
+struct GpuIndexInfo {
+    /// Storage type seen by creation and patch calls.
+    format: GpuIndexFormat,
+    /// Write policy independent of all vertex streams.
+    update: GpuBufferUpdate,
+    /// Total length including gaps between named ranges.
+    element_count: u32,
+}
+
+/// Immutable geometry metadata. Ranges are always in source units.
+struct GpuGeometryInfo {
+    /// Required pipeline mode.
+    primitive: GpuPrimitiveState,
+    /// Bit i selects the occupied stream at slot i.
+    stream_mask: u16,
+    /// Number of valid ordinals.
+    range_count: u32,
+    /// Smallest stream length, absent for vertex-ID-only geometry.
+    vertex_capacity: ComOption<u32>,
+    /// Absent when ranges address vertices directly.
+    indices: ComOption<GpuIndexInfo>,
+}
+
 /// Fixed linear allocation. Geometry supplies its own record interpretation.
 struct GpuBufferDesc {
     /// Logical capacity independent of native alignment.
@@ -316,6 +358,8 @@ enum GpuBlendState: u8 {
 
 /// Triangle-list graphics state plus exact source-array counts.
 struct GpuPipelineInfo {
+    /// Logical primitive assembly, shared with every geometry on the pipeline.
+    primitive: GpuPrimitiveState,
     /// Color/alpha blending.
     blend: GpuBlendState,
     /// RGBA write bits in the low four bits.
@@ -328,7 +372,7 @@ struct GpuPipelineInfo {
     cull: GpuCullMode,
     /// Front-facing winding.
     front_face: GpuFrontFace,
-    /// At most eight distinct stream slots.
+    /// At most sixteen distinct stream slots, subject to the device limit.
     vertex_buffer_count: u32,
     /// At most sixteen distinct attribute locations.
     attribute_count: u32,
@@ -338,7 +382,7 @@ struct GpuPipelineInfo {
 
 /// One declared stream and its byte stepping rule.
 struct GpuVertexBufferLayout {
-    /// Stream slot below eight.
+    /// Stream slot below the reported stream count.
     slot: u32,
     /// Positive four-byte-aligned stride no greater than 252 bytes, portable to WebGL 2.
     stride: u32,
@@ -578,36 +622,71 @@ interface IRenderEncoder: IRenderDriverBound {
     fn upload_buffer(&mut self, buffer: &mut IGpuBuffer, data: &[u8]) -> ComResult<(), Status>;
 
     /// Create ready geometry with non-indexed ranges. Slots hold per-vertex streams.
-    /// All three constructors use byte spans, zero for absent slots. Ranges
+    /// Each root i is paired with streams[i]. Absent roots have zero rows. Ranges
     /// are ordered and immutable. Creation slices must have zero offsets.
-    fn create_geometry(&mut self, resources: &IRenderResources,
+    fn create_geometry(&mut self, resources: &IRenderResources, primitive: GpuPrimitiveState,
         slot0: ComOption<&IGpuBuffer>, slot1: ComOption<&IGpuBuffer>,
         slot2: ComOption<&IGpuBuffer>, slot3: ComOption<&IGpuBuffer>,
         slot4: ComOption<&IGpuBuffer>, slot5: ComOption<&IGpuBuffer>,
         slot6: ComOption<&IGpuBuffer>, slot7: ComOption<&IGpuBuffer>,
-        streams: [GpuVertexStreamInfo; 8], ranges: &[GpuDrawRange])
+        slot8: ComOption<&IGpuBuffer>, slot9: ComOption<&IGpuBuffer>,
+        slot10: ComOption<&IGpuBuffer>, slot11: ComOption<&IGpuBuffer>,
+        slot12: ComOption<&IGpuBuffer>, slot13: ComOption<&IGpuBuffer>,
+        slot14: ComOption<&IGpuBuffer>, slot15: ComOption<&IGpuBuffer>,
+        streams: [GpuVertexStreamInfo; 16], ranges: &[GpuDrawRange])
         -> ComResult<ComBox<IGpuGeometry>, Status>;
-    /// Create ready geometry with private u16 indices. Ranges count index elements.
-    fn create_indexed_geometry_u16(&mut self, resources: &IRenderResources,
+    /// The chosen method fixes the source width. Index update is independent
+    /// of every vertex buffer. No constructor accepts Device for the indices.
+    fn create_indexed_geometry_u8(&mut self, resources: &IRenderResources, primitive: GpuPrimitiveState,
         slot0: ComOption<&IGpuBuffer>, slot1: ComOption<&IGpuBuffer>,
         slot2: ComOption<&IGpuBuffer>, slot3: ComOption<&IGpuBuffer>,
         slot4: ComOption<&IGpuBuffer>, slot5: ComOption<&IGpuBuffer>,
         slot6: ComOption<&IGpuBuffer>, slot7: ComOption<&IGpuBuffer>,
-        streams: [GpuVertexStreamInfo; 8], ranges: &[GpuDrawRange],
-        update: GpuBufferUpdate, indices: &[u16])
+        slot8: ComOption<&IGpuBuffer>, slot9: ComOption<&IGpuBuffer>,
+        slot10: ComOption<&IGpuBuffer>, slot11: ComOption<&IGpuBuffer>,
+        slot12: ComOption<&IGpuBuffer>, slot13: ComOption<&IGpuBuffer>,
+        slot14: ComOption<&IGpuBuffer>, slot15: ComOption<&IGpuBuffer>,
+        streams: [GpuVertexStreamInfo; 16], ranges: &[GpuDrawRange],
+        index_update: GpuBufferUpdate, indices: &[u8])
         -> ComResult<ComBox<IGpuGeometry>, Status>;
-    /// Create ready geometry with private u32 indices. Ranges count index elements.
-    fn create_indexed_geometry_u32(&mut self, resources: &IRenderResources,
+    /// Build geometry with private unsigned short indices.
+    fn create_indexed_geometry_u16(&mut self, resources: &IRenderResources, primitive: GpuPrimitiveState,
         slot0: ComOption<&IGpuBuffer>, slot1: ComOption<&IGpuBuffer>,
         slot2: ComOption<&IGpuBuffer>, slot3: ComOption<&IGpuBuffer>,
         slot4: ComOption<&IGpuBuffer>, slot5: ComOption<&IGpuBuffer>,
         slot6: ComOption<&IGpuBuffer>, slot7: ComOption<&IGpuBuffer>,
-        streams: [GpuVertexStreamInfo; 8], ranges: &[GpuDrawRange],
-        update: GpuBufferUpdate, indices: &[u32])
+        slot8: ComOption<&IGpuBuffer>, slot9: ComOption<&IGpuBuffer>,
+        slot10: ComOption<&IGpuBuffer>, slot11: ComOption<&IGpuBuffer>,
+        slot12: ComOption<&IGpuBuffer>, slot13: ComOption<&IGpuBuffer>,
+        slot14: ComOption<&IGpuBuffer>, slot15: ComOption<&IGpuBuffer>,
+        streams: [GpuVertexStreamInfo; 16], ranges: &[GpuDrawRange],
+        index_update: GpuBufferUpdate, indices: &[u16])
         -> ComResult<ComBox<IGpuGeometry>, Status>;
-    /// Replace whole 16-bit indices at the slice's element offset.
+    /// Build geometry with private unsigned int indices.
+    fn create_indexed_geometry_u32(&mut self, resources: &IRenderResources, primitive: GpuPrimitiveState,
+        slot0: ComOption<&IGpuBuffer>, slot1: ComOption<&IGpuBuffer>,
+        slot2: ComOption<&IGpuBuffer>, slot3: ComOption<&IGpuBuffer>,
+        slot4: ComOption<&IGpuBuffer>, slot5: ComOption<&IGpuBuffer>,
+        slot6: ComOption<&IGpuBuffer>, slot7: ComOption<&IGpuBuffer>,
+        slot8: ComOption<&IGpuBuffer>, slot9: ComOption<&IGpuBuffer>,
+        slot10: ComOption<&IGpuBuffer>, slot11: ComOption<&IGpuBuffer>,
+        slot12: ComOption<&IGpuBuffer>, slot13: ComOption<&IGpuBuffer>,
+        slot14: ComOption<&IGpuBuffer>, slot15: ComOption<&IGpuBuffer>,
+        streams: [GpuVertexStreamInfo; 16], ranges: &[GpuDrawRange],
+        index_update: GpuBufferUpdate, indices: &[u32])
+        -> ComResult<ComBox<IGpuGeometry>, Status>;
+    /// Logical values only. No getter exposes an index allocation.
+    fn geometry_info(&mut self, geometry: &IGpuGeometry) -> ComResult<GpuGeometryInfo, Status>;
+    /// Read one occupied logical slot.
+    fn geometry_stream(&mut self, geometry: &IGpuGeometry, slot: u32) -> ComResult<GpuVertexStreamInfo, Status>;
+    /// Read a declared range in the original units.
+    fn geometry_range(&mut self, geometry: &IGpuGeometry, ordinal: u32) -> ComResult<GpuDrawRange, Status>;
+
+    /// Offsets count indices of the original width. Validate before changing any version.
+    fn update_indices_u8(&mut self, geometry: &mut IGpuGeometry, indices: &[u8]) -> ComResult<(), Status>;
+    /// Patch complete unsigned short indices at the supplied element offset.
     fn update_indices_u16(&mut self, geometry: &mut IGpuGeometry, indices: &[u16]) -> ComResult<(), Status>;
-    /// Replace whole 32-bit indices at the slice's element offset.
+    /// Patch complete unsigned int indices at the supplied element offset.
     fn update_indices_u32(&mut self, geometry: &mut IGpuGeometry, indices: &[u32]) -> ComResult<(), Status>;
 
     /// Start the next view of this frame. Only one may be active at a time.

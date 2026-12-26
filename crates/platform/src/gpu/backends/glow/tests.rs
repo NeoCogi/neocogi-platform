@@ -1048,6 +1048,11 @@ fn unsubmitted_target_variants_release_the_source_and_all_charges() {
         assert_eq!(gpu.live_bytes(resources.as_com_ref()).unwrap(), 0);
         assert_eq!(gpu.recording_usage(resources.as_com_ref()).unwrap(), (0, 0));
     }
+    // SAFETY: the test owns this current native ES context. Deliberately
+    // leave fixed restart enabled before drawing the real vertex 65535.
+    unsafe {
+        renderer.gl.enable(glow::PRIMITIVE_RESTART_FIXED_INDEX);
+    }
     let owner = sampled::zero_storage_block(&mut gpu, &resources);
     let prepared = renderer.prepare_block(&gpu.block_snapshot(owner.as_com_ref()).unwrap(), true).unwrap();
     let output = renderer.create_render_texture(Size { width: 8, height: 8 }).unwrap();

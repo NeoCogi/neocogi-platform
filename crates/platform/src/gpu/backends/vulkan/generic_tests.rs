@@ -758,21 +758,30 @@ fn indexed_texture_case(operation: GpuBlendEquation, imported: bool) {
         )
         .into_result()
         .unwrap();
-    use neocogi_platform::render::geometry::{create_geometry, GeometryDesc, VertexStream};
+    use neocogi_platform::render::geometry::{create_geometry, GpuGeometryDesc, GpuVertexStream, GpuIndexDesc, GpuIndexData};
     // A nonzero first index exercises element-to-byte conversion in native replay.
     let geometry = create_geometry(
-        gpu.encoder(),
+        &mut gpu.encoder(),
         resources.as_com_ref(),
-        GeometryDesc::IndexedU16 {
-            streams: &[VertexStream {
-                slot: 3,
-                buffer: vertices.as_com_ref(),
-                stream: GpuVertexStreamInfo { offset: 0, stride: 12, element_count: 4 },
-            }],
-            indices: &[3, 0, 1, 2, 0, 2, 3],
-            update: GpuBufferUpdate::Static,
+        GpuGeometryDesc {
+            primitive: Default::default(),
+            streams: &[
+                None,
+                None,
+                None,
+                Some(GpuVertexStream {
+                    buffer: vertices.as_com_ref(),
+                    offset: 0,
+                    stride: 12,
+                    element_count: 4,
+                }),
+            ],
+            indices: Some(GpuIndexDesc {
+                data: GpuIndexData::U16(&[3, 0, 1, 2, 0, 2, 3]),
+                update: GpuBufferUpdate::Static,
+            }),
+            ranges: &[GpuDrawRange { first: 1, count: 6 }],
         },
-        &[GpuDrawRange { first: 1, count: 6 }],
     )
     .unwrap();
     let mut image = gpu

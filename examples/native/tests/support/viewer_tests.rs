@@ -765,20 +765,19 @@ fn normals_preserve_rotation_mirroring_and_skin_interpolation() {
         )
         .unwrap();
         let geometry = create_geometry(
-            target.device.query_mut().unwrap(),
+            &mut target.device.query_mut().unwrap(),
             resources.as_com_ref(),
-            GeometryDesc::Vertices {
-                streams: &[VertexStream {
-                    slot: 0,
+            GpuGeometryDesc {
+                primitive: Default::default(),
+                streams: &[Some(GpuVertexStream {
                     buffer: vertices.as_com_ref(),
-                    stream: GpuVertexStreamInfo {
-                        offset: 0,
-                        stride: VERTEX_STRIDE,
-                        element_count: primitive.vertices.len().try_into().unwrap(),
-                    },
-                }],
+                    offset: 0,
+                    stride: VERTEX_STRIDE,
+                    element_count: primitive.vertices.len().try_into().unwrap(),
+                })],
+                indices: None,
+                ranges: &[GpuDrawRange { first: 0, count: 3 }],
             },
-            &[GpuDrawRange { first: 0, count: 3 }],
         )
         .unwrap();
         let mut skin = Vec::new();

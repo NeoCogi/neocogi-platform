@@ -319,7 +319,7 @@ can constrain it further. The dimension comes from the current ES context,
 Vulkan physical device or granted wgpu device. Check before data callbacks
 and on resize, including the nonzero side of a suspended surface.
 
-Current layouts allow 16 attributes, 8 streams, a maximum stride of 252
+Current layouts allow 16 attributes, up to 16 streams, a maximum stride of 252
 bytes and a highest element index of 0x00ff_ffff. Each stage exposes four
 texture and sampler pairs and four uniform blocks. Each block can bind up to
 16 KiB at a 256-byte aligned offset. The current target has one color slot
@@ -389,10 +389,17 @@ completion report cannot be delivered.
 ## Geometry, ranges and instances
 
 Create one `IGpuGeometry` for a mesh or a collection of submeshes with the
-same vertex streams. Pass `GeometryDesc::Vertices`, `IndexedU16` or
-`IndexedU32` to [create_geometry](../../crates/platform-contracts/src/render/geometry.rs).
-The helper expands up to eight distinct slots into the encoder's single
-creation call. It borrows each original buffer and the input slices only
+same vertex streams. Pass a `GpuGeometryDesc` to
+[create_geometry](../../crates/platform-contracts/src/render/geometry.rs).
+Its `streams` slice uses the slot number as the subscript. Leave a hole
+with `None`. The helper expands up to sixteen entries into separate
+authenticated buffer borrows in a single call. Use slots below `GpuLimits.streams`. Native wgpu requests up to sixteen
+and reports the number granted by its device.
+Omit `indices` for direct ranges or supply a `GpuIndexDesc` with
+`GpuIndexData::U8`, `U16` or `U32` and an independent write policy.
+The default primitive is independent triangles with restart disabled.
+Other modes currently report `RENDER_E_UNSUPPORTED`. Restart requires
+indexed geometry. It borrows each original buffer and the input slices only
 until that call returns. All resources must belong to the same device and
 open group. Rebuild clients and native plugins together for this ABI.
 The [Vulkan measurements](../benchmarks/geometry-2026-12-25.md) cover the
@@ -414,14 +421,20 @@ for an empty range. With no streams, direct ranges fit a signed 32-bit end.
 For indexed meshes, supply a nonempty typed slice at creation. The device
 validates **every** index once, including gaps. Each value must fit the
 shortest remaining vertex stream and be below `1 << 24` even with no streams.
-The all-ones restart marker for the selected width is reserved. Index data and the range table
+With restart disabled, 255 and 65,535 are ordinary vertex indices. U8
+widens to U16. On a target with mandatory fixed restart, U16 widens to
+U32 when the stream capacity allows index 65,535, including future
+updates. Read `geometry_info`, `geometry_range` and `geometry_stream`
+to inspect the original descriptor. A hole returns `NC_E_INVALID_ARG`
+and a slot outside the sixteen-entry table returns `NC_E_OUT_OF_RANGE`.
+The original and widened index data and the range table
 each have a 64 MiB limit. The driver creates native buffers lazily.
 
 | Operation | Units and effect |
 |---|---|
 | `bind_instance_buffer(view, slot, buffer, stream)` | Observe a vertex buffer weakly with an explicit offset, stride and count. The next consuming draw checks the public handle again. |
 | `draw_geometry(view, geometry, range_index, instances)` | Select one range by zero-based ordinal and capture the current versions. |
-| `update_indices_u16(geometry, data)` or `update_indices_u32(geometry, data)` | Use the original width. The offset counts index elements. Validate only the supplied values. |
+| `update_indices_u8(geometry, data)`, `update_indices_u16(geometry, data)` or `update_indices_u32(geometry, data)` | Use the original width. The offset counts index elements. Validate only the supplied values. |
 | `draw(view, vertices, instances, first_vertex)` | Record a procedural draw with no declared streams. |
 
 At draw time, the pipeline determines the step mode of each slot. Its
@@ -441,7 +454,7 @@ range. Replay never follows a public geometry handle or reads indices to
 validate the draw.
 
 One logical vertex buffer and each geometry count once toward `resources`.
-Private indices require no extra resource. The eight stream entries, range
+Private indices require no extra resource. The sixteen stream entries, range
 table and every private index slot count toward `live_bytes`. Captured
 versions retain their charges through completion. The range table can be
 released as soon as the device collects the geometry.
@@ -463,7 +476,7 @@ width, ranges or stream membership requires a new geometry.
 | Foreign or unregistered object, wrong group | `RENDER_E_OWNER` |
 | Closed group, expired required binding or dropped frame | `NC_E_DROPPED` |
 | Missing stream or pipeline, procedural draw with streams, index update on direct geometry | `RENDER_E_STATE` |
-| Duplicate or extra stream, missing vertex usage, wrong stride or width, restart marker, empty initial indices or range list, nonzero creation slice offset | `NC_E_INVALID_ARG` |
+| Extra stream, missing vertex usage, wrong stride or width, restart on direct geometry, empty initial indices or range list, nonzero creation slice offset | `NC_E_INVALID_ARG` |
 | Unknown update tag rejected by the generated decoder before dispatch | `NC_E_INVALID_TAG` |
 | Invalid element, base, ordinal, extent, arithmetic or quota | `NC_E_OUT_OF_RANGE` |
 | Static indices or missing write permission | `RENDER_E_PERMISSION` |
@@ -493,8 +506,8 @@ declare those attributes at offsets 0 and 12 with stride 16.
 ```rust,no_run
 use neocogi_com_sdk::{ComArc, ComBox, ComMut, NcCopyFromBufferOffset, NcStatus};
 use neocogi_platform_contracts::render::{
-    abi::{GpuBufferUpdate, GpuDrawRange, GpuVertexStreamInfo, IGpuGeometryAbi, IRenderEncoderAbi, IRenderResourcesAbi, IRenderViewAbi},
-    geometry::{create_geometry, GeometryDesc, VertexStream},
+    abi::{GpuBufferUpdate, GpuDrawRange, IGpuGeometryAbi, IRenderEncoderAbi, IRenderResourcesAbi, IRenderViewAbi},
+    geometry::{create_geometry, GpuGeometryDesc, GpuVertexStream, GpuIndexDesc, GpuIndexData},
     buffer::{GpuElement, TypedGpuBuffer, TypedGpuBufferDesc, TypedGpuBufferFactory},
 };
 
@@ -527,24 +540,28 @@ fn create_vertices(
 
 /// Build two submeshes over the first four complete records of a shared buffer.
 fn create_quad(
-    encoder: ComMut<'_, IRenderEncoderAbi>,
+    mut encoder: ComMut<'_, IRenderEncoderAbi>,
     resources: &ComArc<IRenderResourcesAbi>,
     vertices: &TypedGpuBuffer<Vertex>,
 ) -> Result<ComBox<IGpuGeometryAbi>, NcStatus> {
-    let streams = [VertexStream {
-        slot: 0,
+    let streams = [Some(GpuVertexStream {
         buffer: vertices.as_gpu_buffer(),
-        stream: GpuVertexStreamInfo { offset: 0, stride: 16, element_count: 4 },
-    }];
+        offset: 0,
+        stride: 16,
+        element_count: 4,
+    })];
     create_geometry(
-        encoder,
+        &mut encoder,
         resources.as_com_ref(),
-        GeometryDesc::IndexedU16 {
+        GpuGeometryDesc {
+            primitive: Default::default(),
             streams: &streams,
-            indices: &[0, 1, 2, 2, 3, 0],
-            update: GpuBufferUpdate::Dynamic,
+            indices: Some(GpuIndexDesc {
+                data: GpuIndexData::U16(&[0, 1, 2, 2, 3, 0]),
+                update: GpuBufferUpdate::Dynamic,
+            }),
+            ranges: &[GpuDrawRange { first: 0, count: 3 }, GpuDrawRange { first: 3, count: 3 }],
         },
-        &[GpuDrawRange { first: 0, count: 3 }, GpuDrawRange { first: 3, count: 3 }],
     )
 }
 

@@ -25,6 +25,16 @@ pub enum IndexFormat {
     U32,
 }
 
+impl IndexFormat {
+    /// Byte stride of one backend element, after any widening.
+    pub(crate) fn width(self) -> usize {
+        match self {
+            Self::U16 => 2,
+            Self::U32 => 4,
+        }
+    }
+}
+
 /// One captured index stream; base vertex and first instance are always zero.
 pub struct IndexBinding<B: crate::gpu::native::NativeResources> {
     /// Exact admitted immutable index bytes.

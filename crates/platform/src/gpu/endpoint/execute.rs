@@ -118,6 +118,12 @@ impl NativeDevice {
         let identity = new_driver_identity();
         let extent = ComArc::try_new(Extent { identity: identity.clone(), drawable })?;
         let device = Self {
+            #[cfg(feature = "wgpu")]
+            limits: GpuLimits {
+                streams: driver.core_ref().max_streams(),
+                ..capabilities::limits(max_side)
+            },
+            #[cfg(not(feature = "wgpu"))]
             limits: capabilities::limits(max_side),
             #[cfg(feature = "extended-rendering")]
             work: completion::Queue::new(),

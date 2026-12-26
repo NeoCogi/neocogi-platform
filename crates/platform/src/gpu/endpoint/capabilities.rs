@@ -8,7 +8,7 @@ use neocogi_com_sdk::NC_E_OUT_OF_RANGE;
 pub(super) fn limits(max_2d: u32) -> GpuLimits {
     GpuLimits {
         attributes: 16,
-        streams: 8,
+        streams: 16,
         max_stride: 252,
         max_element_index: (1 << 24) - 1,
         textures_per_stage: 4,

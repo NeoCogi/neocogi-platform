@@ -66,6 +66,11 @@ impl Core {
         self.device.limits().max_texture_dimension_2d
     }
 
+    /// Only slots enabled when requesting this device can be used by its pipelines.
+    pub(crate) fn max_streams(&self) -> u32 {
+        self.device.limits().max_vertex_buffers.min(16)
+    }
+
     /// Takes one compatible device/queue pair. The device-loss callback belongs exclusively to Core.
     pub(in crate::gpu::backends::wgpu) fn new(device: wgpu::Device, queue: wgpu::Queue) -> Rc<Self> {
         // Record the granted device's backend and driver for native qualification runs.
@@ -362,7 +367,10 @@ impl WgpuRenderer {
         let (device, queue) = pollster::block_on(adapter.request_device(&wgpu::DeviceDescriptor {
             label: Some("neocogi.wgpu.device"),
             required_features: wgpu::Features::empty(),
-            required_limits: wgpu::Limits::default(),
+            required_limits: wgpu::Limits {
+                max_vertex_buffers: adapter.limits().max_vertex_buffers.min(16),
+                ..wgpu::Limits::default()
+            },
             experimental_features: wgpu::ExperimentalFeatures::disabled(),
             memory_hints: wgpu::MemoryHints::Performance,
             trace: wgpu::Trace::Off,

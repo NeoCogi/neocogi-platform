@@ -29,7 +29,7 @@ pub mod prelude {
 #[allow(clippy::len_without_is_empty, reason = "IDL collections use len/get; checking zero needs no extra ABI call")]
 #[expect(
     clippy::too_many_arguments,
-    reason = "generated geometry constructors pass the eight optional vertex stream handles separately"
+    reason = "generated geometry constructors pass the sixteen optional vertex stream handles separately"
 )]
 pub mod abi;
 /// Typed factories and mapped element access above the untyped resource driver.

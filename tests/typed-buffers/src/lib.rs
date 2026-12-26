@@ -9,7 +9,7 @@ mod tests {
     use neocogi_com_sdk::*;
     use neocogi_platform::render::{
         abi::*,
-        geometry::{create_geometry, GeometryDesc, VertexStream},
+        geometry::{create_geometry, GpuGeometryDesc, GpuVertexStream, GpuIndexDesc, GpuIndexData},
         buffer::{GpuElement, TypedGpuBuffer, TypedGpuBufferFactory, TypedGpuBufferDesc},
     };
 
@@ -96,22 +96,22 @@ mod tests {
         // Geometry accepts the application's original registration. Keeping a
         // mesh alive must not freeze the wrapper's dynamic vertex slot.
         let mesh = create_geometry(
-            gpu.encoder(),
+            &mut gpu.encoder(),
             resources.as_com_ref(),
-            GeometryDesc::IndexedU16 {
-                streams: &[VertexStream {
-                    slot: 0,
+            GpuGeometryDesc {
+                primitive: Default::default(),
+                streams: &[Some(GpuVertexStream {
                     buffer: underlying,
-                    stream: GpuVertexStreamInfo {
-                        offset: size_of::<Point>() as u64,
-                        stride: size_of::<Point>() as u32,
-                        element_count: 3,
-                    },
-                }],
-                indices: &[0, 1, 2],
-                update: GpuBufferUpdate::Static,
+                    offset: size_of::<Point>() as u64,
+                    stride: size_of::<Point>() as u32,
+                    element_count: 3,
+                })],
+                indices: Some(GpuIndexDesc {
+                    data: GpuIndexData::U16(&[0, 1, 2]),
+                    update: GpuBufferUpdate::Static,
+                }),
+                ranges: &[GpuDrawRange { first: 0, count: 3 }],
             },
-            &[GpuDrawRange { first: 0, count: 3 }],
         )
         .unwrap();
         wrapper

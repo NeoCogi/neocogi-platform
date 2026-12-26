@@ -5,7 +5,7 @@ use crate::gpu::command::{DrawRange, IndexBinding, IndexFormat, VertexBinding};
 use buffer::UploadBytes;
 
 /// One entry per physical slot. Borrowed only during construction.
-pub(crate) type VertexInputs<'a> = [Option<ComRef<'a, IGpuBufferAbi>>; 8];
+pub(crate) type VertexInputs<'a> = [Option<ComRef<'a, IGpuBufferAbi>>; 16];
 
 /// A logical vertex stream, independent of the current upload version.
 struct Stream {
@@ -19,8 +19,10 @@ struct Stream {
 pub(crate) struct Geometry<B: NativeResources> {
     /// Resources and the recording view must belong to this group.
     pub(crate) domain: Rc<ResourceGroup<B>>,
+    /// Logical order independent of physical assembly.
+    pub(crate) primitive: GpuPrimitiveState,
     /// Physical slots are stable across all compatible pipelines.
-    streams: [Option<Stream>; 8],
+    streams: [Option<Stream>; 16],
     /// Exclusive upper bound. Vertex-ID shaders can omit all streams.
     capacity: Option<u32>,
     /// Caller order defines stable range numbers for this handle.
@@ -39,12 +41,19 @@ impl<B: NativeResources> Geometry<B> {
     pub(crate) fn new(
         resources: &mut ResourceManager<B>,
         domain: Rc<ResourceGroup<B>>,
+        primitive: GpuPrimitiveState,
         buffers: VertexInputs<'_>,
-        spans: [GpuVertexStreamInfo; 8],
+        spans: [GpuVertexStreamInfo; 16],
         ranges: &[GpuDrawRange],
         data: Option<(GpuBufferUpdate, IndexData<'_>)>,
     ) -> Result<Self, NcStatus> {
         domain.ensure_open()?;
+        if primitive.restart && data.is_none() {
+            return Err(NC_E_INVALID_ARG);
+        }
+        if primitive.topology != GpuPrimitiveTopology::Triangles || primitive.restart {
+            return Err(RENDER_E_UNSUPPORTED);
+        }
         if ranges.is_empty() {
             return Err(NC_E_INVALID_ARG);
         }
@@ -52,7 +61,7 @@ impl<B: NativeResources> Geometry<B> {
         if range_bytes > MAX_BUFFER_BYTES {
             return Err(NC_E_OUT_OF_RANGE);
         }
-        let mut streams = [const { None }; 8];
+        let mut streams = [const { None }; 16];
         let mut capacity: Option<u32> = None;
         for (slot, input) in buffers.into_iter().enumerate() {
             let span = spans[slot];
@@ -91,6 +100,7 @@ impl<B: NativeResources> Geometry<B> {
         saved.extend_from_slice(ranges);
         Ok(Self {
             domain,
+            primitive,
             streams,
             capacity,
             ranges: saved,
@@ -104,7 +114,7 @@ impl<B: NativeResources> Geometry<B> {
     pub(crate) fn update_indices(&mut self, first: u64, data: IndexData<'_>) -> Result<(), NcStatus> {
         self.domain.ensure_open()?;
         let indices = self.indices.as_mut().ok_or(RENDER_E_STATE)?;
-        if data.format() != indices.format {
+        if data.format() != indices.source {
             return Err(NC_E_INVALID_ARG);
         }
         if !self.domain.permissions.write_resources || indices.update == GpuBufferUpdate::Static {
@@ -113,14 +123,54 @@ impl<B: NativeResources> Geometry<B> {
         indices.patch(&self.domain.account, first, self.capacity, data)
     }
 
+    /// Describe only declared input, irrespective of the native index width.
+    pub(crate) fn info(&self) -> GpuGeometryInfo {
+        let mut stream_mask = 0;
+        for (slot, stream) in self.streams.iter().enumerate() {
+            if stream.is_some() {
+                stream_mask |= 1 << slot;
+            }
+        }
+        GpuGeometryInfo {
+            primitive: self.primitive,
+            stream_mask,
+            range_count: self.ranges.len() as u32,
+            vertex_capacity: self.capacity.into(),
+            indices: self
+                .indices
+                .as_ref()
+                .map(|b| GpuIndexInfo {
+                    format: b.source,
+                    update: b.update,
+                    element_count: b.capacity,
+                })
+                .into(),
+        }
+    }
+
+    /// A hole is not a binding. Keep it distinct from a slot beyond the table.
+    pub(crate) fn stream(&self, slot: u32) -> Result<GpuVertexStreamInfo, NcStatus> {
+        self.streams
+            .get(slot as usize)
+            .ok_or(NC_E_OUT_OF_RANGE)?
+            .as_ref()
+            .map(|s| s.span)
+            .ok_or(NC_E_INVALID_ARG)
+    }
+
+    /// Original source units are stable across all index patches.
+    pub(crate) fn range(&self, ordinal: u32) -> Result<GpuDrawRange, NcStatus> {
+        self.ranges.get(ordinal as usize).copied().ok_or(NC_E_OUT_OF_RANGE)
+    }
+
     /// Admission charges only a count from the immutable range table.
     pub(crate) fn count(&self, ordinal: u32) -> Result<u32, NcStatus> {
-        self.ranges.get(ordinal as usize).map(|range| range.count).ok_or(NC_E_OUT_OF_RANGE)
+        Ok(self.range(ordinal)?.count)
     }
 
     /// Select this geometry's own range and index slot after storage selection.
     pub(crate) fn capture(&self, ordinal: u32, instances: u32) -> Result<(DrawRange, Option<IndexBinding<B>>), NcStatus> {
-        let &GpuDrawRange { first, count } = self.ranges.get(ordinal as usize).ok_or(NC_E_OUT_OF_RANGE)?;
+        let GpuDrawRange { first, count } = self.range(ordinal)?;
         Ok(match &self.indices {
             Some(indices) => (DrawRange::Indices { first, count, instances }, Some(indices.capture())),
             None => (DrawRange::Vertices { first, count, instances }, None),
@@ -157,6 +207,8 @@ impl<B: NativeResources> Geometry<B> {
 
 /// Typed, call-scoped input. Dispatch once for each slice.
 pub(crate) enum IndexData<'a> {
+    /// Byte elements widen to at least sixteen bits for native binding.
+    U8(&'a [u8]),
     /// Unsigned 16-bit element numbers.
     U16(&'a [u16]),
     /// Unsigned 32-bit element numbers.
@@ -171,24 +223,28 @@ thread_local! {
 
 impl IndexData<'_> {
     /// Width is fixed by the creation method.
-    fn format(&self) -> IndexFormat {
+    fn format(&self) -> GpuIndexFormat {
         match self {
-            Self::U16(_) => IndexFormat::U16,
-            Self::U32(_) => IndexFormat::U32,
+            Self::U8(_) => GpuIndexFormat::U8,
+            Self::U16(_) => GpuIndexFormat::U16,
+            Self::U32(_) => GpuIndexFormat::U32,
         }
     }
     /// Offsets and lengths count whole elements.
     fn len(&self) -> usize {
         match self {
+            Self::U8(v) => v.len(),
             Self::U16(v) => v.len(),
             Self::U32(v) => v.len(),
         }
     }
-    /// Convert element ranges to little-endian byte intervals after validation.
-    fn width(&self) -> usize {
+    /// WebGL reserves 65535 even when the input has no restart markers. Pick
+    /// a width that can also represent every legal future dynamic patch.
+    fn physical(&self, fixed_restart: bool, capacity: Option<u32>) -> IndexFormat {
         match self {
-            Self::U16(_) => 2,
-            Self::U32(_) => 4,
+            Self::U8(_) => IndexFormat::U16,
+            Self::U16(_) if !fixed_restart || capacity.is_some_and(|n| n <= u16::MAX.into()) => IndexFormat::U16,
+            _ => IndexFormat::U32,
         }
     }
     /// Cap logical bytes independently of physical alignment padding.
@@ -196,7 +252,14 @@ impl IndexData<'_> {
         if self.len() == 0 {
             return Err(NC_E_INVALID_ARG);
         }
-        if self.len() > MAX_BUFFER_BYTES / self.width() {
+        if self.len()
+            > MAX_BUFFER_BYTES
+                / match self {
+                    Self::U8(_) => 1,
+                    Self::U16(_) => 2,
+                    Self::U32(_) => 4,
+                }
+        {
             return Err(NC_E_OUT_OF_RANGE);
         }
         Ok(self.len() as u32)
@@ -205,25 +268,30 @@ impl IndexData<'_> {
     /// Vertex-ID draws still obey the portable 24-bit Vulkan index ceiling.
     fn validate(&self, capacity: Option<u32>) -> Result<(), NcStatus> {
         let limit = capacity.unwrap_or(1 << 24).min(1 << 24);
-        let check = |index: u32, restart: u32| {
+        let check = |index: u32| {
             #[cfg(test)]
             VALIDATED.set(VALIDATED.get() + 1);
-            if index == restart {
-                Err(NC_E_INVALID_ARG)
-            } else if index >= limit {
-                Err(NC_E_OUT_OF_RANGE)
-            } else {
-                Ok(())
-            }
+            if index >= limit { Err(NC_E_OUT_OF_RANGE) } else { Ok(()) }
         };
         match self {
-            Self::U16(data) => data.iter().try_for_each(|&i| check(u32::from(i), u32::from(u16::MAX))),
-            Self::U32(data) => data.iter().try_for_each(|&i| check(i, u32::MAX)),
+            Self::U8(data) => data.iter().try_for_each(|&i| check(u32::from(i))),
+            Self::U16(data) => data.iter().try_for_each(|&i| check(u32::from(i))),
+            Self::U32(data) => data.iter().copied().try_for_each(check),
         }
     }
     /// The destination has already been checked and exclusively borrowed.
-    fn copy_to(&self, bytes: &mut [u8]) {
+    fn copy_to(&self, format: IndexFormat, bytes: &mut [u8]) {
         match self {
+            Self::U8(values) => {
+                for (out, index) in bytes.as_chunks_mut::<2>().0.iter_mut().zip(*values) {
+                    *out = u16::from(*index).to_le_bytes();
+                }
+            }
+            Self::U16(values) if format == IndexFormat::U32 => {
+                for (out, index) in bytes.as_chunks_mut::<4>().0.iter_mut().zip(*values) {
+                    *out = u32::from(*index).to_le_bytes();
+                }
+            }
             Self::U16(values) => {
                 for (out, index) in bytes.as_chunks_mut::<2>().0.iter_mut().zip(*values) {
                     *out = index.to_le_bytes();
@@ -240,6 +308,8 @@ impl IndexData<'_> {
 
 /// Owned by one geometry. No public byte upload or buffer registration exists.
 struct IndexBuffer<B: NativeResources> {
+    /// Width of all future application patches.
+    source: GpuIndexFormat,
     /// Native binding width selected once.
     format: IndexFormat,
     /// Fixed element count, without native padding.
@@ -259,7 +329,11 @@ impl<B: NativeResources> IndexBuffer<B> {
             return Err(NC_E_INVALID_ARG);
         }
         let capacity = data.capacity()?;
-        let len = capacity as usize * data.width();
+        let format = data.physical(cfg!(target_arch = "wasm32"), vertices);
+        let len = capacity as usize * format.width();
+        if len > MAX_BUFFER_BYTES {
+            return Err(NC_E_OUT_OF_RANGE);
+        }
         let storage = VersionedStorage::new(
             update,
             len,
@@ -267,7 +341,7 @@ impl<B: NativeResources> IndexBuffer<B> {
                 let charge = Rc::new(domain.account.bytes(len)?);
                 let mut bytes = UploadBytes::new(len)?;
                 data.validate(vertices)?;
-                data.copy_to(bytes.bytes_mut());
+                data.copy_to(format, bytes.bytes_mut());
                 Ok(BufferVersion::linear(
                     domain,
                     key,
@@ -280,7 +354,8 @@ impl<B: NativeResources> IndexBuffer<B> {
             &domain.account,
         )?;
         Ok(Self {
-            format: data.format(),
+            source: data.format(),
+            format,
             capacity,
             update,
             storage,
@@ -298,9 +373,9 @@ impl<B: NativeResources> IndexBuffer<B> {
             return Ok(());
         }
         data.validate(vertices)?;
-        let start = first as usize * data.width();
-        let end = end as usize * data.width();
-        self.storage.patch(account, |bytes| data.copy_to(&mut bytes[start..end]))
+        let start = first as usize * self.format.width();
+        let end = end as usize * self.format.width();
+        self.storage.patch(account, |bytes| data.copy_to(self.format, &mut bytes[start..end]))
     }
 
     /// Capture exactly the version visible at draw admission.

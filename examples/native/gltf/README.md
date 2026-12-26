@@ -207,7 +207,7 @@ the full inventory, and NCB conversion preserves the original indices and data.
 The [viewer](../../viewer/implementation/src/presentation.rs) creates one
 [geometry](../../../docs/contracts/GPU_RENDERING.md#geometry-ranges-and-instances)
 per visible primitive. It passes the CPU index slice directly to
-`GeometryDesc::IndexedU32`, using static indices and a single range over
+`GpuIndexData::U32` in a `GpuGeometryDesc` with static indices and a single range over
 the complete triangle list. Each geometry shares the 64-byte vertex records
 and keeps them alive after the temporary vertex handle is released.
 All four mesh pipelines use that same stream layout. Each frame updates

@@ -205,10 +205,21 @@ impl Default for GpuBlendState {
     }
 }
 
+impl Default for GpuPrimitiveState {
+    /// Ordinary independent triangles with every index interpreted as a vertex.
+    fn default() -> Self {
+        Self {
+            topology: GpuPrimitiveTopology::Triangles,
+            restart: false,
+        }
+    }
+}
+
 impl Default for GpuPipelineInfo {
     /// A procedural triangle pipeline with no declared inputs and no depth effects.
     fn default() -> Self {
         Self {
+            primitive: GpuPrimitiveState::default(),
             blend: GpuBlendState::default(),
             color_write: 15,
             depth_write: false,

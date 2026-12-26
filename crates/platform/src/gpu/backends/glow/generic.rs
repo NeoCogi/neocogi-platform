@@ -900,6 +900,10 @@ impl Executor {
             unsafe {
                 gl.enable(glow::SCISSOR_TEST);
                 gl.scissor(clip.x as i32, y as i32, clip.width as i32, clip.height as i32);
+                // Native ES may inherit fixed restart from the host. WebGL
+                // always reserves this value and receives widened indices.
+                #[cfg(not(target_arch = "wasm32"))]
+                gl.disable(glow::PRIMITIVE_RESTART_FIXED_INDEX);
                 gl.disable(glow::RASTERIZER_DISCARD);
                 gl.disable(glow::STENCIL_TEST);
                 gl.disable(glow::DITHER);

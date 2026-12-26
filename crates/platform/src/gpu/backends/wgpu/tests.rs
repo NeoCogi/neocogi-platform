@@ -149,6 +149,7 @@ fn independent_texture_frames_preserve_pixels_and_native_surface_configuration()
     assert_eq!(pixels(&renderer, &empty), [0; 4]);
     let source = [255, 0, 0, 255, 0, 255, 0, 255, 0, 0, 255, 255, 255, 255, 0, 255];
     let mut gpu = crate::gpu::testing::TestDevice::<crate::gpu::backends::wgpu::Backend>::new(renderer.core()).unwrap();
+    gpu.set_stream_limit(renderer.core_ref().max_streams());
     let domain = gpu
         .group(
             Default::default(),

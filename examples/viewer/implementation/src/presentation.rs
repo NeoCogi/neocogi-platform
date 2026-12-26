@@ -6,7 +6,7 @@ use material::{AtlasLayout, Tile};
 use neocogi_com_sdk::{ComResult, ComMut, ComBox, ComArc, NcCopyFromBufferOffset, NcStatus, com_object};
 use neocogi_platform_contracts::render::{abi::*, platform::*};
 use neocogi_platform_contracts::render::source::{Bytes, PipelineDesc};
-use neocogi_platform_contracts::render::geometry::{create_geometry, GeometryDesc, VertexStream};
+use neocogi_platform_contracts::render::geometry::{create_geometry, GpuGeometryDesc, GpuVertexStream, GpuIndexDesc, GpuIndexData};
 use neocogi_platform_contracts::render::buffer::{TypedGpuBuffer, TypedGpuBufferDesc, TypedGpuBufferFactory};
 use scene::{MAX_JOINTS, Scene, VERTEX_STRIDE, floats, matrix_bytes};
 use std::{
@@ -323,25 +323,25 @@ impl Graphics {
                 update: GpuBufferUpdate::Static,
             };
             let vertices = buffer(encoder.as_com_mut(), resources, shape, vertices)?;
-            let streams = [VertexStream {
-                slot: 0,
+            let streams = [Some(GpuVertexStream {
                 buffer: vertices.as_com_ref(),
-                stream: GpuVertexStreamInfo {
-                    offset: 0,
-                    stride: VERTEX_STRIDE,
-                    element_count,
-                },
-            }];
+                offset: 0,
+                stride: VERTEX_STRIDE,
+                element_count,
+            })];
             let count = primitive.indices.len().try_into().map_err(|_| neocogi_com_sdk::NC_E_OUT_OF_RANGE)?;
             let geometry = create_geometry(
-                encoder.as_com_mut(),
+                &mut encoder.as_com_mut(),
                 resources.as_com_ref(),
-                GeometryDesc::IndexedU32 {
+                GpuGeometryDesc {
+                    primitive: Default::default(),
                     streams: &streams,
-                    indices: &primitive.indices,
-                    update: GpuBufferUpdate::Static,
+                    indices: Some(GpuIndexDesc {
+                        data: GpuIndexData::U32(&primitive.indices),
+                        update: GpuBufferUpdate::Static,
+                    }),
+                    ranges: &[GpuDrawRange { first: 0, count }],
                 },
-                &[GpuDrawRange { first: 0, count }],
             )?;
             meshes.push(Mesh {
                 material: primitive.material,

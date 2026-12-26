@@ -15,12 +15,13 @@ pub(crate) fn create<B: crate::gpu::native::NativeResources>(
     manager: &resource::ResourceManager<B>,
     domain: &Rc<ResourceGroup<B>>,
     info: GpuPipelineInfo,
+    limits: &GpuLimits,
     source: ComRef<'_, IGpuPipelineSourceAbi>,
     vertex: ComRef<'_, IGpuShaderAbi>,
     fragment: ComRef<'_, IGpuShaderAbi>,
 ) -> Result<resource::PipelineObject<B>, NcStatus> {
     domain.ensure_open()?;
-    validate_state(info)?;
+    validate_state(info, limits)?;
     // Validate syntax first, then authorization. A zero color mask and Always/no-write depth state
     // need no attachment permissions; this permits color-only composition and independent depth work.
     let permissions = domain.permissions;
@@ -58,7 +59,7 @@ pub(crate) fn create<B: crate::gpu::native::NativeResources>(
     let attributes = attributes.into_vec();
     let bindings = bindings.into_vec();
     for (index, layout) in layouts.iter().enumerate() {
-        if layout.slot >= 8
+        if layout.slot >= limits.streams
             || layout.stride == 0
             || layout.stride > 252
             || layout.stride % 4 != 0
@@ -158,8 +159,11 @@ pub(crate) fn vertex_format(format: GpuVertexFormat) -> Result<(u32, u32, IoShap
 }
 
 /// Rejects every unknown open-enum/fixed-state value before dispatching native API mappings.
-fn validate_state(info: GpuPipelineInfo) -> Result<(), NcStatus> {
-    if info.vertex_buffer_count > 8 || info.attribute_count > 16 || info.binding_count > 16 {
+fn validate_state(info: GpuPipelineInfo, limits: &GpuLimits) -> Result<(), NcStatus> {
+    if info.primitive.topology != GpuPrimitiveTopology::Triangles || info.primitive.restart {
+        return Err(RENDER_E_UNSUPPORTED);
+    }
+    if info.vertex_buffer_count > limits.streams || info.attribute_count > limits.attributes || info.binding_count > limits.total_bindings {
         return Err(NC_E_OUT_OF_RANGE);
     }
     if info.color_write & !0xf != 0

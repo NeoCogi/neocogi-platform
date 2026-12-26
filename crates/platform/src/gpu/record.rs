@@ -496,7 +496,7 @@ pub(crate) struct Recorder<B: crate::gpu::native::NativeResources> {
     stack: ViewStack,
     /// Pipeline binding is observed weakly until each draw captures it.
     pipeline: Option<Binding<IGpuPipelineAbi>>,
-    /// Fixed eight slots, indexed by physical pipeline slot.
+    /// Fixed sixteen slots, indexed by physical pipeline slot.
     instances: Vec<Option<BoundInstance>>,
     /// At most four sampled slots per stage.
     textures: Vec<BoundTexture>,
@@ -516,7 +516,8 @@ impl<B: crate::gpu::native::NativeResources> Recorder<B> {
     fn new(root: RenderViewRoot, domain: &Rc<ResourceGroup<B>>) -> Result<Self, NcStatus> {
         let bytes = std::mem::size_of::<Self>()
             + domain.account.limits.stack_depth as usize * std::mem::size_of::<crate::gpu::scope::ViewState>()
-            + 8 * (std::mem::size_of::<Option<BoundInstance>>() + std::mem::size_of::<BoundTexture>() + std::mem::size_of::<BoundUniform>());
+            + 16 * std::mem::size_of::<Option<BoundInstance>>()
+            + 8 * (std::mem::size_of::<BoundTexture>() + std::mem::size_of::<BoundUniform>());
         let base = domain.account.pending(bytes)?;
         let stack = ViewStack::new(root, domain.account.limits.stack_depth)?;
         let mut result = Self {
@@ -529,8 +530,8 @@ impl<B: crate::gpu::native::NativeResources> Recorder<B> {
             domain: domain.clone(),
             base,
         };
-        result.instances.try_reserve_exact(8).map_err(|_| NC_E_OUT_OF_MEMORY)?;
-        result.instances.resize_with(8, || None);
+        result.instances.try_reserve_exact(16).map_err(|_| NC_E_OUT_OF_MEMORY)?;
+        result.instances.resize_with(16, || None);
         result.textures.try_reserve_exact(8).map_err(|_| NC_E_OUT_OF_MEMORY)?;
         result.uniforms.try_reserve_exact(8).map_err(|_| NC_E_OUT_OF_MEMORY)?;
         if domain.permissions.initialize_depth {
@@ -601,7 +602,7 @@ impl<B: crate::gpu::native::NativeResources> Recorder<B> {
         if instances > i32::MAX as u32 {
             return Err(NC_E_OUT_OF_RANGE);
         }
-        // Admission bounds streams at eight and bindings at sixteen. All terms
+        // Admission bounds both stream and binding counts at sixteen. All terms
         // below are small fixed-size records holding handles or scalar fields.
         let (mut uniform_count, mut texture_count) = (0, 0);
         for binding in &pipeline.bindings {

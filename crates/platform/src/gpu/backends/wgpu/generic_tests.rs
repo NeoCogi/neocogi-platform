@@ -368,21 +368,30 @@ fn indexed_texture_case(operation: GpuBlendEquation, imported: bool) {
         )
         .into_result()
         .unwrap();
-    use neocogi_platform::render::geometry::{create_geometry, GeometryDesc, VertexStream};
+    use neocogi_platform::render::geometry::{create_geometry, GpuGeometryDesc, GpuVertexStream, GpuIndexDesc, GpuIndexData};
     // A nonzero first index exercises element-to-byte conversion in native replay.
     let geometry = create_geometry(
-        gpu.encoder(),
+        &mut gpu.encoder(),
         resources.as_com_ref(),
-        GeometryDesc::IndexedU16 {
-            streams: &[VertexStream {
-                slot: 3,
-                buffer: vertices.as_com_ref(),
-                stream: GpuVertexStreamInfo { offset: 0, stride: 12, element_count: 4 },
-            }],
-            indices: &[3, 0, 1, 2, 0, 2, 3],
-            update: GpuBufferUpdate::Static,
+        GpuGeometryDesc {
+            primitive: Default::default(),
+            streams: &[
+                None,
+                None,
+                None,
+                Some(GpuVertexStream {
+                    buffer: vertices.as_com_ref(),
+                    offset: 0,
+                    stride: 12,
+                    element_count: 4,
+                }),
+            ],
+            indices: Some(GpuIndexDesc {
+                data: GpuIndexData::U16(&[3, 0, 1, 2, 0, 2, 3]),
+                update: GpuBufferUpdate::Static,
+            }),
+            ranges: &[GpuDrawRange { first: 1, count: 6 }],
         },
-        &[GpuDrawRange { first: 1, count: 6 }],
     )
     .unwrap();
     let mut image = gpu
@@ -717,18 +726,21 @@ fn partial_preparation_failure_keeps_resource_versions_charged_through_upload_co
             .into_result()
             .unwrap();
         gpu.bind_pipeline(view.as_com_mut(), pipeline.as_com_ref()).into_result().unwrap();
-        use neocogi_platform::render::geometry::{create_geometry, GeometryDesc, VertexStream};
+        use neocogi_platform::render::geometry::{create_geometry, GpuGeometryDesc, GpuVertexStream};
         let geometry = create_geometry(
-            gpu.encoder(),
+            &mut gpu.encoder(),
             resources.as_com_ref(),
-            GeometryDesc::Vertices {
-                streams: &[VertexStream {
-                    slot: 0,
+            GpuGeometryDesc {
+                primitive: Default::default(),
+                streams: &[Some(GpuVertexStream {
                     buffer: vertices.as_com_ref(),
-                    stream: GpuVertexStreamInfo { offset: 0, stride: 12, element_count: 3 },
-                }],
+                    offset: 0,
+                    stride: 12,
+                    element_count: 3,
+                })],
+                indices: None,
+                ranges: &[GpuDrawRange { first: 0, count: 3 }],
             },
-            &[GpuDrawRange { first: 0, count: 3 }],
         )
         .unwrap();
         gpu.bind_texture(view.as_com_mut(), GpuShaderStage::Fragment, 0, image.as_com_ref(), sampler.as_com_ref())

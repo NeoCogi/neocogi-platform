@@ -156,7 +156,7 @@ pub fn load_block(gpu: &mut IRenderDeviceWrapper, resources: &ComArc<IRenderReso
     )
 }
 
-/// One block exercises non-indexed, streamed U16 and instance-only U32 paths.
+/// One block exercises direct vertices, streamed U16 and all three index widths on the same instance-only pipeline.
 /// The left half preserves initially zero vertices and degenerate indices.
 /// The right half draws updated red vertices and a second blue instance.
 pub fn zero_storage_block(gpu: &mut IRenderDeviceWrapper, resources: &ComArc<IRenderResourcesAbi>) -> ComBox<IRenderViewBlockAbi> {
@@ -165,7 +165,7 @@ pub fn zero_storage_block(gpu: &mut IRenderDeviceWrapper, resources: &ComArc<IRe
   (struct V (p vec4 (builtin position)) (color vec4 (location 0)))
   (vertex vs ((i u32 (builtin vertex_index)) (color vec4 (location 0))) (returns V)
     (let p ((array vec2 3) (vec2 (- 1.0) (- 1.0)) (vec2 3.0 (- 1.0)) (vec2 (- 1.0) 3.0)))
-    (return (V (vec4 (index p i) 0.5 1.0) color)))
+    (return (V (vec4 (index p (% i 3u)) 0.5 1.0) color)))
   (fragment fs ((color vec4 (location 0))) (returns vec4 (location 0)) (return color)))"#
             .to_vec(),
     );
@@ -220,12 +220,21 @@ pub fn zero_storage_block(gpu: &mut IRenderDeviceWrapper, resources: &ComArc<IRe
         .unwrap();
     use neocogi_com_sdk::ComOption::{None as Empty, Some as Stream};
     let ranges = [GpuDrawRange { first: 0, count: 3 }];
-    let mut streams = [GpuVertexStreamInfo::EMPTY; 8];
+    let mut streams = [GpuVertexStreamInfo::EMPTY; 16];
     streams[0] = GpuVertexStreamInfo { offset: 0, stride: 16, element_count: 3 };
     let direct = gpu
         .create_geometry(
             resources.as_com_ref(),
+            Default::default(),
             Stream(vertices.as_com_ref()),
+            Empty,
+            Empty,
+            Empty,
+            Empty,
+            Empty,
+            Empty,
+            Empty,
+            Empty,
             Empty,
             Empty,
             Empty,
@@ -244,7 +253,16 @@ pub fn zero_storage_block(gpu: &mut IRenderDeviceWrapper, resources: &ComArc<IRe
     let mut indexed = gpu
         .create_indexed_geometry_u16(
             resources.as_com_ref(),
+            Default::default(),
             Stream(vertices.as_com_ref()),
+            Empty,
+            Empty,
+            Empty,
+            Empty,
+            Empty,
+            Empty,
+            Empty,
+            Empty,
             Empty,
             Empty,
             Empty,
@@ -262,15 +280,16 @@ pub fn zero_storage_block(gpu: &mut IRenderDeviceWrapper, resources: &ComArc<IRe
     // Sparse instance slot and nonzero bases exercise both offset units.
     // Fetch the second complete triangle from the index slice. Starting at
     // zero would instead produce a degenerate primitive.
+    let instance_slot = gpu.capabilities().into_result().unwrap().limits().into_result().unwrap().streams - 1;
     let instance_desc = PipelineDesc {
         vertex_buffers: vec![GpuVertexBufferLayout {
-            slot: 7,
+            slot: instance_slot,
             stride: 16,
             step: GpuStepMode::Instance,
         }],
         attributes: vec![GpuVertexAttribute {
             location: 0,
-            slot: 7,
+            slot: instance_slot,
             offset: 0,
             format: GpuVertexFormat::Float32x4,
         }],
@@ -300,24 +319,41 @@ pub fn zero_storage_block(gpu: &mut IRenderDeviceWrapper, resources: &ComArc<IRe
         )
         .into_result()
         .unwrap();
-    let wide = gpu
-        .create_indexed_geometry_u32(
-            resources.as_com_ref(),
-            Empty,
-            Empty,
-            Empty,
-            Empty,
-            Empty,
-            Empty,
-            Empty,
-            Empty,
-            [GpuVertexStreamInfo::EMPTY; 8],
-            NcCopyFromBufferOffset::new(0, &[GpuDrawRange { first: 3, count: 3 }]),
-            GpuBufferUpdate::Static,
-            NcCopyFromBufferOffset::new(0, &[0, 0, 0, 0, 1, 2]),
-        )
-        .into_result()
-        .unwrap();
+    // Both 255 and 65535 select position zero via i % 3. Treating either
+    // as a restart marker loses a row band. All draws must be solid blue.
+    macro_rules! instance_mesh {
+        ($method:ident, $first:expr) => {
+            gpu.$method(
+                resources.as_com_ref(),
+                Default::default(),
+                Empty,
+                Empty,
+                Empty,
+                Empty,
+                Empty,
+                Empty,
+                Empty,
+                Empty,
+                Empty,
+                Empty,
+                Empty,
+                Empty,
+                Empty,
+                Empty,
+                Empty,
+                Empty,
+                [GpuVertexStreamInfo::EMPTY; 16],
+                NcCopyFromBufferOffset::new(0, &middle),
+                GpuBufferUpdate::Static,
+                NcCopyFromBufferOffset::new(0, &[0, 0, 0, $first, 1, 2]),
+            )
+            .into_result()
+            .unwrap()
+        };
+    }
+    let wide = instance_mesh!(create_indexed_geometry_u32, 0);
+    let narrow = instance_mesh!(create_indexed_geometry_u16, u16::MAX);
+    let byte = instance_mesh!(create_indexed_geometry_u8, u8::MAX);
     let root = Rect { x: 0, y: 0, width: 8, height: 8 };
     let mut frame = gpu.begin_frame().into_result().unwrap();
     let mut view = gpu
@@ -348,17 +384,17 @@ pub fn zero_storage_block(gpu: &mut IRenderDeviceWrapper, resources: &ComArc<IRe
     gpu.bind_pipeline(view.as_com_mut(), instanced.as_com_ref()).into_result().unwrap();
     gpu.bind_instance_buffer(
         view.as_com_mut(),
-        7,
+        instance_slot,
         instances.as_com_ref(),
         GpuVertexStreamInfo { offset: 16, stride: 16, element_count: 2 },
     )
     .into_result()
     .unwrap();
-    gpu.push_view(view.as_com_mut(), Rect { x: 6, y: 0, width: 2, height: 8 })
-        .into_result()
-        .unwrap();
-    gpu.draw_geometry(view.as_com_mut(), wide.as_com_ref(), 0, 2).into_result().unwrap();
-    gpu.pop(view.as_com_mut()).into_result().unwrap();
+    for (y, height, mesh) in [(0, 2, &narrow), (2, 3, &wide), (5, 3, &byte)] {
+        gpu.push_view(view.as_com_mut(), Rect { x: 6, y, width: 2, height }).into_result().unwrap();
+        gpu.draw_geometry(view.as_com_mut(), mesh.as_com_ref(), 0, 2).into_result().unwrap();
+        gpu.pop(view.as_com_mut()).into_result().unwrap();
+    }
     gpu.end_view(view.as_com_mut()).into_result().unwrap();
     let block = gpu.take_block(frame.as_com_mut()).into_result().unwrap();
     gpu.end_frame(frame.as_com_mut()).into_result().unwrap();

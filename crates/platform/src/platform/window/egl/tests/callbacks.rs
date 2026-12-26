@@ -1,7 +1,7 @@
 //! Real provider callbacks from inside generated device calls.
 use super::*;
 use crate::gpu::source::Bytes;
-use crate::render::geometry::{GeometryDesc, create_geometry};
+use crate::render::geometry::{create_geometry, GpuGeometryDesc, GpuVertexStream, GpuIndexDesc, GpuIndexData};
 use crate::platform::tests::{Empty, assert_no_bootstrap};
 
 const SIZE: Size = Size { width: 32, height: 24 };
@@ -67,14 +67,17 @@ enum Operation {
 /// Keep storage selection independent of pipeline compilation and shader creation.
 fn indexed_mesh(device: &mut ComBox<IRenderDeviceAbi>, resources: &ComArc<IRenderResourcesAbi>) -> Result<ComBox<IGpuGeometryAbi>, NcStatus> {
     create_geometry(
-        device.query_mut().unwrap(),
+        &mut device.query_mut().unwrap(),
         resources.as_com_ref(),
-        GeometryDesc::IndexedU16 {
+        GpuGeometryDesc {
+            primitive: Default::default(),
             streams: &[],
-            indices: &[0, 1, 2],
-            update: GpuBufferUpdate::Dynamic,
+            indices: Some(GpuIndexDesc {
+                data: GpuIndexData::U16(&[0, 1, 2]),
+                update: GpuBufferUpdate::Dynamic,
+            }),
+            ranges: &[GpuDrawRange { first: 0, count: 3 }],
         },
-        &[GpuDrawRange { first: 0, count: 3 }],
     )
 }
 
@@ -316,7 +319,7 @@ fn draw_selection_rechecks_the_frame_and_controller() {
 #[ignore = "requires Mesa surfaceless EGL with ES3"]
 fn selection_can_drop_an_instance_binding_shared_with_geometry() {
     use crate::gpu::source::PipelineDesc;
-    use crate::render::geometry::VertexStream;
+
     let _session = native_session();
     let (mut device, _, counts) = fixture();
     let (_owner, resources) = group(&mut device);
@@ -333,16 +336,19 @@ fn selection_can_drop_an_instance_binding_shared_with_geometry() {
         .into_result()
         .unwrap();
     let mesh = create_geometry(
-        device.query_mut().unwrap(),
+        &mut device.query_mut().unwrap(),
         resources.as_com_ref(),
-        GeometryDesc::Vertices {
-            streams: &[VertexStream {
-                slot: 0,
+        GpuGeometryDesc {
+            primitive: Default::default(),
+            streams: &[Some(GpuVertexStream {
                 buffer: vertices.as_com_ref(),
-                stream: GpuVertexStreamInfo { offset: 0, stride: 12, element_count: 3 },
-            }],
+                offset: 0,
+                stride: 12,
+                element_count: 3,
+            })],
+            indices: None,
+            ranges: &[GpuDrawRange { first: 0, count: 3 }],
         },
-        &[GpuDrawRange { first: 0, count: 3 }],
     )
     .unwrap();
     let source = Bytes::source(

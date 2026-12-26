@@ -864,7 +864,7 @@ impl Executor {
                     .into(),
             ),
         });
-        let mut attributes: [Vec<wgpu::VertexAttribute>; 8] = std::array::from_fn(|_| Vec::new());
+        let mut attributes: [Vec<wgpu::VertexAttribute>; 16] = std::array::from_fn(|_| Vec::new());
         for attribute in source.attributes() {
             attributes[attribute.slot as usize].push(wgpu::VertexAttribute {
                 format: vertex_format(attribute.format),
