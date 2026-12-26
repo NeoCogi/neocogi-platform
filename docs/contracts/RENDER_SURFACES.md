@@ -184,8 +184,11 @@ A failed observation of prior work leaves acquisition untouched unless it also
 reports a terminal device failure. The already-prepared command owners move
 into the reserved ledger before submission and remain there until completion.
 The direct Rust frame API preserves the typed stale-extent error.
-WSI rejection of the frame returns an owned `RENDER_E_WINDOW_RETRY` when subsequent frames can use a
-recovered generation. Query the current extent and record a fresh frame. Zero
+If acquisition fails before submission and recovery succeeds, the device
+returns an owned `RENDER_E_WINDOW_RETRY`. Query the current extent and
+record a fresh frame. Presentation failure after submission returns
+`RENDER_E_BACKEND` even when the next frame can use a recovered generation.
+Do not replay commands that may already have changed resources. Zero
 drawable dimensions defer reconstruction until the window can present again.
 An accepted suboptimal present can complete successfully. Device or surface
 loss and uncertain acquired-frame ownership produce terminal backend errors.

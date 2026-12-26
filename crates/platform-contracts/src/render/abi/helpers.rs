@@ -30,8 +30,8 @@ pub const RENDER_E_BACKEND: NcStatus = NcStatus::from_code(-1005);
 /// The resource group's immutable creation permissions forbid this operation.
 pub const RENDER_E_PERMISSION: NcStatus = NcStatus::from_code(-1006);
 
-/// The window frame was rejected during acquisition or present. Query its
-/// drawable size and record a new frame for the recovered presentation path.
+/// The window changed before issue. Query its current drawable size and
+/// record a fresh frame. A failure after queue submission never permits replay.
 pub const RENDER_E_WINDOW_RETRY: NcStatus = NcStatus::from_code(-1007);
 
 /// A valid operation has no exact implementation on this device or build.
@@ -487,6 +487,18 @@ impl GpuAttachmentDesc {
     }
 }
 impl GpuPassInfo {
+    /// Clear the window color and depth, draw the stream, present color and
+    /// discard depth. Neither aspect relies on previous window contents.
+    pub fn window(size: Size, invocation: u64, block_count: u32, clear: [f32; 4]) -> Self {
+        Self {
+            depth: neocogi_com_sdk::ComOption::Some(GpuDepthOps {
+                load: GpuLoad::Clear,
+                store: GpuStore::Discard,
+                clear: 1.,
+            }),
+            ..Self::color(size, invocation, block_count, clear)
+        }
+    }
     /// Clear color zero, execute an ordered stream and keep the result.
     pub fn color(size: Size, invocation: u64, block_count: u32, clear: [f32; 4]) -> Self {
         let mut colors = [neocogi_com_sdk::ComOption::None; 4];

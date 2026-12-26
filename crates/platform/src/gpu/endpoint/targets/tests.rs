@@ -137,8 +137,8 @@ fn target_selection_rejects_overlaps_dimensions_and_wrong_aspects() {
 fn one_color_pass_checks_its_complete_envelope() {
     let info = attachment::color_info(SIZE);
     let valid = GpuPassInfo::color(SIZE, 77, 1, [-1., 0.25, 2., 0.]);
-    let (render, load, store) = color_pass(valid, info, false).unwrap();
-    assert_eq!(render.clear.to_le_bytes(), [0, 64, 255, 0]);
+    let ColorPass { frame, load, store, .. } = color_pass(valid, info, false).unwrap();
+    assert_eq!(frame.clear(), [-1., 0.25, 2., 0.]);
     assert_eq!(load, GpuLoad::Clear);
     assert_eq!(store, GpuStore::Store);
     let ComOption::Some(color) = valid.colors[0] else { unreachable!() };
@@ -188,8 +188,46 @@ fn one_color_pass_checks_its_complete_envelope() {
         assert_eq!(color_pass(pass, info, false).err(), Some(NC_E_INVALID_ARG));
     }
     let dont_care = with(GpuColorOps { load: GpuLoad::DontCare, ..color });
-    assert_eq!(color_pass(dont_care, info, false).unwrap().0.clear, 0);
+    assert_eq!(color_pass(dont_care, info, false).unwrap().frame.clear(), [0.; 4]);
     let load = with(GpuColorOps { load: GpuLoad::Load, ..color });
     assert_eq!(color_pass(load, info, false).err(), Some(RENDER_E_STATE));
-    assert_eq!(color_pass(load, info, true).unwrap().1, GpuLoad::Load);
+    assert_eq!(color_pass(load, info, true).unwrap().load, GpuLoad::Load);
+}
+
+/// Windows have no stored depth or color history across submissions.
+#[test]
+fn window_pass_requires_a_complete_presentable_frame() {
+    let rgba = [0.001, 0.5, 2., -0.5];
+    let valid = GpuPassInfo::window(SIZE, 8, 0, rgba);
+    assert_eq!(window_pass(valid).unwrap().1.clear(), rgba);
+    let ComOption::Some(depth) = valid.depth else { unreachable!() };
+    let with = |d| GpuPassInfo { depth: ComOption::Some(d), ..valid };
+    for clear in [0., 0.25, 1.] {
+        assert_eq!(window_pass(with(GpuDepthOps { clear, ..depth })).unwrap().1.clear_depth(), clear);
+    }
+    for clear in [-0.1, 1.1, f32::INFINITY, f32::NAN] {
+        assert_eq!(window_pass(with(GpuDepthOps { clear, ..depth })).err(), Some(NC_E_INVALID_ARG));
+    }
+    assert_eq!(
+        window_pass(with(GpuDepthOps {
+            load: GpuLoad::DontCare,
+            clear: f32::NAN,
+            ..depth
+        }))
+        .unwrap()
+        .1
+        .clear_depth(),
+        1.
+    );
+    assert_eq!(window_pass(with(GpuDepthOps { load: GpuLoad::Load, ..depth })).err(), Some(RENDER_E_STATE));
+    assert_eq!(window_pass(with(GpuDepthOps { store: GpuStore::Store, ..depth })).err(), Some(NC_E_INVALID_ARG));
+    assert_eq!(window_pass(GpuPassInfo { depth: ComOption::None, ..valid }).err(), Some(NC_E_INVALID_ARG));
+    let mut pass = valid;
+    let ComOption::Some(color) = &mut pass.colors[0] else { unreachable!() };
+    color.load = GpuLoad::Load;
+    assert_eq!(window_pass(pass).err(), Some(RENDER_E_STATE));
+    let ComOption::Some(color) = &mut pass.colors[0] else { unreachable!() };
+    color.load = GpuLoad::DontCare;
+    color.store = GpuStore::Discard;
+    assert_eq!(window_pass(pass).err(), Some(NC_E_INVALID_ARG));
 }

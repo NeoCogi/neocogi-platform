@@ -346,6 +346,8 @@ impl Core {
             #[cfg(feature = "extended-rendering")]
             ("glReadBuffer", std::ptr::null()),
             #[cfg(feature = "extended-rendering")]
+            ("glGetFramebufferAttachmentParameteriv", std::ptr::null()),
+            #[cfg(feature = "extended-rendering")]
             ("glReadPixels", std::ptr::null()),
             #[cfg(feature = "extended-rendering")]
             ("glMapBufferRange", std::ptr::null()),

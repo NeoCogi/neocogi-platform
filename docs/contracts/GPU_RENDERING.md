@@ -823,8 +823,43 @@ slots are occupied, release unused snapshots and service completions
 before retrying `RENDER_E_BUSY`. A rejected submission leaves the
 previous contents unchanged. A successful receipt permits polling
 through `IRenderCompletion`. Use `render_image` and `completed_image`
-only on the separate convenience image surface. Window target metadata
-is currently unavailable through `target_info`.
+only on the separate convenience image surface. Use `target_info` on a framebuffer
+surface to inspect the selected window formats and sample count. The
+`presentation` field describes the physical color image. Query again
+after resizing or changing the swapchain. `Depth24Plus` describes an
+opaque depth attachment and carries no permission to read stencil.
+
+### Submit a window pass
+
+The extended device accepts a single frame through `submit_window_result`.
+Use finite linear RGBA values for `GpuLoad::Clear`. The renderer passes
+these through to the attachment without an intermediate byte conversion.
+The driver handles clamping and encoding according to the actual format.
+The extended Vulkan and wgpu drivers choose a format the contract can
+represent. An unknown GLES default framebuffer format prevents explicit
+submission. The host chooses a finite normalized depth clear. All groups share the
+resulting depth until another authorized clear or draw changes it.
+The following example uses the full drawable extent and one recorded block.
+
+```rust
+let pass = GpuPassInfo::window(size, invocation, 1, [0.08, 0.1, 0.12, 1.]);
+let receipt = device.submit_window_result(pass, stream.as_com_ref(), ComOption::None)
+    .into_result()?;
+let status = receipt.status().into_result()?;
+```
+
+Check the submission status before polling the receipt. The queue reserves
+a receipt before issuing work. Holding all 64 receipts rejects another
+frame with `RENDER_E_BUSY` before presentation. Completion covers GPU work
+through the submitted frame. Display timing remains under the compositor.
+
+The window has no preserved history. Color must use `Store` and depth must
+use `Discard`. Both loads accept `Clear` or `DontCare`. The latter initializes
+color to zero or depth to one. `Load` fails with `RENDER_E_STATE`.
+Only color slot zero and depth are available. Stencil is unavailable.
+The capture and blit fields currently report `Unsupported` for windows.
+The compact interface returns `RENDER_E_UNSUPPORTED` for explicit passes.
+Both profiles support the ordinary `render_window` helper.
 
 ### Blit between offscreen surfaces
 
@@ -1714,7 +1749,8 @@ surface selects an existing framebuffer view, an independently rendered image or
 Permissions separately control regional color/depth clears, color/depth writes,
 depth comparisons, resource updates, image imports and initial depth clearing.
 Several groups can share a target while retaining separate resources and quotas.
-Each window frame starts with a whole-window depth clear to one. Subsequent
+The convenience window path clears the whole depth attachment to one.
+An explicit window pass can choose its initial depth. Subsequent
 groups in that frame share the resulting depth until their own permitted depth
 commands change it. Image frames have only a color attachment.
 See [drawing targets and resource groups](RENDER_SURFACES.md) for the fields,
@@ -1966,10 +2002,12 @@ preserves the original error and leaves presentation unavailable. If the
 frame is dropped while the image is still acquired, `VulkanFrame::drop`
 also disables presentation to prevent reuse of its synchronization objects.
 
-Out-of-date acquisition owns no frame token. Out-of-date presentation still
-queues the semaphore wait, and successful recovery returns
-`RENDER_E_WINDOW_RETRY` to request a fresh frame. A subsequent retirement error
-takes precedence over that retry when publishing the COM outcome. Device loss, surface loss, generic upload
+Out-of-date acquisition owns no frame token. After successful recovery
+`RENDER_E_WINDOW_RETRY` allows the caller to record a fresh frame.
+A subsequent retirement error takes precedence over that retry.
+Out-of-date presentation occurs after submission and still queues the
+semaphore wait. Even when reconstruction succeeds, the frame returns
+`RENDER_E_BACKEND` because replay could repeat earlier GPU writes. Device loss, surface loss, generic upload
 completion and offscreen submission retain their own failure states.
 Presentation wait semaphores are owned per swapchain image. Replacement and
 teardown use the device-idle convention for unextended Vulkan, which has no

@@ -281,11 +281,28 @@ pub struct VulkanRenderer {
     /// Realized generic blocks in painter order, with no UI-specific commands.
     commands: Vec<PreparedBlock>,
     /// Color cleared at the beginning of the shared graphics render pass.
-    clear_color: Color,
+    clear_color: [f32; 4],
+    /// Normalized value passed to the next window depth load operation.
+    clear_depth: f32,
     /// Logical microui frame width used when scaling application rectangles.
     width: u32,
     /// Logical microui frame height used when scaling application rectangles.
     height: u32,
+}
+
+/// The same format table controls admission and public presentation metadata.
+#[cfg(feature = "extended-rendering")]
+fn presentation_color(format: vk::Format) -> Option<crate::gpu::abi::GpuTargetFormat> {
+    use crate::gpu::abi::{GpuTargetFormat as T, GpuTextureFormat as F};
+    Some(match format {
+        vk::Format::B8G8R8A8_UNORM => T::Bgra8Unorm,
+        vk::Format::B8G8R8A8_SRGB => T::Bgra8Srgb,
+        vk::Format::R8G8B8A8_UNORM => T::Texture(F::Rgba8Unorm),
+        vk::Format::R8G8B8A8_SRGB => T::Texture(F::Rgba8Srgb),
+        vk::Format::A2B10G10R10_UNORM_PACK32 => T::Texture(F::Rgb10A2Unorm),
+        vk::Format::R16G16B16A16_SFLOAT => T::Texture(F::Rgba16Float),
+        _ => return None,
+    })
 }
 
 impl VulkanRenderer {
@@ -308,7 +325,8 @@ impl VulkanRenderer {
             context,
             commands: Vec::new(),
             generic,
-            clear_color: color(0, 0, 0, 255),
+            clear_color: [0., 0., 0., 1.],
+            clear_depth: 1.,
             width,
             height,
         })
@@ -342,6 +360,21 @@ impl VulkanRenderer {
     /// Retains the window/surface lifetime without retaining mutable presentation state.
     pub(crate) fn surface_observer(&self) -> Rc<SurfaceObserver> {
         self.context.surface.clone()
+    }
+
+    /// Describe the selected swapchain generation. Rebuilds can select
+    /// another supported format, so never cache this on a framebuffer view.
+    #[cfg(feature = "extended-rendering")]
+    pub(crate) fn presentation_info(&self, size: Size) -> std::result::Result<crate::gpu::abi::GpuTargetInfo, neocogi_com_sdk::NcStatus> {
+        use crate::gpu::abi::{GpuTargetFormat as T, GpuTextureFormat as F, RENDER_E_UNSUPPORTED, RENDER_E_BACKEND};
+        self.ensure_usable().map_err(|_| RENDER_E_BACKEND)?;
+        let color = presentation_color(self.context.swapchain_format).ok_or(RENDER_E_UNSUPPORTED)?;
+        let depth = match self.context.depth_format {
+            vk::Format::D32_SFLOAT => T::Texture(F::Depth32Float),
+            vk::Format::D24_UNORM_S8_UINT | vk::Format::D32_SFLOAT_S8_UINT => T::Depth24Plus,
+            _ => return Err(RENDER_E_UNSUPPORTED),
+        };
+        Ok(crate::gpu::resource::attachment::window_info(size, color, depth, 1))
     }
 
     /// Returns the current physical WSI extent for Rust callers recording a frame.
@@ -379,6 +412,7 @@ impl VulkanRenderer {
         self.ensure_usable().map_err(FrameError::new)?;
         let dimensions = info.dimensions();
         self.begin(dimensions.width, dimensions.height, info.clear()).map_err(FrameError::new)?;
+        self.clear_depth = info.clear_depth();
         Ok(VulkanFrame {
             backend: Some(self),
             target: Some(FrameTarget::Window { reobserve_extent }),
@@ -417,20 +451,15 @@ impl VulkanRenderer {
         self.generic.prepare_texture(texture)
     }
 
-    /// Converts a packed clear color into the Vulkan clear value used for the render pass.
-    fn color_to_vk_clear(color: Color) -> vk::ClearValue {
-        let to_float = |c: u8| c as f32 / 255.0;
-        vk::ClearValue {
-            color: vk::ClearColorValue {
-                float32: [to_float(color.r), to_float(color.g), to_float(color.b), to_float(color.a)],
-            },
-        }
+    /// Leave final conversion to the attachment format.
+    fn color_to_vk_clear(float32: [f32; 4]) -> vk::ClearValue {
+        vk::ClearValue { color: vk::ClearColorValue { float32 } }
     }
 }
 
 impl VulkanRenderer {
     /// Starts an ordered generic frame without acquiring presentation.
-    fn begin(&mut self, width: i32, height: i32, clr: Color) -> Result<()> {
+    fn begin(&mut self, width: i32, height: i32, clr: [f32; 4]) -> Result<()> {
         // Realization precedes acquisition; native command recording happens at finish.
         self.width = width as u32;
         self.height = height as u32;
@@ -489,8 +518,13 @@ impl VulkanRenderer {
                 self.generic.reserve_submission()?;
             }
             let acquired = self.context.acquire_frame()?;
-            self.context
-                .draw_frame(acquired, Self::color_to_vk_clear(self.clear_color), &mut commands, &mut self.generic)
+            let clear = [
+                Self::color_to_vk_clear(self.clear_color),
+                vk::ClearValue {
+                    depth_stencil: vk::ClearDepthStencilValue { depth: self.clear_depth, stencil: 0 },
+                },
+            ];
+            self.context.draw_frame(acquired, clear, &mut commands, &mut self.generic)
         })();
         // Reuse command storage only if no submission took ownership of it.
         commands.clear();
@@ -1481,16 +1515,16 @@ impl VulkanContext {
     fn draw_frame(
         &mut self,
         acquired: AcquiredVulkanFrame,
-        clear_value: vk::ClearValue,
+        clear_values: [vk::ClearValue; 2],
         commands: &mut Vec<PreparedBlock>,
         generic: &mut generic::Executor,
     ) -> std::result::Result<(), FrameError> {
         // Every exit after acquisition commits synchronization before reporting whether the
         // frame was accepted. Uncertain native work permanently disables the presentation path.
-        let result = self.draw_acquired_frame(acquired, clear_value, commands, generic);
+        let result = self.draw_acquired_frame(acquired, clear_values, commands, generic);
         match self.presentation.finish(result)? {
             PresentOutcome::Accepted => Ok(()),
-            PresentOutcome::Rejected => Err(FrameError::window_retry("Vulkan presentation rejected an out-of-date swapchain")),
+            PresentOutcome::Rejected => Err(FrameError::new("Vulkan presentation rejected an out-of-date swapchain after submission")),
         }
     }
 
@@ -1498,7 +1532,7 @@ impl VulkanContext {
     fn draw_acquired_frame(
         &mut self,
         acquired: AcquiredVulkanFrame,
-        clear_value: vk::ClearValue,
+        clear_values: [vk::ClearValue; 2],
         commands: &mut Vec<PreparedBlock>,
         generic: &mut generic::Executor,
     ) -> Result<PresentOutcome> {
@@ -1512,7 +1546,7 @@ impl VulkanContext {
 
         // UI drawing and custom rendering share one graphics command buffer per acquired image.
         let command_buffer = self.command_buffers[frame];
-        self.record_command_buffer(command_buffer, image_index, clear_value, commands, generic)?;
+        self.record_command_buffer(command_buffer, image_index, clear_values, commands, generic)?;
         let wait_semaphores = [self.image_available_semaphores[frame]];
         // Include depth attachment work when reusing the acquired image's private depth backing.
         let wait_stages = [vk::PipelineStageFlags::ALL_GRAPHICS];
@@ -1574,7 +1608,7 @@ impl VulkanContext {
         &mut self,
         command_buffer: vk::CommandBuffer,
         image_index: u32,
-        clear_value: vk::ClearValue,
+        clear_values: [vk::ClearValue; 2],
         commands: &[PreparedBlock],
         generic: &generic::Executor,
     ) -> Result<()> {
@@ -1587,10 +1621,6 @@ impl VulkanContext {
                 .map_err(|err| format!("begin_command_buffer failed: {err:?}"))?;
         }
 
-        let depth_clear = vk::ClearValue {
-            depth_stencil: vk::ClearDepthStencilValue { depth: 1.0, stencil: 0 },
-        };
-        let clear_values = [clear_value, depth_clear];
         let render_pass_info = vk::RenderPassBeginInfo::default()
             .render_pass(self.render_pass)
             .framebuffer(self.framebuffers[image_index as usize])
@@ -1633,14 +1663,19 @@ impl VulkanContext {
         }
     }
 
-    /// Chooses the preferred swapchain surface format, falling back to the first available one.
+    /// Prefer linear BGRA8. Explicit passes require a describable fallback.
     fn choose_surface_format(available_formats: &[vk::SurfaceFormatKHR]) -> Result<vk::SurfaceFormatKHR> {
         available_formats
             .iter()
             .cloned()
             .find(|format| format.format == vk::Format::B8G8R8A8_UNORM)
-            .or_else(|| available_formats.first().copied())
-            .ok_or_else(|| "Vulkan surface advertises no formats".into())
+            .or_else(|| {
+                #[cfg(feature = "extended-rendering")]
+                return available_formats.iter().copied().find(|row| presentation_color(row.format).is_some());
+                #[cfg(not(feature = "extended-rendering"))]
+                available_formats.first().copied()
+            })
+            .ok_or_else(|| "Vulkan surface advertises no usable formats".into())
     }
 
     /// Finds a depth format supported for depth-stencil attachments on the selected device.

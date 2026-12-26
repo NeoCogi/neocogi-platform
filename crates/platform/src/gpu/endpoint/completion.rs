@@ -95,6 +95,22 @@ struct Work<F> {
     result: Option<transfer::Readback>,
 }
 
+/// A reserved slot and unique public lifetime. While this is outstanding
+/// the exclusive device may retire work but must not start another issue.
+struct Reservation {
+    /// Prepared success object, still invisible to application code.
+    receipt: ComBox<IGpuSubmissionAbi>,
+    /// Authentication expires when the receipt is released.
+    marker: Weak<()>,
+}
+/// Failed immediate outcomes never enter the completion table.
+fn rejected(error: RenderError) -> Result<ComBox<IGpuSubmissionAbi>, NcStatus> {
+    ComBox::try_new(Receipt {
+        immediate: operation_result(Err(error)),
+        _lifetime: Rc::new(()),
+    })
+}
+
 /// Small bounded table. Entries remain here after early release until retirement.
 pub(super) struct Queue<F>(Vec<Work<F>>);
 impl<F: Fence> Queue<F> {
@@ -119,29 +135,46 @@ impl<F: Fence> Queue<F> {
         success: &ComArc<IRenderOutcomeAbi>,
         issue: impl FnOnce(usize) -> Result<(F, Option<transfer::Readback>), RenderError>,
     ) -> Result<ComBox<IGpuSubmissionAbi>, NcStatus> {
+        let Some(reservation) = self.reserve(success)? else {
+            return rejected(RENDER_E_BUSY.into());
+        };
+        let result = issue(self.pixel_bytes());
+        self.register(reservation, result)
+    }
+    /// The trusted host has no delegated resource account. Bound all
+    /// retained pixel results together, including abandoned pending copies.
+    fn pixel_bytes(&self) -> usize {
+        self.0
+            .iter()
+            .filter_map(|entry| match &entry.result {
+                Some(transfer::Readback::Pixels(bytes)) => Some(bytes.len()),
+                _ => None,
+            })
+            .sum()
+    }
+    /// Reserve both public ownership and device bookkeeping before any
+    /// acquisition, swap, or other externally visible operation.
+    fn reserve(&mut self, success: &ComArc<IRenderOutcomeAbi>) -> Result<Option<Reservation>, NcStatus> {
         self.maintain();
+        if self.0.len() == MAX_SUBMISSIONS {
+            return Ok(None);
+        }
+        self.0.try_reserve(1).map_err(|_| NC_E_OUT_OF_MEMORY)?;
         let lifetime = Rc::new(());
         let marker = Rc::downgrade(&lifetime);
-        let receipt: ComBox<IGpuSubmissionAbi> = ComBox::try_new(Receipt {
+        let receipt = ComBox::try_new(Receipt {
             immediate: success.clone(),
             _lifetime: lifetime,
         })?;
-        let result = if self.0.len() == MAX_SUBMISSIONS {
-            Err(RENDER_E_BUSY.into())
-        } else {
-            self.0.try_reserve(1).map_err(|_| NC_E_OUT_OF_MEMORY)?;
-            // The trusted host has no delegated resource account. Bound all
-            // retained pixel results together, including abandoned pending copies.
-            let pixels = self
-                .0
-                .iter()
-                .filter_map(|entry| match &entry.result {
-                    Some(transfer::Readback::Pixels(bytes)) => Some(bytes.len()),
-                    _ => None,
-                })
-                .sum();
-            issue(pixels)
-        };
+        Ok(Some(Reservation { receipt, marker }))
+    }
+    /// On acceptance the reserved slot needs no further allocation.
+    fn register(
+        &mut self,
+        reservation: Reservation,
+        result: Result<(F, Option<transfer::Readback>), RenderError>,
+    ) -> Result<ComBox<IGpuSubmissionAbi>, NcStatus> {
+        let Reservation { receipt, marker } = reservation;
         match result {
             Ok((fence, result)) => {
                 self.0.push(Work {
@@ -152,10 +185,7 @@ impl<F: Fence> Queue<F> {
                 });
                 Ok(receipt)
             }
-            Err(error) => ComBox::try_new(Receipt {
-                immediate: operation_result(Err(error)),
-                _lifetime: Rc::new(()),
-            }),
+            Err(error) => rejected(error),
         }
     }
     /// A foreign implementation cannot authorize itself via callback data.
@@ -208,6 +238,30 @@ impl<F: Fence> Queue<F> {
 }
 
 impl<B: NativeResources, D: Driver<B>> Device<B, D> {
+    /// Reserve a receipt before the first stream callback or acquisition.
+    /// The ordinary window path handles late resize, revocation and cleanup.
+    /// Its cleanup may retire work but never consumes the reserved slot.
+    pub(super) fn submit_window(
+        &mut self,
+        pass: GpuPassInfo,
+        stream: ComRef<'_, IRenderStreamAbi>,
+        capture: neocogi_com_sdk::ComOption<Rect>,
+    ) -> Result<ComBox<IGpuSubmissionAbi>, NcStatus> {
+        let Some(reservation) = self.work.reserve(&self.success)? else {
+            return rejected(RENDER_E_BUSY.into());
+        };
+        let result = (|| {
+            let (info, frame) = targets::window_pass(pass)?;
+            if matches!(capture, neocogi_com_sdk::ComOption::Some(_)) {
+                return Err(RENDER_E_UNSUPPORTED.into());
+            }
+            self.submit(SubmissionTarget::Framebuffer, info, stream, Some(frame))?;
+            let fence = self.driver.fence().map_err(failure)?;
+            Ok((transfer::SubmissionFence::standalone(fence), None))
+        })();
+        self.work.register(reservation, result)
+    }
+
     /// Insert a fence after all earlier work, outside a recording scope.
     pub(super) fn insert_fence(&mut self) -> Result<ComBox<IGpuSubmissionAbi>, NcStatus> {
         self.work.issue(&self.success, || {

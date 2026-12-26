@@ -12,6 +12,7 @@ use crate::{
 };
 use neocogi_com_sdk::{com_object, ComBox, ComArc, ComInterface, ComRef, ComResult, NcStatus, NC_E_INVALID_ARG, NC_E_OUT_OF_MEMORY, NC_E_NOT_FOUND};
 use std::rc::{Rc, Weak};
+use crate::render::{FrameInfo, Color, prelude::Dimensioni};
 
 mod capabilities;
 #[cfg(feature = "extended-rendering")]
@@ -69,6 +70,10 @@ pub(crate) trait Driver<B: NativeResources>: Sized + 'static {
     fn window_size(&self, extent: &IRenderExtentWrapper) -> Result<Size, RenderError> {
         Ok(extent.size().into_result()?)
     }
+    /// Report the active presentation format and logical renderable aspects
+    /// without acquiring, clearing or resizing the window.
+    #[cfg(feature = "extended-rendering")]
+    fn window_info(&self, size: Size) -> Result<GpuTargetInfo, NcStatus>;
     /// Reclaim work only when completion is proven.
     fn retire(&mut self) -> Result<(), String>;
     /// Allocate and initialize an immutable native image.
@@ -80,7 +85,7 @@ pub(crate) trait Driver<B: NativeResources>: Sized + 'static {
     /// blits preserve untouched pixels or start with transparent black.
     fn prepare(
         &mut self,
-        info: RenderInfo,
+        frame: FrameInfo,
         blocks: ValidatedBlocks<'_, B>,
         #[cfg(feature = "extended-rendering")] init: Option<ColorInit<B::Image>>,
     ) -> Result<Self::Prepared, RenderError>;
@@ -211,7 +216,13 @@ impl<B: NativeResources, D: Driver<B>> Device<B, D> {
 
     /// Validate the envelope before provider calls, then snapshot each block.
     /// The final size read can revoke any group, even one seen in the first block.
-    fn submit(&mut self, target: SubmissionTarget<'_, B>, info: RenderInfo, stream: ComRef<'_, IRenderStreamAbi>) -> Result<Option<Rc<B::Image>>, RenderError> {
+    fn submit(
+        &mut self,
+        target: SubmissionTarget<'_, B>,
+        info: RenderInfo,
+        stream: ComRef<'_, IRenderStreamAbi>,
+        #[cfg(feature = "extended-rendering")] explicit: Option<FrameInfo>,
+    ) -> Result<Option<Rc<B::Image>>, RenderError> {
         self.render.require_idle()?;
         prepared::validate_info(info)?;
         let window = matches!(target, SubmissionTarget::Framebuffer);
@@ -237,8 +248,22 @@ impl<B: NativeResources, D: Driver<B>> Device<B, D> {
             }
             #[cfg(not(feature = "extended-rendering"))]
             let batch = submission.validate(self.driver.core_ref(), target)?;
+            let packed = || {
+                let [r, g, b, a] = info.clear.to_le_bytes();
+                FrameInfo::try_new(Dimensioni::new(info.size.width, info.size.height), Color { r, g, b, a }).map_err(|_| NC_E_INVALID_ARG)
+            };
+            #[cfg(feature = "extended-rendering")]
+            let frame = match explicit {
+                Some(frame) => {
+                    self.driver.window_info(info.size)?;
+                    frame
+                }
+                None => packed()?,
+            };
+            #[cfg(not(feature = "extended-rendering"))]
+            let frame = packed()?;
             let prepared = self.driver.prepare(
-                info,
+                frame,
                 batch,
                 #[cfg(feature = "extended-rendering")]
                 None,
@@ -278,8 +303,30 @@ impl<B: NativeResources, D: Driver<B>> IRenderDevice for Device<B, D> {
     fn synchronize_size(&mut self) -> ComResult<Size, NcStatus> {
         self.synchronize().map_err(|e| e.status).into()
     }
+    fn submit_window_result(
+        &mut self,
+        pass: GpuPassInfo,
+        stream: ComRef<'_, IRenderStreamAbi>,
+        capture: neocogi_com_sdk::ComOption<Rect>,
+    ) -> ComResult<ComBox<IGpuSubmissionAbi>, NcStatus> {
+        #[cfg(feature = "extended-rendering")]
+        return self.submit_window(pass, stream, capture).into();
+        #[cfg(not(feature = "extended-rendering"))]
+        {
+            let _ = (pass, stream, capture);
+            ComResult::Err(RENDER_E_UNSUPPORTED)
+        }
+    }
     fn render_window_result(&mut self, info: RenderInfo, stream: ComRef<'_, IRenderStreamAbi>) -> ComResult<ComArc<IRenderOutcomeAbi>, NcStatus> {
-        let result = self.submit(SubmissionTarget::Framebuffer, info, stream).map(|_| ());
+        let result = self
+            .submit(
+                SubmissionTarget::Framebuffer,
+                info,
+                stream,
+                #[cfg(feature = "extended-rendering")]
+                None,
+            )
+            .map(|_| ());
         ComResult::Ok(self.complete(result, "render window"))
     }
     fn create_image_result(&mut self, size: Size, pixels: InitialGpuData<'_>) -> ComResult<ComBox<ITextureCreationResultAbi>, NcStatus> {
@@ -380,7 +427,15 @@ impl<B: NativeResources, D: Driver<B>> IRenderHost for Device<B, D> {
                 return Err(NC_E_INVALID_ARG.into());
             }
             let target = record.target.clone();
-            let image = self.submit(SubmissionTarget::Exact(&target), info, stream)?.ok_or(RENDER_E_BACKEND)?;
+            let image = self
+                .submit(
+                    SubmissionTarget::Exact(&target),
+                    info,
+                    stream,
+                    #[cfg(feature = "extended-rendering")]
+                    None,
+                )?
+                .ok_or(RENDER_E_BACKEND)?;
             let image = self.resources.register_texture(self.identity.clone(), image)?;
             self.resources.surfaces.get_mut(surface)?.completed = Some(image);
             Ok(())

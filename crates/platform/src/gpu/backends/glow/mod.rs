@@ -274,6 +274,54 @@ impl GLRenderer {
     pub fn make_current(&self) -> Result<(), String> {
         self.core.current()
     }
+    /// Query the default framebuffer rather than any previously bound FBO.
+    /// The browser may select multisampling independently of the window size.
+    #[cfg(feature = "extended-rendering")]
+    pub(crate) fn presentation_info(&self, size: Size) -> Result<crate::gpu::abi::GpuTargetInfo, neocogi_com_sdk::NcStatus> {
+        use crate::gpu::abi::{GpuTargetFormat as T, GpuTextureFormat as F, RENDER_E_UNSUPPORTED, RENDER_E_BACKEND};
+        self.core.current().map_err(|_| RENDER_E_BACKEND)?;
+        let restore = bindings::Framebuffer::Draw.save(&self.core).map_err(|_| RENDER_E_BACKEND)?;
+        // SAFETY: this context is current and the default framebuffer's
+        // back attachment and sample counts can be queried without drawing.
+        let (bits, encoding, depth, samples) = unsafe {
+            self.gl.bind_framebuffer(glow::DRAW_FRAMEBUFFER, None);
+            let bits = [glow::RED_BITS, glow::GREEN_BITS, glow::BLUE_BITS, glow::ALPHA_BITS].map(|n| self.gl.get_parameter_i32(n));
+            let encoding = self
+                .gl
+                .get_framebuffer_attachment_parameter_i32(glow::DRAW_FRAMEBUFFER, glow::BACK, glow::FRAMEBUFFER_ATTACHMENT_COLOR_ENCODING)
+                as u32;
+            (
+                bits,
+                encoding,
+                self.gl.get_parameter_i32(glow::DEPTH_BITS),
+                self.gl.get_parameter_i32(glow::SAMPLES),
+            )
+        };
+        restore();
+        self.core.check_error("query window framebuffer").map_err(|_| RENDER_E_BACKEND)?;
+        let color = match (bits, encoding) {
+            ([8, 8, 8, 8], glow::LINEAR) => F::Rgba8Unorm,
+            ([8, 8, 8, 8], glow::SRGB) => F::Rgba8Srgb,
+            ([8, 8, 8, 0], glow::LINEAR) => F::Rgb8Unorm,
+            ([8, 8, 8, 0], glow::SRGB) => F::Rgb8Srgb,
+            ([5, 6, 5, 0], glow::LINEAR) => F::Rgb565Unorm,
+            ([5, 5, 5, 1], glow::LINEAR) => F::Rgb5A1Unorm,
+            ([4, 4, 4, 4], glow::LINEAR) => F::Rgba4Unorm,
+            ([10, 10, 10, 2], glow::LINEAR) => F::Rgb10A2Unorm,
+            _ => return Err(RENDER_E_UNSUPPORTED),
+        };
+        let depth = match depth {
+            16 => T::Texture(F::Depth16Unorm),
+            24.. => T::Depth24Plus,
+            _ => return Err(RENDER_E_UNSUPPORTED),
+        };
+        Ok(crate::gpu::resource::attachment::window_info(
+            size,
+            T::Texture(color),
+            depth,
+            samples.max(1) as u32,
+        ))
+    }
     /// Realizes exact immutable objects, checking driver ownership even for empty/clear-only blocks.
     pub fn prepare_block(&mut self, block: &crate::gpu::record::Block<Backend>, offscreen: bool) -> Result<PreparedBlock, String> {
         self.generic.prepare(block, offscreen)
@@ -372,7 +420,7 @@ impl GLRenderer {
         let size = info.dimensions();
         self.width = size.width as u32;
         self.height = size.height as u32;
-        let color = info.clear();
+        let [r, g, b, a] = info.clear();
         // SAFETY: The selected live target and full clip belong to this exclusively borrowed driver.
         unsafe {
             #[cfg(feature = "extended-rendering")]
@@ -425,13 +473,12 @@ impl GLRenderer {
                 return self.generic.check().map_err(FrameError::new);
             }
             self.bind_target(self.full_clip());
-            self.gl
-                .clear_color(color.r as f32 / 255., color.g as f32 / 255., color.b as f32 / 255., color.a as f32 / 255.);
+            self.gl.clear_color(r, g, b, a);
             let mut attachments = glow::COLOR_BUFFER_BIT;
             if matches!(&self.target, DrawTarget::Window) {
                 // glClear respects the write mask, which a preceding color-only draw can leave off.
                 self.gl.depth_mask(true);
-                self.gl.clear_depth_f32(1.0);
+                self.gl.clear_depth_f32(info.clear_depth());
                 attachments |= glow::DEPTH_BUFFER_BIT;
             }
             self.gl.clear(attachments);

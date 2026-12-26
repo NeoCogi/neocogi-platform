@@ -152,6 +152,8 @@ fn import_binds_default_and_failed_swap_is_terminal() {
             #[cfg(feature = "extended-rendering")]
             "glReadBuffer",
             #[cfg(feature = "extended-rendering")]
+            "glGetFramebufferAttachmentParameteriv",
+            #[cfg(feature = "extended-rendering")]
             "glReadPixels",
             #[cfg(feature = "extended-rendering")]
             "glMapBufferRange",

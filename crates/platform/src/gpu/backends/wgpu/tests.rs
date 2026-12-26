@@ -16,6 +16,12 @@ fn presentation_format_chooses_an_advertised_non_srgb_format() {
         assert_eq!(selected, expected);
         assert!(formats.contains(&selected) && !selected.is_srgb());
     }
+    #[cfg(feature = "extended-rendering")]
+    {
+        use wgpu::TextureFormat::{Rgba16Float, Rg11b10Ufloat};
+        assert!(surface_format(&[Rg11b10Ufloat]).is_err());
+        assert_eq!(surface_format(&[Rg11b10Ufloat, Rgba16Float]).unwrap(), Rgba16Float);
+    }
     assert!(surface_format(&[]).unwrap_err().contains("no color formats"));
     assert!(surface_format(&[Bgra8UnormSrgb, Rgba8UnormSrgb]).unwrap_err().contains("non-sRGB"));
 }

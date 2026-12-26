@@ -219,7 +219,7 @@ fn window_slots_retire_before_acquire_and_keep_uncertain_submit_owners() {
     let mut renderer = VulkanRenderer::new(&window, 64, 64).unwrap();
     let size = renderer.drawable_size().unwrap();
     let info = FrameInfo::try_new(Dimensioni::new(size.width, size.height), color(0, 0, 0, 255)).unwrap();
-    let stale = FrameInfo::try_new(Dimensioni::new(size.width - 1, size.height), info.clear()).unwrap();
+    let stale = FrameInfo::try_new_float(Dimensioni::new(size.width - 1, size.height), info.clear()).unwrap();
     let stale = renderer.frame(stale).err().unwrap();
     assert_eq!(stale.status(), NC_E_INVALID_ARG);
     assert!(stale.to_string().contains("size changed during Vulkan frame preparation"));
@@ -863,4 +863,17 @@ fn swapchain_rebuild_restores_the_previous_phase_or_disables_native_work() {
             assert_eq!(core.live_allocations(), 0, "partial generation leaked at {point:?}, entry={entry}");
         }
     }
+}
+
+/// Surface order alone must not select a format the contract cannot name.
+#[cfg(feature = "extended-rendering")]
+#[test]
+fn explicit_presentation_skips_unrepresentable_formats() {
+    let unknown = vk::SurfaceFormatKHR::default().format(vk::Format::B10G11R11_UFLOAT_PACK32);
+    let known = vk::SurfaceFormatKHR::default().format(vk::Format::R16G16B16A16_SFLOAT);
+    assert!(VulkanContext::choose_surface_format(&[unknown]).is_err());
+    assert_eq!(
+        VulkanContext::choose_surface_format(&[unknown, known]).unwrap().format.as_raw(),
+        known.format.as_raw()
+    );
 }

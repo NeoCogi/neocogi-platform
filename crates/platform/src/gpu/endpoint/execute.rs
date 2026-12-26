@@ -1,6 +1,6 @@
 //! Native GPU execution remains local to this plugin; only construction differs between selected backends.
 use super::*;
-use neocogi_platform::render::{Color, FrameError, FrameInfo, RendererBackend, RendererFrame, prelude::Dimensioni};
+use neocogi_platform::render::{FrameError, RendererBackend, RendererFrame};
 
 #[cfg(feature = "glow")]
 pub(crate) use neocogi_platform::gpu::backends::glow::{Backend, Core, GLRenderer as Renderer, Output, PreparedBlock};
@@ -269,6 +269,10 @@ impl Driver<Backend> for Renderer {
         let size = self.core_ref().drawable_size();
         size.map_err(|e| failure(e.to_string()))
     }
+    #[cfg(feature = "extended-rendering")]
+    fn window_info(&self, size: Size) -> Result<GpuTargetInfo, NcStatus> {
+        self.presentation_info(size)
+    }
     fn retire(&mut self) -> Result<(), String> {
         self.select()?;
         self.maintain().map_err(|error| error.to_string())
@@ -287,18 +291,23 @@ impl Driver<Backend> for Renderer {
     }
     fn prepare(
         &mut self,
-        info: RenderInfo,
+        frame_info: FrameInfo,
         batch: ValidatedBlocks<'_, Backend>,
         #[cfg(feature = "extended-rendering")] init: Option<ColorInit<<Backend as NativeResources>::Image>>,
     ) -> Result<Prepared, RenderError> {
+        let dimensions = frame_info.dimensions();
+        let size = Size {
+            width: dimensions.width,
+            height: dimensions.height,
+        };
         let (prepared, offscreen) = batch.into_parts();
         self.select().map_err(FrameError::new)?;
         #[cfg(feature = "vulkan")]
         if !offscreen {
-            self.prepare_window(info.size)?;
+            self.prepare_window(size)?;
         }
         let target = if offscreen {
-            Some(self.create_render_texture(info.size).map_err(|e| FrameError::new(e.to_string()))?)
+            Some(self.create_render_texture(size).map_err(|e| FrameError::new(e.to_string()))?)
         } else {
             None
         };
@@ -315,9 +324,6 @@ impl Driver<Backend> for Renderer {
         } else {
             target
         };
-        let [r, g, b, a] = info.clear.to_le_bytes();
-        let dimensions = Dimensioni::new(info.size.width, info.size.height);
-        let frame_info = FrameInfo::try_new(dimensions, Color { r, g, b, a }).map_err(|error| FrameError::new(error.to_string()))?;
         // Resource compilation/upload finishes before any target acquire or attachment clear.
         let mut blocks = Vec::new();
         blocks.try_reserve_exact(prepared.len()).map_err(|_| NC_E_OUT_OF_MEMORY)?;
@@ -326,7 +332,7 @@ impl Driver<Backend> for Renderer {
         }
         Ok(Prepared {
             #[cfg(all(feature = "glow", any(test, feature = "test-support")))]
-            size: info.size,
+            size,
             frame_info,
             blocks,
             target,

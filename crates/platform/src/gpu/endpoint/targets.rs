@@ -4,10 +4,22 @@ use super::*;
 use crate::gpu::resource::attachment;
 use neocogi_com_sdk::ComOption;
 
+/// Validated commands and attachment operations for a single color slot.
+struct ColorPass {
+    /// Stream metadata. The packed clear is unused by explicit passes.
+    info: RenderInfo,
+    /// Full precision initialization consumed by the chosen driver.
+    frame: FrameInfo,
+    /// Whether the previous stored version needs to be copied.
+    load: GpuLoad,
+    /// Determines visibility of the completed version.
+    store: GpuStore,
+}
+
 /// Validate the envelope before reading any stream blocks. The RGBA8
 /// destination is new, so a DontCare load explicitly initializes to zero.
-fn color_pass(pass: GpuPassInfo, info: GpuTargetInfo, initialized: bool) -> Result<(RenderInfo, GpuLoad, GpuStore), NcStatus> {
-    let mut render = RenderInfo {
+fn color_pass(pass: GpuPassInfo, info: GpuTargetInfo, initialized: bool) -> Result<ColorPass, NcStatus> {
+    let render = RenderInfo {
         size: pass.size,
         invocation: pass.invocation,
         block_count: pass.block_count,
@@ -20,23 +32,46 @@ fn color_pass(pass: GpuPassInfo, info: GpuTargetInfo, initialized: bool) -> Resu
     let [ComOption::Some(color), ComOption::None, ComOption::None, ComOption::None] = pass.colors else {
         return Err(NC_E_INVALID_ARG);
     };
-    match color.load {
+    if !matches!(color.store, GpuStore::Store | GpuStore::Discard) {
+        return Err(NC_E_INVALID_ARG);
+    }
+    let rgba = match color.load {
         GpuLoad::Clear => {
             let GpuClearColor::Float(clear) = color.clear else {
                 return Err(NC_E_INVALID_ARG);
             };
-            if !clear.iter().all(|v| v.is_finite()) {
-                return Err(NC_E_INVALID_ARG);
-            }
-            render.clear = u32::from_le_bytes(clear.map(|v| (v.clamp(0., 1.) * 255.).round() as u8));
+            clear
         }
-        GpuLoad::DontCare => {}
         GpuLoad::Load if !initialized => return Err(RENDER_E_STATE),
-        GpuLoad::Load => {}
+        GpuLoad::Load | GpuLoad::DontCare => [0.; 4],
         _ => return Err(NC_E_INVALID_ARG),
-    }
-    Ok((render, color.load, color.store))
+    };
+    let frame = FrameInfo::try_new_float(Dimensioni::new(pass.size.width, pass.size.height), rgba).map_err(|_| NC_E_INVALID_ARG)?;
+    Ok(ColorPass {
+        info: render,
+        frame,
+        load: color.load,
+        store: color.store,
+    })
 }
+/// The window has no history. Both color and depth must be initialized
+/// before first use, and presentation consumes the stored color exactly once.
+pub(super) fn window_pass(mut pass: GpuPassInfo) -> Result<(RenderInfo, FrameInfo), NcStatus> {
+    let ComOption::Some(depth) = pass.depth else { return Err(NC_E_INVALID_ARG) };
+    pass.depth = ComOption::None;
+    let ColorPass { info, frame, store, .. } = color_pass(pass, attachment::color_info(pass.size), false)?;
+    if store != GpuStore::Store || depth.store != GpuStore::Discard {
+        return Err(NC_E_INVALID_ARG);
+    }
+    let clear = match depth.load {
+        GpuLoad::Clear => depth.clear,
+        GpuLoad::DontCare => 1.,
+        GpuLoad::Load => return Err(RENDER_E_STATE),
+        _ => return Err(NC_E_INVALID_ARG),
+    };
+    Ok((info, frame.with_clear_depth(clear).map_err(|_| NC_E_INVALID_ARG)?))
+}
+
 /// Host transfers operate on a stored image even when the group cannot
 /// sample it. A resize leaves the previous export intact but invalidates
 /// the surface as a transfer source until its new extent is initialized.
@@ -56,12 +91,12 @@ fn stored<B: NativeResources>(resources: &ResourceManager<B>, record: &SurfaceRe
 /// serviced retirement, and established a real queue completion point.
 fn execute_offscreen<B: NativeResources, D: Driver<B>>(
     driver: &mut D,
-    info: RenderInfo,
+    frame: FrameInfo,
     blocks: ValidatedBlocks<'_, B>,
     init: Option<ColorInit<B::Image>>,
     #[cfg(all(feature = "glow", any(test, feature = "test-support")))] last_pixels: &mut Vec<u8>,
 ) -> Result<(Rc<B::Image>, D::Fence), RenderError> {
-    let prepared = driver.prepare(info, blocks, init)?;
+    let prepared = driver.prepare(frame, blocks, init)?;
     let image = driver
         .execute(
             prepared,
@@ -94,7 +129,11 @@ impl<B: NativeResources, D: Driver<B>> IRenderTargets for Device<B, D> {
             if let Some(selected) = &record.target.selection {
                 return Ok(selected.info);
             }
-            record.image_size.map(attachment::color_info).ok_or(RENDER_E_UNSUPPORTED)
+            if let Some(size) = record.image_size {
+                return Ok(attachment::color_info(size));
+            }
+            let size = self.driver.window_size(&self.extent).map_err(|e| e.status)?;
+            self.driver.window_info(size)
         })
     }
     fn completed_attachment(&mut self, attachment: ComRef<'_, IRenderAttachmentAbi>) -> ComResult<ComArc<ITextureAbi>, NcStatus> {
@@ -152,15 +191,10 @@ impl<B: NativeResources, D: Driver<B>> IRenderTargets for Device<B, D> {
                     .as_ref()
                     .map(|target| self.resources.images.contents_mut(&target.color)?.write())
                     .transpose()?;
-                let info = RenderInfo {
-                    size,
-                    invocation: 1,
-                    block_count: 0,
-                    clear: 0,
-                };
+                let frame = FrameInfo::try_new_float(Dimensioni::new(size.width, size.height), [0.; 4]).map_err(|_| NC_E_INVALID_ARG)?;
                 let (image, fence) = execute_offscreen(
                     &mut self.driver,
-                    info,
+                    frame,
                     blocks,
                     Some(init),
                     #[cfg(all(feature = "glow", any(test, feature = "test-support")))]
@@ -216,7 +250,7 @@ impl<B: NativeResources, D: Driver<B>> IRenderTargets for Device<B, D> {
             let surface = self.resources.surfaces.get(target)?.target.clone();
             let selection = surface.selection.as_ref().ok_or(NC_E_INVALID_ARG)?;
             let initialized = self.resources.images.contents(&selection.color)?.image.is_some();
-            let (info, load, store) = color_pass(pass, selection.info, initialized)?;
+            let ColorPass { info, frame, load, store } = color_pass(pass, selection.info, initialized)?;
             let mut submission = Submission::new(&mut self.render.prepared);
             submission.read(info, stream, &self.resources)?;
             self.resources.remove_dropped_handles();
@@ -235,7 +269,7 @@ impl<B: NativeResources, D: Driver<B>> IRenderTargets for Device<B, D> {
             let init = previous.map(|image| ColorInit { previous: Some(image), blit: None });
             let (image, fence) = execute_offscreen(
                 &mut self.driver,
-                info,
+                frame,
                 blocks,
                 init,
                 #[cfg(all(feature = "glow", any(test, feature = "test-support")))]

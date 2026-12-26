@@ -29,6 +29,14 @@ impl IRenderDevice for Device {
     fn synchronize_size(&mut self) -> ComResult<Size, NcStatus> {
         ComResult::Ok(Size { width: 12, height: 8 })
     }
+    fn submit_window_result(
+        &mut self,
+        _pass: GpuPassInfo,
+        _stream: ComRef<'_, IRenderStreamAbi>,
+        _capture: ComOption<Rect>,
+    ) -> ComResult<ComBox<IGpuSubmissionAbi>, NcStatus> {
+        ComResult::Err(NC_E_INVALID_ARG)
+    }
     fn render_window_result(&mut self, _info: RenderInfo, _stream: ComRef<'_, IRenderStreamAbi>) -> ComResult<ComArc<IRenderOutcomeAbi>, NcStatus> {
         ComResult::Err(NC_E_INVALID_ARG)
     }

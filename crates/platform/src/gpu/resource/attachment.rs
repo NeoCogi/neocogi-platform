@@ -94,6 +94,17 @@ pub(crate) fn validate(desc: GpuAttachmentDesc, limits: &GpuLimits) -> Result<()
     }
     Ok(())
 }
+/// A drawable exposes only the aspects available for rendering. An opaque
+/// depth buffer can be backed by a packed format without stencil access.
+pub(crate) fn window_info(size: Size, color: GpuTargetFormat, depth: GpuTargetFormat, samples: u32) -> GpuTargetInfo {
+    let mut info = color_info(size);
+    info.colors[0] = ComOption::Some(color);
+    info.presentation = ComOption::Some(color);
+    info.samples = samples;
+    info.depth = ComOption::Some(depth);
+    info
+}
+
 /// Offscreen RGBA8 surface metadata, shared by explicit and convenience images.
 pub(crate) fn color_info(size: Size) -> GpuTargetInfo {
     let mut colors = [ComOption::None; 4];

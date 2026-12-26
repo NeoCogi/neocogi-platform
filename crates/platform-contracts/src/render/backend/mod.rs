@@ -68,11 +68,17 @@ use std::{error::Error, fmt};
 pub enum FrameInfoError {
     /// A drawable frame must have positive width and height.
     NonPositiveDimensions(Dimensioni),
+    /// The depth clear must be finite and in the unit interval.
+    InvalidDepth,
+    /// All color channels must be finite before native conversion.
+    InvalidColor,
 }
 
 impl PartialEq for FrameInfoError {
     fn eq(&self, other: &Self) -> bool {
         match (self, other) {
+            (Self::InvalidDepth, Self::InvalidDepth) | (Self::InvalidColor, Self::InvalidColor) => true,
+            (Self::InvalidDepth | Self::InvalidColor, _) | (_, Self::InvalidDepth | Self::InvalidColor) => false,
             (Self::NonPositiveDimensions(left), Self::NonPositiveDimensions(right)) => (left.width, left.height) == (right.width, right.height),
         }
     }
@@ -83,6 +89,8 @@ impl Eq for FrameInfoError {}
 impl fmt::Display for FrameInfoError {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         match self {
+            Self::InvalidColor => f.write_str("color clear must be finite"),
+            Self::InvalidDepth => f.write_str("depth clear must be finite and in [0, 1]"),
             Self::NonPositiveDimensions(dimensions) => {
                 write!(f, "frame dimensions must be positive, got {}x{}", dimensions.width, dimensions.height)
             }
@@ -96,7 +104,10 @@ impl Error for FrameInfoError {}
 #[derive(Copy, Clone)]
 pub struct FrameInfo {
     dimensions: Dimensioni,
-    clear: Color,
+    /// Linear RGBA, converted once when the driver clears its attachment.
+    clear: [f32; 4],
+    /// Normalized depth initialization on a target with a depth aspect.
+    clear_depth: f32,
 }
 
 impl fmt::Debug for FrameInfo {
@@ -104,7 +115,8 @@ impl fmt::Debug for FrameInfo {
         f.debug_struct("FrameInfo")
             .field("width", &self.dimensions.width)
             .field("height", &self.dimensions.height)
-            .field("clear", &[self.clear.r, self.clear.g, self.clear.b, self.clear.a])
+            .field("clear", &self.clear)
+            .field("clear_depth", &self.clear_depth)
             .finish()
     }
 }
@@ -112,10 +124,31 @@ impl fmt::Debug for FrameInfo {
 impl FrameInfo {
     /// Creates frame metadata after validating a positive drawable size.
     pub fn try_new(dimensions: Dimensioni, clear: Color) -> Result<Self, FrameInfoError> {
+        Self::try_new_float(dimensions, [clear.r, clear.g, clear.b, clear.a].map(|v| v as f32 / 255.))
+    }
+
+    /// Keep finite linear clear values intact for float, sRGB and packed targets.
+    pub fn try_new_float(dimensions: Dimensioni, clear: [f32; 4]) -> Result<Self, FrameInfoError> {
+        if !clear.iter().all(|v| v.is_finite()) {
+            return Err(FrameInfoError::InvalidColor);
+        }
         if dimensions.width <= 0 || dimensions.height <= 0 {
             return Err(FrameInfoError::NonPositiveDimensions(dimensions));
         }
-        Ok(Self { dimensions, clear })
+        Ok(Self { dimensions, clear, clear_depth: 1. })
+    }
+
+    /// Choose a normalized depth clear before acquiring the target.
+    pub fn with_clear_depth(self, clear_depth: f32) -> Result<Self, FrameInfoError> {
+        if !(0. ..=1.).contains(&clear_depth) {
+            return Err(FrameInfoError::InvalidDepth);
+        }
+        Ok(Self { clear_depth, ..self })
+    }
+
+    /// Depth initialization for this pass, one by default.
+    pub fn clear_depth(&self) -> f32 {
+        self.clear_depth
     }
 
     /// Returns the drawable frame dimensions.
@@ -124,7 +157,7 @@ impl FrameInfo {
     }
 
     /// Returns the frame clear color.
-    pub fn clear(&self) -> Color {
+    pub fn clear(&self) -> [f32; 4] {
         self.clear
     }
 }
@@ -147,7 +180,7 @@ impl FrameError {
         }
     }
 
-    /// Creates a recoverable window error after WSI rejected this frame.
+    /// Creates a recoverable window error before the driver issued this frame.
     pub fn window_retry(message: impl Into<String>) -> Self {
         Self {
             status: RENDER_E_WINDOW_RETRY,

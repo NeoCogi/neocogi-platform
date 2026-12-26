@@ -61,6 +61,18 @@ fn stream(blocks: Vec<ComBox<IRenderViewBlockAbi>>) -> ComArc<IRenderStreamAbi> 
 
 /// Import a completed image using the group's explicit permission, then sample it through ordinary shaders.
 fn image_block(host: &mut IRenderDeviceWrapper, resources: &ComArc<IRenderResourcesAbi>, image: &ComArc<ITextureAbi>) -> ComBox<IRenderViewBlockAbi> {
+    image_with_depth(host, resources, image, false)
+}
+
+/// The full-screen triangle has depth 0.5. An optional comparison makes
+/// the host's initial depth observable independently of regional clears.
+fn image_with_depth(
+    host: &mut IRenderDeviceWrapper,
+    resources: &ComArc<IRenderResourcesAbi>,
+    image: &ComArc<ITextureAbi>,
+    compare: bool,
+) -> ComBox<IRenderViewBlockAbi> {
+    use crate::render::abi::{GpuPipelineInfo, GpuDepthState, GpuCompare};
     let imported = host
         .import_texture(resources.as_com_ref(), image.as_com_ref())
         .map_err(|error| error.status)
@@ -93,6 +105,13 @@ fn image_block(host: &mut IRenderDeviceWrapper, resources: &ComArc<IRenderResour
         )
         .unwrap();
     let description = PipelineDesc {
+        state: GpuPipelineInfo {
+            depth: GpuDepthState {
+                compare: if compare { GpuCompare::Less } else { GpuCompare::Always },
+                ..Default::default()
+            },
+            ..Default::default()
+        },
         bindings: vec![GpuShaderBinding {
             stage: GpuShaderStage::Fragment,
             slot: 0,
@@ -1215,4 +1234,112 @@ fn offscreen_blits_preserve_prior_pixels_and_flip_either_axis() {
         NC_OK,
     );
     assert_eq!(pixels(&mut device, &src, two), colors);
+}
+
+/// A completion receipt must follow one accepted presentation. Invalid
+/// passes fail before a swap, including a capture the device cannot perform.
+#[test]
+#[ignore = "requires a native display and graphics adapter"]
+fn explicit_window_pass_validates_before_presenting_once() {
+    use crate::render::abi::*;
+    use neocogi_com_sdk::ComOption;
+    let _session = native_session();
+    let native = window();
+    let mut device = native.device;
+    let pass = GpuPassInfo::window(SIZE, 8, 1, [1., 0., 0., 1.]);
+    #[cfg(not(feature = "extended-rendering"))]
+    {
+        let empty = stream(vec![]);
+        assert_eq!(
+            device.submit_window_result(pass, empty.as_com_ref(), ComOption::None).into_result().err(),
+            Some(RENDER_E_UNSUPPORTED)
+        );
+    }
+    #[cfg(feature = "extended-rendering")]
+    {
+        use neocogi_com_sdk::NC_OK;
+        #[cfg(feature = "glow")]
+        use crate::platform::window::sdl::gles::SWAPS;
+        let surface = device.create_surface(RenderSurfaceDesc::Framebuffer).into_result().unwrap();
+        let group = device
+            .create_group(
+                Default::default(),
+                surface.as_com_ref(),
+                RenderGroupPermissions { read_depth: true, ..color_permissions() },
+            )
+            .into_result()
+            .unwrap();
+        let resources = group.resources().into_result().unwrap();
+        let source = Bytes::source([0, 255, 0, 255].repeat((SIZE.width * SIZE.height) as usize));
+        let image = device.create_image(SIZE, ComOption::Some(source.as_com_ref())).unwrap();
+        let blocks = stream(vec![image_with_depth(&mut device, &resources, &image, true)]);
+        #[cfg(feature = "glow")]
+        let before = SWAPS.get();
+        let info = device
+            .query_mut::<IRenderTargetsAbi>()
+            .unwrap()
+            .target_info(surface.as_com_ref())
+            .into_result()
+            .unwrap();
+        assert_eq!(info.size, SIZE);
+        assert!(info.samples >= 1);
+        assert!(matches!(info.depth, ComOption::Some(_)));
+        let ComOption::Some(color) = info.colors[0] else {
+            panic!("missing window color")
+        };
+        assert!(matches!(info.presentation,ComOption::Some(format) if format==color));
+        let capture = Rect { x: 0, y: 0, width: 1, height: 1 };
+        let submit = |device: &mut ComBox<IRenderDeviceAbi>, pass, capture, status: NcStatus| {
+            let receipt = device.submit_window_result(pass, blocks.as_com_ref(), capture).into_result().unwrap();
+            assert_eq!(receipt.status().into_result(), Ok(status.code()));
+            let mut queue = device.query_mut::<IRenderCompletionAbi>().unwrap();
+            if status == NC_OK {
+                assert_eq!(queue.wait(receipt.as_com_ref(), 5_000_000_000).into_result(), Ok(GpuCompletion::Complete));
+                assert_eq!(
+                    queue.completion_result(receipt.as_com_ref()).into_result().unwrap().status().into_result(),
+                    Ok(NC_OK.code())
+                );
+            } else {
+                assert_eq!(queue.poll(receipt.as_com_ref()).into_result(), Err(RENDER_E_OWNER));
+            }
+        };
+        submit(&mut device, GpuPassInfo { depth: ComOption::None, ..pass }, ComOption::None, NC_E_INVALID_ARG);
+        submit(&mut device, pass, ComOption::Some(capture), RENDER_E_UNSUPPORTED);
+        // Even a valid pass must fail before touching presentation when
+        // earlier live receipts occupy every submission slot.
+        let blockers: Vec<_> = {
+            let mut queue = device.query_mut::<IRenderCompletionAbi>().unwrap();
+            (0..64)
+                .map(|_| {
+                    let receipt = queue.fence_result().into_result().unwrap();
+                    assert_eq!(receipt.status().into_result(), Ok(NC_OK.code()));
+                    assert_eq!(queue.wait(receipt.as_com_ref(), 5_000_000_000).into_result(), Ok(GpuCompletion::Complete));
+                    receipt
+                })
+                .collect()
+        };
+        submit(&mut device, pass, ComOption::None, RENDER_E_BUSY);
+        drop(blockers);
+        let mut pass = pass;
+        let ComOption::Some(depth) = &mut pass.depth else { unreachable!() };
+        depth.load = GpuLoad::Load;
+        submit(&mut device, pass, ComOption::None, RENDER_E_STATE);
+        #[cfg(feature = "glow")]
+        assert_eq!(SWAPS.get(), before);
+        for (n, clear) in [0.25, 0.75].into_iter().enumerate() {
+            let ComOption::Some(depth) = &mut pass.depth else { unreachable!() };
+            depth.load = GpuLoad::Clear;
+            depth.clear = clear;
+            pass.invocation = 10 + n as u64;
+            submit(&mut device, pass, ComOption::None, NC_OK);
+            #[cfg(feature = "glow")]
+            {
+                assert_eq!(SWAPS.get(), before + n + 1);
+                assert_eq!(
+                    pixel(&mut device, &native.probe, 32, 32),
+                    if n == 0 { [255, 0, 0, 255] } else { [0, 255, 0, 255] }
+                );
+            }
+        }
+    }
 }

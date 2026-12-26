@@ -108,10 +108,10 @@ impl IRenderStream for Stream {
 }
 
 /// Verifies final size admission, preparation for the selected generation and the
-/// different owned outcomes of recoverable rejection and uncertain submission.
+/// different recovery rules before acquisition and after queue submission.
 #[test]
 #[ignore = "requires an SDL native display and Vulkan surface with two advertised color formats"]
-fn vulkan_com_window_prepares_the_selected_generation_and_retries_rejected_present() {
+fn vulkan_com_window_prepares_the_selected_generation_and_retries_only_before_issue() {
     let _native = NATIVE_SESSION.lock().unwrap_or_else(|error| error.into_inner());
     let _scope = WindowScope::start();
     let (object, mut device) = PlatformObject::new()
@@ -165,6 +165,18 @@ fn vulkan_com_window_prepares_the_selected_generation_and_retries_rejected_prese
         (probe.acquires, *probe.formats.last().unwrap())
     });
 
+    #[cfg(feature = "extended-rendering")]
+    let presentation = |device: &mut ComBox<IRenderDeviceAbi>| {
+        use crate::render::abi::IRenderTargetsAbi;
+        let mut targets = device.query_mut::<IRenderTargetsAbi>().unwrap();
+        let info = targets.target_info(surface.as_com_ref()).into_result().unwrap();
+        let neocogi_com_sdk::ComOption::Some(format) = info.presentation else {
+            panic!("missing presentation format")
+        };
+        format
+    };
+    #[cfg(feature = "extended-rendering")]
+    let first_format = presentation(&mut device);
     let resize = Rc::new(Resize {
         native: RefCell::new(native.clone()),
         window: window.clone(),
@@ -196,8 +208,11 @@ fn vulkan_com_window_prepares_the_selected_generation_and_retries_rejected_prese
         probe.reject_present = true;
     });
 
+    #[cfg(feature = "extended-rendering")]
+    assert_ne!(presentation(&mut device), first_format);
+
     let rejected = device.render_window(RenderInfo { invocation: 4, ..info }, next.as_com_ref()).unwrap_err();
-    assert_eq!(rejected.status, RENDER_E_WINDOW_RETRY);
+    assert_eq!(rejected.status, RENDER_E_BACKEND);
     assert!(rejected.message.contains("Vulkan presentation rejected an out-of-date swapchain"));
     WINDOW_PROBE.with_borrow(|slot| assert_eq!(slot.as_ref().unwrap().formats.len(), 3));
     let current = window.size().into_result().unwrap();
@@ -223,7 +238,11 @@ fn vulkan_com_window_prepares_the_selected_generation_and_retries_rejected_prese
         .render_window(RenderInfo { size: current, invocation: 7, ..info }, retry.as_com_ref())
         .unwrap_err();
     assert_eq!(retired.status, RENDER_E_BACKEND);
-    assert!(retired.message.contains("observe graphics completion") && retired.message.contains("ERROR_OUT_OF_HOST_MEMORY"));
+    assert!(
+        retired
+            .message
+            .contains("Vulkan presentation rejected an out-of-date swapchain after submission")
+    );
     WINDOW_PROBE.with_borrow(|slot| assert_eq!(slot.as_ref().unwrap().retirement_errors, 1));
     device
         .render_window(RenderInfo { size: current, invocation: 8, ..info }, retry.as_com_ref())

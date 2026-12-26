@@ -321,26 +321,59 @@ pub struct WgpuRenderer {
     /// Physical dimensions of the currently selected output.
     height: u32,
     /// Host attachment-clear color, independent of regional recorded commands.
-    clear_color: Color,
+    clear_color: [f32; 4],
+    /// Normalized window depth initialization.
+    clear_depth: f32,
     /// Sole native graphics execution/cache/completion owner.
     generic: generic::Executor,
     /// Keep last: native handles outlive surfaces and every native resource on success and failure.
     _window: NativeWindow,
 }
-/// Selects only advertised formats while preserving the existing non-sRGB attachment policy.
+/// The same format table controls admission and public presentation metadata.
+#[cfg(feature = "extended-rendering")]
+fn presentation_color(format: wgpu::TextureFormat) -> Option<crate::gpu::abi::GpuTargetFormat> {
+    use crate::gpu::abi::{GpuTargetFormat as T, GpuTextureFormat as F};
+    Some(match format {
+        wgpu::TextureFormat::Bgra8Unorm => T::Bgra8Unorm,
+        wgpu::TextureFormat::Bgra8UnormSrgb => T::Bgra8Srgb,
+        wgpu::TextureFormat::Rgba8Unorm => T::Texture(F::Rgba8Unorm),
+        wgpu::TextureFormat::Rgba8UnormSrgb => T::Texture(F::Rgba8Srgb),
+        wgpu::TextureFormat::Rgb10a2Unorm => T::Texture(F::Rgb10A2Unorm),
+        wgpu::TextureFormat::Rgba16Float => T::Texture(F::Rgba16Float),
+        _ => return None,
+    })
+}
+
+/// Select only advertised formats while preserving the existing non-sRGB attachment policy.
 /// A naming-compatible partner is not necessarily supported by the actual surface.
 fn surface_format(formats: &[wgpu::TextureFormat]) -> Result<wgpu::TextureFormat, String> {
     let preferred = formats.first().copied().ok_or("surface advertises no color formats")?;
     let partner = preferred.remove_srgb_suffix();
-    formats
-        .iter()
-        .copied()
+    let mut compatible = formats.iter().copied().filter(|format| {
+        #[cfg(feature = "extended-rendering")]
+        if presentation_color(*format).is_none() {
+            return false;
+        }
+        !format.is_srgb()
+    });
+    compatible
+        .clone()
         .find(|format| *format == partner)
-        .or_else(|| formats.iter().copied().find(|format| !format.is_srgb()))
+        .or_else(|| compatible.next())
         .ok_or_else(|| "surface advertises no format compatible with non-sRGB output".to_owned())
 }
 
 impl WgpuRenderer {
+    /// Report exactly the configured surface format. The depth allocation
+    /// uses wgpu's opaque Depth24Plus contract.
+    #[cfg(feature = "extended-rendering")]
+    pub(crate) fn presentation_info(&self, size: Size) -> Result<crate::gpu::abi::GpuTargetInfo, neocogi_com_sdk::NcStatus> {
+        use crate::gpu::abi::{GpuTargetFormat as T, RENDER_E_UNSUPPORTED, RENDER_E_BACKEND};
+        self.core.check().map_err(|_| RENDER_E_BACKEND)?;
+        let color = presentation_color(self.presentation.config().format).ok_or(RENDER_E_UNSUPPORTED)?;
+        Ok(crate::gpu::resource::attachment::window_info(size, color, T::Depth24Plus, 1))
+    }
+
     /// Every acquisition owns its diagnostics, including an unexpected native NotConfigured result.
     fn acquire_surface_frame(&mut self) -> Result<wgpu::SurfaceTexture, FrameError> {
         let status = self.acquire()?;
@@ -492,7 +525,8 @@ impl WgpuRenderer {
             blit: None,
             width,
             height,
-            clear_color: color(0, 0, 0, 255),
+            clear_color: [0., 0., 0., 1.],
+            clear_depth: 1.,
             generic,
             _window: window,
         };
@@ -529,7 +563,7 @@ impl WgpuRenderer {
     }
 
     /// Begin owns only frame metadata and generic contributions, never UI vertices or uniforms.
-    fn begin(&mut self, width: i32, height: i32, clear: Color) {
+    fn begin(&mut self, width: i32, height: i32, clear: [f32; 4]) {
         self.width = width as u32;
         self.height = height as u32;
         self.clear_color = clear;
@@ -658,10 +692,10 @@ impl WgpuRenderer {
                             wgpu::LoadOp::Load
                         } else {
                             wgpu::LoadOp::Clear(wgpu::Color {
-                                r: self.clear_color.r as f64 / 255.0,
-                                g: self.clear_color.g as f64 / 255.0,
-                                b: self.clear_color.b as f64 / 255.0,
-                                a: self.clear_color.a as f64 / 255.0,
+                                r: self.clear_color[0] as f64,
+                                g: self.clear_color[1] as f64,
+                                b: self.clear_color[2] as f64,
+                                a: self.clear_color[3] as f64,
                             })
                         },
                         store: wgpu::StoreOp::Store,
@@ -671,7 +705,7 @@ impl WgpuRenderer {
                     Some(wgpu::RenderPassDepthStencilAttachment {
                         view: &self.presentation.depth()?.view,
                         depth_ops: Some(wgpu::Operations {
-                            load: wgpu::LoadOp::Clear(1.0),
+                            load: wgpu::LoadOp::Clear(self.clear_depth),
                             // Generic views share depth within the pass; only regional commands reset it.
                             store: wgpu::StoreOp::Store,
                         }),
@@ -765,6 +799,7 @@ impl RendererBackend for WgpuRenderer {
         let dimensions = info.dimensions();
         self.configure_surface(dimensions.width as u32, dimensions.height as u32)?;
         self.begin(dimensions.width, dimensions.height, info.clear());
+        self.clear_depth = info.clear_depth();
         let surface_frame = self.acquire_surface_frame()?;
         Ok(WgpuFrame {
             backend: self,

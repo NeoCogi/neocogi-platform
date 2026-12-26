@@ -48,6 +48,10 @@ impl<B: NativeResources> Driver<B> for Cpu<B> {
     fn select(&self) -> Result<(), String> {
         Ok(())
     }
+    #[cfg(feature = "extended-rendering")]
+    fn window_info(&self, _: Size) -> Result<GpuTargetInfo, NcStatus> {
+        Err(RENDER_E_UNSUPPORTED)
+    }
     fn retire(&mut self) -> Result<(), String> {
         Ok(())
     }
@@ -66,7 +70,7 @@ impl<B: NativeResources> Driver<B> for Cpu<B> {
     }
     fn prepare(
         &mut self,
-        _: RenderInfo,
+        _: FrameInfo,
         _: ValidatedBlocks<'_, B>,
         #[cfg(feature = "extended-rendering")] _: Option<ColorInit<B::Image>>,
     ) -> Result<(), RenderError> {
