@@ -130,6 +130,12 @@ struct ShaderSampledTextureInfo {
     stage: GpuShaderStage,
     /// Stage-local paired slot, below sixteen in the extended profile.
     slot: u32,
+    /// Reachable code samples through this declaration's sampler.
+    uses_sample: bool,
+    /// Reachable code fetches an individual texel.
+    uses_load: bool,
+    /// Reachable code explicitly queries image dimensions.
+    uses_dimensions: bool,
 }
 
 /// S-expression COM compiler with an optional Python-like frontend and immutable output configuration.

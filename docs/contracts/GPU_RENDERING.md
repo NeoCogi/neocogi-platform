@@ -804,7 +804,11 @@ line topology. Compact pipelines keep their full declared interfaces.
 Dynamic array and uniform-buffer accesses remain within valid storage. Each direct
 writer emits guards returning zero for out-of-range reads and skipping out-of-range
 local writes. The same checks appear in generated WGSL, ES300, and SPIR-V. Exact
-texel reads and dimension queries use mip zero. Dynamic/nonzero mip selection and
+texel reads and dimension queries use mip zero. Each operation can be
+the only use of its image. Reflection retains a complete pair even if
+no filtering operation uses the sampler. The three native backends
+return zero for out-of-range integer coordinates, including negative
+values and the maximum unsigned value. Dynamic/nonzero mip selection and
 mip/layer/sample-count queries reject throughout the module. Native robustness
 extensions are not required by these explicit checks. Fragment-coordinate
 adaptation recognizes complete builtin identifier tokens and preserves ordinary

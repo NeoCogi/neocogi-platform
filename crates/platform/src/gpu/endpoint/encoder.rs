@@ -291,7 +291,7 @@ impl<B: NativeResources, D: Driver<B>> IRenderEncoder for Device<B, D> {
                 #[cfg(feature = "extended-rendering")]
                 {
                     let limits = B::binding_limits(&domain.target.core);
-                    if artifact.uniforms.iter().any(|u| u.slot >= limits.uniforms) || artifact.textures.iter().any(|t| t.slot >= limits.textures) {
+                    if artifact.uniforms.iter().any(|u| u.slot >= limits.uniforms) || artifact.textures.iter().any(|t| t.info.slot >= limits.textures) {
                         return Err(NC_E_OUT_OF_RANGE.into());
                     }
                 }

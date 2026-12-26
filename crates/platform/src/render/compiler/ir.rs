@@ -15,10 +15,6 @@ impl Declarations {
     pub(super) fn insert(&mut self, id: usize) {
         self.0[id / 64] |= 1u64 << (id % 64);
     }
-    /// Query one declaration without scanning unrelated slots.
-    pub(super) fn contains(&self, id: usize) -> bool {
-        self.0[id / 64] & (1u64 << (id % 64)) != 0
-    }
     /// Propagate a resolved callee's complete set at once.
     pub(super) fn include(&mut self, other: Self) {
         for (dst, bits) in self.0.iter_mut().zip(other.0) {
@@ -71,7 +67,7 @@ pub(crate) struct Resource {
     pub stage: GpuShaderStage,
     /// Stage-local slot validated against its binding class.
     pub slot: u32,
-    /// Declaration offset used for stage and pairing failures.
+    /// Declaration offset used for cross-stage diagnostics.
     pub offset: usize,
 }
 /// Lexical local declaration. Parameters occupy the initial indices and are immutable.
@@ -101,8 +97,6 @@ pub(crate) struct Function {
     pub calls: Declarations,
     /// Transitive derivatives or implicit samples require fragment execution.
     pub fragment_only: bool,
-    /// Transitive texture indices participating in actual sample operations.
-    pub sampled: Declarations,
     /// Function declaration offset for control-flow and entry diagnostics.
     pub offset: usize,
 }

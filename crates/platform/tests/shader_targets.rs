@@ -165,6 +165,8 @@ fn repeated_requests_cannot_change_a_compilers_configured_output() {
 struct ReportProbe {
     /// Actual successful report retains one independently owned code object.
     inner: ComArc<IShaderCompilationAbi>,
+    /// Optional replacement for the collection, leaving code and header intact.
+    images: Option<ComArc<IShaderSampledTexturesAbi>>,
     /// Independently owned backend bytes or a deliberate getter failure.
     code: Result<ComArc<INcBytesAbi>, NcStatus>,
 }
@@ -203,7 +205,10 @@ impl IShaderCompilation for ReportProbe {
         self.inner.uniforms()
     }
     fn sampled_textures(&self) -> ComResult<ComArc<IShaderSampledTexturesAbi>, NcStatus> {
-        self.inner.sampled_textures()
+        match &self.images {
+            Some(images) => ComResult::Ok(images.clone()),
+            None => self.inner.sampled_textures(),
+        }
     }
 }
 
@@ -217,7 +222,7 @@ fn backend_code_is_acquired_and_getter_failures_propagate() {
         for missing in [false, true] {
             let inner = compile(target);
             let code = if missing { Err(NC_E_INVALID_ARG) } else { inner.code().into_result() };
-            let report = ComArc::new(ReportProbe { inner, code });
+            let report = ComArc::new(ReportProbe { images: None, inner, code });
             let prepared = PreparedShader::new(report, GpuShaderStage::Vertex, target, b"vs", 4194304);
             if missing {
                 assert!(matches!(prepared, Err(NC_E_INVALID_ARG)));
@@ -238,6 +243,7 @@ fn actual_code_lengths_must_fit_the_selected_encoding() {
         let lengths: &[usize] = if target == ShaderTarget::SpirV { &[0, 16, 21] } else { &[0] };
         for &len in lengths {
             let report = ComArc::new(ReportProbe {
+                images: None,
                 inner: compile(target),
                 code: Ok(NcBytes::from_vec(vec![0; len])),
             });
@@ -257,6 +263,7 @@ fn a_mismatched_header_rejects_before_the_code_getter_is_called() {
             continue;
         }
         let report: ComArc<IShaderCompilationAbi> = ComArc::new(ReportProbe {
+            images: None,
             inner: compile(target),
             code: Err(neocogi_com_sdk::NC_E_LOAD_FAILED),
         });
@@ -301,6 +308,7 @@ fn text_shader_bytes_require_utf8_without_losing_non_ascii_source() {
         let mut malformed = bytes;
         malformed[0] = 0xff;
         let report = ComArc::new(ReportProbe {
+            images: None,
             inner,
             code: Ok(NcBytes::from_vec(malformed)),
         });
@@ -352,6 +360,7 @@ fn text_artifact_limit_includes_the_entry() {
         let cap = shader::MAX_SHADER_ARTIFACT_BYTES;
         let report = |payload: usize| -> ComArc<IShaderCompilationAbi> {
             ComArc::new(ReportProbe {
+                images: None,
                 inner: compile(target),
                 code: Ok(NcBytes::from_vec(vec![b' '; payload - entry.len()])),
             })
@@ -498,5 +507,79 @@ fn raster_variants_own_code_and_validate_the_entire_map() {
         let payload = variant.code().into_result().unwrap();
         drop(variant);
         assert_eq!(payload.to_vec().unwrap(), original);
+    }
+}
+
+/// A single retained item exercises the same generated collection as a real compiler.
+#[com_object(persist = false, interfaces(neocogi_platform::render::abi::IShaderSampledTextures))]
+struct ImageList {
+    /// Deliberately inconsistent item for the duration of the import.
+    item: ComArc<IShaderSampledTextureAbi>,
+}
+impl IShaderSampledTextures for ImageList {
+    fn len(&self) -> ComResult<u32, NcStatus> {
+        ComResult::Ok(1)
+    }
+    fn get(&self, index: u32) -> ComResult<ComArc<IShaderSampledTextureAbi>, NcStatus> {
+        if index == 0 {
+            ComResult::Ok(self.item.clone())
+        } else {
+            ComResult::Err(NC_E_INVALID_ARG)
+        }
+    }
+}
+
+/// The same shared COM getter can report a change between two observations.
+#[com_object(persist = false, interfaces(neocogi_platform::render::abi::IShaderSampledTexture))]
+struct ImageProbe {
+    /// Original owner provides the real stage, slot and GLSL name.
+    inner: ComArc<IShaderSampledTextureAbi>,
+    /// True to return a declaration with no operations on the first call.
+    empty: bool,
+    /// A shared getter needs to remember the first observation in this fixture.
+    seen: std::cell::Cell<bool>,
+}
+impl IShaderSampledTexture for ImageProbe {
+    fn info(&self) -> ComResult<ShaderSampledTextureInfo, NcStatus> {
+        let mut info = self.inner.info().into_result().unwrap();
+        if self.empty {
+            info.uses_load = false;
+        } else if self.seen.replace(true) {
+            info.uses_dimensions = true;
+        }
+        ComResult::Ok(info)
+    }
+    fn glsl_name(&self) -> ComResult<ComArc<INcStringAbi>, NcStatus> {
+        self.inner.glsl_name()
+    }
+}
+
+/// A load-only declaration needs a nonempty and stable use set on every encoding.
+#[test]
+fn image_operation_reflection_rejects_empty_and_changing_flags() {
+    let source = "(module (texture t vertex 0) (vertex vs () (returns vec4 (builtin position)) (return (load t (ivec2 0)))))";
+    for target in [ShaderTarget::Wgsl, ShaderTarget::SpirV, ShaderTarget::GlslEs300]
+        .into_iter()
+        .filter(|&t| supported(t))
+    {
+        for empty in [true, false] {
+            let inner = compile_source(target, source);
+            let item = inner.sampled_textures().into_result().unwrap().get(0).into_result().unwrap();
+            let report = ComArc::new(ReportProbe {
+                images: Some(ComArc::new(ImageList {
+                    item: ComArc::new(ImageProbe {
+                        inner: item,
+                        empty,
+                        seen: Default::default(),
+                    }),
+                })),
+                code: inner.code().into_result(),
+                inner,
+            });
+            assert!(matches!(
+                PreparedShader::new(report, GpuShaderStage::Vertex, target, b"vs", 4194304),
+                Err(NC_E_INVALID_ARG)
+            ));
+        }
     }
 }

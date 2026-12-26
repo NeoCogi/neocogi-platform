@@ -868,7 +868,7 @@ impl Executor {
                     let location = self
                         .gl
                         .get_uniform_location(raw, texture.gl_name.as_deref().ok_or("GL sampler lacks its native name")?);
-                    self.gl.uniform_1_i32(location.as_ref(), texture_unit(shader.stage, texture.slot) as i32);
+                    self.gl.uniform_1_i32(location.as_ref(), texture_unit(shader.stage, texture.info.slot) as i32);
                 }
             }
             self.gl.use_program(None);

@@ -124,10 +124,26 @@ pub struct LoadCase {
     pub name: &'static str,
     /// S-expression integer-vector coordinate expression.
     coordinate: &'static str,
-    /// Whether portable WGPU may choose a clamped result instead of zero.
+    /// Whether the explicit coordinate guard must return transparent black.
     pub outside: bool,
 }
-/// Tests both coordinate edges and very large signed/unsigned values through actual shaders.
+impl LoadCase {
+    /// An invalid coordinate must yield exactly zero. Only the opaque
+    /// window target overrides alpha. A valid UNORM read can round by one.
+    pub fn assert_pixel(&self, actual: &[u8], opaque: bool) {
+        assert_eq!(actual.len(), 4);
+        if self.outside {
+            assert_eq!(actual, [0, 0, 0, if opaque { 255 } else { 0 }], "{} opaque={opaque}", self.name);
+        } else {
+            assert!(
+                actual.iter().zip([191, 63, 127, 255]).all(|(&a, b)| a.abs_diff(b) <= 1),
+                "{} opaque={opaque}: {actual:?}",
+                self.name
+            );
+        }
+    }
+}
+/// Signed and unsigned boundary coordinates exercised through actual shaders.
 pub fn load_cases() -> Vec<LoadCase> {
     [
         ("signed origin", "(ivec2 0)", false),
@@ -144,7 +160,7 @@ pub fn load_cases() -> Vec<LoadCase> {
     .map(|(name, coordinate, outside)| LoadCase { name, coordinate, outside })
     .collect()
 }
-/// Keeps an actual sampled pair in the same entry; its tiny contribution cannot change RGBA8.
+/// A fetch alone retains the declared pair, even when no native sampler is active.
 pub fn load_block(gpu: &mut IRenderDeviceWrapper, resources: &ComArc<IRenderResourcesAbi>, case: &LoadCase) -> ComBox<IRenderViewBlockAbi> {
     block_fragment(
         gpu,
@@ -152,7 +168,7 @@ pub fn load_block(gpu: &mut IRenderDeviceWrapper, resources: &ComArc<IRenderReso
         Rect { x: 0, y: 0, width: 8, height: 8 },
         Size { width: 1, height: 1 },
         Some(&[191, 63, 127, 255]),
-        &format!("(+ (load image {}) (* (sample image (. v uv)) 0.000001))", case.coordinate),
+        &format!("(load image {})", case.coordinate),
     )
 }
 

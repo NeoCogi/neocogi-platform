@@ -1064,6 +1064,15 @@ fn gl_adapter_preserves_flat_primitive_order() {
     let prepared = executor.prepare(&snapshot, wgpu::TextureFormat::Rgba8Unorm, true).unwrap();
     let pixels = render_pixels(&mut executor, &native, &queue, prepared, wgpu::Color::GREEN);
     sampled::assert_primitive_pixels(&pixels, false);
+    // Fetch-only WGSL must also work through wgpu's GLSL translation.
+    for case in sampled::load_cases() {
+        let owner = sampled::load_block(&mut gpu, &resources, &case);
+        let snapshot = gpu.block_snapshot(owner.as_com_ref()).unwrap();
+        let prepared = executor.prepare(&snapshot, wgpu::TextureFormat::Rgba8Unorm, true).unwrap();
+        let pixels = render_pixels(&mut executor, &native, &queue, prepared, wgpu::Color::GREEN);
+        let center = (4 * 8 + 4) * 4;
+        case.assert_pixel(&pixels[center..center + 4], false);
+    }
     native.poll(wgpu::PollType::wait_indefinitely()).unwrap();
     executor.collect().unwrap();
 }

@@ -310,7 +310,7 @@ impl Exports {
                 .into_iter()
                 .map(|v| {
                     ComArc::try_new(Texture {
-                        info: ShaderSampledTextureInfo { stage: shader.stage, slot: v.slot },
+                        info: v.info,
                         name: v.gl_name.map(NcString::from_string),
                     })
                 })

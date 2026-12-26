@@ -1134,16 +1134,7 @@ fn exact_texel_reads_keep_coordinate_bounds_on_both_targets() {
             }
             frame.finish().unwrap();
             // The SDL default framebuffer is opaque; only the RGBA texture target stores alpha.
-            let expected: [u8; 4] = if case.outside {
-                [0, 0, 0, if offscreen { 0 } else { 255 }]
-            } else {
-                [191, 63, 127, 255]
-            };
-            assert!(
-                actual.into_iter().zip(expected).all(|(a, b)| (i32::from(a) - i32::from(b)).abs() <= 1),
-                "{} offscreen={offscreen}: {actual:?}",
-                case.name
-            );
+            case.assert_pixel(&actual, !offscreen);
         }
     }
 }

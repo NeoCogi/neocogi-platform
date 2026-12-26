@@ -11,14 +11,20 @@ use lex::{Kind, Token};
 /// Parse both handwritten and generated syntax under the shared tree budget.
 pub(super) fn parse(source: &str) -> Result<Node<'_>, Diagnostic> {
     let tokens = lex::tokens(source)?;
-    let mut names: Vec<_> = tokens
-        .iter()
-        .filter_map(|token| if let Kind::Word(name) = token.kind { Some(name) } else { None })
-        .collect();
-    // All handwritten words are known before generating any snapshots.
-    // Exact binary search keeps collision checks independent of token order.
+    // Only canonical decimal suffixes of __shader can collide with
+    // generated temporaries. Preserve the exact sequence even for a later
+    // handwritten name or one in a different scope.
+    let mut names = Vec::new();
+    for token in &tokens {
+        if let Kind::Word(word) = token.kind
+            && let Some(suffix) = word.strip_prefix("__shader")
+            && (suffix == "0" || !suffix.starts_with('0'))
+            && let Ok(index) = suffix.parse::<usize>()
+        {
+            names.push(index);
+        }
+    }
     names.sort_unstable();
-    names.dedup();
     let mut reader = Parser {
         tokens,
         cursor: 0,
@@ -48,8 +54,8 @@ struct Parser<'a> {
     cursor: usize,
     /// Recursive expression/control parsing depth, independent of bracket/indent limits.
     depth: usize,
-    /// Every written word, used to avoid collisions with compiler-generated locals.
-    names: Vec<&'a str>,
+    /// Sorted suffixes of handwritten names in the generated namespace.
+    names: Vec<usize>,
     /// Monotonic fresh-local sequence within this module.
     temporary: usize,
 }
@@ -487,13 +493,12 @@ impl<'a> Parser<'a> {
     }
     /// Names are fresh against every written word, including later declarations and other scopes.
     fn fresh(&mut self, offset: usize) -> Node<'a> {
-        loop {
-            let name = format!("__shader{}", self.temporary);
+        while self.names.binary_search(&self.temporary).is_ok() {
             self.temporary += 1;
-            if self.names.binary_search(&name.as_str()).is_err() {
-                return Node::word(offset, name);
-            }
         }
+        let name = format!("__shader{}", self.temporary);
+        self.temporary += 1;
+        Node::word(offset, name)
     }
     /// Capture only writable-path indices, preserving the original root and projection order.
     fn capture_indices(&mut self, mut target: Node<'a>, prefix: &mut Vec<Node<'a>>) -> Result<Node<'a>, Diagnostic> {

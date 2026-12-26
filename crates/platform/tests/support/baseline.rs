@@ -41,7 +41,7 @@ fn snapshot(shader: &Shader) -> String {
         writeln!(out, "uniform {} {} {}", item.slot, item.byte_len, item.gl_block.as_deref().unwrap_or("-")).unwrap();
     }
     for item in &shader.textures {
-        writeln!(out, "texture {} {}", item.slot, item.gl_name.as_deref().unwrap_or("-")).unwrap();
+        writeln!(out, "texture {} {}", item.info.slot, item.gl_name.as_deref().unwrap_or("-")).unwrap();
     }
     match &shader.code {
         ShaderCode::GlslEs300(text) | ShaderCode::Wgsl(text) => out.push_str(text),

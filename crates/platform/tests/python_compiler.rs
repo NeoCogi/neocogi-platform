@@ -263,3 +263,26 @@ def fs(p: builtin[vec4, position]) -> location[vec4, 0]:
     let error = pollster::block_on(scope.pop());
     assert!(error.is_none(), "{error:?}");
 }
+
+/// Generated old-value and index locals cannot capture handwritten names
+/// before or after the assignment. Oversize suffixes remain ordinary words.
+#[test]
+fn augmented_assignment_skips_handwritten_temporary_names() {
+    let source = r#"@fragment
+def fs(p: builtin[vec4, position]) -> location[vec4, 0]:
+    __shader0 = p.x
+    __shader000 = p.y
+    values = [vec4(0.0), vec4(0.25)]
+    values[i32(__shader0)].x += __shader000
+    __shader1 = values[1]
+    __shader18446744073709551616 = __shader1
+    return __shader18446744073709551616 + values[0]
+"#;
+    let renamed = source.replace("__shader", "handwritten");
+    for target in targets() {
+        let actual = compile(target, GpuShaderStage::Fragment, source, "fs");
+        let expected = compile(target, GpuShaderStage::Fragment, &renamed, "fs");
+        assert_eq!(actual.code, expected.code);
+        validate(&actual);
+    }
+}

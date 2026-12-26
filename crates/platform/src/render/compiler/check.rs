@@ -301,7 +301,6 @@ impl Module {
                         resources: Declarations::default(),
                         calls: Declarations::default(),
                         fragment_only: false,
-                        sampled: Declarations::default(),
                         offset: node.offset,
                     });
                     bodies.push((values[2].list()?, &values[4..]));
@@ -334,25 +333,19 @@ impl Module {
                 .into());
             }
             let Checker {
-                locals,
-                resources,
-                calls,
-                fragment_only,
-                sampled,
-                ..
+                locals, resources, calls, fragment_only, ..
             } = checker;
             let body = arena.statements(statements)?;
             arena.finish(i, &module.functions[i], &locals, start, body)?;
-            metadata.push((resources, calls, fragment_only, sampled));
+            metadata.push((resources, calls, fragment_only));
         }
         // Release the interner and the immutable signature borrow before
         // propagating transitive effects through the completed call graph.
         let rows = arena.into_rows();
-        for (f, (resources, calls, fragment_only, sampled)) in module.functions.iter_mut().zip(metadata) {
+        for (f, (resources, calls, fragment_only)) in module.functions.iter_mut().zip(metadata) {
             f.resources = resources;
             f.calls = calls;
             f.fragment_only = fragment_only;
-            f.sampled = sampled;
         }
         // A bounded DFS rejects recursion and propagates resource/effect metadata once.
         let mut state = vec![0; module.functions.len()];
@@ -382,13 +375,6 @@ impl Module {
                         return Err(Diagnostic {
                             offset: r.offset,
                             message: "entry uses a resource from another stage".into(),
-                        }
-                        .into());
-                    }
-                    if r.ty == Ty::Texture && !function.sampled.contains(resource) {
-                        return Err(Diagnostic {
-                            offset: r.offset,
-                            message: "graphics profile requires a paired sampler operation for each used texture".into(),
                         }
                         .into());
                     }
@@ -499,10 +485,8 @@ impl Module {
             }
             self.resolve_calls(c, state)?;
             let resources = self.functions[c].resources;
-            let sampled = self.functions[c].sampled;
             let fragment_only = self.functions[c].fragment_only;
             self.functions[i].resources.include(resources);
-            self.functions[i].sampled.include(sampled);
             self.functions[i].fragment_only |= fragment_only;
         }
         state[i] = 2;
@@ -725,8 +709,6 @@ struct Checker<'a, 'b> {
     resources: Declarations,
     /// Direct helper calls, resolved to module indices.
     calls: Declarations,
-    /// Textures actually sampled by this body, before call propagation.
-    sampled: Declarations,
     /// Whether this body directly uses fragment-only operations.
     fragment_only: bool,
     /// Enclosing while depth; break/continue require a positive value.
@@ -788,7 +770,6 @@ impl<'a, 'b> Checker<'a, 'b> {
             locals,
             resources: Declarations::default(),
             calls: Declarations::default(),
-            sampled: Declarations::default(),
             fragment_only: false,
             loops: 0,
         }
@@ -1230,14 +1211,10 @@ impl<'a, 'b> Checker<'a, 'b> {
             if matches!(intrinsic, Builtin::Dpdx | Builtin::Dpdy | Builtin::Fwidth | Builtin::Sample) {
                 self.fragment_only = true;
             }
-            if matches!(intrinsic, Builtin::Sample | Builtin::SampleLevel | Builtin::Load | Builtin::Dimensions) {
-                let resource = match args.first().map(|a| self.arena.rows.expression(a.id).kind) {
-                    Some(ProgramExprKind::Resource(i)) if self.module.resources[i.index as usize].ty == Ty::Texture => i.index as usize,
-                    _ => return Err(node.error("image operations require a declared texture name").into()),
-                };
-                if matches!(intrinsic, Builtin::Sample | Builtin::SampleLevel) {
-                    self.sampled.insert(resource);
-                }
+            if matches!(intrinsic, Builtin::Sample | Builtin::SampleLevel | Builtin::Load | Builtin::Dimensions)
+                && !matches!(args.first().map(|a| self.arena.rows.expression(a.id).kind), Some(ProgramExprKind::Resource(_)))
+            {
+                return Err(node.error("image operations require a declared texture name").into());
             }
             let runtime_operand = arithmetic::intrinsic(intrinsic, &ty, &inputs);
             let span = self.arguments(&args)?;

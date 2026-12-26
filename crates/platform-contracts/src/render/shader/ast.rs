@@ -195,10 +195,23 @@ mod layout;
 pub struct ProgramView<'a> {
     /// Verified metadata for the same immutable generation.
     header: ProgramHeader,
+    /// Per-slot image operations derived while validating the selected code.
+    images: ImageUses,
     /// Source spelling checked for the portable identifier grammar.
     name: &'a str,
     /// This borrow prevents replacing a row while a view is being traversed.
     tables: &'a ProgramTables,
+}
+/// Each bit addresses the first paired slot of a selected declaration.
+/// The stage and class are fixed by the selected entry and image operation.
+#[derive(Clone, Copy, Debug, Default)]
+struct ImageUses {
+    /// Filtering or explicit LOD sampling.
+    samples: u16,
+    /// Integer texel reads independent of filtering.
+    loads: u16,
+    /// Source queries only. Writer-inserted bounds checks do not count.
+    dimensions: u16,
 }
 impl<'a> ProgramView<'a> {
     /// Validate the complete program before handing out any checked references.
@@ -217,8 +230,21 @@ impl<'a> ProgramView<'a> {
         for &expression in &tables.expressions {
             expression::validate(tables, expression)?;
         }
-        scope::validate(tables, &header)?;
-        Ok(Self { header, name, tables })
+        let images = scope::validate(tables, &header)?;
+        Ok(Self { header, name, tables, images })
+    }
+    /// Return reflection for an image declaration. No matching operation
+    /// means the requested slot does not belong to a reachable image.
+    pub fn sampled_texture(&self, slot: u32) -> Option<crate::render::abi::ShaderSampledTextureInfo> {
+        let bit = 1u16.checked_shl(slot)?;
+        let uses = self.images;
+        ((uses.samples | uses.loads | uses.dimensions) & bit != 0).then_some(crate::render::abi::ShaderSampledTextureInfo {
+            stage: self.header.stage,
+            slot,
+            uses_sample: uses.samples & bit != 0,
+            uses_load: uses.loads & bit != 0,
+            uses_dimensions: uses.dimensions & bit != 0,
+        })
     }
     /// Selected stage, dense entry index, original function count and validated dimensions.
     pub fn header(self) -> ProgramHeader {

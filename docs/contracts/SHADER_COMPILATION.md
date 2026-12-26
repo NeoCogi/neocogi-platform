@@ -244,8 +244,14 @@ in both frontends, including scalar broadcasts and eager selections.
 
 `(sample IMAGE UV)` and `(sample-level IMAGE UV 0.0)` use the declaration's paired
 sampler. `(load IMAGE INTEGER_VEC2)` and `(dimensions IMAGE)` operate at mip zero;
-other levels and count queries reject. Every used image must also be sampled by
-that entry's reachable functions. Helper expansion preserves the declared image
+other levels and count queries reject. A load or size query alone retains
+the declared image and sampler pair in reflection and the pipeline.
+The draw must bind both objects even if the native shader only reads
+the image. `ShaderSampledTextureInfo` reports the union of `uses_sample`,
+`uses_load` and `uses_dimensions` for that declaration in the selected
+entry and its reachable helpers. Writer-inserted bounds checks do not
+count as source queries. An empty use set or any change to the flags
+between reads rejects the report. Helper expansion preserves the declared image
 identity when computing coordinates. Operand temporaries hold values only.
 Binding groups follow the renderer contract:
 vertex texture/sampler pairs use group 0, vertex uniforms 1, fragment pairs 2,
@@ -337,6 +343,12 @@ Statements include assignment, typed locals, augmented assignment,
 newlines and consistent space indentation; tabs and semicolon statements reject.
 Parentheses/brackets permit multiline expressions. `#` comments may contain
 Unicode; CRLF and an omitted final newline are supported.
+
+Augmented assignments capture index expressions and the old value using
+fresh locals. The parser reserves the canonical decimal suffixes of all
+handwritten `__shaderN` identifiers before assigning temporary names.
+A name with leading zeroes or an overflowing suffix remains an ordinary
+identifier. This avoids storing and sorting every word in the module.
 
 A first local assignment declares a value. A later assignment or member/index
 write makes its declaration mutable; otherwise it retains immutable SSA/view

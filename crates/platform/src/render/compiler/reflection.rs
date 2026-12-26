@@ -82,7 +82,10 @@ impl Reflection {
         for r in &t.resources {
             if t.kind(r.type_id) == ProgramType::Texture {
                 result.textures.try_reserve(1).map_err(|_| CompileError::Allocation)?;
-                result.textures.push(SampledTexture { slot: r.slot, gl_name: None });
+                result.textures.push(SampledTexture {
+                    info: view.sampled_texture(r.slot).ok_or_else(|| CompileError::Invalid("unused image".into()))?,
+                    gl_name: None,
+                });
             } else {
                 result.uniforms.try_reserve(1).map_err(|_| CompileError::Allocation)?;
                 result.uniforms.push(Uniform {
@@ -95,7 +98,7 @@ impl Reflection {
         result.inputs.sort_unstable_by_key(|v| v.location);
         result.outputs.sort_unstable_by_key(|v| v.location);
         result.uniforms.sort_unstable_by_key(|v| v.slot);
-        result.textures.sort_unstable_by_key(|v| v.slot);
+        result.textures.sort_unstable_by_key(|v| v.info.slot);
         Ok(result)
     }
 }
@@ -146,7 +149,7 @@ impl Reflection {
             }
             let field = match name.kind {
                 ShaderBindingKind::Uniform => self.uniforms.iter_mut().find(|r| r.slot == name.slot).map(|r| &mut r.gl_block),
-                ShaderBindingKind::SampledTexture => self.textures.iter_mut().find(|r| r.slot == name.slot).map(|r| &mut r.gl_name),
+                ShaderBindingKind::SampledTexture => self.textures.iter_mut().find(|r| r.info.slot == name.slot).map(|r| &mut r.gl_name),
                 _ => None,
             }
             .ok_or_else(invalid)?;
@@ -186,7 +189,16 @@ fn publication_requires_bijective_native_bindings_and_exact_code_budget() {
     let finish = |target, limit, names| {
         Reflection {
             uniforms: vec![Uniform { slot: 1, byte_len: 16, gl_block: None }],
-            textures: vec![SampledTexture { slot: 1, gl_name: None }],
+            textures: vec![SampledTexture {
+                info: crate::render::abi::ShaderSampledTextureInfo {
+                    stage,
+                    slot: 1,
+                    uses_sample: true,
+                    uses_load: false,
+                    uses_dimensions: false,
+                },
+                gl_name: None,
+            }],
             ..Reflection::default()
         }
         .finish(

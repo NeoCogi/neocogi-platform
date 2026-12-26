@@ -125,10 +125,10 @@ pub struct Uniform {
 }
 
 /// Combined texture/sampler binding in emitted GLSL.
-#[derive(Clone, Debug, PartialEq, Eq)]
+#[derive(Clone, Debug, PartialEq)]
 pub struct SampledTexture {
-    /// Stage-local slot shared by the texture and its corresponding sampler.
-    pub slot: u32,
+    /// Portable slot and the union of image operations reachable from the entry.
+    pub info: abi::ShaderSampledTextureInfo,
     /// Native combined-sampler name only for GLSL; absent for other targets.
     pub gl_name: Option<String>,
 }

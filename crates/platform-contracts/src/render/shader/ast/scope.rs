@@ -56,8 +56,8 @@ struct Effects {
     fragment: [bool; DECLARATIONS as usize],
     /// Resource declarations directly read anywhere in the closure.
     used: u32,
-    /// Textures which have a matching sampler operation.
-    sampled: u32,
+    /// Operation summaries over the same reachable resource declarations.
+    images: ImageUses,
 }
 
 /// Walk one tree in the active lexical environment. The explicit stack also
@@ -93,11 +93,17 @@ fn visit(
                 let restricted = match expr.kind {
                     Call { function, .. } => effects.fragment[function.index as usize],
                     Builtin { op, .. } => {
-                        if matches!(op, ProgramBuiltin::Sample | ProgramBuiltin::SampleLevel) {
+                        let mask = match op {
+                            ProgramBuiltin::Sample | ProgramBuiltin::SampleLevel => Some(&mut effects.images.samples),
+                            ProgramBuiltin::Load => Some(&mut effects.images.loads),
+                            ProgramBuiltin::Dimensions => Some(&mut effects.images.dimensions),
+                            _ => None,
+                        };
+                        if let Some(mask) = mask {
                             let Resource(r) = t.expression(ids[0]).kind else {
                                 return Err(NC_E_INVALID_ARG);
                             };
-                            effects.sampled |= 1 << r.index;
+                            *mask |= 1 << t.resources[r.index as usize].slot;
                         }
                         matches!(
                             op,
@@ -155,7 +161,7 @@ fn writable(t: &ProgramTables, live: &[State], mut id: ExprId, value: ExprId) ->
 }
 
 /// Validate declaration order, function results, control flow and resource effects.
-pub(super) fn validate(t: &ProgramTables, h: &ProgramHeader) -> Result<()> {
+pub(super) fn validate(t: &ProgramTables, h: &ProgramHeader) -> Result<ImageUses> {
     let mut live = filled(t.locals.len(), State::Pending)?;
     let mut facts = filled(t.statements.len(), Exit::default())?;
     for (i, &stmt) in t.statements.iter().enumerate() {
@@ -176,7 +182,7 @@ pub(super) fn validate(t: &ProgramTables, h: &ProgramHeader) -> Result<()> {
     let mut effects = Effects {
         fragment: [false; DECLARATIONS as usize],
         used: 0,
-        sampled: 0,
+        images: ImageUses::default(),
     };
     let mut blocks = Vec::new();
     let mut stack = Vec::new();
@@ -281,8 +287,8 @@ pub(super) fn validate(t: &ProgramTables, h: &ProgramHeader) -> Result<()> {
         require(h.stage == GpuShaderStage::Fragment || !effects.fragment[i])?;
     }
     require(!live.contains(&State::Pending))?;
-    for (i, r) in t.resources.iter().enumerate() {
-        require(effects.used & (1 << i) != 0 && (t.kind(r.type_id) != T::Texture || effects.sampled & (1 << i) != 0))?;
-    }
-    Ok(())
+    // Selected entries have at most 28 resources. A load or size
+    // query needs its declared pair even without a filtering operation.
+    require(effects.used == (1u32 << t.resources.len()) - 1)?;
+    Ok(effects.images)
 }

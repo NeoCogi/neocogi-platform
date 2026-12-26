@@ -65,13 +65,13 @@ pub fn cases() -> Vec<Case> {
         ),
         ("non-structure uniform", "(uniform u vec4 vertex 0)", GpuShaderStage::Vertex),
         (
-            "image load without pair",
-            "(texture t fragment 0) (fragment outside () (returns vec4 (location 0)) (return (load t (ivec2 0))))",
+            "image load from the wrong stage",
+            "(texture t vertex 0) (fragment outside () (returns vec4 (location 0)) (return (load t (ivec2 0))))",
             GpuShaderStage::Fragment,
         ),
         (
-            "image query without pair",
-            "(texture t fragment 0) (fragment outside () (returns vec4 (location 0)) (return (vec4 (vec2 (dimensions t)) 0.0 1.0)))",
+            "size query from the wrong stage",
+            "(texture t vertex 0) (fragment outside () (returns vec4 (location 0)) (return (vec4 (vec2 (dimensions t)) 0.0 1.0)))",
             GpuShaderStage::Fragment,
         ),
         (

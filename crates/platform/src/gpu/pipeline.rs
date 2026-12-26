@@ -117,7 +117,7 @@ pub(crate) fn create<B: crate::gpu::native::NativeResources>(
         for texture in &shader.textures {
             expected.push(GpuShaderBinding {
                 stage: shader.stage,
-                slot: texture.slot,
+                slot: texture.info.slot,
                 kind: GpuBindingKind::SampledTexture,
             });
         }

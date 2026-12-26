@@ -233,7 +233,11 @@ fn reflection<const EXTENDED: bool>(
     for index in 0..count {
         let item = list.get(index).into_result()?;
         let info = item.info().into_result()?;
-        if info.stage != stage || info.slot >= limits.textures || textures.iter().any(|v| v.slot == info.slot) {
+        if info.stage != stage
+            || info.slot >= limits.textures
+            || !(info.uses_sample || info.uses_load || info.uses_dimensions)
+            || textures.iter().any(|v| v.info.slot == info.slot)
+        {
             return Err(NC_E_INVALID_ARG);
         }
         let gl_name = if target == ShaderTarget::GlslEs300 {
@@ -242,10 +246,10 @@ fn reflection<const EXTENDED: bool>(
             None
         };
         let again = item.info().into_result()?;
-        if info.stage != again.stage || info.slot != again.slot {
+        if info != again {
             return Err(NC_E_INVALID_ARG);
         }
-        textures.push(SampledTexture { slot: info.slot, gl_name });
+        textures.push(SampledTexture { info, gl_name });
     }
     if list.len().into_result()? != count {
         return Err(NC_E_INVALID_ARG);

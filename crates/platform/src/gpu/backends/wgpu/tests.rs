@@ -216,13 +216,8 @@ fn independent_texture_frames_preserve_pixels_and_native_surface_configuration()
         let image = frame.finish().unwrap().unwrap();
         crate::gpu::testing::optimization::assert_pixels(&case, &pixels(&renderer, &image));
     }
-    // Exact texel reads use real COM artifacts; GL/Vulkan must preserve explicit zero guards.
+    // Generated WGSL guards textureLoad explicitly, independent of native robustness.
     for case in sampled::load_cases() {
-        // WGPU's checked WGSL translation may clamp out-of-range coordinates.
-        // Its portable contract does not promise the direct GL/Vulkan zero result.
-        if case.outside {
-            continue;
-        }
         let owner = sampled::load_block(&mut gpu, &resources, &case);
         let prepared = renderer.prepare_block(&gpu.block_snapshot(owner.as_com_ref()).unwrap(), true).unwrap();
         let output = renderer.create_render_texture(Size { width: 8, height: 8 }).unwrap();
@@ -232,16 +227,8 @@ fn independent_texture_frames_preserve_pixels_and_native_surface_configuration()
         frame.execute_block(&prepared);
         let image = frame.finish().unwrap().unwrap();
         let actual = pixels(&renderer, &image);
-        let expected: [u8; 4] = if case.outside { [0, 0, 0, 0] } else { [191, 63, 127, 255] };
-        assert!(
-            actual[(4 * 8 + 4) * 4..(4 * 8 + 4) * 4 + 4]
-                .iter()
-                .zip(expected)
-                .all(|(&a, b)| (i32::from(a) - i32::from(b)).abs() <= 1),
-            "{}: {:?}",
-            case.name,
-            actual
-        );
+        let center = (4 * 8 + 4) * 4;
+        case.assert_pixel(&actual[center..center + 4], false);
     }
     // Defined None contents and later updates are observed through real vertex/index fetches.
     let owner = sampled::zero_storage_block(&mut gpu, &resources);

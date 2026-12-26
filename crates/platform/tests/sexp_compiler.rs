@@ -147,7 +147,7 @@ fn invalid_programs_reject_for_every_target() {
         "(module (vertex vs ((x vec4 (location 16))) (returns vec4 (builtin position)) (return x)))",
         "(module (fn f () (returns f32) (if true (then (return 1.0)))))",
         "(module (fn f () (returns f32) (return (+ 1.0 1u))))",
-        "(module (texture t fragment 0) (fragment fs () (returns vec4 (location 0)) (return (load t (ivec2 0)))))",
+        "(module (texture t fragment 0) (fragment fs () (returns vec4 (location 0)) (return (load t (vec2 0.0)))))",
         "(module (texture t fragment 0) (fragment fs () (returns vec4 (location 0)) (return (sample-level t (vec2 0.5) (+ 0.0 0.0)))))",
         "(module (texture t vertex 0) (fragment fs () (returns vec4 (location 0)) (return (sample t (vec2 0.5)))))",
         "(module (fn f () (returns void) (break)))",
@@ -228,6 +228,8 @@ fn image_sources() -> impl Iterator<Item = String> {
     [
         "(sample image (uv (mat2 (vec2 0.5) (vec2 0.0))))",
         "(sample-level image (uv (mat2 (vec2 0.5) (vec2 0.0))) 0.0)",
+        "(load image (coord (mat2 (vec2 0.0) (vec2 0.0))))",
+        "(vec4 (f32 (index (dimensions image) 0)))",
         "(+ (sample image (vec2 0.5)) (load image (coord (mat2 (vec2 0.0) (vec2 0.0)))))",
         "(+ (sample image (vec2 0.5)) (vec4 (f32 (index (dimensions image) 0))))",
     ]
@@ -252,7 +254,11 @@ fn image_resource_survives_operand_expansion() {
         for source in image_sources() {
             let shader = compile_report(target, GpuShaderStage::Fragment, "fs", &source);
             assert_eq!(shader.textures.len(), 1);
-            assert_eq!(shader.textures[0].slot, 0);
+            let info = shader.textures[0].info;
+            assert_eq!(info.slot, 0);
+            assert_eq!(info.uses_sample, source.contains("(sample"));
+            assert_eq!(info.uses_load, source.contains("(load "));
+            assert_eq!(info.uses_dimensions, source.contains("(dimensions "));
             validate(&shader);
         }
         println!("image expansion passed");
@@ -993,7 +999,7 @@ fn binding_namespaces_admit_exactly_the_profile() {
             assert_eq!(compile(target, stage, &source, entry).code, shader.code);
             validate(&shader);
             for (i, t) in shader.textures.iter().enumerate() {
-                assert_eq!(t.slot, i as u32);
+                assert_eq!(t.info.slot, i as u32);
                 if target == ShaderTarget::GlslEs300 {
                     assert_eq!(t.gl_name.as_ref().unwrap(), &format!("nc_{entry}_tex_{i}"));
                 }
@@ -1014,5 +1020,35 @@ fn binding_namespaces_admit_exactly_the_profile() {
         ] {
             assert!(compiler.compile(GpuShaderStage::Vertex, &bad, "vs", MAX_SHADER_ARTIFACT_BYTES).is_err());
         }
+    }
+}
+
+/// Use flags belong to the selected entry's reachable uses of one declaration.
+/// A query introduced by a writer's texel bounds check is not a source query.
+#[test]
+fn image_operation_flags_track_calls_without_leaking_to_other_slots_or_entries() {
+    let source = r#"(module
+        (texture full fragment 3)
+        (texture sizes fragment 2)
+        (texture pixels fragment 1)
+        (texture unused fragment 0)
+        (fn lookup () (returns vec4) (return (+ (load pixels (ivec2 0)) (load full (ivec2 0)))))
+        (fragment other () (returns vec4 (location 0))
+            (return (+ (sample pixels (vec2 0.5)) (sample unused (vec2 0.5)))))
+        (fragment fs () (returns vec4 (location 0))
+            (let extent (+ (dimensions sizes) (dimensions full)))
+            (return (+ (+ (lookup) (sample-level full (vec2 0.5) 0.0)) (vec4 (vec2 extent) 0.0 0.0)))))"#;
+    for target in targets() {
+        let result = compile_report(target, GpuShaderStage::Fragment, "fs", source);
+        let ops: Vec<_> = result
+            .textures
+            .iter()
+            .map(|item| {
+                let info = item.info;
+                (info.slot, info.uses_sample, info.uses_load, info.uses_dimensions)
+            })
+            .collect();
+        assert_eq!(ops, [(1, false, true, false), (2, false, false, true), (3, true, true, true)]);
+        validate(&result);
     }
 }
