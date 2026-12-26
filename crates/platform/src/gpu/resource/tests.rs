@@ -2047,3 +2047,74 @@ fn expanded_spare_counts_native_bytes_before_replacement() {
         assert_eq!(old.upload_pixels().unwrap().1.as_ref(), [0, 0, 0, 255]);
     }
 }
+
+/// A 12x12 image has 9, 4, 1 and 1 blocks in successive mips.
+/// In the 6x6 mip, a 2x6 patch at x=4 consumes two full blocks.
+/// Reject partial interior blocks before reading the source and keep
+/// both row padding and the previously captured image out of the write.
+#[cfg(feature = "extended-rendering")]
+#[test]
+fn compressed_edge_patches_use_block_rows_and_keep_prior_captures() {
+    let mut device = Fixture::new(crate::gpu::testing::Core::new()).unwrap();
+    let (_controller, factory) = resource_group(&mut device, Default::default());
+    for format in (0..=GpuTextureFormat::Stencil8.0)
+        .map(GpuTextureFormat)
+        .filter(|f| f.info().unwrap().compressed())
+    {
+        for update in [GpuBufferUpdate::Dynamic, GpuBufferUpdate::Streamed] {
+            let desc = GpuTextureDesc {
+                mip_count: 4,
+                ..GpuTextureDesc::sampled_2d(Size { width: 12, height: 12 }, format, update)
+            };
+            let n = usize::from(format.info().unwrap().bytes);
+            let old = vec![91; 15 * n];
+            let (init, _, _) = source(old.clone(), ReadMode::Exact);
+            let mut image = device
+                .create_texture(factory.as_com_ref(), desc, Some(init.as_com_ref()).into())
+                .into_result()
+                .unwrap();
+            let previous = device.texture_snapshot(factory.as_com_ref(), image.as_com_ref()).unwrap();
+            let region = GpuTextureRegion {
+                mip: 1,
+                x: 4,
+                y: 0,
+                z: 0,
+                width: 2,
+                height: 6,
+                depth: 1,
+            };
+            let layout = GpuImageLayout {
+                offset: 1,
+                row_bytes: n as u64 + 3,
+                slice_bytes: 2 * n as u64 + 6,
+            };
+            let mut data = vec![219; 2 * n + 4];
+            data[1..1 + n].fill(121);
+            data[4 + n..].fill(175);
+            let (patch, reads, _) = source(data, ReadMode::Exact);
+            for invalid in [
+                GpuTextureRegion { x: 0, ..region },
+                GpuTextureRegion { x: 2, ..region },
+                GpuTextureRegion { height: 5, ..region },
+            ] {
+                assert_eq!(
+                    device.upload_texture(image.as_com_mut(), invalid, layout, patch.as_com_ref()).into_result(),
+                    Err(NC_E_OUT_OF_RANGE)
+                );
+            }
+            assert_eq!(reads.get(), 0);
+            device
+                .upload_texture(image.as_com_mut(), region, layout, patch.as_com_ref())
+                .into_result()
+                .unwrap();
+            assert_eq!(reads.get(), 1);
+            let current = device.texture_snapshot(factory.as_com_ref(), image.as_com_ref()).unwrap();
+            let mut expected = if update == GpuBufferUpdate::Dynamic { old.clone() } else { vec![0; 15 * n] };
+            expected[10 * n..11 * n].fill(121);
+            expected[12 * n..13 * n].fill(175);
+            assert_eq!(current.pixels().unwrap(), expected);
+            assert_eq!(previous.pixels().unwrap(), old);
+            assert_eq!(current.key.revision, 1);
+        }
+    }
+}

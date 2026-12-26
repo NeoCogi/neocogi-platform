@@ -25,6 +25,26 @@ fn sampled_format(format: GpuTextureFormat) -> Option<vk::Format> {
         GpuTextureFormat::Rgba8Unorm => vk::Format::R8G8B8A8_UNORM,
         GpuTextureFormat::Rgba8Srgb => vk::Format::R8G8B8A8_SRGB,
         #[cfg(feature = "extended-rendering")]
+        GpuTextureFormat::EacR11Unorm => vk::Format::EAC_R11_UNORM_BLOCK,
+        #[cfg(feature = "extended-rendering")]
+        GpuTextureFormat::EacR11Snorm => vk::Format::EAC_R11_SNORM_BLOCK,
+        #[cfg(feature = "extended-rendering")]
+        GpuTextureFormat::EacRg11Unorm => vk::Format::EAC_R11G11_UNORM_BLOCK,
+        #[cfg(feature = "extended-rendering")]
+        GpuTextureFormat::EacRg11Snorm => vk::Format::EAC_R11G11_SNORM_BLOCK,
+        #[cfg(feature = "extended-rendering")]
+        GpuTextureFormat::Etc2Rgb8Unorm => vk::Format::ETC2_R8G8B8_UNORM_BLOCK,
+        #[cfg(feature = "extended-rendering")]
+        GpuTextureFormat::Etc2Rgb8Srgb => vk::Format::ETC2_R8G8B8_SRGB_BLOCK,
+        #[cfg(feature = "extended-rendering")]
+        GpuTextureFormat::Etc2Rgb8A1Unorm => vk::Format::ETC2_R8G8B8A1_UNORM_BLOCK,
+        #[cfg(feature = "extended-rendering")]
+        GpuTextureFormat::Etc2Rgb8A1Srgb => vk::Format::ETC2_R8G8B8A1_SRGB_BLOCK,
+        #[cfg(feature = "extended-rendering")]
+        GpuTextureFormat::Etc2Rgba8Unorm => vk::Format::ETC2_R8G8B8A8_UNORM_BLOCK,
+        #[cfg(feature = "extended-rendering")]
+        GpuTextureFormat::Etc2Rgba8Srgb => vk::Format::ETC2_R8G8B8A8_SRGB_BLOCK,
+        #[cfg(feature = "extended-rendering")]
         GpuTextureFormat::R8Sint => vk::Format::R8_SINT,
         #[cfg(feature = "extended-rendering")]
         GpuTextureFormat::R8Uint => vk::Format::R8_UINT,
@@ -144,14 +164,22 @@ pub(super) fn device_features(_instance: &ash::Instance, _physical: vk::Physical
     let features = vk::PhysicalDeviceFeatures::default();
     #[cfg(feature = "extended-rendering")]
     // SAFETY: bootstrap selected this physical device on the live instance.
-    let features = features.large_points(unsafe { _instance.get_physical_device_features(_physical) }.large_points == vk::TRUE);
+    let supported = unsafe { _instance.get_physical_device_features(_physical) };
+    #[cfg(feature = "extended-rendering")]
+    let features = features
+        .large_points(supported.large_points == vk::TRUE)
+        .texture_compression_etc2(supported.texture_compression_etc2 == vk::TRUE);
     features
 }
 
 impl NativeResources for Backend {
     #[cfg(feature = "extended-rendering")]
     fn sampled_limits(core: &Self::Core, format: GpuTextureFormat) -> Option<[u32; 3]> {
-        let linear = format.info().ok()?.filterable;
+        let info = format.info().ok()?;
+        if info.compressed() && !core.etc2 {
+            return None;
+        }
+        let linear = info.filterable;
         let format = sampled_format(format)?;
         let usage = vk::ImageUsageFlags::SAMPLED | vk::ImageUsageFlags::TRANSFER_DST;
         // SAFETY: Both read-only queries use the physical device of
@@ -330,6 +358,9 @@ pub struct Core {
     /// Large points were explicitly enabled at logical device creation.
     #[cfg(feature = "extended-rendering")]
     large_points: bool,
+    /// Enabled at logical device creation, independently of per-format flags.
+    #[cfg(feature = "extended-rendering")]
+    etc2: bool,
     /// Counts every allocation on this device, including host UI and ordinary images.
     memory_count: Cell<u32>,
     /// Count is conservative if the driver interns identical sampler descriptors.
@@ -405,6 +436,8 @@ impl Core {
             limits,
             #[cfg(feature = "extended-rendering")]
             large_points: _features.large_points == vk::TRUE,
+            #[cfg(feature = "extended-rendering")]
+            etc2: _features.texture_compression_etc2 == vk::TRUE,
             memory_count: Cell::new(0),
             sampler_count: Cell::new(0),
             memory,
@@ -1588,7 +1621,7 @@ impl Executor {
                 )],
             );
             // SAFETY: The staging allocation contains this exact canonical
-            // chain. Each level starts on a complete color texel. This
+            // chain. Each level starts on a complete texel or block. This
             // command runs on the graphics queue, including subword formats.
             for (mip, level) in levels.enumerate() {
                 let [width, height, depth] = level.extent;

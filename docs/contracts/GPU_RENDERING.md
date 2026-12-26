@@ -179,7 +179,7 @@ on devices with the required native support.
 | Signed integer, nearest only | `R`, `Rg`, `Rgb` or `Rgba` followed by `8Sint`, `16Sint` or `32Sint` |
 | Unsigned integer, nearest only | The same channel counts with `8Uint`, `16Uint` or `32Uint`, plus `Rgb10A2Uint` |
 
-The multi-byte paths require a little-endian host. The device records
+The multi-byte uncompressed paths require a little-endian host. The device records
 usable formats when it opens. Vulkan checks optimal tiling, sampled image
 support, transfer destination and exact image limits. Filterable formats
 also require linear sampling. Binary32 rejects linear minification,
@@ -199,6 +199,30 @@ occupies the least significant bits. GLES uses the matching packed upload
 types. Vulkan checks each corresponding `PACK16` format. The wgpu
 backend reports `Unsupported` for these layouts because its texture
 formats do not include those encodings.
+
+Extended rendering also supports the ten compressed encodings below.
+Each level holds a complete rectangular grid of 4×4 blocks even when
+its last row or column is partial. No component conversion or byte
+swapping applies.
+
+| Bytes per block | Compressed encodings |
+| --- | --- |
+| 8 | `EacR11Unorm`, `EacR11Snorm`, `Etc2Rgb8Unorm`, `Etc2Rgb8Srgb`, `Etc2Rgb8A1Unorm`, `Etc2Rgb8A1Srgb` |
+| 16 | `EacRg11Unorm`, `EacRg11Snorm`, `Etc2Rgba8Unorm`, `Etc2Rgba8Srgb` |
+
+GLES 3 uses its core compressed texture entry points. WebGL 2 requires
+successful activation of `WEBGL_compressed_texture_etc`. Vulkan enables
+`textureCompressionETC2` when available, then probes the storage and
+sampling flags for each encoding. The wgpu profile currently reports
+these encodings as unavailable. Use `texture_support` to check a
+descriptor before supplying encoded blocks.
+
+For example, a 12×8 image has a 6×4 mip at level one. A patch at
+`(4, 0)` of size 2×4 consumes one full block. A 2×4 patch at `(0, 0)`
+would end inside a block before the right edge, so validation rejects
+it before a provider read. Updates to a dynamic texture preserve
+the other block. The driver uploads the resulting complete levels
+on realization and on refresh.
 
 The eleven unpacked RGB formats report `Emulated`. The physical format
 is the corresponding RGBA format, probed at device creation. Only native

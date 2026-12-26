@@ -42,10 +42,37 @@ fn unpack_slice(data: &[u8], _element: u32) -> Result<&[u8], String> {
     Ok(data)
 }
 
+/// Compressed uploads consume encoded blocks without external component
+/// or scalar arguments. Ordinary images require both for every write.
+#[derive(Clone, Copy)]
+enum Encoding {
+    /// Internal format, input channels and scalar or packed word.
+    Texels(u32, u32, u32),
+    /// Exact ETC2 or EAC internal format for a 4 by 4 block stream.
+    #[cfg(feature = "extended-rendering")]
+    Blocks(u32),
+}
+
 /// Exact native storage for a canonical color payload. The unpack
 /// format and element type apply to both creation and replacement.
-fn sampled_format(format: GpuTextureFormat) -> Option<(u32, u32, u32)> {
-    Some(match format {
+fn sampled_format(format: GpuTextureFormat) -> Option<Encoding> {
+    #[cfg(feature = "extended-rendering")]
+    if format.info().ok()?.compressed() {
+        return Some(Encoding::Blocks(match format {
+            GpuTextureFormat::EacR11Unorm => glow::COMPRESSED_R11_EAC,
+            GpuTextureFormat::EacR11Snorm => glow::COMPRESSED_SIGNED_R11_EAC,
+            GpuTextureFormat::EacRg11Unorm => glow::COMPRESSED_RG11_EAC,
+            GpuTextureFormat::EacRg11Snorm => glow::COMPRESSED_SIGNED_RG11_EAC,
+            GpuTextureFormat::Etc2Rgb8Unorm => glow::COMPRESSED_RGB8_ETC2,
+            GpuTextureFormat::Etc2Rgb8Srgb => glow::COMPRESSED_SRGB8_ETC2,
+            GpuTextureFormat::Etc2Rgb8A1Unorm => glow::COMPRESSED_RGB8_PUNCHTHROUGH_ALPHA1_ETC2,
+            GpuTextureFormat::Etc2Rgb8A1Srgb => glow::COMPRESSED_SRGB8_PUNCHTHROUGH_ALPHA1_ETC2,
+            GpuTextureFormat::Etc2Rgba8Unorm => glow::COMPRESSED_RGBA8_ETC2_EAC,
+            GpuTextureFormat::Etc2Rgba8Srgb => glow::COMPRESSED_SRGB8_ALPHA8_ETC2_EAC,
+            _ => return None,
+        }));
+    }
+    let (internal, channels, element) = match format {
         GpuTextureFormat::Rgba8Unorm => (glow::RGBA8, glow::RGBA, glow::UNSIGNED_BYTE),
         GpuTextureFormat::Rgba8Srgb => (glow::SRGB8_ALPHA8, glow::RGBA, glow::UNSIGNED_BYTE),
         #[cfg(feature = "extended-rendering")]
@@ -121,7 +148,8 @@ fn sampled_format(format: GpuTextureFormat) -> Option<(u32, u32, u32)> {
         #[cfg(feature = "extended-rendering")]
         GpuTextureFormat::Rgb9E5Float => (glow::RGB9_E5, glow::RGB, glow::UNSIGNED_INT_5_9_9_9_REV),
         _ => return None,
-    })
+    };
+    Some(Encoding::Texels(internal, channels, element))
 }
 
 type Block = crate::gpu::record::Block<Backend>;
@@ -170,6 +198,13 @@ pub struct Preparation<'a> {
     executor: &'a mut Executor,
 }
 impl NativeResources for Backend {
+    #[cfg(all(feature = "extended-rendering", target_arch = "wasm32"))]
+    fn sampled_limits(core: &Self::Core, format: GpuTextureFormat) -> Option<[u32; 3]> {
+        if format.info().ok()?.compressed() && !core.etc2 {
+            return None;
+        }
+        Some([u32::MAX; 3])
+    }
     #[cfg(feature = "extended-rendering")]
     fn binding_limits(core: &Self::Core) -> crate::render::shader::BindingLimits {
         core.bindings
@@ -239,7 +274,7 @@ impl NativeResources for Backend {
             _receipt: Some(source.receipt()),
         });
         let levels = desc.levels().map_err(|e| e.to_string())?;
-        let (_, channels, element) = sampled_format(desc.format).ok_or("unsupported sampled texture encoding")?;
+        let encoding = sampled_format(desc.format).ok_or("unsupported sampled texture encoding")?;
         // SAFETY: The full initialized level matches this existing image,
         // unpack addressing is reset before the CPU slice reaches GL, and concrete
         // completion/capture ownership ended before slot reuse.
@@ -249,17 +284,30 @@ impl NativeResources for Backend {
             for (mip, level) in levels.enumerate() {
                 let [width, height, _] = level.extent;
                 let data = level.bytes(&bytes).map_err(|e| e.to_string())?;
-                executor.gl.tex_sub_image_2d(
-                    glow::TEXTURE_2D,
-                    mip as i32,
-                    0,
-                    0,
-                    width as i32,
-                    height as i32,
-                    channels,
-                    element,
-                    glow::PixelUnpackData::Slice(Some(unpack_slice(data, element)?)),
-                );
+                match encoding {
+                    Encoding::Texels(_, channels, element) => executor.gl.tex_sub_image_2d(
+                        glow::TEXTURE_2D,
+                        mip as i32,
+                        0,
+                        0,
+                        width as i32,
+                        height as i32,
+                        channels,
+                        element,
+                        glow::PixelUnpackData::Slice(Some(unpack_slice(data, element)?)),
+                    ),
+                    #[cfg(feature = "extended-rendering")]
+                    Encoding::Blocks(format) => executor.gl.compressed_tex_sub_image_2d(
+                        glow::TEXTURE_2D,
+                        mip as i32,
+                        0,
+                        0,
+                        width as i32,
+                        height as i32,
+                        format,
+                        glow::CompressedPixelUnpackData::Slice(data),
+                    ),
+                }
             }
         }
         executor.check()
@@ -863,7 +911,7 @@ impl Executor {
             .map_err(|error| error.to_string())?;
         }
         let desc = GpuTextureDesc::sampled_2d(size, GpuTextureFormat::Rgba8Unorm, GpuBufferUpdate::Static);
-        self.create_texture(desc, (format, glow::RGBA, glow::UNSIGNED_BYTE), pixels, charge, initialize)
+        self.create_texture(desc, Encoding::Texels(format, glow::RGBA, glow::UNSIGNED_BYTE), pixels, charge, initialize)
     }
 
     /// Define every level before allowing the image to escape. Only the
@@ -871,7 +919,7 @@ impl Executor {
     fn create_texture(
         &mut self,
         desc: GpuTextureDesc,
-        (format, channels, element): (u32, u32, u32),
+        encoding: Encoding,
         pixels: Option<&[u8]>,
         charge: Option<BackingCharge>,
         initialize: bool,
@@ -916,17 +964,33 @@ impl Executor {
             for (mip, level) in levels.enumerate() {
                 let data = pixels.map(|p| level.bytes(p)).transpose().map_err(|e| e.to_string())?;
                 let [width, height, _] = level.extent;
-                self.gl.tex_image_2d(
-                    glow::TEXTURE_2D,
-                    mip as i32,
-                    format as i32,
-                    width as i32,
-                    height as i32,
-                    0,
-                    channels,
-                    element,
-                    glow::PixelUnpackData::Slice(data.map(|data| unpack_slice(data, element)).transpose()?),
-                );
+                match encoding {
+                    Encoding::Texels(format, channels, element) => self.gl.tex_image_2d(
+                        glow::TEXTURE_2D,
+                        mip as i32,
+                        format as i32,
+                        width as i32,
+                        height as i32,
+                        0,
+                        channels,
+                        element,
+                        glow::PixelUnpackData::Slice(data.map(|data| unpack_slice(data, element)).transpose()?),
+                    ),
+                    #[cfg(feature = "extended-rendering")]
+                    Encoding::Blocks(format) => {
+                        let data = data.ok_or("missing compressed texture pixels")?;
+                        self.gl.compressed_tex_image_2d(
+                            glow::TEXTURE_2D,
+                            mip as i32,
+                            format as i32,
+                            width as i32,
+                            height as i32,
+                            0,
+                            data.len() as i32,
+                            data,
+                        )
+                    }
+                }
                 self.check()?;
             }
             if initialize && pixels.is_none() {

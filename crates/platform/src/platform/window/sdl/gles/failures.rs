@@ -130,6 +130,10 @@ fn import_binds_default_and_failed_swap_is_terminal() {
             #[cfg(feature = "extended-rendering")]
             "glSamplerParameterf",
             #[cfg(feature = "extended-rendering")]
+            "glCompressedTexImage2D",
+            #[cfg(feature = "extended-rendering")]
+            "glCompressedTexSubImage2D",
+            #[cfg(feature = "extended-rendering")]
             "glUniform4ui",
             #[cfg(feature = "extended-rendering")]
             "glPolygonOffset",

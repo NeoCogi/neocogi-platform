@@ -177,6 +177,9 @@ enum Read {
     /// value is the quantized red expected on draws zero and two.
     #[cfg(feature = "extended-rendering")]
     Color(GpuTextureFormat, Option<ComBox<IGpuTextureAbi>>, u8),
+    /// Patch a partial compressed block in a mip with a short final row.
+    #[cfg(feature = "extended-rendering")]
+    Compressed(GpuTextureFormat, Option<ComBox<IGpuTextureAbi>>),
     /// Read a signed or unsigned texture without conversion to float.
     #[cfg(feature = "extended-rendering")]
     Integer(GpuTextureFormat),
@@ -196,7 +199,7 @@ impl LoadCase {
     /// Only the current block is retained while checking the sampled pixel.
     pub fn draws(&self) -> usize {
         #[cfg(feature = "extended-rendering")]
-        if matches!(self.operation, Read::Color(..)) {
+        if matches!(self.operation, Read::Color(..) | Read::Compressed(..)) {
             return 3;
         }
         1
@@ -370,6 +373,35 @@ pub fn load_cases(_gpu: &mut IRenderDeviceWrapper) -> Vec<LoadCase> {
             operation: Read::Integer(format),
             expected: [255; 4],
         });
+    }
+    #[cfg(feature = "extended-rendering")]
+    for (format, name) in [
+        (GpuTextureFormat::EacR11Unorm, "EacR11Unorm"),
+        (GpuTextureFormat::EacR11Snorm, "EacR11Snorm"),
+        (GpuTextureFormat::EacRg11Unorm, "EacRg11Unorm"),
+        (GpuTextureFormat::EacRg11Snorm, "EacRg11Snorm"),
+        (GpuTextureFormat::Etc2Rgb8Unorm, "Etc2Rgb8Unorm"),
+        (GpuTextureFormat::Etc2Rgb8Srgb, "Etc2Rgb8Srgb"),
+        (GpuTextureFormat::Etc2Rgb8A1Unorm, "Etc2Rgb8A1Unorm"),
+        (GpuTextureFormat::Etc2Rgb8A1Srgb, "Etc2Rgb8A1Srgb"),
+        (GpuTextureFormat::Etc2Rgba8Unorm, "Etc2Rgba8Unorm"),
+        (GpuTextureFormat::Etc2Rgba8Srgb, "Etc2Rgba8Srgb"),
+    ] {
+        let caps = _gpu.capabilities().into_result().unwrap();
+        let row = caps.format(format, GpuTextureDimension::D2, 1).into_result().unwrap();
+        let desc = GpuTextureDesc::sampled_2d(Size { width: 12, height: 8 }, format, GpuBufferUpdate::Dynamic);
+        assert_eq!(caps.texture_support(desc, 1).into_result(), Ok(row.sampled));
+        assert_eq!(row.linear_filter, row.sampled);
+        if cfg!(feature = "glow") {
+            assert_eq!(row.sampled, GpuSupport::Native);
+        }
+        if row.sampled == GpuSupport::Native {
+            cases.push(LoadCase {
+                name,
+                operation: Read::Compressed(format, None),
+                expected: [0; 4],
+            });
+        }
     }
     for (min_filter, mag_filter) in [(GpuFilter::Nearest, GpuFilter::Linear), (GpuFilter::Linear, GpuFilter::Nearest)] {
         let plain = GpuSamplerDesc {
@@ -572,6 +604,106 @@ pub fn load_cases(_gpu: &mut IRenderDeviceWrapper) -> Vec<LoadCase> {
     }
     cases
 }
+
+/// The first mip of 12 by 8 is 6 by 4. Replace only its rightmost
+/// (partial) block, including a one-byte source prefix. Reuse the same
+/// texture for all three uploads to exercise creation and refresh.
+#[cfg(feature = "extended-rendering")]
+fn compressed_block(
+    gpu: &mut IRenderDeviceWrapper,
+    resources: &ComArc<IRenderResourcesAbi>,
+    root: Rect,
+    format: GpuTextureFormat,
+    retained: &mut Option<ComBox<IGpuTextureAbi>>,
+    expected: &mut [u8; 4],
+    draw: usize,
+) -> Result<ComBox<IRenderViewBlockAbi>, neocogi_com_sdk::NcStatus> {
+    use GpuTextureFormat as F;
+    let desc = GpuTextureDesc {
+        mip_count: 4,
+        ..GpuTextureDesc::sampled_2d(Size { width: 12, height: 8 }, format, GpuBufferUpdate::Dynamic)
+    };
+    let info = format.info().unwrap();
+    let texture = retained.get_or_insert_with(|| {
+        gpu.create_texture(resources.as_com_ref(), desc, neocogi_com_sdk::ComOption::None)
+            .into_result()
+            .unwrap()
+    });
+    let mut block = vec![0; usize::from(info.bytes)];
+    let high = draw != 1;
+    let signed = matches!(format, F::EacR11Snorm | F::EacRg11Snorm);
+    let color = if info.components < 3 {
+        // EAC selector zero and a negative base saturate at -1.
+        // Selector seven and an unsigned maximum saturate at +1.
+        // A zero block decodes within one output step of zero.
+        for (i, lane) in block.as_chunks_mut::<8>().0.iter_mut().enumerate() {
+            if high == (i == 0) {
+                if signed {
+                    lane[0] = 0x81;
+                } else {
+                    lane.fill(255);
+                }
+                lane[1] = 0xf0;
+            }
+        }
+        [if high { 255 } else { 0 }, if !high && info.components == 2 { 255 } else { 0 }, 0, 255]
+    } else {
+        // Differential mode with zero deltas. A selector of zero adds
+        // two to each channel, saturating the one five-bit maximum.
+        // The opaque bit also makes this valid punch-through data.
+        let (alpha, rgb) = block.split_at_mut(usize::from(info.bytes) - 8);
+        if !alpha.is_empty() {
+            alpha[0] = 255;
+        }
+        rgb[usize::from(!high)] = 0xf8;
+        rgb[3] = 2;
+        let black = if info.srgb { 0 } else { 2 };
+        [if high { 255 } else { black }, if high { black } else { 255 }, black, 255]
+    };
+    let mut bytes = vec![0xcc];
+    bytes.extend_from_slice(&block);
+    let source = Bytes::source(bytes);
+    let width = u64::from(info.bytes);
+    gpu.upload_texture(
+        texture.as_com_mut(),
+        GpuTextureRegion {
+            mip: 1,
+            x: 4,
+            y: 0,
+            z: 0,
+            width: 2,
+            height: 4,
+            depth: 1,
+        },
+        GpuImageLayout {
+            offset: 1,
+            row_bytes: width,
+            slice_bytes: width,
+        },
+        source.as_com_ref(),
+    )
+    .into_result()?;
+    *expected = color;
+    let read = if signed {
+        "(- (load image (ivec2 5 2) 1))"
+    } else {
+        "(load image (ivec2 5 2) 1)"
+    };
+    let expression = if signed { format!("(vec4 (. {read} xy) 0.0 1.0)") } else { read.to_owned() };
+    Ok(record_fragment(
+        gpu,
+        resources,
+        root,
+        texture.as_com_ref(),
+        &[desc.view()],
+        GpuSamplerDesc {
+            mipmap_filter: GpuMipmapFilter::Nearest,
+            ..Default::default()
+        },
+        &expression,
+    ))
+}
+
 /// Compare in the integer domain, including values that would be
 /// rounded through binary32. Inspect missing lanes and the native
 /// alpha of expanded RGB through a reversed view.
@@ -638,6 +770,8 @@ pub fn load_block(
 ) -> Result<ComBox<IRenderViewBlockAbi>, neocogi_com_sdk::NcStatus> {
     let root = Rect { x: 0, y: 0, width: 8, height: 8 };
     Ok(match case.operation {
+        #[cfg(feature = "extended-rendering")]
+        Read::Compressed(format, ref mut retained) => return compressed_block(gpu, resources, root, format, retained, &mut case.expected, _draw),
         #[cfg(feature = "extended-rendering")]
         Read::Integer(format) => integer_block(gpu, resources, root, format),
         #[cfg(feature = "extended-rendering")]

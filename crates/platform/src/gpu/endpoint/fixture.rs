@@ -535,7 +535,8 @@ fn resource_capabilities_are_detached_and_bound_to_the_active_profile() {
                 let integer = cfg!(feature = "extended-rendering")
                     && matches!(info.class, GpuTextureClass::Uint | GpuTextureClass::Sint)
                     && (cfg!(target_endian = "little") || (info.bytes == info.components && format != F::Rgb10A2Uint));
-                let yes = ((integer && info.components != 3)
+                let yes = ((cfg!(feature = "extended-rendering") && info.compressed())
+                    || (integer && info.components != 3)
                     || matches!(format, F::Rgba8Unorm | F::Rgba8Srgb)
                     || cfg!(feature = "extended-rendering") && matches!(format, F::R8Unorm | F::Rg8Unorm | F::R8Snorm | F::Rg8Snorm | F::Rgba8Snorm)
                     || cfg!(all(feature = "extended-rendering", target_endian = "little"))

@@ -116,7 +116,7 @@ pub(crate) fn texture_bytes(desc: GpuTextureDesc, supplied: bool) -> Result<usiz
     Ok(bytes as usize)
 }
 
-/// All uncompressed color encodings now have a checked upload layout.
+/// Color encodings use either canonical texels or complete ETC2/EAC blocks.
 /// A specific device must also pass the native encoding probe. Multibyte
 /// and packed components require a little-endian host.
 pub(crate) fn sampled_format(format: GpuTextureFormat, dimension: GpuTextureDimension, samples: u32) -> bool {
@@ -129,8 +129,7 @@ pub(crate) fn sampled_format(format: GpuTextureFormat, dimension: GpuTextureDime
     let Ok(info) = format.info() else { return false };
     let byte_channels = info.bytes == info.components && !matches!(format, GpuTextureFormat::Rgb10A2Unorm | GpuTextureFormat::Rgb10A2Uint);
     matches!(info.class, GpuTextureClass::Float | GpuTextureClass::Sint | GpuTextureClass::Uint)
-        && !info.compressed()
-        && (cfg!(target_endian = "little") || byte_channels)
+        && (info.compressed() || cfg!(target_endian = "little") || byte_channels)
 }
 /// Classify the admitted storage and sampler once, before replacing a
 /// binding. Neither descriptor changes across uploads. This is independent

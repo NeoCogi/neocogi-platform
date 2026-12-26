@@ -33,6 +33,9 @@ pub struct Core {
     /// Actual range of aliased point sizes for this context generation.
     #[cfg(feature = "extended-rendering")]
     pub(super) point_sizes: [f32; 2],
+    /// WebGL requires explicit activation of the complete ETC2/EAC family.
+    #[cfg(all(feature = "extended-rendering", target_arch = "wasm32"))]
+    pub(super) etc2: bool,
     /// Separate shader interface limits from this selected context.
     pub(super) interstage: (u32, u32),
     /// Dispatch is kept beside its real physical lifetime; it is not itself the lifetime guard.
@@ -275,6 +278,10 @@ impl Core {
             #[cfg(feature = "extended-rendering")]
             ("glSamplerParameterf", std::ptr::null()),
             #[cfg(feature = "extended-rendering")]
+            ("glCompressedTexImage2D", std::ptr::null()),
+            #[cfg(feature = "extended-rendering")]
+            ("glCompressedTexSubImage2D", std::ptr::null()),
+            #[cfg(feature = "extended-rendering")]
             ("glUniform4ui", std::ptr::null()),
             #[cfg(feature = "extended-rendering")]
             ("glPolygonOffset", std::ptr::null()),
@@ -406,6 +413,8 @@ impl Core {
             #[cfg(feature = "extended-rendering")]
             point_sizes: Self::point_sizes(&gl),
             gl,
+            #[cfg(feature = "extended-rendering")]
+            etc2: context.get_extension("WEBGL_compressed_texture_etc").ok().flatten().is_some(),
             state: RefCell::new(State::Live(Physical { context, loss })),
             _drawable: drawable,
         });
