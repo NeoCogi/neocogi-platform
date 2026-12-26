@@ -33,7 +33,13 @@ extern "C" {
 }
 
 /// Restores the ambient DPR when the geometry fixture exits.
-struct DeviceScale(JsValue);
+pub(super) struct DeviceScale(JsValue);
+
+/// Keep the backing-to-CSS ratio stable even if the platform resizes
+/// an attached canvas before observing the first wheel event.
+pub(super) fn double_density() -> DeviceScale {
+    DeviceScale(override_device_scale(2.0))
+}
 
 impl Drop for DeviceScale {
     fn drop(&mut self) {
@@ -52,7 +58,7 @@ fn assert_anchor(text: &HtmlTextAreaElement, expected: [f64; 3]) {
 
 /// Exercises content-box and border-box sizing, viewport transforms, all wheel units, and IME.
 pub(super) fn canvas_content_coordinates_through_com() {
-    let _device_scale = DeviceScale(override_device_scale(2.0));
+    let _device_scale = double_density();
     let (object, mut device) = PlatformObject::new()
         .window("canvas content geometry", Size { width: 100, height: 80 })
         .unwrap();

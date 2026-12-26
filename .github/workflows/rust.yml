@@ -124,6 +124,19 @@ jobs:
           xvfb-run -a cargo run --locked -p neocogi-platform-examples --bin triangle --no-default-features --features static,${{ matrix.backend }} -- 3
           xvfb-run -a cargo test --locked -p neocogi-platform-examples --test triangle --no-default-features --features static,${{ matrix.backend }} -- --include-ignored --test-threads=1
           xvfb-run -a cargo test --locked -p neocogi-platform-examples --test triangle --no-default-features --features static,${{ matrix.backend }},shader-python -- --include-ignored --test-threads=1
+      - name: Extended rendering and interactive gallery
+        run: |
+          cargo test --locked -p neocogi-render-gallery
+          cargo test --locked -p neocogi-platform --no-default-features --features ${{ matrix.backend }},test-support,extended-rendering,shader-python --lib --test compiler --test sexp_compiler --test python_compiler --test shader_targets --test shader_optimization
+          xvfb-run -a cargo test --locked -p neocogi-platform --no-default-features --features ${{ matrix.backend }},test-support,extended-rendering,shader-python --lib \
+            surface_targets \
+            unsubmitted_target_variants_release_the_source_and_all_charges \
+            unsubmitted_variants_reuse_native_objects_and_reject_other_cores \
+            exact_texel_reads_keep_coordinate_bounds_on_both_targets \
+            indexed_textures_and_uniform_versions_execute_without_public_owners \
+            indexed_texture_versions_and_unscaled_min_max_blending_reach_native_pixels \
+            -- --include-ignored --test-threads=1
+          xvfb-run -a cargo test --locked -p neocogi-platform-examples --no-default-features --features static,${{ matrix.backend }},extended-rendering --test gallery -- --include-ignored --test-threads=1
       - name: Pinned glTF example assets
         run: |
           cargo test --locked -p xtask assets::
@@ -160,6 +173,8 @@ jobs:
       - name: Browser harness failure detection
         run: |
           cargo test --locked -p xtask
-      - name: Real DOM and WebGL execution
+      - name: Build the standalone gallery page
+        run: cargo build --locked --release -p neocogi-render-gallery-web --target wasm32-unknown-unknown
+      - name: Real DOM, WebGL gallery and audio execution
         run: |
           cargo xtask test-browser --browser '${{ steps.chrome.outputs.chrome-path }}'

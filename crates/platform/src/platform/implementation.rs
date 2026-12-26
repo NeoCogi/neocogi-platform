@@ -7,6 +7,7 @@ use crate::gpu::endpoint::{self, identity};
 use forward::Attached;
 use neocogi_com_sdk::{ComResult, ComArc, ComRef, NcCopyFromBufferOffset, NcStatus, RuntimeHandle, NC_E_INVALID_ARG, com_object};
 use std::cell::Cell;
+#[cfg(any(not(target_arch = "wasm32"), test, feature = "test-support"))]
 use std::rc::{Rc, Weak};
 #[cfg(any(not(target_arch = "wasm32"), test, feature = "test-support"))]
 use std::cell::RefCell;

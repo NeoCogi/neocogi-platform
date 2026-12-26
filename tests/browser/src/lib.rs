@@ -9,15 +9,19 @@ pub async fn run_platform_input_tests() {
     neocogi_platform::platform::testing::run_platform_input_tests().await;
 }
 
-/// Acquires the WebGL provider through the linked host and exercises its browser audio service.
+#[cfg(target_arch = "wasm32")]
+mod gallery;
+
+/// Exercise the actual gallery and audio service under one linked provider.
 #[cfg(target_arch = "wasm32")]
 #[wasm_bindgen::prelude::wasm_bindgen]
-pub async fn run_platform_audio_tests() -> Result<(), wasm_bindgen::JsValue> {
+pub async fn run_gallery_and_audio_tests() -> Result<(), wasm_bindgen::JsValue> {
     let runtime = neocogi_com_host::initialize_runtime();
     let descriptor = neocogi_platform::platform::plugin_descriptor();
     // SAFETY: The descriptor and provider code remain linked for the lifetime of this Wasm instance.
     let plugin = unsafe { runtime.register_plugin_descriptor(descriptor) }.map_err(|status| wasm_bindgen::JsValue::from_str(&status.to_string()))?;
     let platform = plugin.acquire_root().map_err(|status| wasm_bindgen::JsValue::from_str(&status.to_string()))?;
+    gallery::run(&platform).await?;
     neocogi_platform::audio::testing::run(platform).await
 }
 

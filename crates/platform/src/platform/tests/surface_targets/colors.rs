@@ -764,3 +764,33 @@ fn nearest_blit_does_not_leak_the_adjacent_id_at_large_coordinates() {
         }
     }
 }
+
+/// Read the newest pitched result first, after dropping both public sources.
+#[test]
+#[ignore = "requires a native display and graphics adapter"]
+fn three_queued_texture_revisions_keep_their_pitched_readbacks() {
+    let _session = native_session();
+    let native = window();
+    let mut device = native.device;
+    let target = color_target(&mut device, F::Rgba8Unorm);
+    let group = device
+        .create_group(
+            RenderGroupLimits { transfer_bytes: 64, ..Default::default() },
+            target.as_com_ref(),
+            RenderGroupPermissions {
+                allow_transfers: true,
+                ..color_permissions()
+            },
+        )
+        .into_result()
+        .unwrap();
+    let resources = group.resources().into_result().unwrap();
+    let versions = crate::gpu::testing::transfers::issue(&mut device, &resources);
+    for version in versions.into_iter().rev() {
+        wait(&mut device, &version.read, NC_OK);
+        if let Some(copy) = &version.copy {
+            wait(&mut device, copy, NC_OK);
+        }
+        version.check(&mut device);
+    }
+}

@@ -38,6 +38,8 @@ const DOCUMENTATION_FILES: &[&str] = &[
 const PRIVATE: &[&str] = &[
     "neocogi-typed-buffer-tests",
     "neocogi-platform-examples",
+    "neocogi-render-gallery",
+    "neocogi-render-gallery-web",
     "neocogi-example-plugins",
     "neocogi-scene-contracts",
     "neocogi-scene-runtime",

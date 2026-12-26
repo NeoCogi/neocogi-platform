@@ -1160,8 +1160,11 @@ dependencies = [
 name = "neocogi-browser-tests"
 version = "0.5.0-wip"
 dependencies = [
+ "js-sys",
  "neocogi-com-host",
+ "neocogi-com-sdk",
  "neocogi-platform",
+ "neocogi-render-gallery",
  "wasm-bindgen",
  "wasm-bindgen-futures",
 ]

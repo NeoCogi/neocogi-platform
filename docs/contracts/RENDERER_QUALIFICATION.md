@@ -24,53 +24,54 @@ The reference is native ES 3.0. Each row identifies a minimum distinguishing tes
 
 | Test or required observable | GLES | Vulkan | Native wgpu | WebGL 2 |
 |---|---|---|---|---|
-| `linked_window_and_graphics_share_reservation_but_not_input` | Native | Native | Native | Pending browser test |
-| `compiler`, `sexp_compiler`, `compiler_plugin` and `shader_optimization` with validators | Passed | Passed | Passed | Pending |
-| `application_submits_layers_after_borrowed_widget_and_compositor_calls` with SDL offscreen | Native | Pending | Pending | Pending |
-| Uncapped dynamic glTF launch with NCB and runtime serialization | Pending | Native | Pending | Outside native deployment |
-| `reduced_texture_limit_is_enforced_and_independent_of_device_lifetime`, `framebuffer_views_and_image_targets_select_actual_surfaces_without_ui_roles` and group permissions | Passed | Passed | Passed | Pending |
-| Standalone fence, GPU wait, positive CPU wait and retirement after early release in `extended-rendering` | Native | Native | Native | Pending, polling only |
+| `linked_window_and_graphics_share_reservation_but_not_input` | Native | Native | Native | Canvas lifecycle and input only |
+| `compiler`, `sexp_compiler`, `compiler_plugin` and `shader_optimization` with validators | Passed | Passed | Passed | ES 300 draw tests only |
+| `application_submits_layers_after_borrowed_widget_and_compositor_calls` with SDL offscreen | Native | Pending | Pending | Outside SDL deployment |
+| Uncapped dynamic glTF launch with NCB and runtime serialization | Native | Native | Native | Outside native deployment |
+| `reduced_texture_limit_is_enforced_and_independent_of_device_lifetime`, `framebuffer_views_and_image_targets_select_actual_surfaces_without_ui_roles` and group permissions | Passed | Passed | Passed | Framebuffer and image selection only |
+| Standalone fence, GPU wait, positive CPU wait and retirement after early release in `extended-rendering` | Native | Native | Native | Poll, zero timeout, GPU wait and early drop. Positive CPU wait unsupported |
 | `rejected_and_failed_submissions_have_distinct_lifetimes` and `abandoned_fences_stay_charged_until_retirement` | CPU fixture | CPU fixture | CPU fixture | Pending |
 | Uncertain native submit and terminal window failure | Failed swap tested | Queue submit and presentation lifecycle tested | Pending | Pending |
 | Ordered linear copy, disjoint self-copy and retained readback in `extended-rendering` | Emulated | Emulated | Emulated | Pending |
 | Compact device rejects the optional projections and reports them unsupported | Native | Native | Native | Pending |
 | CPU mapping, explicit flush and readback through the same device in `extended-rendering` | Emulated | Emulated | Emulated | Pending |
-| Texture copy, linear-light mip generation and offset pack with readback after owner release | Emulated | Emulated | Emulated | Pending |
-| Pitched GPU transfers across three retained versions | Pending | Pending | Pending | Pending |
-| Seven modes, U8/U16/U32 strip restart, flat triangle values, disabled restart with record 65535 | Native pixels | Native pixels | Native pixels | Pending |
-| Unaligned binary16, signed and unsigned inputs, negative flat values, constant changes and five instances with divisor two | Native pixels | Native pixels | Native pixels on Vulkan and GL | Pending |
-| Directed lines consuming flat inputs | Native pixels | Unsupported | Native GL pixels, unsupported on Vulkan | Pending |
-| Discard through a void helper and 17 scalar varyings | Native pixels | Native pixels | Native pixels | Pending |
-| Depth-only target | Pending | Pending | Pending | Pending |
-| Mip guards with distinct min and mag filters and integer loads | Native pixels | Native pixels | Native pixels | Pending |
-| Integer sampling with nearest filtering | Native pixels | Native pixels | Unsupported | Pending |
-| Constant blend factors and component masks | Native pixels | Native pixels | Native pixels | Pending |
-| Mixed constant color and alpha factors in one RGB equation | Native pixels | Native pixels | Unsupported | Pending |
-| Front and back culling with reversed winding and retained lines | Native pixels | Native pixels | Native pixels | Pending |
-| Rasterizer discard on triangles and lines | Native pixels | Native pixels | Emulated | Pending |
+| Texture copy, linear-light mip generation and offset pack with readback after owner release | Emulated | Emulated | Emulated | Pitched upload and mip generation only |
+| `three_queued_texture_revisions_keep_their_pitched_readbacks`, reverse order after owner drop | Emulated, bytes verified | Emulated, bytes verified | Emulated, bytes verified | Emulated, bytes verified |
+| Seven modes, U8/U16/U32 strip restart, flat triangle values, disabled restart with record 65535 | Native pixels | Native pixels | Native pixels | Native pixels |
+| Unaligned binary16, signed and unsigned inputs, negative flat values, constant changes and five instances with divisor two | Native pixels | Native pixels | Native pixels on Vulkan and GL | Native pixels |
+| Directed lines consuming flat inputs | Native pixels | Unsupported | Native GL pixels, unsupported on Vulkan | Native pixels |
+| Discard through a void helper and 17 scalar varyings | Native pixels | Native pixels | Native pixels | Native pixels |
+| Mip guards with distinct min and mag filters and integer loads | Native pixels | Native pixels | Native pixels | Native pixels |
+| Integer sampling with nearest filtering | Native pixels | Native pixels | Unsupported | Native pixels |
+| Constant blend factors and component masks | Native pixels | Native pixels | Native pixels | Native pixels |
+| Mixed constant color and alpha factors in one RGB equation | Native pixels | Native pixels | Unsupported | Unsupported |
+| Front and back culling with reversed winding and retained lines | Native pixels | Native pixels | Native pixels | Native pixels |
+| Rasterizer discard on triangles and lines | Native pixels | Native pixels | Emulated | Native pixels |
 | Aliased line widths on the adapters below | 1–7.375 px | 1/128–8 px | 1 px only | Pending |
-| Dither enable and draw | Native | Unsupported | Unsupported | Pending |
+| Dither enable and draw | Native | Unsupported | Unsupported | Native |
 | Explicit RGBA8 pass, shared storage, discard, replacement and sampling earlier snapshots | Native pixels | Native pixels | Native pixels | Pending |
 | Load, partial overwrite, retained source and top-left orientation | Native pixels | Native pixels | Native pixels | Pending |
-| Pitched RGBA8 host readback after overwrite and handle release, including private targets | Native pixels | Native pixels | Native pixels | Pending |
+| Pitched RGBA8 host readback after overwrite and handle release, including private targets | Native pixels | Native pixels | Native pixels | Private image pixel and binding restoration only |
 | Present an offscreen image with a partial destination, both flips and linear filtering | Emulated, verified pixels | Emulated, verified pixels | Emulated, verified pixels | Pending |
 | Cropped window capture retained past the next present, red/blue corners, midtone and alpha | Native RGBA, read and pack state restored | Native BGRA linear and sRGB, render-only RGBA fallback and rejection without matching storage | Native BGRA and render-only RGBA fallback, verified depth and cropped bytes | Pending |
-| Explicit window pass, depth clear, format inspection and receipt exhaustion | Native pixels and swap count | Native, format change and pre-submit retry | Native | Pending |
-| Offscreen RGBA8 blits, both flips, scaling, partial writes and disjoint copies through aliased surfaces | Emulated, verified pixels | Emulated, verified pixels | Emulated, verified pixels | Pending |
+| Explicit window pass, depth clear, format inspection and receipt exhaustion | Native pixels and swap count | Native, format change and pre-submit retry | Native | Framebuffer selection and depth requirement only |
+| Offscreen RGBA8 blits, both flips, scaling, partial writes and disjoint copies through aliased surfaces | Emulated, verified pixels | Emulated, verified pixels | Emulated, verified pixels | Gallery scaled flip only |
 | Render and export array layers, cube faces and shrinking volume slices, sample old mip, discard and replace one layer | Pass | Pass | Pass on Vulkan | Pending |
 | Immutable image import, usage restrictions, pitched pack, array mip copy and read after overwrite | Pass | Pass | Pass on Vulkan | Pending |
 | Typed clear, load, export and pitched pixel reads for all advertised color formats | 27 formats | 27 formats | 24 formats on Vulkan | Pending |
-| Blend color at slot 0, write signed and unsigned IDs at slots 3 and 2 and sample a previous ID after replacement | Native pixels | Native pixels | Vulkan pixels | Pending |
+| Blend color at slot 0, write signed and unsigned IDs at slots 3 and 2 and sample a previous ID after replacement | Native pixels | Native pixels | Vulkan pixels | RGBA8 and R32Uint picking only |
 | Typed offscreen blits, channel expansion, signed and unsigned narrowing, integer filter rejection, partial preservation and one-pixel nearest at x = 4096 | Emulated, verified pixels | Emulated, verified pixels | Emulated on Vulkan, verified pixels | Pending |
 | All 15 RGBA8 target masks, per-slot loads, sparse shader outputs, regional clears and atomic rejection | Native pixels | Native pixels | Vulkan pixels, GL adapter limited to one slot | Pending |
-| Depth-only pass, regional clear, load with color, discard and sampling a retained snapshot | D16, D24, D32F | D16, D24, D32F | D16 on Vulkan | Pending |
-| 4× coverage, inversion, alpha, sparse color resolve and clipped packed clears | 14 attachment formats, D24S8 and D32FS8 clears | 14 attachment formats, D24S8 and D32FS8 clears | 8 attachment formats, D32FS8 clears on Vulkan. GL adapter rejects fixed coverage and preserves both halves of a clipped resolve | Pending |
+| Depth-only pass, regional clear, load with color, discard and sampling a retained snapshot | D16, D24, D32F | D16, D24, D32F | D16 on Vulkan | Garden D16 comparison and raw sampling only |
+| 4× coverage, inversion, alpha, sparse color resolve and clipped packed clears | 14 attachment formats, D24S8 and D32FS8 clears | 14 attachment formats, D24S8 and D32FS8 clears | 8 attachment formats, D32FS8 clears on Vulkan. GL adapter rejects fixed coverage and preserves both halves of a clipped resolve | Gallery 4× RGBA8 resolve only |
 | Depth and stencil blits, retained regions, disjoint self copies, rejected packed sources and x = 4096 precision | Six formats with regions | Six formats with regions | Three whole-image formats on Vulkan, regional requests rejected | Pending |
-| Front and back stencil operations, masked regional clears and independent packed loads and discards | S8, D24S8, D32FS8 | S8, D24S8, D32FS8 | S8 and D32FS8 on Vulkan | Pending |
-| Packed depth/stencil round trip and BGRA capture before one present | Pending | Pending | Pending | Pending |
-| Repeated block visibility, clear exclusion, query budgets and shared window capture | GLES 3.2 | Vulkan 1.1 path with validation | Vulkan adapter | Pending |
-| Interleaved and separate feedback, pause, clipped and instanced draws, repeated blocks, stores and vertex reuse | Native counters and bytes | EXT counters and bytes | Unsupported | Pending |
+| Front and back stencil operations, masked regional clears and independent packed loads and discards | S8, D24S8, D32FS8 | S8, D24S8, D32FS8 | S8 and D32FS8 on Vulkan | Gallery stencil mask only |
+| Packed depth/stencil and window capture | Packed aspects tested separately from RGBA capture | Packed aspects tested separately from BGRA capture | D32FS8 aspects tested separately from BGRA capture | Pending |
+| Repeated block visibility, clear exclusion, query budgets and shared window capture | GLES 3.2 | Vulkan 1.1 path with validation | Vulkan adapter | Discarded geometry visibility only |
+| Interleaved and separate feedback, pause, clipped and instanced draws, repeated blocks, stores and vertex reuse | Native counters and bytes | EXT counters and bytes | Unsupported | Interleaved replay, separate bytes, pause and counters only |
 | Canonical position with all 64 varying components live, one primitive, one visibility result, one blend and stencil update | Pass | Pass | Unsupported | Pending |
+| `TextureSwizzle`, full image and selected mip interval | Shader | Native image views | Shader | Shader |
+| [Interactive gallery](../../examples/gallery/README.md), eight scenes, two modes, public API | All eight | All eight | Eight scenes, Trails omits the feedback echo | All eight in both modes |
 
 ## Starting measurements
 
@@ -88,3 +89,109 @@ The AC-powered balanced profile used the default window and presentation setting
 | Damaged Helmet | 1,125 | 1,114–1,133 | 0.879 ms | 1.545 ms |
 
 Repeat baseline and candidate in alternating order for a release comparison. Keep the same power profile, GPU, presentation settings, workload and toolchain. Verify the actual loaded provider, separate initialization from steady state, and investigate changes with allocation and GPU wait measurements.
+
+## Extended rendering qualification on Linux
+
+On 26 December 2026 the same Intel Arc MTL host reported Mesa 26.2.4,
+OpenGL ES 3.2 and Vulkan vendor `0x8086`, device `0x7d55`, driver `0x6802004`.
+Native wgpu used Vulkan, with separate GL adapter checks. The renderer
+module fingerprint is `39a84e91507d3b1e7b21254b75d8f381a867ac313804275d380f6baa3cf3226b`.
+The rendering API is versioned as a unit. Rebuild the host, shaders,
+plugins and consumers together.
+
+### Dynamic Vulkan sizes
+
+These are file lengths in bytes for `min-size` on Linux x86-64. The
+compact size limits apply to the complete platform shared library.
+The extended build exceeds both compact limits.
+
+| Artifact | `feb3eed` | Compact | Extended |
+|---|---:|---:|---:|
+| `libnc_platform.so` | 478,328 | 506,104 | 758,176 |
+| `libnc_platform.so` with `shader-python` | 515,776 | 542,080 | 799,336 |
+| `gltf_brainstem` | 152,344 | 152,248 | 152,248 |
+| `gltf_damaged_helmet` | 152,360 | 152,264 | 152,264 |
+| `gltf_to_ncb` | 126,840 | 126,840 | 126,840 |
+| `libnc_serialization.so` | 107,776 | 107,776 | 107,776 |
+| `gallery` | — | — | 430,640 |
+
+Each of the four new provider builds contained RELR relocations. For
+all 36 timed viewer launches, `/proc/<pid>/maps` showed both the platform
+and serialization libraries from that deployment's `lib/` directory.
+The application loads them through the COM runtime. Checking just the
+executable's `DT_NEEDED` list would miss that dependency.
+
+A separate launch check used extended `dev` deployments on GLES and
+native wgpu. Both viewers rendered 30 frames each with `--no-frame-cap
+--time 1 --frames 30 --ncb`. Each process mapped the platform and
+serialization libraries from its own deployment. The FPS comparison
+below uses only Vulkan `min-size` runs.
+
+### AC comparison
+
+Use the same timed interval, command line and power profile as the
+starting measurements. This comparison used the non-Python providers,
+with identical NCB and lighting data. Run all six permutations of the
+three builds once per model. Each row summarizes six 420-frame runs
+with 360 measured intervals per run. The delta compares median throughput
+against the baseline measured in the same session.
+
+| Model | Build | Median FPS | Range | Delta | Median p50 | Median p95 |
+|---|---|---:|---:|---:|---:|---:|
+| BrainStem | `feb3eed` | 448.46 | 411–1,000 | — | 2.148 ms | 3.088 ms |
+| BrainStem | Compact | 459.76 | 425–975 | +2.52% | 2.036 ms | 2.982 ms |
+| BrainStem | Extended | 446.40 | 427–840 | −0.46% | 2.181 ms | 3.071 ms |
+| Damaged Helmet | `feb3eed` | 581.29 | 476–624 | — | 1.736 ms | 2.633 ms |
+| Damaged Helmet | Compact | 562.94 | 511–599 | −3.16% | 1.760 ms | 2.739 ms |
+| Damaged Helmet | Extended | 583.42 | 553–603 | +0.37% | 1.740 ms | 2.673 ms |
+
+Variation across runs exceeds the differences between the final builds.
+Separate instrumented runs showed large swings in time waiting on Vulkan
+fences, including around 1.2 ms per BrainStem frame in the slower runs.
+The cause of those swings remains unconfirmed.
+
+An earlier extended build allocated two 144-byte Vulkan uniform buffers
+per frame for texture state. Moving component selection and mip limits
+to image views removed both allocations in both viewers. In a separate
+four-pair experiment, the median improved from 599 to 836 FPS on BrainStem
+and from 441 to 600 FPS on Helmet. The change also removed per-sample
+channel selection instructions, so this comparison measures both effects
+together. The final compact and extended providers each recorded zero
+`vkAllocateMemory` calls in the median steady-state frame of both models.
+
+The gallery tour compared the rendered stage in both modes of all eight
+scenes. Native static and dynamic captures agreed for each backend.
+The Vulkan image-view change preserved every stage pixel in all 16 captures.
+The wgpu capability check deliberately omits transform feedback. On that
+backend Star Trails draws the primary particles and labels the missing echo.
+
+### WebGL 2 on Chromium
+
+The browser column covers headless Chromium on Linux with ANGLE and
+SwiftShader. “Native” here means that the WebGL API implements the
+operation directly. This run used a software renderer. Entries naming
+only a subset leave the rest of that row pending.
+
+Run `cargo xtask test-browser` with the workspace version of
+`wasm-bindgen`. The fixture waits for GPU completion across browser
+tasks. It checks the exact red pixel from a private image with default
+and foreign framebuffer and pixel-pack bindings. It also verifies three
+queued texture versions in reverse order after the owners are released.
+The separate feedback test checks the captured positions and varying
+bytes, an empty output, a zero visibility result and three written
+triangles. The [gallery test](../../tests/browser/src/gallery.rs) checks
+nonuniform pixels and a visible mode change in all eight scenes, flower ID 15, the 4,704-triangle
+replay count, increased brightness when hidden particles are revealed,
+resizing and canvas teardown. The DOM and audio checks share this run.
+
+The local Snap Chromium returned an empty DOM when stdout went directly
+to the harness's capture file. For this run `--browser` selected a local
+wrapper that connected Chromium to pipes and forwarded stdout, stderr
+and its exit code unchanged. The harness still required the page's
+exact success marker. CI selects Chrome directly.
+
+A separate check served the [release page](../../examples/gallery/README.md#webgl-2)
+on loopback, opened `?scene=glitter`, toggled occlusion with Enter,
+resized the canvas, advanced eight scenes and verified that Escape
+removed the canvas. Other browser engines and hardware WebGL drivers
+remain untested.

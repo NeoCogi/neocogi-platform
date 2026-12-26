@@ -13,6 +13,9 @@ use wasm_bindgen::prelude::*;
 
 use neocogi_platform::gpu::testing::{derivatives, sampled};
 
+#[cfg(feature = "extended-rendering")]
+#[path = "browser_feedback_tests.rs"]
+mod feedback_tests;
 #[path = "browser_geometry_tests.rs"]
 mod geometry_tests;
 
@@ -81,6 +84,22 @@ async fn browser_pixel_readback() {
             stream.as_com_ref(),
         )
         .unwrap();
+    // Exercise a standalone fence through the browser's single-threaded
+    // path. It orders the later readbacks without any blocking CPU wait.
+    let fence = {
+        let mut queue = device.query_mut::<IRenderCompletionAbi>().unwrap();
+        let fence = queue.fence_result().into_result().unwrap();
+        assert_eq!(fence.status().into_result(), Ok(neocogi_com_sdk::NC_OK.code()));
+        let work = fence.as_com_ref();
+        queue.wait_gpu(work).into_result().unwrap();
+        assert_eq!(queue.wait(work, 1).into_result(), Err(RENDER_E_UNSUPPORTED));
+        assert!(matches!(
+            queue.wait(work, 0).into_result(),
+            Ok(GpuCompletion::Pending | GpuCompletion::Complete)
+        ));
+        drop(queue.fence_result().into_result().unwrap());
+        fence
+    };
     for foreign in [false, true] {
         let buffer = foreign.then(|| gl.create_buffer().unwrap());
         let framebuffer = foreign.then(|| gl.create_framebuffer().unwrap());
@@ -120,6 +139,9 @@ async fn browser_pixel_readback() {
                 status => panic!("WebGL pixel readback did not complete: {status:?}"),
             }
         }
+        assert_eq!(completion.poll(fence.as_com_ref()).into_result(), Ok(GpuCompletion::Complete));
+        let result = completion.completion_result(fence.as_com_ref()).into_result().unwrap();
+        assert_eq!(result.status().into_result(), Ok(neocogi_com_sdk::NC_OK.code()));
         let mut out = neocogi_com_sdk::NcOutputBuffer::new();
         completion.readback(receipt.as_com_ref(), out.output(0, 4)).into_result().unwrap();
         assert_eq!(out.as_slice(), &[255, 0, 0, 255]);
@@ -831,26 +853,40 @@ async fn canonical_browser_derivatives() {
     }
     // Strict WebGL links the same aggregate corpus as native GLES3. Read every
     // texel from an RGBA target so zero bounds results include their alpha.
+    let mut render =
+        |gpu: &mut crate::gpu::testing::TestDevice<crate::gpu::backends::webgl::Backend>, owner: neocogi_com_sdk::ComBox<IRenderViewBlockAbi>, green| {
+            let snapshot = gpu.block_snapshot(owner.as_com_ref()).unwrap();
+            let prepared = renderer.prepare_block(&snapshot, true).unwrap();
+            let output = renderer.create_render_texture(Size { width: 8, height: 8 }).unwrap();
+            let mut frame = renderer
+                .texture_frame(FrameInfo::try_new(Dimensioni::new(8, 8), color(0, green, 0, 255)).unwrap(), output)
+                .unwrap();
+            frame.execute_block(&prepared);
+            let mut pixels = [0; 8 * 8 * 4];
+            // SAFETY: This live context owns the bound 8x8 RGBA framebuffer, and the
+            // complete initialized destination has exactly the required byte extent.
+            unsafe {
+                let target = gl.get_parameter_framebuffer(glow::DRAW_FRAMEBUFFER_BINDING);
+                gl.bind_framebuffer(glow::READ_FRAMEBUFFER, target);
+                gl.read_pixels(0, 0, 8, 8, glow::RGBA, glow::UNSIGNED_BYTE, glow::PixelPackData::Slice(Some(&mut pixels)));
+                assert_eq!(gl.get_error(), glow::NO_ERROR);
+            }
+            frame.finish().unwrap();
+            pixels
+        };
     for case in crate::gpu::testing::optimization::cases() {
         let owner = crate::gpu::testing::optimization::block(&mut gpu, &resources, &case);
-        let snapshot = gpu.block_snapshot(owner.as_com_ref()).unwrap();
-        let prepared = renderer.prepare_block(&snapshot, true).unwrap();
-        let output = renderer.create_render_texture(Size { width: 8, height: 8 }).unwrap();
-        let mut frame = renderer
-            .texture_frame(FrameInfo::try_new(Dimensioni::new(8, 8), color(0, 0, 0, 255)).unwrap(), output)
-            .unwrap();
-        frame.execute_block(&prepared);
-        let mut pixels = [0; 8 * 8 * 4];
-        // SAFETY: This live context owns the bound 8x8 RGBA framebuffer, and the
-        // complete initialized destination has exactly the required byte extent.
-        unsafe {
-            let target = gl.get_parameter_framebuffer(glow::DRAW_FRAMEBUFFER_BINDING);
-            gl.bind_framebuffer(glow::READ_FRAMEBUFFER, target);
-            gl.read_pixels(0, 0, 8, 8, glow::RGBA, glow::UNSIGNED_BYTE, glow::PixelPackData::Slice(Some(&mut pixels)));
-            assert_eq!(gl.get_error(), glow::NO_ERROR);
+        crate::gpu::testing::optimization::assert_pixels(&case, &render(&mut gpu, owner, 0));
+    }
+    #[cfg(feature = "extended-rendering")]
+    {
+        // The same eight rows exercise all topologies, restart, converted
+        // attributes, linked varyings and full binding tables on native ES.
+        let owner = sampled::primitive_block(&mut gpu, &resources, false);
+        sampled::assert_primitive_pixels(&render(&mut gpu, owner, 255), false);
+        if let Some(owner) = sampled::point_block(&mut gpu, &resources) {
+            sampled::assert_point_pixels(&render(&mut gpu, owner, 0), false);
         }
-        frame.finish().unwrap();
-        crate::gpu::testing::optimization::assert_pixels(&case, &pixels);
     }
     // Real ES300 image reads exercise the same guarded compiler artifacts as native GL.
     for mut case in sampled::load_cases(&mut gpu) {
@@ -1396,6 +1432,8 @@ pub async fn run_platform_input_tests() {
     browser_surface_targets();
     #[cfg(feature = "extended-rendering")]
     browser_pixel_readback().await;
+    #[cfg(feature = "extended-rendering")]
+    feedback_tests::run().await;
     geometry_tests::canvas_content_coordinates_through_com();
     clamped_drawing_buffer_uses_physical_coordinates();
     drawable_loss_keeps_render_diagnostics();
@@ -1404,6 +1442,7 @@ pub async fn run_platform_input_tests() {
     buffer_publication_requires_live_storage();
     crate::platform::extent_tests::run();
     crate::platform::extent_tests::run_window_depth();
+    let _scale = geometry_tests::double_density();
     let document = web_sys::window().unwrap().document().unwrap();
     let canvas = document.create_element("canvas").unwrap().dyn_into::<HtmlCanvasElement>().unwrap();
     canvas.set_width(200);
@@ -1427,20 +1466,34 @@ pub async fn run_platform_input_tests() {
     assert!(matches!(host.drain().as_slice(), [PendingInput::Event { event: UiInput::Text, text }] if text.as_ref() == "é\n pasted"));
     exercise(host.text.unchecked_ref(), "key");
     assert!(matches!(host.drain().as_slice(), [PendingInput::Event { event: UiInput::Key(event), .. }] if event.key == KeyCode::Character(u32::from('F'))));
+    let extent = gpu.extent().into_result().unwrap();
+    let coordinates = CanvasCoordinates::observe(&canvas, &extent).unwrap().unwrap();
+    assert_eq!(coordinates.scale, [2., 2.]);
     exercise(canvas.unchecked_ref(), "wheel");
-    assert!(matches!(
-        host.drain().as_slice(),
-        [
-            PendingInput::Event {
-                event: UiInput::Scroll(Point { x: 0, y: 1 }),
-                ..
-            },
-            PendingInput::Event {
-                event: UiInput::Scroll(Point { x: 0, y: 1 }),
-                ..
-            }
-        ]
-    ));
+    let wheel = host.drain();
+    assert!(
+        matches!(
+            wheel.as_slice(),
+            [
+                PendingInput::Event {
+                    event: UiInput::Scroll(Point { x: 0, y: 1 }),
+                    ..
+                },
+                PendingInput::Event {
+                    event: UiInput::Scroll(Point { x: 0, y: 1 }),
+                    ..
+                }
+            ]
+        ),
+        "wheel events: {:?}",
+        wheel
+            .iter()
+            .map(|e| match e {
+                PendingInput::Event { event, .. } => Some(event),
+                _ => None,
+            })
+            .collect::<Vec<_>>()
+    );
 
     exercise(canvas.unchecked_ref(), "down");
     assert!(matches!(

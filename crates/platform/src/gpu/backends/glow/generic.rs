@@ -975,6 +975,21 @@ impl Executor {
                 retired: self.sender(),
             });
             let desc = source.desc();
+            #[cfg(all(feature = "extended-rendering", target_arch = "wasm32"))]
+            let desc = {
+                // ANGLE may choose the in-level filter before applying the
+                // LOD clamp for a non-mip sampler. If the full legal interval
+                // is on one side of zero, both choices must give that filter.
+                let mut desc = desc;
+                if desc.mipmap_filter == GpuMipmapFilter::None {
+                    if desc.min_lod > 0. {
+                        desc.mag_filter = desc.min_filter;
+                    } else if desc.max_lod <= 0. {
+                        desc.min_filter = desc.mag_filter;
+                    }
+                }
+                desc
+            };
             self.gl.sampler_parameter_i32(value.raw, glow::TEXTURE_MIN_FILTER, min_filter(desc) as i32);
             self.gl
                 .sampler_parameter_i32(value.raw, glow::TEXTURE_MAG_FILTER, filter(desc.mag_filter) as i32);

@@ -6,20 +6,29 @@
 <pre id="result">RUNNING</pre>
 <script type="module">
 const result = document.getElementById('result');
-const fail = error => { result.textContent = 'FAIL ' + String(error?.stack || error); };
+// A Rust panic in a resumed Wasm future can leave its Promise unresolved.
+// End the pending iframe on the first failure and never overwrite it with PASS.
+let completion;
+function complete() {
+    return completion ??= fetch('/test-complete', {method: 'POST'});
+}
+function fail(error) {
+    result.textContent = 'FAIL ' + (result.dataset.panic || String(error?.stack || error));
+    void complete();
+}
 window.addEventListener('error', event => fail(event.error || event.message));
 window.addEventListener('unhandledrejection', event => fail(event.reason));
 try {
     // Import inside the try so missing files, bindings, or exports become FAIL.
-    const { default: init, run_platform_input_tests, run_platform_clipboard_tests, run_platform_audio_tests } = await import('./input-test.js');
+    const { default: init, run_platform_input_tests, run_platform_clipboard_tests, run_gallery_and_audio_tests } = await import('./input-test.js');
     await init();
     await run_platform_clipboard_tests();
     await run_platform_input_tests();
-    await run_platform_audio_tests();
-    result.textContent = 'PASS';
+    await run_gallery_and_audio_tests();
+    if (!completion) result.textContent = 'PASS';
 } catch (error) {
     fail(error);
 } finally {
-    await fetch('/test-complete', {method: 'POST'});
+    await complete();
 }
 </script>

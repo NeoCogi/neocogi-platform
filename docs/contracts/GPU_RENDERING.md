@@ -471,7 +471,13 @@ let sampler = encoder.create_sampler(resources.as_com_ref(), GpuSamplerDesc {
 ```
 
 With `GpuMipmapFilter::None`, minification still uses `min_filter`.
-GL has two non-mip minification tokens. Vulkan and wgpu use nearest
+GL has two non-mip minification tokens. On WebGL 2, ANGLE can select an
+in-level filter before applying the LOD clamp. If the entire interval
+requires minification (`min_lod > 0`), the backend sets both filters to
+`min_filter`. If it requires magnification (`max_lod <= 0`), both use
+`mag_filter`. Intervals spanning both choices keep the two filters.
+
+Vulkan and wgpu use nearest
 mip selection with both bounds clamped to [0, 0.25]. Positive LODs can
 still select minification and always round to level zero. For mipmapped
 sampling they clamp to [0, 32], covering every representable mip.

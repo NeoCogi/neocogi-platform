@@ -241,7 +241,7 @@ pub(crate) fn run(workspace: &Workspace, browser: Option<PathBuf>, bindgen: Opti
         eprintln!("{}\n{}", String::from_utf8_lossy(&output.stdout), String::from_utf8_lossy(&output.stderr));
         anyhow::bail!("Browser regression did not pass ({}); see captured DOM and diagnostics above", output.status);
     }
-    println!("Browser platform DOM, WebGL and audio regressions: PASS");
+    println!("Browser platform DOM, WebGL gallery and audio regressions: PASS");
     Ok(())
 }
 

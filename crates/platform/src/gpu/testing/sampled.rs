@@ -1694,7 +1694,7 @@ pub fn assert_zero_storage_pixels(pixels: &[u8]) {
 /// verifies the endpoints were reconstructed in logical location order.
 /// A standalone vertex stage also declares seventeen unused vec3 values.
 /// The raster link must drop them before asking the GPU for a pipeline.
-#[cfg(all(test, feature = "extended-rendering"))]
+#[cfg(all(feature = "extended-rendering", any(test, all(target_arch = "wasm32", feature = "test-support"))))]
 pub(crate) fn primitive_block(gpu: &mut IRenderDeviceWrapper, resources: &ComArc<IRenderResourcesAbi>, first_provoking: bool) -> ComBox<IRenderViewBlockAbi> {
     use GpuPrimitiveTopology as T;
     let source = Bytes::source(
@@ -1971,7 +1971,7 @@ pub(crate) fn primitive_block(gpu: &mut IRenderDeviceWrapper, resources: &ComArc
 }
 
 /// Check exact coverage at pixel centers in the canonical top-left orientation.
-#[cfg(all(test, feature = "extended-rendering"))]
+#[cfg(all(feature = "extended-rendering", any(test, all(target_arch = "wasm32", feature = "test-support"))))]
 pub(crate) fn assert_primitive_pixels(pixels: &[u8], first_provoking: bool) {
     assert_eq!(pixels.len(), 256);
     for (i, pixel) in pixels.as_chunks::<4>().0.iter().enumerate() {
@@ -2001,7 +2001,7 @@ pub(crate) fn assert_primitive_pixels(pixels: &[u8], first_provoking: bool) {
 
 /// Draw five points from three records. A second pipeline changes both
 /// constant attributes and overwrites only the sixth pixel of the stretch.
-#[cfg(all(test, feature = "extended-rendering"))]
+#[cfg(all(feature = "extended-rendering", any(test, all(target_arch = "wasm32", feature = "test-support"))))]
 fn fetch_points(gpu: &mut IRenderDeviceWrapper, resources: &ComArc<IRenderResourcesAbi>, view: &mut ComBox<IRenderViewAbi>) {
     use neocogi_com_sdk::ComOption::{None as Empty, Some as Stream};
     let code = Bytes::source(
@@ -2141,7 +2141,7 @@ fn fetch_points(gpu: &mut IRenderDeviceWrapper, resources: &ComArc<IRenderResour
 /// Fill the full granted layout. Each stage samples its own color and
 /// consumes a distinct uniform component. If the fragment base aliases
 /// the vertex range or a descriptor is missing the resulting pixel differs.
-#[cfg(all(test, feature = "extended-rendering"))]
+#[cfg(all(feature = "extended-rendering", any(test, all(target_arch = "wasm32", feature = "test-support"))))]
 fn all_bindings(gpu: &mut IRenderDeviceWrapper, resources: &ComArc<IRenderResourcesAbi>, view: &mut ComBox<IRenderViewAbi>) {
     use neocogi_com_sdk::ComOption;
     let limits = gpu.capabilities().into_result().unwrap().limits().into_result().unwrap();
@@ -2239,7 +2239,7 @@ fn all_bindings(gpu: &mut IRenderDeviceWrapper, resources: &ComArc<IRenderResour
 /// The first and last array elements, an independent texture and a block
 /// each supply a channel. The inactive middle image would saturate every
 /// channel if the native writer compacted the bindings incorrectly.
-#[cfg(all(test, feature = "extended-rendering"))]
+#[cfg(all(feature = "extended-rendering", any(test, all(target_arch = "wasm32", feature = "test-support"))))]
 fn array_bindings(gpu: &mut IRenderDeviceWrapper, resources: &ComArc<IRenderResourcesAbi>, view: &mut ComBox<IRenderViewAbi>) {
     let first = gpu.capabilities().into_result().unwrap().limits().into_result().unwrap().textures_per_stage - 3;
     let source = crate::render::shader::testing::array_source(first);
@@ -2313,7 +2313,13 @@ fn array_bindings(gpu: &mut IRenderDeviceWrapper, resources: &ComArc<IRenderReso
 
 /// A four-pixel point centered at (4,4). Each half of the sprite
 /// independently selects red or green, exposing both axis reversals.
-#[cfg(all(test, feature = "extended-rendering", any(feature = "glow", feature = "vulkan")))]
+#[cfg(all(
+    feature = "extended-rendering",
+    any(
+        all(test, any(feature = "glow", feature = "vulkan")),
+        all(target_arch = "wasm32", feature = "test-support", feature = "webgl")
+    )
+))]
 pub(crate) fn point_block(gpu: &mut IRenderDeviceWrapper, resources: &ComArc<IRenderResourcesAbi>) -> Option<ComBox<IRenderViewBlockAbi>> {
     let caps = gpu.capabilities().into_result().unwrap();
     let limits = caps.limits().into_result().unwrap();
@@ -2365,7 +2371,13 @@ pub(crate) fn point_block(gpu: &mut IRenderDeviceWrapper, resources: &ComArc<IRe
 }
 
 /// Check the four quadrants plus every pixel outside the sprite.
-#[cfg(all(test, feature = "extended-rendering", any(feature = "glow", feature = "vulkan")))]
+#[cfg(all(
+    feature = "extended-rendering",
+    any(
+        all(test, any(feature = "glow", feature = "vulkan")),
+        all(target_arch = "wasm32", feature = "test-support", feature = "webgl")
+    )
+))]
 pub(crate) fn assert_point_pixels(pixels: &[u8], bottom_up: bool) {
     assert_eq!(pixels.len(), 8 * 8 * 4);
     for (i, &pixel) in pixels.as_chunks::<4>().0.iter().enumerate() {
@@ -2383,7 +2395,7 @@ pub(crate) fn assert_point_pixels(pixels: &[u8], bottom_up: bool) {
 /// Both stages consume the viewport range without a texture. A
 /// reversed viewport uses the complementary clip depth to produce
 /// the same fragment position. A missing range yields a different blue.
-#[cfg(all(test, feature = "extended-rendering"))]
+#[cfg(all(feature = "extended-rendering", any(test, all(target_arch = "wasm32", feature = "test-support"))))]
 fn depth_range(gpu: &mut IRenderDeviceWrapper, resources: &ComArc<IRenderResourcesAbi>, view: &mut ComBox<IRenderViewAbi>) {
     let reversed = gpu
         .capabilities()
