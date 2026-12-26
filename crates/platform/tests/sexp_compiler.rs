@@ -1389,6 +1389,7 @@ fn uniform_control_tracks_arguments_loops_and_survivors() {
         for body in [
             "(return (vec4 (forward x same)))",
             "(return (shade same))",
+            "(if same (then (return (sample-bias img (vec2 x) x)))) (return (vec4 0.0))",
             "(if same (then (return (vec4 0.0)))) (return (vec4 (dpdy x)))",
             "(call cut same) (return (vec4 (fwidth x)))",
             "(call skip same) (return (vec4 (dpdy x)))",
@@ -1409,6 +1410,7 @@ fn uniform_control_tracks_arguments_loops_and_survivors() {
             "(call rejoin varying) (return (vec4 (dpdx x)))",
             "(var v f32 0.0) (if varying (then (set v x))) (return (vec4 (dpdx v)))",
             "(while true (if varying (then (break))) (break)) (return (vec4 (dpdy x)))",
+            "(if varying (then (return (sample-grad img (vec2 x) (vec2 x) (vec2 0.0))))) (return (vec4 0.0))",
             "(if varying (then (return (sample-level img (vec2 x) 0.0)))) (return (vec4 0.0))",
         ] {
             check(body, true);

@@ -303,6 +303,45 @@ fn opaque_formals_leave_only_concrete_references_in_program_tables() {
     assert_eq!(ids, [(1, 0), (0, 2), (0, 0)]);
 }
 
+/// A separately supplied V2 table cannot enable implicit LOD in a
+/// divergent branch, fabricate gradient types or bypass profile checks.
+#[cfg(feature = "extended-rendering")]
+#[test]
+fn texture_operands_and_fragment_control_are_rechecked_at_import() {
+    let source = "(module (texture image fragment 0)
+        (fragment fs ((xy vec2 (location 0))) (returns vec4 (location 0))
+            (if (> (. xy x) 0.0) (then (return (sample-level image xy 0.0))))
+            (return (sample-grad image xy xy xy))))";
+    let module = Module::validate(&syntax::parse(source).unwrap()).unwrap();
+    let selected = select::freeze(&optimize::run(&module.rows).unwrap(), 0, GpuShaderStage::Fragment, "fs").unwrap();
+    let program: ComArc<IShaderProgramV2Abi> = ComArc::new(selected);
+    let (header, mut t) = ProgramTables::read(&program).unwrap();
+    ProgramView::new(header, &t).unwrap();
+    assert!(ProgramView::for_writer(header, &t, false).is_err());
+    let mut probes = 0;
+    for (i, e) in t.expressions.clone().iter().enumerate() {
+        match e.kind {
+            ProgramExprKind::Builtin { op: ProgramBuiltin::SampleLevel, args } => {
+                t.expressions[i].kind = ProgramExprKind::Builtin { op: ProgramBuiltin::SampleBias, args };
+                assert!(ProgramView::new(header, &t).is_err());
+                t.expressions[i] = *e;
+            }
+            ProgramExprKind::Builtin { op: ProgramBuiltin::SampleGrad, args } => {
+                let n = t.arguments(args)[3].index as usize;
+                let saved = t.expressions[n];
+                let scalar = t.expressions.iter().find(|row| matches!(row.kind, ProgramExprKind::Literal(_))).unwrap();
+                t.expressions[n] = *scalar;
+                assert!(ProgramView::new(header, &t).is_err());
+                t.expressions[n] = saved;
+            }
+            _ => continue,
+        }
+        probes += 1;
+    }
+    assert_eq!(probes, 2);
+    ProgramView::new(header, &t).unwrap();
+}
+
 /// Resolve declarations before validating expressions. Source diagnostics and
 /// independent V2 admission must agree on the operands and literal constraints.
 #[test]

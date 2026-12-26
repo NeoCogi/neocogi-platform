@@ -558,12 +558,7 @@ where
                 let args = self.m.rows.arguments(args);
                 let values = self.operands(args, runtime);
                 let value = self.intrinsic(Builtin::from_tag(op), args, ty, values);
-                if self.m.view.uses_discard()
-                    && matches!(
-                        op,
-                        ProgramBuiltin::Sample | ProgramBuiltin::Dpdx | ProgramBuiltin::Dpdy | ProgramBuiltin::Fwidth
-                    )
-                {
+                if self.m.view.uses_discard() && neocogi_platform_contracts::render::shader::ast::requires_uniform_control(op) {
                     self.snapshot(ty, &value)
                 } else {
                     value
@@ -608,20 +603,29 @@ where
     /// Lower paired 2D reads in source order. The optional integer level
     /// is checked before any native query. Coordinate and level arguments
     /// are each evaluated once even when the result is a typed zero.
-    pub(in crate::gpu::backends) fn texture(&mut self, op: Builtin, args: &[ExprId], ty: &Ty, a: &[String]) -> String {
-        use Builtin::*;
+    pub(in crate::gpu::backends) fn texture(&mut self, op: TextureOp, args: &[ExprId], ty: &Ty, a: &[String]) -> String {
+        use TextureOp::*;
         let E::Resource(id) = self.m.rows.expression(args[0]).kind else {
             unreachable!()
         };
         let binding = self.m.binding(id);
         let i = binding.symbol_ordinal;
         let image = &a[0];
-        if matches!(op, Sample | SampleLevel) {
+        if !matches!(op, Load | Dimensions) {
             let read = match (Self::GLSL, op) {
                 (true, Sample) => format!("texture({image}, {})", a[1]),
-                (true, _) => format!("textureLod({image}, {}, {})", a[1], a[2]),
+                (true, SampleLevel) => format!("textureLod({image}, {}, {})", a[1], a[2]),
                 (false, Sample) => format!("textureSample({image}, nc_sampler{i}, {})", a[1]),
-                (false, _) => format!("textureSampleLevel({image}, nc_sampler{i}, {}, {})", a[1], a[2]),
+                (false, SampleLevel) => format!("textureSampleLevel({image}, nc_sampler{i}, {}, {})", a[1], a[2]),
+                #[cfg(feature = "extended-rendering")]
+                (true, SampleBias) => format!("texture({image}, {}, clamp({}, -2.0, 2.0))", a[1], a[2]),
+                #[cfg(feature = "extended-rendering")]
+                (false, SampleBias) => format!("textureSampleBias({image}, nc_sampler{i}, {}, clamp({}, -2.0, 2.0))", a[1], a[2]),
+                #[cfg(feature = "extended-rendering")]
+                (true, SampleGrad) => format!("textureGrad({image}, {}, {}, {})", a[1], a[2], a[3]),
+                #[cfg(feature = "extended-rendering")]
+                (false, SampleGrad) => format!("textureSampleGrad({image}, nc_sampler{i}, {}, {}, {})", a[1], a[2], a[3]),
+                _ => unreachable!("checked filtered sample"),
             };
             return self.channels(binding.slot, read);
         }

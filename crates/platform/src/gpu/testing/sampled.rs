@@ -325,6 +325,38 @@ pub fn load_cases() -> Vec<LoadCase> {
             "(vec4 (vec2 (dimensions image 1)) (vec2 (dimensions image -1)))",
             [0; 4],
         ),
+        // Across an eight-pixel viewport 4 * uv advances by half of
+        // the selected two-texel width, giving one texel per pixel.
+        (
+            "biased sample",
+            GpuMipmapFilter::Nearest,
+            "(sample-bias image (* (. v uv) 4.0) 1.0)",
+            [255, 0, 0, 255],
+        ),
+        (
+            "negative bias",
+            GpuMipmapFilter::Nearest,
+            "(sample-bias image (* (. v uv) 8.0) -1.0)",
+            [0, 0, 255, 255],
+        ),
+        (
+            "bias clamped before selection",
+            GpuMipmapFilter::Nearest,
+            "(sample-bias image (. v uv) 12.0)",
+            [0, 0, 255, 255],
+        ),
+        (
+            "explicit x gradient",
+            GpuMipmapFilter::Nearest,
+            "(sample-grad image (vec2 0.5) (vec2 1.0 0.0) (vec2 0.0))",
+            [255, 0, 0, 255],
+        ),
+        (
+            "explicit y gradient",
+            GpuMipmapFilter::Nearest,
+            "(sample-grad image (vec2 0.5) (vec2 0.0) (vec2 -1.0 0.0))",
+            [255, 0, 0, 255],
+        ),
         ("swizzled sample", GpuMipmapFilter::None, "(sample image (vec2 0.5))", [0, 0, 255, 255]),
         (
             "swizzled explicit",

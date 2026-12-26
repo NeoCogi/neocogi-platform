@@ -169,7 +169,6 @@ pub(super) fn intrinsic(op: Builtin, ty: &Ty, inputs: &[Facts; 4]) -> Option<u8>
                     .any(|x| !matches!(x, Some(Literal::Float(y)) if (0.0..=1.0).contains(y)))
             })
             .then_some(0),
-        Abs | Min | Max | Floor | Ceil | Fract | Round | Trunc | Sin | Cos | Atan | Select | Dpdx | Dpdy | Fwidth | Sample | SampleLevel | Load
-        | Dimensions | All | Any => None,
+        Abs | Min | Max | Floor | Ceil | Fract | Round | Trunc | Sin | Cos | Atan | Select | Dpdx | Dpdy | Fwidth | Texture(_) | All | Any => None,
     }
 }

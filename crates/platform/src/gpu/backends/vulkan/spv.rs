@@ -1197,27 +1197,41 @@ impl Writer<'_> {
     fn intrinsic(&mut self, b: &mut Body, op: Builtin, t: &Ty, args: &[ExprId]) -> u32 {
         use Builtin::*;
         let mut values = args.iter().map(|&e| self.expr(b, e)).collect::<Vec<_>>();
-        if matches!(op, Sample | SampleLevel | Load | Dimensions) {
+        if let Texture(op) = op {
+            use TextureOp::*;
             let i = match self.m.rows.expression(args[0]).kind {
                 E::Resource(i) => self.m.binding_index(i),
                 _ => unreachable!(),
             };
             let image = values[0];
-            if matches!(op, Sample | SampleLevel) {
+            if !matches!(op, Load | Dimensions) {
                 let NativeResource::Texture { sampler, .. } = self.resources[i] else {
                     unreachable!("validated texture operation")
                 };
                 let sampler = self.raw_value(b, Op::Load, self.sampler, &[sampler]);
                 let sampled = self.raw_value(b, Op::SampledImage, self.sampled_image, &[image, sampler]);
-                let read = if op == Sample {
-                    self.value(b, Op::ImageSampleImplicitLod, t, &[sampled, values[1]])
-                } else {
-                    self.value(
+                use spirv::ImageOperands as Flags;
+                let read = match op {
+                    Sample => self.value(b, Op::ImageSampleImplicitLod, t, &[sampled, values[1]]),
+                    SampleLevel => self.value(b, Op::ImageSampleExplicitLod, t, &[sampled, values[1], Flags::LOD.bits(), values[2]]),
+                    #[cfg(feature = "extended-rendering")]
+                    SampleBias => {
+                        // The portable profile guarantees the same interval on
+                        // devices with different native maxSamplerLodBias.
+                        let float = Ty::Scalar(Scalar::Float);
+                        let lo = self.constant(&float, (-2.0f32).to_bits());
+                        let hi = self.constant(&float, 2.0f32.to_bits());
+                        let bias = self.value(b, Op::ExtInst, &float, &[self.ext, Glsl::FClamp as u32, values[2], lo, hi]);
+                        self.value(b, Op::ImageSampleImplicitLod, t, &[sampled, values[1], Flags::BIAS.bits(), bias])
+                    }
+                    #[cfg(feature = "extended-rendering")]
+                    SampleGrad => self.value(
                         b,
                         Op::ImageSampleExplicitLod,
                         t,
-                        &[sampled, values[1], spirv::ImageOperands::LOD.bits(), values[2]],
-                    )
+                        &[sampled, values[1], Flags::GRAD.bits(), values[2], values[3]],
+                    ),
+                    _ => unreachable!("checked filtered sample"),
                 };
                 #[cfg(feature = "extended-rendering")]
                 let read = self.channels(b, i, read);

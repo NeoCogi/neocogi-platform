@@ -620,6 +620,44 @@ fn sparse_fragment_colors_preserve_python_member_locations() {
     }
 }
 
+/// Both frontends retain sample use through reflection. Bias depends
+/// on fragment derivatives, while explicit gradients can sample in a vertex.
+#[test]
+fn texture_bias_and_gradients_use_the_selected_stage() {
+    for target in targets() {
+        let compiler = Compiler::new(target).unwrap();
+        for (name, stage, output) in [
+            ("fragment", GpuShaderStage::Fragment, "location[vec4, 0]"),
+            ("vertex", GpuShaderStage::Vertex, "builtin[vec4, position]"),
+        ] {
+            let result = if name == "vertex" { "(builtin position)" } else { "(location 0)" };
+            for (py, sx, valid) in [
+                ("sample_grad(image, uv, uv, uv)", "(sample-grad image uv uv uv)", true),
+                ("sample_bias(image, uv, uv.x)", "(sample-bias image uv (. uv x))", name == "fragment"),
+                ("sample_grad(image, uv, uv)", "(sample-grad image uv uv)", false),
+                ("sample_grad(image, uv, uv, uv.y)", "(sample-grad image uv uv (. uv y))", false),
+                ("sample_grad(image, uv.x, uv, uv)", "(sample-grad image (. uv x) uv uv)", false),
+                ("sample_bias(image, uv, 1)", "(sample-bias image uv 1)", false),
+            ] {
+                let python = format!("image: texture[{name}, 0]\n@{name}\ndef main_entry(uv: location[vec2, 0]) -> {output}:\n    return {py}\n");
+                let sexp = format!("(module (texture image {name} 0) ({name} main_entry ((uv vec2 (location 0))) (returns vec4 {result}) (return {sx})))");
+                if valid && cfg!(feature = "extended-rendering") {
+                    let a = compile(target, stage, &python, "main_entry");
+                    let b = compile(target, stage, &sexp, "main_entry");
+                    assert_eq!(a.code, b.code);
+                    assert_eq!(a.textures, b.textures);
+                    assert!(a.textures[0].info.uses_sample);
+                    validate(&a);
+                } else {
+                    for source in [python, sexp] {
+                        assert!(compiler.compile(stage, &source, "main_entry", MAX_SHADER_ARTIFACT_BYTES).is_err(), "{source}");
+                    }
+                }
+            }
+        }
+    }
+}
+
 /// The explicit LOD survives source resolution and V2 projection.
 /// Compact writers still require the literal zero in both syntaxes.
 #[test]

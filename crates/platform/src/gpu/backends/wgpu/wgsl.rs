@@ -241,7 +241,7 @@ impl Dialect for Writer<'_, Wgsl> {
     }
     fn intrinsic(&mut self, op: Builtin, args: &[ExprId], ty: &Ty, a: Vec<String>) -> String {
         use Builtin::*;
-        if matches!(op, Sample | SampleLevel | Load | Dimensions) {
+        if let Texture(op) = op {
             return self.texture(op, args, ty, &a);
         }
         #[cfg(feature = "extended-rendering")]

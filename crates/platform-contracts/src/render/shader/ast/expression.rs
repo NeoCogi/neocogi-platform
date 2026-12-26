@@ -6,6 +6,7 @@ use ProgramBinary as B;
 use ProgramBuiltin as I;
 
 pub(super) mod math;
+pub(super) mod texture;
 
 impl ProgramType {
     /// Scalar component family, including floating-point matrix elements.
@@ -120,6 +121,9 @@ pub fn modf_ordinal(t: &ProgramTables, ids: &[ExprId]) -> Option<u32> {
 /// The operands are existing expression IDs in this table, in evaluation
 /// order. A literal constraint uses the expression row as well as its type.
 pub fn builtin_type(t: &ProgramTables, op: I, ids: &[ExprId], extended: bool) -> Option<T> {
+    if let Some(op) = TextureOp::from_tag(op) {
+        return op.result(t, ids, extended);
+    }
     let a = t.result(*ids.first()?);
     let width = a.width();
     let float = width.is_some() && a.component() == Some(S::Float);
@@ -168,20 +172,6 @@ pub fn builtin_type(t: &ProgramTables, op: I, ids: &[ExprId], extended: bool) ->
             ids.len() == 3 && t.result(ids[1]) == a && width.is_some() && (t.result(ids[2]) == T::Scalar(S::Bool) || t.result(ids[2]) == lanes(S::Bool, width?))
         }
         I::All | I::Any => same(1) && matches!(a, T::Vector { scalar: S::Bool, .. }),
-        I::Sample => ids.len() == 2 && matches!(a, T::Texture { .. }) && t.result(ids[1]) == lanes(S::Float, 2),
-        I::SampleLevel => {
-            ids.len() == 3
-                && matches!(a, T::Texture { .. })
-                && t.result(ids[1]) == lanes(S::Float, 2)
-                && if extended { t.result(ids[2]) == T::Scalar(S::Float) } else { zero(t, ids[2]) }
-        }
-        I::Load | I::Dimensions => {
-            let load = op == I::Load;
-            let required = 1 + usize::from(load);
-            matches!(a, T::Texture { .. })
-                && (ids.len() == required || (extended && ids.len() == required + 1 && matches!(t.result(ids[required]), T::Scalar(S::Sint | S::Uint))))
-                && (!load || matches!(t.result(ids[1]), T::Vector { scalar: S::Sint | S::Uint, lanes: 2 }))
-        }
         _ if extended => {
             let op = math::Math::from_tag(op)?;
             let mut types = [T::Void; 3];
@@ -196,8 +186,6 @@ pub fn builtin_type(t: &ProgramTables, op: I, ids: &[ExprId], extended: bool) ->
     valid.then_some(match op {
         I::Dot | I::Distance | I::Length => T::Scalar(S::Float),
         I::All | I::Any => T::Scalar(S::Bool),
-        I::Sample | I::SampleLevel | I::Load => lanes(S::Float, 4),
-        I::Dimensions => lanes(S::Uint, 2),
         _ => a,
     })
 }

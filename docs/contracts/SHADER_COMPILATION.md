@@ -573,7 +573,7 @@ to other members or later in the same function. Remaining mutable locals,
 a reference preceding its initializer in V2 expression table order, entry
 inputs, texture reads and derivative results are conservatively varying.
 Literal values and uniform bindings start uniform. Unproven control produces
-a diagnostic. Explicit `sample-level` remains usable under varying control.
+a diagnostic. Explicit `sample-level` and `sample-grad` remain usable under varying control.
 
 Both frontends check numeric operations in every function before optimization,
 including inactive entries and untaken branches. Facts propagate lane by lane
@@ -608,6 +608,22 @@ paired sampler. With `extended-rendering` the last operand is an arbitrary
 `f32` expression, including a varying such as `(+ (. uv x) 1.0)`.
 Python uses `sample_level(image, uv, uv.x + 1.0)`. Explicit levels need
 no implicit derivatives. Compact shaders require literal `0.0`.
+
+Extended shaders have two more ways to choose the mip level.
+
+| S-expression | Python | Rule for a 2D texture |
+| --- | --- | --- |
+| `(sample-bias image uv bias)` | `sample_bias(image, uv, bias)` | Add an `f32` bias to the implicit LOD. Requires uniform fragment control, including through helper calls. |
+| `(sample-grad image uv dx dy)` | `sample_grad(image, uv, dx, dy)` | Supply two `vec2` gradients of the normalized coordinates, one per screen axis. Both shader stages can use them. |
+
+The writer clamps the bias to `[-2.0, 2.0]` before sampling. The device
+reports this magnitude as `GpuLimits.max_lod_bias`, or zero for compact
+shaders. Positive bias favors coarser mips. A gradient of `(vec2 0.5 0.0)`
+on a four-texel-wide image spans two texels per pixel along X. With zero
+gradient along Y, a nearest mip filter selects relative level one when
+that level is available. The gradients already follow the canonical
+texture axes and pixel directions used by the shader.
+
 `(load IMAGE INTEGER_VEC2)` and `(dimensions IMAGE)` operate at relative
 level zero. Extended shaders may append an `i32` or `u32` level to either
 operation, including an expression computed per fragment.

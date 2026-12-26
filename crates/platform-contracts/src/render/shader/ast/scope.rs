@@ -70,19 +70,18 @@ fn visit(t: &ProgramTables, live: &[State], stack: &mut Vec<ExprId>, effects: &m
             }
             Construct(args) | Builtin { args, .. } | Call { args, .. } => {
                 let ids = t.arguments(args);
-                if let Builtin { op, .. } = expr.kind {
+                if let Builtin { op, .. } = expr.kind
+                    && let Some(op) = TextureOp::from_tag(op)
+                {
                     let mask = match op {
-                        ProgramBuiltin::Sample | ProgramBuiltin::SampleLevel => Some(&mut effects.images.samples),
-                        ProgramBuiltin::Load => Some(&mut effects.images.loads),
-                        ProgramBuiltin::Dimensions => Some(&mut effects.images.dimensions),
-                        _ => None,
+                        TextureOp::Load => &mut effects.images.loads,
+                        TextureOp::Dimensions => &mut effects.images.dimensions,
+                        _ => &mut effects.images.samples,
                     };
-                    if let Some(mask) = mask {
-                        let Resource(r) = t.expression(ids[0]).kind else {
-                            return Err(NC_E_INVALID_ARG);
-                        };
-                        *mask |= 1 << t.resources[r.index as usize].slot;
-                    }
+                    let Resource(r) = t.expression(ids[0]).kind else {
+                        return Err(NC_E_INVALID_ARG);
+                    };
+                    *mask |= 1 << t.resources[r.index as usize].slot;
                 }
                 stack.extend(ids.iter().rev().copied());
             }

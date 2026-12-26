@@ -23,6 +23,7 @@ pub(super) fn limits(max_2d: u32) -> GpuLimits {
         max_2d: max_2d.min((MAX_IMAGE_BYTES / 4) as u32),
         min_point_size: 1.0,
         max_point_size: 1.0,
+        max_lod_bias: if cfg!(feature = "extended-rendering") { 2.0 } else { 0.0 },
         max_color_targets: 1,
         max_samples: 1,
         max_buffer_bytes: crate::gpu::resource::MAX_BUFFER_BYTES as u64,

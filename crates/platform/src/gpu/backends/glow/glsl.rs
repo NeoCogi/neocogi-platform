@@ -210,7 +210,7 @@ impl Dialect for Writer<'_, Glsl> {
     }
     fn intrinsic(&mut self, op: Builtin, args: &[ExprId], ty: &Ty, mut a: Vec<String>) -> String {
         use Builtin::*;
-        if matches!(op, Sample | SampleLevel | Load | Dimensions) {
+        if let Texture(op) = op {
             return self.texture(op, args, ty, &a);
         }
         if op == Select {

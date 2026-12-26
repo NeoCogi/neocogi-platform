@@ -327,7 +327,7 @@ impl<'a> Body<'a> {
                         },
                         writes,
                     );
-                } else if matches!(op, ProgramBuiltin::Load | ProgramBuiltin::SampleLevel) {
+                } else if TextureOp::from_tag(op).is_some_and(|op| op != TextureOp::Dimensions) {
                     p.value = VARYING;
                 }
                 p

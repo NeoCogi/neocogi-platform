@@ -8,10 +8,7 @@ pub use uniform::UniformControl;
 
 /// Operations requiring uniform execution among surviving fragment invocations.
 pub fn requires_uniform_control(op: ProgramBuiltin) -> bool {
-    matches!(
-        op,
-        ProgramBuiltin::Sample | ProgramBuiltin::Dpdx | ProgramBuiltin::Dpdy | ProgramBuiltin::Fwidth
-    )
+    matches!(op, ProgramBuiltin::Dpdx | ProgramBuiltin::Dpdy | ProgramBuiltin::Fwidth) || TextureOp::from_tag(op).is_some_and(TextureOp::implicit)
 }
 
 /// One byte per structural occurrence. A discard also exits the current

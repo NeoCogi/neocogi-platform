@@ -1511,7 +1511,7 @@ impl<'a, 'b> Checker<'a, 'b> {
                 _ => ast::builtin_type(rows, intrinsic.into(), rows.arguments(span), cfg!(feature = "extended-rendering")).map(operation_type),
             }
             .ok_or_else(|| node.error(format!("invalid arguments to '{}'", op.unwrap())))?;
-            if matches!(intrinsic, Builtin::Sample | Builtin::SampleLevel | Builtin::Load | Builtin::Dimensions)
+            if matches!(intrinsic, Builtin::Texture(_))
                 && !matches!(
                     args.first().map(|a| self.arena.rows.expression(a.id).kind),
                     Some(ProgramExprKind::Resource(_) | ProgramExprKind::Local(_))
@@ -1620,10 +1620,14 @@ fn builtin(value: &str) -> Option<Builtin> {
         "dpdx" | "dpdxFine" | "dpdxCoarse" => Dpdx,
         "dpdy" | "dpdyFine" | "dpdyCoarse" => Dpdy,
         "fwidth" | "fwidthFine" | "fwidthCoarse" => Fwidth,
-        "sample" => Sample,
-        "sample-level" | "sample_level" => SampleLevel,
-        "load" => Load,
-        "dimensions" => Dimensions,
+        "sample" => Texture(ast::TextureOp::Sample),
+        "sample-level" | "sample_level" => Texture(ast::TextureOp::SampleLevel),
+        #[cfg(feature = "extended-rendering")]
+        "sample-bias" | "sample_bias" => Texture(ast::TextureOp::SampleBias),
+        #[cfg(feature = "extended-rendering")]
+        "sample-grad" | "sample_grad" => Texture(ast::TextureOp::SampleGrad),
+        "load" => Texture(ast::TextureOp::Load),
+        "dimensions" => Texture(ast::TextureOp::Dimensions),
         "all" => All,
         "any" => Any,
         #[cfg(feature = "extended-rendering")]

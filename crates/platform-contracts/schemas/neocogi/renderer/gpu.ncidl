@@ -1196,6 +1196,8 @@ struct GpuLimits {
     min_point_size: f32,
     /// Largest rasterized point size in pixels. One for fixed-size points.
     max_point_size: f32,
+    /// Symmetric clamp on an implicit texture LOD bias. Zero when unsupported.
+    max_lod_bias: f32,
     /// Simultaneous color attachment slots.
     max_color_targets: u32,
     /// Maximum samples on a user-created image.

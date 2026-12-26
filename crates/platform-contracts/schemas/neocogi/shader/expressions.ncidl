@@ -121,11 +121,11 @@ enum ProgramBuiltin: u8 {
     Fwidth,
     /// Implicit-derivative paired texture sample, requiring uniform fragment control.
     Sample,
-    /// Explicit mip-zero paired texture sample.
+    /// Paired texture sample with an explicit floating-point level.
     SampleLevel,
-    /// Guarded integer-coordinate mip-zero texel read.
+    /// Guarded integer-coordinate texel read, defaulting to level zero.
     Load,
-    /// Mip-zero texture width/height as uvec2.
+    /// Texture extent, defaulting to level zero.
     Dimensions,
     /// Boolean-vector conjunction producing scalar bool.
     All,
@@ -197,6 +197,10 @@ enum ProgramBuiltin: u8 {
     UnpackHalf2x16,
     /// Fraction and whole parts as a private two-field result record.
     Modf,
+    /// Fragment sample with a floating-point bias applied to the implicit LOD.
+    SampleBias,
+    /// Sample with two explicit spatial gradients.
+    SampleGrad,
 }
 
 /// Operation of one typed expression. Children precede their sole parent.
