@@ -606,8 +606,33 @@ cannot supply an inferred initializer. Names declared in a branch or loop stay
 inside it. Explicit typed declarations may shadow outer locals and parameters.
 The initializer reads the current outer value, including earlier writes to
 a parameter. A second declaration in the same block is invalid.
-Writing a parameter creates a private mutable value copy at function entry,
-including when an aggregate member is modified; it cannot mutate caller storage.
+Writing an ordinary input creates a private mutable value copy at function
+entry, including when an aggregate member is modified. Caller storage stays
+unchanged unless the signature explicitly declares a writable parameter.
+
+With `extended-rendering`, `out[T]` and `inout[T]` use the same copy rules
+as their S-expression equivalents. A helper can be declared after its callers.
+
+```python
+@fragment
+def fs(p: location[f32, 0]) -> location[vec4, 0]:
+    value = p
+    previous: f32
+    advance(previous, value)
+    return vec4(previous, value, 0.0, 1.0)
+
+def advance(old: out[f32], current: inout[f32]):
+    old = current
+    current = current + 1.0
+```
+
+The resolver collects writable positions before processing each function's
+lexical scopes. Passing a local to such a position makes its declaration
+mutable, even when the call appears in an expression. Passing an ordinary
+input uses its private copy. Passing an `out` or `inout` parameter forwards
+the helper's existing private storage. Only the return from the enclosing
+helper copies it back to its own caller.
+
 Augmented assignment captures every target index and its previous value once,
 before evaluating its right operand. Generated local names avoid every identifier
 written in the module, including later declarations.

@@ -19,8 +19,56 @@ struct Resolver {
     /// Original declarations requiring mutable storage.
     written: Vec<usize>,
 }
+
+/// Collect helper write positions before resolving any local. Callers can
+/// precede definitions, so a single source-order pass would miss writes.
+#[cfg(feature = "extended-rendering")]
+pub(super) fn module(declarations: &mut [Node<'_>]) -> Result<(), Diagnostic> {
+    let mut outputs = HashMap::new();
+    for declaration in declarations.iter() {
+        let items = declaration.list()?;
+        if items[0].atom()? == "fn" {
+            let mut writes = 0u16;
+            // The signature checker rejects larger parameter lists.
+            for (i, param) in items[2].list()?.iter().take(16).enumerate() {
+                if writable(param) {
+                    writes |= 1 << i;
+                }
+            }
+            if writes != 0 {
+                outputs.insert(items[1].atom()?.to_owned(), writes);
+            }
+        }
+    }
+    for declaration in declarations {
+        let Value::List(items) = &mut declaration.value else { unreachable!() };
+        if matches!(items[0].atom()?, "fn" | "fragment" | "vertex") {
+            let mut body = items.split_off(4);
+            resolve(&mut body, items[2].list()?, &outputs)?;
+            items.append(&mut body);
+        }
+    }
+    Ok(())
+}
+
+/// Qualified parameters already have private mutable storage when the
+/// checker opens the helper. Ordinary Python parameter writes need a copy.
+#[cfg(feature = "extended-rendering")]
+fn writable(parameter: &Node<'_>) -> bool {
+    parameter
+        .list()
+        .ok()
+        .and_then(|p| p.get(2))
+        .and_then(|m| m.list().ok())
+        .is_some_and(|mode| mode.len() == 1 && matches!(mode[0].atom(), Ok("out" | "inout")))
+}
+
 /// Lower ordinary assignments to declarations or stores, then mark only written locals mutable.
-pub(super) fn resolve<'a>(body: &mut Vec<Node<'a>>, parameters: &[Node<'a>]) -> Result<(), Diagnostic> {
+pub(super) fn resolve<'a>(
+    body: &mut Vec<Node<'a>>,
+    parameters: &[Node<'a>],
+    #[cfg(feature = "extended-rendering")] outputs: &HashMap<String, u16>,
+) -> Result<(), Diagnostic> {
     let mut resolver = Resolver {
         scopes: vec![
             parameters
@@ -30,7 +78,11 @@ pub(super) fn resolve<'a>(body: &mut Vec<Node<'a>>, parameters: &[Node<'a>]) -> 
         ],
         written: Vec::new(),
     };
-    resolver.block(body)?;
+    resolver.block(
+        body,
+        #[cfg(feature = "extended-rendering")]
+        outputs,
+    )?;
     // Marking is a single read-only pass after resolution. Sort once to
     // retain logarithmic membership checks without a second name map.
     resolver.written.sort_unstable();
@@ -38,6 +90,10 @@ pub(super) fn resolve<'a>(body: &mut Vec<Node<'a>>, parameters: &[Node<'a>]) -> 
     mark(body, &resolver.written)?;
     let mut copies = Vec::new();
     for (index, parameter) in parameters.iter().enumerate() {
+        #[cfg(feature = "extended-rendering")]
+        if writable(parameter) {
+            continue;
+        }
         let name = &parameter.list()?[0];
         // Syntax limits precede signature validation. Each parameter with
         // the written name contributes a copy, including duplicate names
@@ -74,14 +130,59 @@ impl Resolver {
         self.scopes.last_mut().unwrap().insert(name_text.to_owned(), Binding::Local(offset));
         Ok(())
     }
+    /// Subscripts, eager operands and nested calls may all write through
+    /// arguments. Inspect only expressions owned by the current scope.
+    #[cfg(feature = "extended-rendering")]
+    fn calls(&mut self, nodes: &[Node<'_>], outputs: &HashMap<String, u16>) -> Result<(), Diagnostic> {
+        if nodes.first().and_then(|n| n.atom().ok()) == Some("$call")
+            && let Some(name) = nodes.get(1).and_then(|n| n.atom().ok())
+            && let Some(writes) = outputs.get(name)
+        {
+            for (i, arg) in nodes[2..].iter().take(16).enumerate() {
+                if writes & (1 << i) == 0 {
+                    continue;
+                }
+                // Check the source path before value simplifications (e.g. +x)
+                // can turn an expression back into a reference to a local.
+                if !super::writable_path(arg) {
+                    return Err(arg.error("out and inout require a writable argument"));
+                }
+                if let Some(name) = root(arg)
+                    && let Some(binding) = self.scopes.iter_mut().rev().find_map(|scope| scope.get_mut(name))
+                {
+                    match binding {
+                        Binding::Local(offset) => self.written.push(*offset),
+                        Binding::Parameter(written) => *written = true,
+                    }
+                }
+            }
+        }
+        for node in nodes {
+            if let Value::List(children) = &node.value {
+                self.calls(children, outputs)?;
+            }
+        }
+        Ok(())
+    }
     /// Every nested branch/loop owns a new scope, matching the existing typed IR contract.
-    fn block(&mut self, statements: &mut [Node<'_>]) -> Result<(), Diagnostic> {
+    fn block(&mut self, statements: &mut [Node<'_>], #[cfg(feature = "extended-rendering")] outputs: &HashMap<String, u16>) -> Result<(), Diagnostic> {
         self.scopes.push(HashMap::new());
         for statement in statements {
             let offset = statement.offset;
             let Value::List(values) = &mut statement.value else {
                 unreachable!("parser emits statement forms")
             };
+            #[cfg(feature = "extended-rendering")]
+            if !outputs.is_empty() {
+                // Only the condition is in this lexical scope. Resolve
+                // nested statements when their own block is entered.
+                let here = if matches!(values[0].atom()?, "if" | "while") {
+                    &values[..2]
+                } else {
+                    values.as_slice()
+                };
+                self.calls(here, outputs)?;
+            }
             match values[0].atom()? {
                 "$assign" => {
                     let plain = values[1].atom().is_ok();
@@ -110,10 +211,18 @@ impl Resolver {
                 "if" => {
                     for branch in &mut values[2..] {
                         let Value::List(block) = &mut branch.value else { unreachable!() };
-                        self.block(&mut block[1..])?;
+                        self.block(
+                            &mut block[1..],
+                            #[cfg(feature = "extended-rendering")]
+                            outputs,
+                        )?;
                     }
                 }
-                "while" => self.block(&mut values[2..])?,
+                "while" => self.block(
+                    &mut values[2..],
+                    #[cfg(feature = "extended-rendering")]
+                    outputs,
+                )?,
                 _ => {}
             }
         }
@@ -148,7 +257,13 @@ fn mark(statements: &mut [Node<'_>], written: &[usize]) -> Result<(), Diagnostic
 fn generated_copies_count_before_duplicate_parameter_diagnostics() {
     let parameter = Node::form(0, vec![Node::word(0, "x"), Node::word(2, "f32")]).unwrap();
     let mut body = vec![form(8, "$assign", vec![Node::word(8, "x"), Node::word(12, "1.0")]).unwrap()];
-    resolve(&mut body, &[parameter.clone(), parameter]).unwrap();
+    resolve(
+        &mut body,
+        &[parameter.clone(), parameter],
+        #[cfg(feature = "extended-rendering")]
+        &HashMap::new(),
+    )
+    .unwrap();
     assert_eq!(body.len(), 3);
     for (i, copy) in body[..2].iter().enumerate() {
         let nodes = copy.list().unwrap();

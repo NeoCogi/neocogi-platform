@@ -209,6 +209,16 @@ impl<'a> Parser<'a> {
     /// builtin[T, NAME] and location[T, N, MODE?, SAMPLING?] are Python-style annotations.
     fn annotation(&mut self) -> Result<Vec<Node<'a>>, Diagnostic> {
         let token = self.token();
+        #[cfg(feature = "extended-rendering")]
+        if let Kind::Word(mode @ ("out" | "inout")) = token.kind
+            && self.tokens.get(self.cursor + 1).is_some_and(|t| t.kind == Kind::Symbol("["))
+        {
+            self.next();
+            self.next();
+            let ty = self.ty()?;
+            self.expect(Kind::Symbol("]"), "expected ']' after output parameter type")?;
+            return Ok(vec![ty, form(token.offset, mode, Vec::new())?]);
+        }
         let wrapper = match token.kind {
             Kind::Word("builtin") => Some("builtin"),
             Kind::Word("location") => Some("location"),
@@ -264,6 +274,8 @@ impl<'a> Parser<'a> {
             declarations.push(declaration);
             self.lines();
         }
+        #[cfg(feature = "extended-rendering")]
+        locals::module(&mut declarations[1..])?;
         Node::form(0, declarations)
     }
     /// Suites require a physical newline and consistent space indentation, without single-line bodies.
@@ -346,8 +358,13 @@ impl<'a> Parser<'a> {
         } else {
             vec![Node::word(offset, "void")]
         };
-        let mut body = self.suite()?;
-        locals::resolve(&mut body, &parameters)?;
+        let body = self.suite()?;
+        #[cfg(not(feature = "extended-rendering"))]
+        let body = {
+            let mut body = body;
+            locals::resolve(&mut body, &parameters)?;
+            body
+        };
         let mut values = vec![name, Node::form(offset, parameters)?, form(offset, "returns", result)?];
         values.extend(body);
         form(offset, stage, values)

@@ -379,3 +379,127 @@ fn discard_propagates_from_a_statement_helper() {
         }
     }
 }
+
+/// A call to a later helper is enough to make an otherwise immutable
+/// local writable. Both source forms must deliver identical V2 artifacts.
+#[test]
+fn writable_parameter_annotations_resolve_forward_and_nested_calls() {
+    let source = r#"
+@fragment
+def fs(p: location[f32, 0]) -> location[vec4, 0]:
+    v = vec2(p, 1.0)
+    x: f32
+    if p > 0.0:
+        fill(x, v.y)
+    r = swap(v.yx, v.xy)
+    return vec4(v, x, r)
+
+def fill(y: out[f32], z: inout[f32]):
+    y = z
+    z = z + 1.0
+
+def swap(a: out[vec2], b: inout[vec2]) -> f32:
+    a = b.yx
+    b = vec2(0.5)
+    return 1.0
+"#;
+    let sexp = "(module
+        (fragment fs ((p f32 (location 0))) (returns vec4 (location 0))
+            (var v (vec2 p 1.0)) (var x f32)
+            (if (> p 0.0) (then (call fill x (. v y))))
+            (let r (swap (. v yx) (. v xy))) (return (vec4 v x r)))
+        (fn fill ((y f32 (out)) (z f32 (inout))) (returns void)
+            (set y z) (set z (+ z 1.0)))
+        (fn swap ((a vec2 (out)) (b vec2 (inout))) (returns f32)
+            (set a (. b yx)) (set b (vec2 0.5)) (return 1.0)))";
+    let stage = GpuShaderStage::Fragment;
+    for target in targets() {
+        let compiler = Compiler::new(target).unwrap();
+        let reject = |s: &str| assert!(compiler.compile(stage, s, "fs", MAX_SHADER_ARTIFACT_BYTES).is_err(), "{s}");
+        if !cfg!(feature = "extended-rendering") {
+            reject(source);
+            continue;
+        }
+        let shader = compile(target, stage, source, "fs");
+        validate(&shader);
+        assert_eq!(shader.code, compile(target, stage, sexp, "fs").code);
+        for invalid in [
+            source.replace("a = b.yx", "a = a.yx"),
+            source.replace("fill(x, v.y)", "fill(0.5, v.y)"),
+            source.replace("v.yx", "v.xx"),
+            source.replace("location[f32, 0]", "out[f32]"),
+            source.replace("out[f32]", "out[texture]"),
+        ] {
+            reject(&invalid);
+        }
+        validate(&compile(target, stage, &source.replace("fill(x, v.y)", "fill(x, p)"), "fs"));
+    }
+}
+
+/// A forwarded output is initialized by the inner helper. A typed shadow
+/// uses a separate lexical binding and cannot initialize its parent.
+#[cfg(feature = "extended-rendering")]
+#[test]
+fn writable_arguments_follow_scope_and_expression_order() {
+    let source = r#"
+@fragment
+def fs(p: location[f32, 0]) -> location[vec4, 0]:
+    a = [p, p]
+    i = 0
+    if bump(i) > 0:
+        fill(a[i])
+    return vec4(a[i])
+
+def fill(result: out[f32]):
+    write(result)
+
+def write(value: out[f32]):
+    value = 1.0
+
+def bump(n: inout[i32]) -> i32:
+    n += 1
+    return n
+"#;
+    let stage = GpuShaderStage::Fragment;
+    for target in targets() {
+        validate(&compile(target, stage, source, "fs"));
+        let shadow = source.replace("    write(result)", "    if True:\n        result: f32 = 0.0\n        write(result)");
+        let error = Compiler::new(target)
+            .unwrap()
+            .compile(stage, &shadow, "fs", MAX_SHADER_ARTIFACT_BYTES)
+            .unwrap_err();
+        assert!(error.to_string().contains("out parameter"), "{error}");
+    }
+}
+
+/// Unary plus returns a value even when the operand has writable storage.
+/// Neither direct nor projected uses may gain an implicit copy-out.
+#[cfg(feature = "extended-rendering")]
+#[test]
+fn writable_arguments_require_a_path_before_simplification() {
+    let stage = GpuShaderStage::Fragment;
+    for target in targets() {
+        let compiler = Compiler::new(target).unwrap();
+        for mode in ["out", "inout"] {
+            for (ret, body, prefix) in [("", "", ""), (" -> f32", "    return y\n", "r = ")] {
+                for (path, invalid) in [("x", "+x"), ("v.x", "(+v).x")] {
+                    let source = format!(
+                        "def fill(y: {mode}[f32]){ret}:
+    y = 1.0
+{body}@fragment
+def fs() -> location[vec4, 0]:
+    x: f32
+    v: vec2
+    {prefix}fill({path})
+    return vec4(x, v, 1.0)
+"
+                    );
+                    validate(&compile(target, stage, &source, "fs"));
+                    let bad = source.replace(&format!("fill({path})"), &format!("fill({invalid})"));
+                    let err = compiler.compile(stage, &bad, "fs", MAX_SHADER_ARTIFACT_BYTES).unwrap_err();
+                    assert!(err.to_string().contains("writable argument"), "{bad}\n{err}");
+                }
+            }
+        }
+    }
+}
