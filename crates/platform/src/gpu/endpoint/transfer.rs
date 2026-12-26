@@ -1,8 +1,9 @@
-//! Ordered, byte-exact linear transfers. All current writers can construct
+//! Ordered, byte-exact buffer and image transfers. All current writers can construct
 //! the complete destination before issue. Keep that immutable staging image
 //! for unaligned copies, GL padding and readback. The native upload and
 //! queue fence must both succeed before changing the logical destination.
 use super::*;
+mod layout;
 use crate::gpu::{
     budget::{ByteCharge, TransferCharge},
     native::Fence,
@@ -44,14 +45,14 @@ enum Inputs<B: NativeResources> {
     /// The readback result retains its own storage and transfer charge.
     Read {
         /// Exact submitted revision.
-        _source: Rc<BufferVersion<B>>,
+        _source: Capture<B>,
     },
     /// The previous destination supplies all bytes outside the edited interval.
     Copy {
         /// May be the previous destination for a self-copy.
-        _source: Rc<BufferVersion<B>>,
+        _source: Capture<B>,
         /// Prior destination, retained independently of public handle expiry.
-        _previous: Rc<BufferVersion<B>>,
+        _previous: Capture<B>,
         /// Charged until retirement, including early receipt release.
         _transfer: TransferCharge,
     },
@@ -81,41 +82,168 @@ fn interval(offset: u64, len: u64, capacity: u64) -> Result<Range<usize>, NcStat
     Ok(usize::try_from(offset).map_err(|_| NC_E_OUT_OF_RANGE)?..usize::try_from(end).map_err(|_| NC_E_OUT_OF_RANGE)?)
 }
 
-/// The destination is an exclusive public root. A self-copy passes that
-/// root exactly once. Neither form stores caller pointers after dispatch.
+/// A destination has a single exclusive public root. A self-copy
+/// supplies it once and reads the immutable previous revision.
 enum Operation<'a> {
-    /// No destination buffer, only a private retained result.
+    /// Stage one contiguous buffer interval.
     Read(ComRef<'a, IGpuBufferAbi>, u64, u64),
-    /// A distinct source or the destination's own previous revision.
+    /// A distinct buffer or the same destination's old contents.
     Copy(Option<ComRef<'a, IGpuBufferAbi>>, ComMut<'a, IGpuBufferAbi>, GpuBufferCopy),
+    /// A canonical region with explicit output pitches.
+    ReadTexture(ComRef<'a, IGpuTextureAbi>, GpuTextureRegion, GpuImageLayout),
+    /// Equal boxes in the same format, with independent origins and mips.
+    Texture(Option<ComRef<'a, IGpuTextureAbi>>, ComMut<'a, IGpuTextureAbi>, GpuTextureCopy),
+    /// Write only active block rows of a destination buffer.
+    Pack(ComRef<'a, IGpuTextureAbi>, GpuTextureRegion, ComMut<'a, IGpuBufferAbi>, GpuImageLayout),
+    /// Consume only active bytes in a source buffer.
+    Unpack(ComRef<'a, IGpuBufferAbi>, GpuImageLayout, ComMut<'a, IGpuTextureAbi>, GpuTextureRegion),
+    /// Read the base mip internally without authorizing export.
+    Generate(ComMut<'a, IGpuTextureAbi>, u32, u32),
+}
+
+/// An authenticated registration can be looked up again after driver
+/// callbacks without holding a reference into the device tables.
+#[derive(Clone, Copy)]
+enum Handle<'a> {
+    /// Direct buffer access also rejects mapped vertex streams.
+    Buffer(ComRef<'a, IGpuBufferAbi>),
+    /// A texture registration, never a public image handle.
+    Texture(ComRef<'a, IGpuTextureAbi>),
+}
+
+/// Pin exactly the submitted version until the queue proof retires.
+enum Capture<B: NativeResources> {
+    /// Linear bytes in the submitted allocation.
+    Buffer(Rc<BufferVersion<B>>),
+    /// All levels of one image version.
+    Texture(Rc<TextureVersion<B>>),
+}
+impl<B: NativeResources> Capture<B> {
+    /// Native-only imports have no canonical byte source.
+    fn bytes(&self) -> Result<&[u8], NcStatus> {
+        match self {
+            Self::Buffer(b) => Ok(b.bytes.as_slice()),
+            Self::Texture(t) => t.pixels().ok_or(RENDER_E_UNSUPPORTED),
+        }
+    }
+    /// Image operations need the admitted shape and format.
+    fn desc(&self) -> Result<GpuTextureDesc, NcStatus> {
+        match self {
+            Self::Texture(t) => Ok(t.desc),
+            Self::Buffer(_) => Err(NC_E_INVALID_ARG),
+        }
+    }
+}
+
+impl Operation<'_> {
+    /// Read and write roots for authorization and late capture.
+    fn endpoints(&self) -> (Handle<'_>, Option<Handle<'_>>) {
+        use Handle::{Buffer, Texture};
+        match self {
+            Self::Read(b, ..) => (Buffer(*b), None),
+            Self::ReadTexture(t, ..) => (Texture(*t), None),
+            Self::Copy(source, dst, _) => {
+                let to = dst.as_com_ref();
+                (Buffer(source.unwrap_or(to)), Some(Buffer(to)))
+            }
+            Self::Texture(source, dst, _) => {
+                let to = dst.as_com_ref();
+                (Texture(source.unwrap_or(to)), Some(Texture(to)))
+            }
+            Self::Pack(t, _, b, _) => (Texture(*t), Some(Buffer(b.as_com_ref()))),
+            Self::Unpack(b, _, t, _) => (Buffer(*b), Some(Texture(t.as_com_ref()))),
+            Self::Generate(t, ..) => (Texture(t.as_com_ref()), Some(Texture(t.as_com_ref()))),
+        }
+    }
+    /// Distinct-root entry points must never stand in for self-copy.
+    fn aliases(&self) -> bool {
+        match self {
+            Self::Copy(Some(src), dst, _) => src.as_raw().object == dst.as_com_ref().as_raw().object,
+            Self::Texture(Some(src), dst, _) => src.as_raw().object == dst.as_com_ref().as_raw().object,
+            _ => false,
+        }
+    }
+}
+
+/// Source reads need explicit export rights. A mip reduction has
+/// internal read access only. A destination must match the source group.
+enum Access<'a, B: NativeResources> {
+    /// Export a version to another resource or to the host.
+    Read,
+    /// Filter one sampled texture without exposing its contents.
+    Generate,
+    /// Preserve owner validation even if the other group denies writes.
+    Write(&'a Rc<ResourceGroup<B>>),
+}
+
+impl Handle<'_> {
+    /// Check the usage against this exact registration. Mip generation
+    /// reads a sampled level internally and cannot export bytes.
+    fn domain<B: NativeResources>(self, resources: &ResourceManager<B>, access: Access<'_, B>) -> Result<Rc<ResourceGroup<B>>, NcStatus> {
+        let write = matches!(access, Access::Write(_));
+        let (domain, allowed) = match self {
+            Self::Buffer(handle) => {
+                let buffer = resources.buffer(handle)?;
+                let desc = buffer.info();
+                (
+                    &buffer.domain,
+                    if write {
+                        desc.update == GpuBufferUpdate::Device && desc.usage.contains(GpuBufferUsage::COPY_DST)
+                    } else {
+                        desc.usage.contains(GpuBufferUsage::COPY_SRC)
+                    },
+                )
+            }
+            Self::Texture(handle) => {
+                let texture = resources.gpu_textures.get(handle)?;
+                let desc = texture.texture()?.desc;
+                (
+                    &texture.domain,
+                    if write {
+                        desc.update == GpuBufferUpdate::Device && desc.usage.contains(GpuTextureUsage::COPY_DST)
+                    } else if matches!(access, Access::Generate) {
+                        desc.usage.contains(GpuTextureUsage::SAMPLED)
+                    } else {
+                        desc.usage.contains(GpuTextureUsage::COPY_SRC)
+                    },
+                )
+            }
+        };
+        if let Access::Write(owner) = access {
+            same_domain(owner, domain)?;
+        }
+        if !allowed || !domain.permissions.allow_transfers || (write && !domain.permissions.write_resources) {
+            return Err(RENDER_E_PERMISSION);
+        }
+        Ok(domain.clone())
+    }
+    /// Lookup occurs after storage selection and retirement callbacks.
+    fn capture<B: NativeResources>(self, resources: &ResourceManager<B>) -> Result<Capture<B>, NcStatus> {
+        Ok(match self {
+            Self::Buffer(b) => Capture::Buffer(resources.buffer(b)?.linear()?.clone()),
+            Self::Texture(t) => Capture::Texture(resources.gpu_textures.get(t)?.texture()?.clone()),
+        })
+    }
 }
 
 impl<B: NativeResources, D: Driver<B>> Device<B, D> {
-    /// Prepare through the same exclusive device as frame execution. The
-    /// group may close or release another resource during storage selection.
+    /// A copy is installed only after the native upload and queue fence
+    /// both succeed and the resource group is still open. During either
+    /// native call an external provider can revoke the group.
     fn transfer(&mut self, op: Operation<'_>) -> ComResult<ComBox<IGpuSubmissionAbi>, NcStatus> {
+        let (from, to) = op.endpoints();
         let authorization = (|| -> Result<_, RenderError> {
             self.render.require_idle()?;
-            let src = match &op {
-                Operation::Read(src, ..) | Operation::Copy(Some(src), ..) => *src,
-                Operation::Copy(None, dst, _) => dst.as_com_ref(),
+            let access = if matches!(op, Operation::Generate(..)) {
+                Access::Generate
+            } else {
+                Access::Read
             };
-            let source = self.resources.buffer(src)?;
-            let domain = source.domain.clone();
-            if !domain.permissions.allow_transfers || !source.info().usage.contains(GpuBufferUsage::COPY_SRC) {
-                return Err(RENDER_E_PERMISSION.into());
-            }
-            if let Operation::Copy(distinct, dst, _) = &op {
-                let destination = self.resources.buffer(dst.as_com_ref())?;
-                same_domain(&domain, &destination.domain)?;
-                if distinct.is_some() && src.as_raw().object == dst.as_com_ref().as_raw().object {
+            let domain = from.domain(&self.resources, access)?;
+            if let Some(dest) = to {
+                dest.domain(&self.resources, Access::Write(&domain))?;
+                if op.aliases() {
                     return Err(NC_E_INVALID_ARG.into());
-                }
-                if !domain.permissions.write_resources
-                    || !destination.info().usage.contains(GpuBufferUsage::COPY_DST)
-                    || destination.info().update != GpuBufferUpdate::Device
-                {
-                    return Err(RENDER_E_PERMISSION.into());
                 }
             }
             self.select_resource_storage(&domain)?;
@@ -126,79 +254,115 @@ impl<B: NativeResources, D: Driver<B>> Device<B, D> {
             .issue_result(&self.success, || {
                 let domain = authorization?;
                 domain.ensure_open()?;
-                // Polling an older fence may release the last reference to an
-                // allocation. First collect expired public owners, then drain
-                // native retirement. Context selection during draining can
-                // itself close the group or release further public owners.
+                // An older proof may have released the last pinned version.
+                // Drain native retirement before reserving a new allocation.
                 self.resources.remove_dropped_handles();
                 self.driver.retire().map_err(failure)?;
                 self.resources.remove_dropped_handles();
                 domain.ensure_open()?;
-                let (src, start, len) = match &op {
-                    Operation::Read(src, offset, len) => (*src, *offset, *len),
-                    Operation::Copy(source, dst, region) => (source.unwrap_or_else(|| dst.as_com_ref()), region.src_offset, region.byte_len),
+                let source = from.capture(&self.resources)?;
+                let previous = to.map(|target| target.capture(&self.resources)).transpose()?;
+                let edit = op.edit(&source, previous.as_ref())?;
+                let bytes = source.bytes()?;
+                let count = edit.count(to.is_none());
+                let transfer = domain.account.transfer(count)?;
+                let write = |target: &mut [u8]| edit.apply(bytes, target);
+                let fence = |driver: &mut D| -> Result<D::Fence, RenderError> {
+                    domain.ensure_open()?;
+                    let fence = driver.fence().map_err(failure)?;
+                    domain.ensure_open()?;
+                    Ok(fence)
                 };
-                let source = self.resources.buffer(src)?.linear()?.clone();
-                let range = interval(start, len, source.bytes.len() as u64)?;
-                match op {
-                    Operation::Read(..) => {
-                        let transfer = domain.account.transfer(range.len())?;
-                        let storage = domain.account.bytes(range.len())?;
-                        let mut bytes = zeroed(range.len())?;
-                        bytes.copy_from_slice(&source.bytes.as_slice()[range]);
+                let accepted = match (to, &previous) {
+                    (None, None) => {
+                        let storage = domain.account.bytes(count)?;
+                        let mut bytes = zeroed(count)?;
+                        write(&mut bytes)?;
                         let result = Readback {
                             bytes,
                             _transfer: transfer,
                             _storage: storage,
                         };
-                        let fence = self.driver.fence().map_err(failure)?;
-                        // Fence insertion can select an external context. A provider
-                        // can revoke the group during this last native call.
-                        domain.ensure_open()?;
-                        Ok((
+                        let fence = fence(&mut self.driver)?;
+                        return Ok((
                             SubmissionFence {
                                 fence,
                                 _inputs: Inputs::Read { _source: source },
                             },
                             Some(result),
-                        ))
+                        ));
                     }
-                    Operation::Copy(distinct, dst, region) => {
-                        let target = self.resources.buffer_mut(dst.as_com_ref())?;
-                        let to = interval(region.dst_offset, len, target.info().byte_len)?;
-                        if distinct.is_none() && range.start < to.end && to.start < range.end {
-                            return Err(NC_E_INVALID_ARG.into());
-                        }
-                        let transfer = domain.account.transfer(range.len())?;
-                        let previous = target.linear()?.clone();
-                        let (slot, candidate) = target.copy_candidate(to.start, &source.bytes.as_slice()[range])?;
+                    (Some(Handle::Buffer(handle)), Some(Capture::Buffer(old))) => {
+                        let target = self.resources.buffer_mut(handle)?;
+                        let (slot, candidate) = target.copy_candidate(count, write)?;
                         self.driver.prepare_buffer(&candidate).map_err(failure)?;
-                        domain.ensure_open()?;
-                        let fence = self.driver.fence().map_err(failure)?;
-                        // Fence insertion can select an external context. A provider
-                        // can revoke the group during this last native call.
-                        domain.ensure_open()?;
-                        target.install_copy(slot, &previous, candidate);
-                        self.resources.invalidate_vertices(previous.key);
-                        Ok((
-                            SubmissionFence {
-                                fence,
-                                _inputs: Inputs::Copy {
-                                    _source: source,
-                                    _previous: previous,
-                                    _transfer: transfer,
-                                },
-                            },
-                            None,
-                        ))
+                        let proof = fence(&mut self.driver)?;
+                        target.install_copy(slot, old, candidate);
+                        self.resources.invalidate_vertices(old.key);
+                        proof
                     }
-                }
+                    (Some(Handle::Texture(handle)), Some(Capture::Texture(old))) => {
+                        let target = self.resources.gpu_textures.get_mut(handle)?;
+                        let (slot, candidate) = target.copy_candidate(write)?;
+                        self.driver.prepare_image(candidate.clone()).map_err(failure)?;
+                        let proof = fence(&mut self.driver)?;
+                        target.install_copy(slot, old, candidate);
+                        proof
+                    }
+                    _ => unreachable!("capture uses the exact destination handle"),
+                };
+                let inputs = Inputs::Copy {
+                    _source: source,
+                    _previous: previous.expect("accepted copy has a destination"),
+                    _transfer: transfer,
+                };
+                Ok((SubmissionFence { fence: accepted, _inputs: inputs }, None))
             })
             .into()
     }
 }
 
 impl<B: NativeResources, D: Driver<B>> IRenderTransfer for Device<B, D> {
+    fn copy_texture_result(
+        &mut self,
+        src: ComRef<'_, IGpuTextureAbi>,
+        dst: ComMut<'_, IGpuTextureAbi>,
+        region: GpuTextureCopy,
+    ) -> ComResult<ComBox<IGpuSubmissionAbi>, NcStatus> {
+        self.transfer(Operation::Texture(Some(src), dst, region))
+    }
+    fn copy_within_texture_result(&mut self, texture: ComMut<'_, IGpuTextureAbi>, region: GpuTextureCopy) -> ComResult<ComBox<IGpuSubmissionAbi>, NcStatus> {
+        self.transfer(Operation::Texture(None, texture, region))
+    }
+    fn copy_texture_to_buffer_result(
+        &mut self,
+        src: ComRef<'_, IGpuTextureAbi>,
+        region: GpuTextureRegion,
+        dst: ComMut<'_, IGpuBufferAbi>,
+        layout: GpuImageLayout,
+    ) -> ComResult<ComBox<IGpuSubmissionAbi>, NcStatus> {
+        self.transfer(Operation::Pack(src, region, dst, layout))
+    }
+    fn copy_buffer_to_texture_result(
+        &mut self,
+        src: ComRef<'_, IGpuBufferAbi>,
+        layout: GpuImageLayout,
+        dst: ComMut<'_, IGpuTextureAbi>,
+        region: GpuTextureRegion,
+    ) -> ComResult<ComBox<IGpuSubmissionAbi>, NcStatus> {
+        self.transfer(Operation::Unpack(src, layout, dst, region))
+    }
+    fn read_texture_result(
+        &mut self,
+        src: ComRef<'_, IGpuTextureAbi>,
+        region: GpuTextureRegion,
+        layout: GpuImageLayout,
+    ) -> ComResult<ComBox<IGpuSubmissionAbi>, NcStatus> {
+        self.transfer(Operation::ReadTexture(src, region, layout))
+    }
+    fn generate_mipmaps_result(&mut self, texture: ComMut<'_, IGpuTextureAbi>, base_mip: u32, last_mip: u32) -> ComResult<ComBox<IGpuSubmissionAbi>, NcStatus> {
+        self.transfer(Operation::Generate(texture, base_mip, last_mip))
+    }
     fn copy_buffer_result(
         &mut self,
         src: ComRef<'_, IGpuBufferAbi>,

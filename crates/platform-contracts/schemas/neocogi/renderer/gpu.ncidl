@@ -1016,6 +1016,14 @@ struct GpuBufferCopy {
     byte_len: u64,
 }
 
+/// Two equally sized boxes in canonical texture storage.
+struct GpuTextureCopy {
+    /// Read the submitted revision of this region.
+    src: GpuTextureRegion,
+    /// Replace exactly this region, preserving all other texels.
+    dst: GpuTextureRegion,
+}
+
 /// Host-only transfers on the same exclusive device as recording and completion.
 /// Observe accepted work through IRenderCompletion on the issuing device.
 interface IRenderTransfer: IRenderDriverBound {
@@ -1023,6 +1031,18 @@ interface IRenderTransfer: IRenderDriverBound {
     fn copy_buffer_result(&mut self, src: &IGpuBuffer, dst: &mut IGpuBuffer, region: GpuBufferCopy) -> ComResult<ComBox<IGpuSubmission>, Status>;
     /// Copy disjoint ranges of one buffer using the revision visible on entry.
     fn copy_within_buffer_result(&mut self, buffer: &mut IGpuBuffer, region: GpuBufferCopy) -> ComResult<ComBox<IGpuSubmission>, Status>;
+    /// Copy equally sized regions with the same format between distinct textures.
+    fn copy_texture_result(&mut self, src: &IGpuTexture, dst: &mut IGpuTexture, region: GpuTextureCopy) -> ComResult<ComBox<IGpuSubmission>, Status>;
+    /// Copy between disjoint boxes or different mips of one texture.
+    fn copy_within_texture_result(&mut self, texture: &mut IGpuTexture, region: GpuTextureCopy) -> ComResult<ComBox<IGpuSubmission>, Status>;
+    /// Pack raw texels or blocks into a buffer while preserving its other bytes.
+    fn copy_texture_to_buffer_result(&mut self, src: &IGpuTexture, region: GpuTextureRegion, dst: &mut IGpuBuffer, layout: GpuImageLayout) -> ComResult<ComBox<IGpuSubmission>, Status>;
+    /// Unpack active rows from a linear buffer into one mip of a texture.
+    fn copy_buffer_to_texture_result(&mut self, src: &IGpuBuffer, layout: GpuImageLayout, dst: &mut IGpuTexture, region: GpuTextureRegion) -> ComResult<ComBox<IGpuSubmission>, Status>;
+    /// Stage a texture region with zero prefix and padding through the last active byte.
+    fn read_texture_result(&mut self, src: &IGpuTexture, region: GpuTextureRegion, layout: GpuImageLayout) -> ComResult<ComBox<IGpuSubmission>, Status>;
+    /// Generate the levels after base_mip through last_mip inclusive in one replacement.
+    fn generate_mipmaps_result(&mut self, texture: &mut IGpuTexture, base_mip: u32, last_mip: u32) -> ComResult<ComBox<IGpuSubmission>, Status>;
     /// Retain the exact submitted interval for later reads through the completion interface.
     fn read_buffer_result(&mut self, src: &IGpuBuffer, offset: u64, byte_len: u64) -> ComResult<ComBox<IGpuSubmission>, Status>;
 }

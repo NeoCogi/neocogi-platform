@@ -1562,7 +1562,9 @@ impl Executor {
                 native,
                 size,
                 _charge: charge,
-                upload: (desc.update != GpuBufferUpdate::Static).then_some(staging),
+                // The pending upload owns staging until the fence. Only
+                // CPU-patched slots reuse it after the initial transfer.
+                upload: matches!(desc.update, GpuBufferUpdate::Dynamic | GpuBufferUpdate::Streamed).then_some(staging),
             }),
             retired: self.retired_tx.clone(),
         }))

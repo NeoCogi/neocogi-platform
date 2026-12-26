@@ -147,6 +147,82 @@ impl IInputSink for Sink {
     }
 }
 
+/// Exercise ordered image work on a real driver. No public registration
+/// survives until the host observes the submitted texture and buffer.
+#[cfg(feature = "extended-rendering")]
+fn texture_transfers(device: &mut ComBox<IRenderDeviceAbi>, resources: &ComArc<crate::render::abi::IRenderResourcesAbi>) {
+    use crate::render::abi::*;
+    use neocogi_com_sdk::{ComOption, NcOutputBuffer};
+    let desc = GpuTextureDesc {
+        usage: GpuTextureUsage::COPY_SRC,
+        ..GpuTextureDesc::sampled_2d(Size { width: 2, height: 1 }, GpuTextureFormat::Rgba8Srgb, GpuBufferUpdate::Static)
+    };
+    let data = crate::render::source::Bytes::source(vec![0, 0, 0, 0, 255, 255, 255, 255]);
+    let source = device
+        .create_texture(resources.as_com_ref(), desc, Some(data.as_com_ref()).into())
+        .into_result()
+        .unwrap();
+    let mut texture = device
+        .create_texture(
+            resources.as_com_ref(),
+            GpuTextureDesc {
+                update: GpuBufferUpdate::Device,
+                usage: GpuTextureUsage::SAMPLED | GpuTextureUsage::COPY_SRC | GpuTextureUsage::COPY_DST,
+                mip_count: 2,
+                ..desc
+            },
+            ComOption::None,
+        )
+        .into_result()
+        .unwrap();
+    let mut packed = device
+        .create_buffer(
+            resources.as_com_ref(),
+            GpuBufferDesc {
+                usage: GpuBufferUsage::COPY_SRC | GpuBufferUsage::COPY_DST,
+                byte_len: 7,
+                update: GpuBufferUpdate::Device,
+            },
+            ComOption::None,
+        )
+        .into_result()
+        .unwrap();
+    let mut queue = device.query_mut::<IRenderTransferAbi>().unwrap();
+    let base = GpuTextureRegion {
+        mip: 0,
+        x: 0,
+        y: 0,
+        z: 0,
+        width: 2,
+        height: 1,
+        depth: 1,
+    };
+    let last = GpuTextureRegion { mip: 1, width: 1, ..base };
+    let layout = GpuImageLayout { offset: 1, row_bytes: 4, slice_bytes: 4 };
+    let copy = queue
+        .copy_texture_result(source.as_com_ref(), texture.as_com_mut(), GpuTextureCopy { src: base, dst: base })
+        .into_result()
+        .unwrap();
+    let mips = queue.generate_mipmaps_result(texture.as_com_mut(), 0, 1).into_result().unwrap();
+    let pack = queue
+        .copy_texture_to_buffer_result(texture.as_com_ref(), last, packed.as_com_mut(), layout)
+        .into_result()
+        .unwrap();
+    let pixels = queue.read_texture_result(texture.as_com_ref(), last, layout).into_result().unwrap();
+    let buffer = queue.read_buffer_result(packed.as_com_ref(), 0, 7).into_result().unwrap();
+    drop((source, texture, packed));
+    let mut completion = device.query_mut::<IRenderCompletionAbi>().unwrap();
+    for work in [&copy, &mips, &pack, &pixels, &buffer] {
+        check_outcome(work, "texture transfer").unwrap();
+        assert_eq!(completion.wait(work.as_com_ref(), 5_000_000_000).into_result(), Ok(GpuCompletion::Complete));
+    }
+    for (read, count) in [(&pixels, 5), (&buffer, 7)] {
+        let mut bytes = NcOutputBuffer::new();
+        completion.readback(read.as_com_ref(), bytes.output(0, count)).into_result().unwrap();
+        assert_eq!(bytes.as_slice(), &[0, 188, 188, 188, 128, 0, 0][..count]);
+    }
+}
+
 /// A successful or abandoned report owns exactly one route. The retained
 /// host can issue a new generation only after the last renderer drops.
 #[test]
@@ -216,6 +292,7 @@ fn linked_window_and_graphics_share_reservation_but_not_input() {
     assert!(extent.query::<IRenderEncoderAbi>().is_err());
     assert!(extent.query::<IRenderTransferAbi>().is_err());
     assert_eq!(report.feature(GpuFeature::BufferCopy).into_result().unwrap(), support);
+    assert_eq!(report.feature(GpuFeature::TextureCopy).into_result().unwrap(), support);
     drop(extent);
     if cfg!(feature = "extended-rendering") {
         assert_eq!(support, GpuSupport::Emulated);
@@ -271,6 +348,8 @@ fn linked_window_and_graphics_share_reservation_but_not_input() {
             encoder.read_buffer(buffer.as_com_ref(), bytes.output(5, 5)).into_result().unwrap();
             assert_eq!(bytes.as_slice(), &[0, value, value, value, 0]);
         }
+        #[cfg(feature = "extended-rendering")]
+        texture_transfers(&mut retained, &resources);
         // Submit an unaligned copy and a disjoint self-copy through the
         // selected physical device. Retiring the input cannot affect the read.
         use crate::render::abi::{GpuBufferCopy, GpuCompletion};

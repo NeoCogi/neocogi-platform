@@ -1,0 +1,205 @@
+//! Convert typed source and destination selections into one bounded
+//! copy of active rows or a validated mip chain. Handles and callbacks
+//! do not enter the inner copy loops.
+use super::*;
+use crate::gpu::resource::{depth, mip};
+
+/// The active region of either a complete image or a linear allocation.
+#[derive(Clone, Copy)]
+struct Address {
+    /// Byte index of the first active block.
+    first: usize,
+    /// Stride to the next row of blocks.
+    pitch: usize,
+    /// Stride to the next slice or layer.
+    slice: usize,
+}
+
+impl Address {
+    /// The exclusive end was checked in u64. A pitch wider than usize
+    /// cannot be used with a nonzero multiplier in a valid transfer.
+    fn row(self, z: usize, y: usize, width: usize) -> Range<usize> {
+        let first = self.first + z * self.slice + y * self.pitch;
+        first..first + width
+    }
+    /// A contiguous buffer span needs no pitch.
+    fn at(first: usize) -> Self {
+        Self { first, pitch: 0, slice: 0 }
+    }
+    /// A region in a stored image uses the actual mip's row and slice strides.
+    fn image(foot: GpuTextureFootprint) -> Self {
+        Self {
+            first: foot.texture_offset as usize,
+            pitch: foot.texture_row_bytes as usize,
+            slice: foot.texture_slice_bytes as usize,
+        }
+    }
+    /// Validate the final active byte, including prefix and intermediate padding.
+    fn buffer(layout: GpuImageLayout, foot: GpuTextureFootprint, capacity: usize) -> Result<Self, NcStatus> {
+        if foot.image_end > capacity as u64 {
+            return Err(NC_E_OUT_OF_RANGE);
+        }
+        Ok(Self {
+            first: layout.offset as usize,
+            pitch: layout.row_bytes as usize,
+            slice: layout.slice_bytes as usize,
+        })
+    }
+}
+
+/// Bounded source and destination with identical active row counts and widths.
+pub(super) struct Rows {
+    /// Read one immutable snapshot.
+    src: Address,
+    /// A readback or private replacement with independent pitches.
+    dst: Address,
+    /// Active bytes per row.
+    width: usize,
+    /// Number of block rows, independent of pixel height.
+    height: usize,
+    /// Consecutive layers, faces or Z slices.
+    depth: usize,
+    /// Only untyped buffer bytes can introduce invalid depth encodings.
+    validate: Option<GpuTextureFormat>,
+}
+impl Rows {
+    /// Both addresses were validated against this same extent.
+    fn region(src: Address, dst: Address, foot: GpuTextureFootprint, region: GpuTextureRegion) -> Self {
+        Self {
+            src,
+            dst,
+            width: foot.row_data as usize,
+            height: foot.rows as usize,
+            depth: region.depth as usize,
+            validate: None,
+        }
+    }
+    /// The readback includes the final active byte and no tail padding.
+    fn end(&self) -> usize {
+        self.dst.row(self.depth - 1, self.height - 1, self.width).end
+    }
+}
+
+/// The only writes possible after region validation.
+pub(super) enum Edit {
+    /// Buffer and texture copies, packs, unpacks and readbacks.
+    Copy(Rows),
+    /// Replace all levels after base up to the inclusive last level.
+    Mips(GpuTextureDesc, u32, u32, usize),
+}
+
+impl Edit {
+    /// Charge active bytes for a write and the whole visible result for a read.
+    pub(super) fn count(&self, read: bool) -> usize {
+        match self {
+            Self::Copy(rows) if read => rows.end(),
+            Self::Copy(rows) => rows.width * rows.height * rows.depth,
+            Self::Mips(_, _, _, bytes) => *bytes,
+        }
+    }
+    /// The caller installs a complete candidate only after all rows succeed.
+    pub(super) fn apply(&self, source: &[u8], target: &mut [u8]) -> Result<(), NcStatus> {
+        let rows = match self {
+            Self::Mips(desc, base, last, _) => return mip::generate(*desc, *base, *last, target),
+            Self::Copy(rows) => rows,
+        };
+        for z in 0..rows.depth {
+            for y in 0..rows.height {
+                let row = &source[rows.src.row(z, y, rows.width)];
+                if let Some(format) = rows.validate {
+                    depth::validate(format, row)?;
+                }
+                target[rows.dst.row(z, y, rows.width)].copy_from_slice(row);
+            }
+        }
+        Ok(())
+    }
+}
+
+/// Ask the normal footprint validator to check alignment and bounds
+/// using this level's own strides. No external layout is involved.
+fn image(desc: GpuTextureDesc, r: GpuTextureRegion) -> Result<GpuTextureFootprint, NcStatus> {
+    let level = desc.level(r.mip)?;
+    desc.footprint(
+        r,
+        GpuImageLayout {
+            offset: 0,
+            row_bytes: level.row,
+            slice_bytes: level.slice,
+        },
+    )
+}
+
+/// A same-sized pair intersects only if all three axes overlap and
+/// both boxes belong to the same mip. Adjacent edges are legal.
+fn intersects(a: GpuTextureRegion, b: GpuTextureRegion) -> bool {
+    a.mip == b.mip && a.x.abs_diff(b.x) < a.width && a.y.abs_diff(b.y) < a.height && a.z.abs_diff(b.z) < a.depth
+}
+
+impl Operation<'_> {
+    /// Validate all bounds before allocating a destination or issuing work.
+    pub(super) fn edit<B: NativeResources>(&self, source: &Capture<B>, target: Option<&Capture<B>>) -> Result<Edit, NcStatus> {
+        let dst = || target.ok_or(NC_E_INVALID_ARG);
+        let rows = match *self {
+            Self::Read(_, start, len) => {
+                let src = interval(start, len, source.bytes()?.len() as u64)?;
+                Rows {
+                    src: Address::at(src.start),
+                    dst: Address::at(0),
+                    width: src.len(),
+                    height: 1,
+                    depth: 1,
+                    validate: None,
+                }
+            }
+            Self::Copy(ref distinct, _, r) => {
+                let src = interval(r.src_offset, r.byte_len, source.bytes()?.len() as u64)?;
+                let to = interval(r.dst_offset, r.byte_len, dst()?.bytes()?.len() as u64)?;
+                if distinct.is_none() && src.start < to.end && to.start < src.end {
+                    return Err(NC_E_INVALID_ARG);
+                }
+                Rows {
+                    src: Address::at(src.start),
+                    dst: Address::at(to.start),
+                    width: src.len(),
+                    height: 1,
+                    depth: 1,
+                    validate: None,
+                }
+            }
+            Self::ReadTexture(_, r, layout) | Self::Pack(_, r, _, layout) => {
+                let foot = source.desc()?.footprint(r, layout)?;
+                let capacity = match target {
+                    Some(t) => t.bytes()?.len(),
+                    None => MAX_IMAGE_BYTES,
+                };
+                Rows::region(Address::image(foot), Address::buffer(layout, foot, capacity)?, foot, r)
+            }
+            Self::Unpack(_, layout, _, r) => {
+                let desc = dst()?.desc()?;
+                let foot = desc.footprint(r, layout)?;
+                let mut rows = Rows::region(Address::buffer(layout, foot, source.bytes()?.len())?, Address::image(foot), foot, r);
+                rows.validate = Some(desc.format);
+                rows
+            }
+            Self::Texture(ref distinct, _, GpuTextureCopy { src, dst: to }) => {
+                let from = source.desc()?;
+                let into = dst()?.desc()?;
+                if from.format != into.format || (src.width, src.height, src.depth) != (to.width, to.height, to.depth) {
+                    return Err(NC_E_INVALID_ARG);
+                }
+                let a = image(from, src)?;
+                let b = image(into, to)?;
+                if distinct.is_none() && intersects(src, to) {
+                    return Err(NC_E_INVALID_ARG);
+                }
+                Rows::region(Address::image(a), Address::image(b), a, src)
+            }
+            Self::Generate(_, base, last) => {
+                let desc = source.desc()?;
+                return Ok(Edit::Mips(desc, base, last, mip::size(desc, base, last)?));
+            }
+        };
+        Ok(Edit::Copy(rows))
+    }
+}

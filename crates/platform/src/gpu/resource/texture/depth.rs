@@ -5,7 +5,7 @@ use GpuTextureFormat as F;
 
 /// The constructor and patch path validate active bytes before commit.
 /// Unused bits must be zero. Float depth is normalized and finite.
-pub(super) fn validate(format: F, bytes: &[u8]) -> Result<(), NcStatus> {
+pub(crate) fn validate(format: F, bytes: &[u8]) -> Result<(), NcStatus> {
     let depth = |x: [u8; 4]| (0.0..=1.0).contains(&f32::from_le_bytes(x));
     let valid = match format {
         F::Depth24Unorm => bytes.as_chunks::<4>().0.iter().all(|p| p[3] == 0),

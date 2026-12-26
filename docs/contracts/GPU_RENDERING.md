@@ -101,9 +101,9 @@ on the device for an ordinary immutable `ITexture`.
 uses, such as `GpuBufferUsage::VERTEX | GpuBufferUsage::UNIFORM`. The driver
 allocates one storage version with both native binding flags. Empty and
 unknown masks are invalid. A copy destination or transform feedback
-destination requires `Device` updates. Extended providers support linear
-copy destinations. Transform feedback and texture destinations currently
-return `RENDER_E_UNSUPPORTED`. Index data belongs to geometry.
+destination requires `Device` updates. Extended providers support both buffer
+and texture copy destinations. Transform feedback currently returns
+`RENDER_E_UNSUPPORTED`. Index data belongs to geometry.
 
 The linear capacity must be positive and at most 64 MiB. At geometry
 creation and instance binding, `GpuVertexStreamInfo` supplies a byte offset,
@@ -609,6 +609,64 @@ same bytes repeatedly without issuing new work. A future writer that
 modifies only native storage must either synchronize its exact bytes
 through a native readback path or reject this transfer.
 
+## Ordered texture transfers
+
+The same host interfaces, group permissions and three-version limit
+apply to textures. Extended providers report `Emulated` for
+`GpuFeature::TextureCopy`. Read the per-format `copy_src`, `copy_dst`,
+`readback` and `mip_generation` results and check `texture_support` for
+the actual usage combination. Copy-only textures cannot be bound to a
+shader. A `Device` texture must have `COPY_DST`, starts fully zeroed and
+rejects provider bytes, maps and CPU uploads. CPU-authored textures can
+include `COPY_SRC` alongside `SAMPLED` or use `COPY_SRC` alone.
+
+| Method on `IRenderTransfer` | Operation |
+|---|---|
+| `copy_texture_result(src, dst, region)` | Copy equally sized boxes in the same format between distinct registrations |
+| `copy_within_texture_result(texture, region)` | Use the old revision for both boxes. Require disjoint boxes on the same level or different mip levels |
+| `copy_texture_to_buffer_result(src, region, dst, layout)` | Pack active rows, preserving all other bytes of the destination |
+| `copy_buffer_to_texture_result(src, layout, dst, region)` | Unpack active rows after validating both strides, the last byte and any depth encodings |
+| `read_texture_result(src, region, layout)` | Return the prefix and intermediate padding as zeroes. The result ends at the final active byte |
+| `generate_mipmaps_result(texture, base_mip, last_mip)` | Filter from the base through the inclusive last level, preserving the base and any levels outside the interval |
+
+Copies use `GpuTextureCopy { src, dst }` with a `GpuTextureRegion` for
+each box. Buffer transfers and reads use the same `GpuImageLayout`
+and block rules as a CPU upload. For example, a 6×6 mip of ETC2 RGB8
+has two rows of two blocks. Selecting its rightmost two columns selects
+one complete eight-byte block from each row. With `offset = 1`,
+`row_bytes = 12` and `slice_bytes = 24`, the read result occupies
+21 bytes. The two active intervals are `1..9` and `13..21`.
+A copy to an existing buffer consumes 16 bytes of transfer quota and
+preserves the other bytes. A readback reserves all 21 bytes until
+the retired result is released.
+
+Each write constructs a complete private destination from the previous
+version and prepares it on the native driver. Canonical storage preserves
+the exact packed bits, including compressed and combined depth/stencil
+formats. Raw copies do no color conversion or swizzling. Native-only
+imports have no copy rights. Transfer admission charges the active bytes
+changed, and the entire candidate consumes live storage including any
+required upload conversion. A failed validation, allocation, preparation
+or fence leaves the old contents and selected views intact.
+
+### Generating mipmaps
+
+Set `SAMPLED | COPY_DST` and `GpuBufferUpdate::Device`. Copy the desired
+base level from a `COPY_SRC` resource and then generate at least one
+lower-resolution level. Generation needs no export permission on this
+texture. It reads the base internally and changes only the requested
+levels. The host can submit the two operations consecutively on the same
+queue. It must check both submission outcomes.
+
+The staging path supports R8, RG8, RGB8 and RGBA8 unsigned normalized
+color, both eight-bit sRGB formats and the four normalized packed
+formats 565, 4444, 5551 and 10/10/10/2 where supported. It averages
+each texel by its covered area or volume, in linear light, and encodes
+the next level once. Alpha stays linear. A five-wide source reduced to
+two texels contributes weights (2,2,1) and (1,2,2) over the respective
+three source texels. Array layers and cube faces stay independent.
+Volumes shrink in Z. Unsupported formats fail before allocating a slot.
+
 ## Device capabilities
 
 `IRenderEncoder::capabilities` returns a detached, immutable `IGpuCapabilities`.
@@ -642,8 +700,9 @@ describes the least direct requested operation. For example, a vertex
 buffer that can also be copied reports `Emulated` while copies use
 staging in the extended profile. In compact builds a linear `COPY_SRC`
 allocation supports CPU reads. Check `GpuFeature::BufferCopy` separately
-before submitting device copies. A texture copy flag is unavailable until the associated copy
-path exists. A render-attachment flag on a group allocation is invalid.
+before submitting device copies. Texture copy flags require
+`GpuFeature::TextureCopy` and the corresponding per-format operations.
+A render-attachment flag on a group allocation is invalid.
 A host image target does not grant user-created texture attachment support.
 
 ```rust

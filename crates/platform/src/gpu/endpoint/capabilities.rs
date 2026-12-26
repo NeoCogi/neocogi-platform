@@ -188,7 +188,12 @@ impl IGpuCapabilities for Capabilities {
         if cfg!(feature = "extended-rendering")
             && matches!(
                 feature,
-                GpuFeature::BufferMapping | GpuFeature::BufferCopy | GpuFeature::PrimitiveRestart | GpuFeature::SamplerArray | GpuFeature::TextureSwizzle
+                GpuFeature::BufferMapping
+                    | GpuFeature::BufferCopy
+                    | GpuFeature::TextureCopy
+                    | GpuFeature::PrimitiveRestart
+                    | GpuFeature::SamplerArray
+                    | GpuFeature::TextureSwizzle
             )
         {
             return ComResult::Ok(GpuSupport::Emulated);
@@ -268,7 +273,11 @@ impl IGpuCapabilities for Capabilities {
                     && bytes as u64 <= self.limits.max_texture_bytes
                     && check_texture_extent(&self.limits, desc).is_ok() =>
             {
-                ComResult::Ok(crate::gpu::resource::sampled_support(desc.format))
+                ComResult::Ok(if desc.usage == GpuTextureUsage::SAMPLED {
+                    crate::gpu::resource::sampled_support(desc.format)
+                } else {
+                    GpuSupport::Emulated
+                })
             }
             Ok(_) | Err(RENDER_E_UNSUPPORTED) => ComResult::Ok(GpuSupport::Unsupported),
             Err(e) => ComResult::Err(e),
@@ -288,6 +297,15 @@ impl IGpuCapabilities for Capabilities {
         } else {
             no
         };
+        let copy = if cfg!(feature = "extended-rendering") && sampled != no {
+            GpuSupport::Emulated
+        } else {
+            no
+        };
+        #[cfg(feature = "extended-rendering")]
+        let mip = if crate::gpu::resource::mip::supported(format) { copy } else { no };
+        #[cfg(not(feature = "extended-rendering"))]
+        let mip = no;
         ComResult::Ok(GpuFormatSupport {
             color_bytes_per_sample: 0,
             color_alignment: 1,
@@ -299,7 +317,7 @@ impl IGpuCapabilities for Capabilities {
             },
             attachment: no,
             blend: no,
-            mip_generation: no,
+            mip_generation: mip,
             comparison: if cfg!(feature = "extended-rendering")
                 && format
                     .info()
@@ -309,9 +327,9 @@ impl IGpuCapabilities for Capabilities {
             } else {
                 no
             },
-            copy_src: no,
-            copy_dst: no,
-            readback: no,
+            copy_src: copy,
+            copy_dst: copy,
+            readback: copy,
         })
     }
 }

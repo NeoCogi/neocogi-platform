@@ -2,6 +2,8 @@
 use super::*;
 #[cfg(feature = "extended-rendering")]
 pub(crate) mod depth;
+#[cfg(feature = "extended-rendering")]
+pub(crate) mod mip;
 
 /// One independently registered texture. Imports are immutable device images.
 pub(crate) struct TextureObject<B: NativeResources> {
@@ -119,13 +121,19 @@ pub(crate) fn texture_bytes(desc: GpuTextureDesc, supplied: bool) -> Result<usiz
     // Wider encodings and shapes have a checked CPU representation,
     // but need matching storage and shader support before sampling.
     if !sampled_format(desc.format, desc.dimension, 1)
-        || desc.usage != GpuTextureUsage::SAMPLED
+        || (!cfg!(feature = "extended-rendering") && desc.usage != GpuTextureUsage::SAMPLED)
         || (!cfg!(feature = "extended-rendering") && desc.mip_count != 1)
     {
         return Err(RENDER_E_UNSUPPORTED);
     }
     slot_bytes(desc, bytes as usize)?;
-    buffer::check_initial(desc.update, supplied)?;
+    if cfg!(feature = "extended-rendering") && desc.update == GpuBufferUpdate::Device {
+        if supplied {
+            return Err(NC_E_INVALID_ARG);
+        }
+    } else {
+        buffer::check_initial(desc.update, supplied)?;
+    }
     // The complete chain fits MAX_IMAGE_BYTES, which also bounds
     // every admitted color dimension below i32::MAX.
     Ok(bytes as usize)
@@ -275,6 +283,39 @@ impl<B: NativeResources> TextureObject<B> {
         self.domain.ensure_open()?;
         Ok(self.storage.capture())
     }
+    /// A device write builds an isolated canonical version first. Only
+    /// storage whose complete contents are known can use this path.
+    #[cfg(feature = "extended-rendering")]
+    pub(crate) fn copy_candidate(&self, write: impl FnOnce(&mut [u8]) -> Result<(), NcStatus>) -> Result<(usize, Rc<TextureVersion<B>>), NcStatus> {
+        let (slot, key) = self.storage.reserve_device()?;
+        let previous = self.texture()?;
+        let pixels = previous.pixels().ok_or(RENDER_E_UNSUPPORTED)?;
+        let charge = Rc::new(self.domain.account.bytes(slot_bytes(previous.desc, pixels.len())?)?);
+        let mut bytes = zeroed(pixels.len())?;
+        bytes.copy_from_slice(pixels);
+        write(&mut bytes)?;
+        Ok((
+            slot,
+            Rc::new(TextureVersion {
+                core: previous.core.clone(),
+                key,
+                desc: previous.desc,
+                dirty: Cell::new(false),
+                contents: TextureContents::Pixels(VersionBytes::Owned(bytes)),
+                native: NativeSlot::default(),
+                charge,
+            }),
+        ))
+    }
+
+    /// Change the visible revision only after queue acceptance. Existing
+    /// views still pin the old charge independently of this weak lookup.
+    #[cfg(feature = "extended-rendering")]
+    pub(crate) fn install_copy(&mut self, slot: usize, previous: &TextureVersion<B>, value: Rc<TextureVersion<B>>) {
+        self.storage.install_device(slot, &previous.charge, value);
+        self.views.clear();
+    }
+
     /// The staging owner remains charged during spare admission.
     pub(crate) fn upload(&mut self, upload: TextureUpload) -> Result<(), NcStatus> {
         self.domain.ensure_open()?;

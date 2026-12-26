@@ -54,7 +54,10 @@ impl<B: NativeResources> Driver<B> for Cpu<B> {
     fn prepare_buffer(&mut self, _: &crate::gpu::resource::BufferVersion<B>) -> Result<(), String> {
         B::storage_available(&self.core)
     }
-    fn prepare_image(&mut self, _: Rc<TextureVersion<B>>) -> Result<(), String> {
+    fn prepare_image(&mut self, texture: Rc<TextureVersion<B>>) -> Result<(), String> {
+        if cfg!(feature = "extended-rendering") && texture.desc.update == GpuBufferUpdate::Device {
+            return B::storage_available(&self.core);
+        }
         Err("CPU fixture".into())
     }
     fn prepare(&mut self, _: RenderInfo, _: ValidatedBlocks<'_, B>) -> Result<(), RenderError> {
@@ -439,6 +442,7 @@ fn initial_capabilities_distinguish_unsupported_operations_from_invalid_tags() {
         } else if cfg!(feature = "extended-rendering")
             && (i == GpuFeature::BufferMapping.0
                 || i == GpuFeature::BufferCopy.0
+                || i == GpuFeature::TextureCopy.0
                 || i == GpuFeature::PrimitiveRestart.0
                 || i == GpuFeature::SamplerArray.0
                 || i == GpuFeature::TextureSwizzle.0)
@@ -607,7 +611,21 @@ fn resource_capabilities_are_detached_and_bound_to_the_active_profile() {
                 );
                 assert_eq!(row.comparison, if depth { row.sampled } else { GpuSupport::Unsupported });
                 assert_eq!((row.color_bytes_per_sample, row.color_alignment), (0, 1));
-                for op in [row.copy_src, row.copy_dst, row.readback, row.attachment, row.blend, row.mip_generation] {
+                let copy = if cfg!(feature = "extended-rendering") && row.sampled != GpuSupport::Unsupported {
+                    GpuSupport::Emulated
+                } else {
+                    GpuSupport::Unsupported
+                };
+                assert_eq!([row.copy_src, row.copy_dst, row.readback], [copy; 3]);
+                assert_eq!(
+                    row.mip_generation,
+                    if info.filterable && (info.color_renderable || format == F::Rgb8Srgb) {
+                        copy
+                    } else {
+                        GpuSupport::Unsupported
+                    }
+                );
+                for op in [row.attachment, row.blend] {
                     assert_eq!(op, GpuSupport::Unsupported);
                 }
             }

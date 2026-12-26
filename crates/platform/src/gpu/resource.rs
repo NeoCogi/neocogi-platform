@@ -16,7 +16,7 @@ pub(crate) use texture::depth::planes;
 pub(crate) use texture::{TextureObject, TextureUpload, texture_bytes};
 pub(crate) use texture::{sampled_format, sampled_support, sampled_type};
 #[cfg(feature = "extended-rendering")]
-pub(crate) use texture::{partial_blocks, physical_format};
+pub(crate) use texture::{depth, mip, partial_blocks, physical_format};
 mod storage;
 pub(crate) use storage::ContentKey;
 use storage::VersionedStorage;

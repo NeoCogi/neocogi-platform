@@ -284,16 +284,19 @@ impl<B: NativeResources> BufferObject<B> {
     /// even when a native transfer would require aligned ends. Never hand
     /// this private data to encoder reads, maps or uploads.
     #[cfg(feature = "extended-rendering")]
-    pub(crate) fn copy_candidate(&self, start: usize, source: &[u8]) -> Result<(usize, Rc<BufferVersion<B>>), NcStatus> {
-        let range = self.range(start as u64, source.len())?;
+    pub(crate) fn copy_candidate(
+        &self,
+        written: usize,
+        write: impl FnOnce(&mut [u8]) -> Result<(), NcStatus>,
+    ) -> Result<(usize, Rc<BufferVersion<B>>), NcStatus> {
         let (slot, key) = self.storage.reserve_device()?;
         let len = self.info.byte_len as usize;
         let charge = Rc::new(self.domain.account.bytes(len)?);
         let mut bytes = zeroed(len)?;
-        if source.len() != len {
+        if written != len {
             bytes.copy_from_slice(self.storage.capture().bytes.as_slice());
         }
-        bytes[range].copy_from_slice(source);
+        write(&mut bytes)?;
         Ok((
             slot,
             Rc::new(BufferVersion::linear(
