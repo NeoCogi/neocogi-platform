@@ -67,10 +67,17 @@ pub(super) struct SubmissionFence<B: NativeResources, F> {
     /// Drop the driver proof first on teardown.
     fence: F,
     /// Release the exact inputs and any copy reservation after the driver proof.
-    _inputs: Inputs<B>,
+    _inputs: Inputs<B, F>,
 }
 /// Keep impossible combinations of payload and charge out of the queue.
-enum Inputs<B: NativeResources> {
+enum Inputs<B: NativeResources, F> {
+    /// An offscreen read followed by one additional presentation draw.
+    Present {
+        /// The submission after the read must complete as well.
+        present: F,
+        /// The private read source lives until both proofs retire.
+        _source: Rc<B::Image>,
+    },
     /// A pass may discard its result or lose all public owners immediately.
     Render { _images: PassImages<B::Image> },
     /// A standalone fence has no resource group.
@@ -113,6 +120,14 @@ impl<B: NativeResources, F> SubmissionFence<B, F> {
             _inputs: Inputs::Render { _images: images },
         }
     }
+    /// Direct copies use a single proof. A render-only surface requires
+    /// an extra proof after drawing the intermediate into the swapchain.
+    pub(super) fn presented(fence: F, present: F, source: Rc<B::Image>) -> Self {
+        Self {
+            fence,
+            _inputs: Inputs::Present { present, _source: source },
+        }
+    }
     /// The native fence already identifies the device and ordered queue.
     pub(super) fn standalone(fence: F) -> Self {
         Self { fence, _inputs: Inputs::Fence }
@@ -123,9 +138,17 @@ impl<B: NativeResources, F: Fence> Fence for SubmissionFence<B, F> {
         self.fence.resolve_pixels(bytes)
     }
     fn wait(&mut self, timeout_ns: u64) -> Result<bool, String> {
+        if let Inputs::Present { present, .. } = &mut self._inputs {
+            // The second fence is ordered after the copy on this queue.
+            // Polling the copy also observes any deferred mapping callback.
+            return Ok(present.wait(timeout_ns)? && self.fence.wait(0)?);
+        }
         self.fence.wait(timeout_ns)
     }
     fn wait_gpu(&self) -> Result<(), String> {
+        if let Inputs::Present { present, .. } = &self._inputs {
+            return present.wait_gpu();
+        }
         self.fence.wait_gpu()
     }
 }

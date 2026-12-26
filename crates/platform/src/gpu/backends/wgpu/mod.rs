@@ -233,6 +233,9 @@ pub struct Output {
     /// An explicit non-default selection includes all occupied images.
     #[cfg(feature = "extended-rendering")]
     colors: Option<Box<crate::gpu::blit::AttachmentSet<Image>>>,
+    /// Only a presentation intermediate uses the configured depth view.
+    #[cfg(feature = "extended-rendering")]
+    window_depth: bool,
 }
 #[cfg(feature = "extended-rendering")]
 impl Output {
@@ -249,6 +252,10 @@ impl Output {
             let colors = set.images.each_ref().map(|image| image.as_ref().map(|image| image._texture.format()));
             let depth = set.depth.as_ref().map(|d| d.image._texture.format());
             return generic::Signature { colors, depth, samples: set.samples };
+        }
+        #[cfg(feature = "extended-rendering")]
+        if self.window_depth {
+            return generic::Signature::single(self.image._texture.format(), true);
         }
         generic::Signature::single(wgpu::TextureFormat::Rgba8Unorm, false)
     }
@@ -382,6 +389,8 @@ impl WgpuRenderer {
         let config = self.presentation.config();
         if direct_capture(config.format, config.usage) {
             info.window_capture = crate::gpu::abi::GpuSupport::Native;
+        } else {
+            crate::gpu::readback::window_intermediate::<Backend>(&self.core, &mut info, None);
         }
         Ok(info)
     }
@@ -556,11 +565,35 @@ impl WgpuRenderer {
     pub(crate) fn core_ref(&self) -> &Rc<Core> {
         &self.core
     }
+    /// Reconfigure the physical surface without a transfer source usage.
+    #[cfg(all(test, feature = "extended-rendering"))]
+    pub(crate) fn force_render_only(&mut self) {
+        let mut config = self.presentation.config().clone();
+        config.usage = wgpu::TextureUsages::RENDER_ATTACHMENT;
+        self.presentation.invalidate();
+        let depth = Self::configure_target(&self.core, &self.surface, &config).unwrap();
+        self.presentation = Presentation::Ready { config, depth };
+    }
+
+    /// Keep the configured opaque depth view even when rendering color
+    /// into a readable texture. Configuration never acquires a surface image.
+    #[cfg(feature = "extended-rendering")]
+    pub(crate) fn create_window_target(&mut self, frame: FrameInfo, format: crate::gpu::abi::GpuTextureFormat) -> Result<Output, String> {
+        let size = frame.dimensions();
+        self.configure_surface(size.width as u32, size.height as u32).map_err(|e| e.to_string())?;
+        let image = self.generic.color_image(Size { width: size.width, height: size.height }, format, 1)?;
+        Ok(Output { image, colors: None, window_depth: true })
+    }
+
     /// Prepare one native image in each selected format before submission.
     #[cfg(feature = "extended-rendering")]
     pub(crate) fn create_attachments(&mut self, size: Size, init: crate::gpu::blit::PassInit<Image>) -> Result<Output, String> {
         let (image, set) = crate::gpu::blit::AttachmentSet::new(init, |format, samples| self.generic.color_image(size, format, samples))?;
-        Ok(Output { image, colors: Some(Box::new(set)) })
+        Ok(Output {
+            image,
+            colors: Some(Box::new(set)),
+            window_depth: false,
+        })
     }
 
     /// Pipeline cache keys include every active and missing location.
@@ -719,7 +752,18 @@ impl WgpuRenderer {
                 }
             }
             FrameTarget::Texture(output) => {
-                depth = None;
+                #[cfg(feature = "extended-rendering")]
+                {
+                    depth = if output.window_depth {
+                        Some((self.presentation.depth()?.view.clone(), wgpu::LoadOp::Clear(self.clear_depth), None))
+                    } else {
+                        None
+                    };
+                }
+                #[cfg(not(feature = "extended-rendering"))]
+                {
+                    depth = None;
+                }
                 attachments.push(output.image.clone());
                 colors[0] = Some(color_attachment(&view, self.clear_color.map(f64::from), false));
             }
@@ -914,6 +958,8 @@ impl RendererBackend for WgpuRenderer {
                 image,
                 #[cfg(feature = "extended-rendering")]
                 colors: None,
+                #[cfg(feature = "extended-rendering")]
+                window_depth: false,
             })
             .map_err(TextureError::backend)
     }
@@ -925,6 +971,7 @@ impl RendererBackend for WgpuRenderer {
         }
         self.generic.collect().map_err(FrameError::new)?;
         self.begin(size.width, size.height, info.clear());
+        self.clear_depth = info.clear_depth();
         Ok(WgpuFrame {
             backend: self,
             target: Some(FrameTarget::Texture(output)),

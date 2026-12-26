@@ -45,6 +45,16 @@ impl<'a, B: NativeResources> Submission<'a, B> {
         }
         Ok(())
     }
+    /// Preparing a second internal draw can run the shader writer.
+    /// Retain the original groups for a final revocation check afterwards.
+    #[cfg(all(feature = "extended-rendering", any(feature = "vulkan", feature = "wgpu")))]
+    pub(super) fn retain_blocks(&self) -> Result<Vec<Rc<Block<B>>>, NcStatus> {
+        let mut blocks = Vec::new();
+        blocks.try_reserve_exact(self.0.len()).map_err(|_| NC_E_OUT_OF_MEMORY)?;
+        blocks.extend_from_slice(self.0);
+        Ok(blocks)
+    }
+
     /// This check is deliberately separate from intake. Even the last size
     /// callback can revoke a group used by the first block. A closed group
     /// takes precedence over any target mismatch regardless of painter order.
@@ -53,13 +63,26 @@ impl<'a, B: NativeResources> Submission<'a, B> {
     }
 }
 
+/// Distinguish an application window pass from the final private draw
+/// that presents an already rendered image on a render-only surface.
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub(super) enum Destination {
+    /// An application frame for the active surface generation.
+    Window,
+    /// An image or explicit set of attachments.
+    Offscreen,
+    /// The physical swapchain itself, bypassing intermediate selection.
+    #[cfg(all(feature = "extended-rendering", any(feature = "vulkan", feature = "wgpu")))]
+    Present,
+}
+
 /// Only this module can construct a batch. Its lifetime prevents releasing
 /// any snapshot before native execution has consumed the entire frame.
 pub(crate) struct ValidatedBlocks<'a, B: NativeResources> {
     /// Accepted blocks in stream order.
     blocks: &'a [Rc<Block<B>>],
     /// Derived from the same target used for every compatibility check.
-    offscreen: bool,
+    destination: Destination,
 }
 impl<'a, B: NativeResources> ValidatedBlocks<'a, B> {
     /// The test-only measurement path also receives immutable snapshots.
@@ -85,7 +108,11 @@ impl<'a, B: NativeResources> ValidatedBlocks<'a, B> {
         }
         Ok(ValidatedBlocks {
             blocks,
-            offscreen: matches!(target, SubmissionTarget::Exact(_)),
+            destination: if matches!(target, SubmissionTarget::Exact(_)) {
+                Destination::Offscreen
+            } else {
+                Destination::Window
+            },
         })
     }
     /// The final drawable callback follows the writer calls and can still
@@ -98,9 +125,17 @@ impl<'a, B: NativeResources> ValidatedBlocks<'a, B> {
         Ok(())
     }
 
+    /// Only trusted window blocks can draw to the physical presentation image.
+    #[cfg(all(feature = "extended-rendering", any(feature = "vulkan", feature = "wgpu")))]
+    pub(super) fn present(blocks: &'a [Rc<Block<B>>], core: &Rc<B::Core>) -> Result<Self, RenderError> {
+        let mut validated = Self::new(blocks, core, SubmissionTarget::Framebuffer)?;
+        validated.destination = Destination::Present;
+        Ok(validated)
+    }
+
     /// Hand the accepted list and destination class to the selected renderer.
-    pub(super) fn into_parts(self) -> (&'a [Rc<Block<B>>], bool) {
-        (self.blocks, self.offscreen)
+    pub(super) fn into_parts(self) -> (&'a [Rc<Block<B>>], Destination) {
+        (self.blocks, self.destination)
     }
 }
 

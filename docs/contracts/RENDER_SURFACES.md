@@ -187,7 +187,9 @@ into the reserved ledger before submission and remain there until completion.
 The direct Rust frame API preserves the typed stale-extent error.
 If acquisition fails before submission and recovery succeeds, the device
 returns an owned `RENDER_E_WINDOW_RETRY`. Query the current extent and
-record a fresh frame. Presentation failure after submission returns
+record a fresh frame. With a render-only window the intermediate pass
+already ran before acquisition, so its acquisition failure returns
+`RENDER_E_BACKEND`. Presentation failure after submission returns
 `RENDER_E_BACKEND` even when the next frame can use a recovered generation.
 Do not replay commands that may already have changed resources. Zero
 drawable dimensions defer reconstruction until the window can present again.

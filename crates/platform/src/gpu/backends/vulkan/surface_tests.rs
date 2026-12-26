@@ -20,6 +20,9 @@ pub(crate) struct WindowProbe {
     /// Expose the render-only subset of a real surface on the next rebuild.
     #[cfg(feature = "extended-rendering")]
     pub(crate) render_only: bool,
+    /// Simulate a physical device without the matching RGBA intermediate.
+    #[cfg(feature = "extended-rendering")]
+    pub(crate) no_intermediate: bool,
     /// Prefer an actual sRGB surface when testing byte-preserving capture.
     #[cfg(feature = "extended-rendering")]
     pub(crate) prefer_srgb: bool,

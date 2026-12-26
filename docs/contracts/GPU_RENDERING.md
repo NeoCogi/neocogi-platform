@@ -1205,8 +1205,8 @@ Pass `ComOption::Some(rect)` to `submit_window_result` if `window_capture`
 is supported. Supply a nonempty top-left rectangle in drawable pixels.
 The driver checks the selected surface again after preparing the frame.
 An unavailable copy returns `RENDER_E_UNSUPPORTED` before acquisition.
-The renderer reserves both the host result and private transfer storage
-before acquisition or drawing. wgpu records the copy in the render
+The renderer reserves the host result and private transfer storage
+before acquiring the window image. For direct capture, wgpu records the copy in the render
 encoder after the pass and tracks that submission's index. GLES reads
 the back buffer into a preallocated pixel pack buffer before swapping.
 The same frame draws, copies and presents once. No front-buffer history
@@ -1228,8 +1228,29 @@ runs in the frame command buffer between the pass and the signal for
 presentation. Both the graphics fence and the capture receipt retain
 the staging allocation. A rejected presentation therefore cannot free
 an outstanding transfer, even on a clear-only frame. Rebuilding a
-swapchain selects the usages again. A render-only swapchain still
-supports normal frames and window blits.
+swapchain selects the usages again.
+
+When the window permits rendering but lacks a copy source, Vulkan
+and wgpu can select a readable RGBA8 intermediate. `target_info`
+reports `window_capture = Emulated`, `colors[0]` names the actual
+RGBA8 attachment and `presentation` names the physical window format.
+This path requires matching linear or sRGB encoding and a complete
+image within the texture allocation limit, even for a one-pixel crop.
+Vulkan also checks the actual depth format and extent. wgpu reuses
+the configured opaque window depth view. If either attachment cannot
+be represented exactly the renderer leaves capture unsupported. The
+host can still draw a normal frame or blit to the window.
+
+The chosen path applies to all window submissions for that surface
+configuration. The device charges the full color image to its private
+blit group. After preparing both passes, it rechecks the original groups,
+executes the input blocks once into the intermediate and records the
+requested copy there. A single fullscreen draw samples that version into
+the acquired image, followed by one presentation. An sRGB attachment
+decodes when sampled and the final sRGB destination encodes once.
+The receipt retains the source until both the readback and presentation
+draw complete. A subsequent resize or generation change cannot alter the
+captured bytes.
 
 The compact interface returns `RENDER_E_UNSUPPORTED` for explicit passes.
 Both profiles support the ordinary `render_window` helper.
@@ -2456,7 +2477,10 @@ frame is dropped while the image is still acquired, `VulkanFrame::drop`
 also disables presentation to prevent reuse of its synchronization objects.
 
 Out-of-date acquisition owns no frame token. After successful recovery
-`RENDER_E_WINDOW_RETRY` allows the caller to record a fresh frame.
+`RENDER_E_WINDOW_RETRY` allows the caller to record a fresh frame only
+when no user work has been issued. When rendering through an intermediate,
+the user pass has already executed before acquisition. A late acquisition
+failure therefore returns `RENDER_E_BACKEND` even if recovery succeeds.
 A subsequent retirement error takes precedence over that retry.
 Out-of-date presentation occurs after submission and still queues the
 semaphore wait. Even when reconstruction succeeds, the frame returns

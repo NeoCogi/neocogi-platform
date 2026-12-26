@@ -308,6 +308,14 @@ impl<B: NativeResources, D: Driver<B>> Device<B, D> {
                     return Err(RENDER_E_UNSUPPORTED.into());
                 }
             }
+            #[cfg(all(feature = "extended-rendering", any(feature = "vulkan", feature = "wgpu")))]
+            if window && let Some(image) = D::prepared_images(&prepared).colors[0].clone() {
+                let originals = submission.retain_blocks()?;
+                drop(submission);
+                self.present_intermediate(info.size, prepared, &image, &originals, capture)?;
+                // Retain the source of the standalone read in its completion ticket.
+                return Ok(Some(image));
+            }
             self.driver.execute(
                 prepared,
                 #[cfg(feature = "extended-rendering")]

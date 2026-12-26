@@ -399,8 +399,55 @@ impl VulkanRenderer {
         let mut info = crate::gpu::resource::attachment::window_info(size, color, depth, 1);
         if self.context.swapchain_usage.contains(vk::ImageUsageFlags::TRANSFER_SRC) {
             info.window_capture = crate::gpu::abi::GpuSupport::Native;
+        } else if let Some(depth) = self.window_depth() {
+            #[cfg(test)]
+            if surface_tests::WINDOW_PROBE.with_borrow(|slot| slot.as_ref().is_some_and(|p| p.no_intermediate)) {
+                return Ok(info);
+            }
+            crate::gpu::readback::window_intermediate::<Backend>(&self.context.core, &mut info, Some(depth));
         }
         Ok(info)
+    }
+
+    /// Preserve the actual precision of the selected depth buffer.
+    #[cfg(feature = "extended-rendering")]
+    fn window_depth(&self) -> Option<crate::gpu::abi::GpuTextureFormat> {
+        use crate::gpu::abi::GpuTextureFormat as F;
+        match self.context.depth_format {
+            vk::Format::D32_SFLOAT => Some(F::Depth32Float),
+            vk::Format::D24_UNORM_S8_UINT => Some(F::Depth24Stencil8),
+            vk::Format::D32_SFLOAT_S8_UINT => Some(F::Depth32FloatStencil8),
+            _ => None,
+        }
+    }
+
+    /// The same pass and allocation machinery as ordinary offscreen
+    /// targets, with the depth precision and clear of the window frame.
+    #[cfg(feature = "extended-rendering")]
+    pub(crate) fn create_window_target(&mut self, frame: FrameInfo, format: crate::gpu::abi::GpuTextureFormat) -> Result<Output> {
+        use crate::gpu::blit::{ColorInit, DepthInit, PassInit};
+        let size = frame.dimensions();
+        let color = ColorInit {
+            format,
+            clear: crate::gpu::abi::GpuClearColor::Float(frame.clear()),
+            previous: None,
+        };
+        let depth = DepthInit {
+            format: self.window_depth().ok_or("unknown window depth format")?,
+            clear: frame.clear_depth(),
+            stencil: 0,
+            load: Default::default(),
+            region: None,
+            previous: None,
+        };
+        self.create_attachments(
+            Size { width: size.width, height: size.height },
+            PassInit {
+                samples: 1,
+                colors: [Some(color), None, None, None],
+                depth: Some(depth),
+            },
+        )
     }
 
     /// Allocate staging against the selected generation before image acquisition.

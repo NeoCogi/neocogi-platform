@@ -692,3 +692,43 @@ fn imported_read_charges_native_staging_only_until_completion() {
         }
     }
 }
+
+/// The presentation fence may signal before a mapping callback is observed.
+/// A late callback keeps both proofs and the source alive.
+#[test]
+fn window_copy_waits_for_the_final_draw_and_the_readback() {
+    struct Proof {
+        polls: u8,
+        presentation: bool,
+    }
+    impl Fence for Proof {
+        fn wait(&mut self, timeout: u64) -> Result<bool, String> {
+            assert_eq!(timeout, if self.presentation { 100 } else { 0 });
+            self.polls += 1;
+            Ok(self.polls > 1)
+        }
+        fn wait_gpu(&self) -> Result<(), String> {
+            assert!(self.presentation);
+            Ok(())
+        }
+        fn resolve_pixels(&mut self, dst: &mut [u8]) -> Result<(), String> {
+            assert!(!self.presentation && self.polls > 1);
+            dst.copy_from_slice(&[1, 2, 3, 4]);
+            Ok(())
+        }
+    }
+    let image = crate::gpu::testing::Image::ordinary(Core::new(), Size { width: 1, height: 1 }, 1);
+    let weak = Rc::downgrade(&image);
+    let proof = |presentation| Proof { polls: 0, presentation };
+    let mut work = SubmissionFence::<Backend, _>::presented(proof(false), proof(true), image);
+    work.wait_gpu().unwrap();
+    assert!(!work.wait(100).unwrap());
+    assert!(!work.wait(100).unwrap());
+    assert!(weak.upgrade().is_some());
+    assert!(work.wait(100).unwrap());
+    let mut pixels = [0; 4];
+    work.resolve_pixels(&mut pixels).unwrap();
+    assert_eq!(pixels, [1, 2, 3, 4]);
+    drop(work);
+    assert!(weak.upgrade().is_none());
+}

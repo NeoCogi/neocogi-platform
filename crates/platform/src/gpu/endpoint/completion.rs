@@ -267,7 +267,7 @@ impl<B: NativeResources, D: Driver<B>> Device<B, D> {
             let (fence, result) = match capture {
                 neocogi_com_sdk::ComOption::None => {
                     self.submit(SubmissionTarget::Framebuffer, info, stream, Some(frame), None)?;
-                    (self.driver.fence().map_err(failure)?, None)
+                    (transfer::SubmissionFence::standalone(self.driver.fence().map_err(failure)?), None)
                 }
                 neocogi_com_sdk::ComOption::Some(rect) => {
                     let read = crate::gpu::readback::PixelRead::window(info.size, rect)?;
@@ -276,11 +276,16 @@ impl<B: NativeResources, D: Driver<B>> Device<B, D> {
                     }
                     let mut capture = WindowCapture { read, fence: None };
                     let bytes = crate::gpu::resource::zeroed(capture.read.len)?;
-                    self.submit(SubmissionTarget::Framebuffer, info, stream, Some(frame), Some(&mut capture))?;
-                    (capture.fence.ok_or(RENDER_E_BACKEND)?, Some(transfer::Readback::Pixels(bytes)))
+                    let source = self.submit(SubmissionTarget::Framebuffer, info, stream, Some(frame), Some(&mut capture))?;
+                    let copy = capture.fence.ok_or(RENDER_E_BACKEND)?;
+                    let proof = match source {
+                        Some(image) => transfer::SubmissionFence::presented(copy, self.driver.fence().map_err(failure)?, image),
+                        None => transfer::SubmissionFence::standalone(copy),
+                    };
+                    (proof, Some(transfer::Readback::Pixels(bytes)))
                 }
             };
-            Ok((transfer::SubmissionFence::standalone(fence), result))
+            Ok((fence, result))
         })();
         self.work.register(reservation, result)
     }

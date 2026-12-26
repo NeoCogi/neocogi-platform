@@ -256,3 +256,78 @@ impl NativeDevice {
         self.submit_window(completion::Window::Blit(src, region), ComOption::Some(crop))
     }
 }
+
+/// Render-only swapchains have no transfer source. Keep the user's
+/// attachment immutable while the final fullscreen draw presents it.
+#[cfg(any(feature = "wgpu", feature = "vulkan"))]
+impl<B: NativeResources, D: Driver<B>> Device<B, D> {
+    /// Prepare both passes before execution and retain the exact input
+    /// blocks across the private program's compiler and writer callbacks.
+    pub(in crate::gpu::endpoint) fn present_intermediate(
+        &mut self,
+        size: Size,
+        render: D::Prepared,
+        image: &Rc<B::Image>,
+        originals: &[Rc<Block<B>>],
+        capture: Option<&mut WindowCapture<D::Fence>>,
+    ) -> Result<(), RenderError> {
+        let rect = Rect {
+            x: 0,
+            y: 0,
+            width: size.width,
+            height: size.height,
+        };
+        let point = GpuAttachmentPoint::Color(0);
+        let region = GpuBlit {
+            src: point,
+            dst: point,
+            src_rect: rect,
+            dst_rect: rect,
+            flip_x: false,
+            flip_y: false,
+            filter: GpuFilter::Nearest,
+        };
+        self.driver.retire().map_err(failure)?;
+        let cache = self.blit_resources(None)?;
+        // The private import charges the full color allocation to the
+        // device's blit group, even for a tiny capture rectangle.
+        let block = self.blit_block(Blit { source: image.clone(), region }, &cache, size);
+        self.render.discard_dropped_frame();
+        let snapshots = [self.resources.block_snapshot(block?.as_com_ref())?];
+        let batch = ValidatedBlocks::present(&snapshots, self.driver.core_ref())?;
+        if !D::VALIDATES_WINDOW_SIZE && self.driver.window_size(&self.extent)? != size {
+            return Err(NC_E_INVALID_ARG.into());
+        }
+        batch.recheck()?;
+        let frame = FrameInfo::try_new_float(Dimensioni::new(size.width, size.height), [0.; 4]).map_err(|_| NC_E_INVALID_ARG)?;
+        let presentation = self.driver.prepare(frame, batch, None)?;
+        let current = self.driver.window_info(size)?;
+        if current.window_capture != GpuSupport::Emulated || current.colors[0] != ComOption::Some(GpuTargetFormat::Texture(B::image_format(image))) {
+            return Err(RENDER_E_UNSUPPORTED.into());
+        }
+        for block in originals {
+            block.admit().map_err(preparation_error)?;
+        }
+        // No callbacks or acquisitions occur between the original pass
+        // and its readback. Only the presentation draw acquires an image.
+        self.driver.execute(render, None)?.ok_or(RENDER_E_BACKEND)?;
+        let copy = capture
+            .map(|out| {
+                let fence = self.driver.read_pixels(image, out.read).map_err(failure)?;
+                Ok::<_, RenderError>((out, fence))
+            })
+            .transpose()?;
+        self.driver.execute(presentation, None).map_err(|mut error| {
+            // Even a failed acquisition is too late to replay the user pass.
+            if error.status == RENDER_E_WINDOW_RETRY {
+                error.status = RENDER_E_BACKEND;
+                return error.context("window acquisition after intermediate rendering");
+            }
+            error
+        })?;
+        if let Some((out, fence)) = copy {
+            out.fence = Some(fence);
+        }
+        Ok(())
+    }
+}

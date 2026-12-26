@@ -1490,11 +1490,33 @@ fn explicit_window_pass_validates_before_presenting_once() {
 #[test]
 #[ignore = "requires a native display and graphics adapter"]
 fn captured_window_pixels_belong_to_one_presentation() {
+    capture_window_pixels(false);
+}
+
+#[cfg(all(feature = "extended-rendering", any(feature = "wgpu", feature = "vulkan")))]
+#[test]
+#[ignore = "requires a native display and graphics adapter"]
+fn render_only_window_captures_the_intermediate_before_one_presentation() {
+    capture_window_pixels(true);
+}
+
+#[cfg(feature = "extended-rendering")]
+fn capture_window_pixels(render_only: bool) {
     use crate::render::abi::*;
     use neocogi_com_sdk::{ComOption, NcOutputBuffer, NC_E_OUT_OF_RANGE, NC_OK};
     let _session = native_session();
+    #[cfg(feature = "vulkan")]
+    use crate::gpu::backends::vulkan::surface_tests::{WindowScope, WINDOW_PROBE};
+    #[cfg(feature = "vulkan")]
+    let _scope = WindowScope::start();
+    #[cfg(feature = "vulkan")]
+    WINDOW_PROBE.with_borrow_mut(|p| p.as_mut().unwrap().render_only = render_only);
     let native = window();
     let mut device = native.device;
+    #[cfg(feature = "wgpu")]
+    if render_only {
+        native.probe.local(&mut device).unwrap().force_render_only();
+    }
     let surface = device.create_surface(RenderSurfaceDesc::Framebuffer).into_result().unwrap();
     let info = device
         .query_mut::<IRenderTargetsAbi>()
@@ -1503,6 +1525,13 @@ fn captured_window_pixels_belong_to_one_presentation() {
         .into_result()
         .unwrap();
     eprintln!("window capture {:?}, presentation {:?}", info.window_capture, info.presentation);
+    if render_only {
+        assert_eq!(info.window_capture, GpuSupport::Emulated);
+        assert!(matches!(
+            info.colors[0],
+            ComOption::Some(GpuTargetFormat::Texture(F::Rgba8Unorm | F::Rgba8Srgb))
+        ));
+    }
     #[cfg(feature = "glow")]
     if info.samples == 1
         && matches!(
@@ -1516,18 +1545,36 @@ fn captured_window_pixels_belong_to_one_presentation() {
         return;
     }
     let group = device
-        .create_group(Default::default(), surface.as_com_ref(), color_permissions())
+        .create_group(
+            Default::default(),
+            surface.as_com_ref(),
+            RenderGroupPermissions {
+                read_depth: render_only,
+                ..color_permissions()
+            },
+        )
         .into_result()
         .unwrap();
     let resources = group.resources().into_result().unwrap();
     let rect = Rect { x: 3, y: 9, width: 2, height: 2 };
     let first = Rect { width: 1, height: 1, ..rect };
     let last = Rect { x: 4, y: 10, ..first };
-    let blocks = stream(vec![
+    let mut blocks = vec![
         clear_block(&mut device, &resources, first, 0xff0000ff),
         clear_block(&mut device, &resources, last, 0xffff0000),
-    ]);
-    let pass = GpuPassInfo::window(SIZE, 1, 2, [0., 0.5, 0., 0.25]);
+    ];
+    let mut pass = GpuPassInfo::window(SIZE, 1, 2, [0., 0.5, 0., 0.25]);
+    if render_only {
+        // The last draw must fail the user's depth comparison over the
+        // entire crop, even though the final presentation draw always passes.
+        let source = Bytes::source([255; 4].repeat((SIZE.width * SIZE.height) as usize));
+        let image = device.create_image(SIZE, ComOption::Some(source.as_com_ref())).unwrap();
+        blocks.push(image_with_depth(&mut device, &resources, &image, true));
+        pass.block_count = 3;
+        let ComOption::Some(depth) = &mut pass.depth else { unreachable!() };
+        depth.clear = 0.25;
+    }
+    let blocks = stream(blocks);
     let submit = |device: &mut ComBox<IRenderDeviceAbi>, rect| {
         device
             .submit_window_result(pass, blocks.as_com_ref(), ComOption::Some(rect))
@@ -1567,7 +1614,10 @@ fn captured_window_pixels_belong_to_one_presentation() {
         assert!(native.probe.pixels(&mut device).unwrap().is_empty());
     }
     let work = submit(&mut device, rect);
+    check_outcome(&work, "capture").unwrap();
     assert_eq!(work.status().into_result(), Ok(NC_OK.code()));
+    #[cfg(feature = "vulkan")]
+    WINDOW_PROBE.with_borrow(|slot| assert_eq!(slot.as_ref().unwrap().acquires, 1));
     #[cfg(feature = "glow")]
     assert_eq!(crate::platform::window::sdl::gles::SWAPS.get(), before + 1);
     let empty = stream(vec![]);
@@ -1671,6 +1721,7 @@ fn vulkan_capture_tracks_the_selected_generation_and_clear_only_ownership() {
     WINDOW_PROBE.with_borrow_mut(|p| {
         let probe = p.as_mut().unwrap();
         probe.render_only = true;
+        probe.no_intermediate = true;
         probe.reject_present = true;
     });
     let rejected = capture(&mut device, 2);
@@ -1680,6 +1731,17 @@ fn vulkan_capture_tracks_the_selected_generation_and_clear_only_ownership() {
     let unavailable = capture(&mut device, 3);
     assert_eq!(unavailable.status().into_result(), Ok(RENDER_E_UNSUPPORTED.code()));
     assert_eq!(acquires(), 2);
+    WINDOW_PROBE.with_borrow_mut(|p| p.as_mut().unwrap().no_intermediate = false);
+    assert_eq!(info(&mut device).window_capture, GpuSupport::Emulated);
+    // Acquisition fails before it can select a swapchain image, but the
+    // user pass and its readback have already run on the intermediate.
+    WINDOW_PROBE.with_borrow_mut(|p| p.as_mut().unwrap().reject_acquire = true);
+    let late = capture(&mut device, 4);
+    assert_eq!(late.status().into_result(), Ok(RENDER_E_BACKEND.code()));
+    assert_eq!(acquires(), 2);
+    let emulated = capture(&mut device, 5);
+    check_outcome(&emulated, "render-only generation").unwrap();
+    assert_eq!(acquires(), 3);
     device
         .render_window(
             RenderInfo {
@@ -1691,7 +1753,7 @@ fn vulkan_capture_tracks_the_selected_generation_and_clear_only_ownership() {
             empty.as_com_ref(),
         )
         .unwrap();
-    assert_eq!(acquires(), 3);
+    assert_eq!(acquires(), 4);
     // A sampled draw can still present when no transfer bit is available.
     assert_eq!(info(&mut device).window_blit, GpuSupport::Emulated);
     let size = Size { width: 1, height: 1 };
@@ -1721,10 +1783,11 @@ fn vulkan_capture_tracks_the_selected_generation_and_clear_only_ownership() {
     let presented = device.blit_window_result(image.as_com_ref(), blit).into_result().unwrap();
     check_window_blit(&presented, NC_OK);
     drop(image);
-    assert_eq!(acquires(), 4);
+    assert_eq!(acquires(), 5);
     let mut queue = device.query_mut::<IRenderCompletionAbi>().unwrap();
     assert_eq!(queue.wait(presented.as_com_ref(), 5_000_000_000).into_result(), Ok(GpuCompletion::Complete));
     assert_eq!(queue.poll(rejected.as_com_ref()).into_result(), Err(RENDER_E_OWNER));
+    assert_eq!(queue.poll(late.as_com_ref()).into_result(), Err(RENDER_E_OWNER));
     assert_eq!(queue.wait(work.as_com_ref(), 5_000_000_000).into_result(), Ok(GpuCompletion::Complete));
     let mut out = NcOutputBuffer::new();
     queue.readback(work.as_com_ref(), out.output(0, 4)).into_result().unwrap();
@@ -1736,4 +1799,8 @@ fn vulkan_capture_tracks_the_selected_generation_and_clear_only_ownership() {
         128
     };
     assert!(bytes[1].abs_diff(green) <= 1, "{bytes:?}");
+    let mut fallback = NcOutputBuffer::new();
+    assert_eq!(queue.wait(emulated.as_com_ref(), 5_000_000_000).into_result(), Ok(GpuCompletion::Complete));
+    queue.readback(emulated.as_com_ref(), fallback.output(0, 4)).into_result().unwrap();
+    assert_eq!(fallback.as_slice(), bytes);
 }

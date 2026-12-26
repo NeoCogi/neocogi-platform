@@ -317,12 +317,31 @@ impl Driver<Backend> for Renderer {
             width: dimensions.width,
             height: dimensions.height,
         };
-        let (prepared, offscreen) = batch.into_parts();
+        let (prepared, destination) = batch.into_parts();
+        let offscreen = destination == prepared::Destination::Offscreen;
         self.select().map_err(FrameError::new)?;
         #[cfg(feature = "vulkan")]
         if !offscreen {
             self.prepare_window(size)?;
         }
+        // The surface generation has been selected, but no image has
+        // been acquired. Choose the same attachment as target_info.
+        #[cfg(all(feature = "extended-rendering", any(feature = "wgpu", feature = "vulkan")))]
+        let intermediate = if destination == prepared::Destination::Window {
+            let info = self.presentation_info(size)?;
+            if info.window_capture == GpuSupport::Emulated {
+                let neocogi_com_sdk::ComOption::Some(GpuTargetFormat::Texture(format)) = info.colors[0] else {
+                    return Err(RENDER_E_UNSUPPORTED.into());
+                };
+                Some(self.create_window_target(frame_info, format).map_err(failure)?)
+            } else {
+                None
+            }
+        } else {
+            None
+        };
+        #[cfg(not(all(feature = "extended-rendering", any(feature = "wgpu", feature = "vulkan"))))]
+        let intermediate = None;
         let target = if offscreen {
             #[cfg(feature = "extended-rendering")]
             match init {
@@ -334,7 +353,7 @@ impl Driver<Backend> for Renderer {
                 Some(self.create_render_texture(size).map_err(|e| FrameError::new(e.to_string()))?)
             }
         } else {
-            None
+            intermediate
         };
         // Resource compilation/upload finishes before any target acquire or attachment clear.
         let mut blocks = Vec::new();
@@ -521,6 +540,14 @@ impl NativeDevice {
             warm.1 / 100
         );
         Ok(())
+    }
+}
+
+#[cfg(all(test, feature = "extended-rendering", feature = "wgpu"))]
+impl NativeDevice {
+    /// Exercise a real render-only wgpu surface.
+    pub(crate) fn force_render_only(&mut self) {
+        self.driver.force_render_only();
     }
 }
 

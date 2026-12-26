@@ -137,9 +137,82 @@ impl PixelRead {
     }
 }
 
+/// Choose a renderable RGBA image with exactly the window's stored
+/// channel precision and encoding. Opaque depth on wgpu stays on the
+/// original window depth view. Vulkan supplies its exact physical format.
+#[cfg(any(feature = "vulkan", feature = "wgpu"))]
+pub(crate) fn window_intermediate<B: crate::gpu::native::NativeResources>(core: &B::Core, info: &mut GpuTargetInfo, depth: Option<GpuTextureFormat>) {
+    use neocogi_com_sdk::ComOption;
+    use GpuTargetFormat as T;
+    use GpuTextureFormat as F;
+    let size = info.size;
+    // The private nearest blit computes (i * n + n / 2) in u32 on
+    // both axes. With i = n - 1 the largest safe extent is 65536.
+    if info.samples != 1 || !(1..=65536).contains(&size.width) || !(1..=65536).contains(&size.height) || info.window_capture != GpuSupport::Unsupported {
+        return;
+    }
+    let color = match info.presentation {
+        ComOption::Some(T::Bgra8Unorm | T::Texture(F::Rgba8Unorm)) => F::Rgba8Unorm,
+        ComOption::Some(T::Bgra8Srgb | T::Texture(F::Rgba8Srgb)) => F::Rgba8Srgb,
+        _ => return,
+    };
+    for format in [Some(color), depth].into_iter().flatten() {
+        let Some(limits) = B::attachment_limits(core, format) else { return };
+        let desc = GpuTextureDesc::sampled_2d(size, format, GpuBufferUpdate::Device);
+        if desc.width > limits.extent[0] || desc.height > limits.extent[1] || desc.texture_bytes(MAX_IMAGE_BYTES as u64).is_err() {
+            return;
+        }
+    }
+    info.colors[0] = ComOption::Some(T::Texture(color));
+    info.window_capture = GpuSupport::Emulated;
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// Exact rendering precision and the full allocation limit take
+    /// precedence over the size of an individual capture.
+    #[cfg(any(feature = "vulkan", feature = "wgpu"))]
+    #[test]
+    fn intermediate_preserves_encoding_and_requires_a_bounded_full_image() {
+        use crate::gpu::{
+            resource::attachment::window_info,
+            testing::{Backend, Core},
+        };
+        use GpuTargetFormat as T;
+        use GpuTextureFormat as F;
+        use neocogi_com_sdk::ComOption::Some as Selected;
+        let core = Core::new();
+        let size = Size { width: 4096, height: 4096 };
+        for (color, selected) in [
+            (T::Bgra8Unorm, F::Rgba8Unorm),
+            (T::Bgra8Srgb, F::Rgba8Srgb),
+            (T::Texture(F::Rgba8Unorm), F::Rgba8Unorm),
+            (T::Texture(F::Rgba8Srgb), F::Rgba8Srgb),
+        ] {
+            let mut info = window_info(size, color, T::Depth24Plus, 1);
+            window_intermediate::<Backend>(&core, &mut info, None);
+            assert_eq!(info.window_capture, GpuSupport::Emulated);
+            assert_eq!(info.presentation, Selected(color));
+            assert_eq!(info.colors[0], Selected(T::Texture(selected)));
+        }
+        for mut info in [
+            window_info(Size { width: 4097, ..size }, T::Bgra8Unorm, T::Depth24Plus, 1),
+            window_info(Size { width: 65537, height: 1 }, T::Bgra8Unorm, T::Depth24Plus, 1),
+            window_info(Size { width: 1, height: 65537 }, T::Bgra8Unorm, T::Depth24Plus, 1),
+            window_info(Size { height: 0, ..size }, T::Bgra8Unorm, T::Depth24Plus, 1),
+            window_info(size, T::Bgra8Srgb, T::Depth24Plus, 4),
+            window_info(size, T::Texture(F::Rgb10A2Unorm), T::Depth24Plus, 1),
+        ] {
+            let before = info;
+            window_intermediate::<Backend>(&core, &mut info, None);
+            assert_eq!(info, before);
+        }
+        let mut info = window_info(size, T::Bgra8Unorm, T::Depth24Plus, 1);
+        window_intermediate::<Backend>(&core, &mut info, Some(F::Depth32FloatStencil8));
+        assert_eq!(info.window_capture, GpuSupport::Unsupported);
+    }
 
     /// Keep cropped rows, channel order, stored midtones and alpha exact.
     #[test]
