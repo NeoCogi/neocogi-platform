@@ -275,6 +275,17 @@ where
                         Bounds::Dynamic(condition) => self.line(format!("if ({condition}) {{ {} = {value}; }}", path.value)),
                     }
                 }
+                S::Call { function, args } => {
+                    // Native argument evaluation order is not portable. Each
+                    // snapshot runs before any prefix of the next argument.
+                    let i = self.m.rows.functions[function.index as usize].symbol_ordinal;
+                    let mut values = Vec::new();
+                    for &arg in self.m.rows.arguments(args) {
+                        let value = self.expr(arg);
+                        values.push(self.snapshot(self.m.result(arg), &value));
+                    }
+                    self.line(format!("nc_f{i}({});", values.join(", ")));
+                }
                 S::Return(value) => {
                     let value = Option::<ExprId>::from(value).map(|e| self.expr(e));
                     self.line(format!("return{};", value.map_or(String::new(), |s| format!(" {s}"))));

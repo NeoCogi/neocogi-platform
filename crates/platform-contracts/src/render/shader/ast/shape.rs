@@ -62,7 +62,7 @@ impl Parents {
 }
 
 /// Check complete ownership before the type checker can index a child directly.
-pub(super) fn validate(t: &ProgramTables, h: &ProgramHeader) -> Result<()> {
+pub(super) fn validate(t: &ProgramTables, h: &ProgramHeader, extended: bool) -> Result<()> {
     let mut cursor = Cursor::default();
     let mut statements = Parents::new(t.statements.len())?;
     let mut expressions = Parents::new(t.expressions.len())?;
@@ -115,6 +115,14 @@ pub(super) fn validate(t: &ProgramTables, h: &ProgramHeader) -> Result<()> {
                     root(condition)?;
                     block(then_block)?;
                     block(else_block)?;
+                }
+                Call { function, args: list } => {
+                    require(extended && (function.index as usize) < index)?;
+                    called[function.index as usize] = true;
+                    for slot in span(list.first, list.count, args.clone())? {
+                        operands.attach(slot, 1)?;
+                        root(t.operands[slot])?;
+                    }
                 }
                 Return(value) => {
                     if let Some(value) = Option::from(value) {

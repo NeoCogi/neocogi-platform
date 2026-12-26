@@ -159,6 +159,7 @@ impl Writer<'_, Wgsl> {
             .collect::<Vec<_>>()
             .join(", ");
         let result = self.m.field(f.result_type, f.result_binding.into());
+        let void = result.ty == Ty::Void;
         let packed = vertex.then_some(&rows);
         if let Ty::Struct(i) = result.ty {
             for (j, member) in self.m.members(i).iter().enumerate() {
@@ -171,7 +172,7 @@ impl Writer<'_, Wgsl> {
                     &mut stores,
                 );
             }
-        } else {
+        } else if !void {
             self.output_leaf(result, "b0", "nc_value", packed, &mut outputs, &mut stores);
         }
         let params = if inputs.is_empty() {
@@ -184,6 +185,12 @@ impl Writer<'_, Wgsl> {
             self.line("}");
             "nc_in: nc_inputs"
         };
+        if void {
+            self.line(format!("@fragment fn nc_main({params}) {{"));
+            self.line(format!("nc_f{}({arguments});", f.symbol_ordinal));
+            self.line("}");
+            return;
+        }
         self.line("struct nc_outputs {");
         for decl in outputs {
             self.line(decl);

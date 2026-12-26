@@ -277,7 +277,7 @@ fn every_variant_crosses_the_generated_method_buffers() {
         Swizzle { base, lanes: [2, 1, 3, 0], count: 3 },
         Index { base, index: child, count: 7 },
         Construct(args),
-        Call { function: FunctionId { index: 3 }, args },
+        ProgramExprKind::Call { function: FunctionId { index: 3 }, args },
     ];
     for op in [ProgramUnary::Negate, ProgramUnary::Not, ProgramUnary::Complement] {
         kinds.push(Unary { op, operand: base });
@@ -367,6 +367,7 @@ fn every_variant_crosses_the_generated_method_buffers() {
             then_block: block,
             else_block: StatementSpan { first: StmtId { index: 0 }, count: 0 },
         },
+        ProgramStatement::Call { function: FunctionId { index: 3 }, args },
         Return(None.into()),
         Return(Some(child).into()),
         While { condition: base, body: block },

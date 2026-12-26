@@ -225,7 +225,7 @@ impl<'a> ProgramView<'a> {
         require(header == tables.header(header.stage, header.entry, header.original_function_count)?)?;
         let name = std::str::from_utf8(&tables.strings).map_err(|_| NC_E_INVALID_ARG)?;
         require(!name.as_bytes()[0].is_ascii_digit() && name.bytes().all(|b| b.is_ascii_alphanumeric() || b == b'_'))?;
-        shape::validate(tables, &header)?;
+        shape::validate(tables, &header, extended)?;
         layout::validate(tables, &header, extended)?;
         for &expression in &tables.expressions {
             expression::validate(tables, expression)?;

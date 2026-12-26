@@ -99,9 +99,9 @@ the native entry.
 | `(struct NAME (FIELD TYPE [ATTRS...])...)` | Ordered value structure; referenced types are declared first. |
 | `(uniform NAME TYPE STAGE SLOT)` | Named structure with portable WGSL/std140 layout, at most 16 KiB. |
 | `(texture NAME STAGE SLOT [COUNT])` | Read-only float 2D texture with a paired sampler. Extended rendering accepts an optional count of consecutive pairs. |
-| `(fn NAME (PARAMS...) (returns TYPE) BODY...)` | Value-returning helper, with forward function calls and no recursion. |
+| `(fn NAME (PARAMS...) (returns TYPE) BODY...)` | Helper with forward calls and no recursion. Extended builds permit calls to `void` helpers. |
 | `(vertex NAME (PARAMS...) (returns TYPE [ATTRS...]) BODY...)` | Vertex entry requiring exactly one position builtin. |
-| `(fragment NAME (PARAMS...) (returns TYPE [ATTRS...]) BODY...)` | Fragment entry requiring exactly one vec4 color at location zero. |
+| `(fragment NAME (PARAMS...) (returns TYPE [ATTRS...]) BODY...)` | Fragment entry returning one vec4 at location zero or an unbound `void` in extended builds. |
 
 STAGE is `vertex` or `fragment`. Parameters use `(NAME TYPE [ATTRS...])`. Interface attributes are `(location N)`,
 `(builtin position|vertex_index|instance_index|front_facing)`, and
@@ -112,7 +112,8 @@ represent the complete requested portable contract. User locations admit `f32`, 
 scalars or vectors, with no duplicate IDs in one stage and direction.
 Vertex attributes use locations 0–15. Extended vertex outputs and fragment
 inputs use logical IDs 0–63. Compact stages keep direct varyings 0–15.
-A fragment currently emits one color at location zero.
+An output-free fragment has no output locations. Its pipeline must disable
+color writes. It still runs per fragment and can affect fixed-function depth.
 Entry structures use directly bound members. Nested IO structures and
 IO attributes on helper signatures reject.
 
@@ -193,6 +194,27 @@ be a boolean literal. Structure members use explicit
 member selection and can use those names. Assignment requires a mutable local or its member,
 single component, or indexed element. Resource writes and mutable globals are
 absent. Conditions are bool; every path of a value-returning function must return.
+
+With `extended-rendering` a statement can call a void helper. The Python-like
+form is a bare invocation such as `consume(p)`.
+
+```lisp
+(module
+  (fn consume ((p f32)) (returns void)
+    (if (< p 0.5) (then (return))))
+  (fragment fs ((alpha f32 (location 0))) (returns void)
+    (call consume alpha)))
+```
+
+Every surviving path ends in an explicit `Return(None)` after lowering
+void fallthrough. A statement call evaluates its arguments once from left
+to right. Its `ProgramStatement::Call` owns a range in the caller's operand
+table. Both kinds of calls contribute to resource use, stage restrictions
+and reachability. The reader checks the callee comes first, each operand
+belongs to this call, types match, and the result is void for a statement
+or non-void for a value. An unbound void result never creates a local,
+output variable or empty result structure. SPIR-V still requires a result
+ID on the void `OpFunctionCall` instruction.
 
 In S-expressions, `index` in operator position always selects a subscript.
 It cannot name a helper or structure, even an unused one. It can name fields,

@@ -322,3 +322,31 @@ def fs() -> location[vec4, 0]:
         invalid(&python.replace("fs()", "fs(i: builtin[vec4, position])").replace("1 + 1", "i32(i.x)"));
     }
 }
+
+/// A bare call is valid only for a void helper. Falling off the end of
+/// a Python-like function yields the same program as an explicit return.
+#[test]
+fn void_statement_calls_share_the_checked_representation() {
+    let s = "def consume(p: vec2):\n    if p.x < 0.0:\n        return\n@fragment\ndef fs(q: location[vec2, 0]):\n    consume(q)\n";
+    let sexp = "(module (fn consume ((p vec2)) (returns void) (if (< (. p x) 0.0) (then (return))) (return))
+         (fragment fs ((q vec2 (location 0))) (returns void) (call consume q) (return)))";
+    for target in targets() {
+        let compiler = Compiler::new(target).unwrap();
+        let stage = GpuShaderStage::Fragment;
+        if cfg!(feature = "extended-rendering") {
+            let a = compile(target, stage, s, "fs");
+            let b = compile(target, stage, sexp, "fs");
+            assert!(a.outputs.is_empty());
+            assert_eq!(a.code, b.code);
+            validate(&a);
+        } else {
+            assert!(compiler.compile(stage, s, "fs", MAX_SHADER_ARTIFACT_BYTES).is_err());
+        }
+        for bad in ["q", "abs(q)", "consume()", "value = consume(q)", "consume(q) = q"] {
+            assert!(
+                compiler.compile(stage, &s.replace("consume(q)", bad), "fs", MAX_SHADER_ARTIFACT_BYTES).is_err(),
+                "{bad}"
+            );
+        }
+    }
+}

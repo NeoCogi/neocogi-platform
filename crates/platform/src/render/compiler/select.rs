@@ -30,6 +30,12 @@ fn visit(t: &ProgramTables, index: usize, seen: &mut [bool; MAX_DECLARATIONS], o
             calls[function.index as usize] = true;
         }
     }
+    #[cfg(feature = "extended-rendering")]
+    for &s in t.block(t.functions[index].statements) {
+        if let ProgramStatement::Call { function, .. } = s {
+            calls[function.index as usize] = true;
+        }
+    }
     for (callee, &active) in calls[..t.functions.len()].iter().enumerate() {
         if active {
             visit(t, callee, seen, order);
@@ -52,25 +58,39 @@ pub(super) fn active_resources(t: &ProgramTables, index: usize) -> Result<super:
     let mut consumed = [0u16; MAX_DECLARATIONS];
     for i in order {
         let f = t.functions[i];
-        for e in expressions(t, f) {
-            let (args, mask) = match e.kind {
-                E::Resource(r) if !matches!(t.kind(e.type_id), ProgramType::Texture { .. }) => {
-                    active.insert(r.index as usize);
-                    continue;
-                }
-                E::Call { function, args } => (args, consumed[function.index as usize]),
-                E::Builtin { args, .. } => (args, 1),
-                _ => continue,
-            };
+        let mut parameters = 0u16;
+        let mut observe = |args: OperandSpan, mask: u16| -> Result<()> {
             for (position, &id) in t.arguments(args).iter().enumerate() {
                 if mask & (1 << position) == 0 || !matches!(t.result(id), ProgramType::Texture { .. }) {
                     continue;
                 }
                 match t.expression(id).kind {
                     E::Resource(r) => active.insert(r.index as usize),
-                    E::Local(l) => consumed[i] |= 1 << (l.index - f.locals.first.index),
+                    E::Local(l) => parameters |= 1 << (l.index - f.locals.first.index),
                     _ => return Err(CompileError::Invalid("invalid texture argument".into())),
                 }
+            }
+            Ok(())
+        };
+        for e in expressions(t, f) {
+            let (args, mask) = match e.kind {
+                E::Call { function, args } => (args, consumed[function.index as usize]),
+                E::Builtin { args, .. } => (args, 1),
+                _ => continue,
+            };
+            observe(args, mask)?;
+        }
+        for &s in t.block(f.statements) {
+            if let ProgramStatement::Call { function, args } = s {
+                observe(args, consumed[function.index as usize])?;
+            }
+        }
+        consumed[i] = parameters;
+        for e in expressions(t, f) {
+            if let E::Resource(r) = e.kind
+                && !matches!(t.kind(e.type_id), ProgramType::Texture { .. })
+            {
+                active.insert(r.index as usize);
             }
         }
     }
@@ -111,9 +131,13 @@ impl Move {
         StatementSpan { first: StmtId { index }, ..span }
     }
     /// Translate every structural edge. No source-local ID survives.
-    fn statement(&self, s: ProgramStatement) -> ProgramStatement {
+    fn statement(&self, s: ProgramStatement, functions: &[Option<FunctionId>]) -> Result<ProgramStatement> {
         use ProgramStatement::*;
-        match s {
+        Ok(match s {
+            Call { function, args } => Call {
+                function: mapped(functions, function.index)?,
+                args: self.operands(args),
+            },
             Let { local, initializer } => Let {
                 local: self.local(local),
                 initializer: Option::<ExprId>::from(initializer).map(|v| self.expr(v)).into(),
@@ -141,7 +165,7 @@ impl Move {
                 body: self.block(body),
             },
             Break | Continue => s,
-        }
+        })
     }
 }
 
@@ -304,7 +328,9 @@ impl Selection<'_> {
                 ..expr
             });
         }
-        d.statements.extend(src.block(old.statements).iter().map(|&s| m.statement(s)));
+        for &s in src.block(old.statements) {
+            d.statements.push(m.statement(s, &self.functions)?);
+        }
         let id = FunctionId { index: push(&mut d.functions, new)? };
         self.functions[i] = Some(id);
         Ok(id)

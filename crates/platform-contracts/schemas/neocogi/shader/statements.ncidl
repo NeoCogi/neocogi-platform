@@ -15,6 +15,8 @@ enum ProgramStatement: u8 {
     Store { destination: ExprId, value: ExprId },
     /// Scalar condition and two lexical branches.
     If { condition: ExprId, then_block: StatementSpan, else_block: StatementSpan },
+    /// Evaluate arguments in source order and invoke a void helper for its effects.
+    Call { function: FunctionId, args: OperandSpan },
     /// Optional result matching the function signature.
     Return(ComOption<ExprId>),
     /// Reevaluated scalar condition and lexical body.

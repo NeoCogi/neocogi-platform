@@ -481,6 +481,8 @@ pub(crate) fn primitive_block(gpu: &mut IRenderDeviceWrapper, resources: &ComArc
                 (vec3 1.0) (vec3 1.0) (vec3 1.0) (vec3 1.0) (vec3 1.0) (vec3 1.0)
                 (vec3 1.0) (vec3 1.0) (vec3 1.0) (vec3 1.0) (vec3 1.0) (vec3 1.0)
                 (vec3 1.0) (vec3 1.0) (vec3 1.0) (vec3 1.0) (vec3 1.0)))))
+    (fn consume ((alpha f32)) (returns void) (if (< alpha 0.5) (then (return))))
+    (fragment no_color ((v f32 (location 1)) (dead f32 (location 0))) (returns void) (call consume v))
     (fragment fsflat ((v Out)) (returns vec4 (location 0))
       (let total (+ (+ (+ (+ (+ (+ (+ (+ (+ (+ (+ (+ (+ (+ (+ (+ (. v v0) (. v v1)) (. v v2)) (. v v3)) (. v v4)) (. v v5)) (. v v6)) (. v v7)) (. v v8)) (. v v9)) (. v v10)) (. v v11)) (. v v12)) (. v v13)) (. v v14)) (. v v15)) (. v v16)))
       (return (vec4 (/ (f32 (. v id)) 16.0) (* (/ total 136.0) (. (index (index (. v basis) 1) 2) y)) (/ (- (. v v16) (. v v0)) 16.0) 1.0)))
@@ -618,6 +620,35 @@ pub(crate) fn primitive_block(gpu: &mut IRenderDeviceWrapper, resources: &ComArc
     fetch_points(gpu, resources, &mut view);
     all_bindings(gpu, resources, &mut view);
     array_bindings(gpu, resources, &mut view);
+
+    // Exercise an output-free fragment stage after the known color pattern.
+    // The unused input forces projection and the WGSL entry wrapper.
+    let fs = gpu
+        .create_shader(
+            resources.as_com_ref(),
+            GpuShaderStage::Fragment,
+            source.as_com_ref(),
+            NcCopyFromBufferOffset::new(0, b"no_color"),
+        )
+        .unwrap();
+    for color_write in [1, 0] {
+        let desc = PipelineDesc {
+            state: GpuPipelineInfo { color_write, ..Default::default() },
+            ..Default::default()
+        }
+        .source()
+        .unwrap();
+        let pipeline = gpu
+            .create_pipeline(resources.as_com_ref(), desc.as_com_ref(), flat_vs.as_com_ref(), fs.as_com_ref())
+            .into_result();
+        if color_write != 0 {
+            assert_eq!(pipeline.err(), Some(neocogi_com_sdk::NC_E_INVALID_ARG));
+            continue;
+        }
+        let pipeline = pipeline.unwrap();
+        gpu.bind_pipeline(view.as_com_mut(), pipeline.as_com_ref()).into_result().unwrap();
+        gpu.draw(view.as_com_mut(), 3, 1, 7).into_result().unwrap();
+    }
     gpu.end_view(view.as_com_mut()).into_result().unwrap();
     let block = gpu.take_block(frame.as_com_mut()).into_result().unwrap();
     gpu.end_frame(frame.as_com_mut()).into_result().unwrap();

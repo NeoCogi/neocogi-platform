@@ -789,9 +789,14 @@ backend target before requesting that artifact. See
 [shader compilation](SHADER_COMPILATION.md) for the complete boundary. No public native binary bypasses the
 profile. Vertex and fragment stages support read-only uniform blocks and paired
 non-comparison sampled 2D float textures/samplers. Storage, atomics, compute,
-workgroup state, binding arrays and additional color attachments are rejected,
-including unused declarations. A fragment entry emits exactly one `vec4<f32>`
-color at location zero. Location leaves use f32, i32 or u32 scalars or vectors.
+workgroup state and additional color attachments are rejected, including
+unused declarations. Extended rendering supports statically indexed arrays
+of paired textures. A color-producing fragment entry emits one `vec4<f32>`
+at location zero. An extended fragment entry may instead return `void`.
+Set `GpuPipelineInfo.color_write` to zero in that case. The pipeline rejects
+any enabled channel before native preparation. The fragment stage runs with
+the ordinary depth test and write permissions of the target.
+Location leaves use f32, i32 or u32 scalars or vectors.
 Extended vertex and interstage declarations may group those leaves into
 matrices and arrays. Bind a separate attribute for each vertex input column
 in array index order. A `mat3` at location 13 uses locations 13, 14 and 15.

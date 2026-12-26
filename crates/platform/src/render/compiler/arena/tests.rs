@@ -362,3 +362,71 @@ fn checked_and_imported_operation_signatures_agree() {
         assert!(Module::validate(&syntax::parse(&text).unwrap()).is_err(), "{invalid}");
     }
 }
+
+/// Statement calls own their argument occurrences and may reach only
+/// preceding, void, type-compatible helpers. Check the bulk ABI first.
+#[cfg(feature = "extended-rendering")]
+#[test]
+fn void_statement_calls_check_each_structural_and_type_edge() {
+    let s = "(module
+        (fragment fs ((p f32 (location 0))) (returns void)
+            (call sink p) (call flag true) (call sink (read p)))
+        (fn read ((x f32)) (returns f32) (return x))
+        (fn sink ((x f32)) (returns void) (let v x))
+        (fn flag ((x bool)) (returns void) (return)))";
+    let checked = Module::validate(&syntax::parse(s).unwrap()).unwrap();
+    let program = select::freeze(&optimize::run(&checked.rows).unwrap(), 0, GpuShaderStage::Fragment, "fs").unwrap();
+    let program: ComArc<IShaderProgramV2Abi> = ComArc::new(program);
+    let (header, mut t) = ProgramTables::read(&program).unwrap();
+    ProgramView::new(header, &t).unwrap();
+    assert!(ProgramView::for_writer(header, &t, false).is_err());
+    let entry = t.functions[header.entry.index as usize];
+    assert_eq!(t.kind(entry.result_type), ProgramType::Void);
+    assert_eq!(entry.body.count, 4);
+    let start = entry.body.first.index as usize;
+    let call = t.statements[start];
+    let ProgramStatement::Call { function, args } = call else { panic!() };
+    assert_eq!(function.index, 1);
+    assert_eq!(args.count, 1);
+    let ProgramStatement::Return(value) = t.statements[start + 3] else { panic!() };
+    assert!(Option::<ExprId>::from(value).is_none());
+    for index in [0, 2, header.entry.index, u32::MAX] {
+        t.statements[start] = ProgramStatement::Call { function: FunctionId { index }, args };
+        assert!(ProgramView::new(header, &t).is_err());
+    }
+    for span in [
+        OperandSpan { count: 0, ..args },
+        OperandSpan { first: args.first + 1, ..args },
+        OperandSpan { count: u32::MAX, ..args },
+        OperandSpan { first: 0, ..args },
+    ] {
+        if span == args {
+            continue;
+        }
+        t.statements[start] = ProgramStatement::Call { function, args: span };
+        assert!(ProgramView::new(header, &t).is_err());
+    }
+    t.statements[start] = call;
+    let binding = t.locals[entry.locals.first.index as usize].binding;
+    t.functions[header.entry.index as usize].result_binding = binding;
+    assert!(ProgramView::new(header, &t).is_err());
+    t.functions[header.entry.index as usize].result_binding = None.into();
+    ProgramView::new(header, &t).unwrap();
+
+    // Legal source fallthrough must already be normalized in V2. Remove
+    // exactly the final return without leaving any unclaimed table rows.
+    let entry = &mut t.functions[header.entry.index as usize];
+    entry.body.count -= 1;
+    entry.statements.count -= 1;
+    t.statements.pop();
+    assert!(
+        ProgramView::new(
+            ProgramHeader {
+                statement_count: header.statement_count - 1,
+                ..header
+            },
+            &t
+        )
+        .is_err()
+    );
+}

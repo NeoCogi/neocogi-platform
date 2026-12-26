@@ -30,6 +30,11 @@ impl Rewrite<'_> {
     pub(super) fn optional_expansion_fits(&self, f: ProgramFunction) -> bool {
         let start = f.expressions.first.index as usize;
         !self.template
+            && !self
+                .src
+                .block(f.statements)
+                .iter()
+                .any(|s| matches!(*s, S::Call {function, ..} if self.has_textures(self.src.functions[function.index as usize])))
             && self.src.block(f.statements).iter().filter(|s| matches!(s, S::Return(_))).count() <= MAX_RETURN_GUARDS - self.return_guards
             && !self.src.expressions[start..][..f.expressions.count as usize]
                 .iter()
@@ -45,7 +50,7 @@ impl Rewrite<'_> {
     /// Texture arguments are side-effect-free references. Lower the remaining
     /// values with the normal left-to-right spill and early-return rules.
     /// Charge before descending, including nested calls in value arguments.
-    pub(super) fn specialize(&mut self, f: ProgramFunction, args: &[ExprId], scope: Scope) -> Result<Lowered> {
+    pub(super) fn specialize(&mut self, f: ProgramFunction, args: &[ExprId], scope: Scope) -> Result<(Vec<S>, Option<ExprId>)> {
         let charge = cost(&f);
         if self.depth >= MAX_DEPTH || charge > self.remaining {
             return Err(CompileError::Invalid("texture helper exceeds the shader expansion limit".into()));

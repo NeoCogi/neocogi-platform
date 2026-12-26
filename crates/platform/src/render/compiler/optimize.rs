@@ -39,8 +39,8 @@ type Lowered = (Vec<S>, ExprId);
 struct Exit {
     /// Mutable scalar set by each return.
     returned: LocalId,
-    /// Mutable result copied before setting the flag.
-    result: LocalId,
+    /// Mutable result copied before setting the flag for a value helper.
+    result: Option<LocalId>,
 }
 
 /// All value locals in an expansion are consecutive, including shadowed and
@@ -397,7 +397,8 @@ impl Rewrite<'_> {
                 let f = t.functions[function.index as usize];
                 #[cfg(feature = "extended-rendering")]
                 if !self.template && self.has_textures(f) {
-                    return self.specialize(f, t.arguments(args), scope);
+                    let (before, value) = self.specialize(f, t.arguments(args), scope)?;
+                    return Ok((before, value.expect("checked value call")));
                 }
                 let values = self.operands(t.arguments(args), scope, &mut out)?;
                 let charge = cost(&f);
@@ -412,7 +413,7 @@ impl Rewrite<'_> {
                 let expand = expand && self.optional_expansion_fits(f);
                 if expand {
                     self.remaining -= charge;
-                    let result = self.expand(f, values, &mut out)?;
+                    let result = self.expand(f, values, &mut out)?.expect("checked aggregate call");
                     return Ok((out, result));
                 }
                 E::Call { function, args: self.arguments(values)? }
@@ -424,7 +425,7 @@ impl Rewrite<'_> {
     /// Inline only helpers admitted by the shared budget. Scoped parameters
     /// of value type get one fresh local and one eager binding. Results escape
     /// only after the caller's result has been established.
-    fn expand(&mut self, f: ProgramFunction, args: Vec<ExprId>, out: &mut Vec<S>) -> Result<ExprId> {
+    fn expand(&mut self, f: ProgramFunction, args: Vec<ExprId>, out: &mut Vec<S>) -> Result<Option<ExprId>> {
         let mut scope = self.bind(f.locals, true)?;
         for (i, value) in args.into_iter().enumerate() {
             let local = LocalId { index: scope.first.index + count(i)? };
@@ -447,10 +448,9 @@ impl Rewrite<'_> {
             extend(out, self.block(prefix, scope)?)?;
             let (before, value) = self.expression(id, scope)?;
             extend(out, before)?;
-            value
+            Some(value)
         } else {
             let returned = self.temporary(self.boolean, true)?;
-            let result = self.temporary(f.result_type, true)?;
             push(
                 out,
                 S::Let {
@@ -458,10 +458,16 @@ impl Rewrite<'_> {
                     initializer: Some(self.boolean(false)?).into(),
                 },
             )?;
-            push(out, S::Let { local: result, initializer: None.into() })?;
+            let result = if cfg!(feature = "extended-rendering") && self.src.kind(f.result_type) == ProgramType::Void {
+                None
+            } else {
+                let local = self.temporary(f.result_type, true)?;
+                push(out, S::Let { local, initializer: None.into() })?;
+                Some(local)
+            };
             scope.exit = Some(Exit { returned, result });
             extend(out, self.block(stmts, scope)?)?;
-            self.local(result)?
+            result.map(|id| self.local(id)).transpose()?
         };
         self.depth -= 1;
         Ok(result)
@@ -551,6 +557,25 @@ impl Rewrite<'_> {
                     let destination = self.lvalue(destination, scope, &mut out)?;
                     push(&mut out, S::Store { destination, value })?;
                 }
+                S::Call { function, args } => {
+                    #[cfg(feature = "extended-rendering")]
+                    {
+                        let f = t.functions[function.index as usize];
+                        if !self.template && self.has_textures(f) {
+                            let (body, value) = self.specialize(f, t.arguments(args), scope)?;
+                            debug_assert!(value.is_none());
+                            extend(&mut out, body)?;
+                        } else {
+                            let values = self.operands(t.arguments(args), scope, &mut out)?;
+                            push(&mut out, S::Call { function, args: self.arguments(values)? })?;
+                        }
+                    }
+                    #[cfg(not(feature = "extended-rendering"))]
+                    {
+                        let _ = (function, args);
+                        return Err(CompileError::Unavailable);
+                    }
+                }
                 S::Return(value) => {
                     let value = if let Some(id) = Option::<ExprId>::from(value) {
                         let (before, value) = self.expression(id, scope)?;
@@ -560,13 +585,15 @@ impl Rewrite<'_> {
                         None
                     };
                     if let Some(exit) = scope.exit {
-                        push(
-                            &mut out,
-                            S::Store {
-                                destination: self.local(exit.result)?,
-                                value: value.expect("expanded nonvoid helper"),
-                            },
-                        )?;
+                        if let Some(result) = exit.result {
+                            push(
+                                &mut out,
+                                S::Store {
+                                    destination: self.local(result)?,
+                                    value: value.expect("expanded nonvoid helper"),
+                                },
+                            )?;
+                        }
                         push(
                             &mut out,
                             S::Store {

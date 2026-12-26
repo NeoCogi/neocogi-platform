@@ -573,6 +573,10 @@ impl Writer<'_> {
                         b.op(Op::Label, &[merge]);
                     }
                 }
+                S::Call { function, args } => {
+                    // OpFunctionCall requires a result ID even for OpTypeVoid.
+                    self.call(b, &Ty::Void, function, args);
+                }
                 S::Return(v) => {
                     let value = Option::<ExprId>::from(v);
                     if let Some(e) = value {
@@ -907,17 +911,19 @@ impl Writer<'_> {
                 self.binary(b, Binary::from_tag(op), ty, (self.m.result(a), left), (self.m.result(c), right))
             }
             E::Construct(args) => self.construct(b, ty, self.m.rows.arguments(args)),
-            E::Call { function, args } => {
-                let args = self.m.rows.arguments(args);
-                let mut operands = vec![self.function_ids[function.index as usize]];
-                for &a in args {
-                    operands.push(self.expr(b, a));
-                }
-                self.value(b, Op::FunctionCall, ty, &operands)
-            }
+            E::Call { function, args } => self.call(b, ty, function, args),
             E::Builtin { op, args } => self.intrinsic(b, Builtin::from_tag(op), ty, self.m.rows.arguments(args)),
         }
     }
+    /// Emit a single invocation after all of its argument instructions.
+    fn call(&mut self, b: &mut Body, ty: &Ty, function: FunctionId, args: OperandSpan) -> u32 {
+        let mut operands = vec![self.function_ids[function.index as usize]];
+        for &a in self.m.rows.arguments(args) {
+            operands.push(self.expr(b, a));
+        }
+        self.value(b, Op::FunctionCall, ty, &operands)
+    }
+
     /// Scalar conversions and component packing emit exact SPIR-V constructor shapes.
     fn construct(&mut self, b: &mut Body, t: &Ty, args: &[ExprId]) -> u32 {
         if matches!(t, Ty::Scalar(_)) || (args.len() == 1 && self.m.result(args[0]).lanes() == t.lanes() && matches!(t, Ty::Vector(..))) {
@@ -1364,7 +1370,9 @@ impl Writer<'_> {
         }
         let output = self.m.field(f.result_type, f.result_binding.into());
         let result = self.value(&mut b, Op::FunctionCall, &output.ty, &args);
-        self.output(&mut b, &output, result);
+        if !cfg!(feature = "extended-rendering") || output.ty != Ty::Void {
+            self.output(&mut b, &output, result);
+        }
         // One vertex module can serve multiple primitive pipelines. Vulkan
         // point lists require a defined PointSize even at the default width.
         if self.stage == GpuShaderStage::Vertex {

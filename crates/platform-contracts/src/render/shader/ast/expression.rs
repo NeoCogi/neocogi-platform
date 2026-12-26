@@ -205,6 +205,16 @@ fn runtime(t: &ProgramTables, e: ProgramExpression, ty: T) -> bool {
     }
 }
 
+/// Both call forms use a callee-first function ID and an exactly typed
+/// argument list. The parent checks the required result separately.
+pub(super) fn call_arguments(t: &ProgramTables, f: &ProgramFunction, args: OperandSpan) -> bool {
+    args.count == f.parameter_count
+        && t.arguments(args)
+            .iter()
+            .zip(t.declarations(f.locals))
+            .all(|(id, param)| t.expression(*id).type_id == param.type_id)
+}
+
 /// Check one bottom-up row after structural and type admission. Never follow
 /// a member, lane or intrinsic argument before validating its relative index.
 pub(super) fn validate(t: &ProgramTables, e: ProgramExpression) -> Result<()> {
@@ -260,12 +270,7 @@ pub(super) fn validate(t: &ProgramTables, e: ProgramExpression) -> Result<()> {
         Construct(args) => valid_constructor(t, ty, t.arguments(args)),
         Call { function, args } => {
             let f = t.functions[function.index as usize];
-            f.result_type == e.type_id
-                && args.count == f.parameter_count
-                && t.arguments(args)
-                    .iter()
-                    .zip(t.declarations(f.locals))
-                    .all(|(id, param)| t.expression(*id).type_id == param.type_id)
+            f.result_type == e.type_id && call_arguments(t, &f, args)
         }
         Builtin { op, args } => builtin_type(t, op, t.arguments(args)) == Some(ty),
     };

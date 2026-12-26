@@ -194,7 +194,8 @@ pub(super) fn validate(t: &ProgramTables, h: &ProgramHeader) -> Result<ImageUses
     for (i, f) in t.functions.iter().enumerate() {
         stack.try_reserve_exact(f.expressions.count as usize).map_err(|_| NC_E_OUT_OF_MEMORY)?;
         let void = t.kind(f.result_type) == T::Void;
-        require(exits(&facts, f.body)?.all || void)?;
+        // The frontend makes void fallthrough explicit before selection.
+        require(exits(&facts, f.body)?.all)?;
         live[f.locals.first.index as usize..][..f.parameter_count as usize].fill(State::Live);
         blocks.push(Block {
             span: f.body,
@@ -274,6 +275,16 @@ pub(super) fn validate(t: &ProgramTables, h: &ProgramHeader) -> Result<ImageUses
                     });
                 }
                 Stmt::Break | Stmt::Continue => require(in_loop)?,
+                Stmt::Call { function, args } => {
+                    let callee = &t.functions[function.index as usize];
+                    require(t.kind(callee.result_type) == T::Void && expression::call_arguments(t, callee, args))?;
+                    for &arg in t.arguments(args) {
+                        check(arg, conditional)?;
+                    }
+                    let restricted = effects.fragment[function.index as usize];
+                    require(!conditional || !restricted)?;
+                    effects.fragment[i] |= restricted;
+                }
                 Stmt::Return(value) => {
                     if let Some(id) = Option::<ExprId>::from(value) {
                         require(t.expression(id).type_id == f.result_type)?;

@@ -397,11 +397,12 @@ impl Writer<'_, Glsl> {
                 self.line(format!("{path} = {};", self.native_io(leaf.binding.as_ref().unwrap(), stage, true)));
             }
         }
-        self.line(format!(
-            "{} nc_result = nc_f{index}({});",
-            self.ty(&result.ty),
-            (0..f.parameter_count).map(|i| format!("nc_arg{i}")).collect::<Vec<_>>().join(", ")
-        ));
+        let args = (0..f.parameter_count).map(|i| format!("nc_arg{i}")).collect::<Vec<_>>().join(", ");
+        if result.ty == Ty::Void {
+            self.line(format!("nc_f{index}({args});"));
+        } else {
+            self.line(format!("{} nc_result = nc_f{index}({args});", self.ty(&result.ty)));
+        }
         let mut leaves = Vec::new();
         self.leaves(&result, "nc_result".into(), &mut leaves);
         for (leaf, path) in leaves {

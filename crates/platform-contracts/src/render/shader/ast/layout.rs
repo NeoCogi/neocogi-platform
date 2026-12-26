@@ -179,6 +179,10 @@ pub(super) fn validate(t: &ProgramTables, h: &ProgramHeader, extended: bool) -> 
                 aggregates: extended,
                 ..Default::default()
             };
+            if extended && h.stage == GpuShaderStage::Fragment && t.kind(f.result_type) == T::Void {
+                require(Option::<ProgramBinding>::from(f.result_binding).is_none())?;
+                continue;
+            }
             output.field(t, f.result_type, f.result_binding.into(), h.stage, false)?;
             if !extended {
                 require((input.locations | output.locations) <= u64::from(u16::MAX))?;

@@ -719,6 +719,7 @@ fn generated_wgsl_passes_native_module_validation() {
         programs.push((neocogi_platform_contracts::render::shader::testing::array_source(13), stage, entry));
         programs.push((neocogi_platform_contracts::render::shader::testing::binding_source(16, 12), stage, entry));
         if stage == GpuShaderStage::Fragment {
+            programs.push((VOID_CALL.into(), stage, entry));
             for name in ["fs", "whole", "empty"] {
                 programs.push((READS.into(), stage, name));
             }
@@ -1156,5 +1157,78 @@ fn opaque_arguments_follow_nested_calls_and_drop_unused_images() {
         reject(&singleton.replace("img texture", "img (array texture 2)"));
         reject(&singleton.replace("(fn read", "(struct texture (v f32)) (fn read"));
         reject(&singleton.replace("(fn read", "(fn dead ((x texture)) (returns texture) (return x)) (fn read"));
+    }
+}
+
+/// Forward call, early exit and a texture parameter in a fragment with no color.
+const VOID_CALL: &str = "(module
+        (texture image fragment 1 2)
+        (fragment fs ((p vec2 (location 0))) (returns void)
+            (call read (index image 1) p))
+        (fn consume ((color vec4)) (returns void)
+            (if (< (. color x) 0.0) (then (return))))
+        (fn read ((t texture) (p vec2)) (returns void)
+            (if (< (. p y) 0.0) (then (return)))
+            (call consume (sample-level t p 0.0))))";
+
+/// Output-free fragments may still read inputs, invoke a helper and write
+/// depth through fixed-function state. A void result cannot become a value.
+#[test]
+fn void_fragments_call_helpers_and_keep_live_bindings() {
+    let source = VOID_CALL;
+    let simple = "(module (fragment fs () (returns void) (return)))";
+    let call = "(module (fragment fs () (returns void) (call helper 0.5))
+        (fn helper ((a f32)) (returns void) (return)))";
+    for target in targets() {
+        let compiler = Compiler::new(target).unwrap();
+        let stage = GpuShaderStage::Fragment;
+        let reject = |s: &str| assert!(compiler.compile(stage, s, "fs", MAX_SHADER_ARTIFACT_BYTES).is_err(), "{s}");
+        if !cfg!(feature = "extended-rendering") {
+            reject(simple);
+            reject(&call.replace(
+                "fs () (returns void) (call helper 0.5)",
+                "fs () (returns vec4 (location 0)) (call helper 0.5) (return (vec4 0.0))",
+            ));
+            continue;
+        }
+        for text in [simple, call, source] {
+            let shader = compile_report(target, stage, "fs", text);
+            assert!(shader.outputs.is_empty());
+            validate(&shader);
+            if text == source {
+                assert_eq!(shader.textures[0].slots(), 1..3);
+                assert!(shader.textures[0].info.uses_sample);
+                assert_eq!(shader.inputs[0].location, 0);
+            }
+        }
+        for replacement in [
+            "(call)",
+            "(call missing)",
+            "(call fs)",
+            "(call helper)",
+            "(call helper 0)",
+            "(let v (helper 0.5))",
+            "(return (helper 0.5))",
+        ] {
+            reject(&call.replace("(call helper 0.5)", replacement));
+        }
+        reject(&call.replace("(returns void) (return)", "(returns f32) (return a)"));
+        reject(&call.replace("(return)", "(call helper a)"));
+        reject(&simple.replace("(returns void)", "(returns void (location 0))"));
+        reject(&source.replace("sample-level t p 0.0", "sample t p"));
+        reject(&source.replace("(texture image fragment", "(texture image vertex"));
+        let derivative = call.replace("(returns void) (return)", "(returns void) (let d (dpdx a))");
+        validate(&compile_report(target, stage, "fs", &derivative));
+        reject(&derivative.replace("(call helper 0.5)", "(if true (then (call helper 0.5)))"));
+        let vertex = derivative.replace(
+            "fragment fs () (returns void) (call helper 0.5)",
+            "vertex fs () (returns vec4 (builtin position)) (call helper 0.5) (return (vec4 1.0))",
+        );
+        assert!(compiler.compile(GpuShaderStage::Vertex, &vertex, "fs", MAX_SHADER_ARTIFACT_BYTES).is_err());
+        assert!(
+            compiler
+                .compile(GpuShaderStage::Vertex, &simple.replace("fragment", "vertex"), "fs", MAX_SHADER_ARTIFACT_BYTES)
+                .is_err()
+        );
     }
 }

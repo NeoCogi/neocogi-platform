@@ -422,6 +422,11 @@ impl<'a> Parser<'a> {
             }
             _ => {
                 let target = self.expression(0)?;
+                #[cfg(feature = "extended-rendering")]
+                if self.token().kind == Kind::Newline && target.list().ok().and_then(|v| v.first()).and_then(|n| n.atom().ok()) == Some("$call") {
+                    self.next();
+                    return Ok(vec![target]);
+                }
                 if !writable_path(&target) {
                     return Err(target.error("assignment requires a local name or a writable member/index path"));
                 }

@@ -357,6 +357,16 @@ impl Module {
             let Checker {
                 locals, resources, calls, fragment_only, ..
             } = checker;
+            #[cfg(feature = "extended-rendering")]
+            let statements = if returned {
+                statements
+            } else {
+                // The only permitted fallthrough is void. Give every survivor
+                // an explicit return in the serialized program.
+                let mut body = statements;
+                arena::push(&mut body, ProgramStatement::Return(None.into()))?;
+                body
+            };
             let body = arena.statements(statements)?;
             arena.finish(i, &module.functions[i], &locals, start, body)?;
             metadata.push((resources, calls, fragment_only));
@@ -579,9 +589,12 @@ impl Module {
             })
     }
 
-    /// Require vertex position or the complete single-color fragment result.
+    /// Require vertex position and a supported fragment result.
     fn interface(&self, f: &Function, stage: GpuShaderStage) -> Result<(), Diagnostic> {
         self.io(&f.params, stage, true)?;
+        if cfg!(feature = "extended-rendering") && stage == GpuShaderStage::Fragment && f.result.ty == Ty::Void && f.result.binding.is_none() {
+            return Ok(());
+        }
         if !self.io(std::slice::from_ref(&f.result), stage, false)? {
             return Err(Diagnostic {
                 offset: f.offset,
@@ -610,6 +623,7 @@ fn uniform_control(m: &Module, t: &ProgramTables, body: StatementSpan, mut condi
         let valid = |id| uniform_expression(m, t, id, conditional);
         let ok = match stmt {
             Let { initializer, .. } => Option::<ExprId>::from(initializer).is_none_or(valid),
+            Call { function, args } => (!conditional || !m.functions[function.index as usize].fragment_only) && t.arguments(args).iter().copied().all(valid),
             Return(value) => {
                 exits = true;
                 Option::<ExprId>::from(value).is_none_or(valid)
@@ -761,6 +775,33 @@ impl<'a, 'b> Checker<'a, 'b> {
             index: arena::push(&mut self.arena.rows.expressions, row)?,
         };
         Ok(Operand { ty, id })
+    }
+    /// Resolve argument types before authorizing either kind of helper call.
+    fn call(&mut self, node: &Node<'_>, i: usize, args: &[Operand], statement: bool) -> Result<OperandSpan, CheckError> {
+        let f = &self.module.functions[i];
+        if args.len() != f.params.len()
+            || args.iter().zip(&f.params).any(|(a, p)| {
+                if cfg!(feature = "extended-rendering") && matches!(p.ty, Ty::Texture(_)) {
+                    !matches!(a.ty, Ty::Texture(_))
+                        || !matches!(self.arena.rows.expression(a.id).kind, ProgramExprKind::Resource(_) | ProgramExprKind::Local(_))
+                } else {
+                    a.ty != p.ty
+                }
+            })
+        {
+            return Err(node.error("function argument types or count differ from declaration").into());
+        }
+        if (f.result.ty == Ty::Void) != statement {
+            return Err(node
+                .error(if statement {
+                    "statement call requires a void helper"
+                } else {
+                    "void function cannot be used as a value"
+                })
+                .into());
+        }
+        self.calls.insert(i);
+        self.arguments(args)
     }
     /// All argument children have already emitted their own nested lists.
     fn arguments(&mut self, args: &[Operand]) -> Result<OperandSpan, CheckError> {
@@ -979,6 +1020,25 @@ impl<'a, 'b> Checker<'a, 'b> {
                     ProgramStatement::While {
                         condition: condition.id,
                         body: self.arena.statements(body)?,
+                    }
+                }
+                #[cfg(feature = "extended-rendering")]
+                "call" | "$call" => {
+                    let name = v.get(1).ok_or_else(|| node.error("expected a void helper name"))?.atom()?;
+                    let i = self
+                        .module
+                        .functions
+                        .iter()
+                        .position(|f| f.name == name)
+                        .ok_or_else(|| node.error("a statement call requires a declared helper"))?;
+                    let mut args = Vec::new();
+                    arena::reserve(&mut args, v.len() - 2)?;
+                    for arg in &v[2..] {
+                        args.push(self.expr(arg)?);
+                    }
+                    ProgramStatement::Call {
+                        function: FunctionId { index: i as u32 },
+                        args: self.call(node, i, &args, true)?,
                     }
                 }
                 "break" | "continue" => {
@@ -1323,23 +1383,7 @@ impl<'a, 'b> Checker<'a, 'b> {
         }
         if let Some(i) = self.module.functions.iter().position(|f| Some(f.name.as_str()) == op) {
             let f = &self.module.functions[i];
-            if args.len() != f.params.len()
-                || args.iter().zip(&f.params).any(|(a, p)| {
-                    if cfg!(feature = "extended-rendering") && matches!(p.ty, Ty::Texture(_)) {
-                        !matches!(a.ty, Ty::Texture(_))
-                            || !matches!(self.arena.rows.expression(a.id).kind, ProgramExprKind::Resource(_) | ProgramExprKind::Local(_))
-                    } else {
-                        a.ty != p.ty
-                    }
-                })
-            {
-                return Err(node.error("function argument types or count differ from declaration").into());
-            }
-            if f.result.ty == Ty::Void {
-                return Err(node.error("void function cannot be used as a value").into());
-            }
-            self.calls.insert(i);
-            let span = self.arguments(&args)?;
+            let span = self.call(node, i, &args, false)?;
             return Ok((
                 self.emit(
                     f.result.ty.clone(),
