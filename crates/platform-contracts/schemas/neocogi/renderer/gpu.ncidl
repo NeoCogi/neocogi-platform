@@ -483,6 +483,16 @@ struct GpuImageLayout {
     slice_bytes: u64,
 }
 
+/// Selection of adjacent levels during minification.
+enum GpuMipmapFilter: u8 {
+    /// Always sample the base level. Preserve the minification decision.
+    None,
+    /// Sample the closest available mip.
+    Nearest,
+    /// Interpolate between consecutive levels.
+    Linear,
+}
+
 /// Immutable filtering and addressing state.
 struct GpuSamplerDesc {
     /// Minification filter.
@@ -493,6 +503,16 @@ struct GpuSamplerDesc {
     address_u: GpuAddressMode,
     /// Vertical addressing.
     address_v: GpuAddressMode,
+    /// Addressing of the third spatial coordinate.
+    address_w: GpuAddressMode,
+    /// Level selection independent of in-level filtering.
+    mipmap_filter: GpuMipmapFilter,
+    /// Finite lower bound on sampling LOD, relative to the base mip.
+    min_lod: f32,
+    /// Finite upper bound, greater than or equal to min_lod.
+    max_lod: f32,
+    /// Depth comparison required for a shadow declaration and forbidden otherwise.
+    compare: ComOption<GpuCompare>,
 }
 
 /// Source replacement or independent color and alpha blending.

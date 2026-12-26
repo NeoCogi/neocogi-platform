@@ -586,9 +586,13 @@ remainder carries the dividend's sign. A zero divisor yields zero, as does
 `i32::MIN % -1`. The rule applies independently to each scalar or vector lane
 in both frontends, including scalar broadcasts and eager selections.
 
-`(sample IMAGE UV)` and `(sample-level IMAGE UV 0.0)` use the declaration's paired
-sampler. `(load IMAGE INTEGER_VEC2)` and `(dimensions IMAGE)` operate at mip zero;
-other levels and count queries reject. A load or size query alone retains
+`(sample IMAGE UV)` and `(sample-level IMAGE UV LOD)` use the declaration's
+paired sampler. With `extended-rendering` the last operand is an arbitrary
+`f32` expression, including a varying such as `(+ (. uv x) 1.0)`.
+Python uses `sample_level(image, uv, uv.x + 1.0)`. Explicit levels need
+no implicit derivatives. Compact shaders require literal `0.0`.
+`(load IMAGE INTEGER_VEC2)` and `(dimensions IMAGE)` operate at mip zero.
+Other exact fetch levels and count queries reject. A load or size query alone retains
 the declared image and sampler pair in reflection and the pipeline.
 The draw must bind both objects even if the native shader only reads
 the image. `ShaderSampledTextureInfo` reports the union of `uses_sample`,

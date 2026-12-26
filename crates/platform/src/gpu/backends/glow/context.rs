@@ -267,6 +267,8 @@ impl Core {
             ("glGetIntegerv", std::ptr::null()),
             #[cfg(feature = "extended-rendering")]
             ("glGetFloatv", std::ptr::null()),
+            #[cfg(feature = "extended-rendering")]
+            ("glSamplerParameterf", std::ptr::null()),
         ];
         for (name, p) in &mut required {
             *p = resolve(&context, name)?;

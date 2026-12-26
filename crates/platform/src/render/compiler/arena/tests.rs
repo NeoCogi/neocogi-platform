@@ -356,6 +356,8 @@ fn checked_and_imported_operation_signatures_agree() {
         ("(all enabled)", "(all)"),
         ("(A p)", "(B p)"),
         ("(A p)", "(A q)"),
+        ("choice 0.0", "choice 1u"),
+        #[cfg(not(feature = "extended-rendering"))]
         ("choice 0.0", "choice 1.0"),
     ] {
         let text = s.replace(old, invalid);

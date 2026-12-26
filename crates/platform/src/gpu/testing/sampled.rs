@@ -40,7 +40,7 @@ fn block_fragment(
         )
         .into_result()
         .unwrap();
-    record_fragment(gpu, resources, root, texture.as_com_ref(), expression)
+    record_fragment(gpu, resources, root, texture.as_com_ref(), Default::default(), expression)
 }
 
 /// Sample an existing texture through actual shader/pipeline and COM recording calls.
@@ -50,7 +50,7 @@ pub fn buffer_block(
     root: Rect,
     texture: ComRef<'_, IGpuTextureAbi>,
 ) -> ComBox<IRenderViewBlockAbi> {
-    record_fragment(gpu, resources, root, texture, "(sample image (. v uv))")
+    record_fragment(gpu, resources, root, texture, Default::default(), "(sample image (. v uv))")
 }
 
 /// Recording owns immutable snapshots independently of how the caller created its texture.
@@ -59,6 +59,7 @@ fn record_fragment(
     resources: &ComArc<IRenderResourcesAbi>,
     root: Rect,
     texture: ComRef<'_, IGpuTextureAbi>,
+    sampling: GpuSamplerDesc,
     expression: &str,
 ) -> ComBox<IRenderViewBlockAbi> {
     let source = r#"(module
@@ -101,7 +102,7 @@ fn record_fragment(
         .create_pipeline(resources.as_com_ref(), desc.as_com_ref(), vs.as_com_ref(), fs.as_com_ref())
         .into_result()
         .unwrap();
-    let sampler = gpu.create_sampler(resources.as_com_ref(), GpuSamplerDesc::default()).into_result().unwrap();
+    let sampler = gpu.create_sampler(resources.as_com_ref(), sampling).into_result().unwrap();
     let mut frame = gpu.begin_frame().into_result().unwrap();
     let mut view = gpu
         .begin_view(frame.as_com_mut(), RenderViewRoot { local: root, target: root }, resources.as_com_ref())
@@ -118,34 +119,44 @@ fn record_fragment(
     block
 }
 
-/// Exact mip-zero read with one in-range result and adversarial signed/unsigned coordinates.
+/// Exact fetch or a controlled sample through the same native pixel test.
 pub struct LoadCase {
-    /// Coordinate scenario for diagnostics.
-    pub name: &'static str,
-    /// S-expression integer-vector coordinate expression.
-    coordinate: &'static str,
-    /// Whether the explicit coordinate guard must return transparent black.
-    pub outside: bool,
+    /// Scenario retained in pixel diagnostics.
+    name: &'static str,
+    /// Expected RGBA bytes before an opaque window overrides alpha.
+    expected: [u8; 4],
+    /// Operation and input that produced those bytes.
+    operation: Read,
+}
+/// The filter cases use distinct min and mag filters at a known
+/// distance from the nearest texel center. The selected level is zero.
+enum Read {
+    /// S-expression integer-vector coordinate.
+    Fetch(&'static str),
+    /// Implicit or explicit LOD with an independently clamped sampler.
+    Filter(GpuSamplerDesc, &'static str),
 }
 impl LoadCase {
-    /// An invalid coordinate must yield exactly zero. Only the opaque
-    /// window target overrides alpha. A valid UNORM read can round by one.
+    /// Guarded failures must give exact zeros. Color rounding may
+    /// change an in-range result by one UNORM step.
     pub fn assert_pixel(&self, actual: &[u8], opaque: bool) {
-        assert_eq!(actual.len(), 4);
-        if self.outside {
-            assert_eq!(actual, [0, 0, 0, if opaque { 255 } else { 0 }], "{} opaque={opaque}", self.name);
-        } else {
-            assert!(
-                actual.iter().zip([191, 63, 127, 255]).all(|(&a, b)| a.abs_diff(b) <= 1),
-                "{} opaque={opaque}: {actual:?}",
-                self.name
-            );
+        let mut expected = self.expected;
+        let tolerance = u8::from(expected != [0; 4]);
+        if opaque {
+            expected[3] = 255;
         }
+        assert_eq!(actual.len(), 4);
+        assert!(
+            actual.iter().zip(expected).all(|(&a, b)| a.abs_diff(b) <= tolerance),
+            "{} opaque={opaque}: {actual:?}, expected {expected:?}",
+            self.name
+        );
     }
 }
-/// Signed and unsigned boundary coordinates exercised through actual shaders.
+/// Signed and unsigned boundaries plus explicit minification and
+/// magnification with the same non-mipmapped checkerboard.
 pub fn load_cases() -> Vec<LoadCase> {
-    [
+    let mut cases = [
         ("signed origin", "(ivec2 0)", false),
         ("expanded origin", "(origin (mat2 (vec2 0.0) (vec2 1.0)))", false),
         ("unsigned origin", "(uvec2 0u)", false),
@@ -157,19 +168,105 @@ pub fn load_cases() -> Vec<LoadCase> {
         ("maximum unsigned", "(uvec2 4294967295u 0u)", true),
     ]
     .into_iter()
-    .map(|(name, coordinate, outside)| LoadCase { name, coordinate, outside })
-    .collect()
+    .map(|(name, coordinate, outside)| LoadCase {
+        name,
+        operation: Read::Fetch(coordinate),
+        expected: if outside { [0; 4] } else { [191, 63, 127, 255] },
+    })
+    .collect::<Vec<_>>();
+    for (min_filter, mag_filter) in [(GpuFilter::Nearest, GpuFilter::Linear), (GpuFilter::Linear, GpuFilter::Nearest)] {
+        let plain = GpuSamplerDesc {
+            min_filter,
+            mag_filter,
+            ..Default::default()
+        };
+        // At the center of any of the eight pixels along each axis,
+        // 16 * uv is an integer. Repeat preserves the desired fractional
+        // position while the gradient covers four texels per pixel.
+        let repeat = GpuSamplerDesc {
+            address_u: GpuAddressMode::Repeat,
+            address_v: GpuAddressMode::Repeat,
+            ..plain
+        };
+        for (name, sampler, expression, chosen) in [
+            ("implicit minification", repeat, "(sample image (+ (vec2 0.375) (* (. v uv) 16.0)))", min_filter),
+            ("implicit magnification", plain, "(sample image (vec2 0.375))", mag_filter),
+            #[cfg(feature = "extended-rendering")]
+            (
+                "nearest mip",
+                GpuSamplerDesc {
+                    mipmap_filter: GpuMipmapFilter::Nearest,
+                    ..repeat
+                },
+                "(sample image (+ (vec2 0.375) (* (. v uv) 16.0)))",
+                min_filter,
+            ),
+            #[cfg(feature = "extended-rendering")]
+            (
+                "linear mip",
+                GpuSamplerDesc {
+                    mipmap_filter: GpuMipmapFilter::Linear,
+                    ..repeat
+                },
+                "(sample image (+ (vec2 0.375) (* (. v uv) 16.0)))",
+                min_filter,
+            ),
+            #[cfg(feature = "extended-rendering")]
+            ("minify", plain, "(sample-level image (vec2 0.375) (+ 2.0 (. (. v uv) x)))", min_filter),
+            #[cfg(feature = "extended-rendering")]
+            ("magnify", plain, "(sample-level image (vec2 0.375) (- (. (. v uv) x) 3.0))", mag_filter),
+            #[cfg(feature = "extended-rendering")]
+            (
+                "force minification",
+                GpuSamplerDesc { min_lod: 2., ..plain },
+                "(sample-level image (vec2 0.375) (- 2.0))",
+                min_filter,
+            ),
+            #[cfg(feature = "extended-rendering")]
+            (
+                "force magnification",
+                GpuSamplerDesc { max_lod: -1., ..plain },
+                "(sample-level image (vec2 0.375) 2.0)",
+                mag_filter,
+            ),
+        ] {
+            // (0.375,0.375) gives bilinear weights 1/4 and 3/4
+            // on each axis. Only the two off-diagonal texels are white.
+            let v = if chosen == GpuFilter::Linear { 96 } else { 0 };
+            cases.push(LoadCase {
+                name,
+                operation: Read::Filter(sampler, expression),
+                expected: [v, v, v, 255],
+            });
+        }
+    }
+    cases
 }
-/// A fetch alone retains the declared pair, even when no native sampler is active.
+/// A fetch alone retains the pair. Filter probes always use a real sampler.
 pub fn load_block(gpu: &mut IRenderDeviceWrapper, resources: &ComArc<IRenderResourcesAbi>, case: &LoadCase) -> ComBox<IRenderViewBlockAbi> {
-    block_fragment(
-        gpu,
-        resources,
-        Rect { x: 0, y: 0, width: 8, height: 8 },
-        Size { width: 1, height: 1 },
-        Some(&[191, 63, 127, 255]),
-        &format!("(load image {})", case.coordinate),
-    )
+    let root = Rect { x: 0, y: 0, width: 8, height: 8 };
+    match case.operation {
+        Read::Fetch(coordinate) => block_fragment(
+            gpu,
+            resources,
+            root,
+            Size { width: 1, height: 1 },
+            Some(&[191, 63, 127, 255]),
+            &format!("(load image {coordinate})"),
+        ),
+        Read::Filter(sampler, expression) => {
+            let checker = Bytes::source(vec![0, 0, 0, 255, 255, 255, 255, 255, 255, 255, 255, 255, 0, 0, 0, 255]);
+            let texture = gpu
+                .create_texture(
+                    resources.as_com_ref(),
+                    GpuTextureDesc::sampled_2d(Size { width: 2, height: 2 }, GpuTextureFormat::Rgba8Unorm, GpuBufferUpdate::Static),
+                    neocogi_com_sdk::ComOption::Some(checker.as_com_ref()),
+                )
+                .into_result()
+                .unwrap();
+            record_fragment(gpu, resources, root, texture.as_com_ref(), sampler, expression)
+        }
+    }
 }
 
 /// One block exercises direct vertices, streamed U16 and all three index widths on the same instance-only pipeline.

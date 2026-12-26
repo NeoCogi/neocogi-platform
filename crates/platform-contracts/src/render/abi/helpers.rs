@@ -270,6 +270,11 @@ impl Default for GpuSamplerDesc {
             mag_filter: GpuFilter::Nearest,
             address_u: GpuAddressMode::Clamp,
             address_v: GpuAddressMode::Clamp,
+            address_w: GpuAddressMode::Clamp,
+            mipmap_filter: GpuMipmapFilter::None,
+            min_lod: -1000.,
+            max_lod: 1000.,
+            compare: neocogi_com_sdk::ComOption::None,
         }
     }
 }

@@ -717,12 +717,17 @@ impl Executor {
                 retired: self.sender(),
             });
             let desc = source.desc();
-            self.gl
-                .sampler_parameter_i32(value.raw, glow::TEXTURE_MIN_FILTER, filter(desc.min_filter) as i32);
+            self.gl.sampler_parameter_i32(value.raw, glow::TEXTURE_MIN_FILTER, min_filter(desc) as i32);
             self.gl
                 .sampler_parameter_i32(value.raw, glow::TEXTURE_MAG_FILTER, filter(desc.mag_filter) as i32);
             self.gl.sampler_parameter_i32(value.raw, glow::TEXTURE_WRAP_S, address(desc.address_u) as i32);
             self.gl.sampler_parameter_i32(value.raw, glow::TEXTURE_WRAP_T, address(desc.address_v) as i32);
+            #[cfg(feature = "extended-rendering")]
+            {
+                self.gl.sampler_parameter_i32(value.raw, glow::TEXTURE_WRAP_R, address(desc.address_w) as i32);
+                self.gl.sampler_parameter_f32(value.raw, glow::TEXTURE_MIN_LOD, desc.min_lod);
+                self.gl.sampler_parameter_f32(value.raw, glow::TEXTURE_MAX_LOD, desc.max_lod);
+            }
             self.check()?;
             Ok(value)
         }
@@ -1115,6 +1120,16 @@ fn texture_unit(stage: GpuShaderStage, slot: u32) -> u32 {
 fn block_unit(stage: GpuShaderStage, slot: u32) -> u32 {
     let limits = crate::render::shader::BindingLimits::profile(cfg!(feature = "extended-rendering"));
     if stage == GpuShaderStage::Vertex { slot } else { limits.uniforms + slot }
+}
+/// GL combines in-level minification and mip selection in one token.
+fn min_filter(desc: GpuSamplerDesc) -> u32 {
+    match (desc.min_filter, desc.mipmap_filter) {
+        (GpuFilter::Nearest, GpuMipmapFilter::Nearest) => glow::NEAREST_MIPMAP_NEAREST,
+        (GpuFilter::Linear, GpuMipmapFilter::Nearest) => glow::LINEAR_MIPMAP_NEAREST,
+        (GpuFilter::Nearest, GpuMipmapFilter::Linear) => glow::NEAREST_MIPMAP_LINEAR,
+        (GpuFilter::Linear, GpuMipmapFilter::Linear) => glow::LINEAR_MIPMAP_LINEAR,
+        _ => filter(desc.min_filter),
+    }
 }
 /// Maps one admitted non-mip filter.
 fn filter(value: GpuFilter) -> u32 {

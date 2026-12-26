@@ -569,11 +569,26 @@ pub(crate) fn sampler_desc(desc: GpuSamplerDesc) -> Result<(), NcStatus> {
     if [desc.min_filter, desc.mag_filter]
         .iter()
         .any(|filter| !matches!(*filter, GpuFilter::Nearest | GpuFilter::Linear))
-        || [desc.address_u, desc.address_v]
+        || [desc.address_u, desc.address_v, desc.address_w]
             .iter()
             .any(|address| !matches!(*address, GpuAddressMode::Clamp | GpuAddressMode::Repeat | GpuAddressMode::Mirror))
+        || !matches!(desc.mipmap_filter, GpuMipmapFilter::None | GpuMipmapFilter::Nearest | GpuMipmapFilter::Linear)
+        || !desc.min_lod.is_finite()
+        || !desc.max_lod.is_finite()
+        || desc.min_lod > desc.max_lod
+        || matches!(desc.compare, neocogi_com_sdk::ComOption::Some(op) if op.0 > GpuCompare::Always.0)
     {
         return Err(NC_E_INVALID_ARG);
+    }
+    // A compact device exposes the original single-level sampling path.
+    if !cfg!(feature = "extended-rendering")
+        && (desc.mipmap_filter != GpuMipmapFilter::None
+            || desc.address_w != GpuAddressMode::Clamp
+            || desc.min_lod != GpuSamplerDesc::default().min_lod
+            || desc.max_lod != GpuSamplerDesc::default().max_lod
+            || matches!(desc.compare, neocogi_com_sdk::ComOption::Some(_)))
+    {
+        return Err(RENDER_E_UNSUPPORTED);
     }
     Ok(())
 }
@@ -825,6 +840,15 @@ impl<B: NativeResources> BufferVersion<B> {
     }
 }
 impl<B: NativeResources> SamplerVersion<B> {
+    /// Vulkan and wgpu always select a mip. For a non-mipmapped
+    /// sampler, retain the sign test for minification but keep the
+    /// nearest level at zero. Negative bounds on a view clamp to
+    /// magnification at its base. wgpu requires nonnegative bounds.
+    #[cfg(any(feature = "vulkan", feature = "wgpu"))]
+    pub(crate) fn lod_bounds(&self) -> [f32; 2] {
+        let ceiling = if self.desc.mipmap_filter == GpuMipmapFilter::None { 0.25 } else { 32. };
+        [self.desc.min_lod, self.desc.max_lod].map(|n| n.clamp(0., ceiling))
+    }
     /// Native sampling state keeps no resource-version back-reference.
     pub fn receipt(&self) -> BackingCharge {
         BackingCharge::bytes(self._charge.clone())

@@ -619,3 +619,37 @@ fn sparse_fragment_colors_preserve_python_member_locations() {
         }
     }
 }
+
+/// The explicit LOD survives source resolution and V2 projection.
+/// Compact writers still require the literal zero in both syntaxes.
+#[test]
+fn explicit_sample_level_uses_the_float_expression() {
+    let python = r#"image: texture[fragment, 0]
+@fragment
+def fs(uv: location[vec2, 0]) -> location[vec4, 0]:
+    return sample_level(image, uv, uv.x + 1.0)
+"#;
+    let sexp = "(module (texture image fragment 0)
+        (fragment fs ((uv vec2 (location 0))) (returns vec4 (location 0))
+          (return (sample-level image uv (+ (. uv x) 1.0)))))";
+    for target in targets() {
+        let stage = GpuShaderStage::Fragment;
+        let compiler = Compiler::new(target).unwrap();
+        if cfg!(feature = "extended-rendering") {
+            let actual = compile(target, stage, python, "fs");
+            let expected = compile(target, stage, sexp, "fs");
+            assert_eq!(actual.code, expected.code);
+            assert_eq!(actual.textures, expected.textures);
+            validate(&actual);
+        } else {
+            for source in [python, sexp] {
+                assert!(compiler.compile(stage, source, "fs", MAX_SHADER_ARTIFACT_BYTES).is_err());
+            }
+        }
+        assert!(
+            compiler
+                .compile(stage, &python.replace("uv.x + 1.0", "uv"), "fs", MAX_SHADER_ARTIFACT_BYTES)
+                .is_err()
+        );
+    }
+}

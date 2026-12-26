@@ -148,6 +148,8 @@ fn invalid_programs_reject_for_every_target() {
         "(module (fn f () (returns f32) (if true (then (return 1.0)))))",
         "(module (fn f () (returns f32) (return (+ 1.0 1u))))",
         "(module (texture t fragment 0) (fragment fs () (returns vec4 (location 0)) (return (load t (vec2 0.0)))))",
+        "(module (texture t fragment 0) (fragment fs () (returns vec4 (location 0)) (return (sample-level t (vec2 0.5) 1u))))",
+        #[cfg(not(feature = "extended-rendering"))]
         "(module (texture t fragment 0) (fragment fs () (returns vec4 (location 0)) (return (sample-level t (vec2 0.5) (+ 0.0 0.0)))))",
         "(module (texture t vertex 0) (fragment fs () (returns vec4 (location 0)) (return (sample t (vec2 0.5)))))",
         "(module (fn f () (returns void) (break)))",

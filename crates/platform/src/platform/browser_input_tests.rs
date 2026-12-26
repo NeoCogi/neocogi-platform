@@ -801,12 +801,7 @@ async fn canonical_browser_derivatives() {
             assert_eq!(gl.get_error(), glow::NO_ERROR);
         }
         frame.finish().unwrap();
-        let expected: [u8; 4] = if case.outside { [0; 4] } else { [191, 63, 127, 255] };
-        assert!(
-            actual.into_iter().zip(expected).all(|(a, b)| (i32::from(a) - i32::from(b)).abs() <= 1),
-            "{}: {actual:?}",
-            case.name
-        );
+        case.assert_pixel(&actual, false);
     }
     // Upload and defined-zero storage cross the same actual WebGL fetch boundary.
     let white = sampled::block(

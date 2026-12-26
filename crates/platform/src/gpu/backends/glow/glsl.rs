@@ -206,7 +206,7 @@ impl Dialect for Writer<'_, Glsl> {
                     return format!("texture({image}, {})", a[0]);
                 }
                 SampleLevel => {
-                    return format!("textureLod({image}, {}, 0.0)", a[0]);
+                    return format!("textureLod({image}, {}, {})", a[0], a[1]);
                 }
                 Dimensions => {
                     return format!("uvec2(textureSize({image}, 0))");

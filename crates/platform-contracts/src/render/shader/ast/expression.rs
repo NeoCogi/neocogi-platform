@@ -100,7 +100,7 @@ pub fn valid_constructor(t: &ProgramTables, ty: T, ids: &[ExprId]) -> bool {
     }
 }
 
-/// An explicit sample level must be the literal 0.0, including signed zero.
+/// Compact programs admit only the literal 0.0, including signed zero.
 fn zero(t: &ProgramTables, id: ExprId) -> bool {
     matches!(t.expression(id).kind,ProgramExprKind::Literal(ProgramLiteral::Float(bits)) if f32::from_bits(bits)==0.)
 }
@@ -169,7 +169,12 @@ pub fn builtin_type(t: &ProgramTables, op: I, ids: &[ExprId], extended: bool) ->
         }
         I::All | I::Any => same(1) && matches!(a, T::Vector { scalar: S::Bool, .. }),
         I::Sample => ids.len() == 2 && matches!(a, T::Texture { .. }) && t.result(ids[1]) == lanes(S::Float, 2),
-        I::SampleLevel => ids.len() == 3 && matches!(a, T::Texture { .. }) && t.result(ids[1]) == lanes(S::Float, 2) && zero(t, ids[2]),
+        I::SampleLevel => {
+            ids.len() == 3
+                && matches!(a, T::Texture { .. })
+                && t.result(ids[1]) == lanes(S::Float, 2)
+                && if extended { t.result(ids[2]) == T::Scalar(S::Float) } else { zero(t, ids[2]) }
+        }
         I::Load => ids.len() == 2 && matches!(a, T::Texture { .. }) && matches!(t.result(ids[1]), T::Vector { scalar: S::Sint | S::Uint, lanes: 2 }),
         I::Dimensions => ids.len() == 1 && matches!(a, T::Texture { .. }),
         _ if extended => {

@@ -238,6 +238,34 @@ the group after callbacks, then copy only active pixels. A dynamic upload
 preserves other pixels. A streamed upload zeroes them. Invalid pitches,
 short data, revoked authority and occupied slots leave the texture intact.
 
+### Sampler state
+
+`GpuSamplerDesc::default()` selects nearest filtering, disables mip
+selection, clamps U/V/W to the edge and uses the interval [−1000, 1000].
+Magnification and minification are independent. The extended profile
+supports all six combinations of `min_filter` and `mipmap_filter`, all
+three wrap modes on each axis and finite, ordered LOD bounds. A shadow
+comparison can be described independently, but pairing one with a color
+image fails before replacing the previous binding. The compact profile
+requires the default W, mip, LOD and comparison fields.
+
+```rust
+let sampler = encoder.create_sampler(resources.as_com_ref(), GpuSamplerDesc {
+    min_filter: GpuFilter::Linear,
+    mag_filter: GpuFilter::Nearest,
+    mipmap_filter: GpuMipmapFilter::None,
+    address_u: GpuAddressMode::Repeat,
+    ..Default::default()
+}).into_result()?;
+```
+
+With `GpuMipmapFilter::None`, minification still uses `min_filter`.
+GL has two non-mip minification tokens. Vulkan and wgpu use nearest
+mip selection with both bounds clamped to [0, 0.25]. Positive LODs can
+still select minification and always round to level zero. For mipmapped
+sampling they clamp to [0, 32], covering every representable mip.
+An explicit shader LOD selects the filter even on a single-level texture.
+
 Rust byte-oriented calls use
 `encoder.upload_buffer(buffer.as_com_mut(), NcCopyFromBufferOffset::new(byte_offset, &data))` and
 `encoder.read_buffer(buffer.as_com_ref(), output.output(byte_offset, byte_count))` with a reusable
@@ -942,8 +970,9 @@ texel reads and dimension queries use mip zero. Each operation can be
 the only use of its image. Reflection retains a complete pair even if
 no filtering operation uses the sampler. The three native backends
 return zero for out-of-range integer coordinates, including negative
-values and the maximum unsigned value. Dynamic/nonzero mip selection and
-mip/layer/sample-count queries reject throughout the module. Native robustness
+values and the maximum unsigned value. The extended profile accepts a
+float expression as the explicit sampling LOD. Dynamic or nonzero levels
+for exact fetches, size and count queries remain unavailable. Native robustness
 extensions are not required by these explicit checks. Fragment-coordinate
 adaptation recognizes complete builtin identifier tokens and preserves ordinary
 identifiers containing the same text.

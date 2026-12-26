@@ -239,7 +239,7 @@ impl Dialect for Writer<'_, Wgsl> {
                     return format!("textureSample({image}, nc_sampler{i}, {})", a[0]);
                 }
                 SampleLevel => {
-                    return format!("textureSampleLevel({image}, nc_sampler{i}, {}, 0.0)", a[0]);
+                    return format!("textureSampleLevel({image}, nc_sampler{i}, {}, {})", a[0], a[1]);
                 }
                 Dimensions => {
                     return format!("textureDimensions({image}, 0)");

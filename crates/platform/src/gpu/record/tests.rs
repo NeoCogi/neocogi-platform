@@ -2286,3 +2286,117 @@ fn first_missing_binding_in_each_stage_is_rejected() {
         }
     }
 }
+
+/// Exercise all six minification choices, the two magnification
+/// filters, open enum tags and exceptional bounds through generated COM.
+#[test]
+fn sampler_state_validation_precedes_registration() {
+    use neocogi_com_sdk::ComOption;
+    let mut device = new_device(ComArc::new(
+        neocogi_platform::render::compiler::CompilerObject::new(neocogi_platform::render::shader::ShaderTarget::Wgsl).unwrap(),
+    ));
+    let (_controller, factory) = resource_group(&mut device, RenderGroupLimits::default());
+    let default = GpuSamplerDesc::default();
+    let mut create = |desc| device.create_sampler(factory.as_com_ref(), desc).into_result().map(drop);
+    let extended = if cfg!(feature = "extended-rendering") {
+        Ok(())
+    } else {
+        Err(RENDER_E_UNSUPPORTED)
+    };
+    for min_filter in [GpuFilter::Nearest, GpuFilter::Linear] {
+        for mag_filter in [GpuFilter::Nearest, GpuFilter::Linear] {
+            for mipmap_filter in [GpuMipmapFilter::None, GpuMipmapFilter::Nearest, GpuMipmapFilter::Linear] {
+                let d = GpuSamplerDesc {
+                    min_filter,
+                    mag_filter,
+                    mipmap_filter,
+                    ..default
+                };
+                assert_eq!(create(d), if mipmap_filter == GpuMipmapFilter::None { Ok(()) } else { extended });
+                for address_w in [GpuAddressMode::Clamp, GpuAddressMode::Repeat, GpuAddressMode::Mirror] {
+                    assert_eq!(
+                        create(GpuSamplerDesc {
+                            address_w,
+                            min_lod: -1.,
+                            max_lod: -1.,
+                            ..d
+                        }),
+                        extended
+                    );
+                }
+            }
+        }
+    }
+    for op in 0..=GpuCompare::Always.0 {
+        assert_eq!(
+            create(GpuSamplerDesc {
+                compare: ComOption::Some(GpuCompare(op)),
+                ..default
+            }),
+            extended
+        );
+    }
+    for malformed in [
+        GpuSamplerDesc { min_filter: GpuFilter(2), ..default },
+        GpuSamplerDesc { mag_filter: GpuFilter(2), ..default },
+        GpuSamplerDesc { address_u: GpuAddressMode(3), ..default },
+        GpuSamplerDesc { address_v: GpuAddressMode(3), ..default },
+        GpuSamplerDesc { address_w: GpuAddressMode(3), ..default },
+        GpuSamplerDesc {
+            mipmap_filter: GpuMipmapFilter(3),
+            ..default
+        },
+        GpuSamplerDesc {
+            compare: ComOption::Some(GpuCompare(8)),
+            ..default
+        },
+    ] {
+        assert_eq!(create(malformed), Err(neocogi_com_sdk::NC_E_INVALID_TAG));
+    }
+    assert_eq!(create(GpuSamplerDesc { min_lod: 1., max_lod: 0., ..default }), Err(NC_E_INVALID_ARG));
+    for n in [f32::NAN, f32::INFINITY, f32::NEG_INFINITY] {
+        assert_eq!(create(GpuSamplerDesc { min_lod: n, ..default }), Err(NC_E_INVALID_ARG));
+        assert_eq!(create(GpuSamplerDesc { max_lod: n, ..default }), Err(NC_E_INVALID_ARG));
+    }
+    assert_eq!(create(default), Ok(()));
+}
+
+/// A comparison sampler is legal state on its own. Pairing it with
+/// a color image rejects the recording before any native preparation.
+#[cfg(feature = "extended-rendering")]
+#[test]
+fn color_texture_rejects_comparison_sampler() {
+    let mut device = new_device(ComArc::new(
+        neocogi_platform::render::compiler::CompilerObject::new(neocogi_platform::render::shader::ShaderTarget::Wgsl).unwrap(),
+    ));
+    let (_controller, factory) = resource_group(&mut device, RenderGroupLimits::default());
+    let texture = device
+        .create_texture(
+            factory.as_com_ref(),
+            GpuTextureDesc::sampled_2d(Size { width: 1, height: 1 }, GpuTextureFormat::Rgba8Unorm, GpuBufferUpdate::Dynamic),
+            neocogi_com_sdk::ComOption::None,
+        )
+        .into_result()
+        .unwrap();
+    let mut frame = device.begin_frame().into_result().unwrap();
+    let mut view = device.begin_view(frame.as_com_mut(), root(), factory.as_com_ref()).into_result().unwrap();
+    let shadow = device
+        .create_sampler(
+            factory.as_com_ref(),
+            GpuSamplerDesc {
+                compare: neocogi_com_sdk::ComOption::Some(GpuCompare::Less),
+                ..Default::default()
+            },
+        )
+        .into_result()
+        .unwrap();
+    assert_eq!(
+        device
+            .bind_texture(view.as_com_mut(), GpuShaderStage::Fragment, 0, texture.as_com_ref(), shadow.as_com_ref())
+            .into_result(),
+        Err(NC_E_INVALID_ARG)
+    );
+
+    assert_eq!(device.view_state(frame.as_com_mut()).into_result(), Ok(RenderViewState::Rejected));
+    device.abort_frame(frame.as_com_mut()).into_result().unwrap();
+}

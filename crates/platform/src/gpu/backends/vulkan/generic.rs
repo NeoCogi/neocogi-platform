@@ -1210,16 +1210,21 @@ impl Executor {
     /// One normalized native sampler owns its exact physical count until packet destruction.
     fn sampler(&mut self, source: &SamplerVersion) -> Result<Rc<Sampler>, String> {
         let desc = source.desc();
+        let [min_lod, max_lod] = source.lod_bounds();
         let native = self.core.sampler(
             &vk::SamplerCreateInfo::default()
                 .mag_filter(filter(desc.mag_filter))
                 .min_filter(filter(desc.min_filter))
-                .mipmap_mode(vk::SamplerMipmapMode::NEAREST)
+                .mipmap_mode(if desc.mipmap_filter == GpuMipmapFilter::Linear {
+                    vk::SamplerMipmapMode::LINEAR
+                } else {
+                    vk::SamplerMipmapMode::NEAREST
+                })
                 .address_mode_u(address(desc.address_u))
                 .address_mode_v(address(desc.address_v))
-                .address_mode_w(vk::SamplerAddressMode::CLAMP_TO_EDGE)
-                .min_lod(0.)
-                .max_lod(0.),
+                .address_mode_w(address(desc.address_w))
+                .min_lod(min_lod)
+                .max_lod(max_lod),
         )?;
         Ok(Rc::new(Sampler {
             owner: Some(SamplerAllocation { native, _charge: source.receipt() }),

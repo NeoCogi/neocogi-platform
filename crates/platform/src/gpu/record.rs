@@ -817,7 +817,13 @@ impl<B: crate::gpu::native::NativeResources> Recorder<B> {
                 return Err(RENDER_E_PERMISSION);
             }
         }
-        same_domain(&self.domain, &resources.samplers.resolve(&sampler)?.domain)?;
+        let state = resources.samplers.resolve(&sampler)?;
+        same_domain(&self.domain, &state.domain)?;
+        // Currently every admitted image is color. Never combine
+        // a comparison sampler with a non-shadow image.
+        if matches!(state.current.desc().compare, neocogi_com_sdk::ComOption::Some(_)) {
+            return Err(NC_E_INVALID_ARG);
+        }
         let next = BoundTexture { stage, slot, texture, sampler };
         if let Some(bound) = self.textures.iter_mut().find(|bound| bound.stage == stage && bound.slot == slot) {
             *bound = next;

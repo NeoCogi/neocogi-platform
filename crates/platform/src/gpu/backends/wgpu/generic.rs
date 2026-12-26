@@ -608,10 +608,19 @@ impl Executor {
     }
     /// Scope validation before a sampler can become the version's native Ready value.
     fn sampler(&mut self, source: &SamplerVersion) -> Result<Rc<Sampler>, String> {
+        let [min_lod, max_lod] = source.lod_bounds();
         let raw = self.core.device.create_sampler(&wgpu::SamplerDescriptor {
             label: Some("neocogi.sampler"),
             address_mode_u: address(source.desc().address_u),
             address_mode_v: address(source.desc().address_v),
+            address_mode_w: address(source.desc().address_w),
+            mipmap_filter: if source.desc().mipmap_filter == GpuMipmapFilter::Linear {
+                wgpu::MipmapFilterMode::Linear
+            } else {
+                wgpu::MipmapFilterMode::Nearest
+            },
+            lod_min_clamp: min_lod,
+            lod_max_clamp: max_lod,
             mag_filter: filter(source.desc().mag_filter),
             min_filter: filter(source.desc().min_filter),
             ..Default::default()
