@@ -291,6 +291,10 @@ impl NativeResources for Backend {
         core.bindings
     }
     #[cfg(feature = "extended-rendering")]
+    fn line_widths(core: &Self::Core) -> [f32; 2] {
+        core.line_widths
+    }
+    #[cfg(feature = "extended-rendering")]
     fn point_sizes(core: &Self::Core) -> [f32; 2] {
         core.point_sizes
     }
@@ -1287,13 +1291,29 @@ impl Executor {
                     gl.blend_equation_separate(color_op, alpha_op);
                 }
             }
-            if info.cull == GpuCullMode::None {
+            let raster = info.rasterization;
+            #[cfg(feature = "extended-rendering")]
+            {
+                // Each command starts with discard and dither disabled.
+                if raster.discard {
+                    gl.enable(glow::RASTERIZER_DISCARD);
+                }
+                if raster.dither {
+                    gl.enable(glow::DITHER);
+                }
+                gl.line_width(raster.line_width);
+            }
+            if raster.cull == GpuCullMode::None {
                 gl.disable(glow::CULL_FACE);
             } else {
                 gl.enable(glow::CULL_FACE);
-                gl.cull_face(if info.cull == GpuCullMode::Front { glow::FRONT } else { glow::BACK });
+                gl.cull_face(match raster.cull {
+                    GpuCullMode::Front => glow::FRONT,
+                    GpuCullMode::FrontAndBack => glow::FRONT_AND_BACK,
+                    _ => glow::BACK,
+                });
             }
-            let ccw = (info.front_face == GpuFrontFace::Ccw) != offscreen;
+            let ccw = (raster.front_face == GpuFrontFace::Ccw) != offscreen;
             gl.front_face(if ccw { glow::CCW } else { glow::CW });
             gl.use_program(Some(draw.pipeline.raw));
             gl.uniform_1_f32(draw.pipeline.target_height.as_ref(), physical.height as f32);

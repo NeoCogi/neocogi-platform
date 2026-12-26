@@ -30,6 +30,9 @@ pub struct Core {
     /// Public binding counts after checking stage and context limits.
     #[cfg(feature = "extended-rendering")]
     pub(super) bindings: crate::render::shader::BindingLimits,
+    /// Enabled range of aliased line widths for this generation.
+    #[cfg(feature = "extended-rendering")]
+    pub(super) line_widths: [f32; 2],
     /// Actual range of aliased point sizes for this context generation.
     #[cfg(feature = "extended-rendering")]
     pub(super) point_sizes: [f32; 2],
@@ -178,12 +181,12 @@ impl Core {
         crate::render::shader::BindingLimits { textures, uniforms }
     }
 
-    /// GL exposes the aliased diameter interval as a pair of floats.
+    /// GL exposes the aliased point and line intervals as pairs of floats.
     #[cfg(feature = "extended-rendering")]
-    fn point_sizes(gl: &glow::Context) -> [f32; 2] {
+    fn raster_range(gl: &glow::Context, parameter: u32) -> [f32; 2] {
         let mut sizes = [1.0; 2];
         // SAFETY: this ES3 context is current. The query returns exactly two floats.
-        unsafe { gl.get_parameter_f32_slice(glow::ALIASED_POINT_SIZE_RANGE, &mut sizes) };
+        unsafe { gl.get_parameter_f32_slice(parameter, &mut sizes) };
         sizes
     }
 
@@ -240,7 +243,9 @@ impl Core {
             #[cfg(feature = "extended-rendering")]
             bindings: Self::binding_limits(&gl),
             #[cfg(feature = "extended-rendering")]
-            point_sizes: Self::point_sizes(&gl),
+            point_sizes: Self::raster_range(&gl, glow::ALIASED_POINT_SIZE_RANGE),
+            #[cfg(feature = "extended-rendering")]
+            line_widths: Self::raster_range(&gl, glow::ALIASED_LINE_WIDTH_RANGE),
             #[cfg(feature = "extended-rendering")]
             texture_limits: Self::texture_limits(&gl),
             gl,
@@ -306,6 +311,8 @@ impl Core {
             ("glPolygonOffset", std::ptr::null()),
             #[cfg(feature = "extended-rendering")]
             ("glBlendColor", std::ptr::null()),
+            #[cfg(feature = "extended-rendering")]
+            ("glLineWidth", std::ptr::null()),
         ];
         for (name, p) in &mut required {
             *p = resolve(&context, name)?;
@@ -432,7 +439,9 @@ impl Core {
             #[cfg(feature = "extended-rendering")]
             bindings: Self::binding_limits(&gl),
             #[cfg(feature = "extended-rendering")]
-            point_sizes: Self::point_sizes(&gl),
+            point_sizes: Self::raster_range(&gl, glow::ALIASED_POINT_SIZE_RANGE),
+            #[cfg(feature = "extended-rendering")]
+            line_widths: Self::raster_range(&gl, glow::ALIASED_LINE_WIDTH_RANGE),
             #[cfg(feature = "extended-rendering")]
             texture_limits: Self::texture_limits(&gl),
             gl,

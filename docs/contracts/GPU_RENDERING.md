@@ -1305,6 +1305,41 @@ extended builds and the shader profile's per-stage binding counts. Generated GLS
 Exhausted quota returns `NC_E_OUT_OF_RANGE`. Failed bounded allocation
 returns `NC_E_OUT_OF_MEMORY`. Compiler scratch has separate structural limits.
 
+### Rasterization
+
+`GpuPipelineInfo.rasterization` controls face selection, line width,
+dithering and rasterizer discard. The default keeps both orientations,
+uses counter-clockwise front faces and one-pixel lines, and leaves both
+switches off. A viewport or an offscreen Y correction preserves the
+declared winding. In extended builds `GpuCullMode::FrontAndBack` culls
+polygons only. Points and lines still rasterize.
+
+```rust
+let rasterization = GpuRasterizationState {
+    cull: GpuCullMode::Back,
+    front_face: GpuFrontFace::Ccw,
+    ..Default::default()
+};
+```
+
+Query `limits().min_line_width` and `max_line_width` for the inclusive
+aliased range in pixels. Nonpositive and nonfinite widths are invalid.
+A positive width outside the range returns `RENDER_E_UNSUPPORTED` before
+resource allocation. `GpuFeature::LineWidth` reports whether lines wider
+than one pixel are available. GL uses the context range. Extended Vulkan
+enables wide lines if the selected device supports them. If its range
+starts at zero, use the first positive width step or one pixel when
+no step is available. Compact builds
+and wgpu support only width one. Hardware may quantize intermediate
+widths.
+
+Query `GpuFeature::Dither` before enabling dithering. Only extended GL
+supports this control. `GpuFeature::RasterizerDiscard` suppresses all
+fragments while keeping vertex work. GL and Vulkan have native switches.
+wgpu emulates the observable effect with an empty scissor and restores
+the next command's clip, including for clears. Shader `discard` applies
+to one invocation and has its own `GpuFeature::Discard`.
+
 ### Color routing and blending
 
 `GpuPipelineInfo.blend` contains both masks and the optional pair of
@@ -1441,6 +1476,7 @@ GpuShaderBinding {
 use `GpuSampledType { dimension: GpuTextureDimension::D2, sample: GpuSampleType::Sint }`.
 Unsigned storage uses `GpuSampleType::Uint`. The shader declaration,
 pipeline signature and resolved binding must agree on both fields.
+Query `GpuFeature::IntegerTextureSampling` for sampler operations.
 Integer binding layouts use the corresponding native integer sample
 type with a nonfiltering sampler. WGSL supports integer loads and
 dimensions. The writer rejects [integer sampling operations](SHADER_COMPILATION.md#integer-textures)

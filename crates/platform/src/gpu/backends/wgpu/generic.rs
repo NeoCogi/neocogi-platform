@@ -444,6 +444,9 @@ pub struct PipelineAllocation {
     _core: Rc<Core>,
     /// Clamped post-clip range used with each dynamic viewport.
     range: [f32; 2],
+    /// An empty scissor preserves vertex work while suppressing fragments.
+    #[cfg(feature = "extended-rendering")]
+    discard: bool,
     /// Dynamic constant restored for every use of this executable.
     #[cfg(feature = "extended-rendering")]
     constant: wgpu::Color,
@@ -1185,13 +1188,13 @@ impl Executor {
                     GpuPrimitiveTopology::Lines => wgpu::PrimitiveTopology::LineList,
                     _ => wgpu::PrimitiveTopology::TriangleList,
                 },
-                front_face: if state.front_face == GpuFrontFace::Ccw {
+                front_face: if state.rasterization.front_face == GpuFrontFace::Ccw {
                     wgpu::FrontFace::Ccw
                 } else {
                     wgpu::FrontFace::Cw
                 },
-                cull_mode: match state.cull {
-                    GpuCullMode::None => None,
+                cull_mode: match state.rasterization.cull {
+                    GpuCullMode::None | GpuCullMode::FrontAndBack => None,
                     GpuCullMode::Front => Some(wgpu::Face::Front),
                     _ => Some(wgpu::Face::Back),
                 },
@@ -1228,6 +1231,10 @@ impl Executor {
         });
         let value = Rc::new(Pipeline {
             allocation: Some(PipelineAllocation {
+                #[cfg(feature = "extended-rendering")]
+                discard: state.rasterization.discard
+                    || (state.rasterization.cull == GpuCullMode::FrontAndBack
+                        && crate::gpu::resource::primitive_list(state.primitive.topology) == GpuPrimitiveTopology::Triangles),
                 range: [state.depth.near, state.depth.far],
                 #[cfg(feature = "extended-rendering")]
                 constant: {
@@ -1363,6 +1370,11 @@ impl Executor {
                         continue;
                     };
                     pass.set_pipeline(&draw.pipeline.raw);
+                    // The next draw or clear restores its own accepted clip.
+                    #[cfg(feature = "extended-rendering")]
+                    if draw.pipeline.discard {
+                        pass.set_scissor_rect(0, 0, 0, 0);
+                    }
                     #[cfg(feature = "extended-rendering")]
                     pass.set_blend_constant(draw.pipeline.constant);
                     pass.set_viewport(

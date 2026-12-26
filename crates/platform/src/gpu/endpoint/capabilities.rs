@@ -25,6 +25,8 @@ pub(super) fn limits(max_2d: u32) -> GpuLimits {
         max_cube: 0,
         max_3d: 0,
         max_layers: 0,
+        min_line_width: 1.,
+        max_line_width: 1.,
         min_point_size: 1.0,
         max_point_size: 1.0,
         max_lod_bias: if cfg!(feature = "extended-rendering") { 2.0 } else { 0.0 },
@@ -197,6 +199,18 @@ impl IGpuCapabilities for Capabilities {
             )
         {
             return ComResult::Ok(GpuSupport::Emulated);
+        }
+        if cfg!(all(feature = "extended-rendering", not(feature = "wgpu"))) && feature == GpuFeature::IntegerTextureSampling {
+            return ComResult::Ok(GpuSupport::Native);
+        }
+        if cfg!(feature = "extended-rendering") && feature == GpuFeature::RasterizerDiscard {
+            return ComResult::Ok(if cfg!(feature = "wgpu") { GpuSupport::Emulated } else { GpuSupport::Native });
+        }
+        if cfg!(feature = "extended-rendering") && feature == GpuFeature::LineWidth && self.limits.max_line_width > 1.0 {
+            return ComResult::Ok(GpuSupport::Native);
+        }
+        if crate::gpu::pipeline::DITHER && feature == GpuFeature::Dither {
+            return ComResult::Ok(GpuSupport::Native);
         }
         if cfg!(feature = "extended-rendering") && feature == GpuFeature::PointSize && self.limits.max_point_size > 1.0 {
             return ComResult::Ok(GpuSupport::Native);

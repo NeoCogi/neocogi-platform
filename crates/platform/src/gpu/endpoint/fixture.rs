@@ -124,6 +124,8 @@ impl<B: NativeResources> TestDevice<B> {
         let identity = new_driver_identity();
         let extent = ComArc::new(TestExtent { identity: identity.clone() });
         #[cfg(feature = "extended-rendering")]
+        let [min_line_width, max_line_width] = B::line_widths(&core);
+        #[cfg(feature = "extended-rendering")]
         let [min_point_size, max_point_size] = B::point_sizes(&core);
         #[cfg(feature = "extended-rendering")]
         let [max_cube, max_3d, max_layers] = B::texture_limits(&core);
@@ -131,6 +133,10 @@ impl<B: NativeResources> TestDevice<B> {
         let device = Device::<B, Cpu<B>> {
             sampled_formats: capabilities::SampledFormats::probe::<B>(&core),
             limits: GpuLimits {
+                #[cfg(feature = "extended-rendering")]
+                min_line_width,
+                #[cfg(feature = "extended-rendering")]
+                max_line_width,
                 #[cfg(feature = "extended-rendering")]
                 min_point_size,
                 #[cfg(feature = "extended-rendering")]
@@ -441,6 +447,7 @@ fn initial_capabilities_distinguish_unsupported_operations_from_invalid_tags() {
             }
         } else if cfg!(feature = "extended-rendering")
             && (i == GpuFeature::BufferMapping.0
+                || (cfg!(feature = "wgpu") && i == GpuFeature::RasterizerDiscard.0)
                 || i == GpuFeature::BufferCopy.0
                 || i == GpuFeature::TextureCopy.0
                 || i == GpuFeature::PrimitiveRestart.0
@@ -450,6 +457,8 @@ fn initial_capabilities_distinguish_unsupported_operations_from_invalid_tags() {
             GpuSupport::Emulated
         } else if cfg!(feature = "extended-rendering")
             && (i == GpuFeature::Fence.0
+                || (cfg!(any(feature = "glow", feature = "webgl")) && i == GpuFeature::Dither.0)
+                || (!cfg!(feature = "wgpu") && (i == GpuFeature::IntegerTextureSampling.0 || i == GpuFeature::RasterizerDiscard.0))
                 || i == GpuFeature::BlendConstant.0
                 || i == GpuFeature::Discard.0
                 || i == GpuFeature::FragmentDepth.0

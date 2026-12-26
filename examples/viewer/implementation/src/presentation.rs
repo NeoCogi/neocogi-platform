@@ -277,8 +277,7 @@ impl Graphics {
                         compare: GpuCompare::Less,
                         ..Default::default()
                     },
-                    cull,
-                    front_face,
+                    rasterization: GpuRasterizationState { cull, front_face, ..Default::default() },
                     ..GpuPipelineInfo::default()
                 },
                 vertex_buffers: vec![GpuVertexBufferLayout {

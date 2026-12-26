@@ -197,6 +197,7 @@ impl NativeDevice {
         validate_target(target, profile)?;
         #[cfg(feature = "extended-rendering")]
         {
+            [self.limits.min_line_width, self.limits.max_line_width] = Backend::line_widths(core);
             [self.limits.min_point_size, self.limits.max_point_size] = Backend::point_sizes(core);
             [self.limits.max_cube, self.limits.max_3d, self.limits.max_layers] = Backend::texture_limits(core);
         }

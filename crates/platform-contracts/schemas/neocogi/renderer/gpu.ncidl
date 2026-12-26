@@ -276,6 +276,8 @@ enum GpuCullMode: u8 {
     Front,
     /// Cull back faces.
     Back,
+    /// Cull all polygons. Lines and points remain visible.
+    FrontAndBack,
 }
 
 /// Front-facing winding after portable coordinate normalization.
@@ -595,6 +597,20 @@ struct GpuBlendState {
     blend: ComOption<GpuBlendComponents>,
 }
 
+/// Primitive rasterization after vertex processing and clipping.
+struct GpuRasterizationState {
+    /// Polygon orientations to remove.
+    cull: GpuCullMode,
+    /// Front-facing winding in portable coordinates.
+    front_face: GpuFrontFace,
+    /// Width in physical pixels for line primitives.
+    line_width: f32,
+    /// Enable native color dithering when supported.
+    dither: bool,
+    /// Execute vertex processing without contributing any fragments.
+    discard: bool,
+}
+
 /// Physical stream organization for transform feedback.
 enum GpuFeedbackMode: u8 {
     /// One ordered record containing all selectors.
@@ -643,10 +659,8 @@ struct GpuPipelineInfo {
     blend: GpuBlendState,
     /// Depth effects and post-clip viewport mapping.
     depth: GpuDepthState,
-    /// Face culling.
-    cull: GpuCullMode,
-    /// Front-facing winding.
-    front_face: GpuFrontFace,
+    /// Culling, winding, line width, dither and rasterizer discard.
+    rasterization: GpuRasterizationState,
     /// At most sixteen distinct stream slots, subject to the device limit.
     vertex_buffer_count: u32,
     /// At most sixteen distinct attribute locations.
@@ -1202,6 +1216,8 @@ enum GpuFeature: u8 {
     IntegerTextureSampling,
     /// Blend eligible color targets alongside integer attachments.
     MixedAttachmentBlend,
+    /// Suppress all fragments of a draw while retaining vertex processing.
+    RasterizerDiscard,
     /// Staged CPU mappings with isolated writes and explicit flush support.
     BufferMapping,
 }
@@ -1256,6 +1272,10 @@ struct GpuLimits {
     max_3d: u32,
     /// Maximum number of layers in a 2D array, independent of its mip count.
     max_layers: u32,
+    /// Minimum aliased line width in physical pixels.
+    min_line_width: f32,
+    /// Maximum aliased line width. One on fixed-width drivers.
+    max_line_width: f32,
     /// Smallest rasterized point size in pixels. One for fixed-size points.
     min_point_size: f32,
     /// Largest rasterized point size in pixels. One for fixed-size points.

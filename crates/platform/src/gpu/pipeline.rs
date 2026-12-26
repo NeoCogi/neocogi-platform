@@ -231,6 +231,30 @@ fn checked_depth(mut depth: GpuDepthState, topology: GpuPrimitiveTopology) -> Re
     Ok(depth)
 }
 
+/// Only the GLES family exposes a switch for color dithering.
+pub(crate) const DITHER: bool = cfg!(all(feature = "extended-rendering", any(feature = "glow", feature = "webgl")));
+
+/// Keep width validation independent of topology so that a descriptor
+/// can be checked before recording any primitives.
+fn validate_rasterization(state: GpuRasterizationState, min: f32, max: f32) -> Result<(), NcStatus> {
+    if !matches!(
+        state.cull,
+        GpuCullMode::None | GpuCullMode::Front | GpuCullMode::Back | GpuCullMode::FrontAndBack
+    ) || !matches!(state.front_face, GpuFrontFace::Ccw | GpuFrontFace::Cw)
+        || !state.line_width.is_finite()
+        || state.line_width <= 0.
+    {
+        return Err(NC_E_INVALID_ARG);
+    }
+    if !(min..=max).contains(&state.line_width)
+        || (state.dither && !DITHER)
+        || (!cfg!(feature = "extended-rendering") && (state.discard || state.cull == GpuCullMode::FrontAndBack))
+    {
+        return Err(RENDER_E_UNSUPPORTED);
+    }
+    Ok(())
+}
+
 /// Rejects every unknown open-enum/fixed-state value before dispatching native API mappings.
 fn validate_state(info: GpuPipelineInfo, limits: &GpuLimits) -> Result<(), NcStatus> {
     resource::validate_primitive(info.primitive)?;
@@ -247,12 +271,10 @@ fn validate_state(info: GpuPipelineInfo, limits: &GpuLimits) -> Result<(), NcSta
             | GpuCompare::NotEqual
             | GpuCompare::GreaterEqual
             | GpuCompare::Always
-    ) || !matches!(info.cull, GpuCullMode::None | GpuCullMode::Front | GpuCullMode::Back)
-        || !matches!(info.front_face, GpuFrontFace::Ccw | GpuFrontFace::Cw)
-    {
+    ) {
         return Err(NC_E_INVALID_ARG);
     }
-    Ok(())
+    validate_rasterization(info.rasterization, limits.min_line_width, limits.max_line_width)
 }
 
 /// Only native GLES and Vulkan allow opposing constant-color and
@@ -438,4 +460,39 @@ fn blend_routes_and_constant_values_are_validated_before_allocation() {
         ..Default::default()
     };
     assert_eq!(checked_blend(state).unwrap().constant, [0., 0.125, 0.75, 1.]);
+}
+
+#[test]
+fn rasterization_rejects_invalid_widths_and_unsupported_state() {
+    let normal = GpuRasterizationState::default();
+    let width = |line_width| validate_rasterization(GpuRasterizationState { line_width, ..normal }, 1., 4.);
+    for bad in [f32::NEG_INFINITY, -0.25, -0., 0., f32::INFINITY, f32::NAN] {
+        assert_eq!(width(bad), Err(NC_E_INVALID_ARG));
+    }
+    for bad in [1.0f32.next_down(), 4.0f32.next_up()] {
+        assert_eq!(width(bad), Err(RENDER_E_UNSUPPORTED));
+    }
+    for valid in [1., 2.5, 4.] {
+        assert_eq!(width(valid), Ok(()));
+    }
+    let check = |state| validate_rasterization(state, 1., 1.);
+    assert_eq!(check(GpuRasterizationState { cull: GpuCullMode(u8::MAX), ..normal }), Err(NC_E_INVALID_ARG));
+    assert_eq!(
+        check(GpuRasterizationState {
+            front_face: GpuFrontFace(u8::MAX),
+            ..normal
+        }),
+        Err(NC_E_INVALID_ARG)
+    );
+    assert_eq!(check(GpuRasterizationState { line_width: 2., ..normal }), Err(RENDER_E_UNSUPPORTED));
+    assert_eq!(check(GpuRasterizationState { dither: true, ..normal }).is_ok(), DITHER);
+    for state in [
+        GpuRasterizationState { discard: true, ..normal },
+        GpuRasterizationState {
+            cull: GpuCullMode::FrontAndBack,
+            ..normal
+        },
+    ] {
+        assert_eq!(check(state).is_ok(), cfg!(feature = "extended-rendering"));
+    }
 }

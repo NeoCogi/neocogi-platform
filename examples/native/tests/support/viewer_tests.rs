@@ -674,7 +674,10 @@ fn normals_preserve_rotation_mirroring_and_skin_interpolation() {
     let descriptor = PipelineDesc {
         // Keep reflected geometry visible to compare the sign of its normal as well as its magnitude.
         state: GpuPipelineInfo {
-            cull: GpuCullMode::None,
+            rasterization: GpuRasterizationState {
+                cull: GpuCullMode::None,
+                ..Default::default()
+            },
             ..Default::default()
         },
         vertex_buffers: vec![GpuVertexBufferLayout {

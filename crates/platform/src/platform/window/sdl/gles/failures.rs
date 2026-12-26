@@ -145,6 +145,8 @@ fn import_binds_default_and_failed_swap_is_terminal() {
             "glPolygonOffset",
             #[cfg(feature = "extended-rendering")]
             "glBlendColor",
+            #[cfg(feature = "extended-rendering")]
+            "glLineWidth",
         ] {
             hooks.fault.set(Fault::Missing(symbol));
             assert!(matches!(acquire(), Err(OpenError::Rejected(error)) if error.message.contains(symbol)));

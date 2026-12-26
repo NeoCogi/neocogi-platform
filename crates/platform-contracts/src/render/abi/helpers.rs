@@ -375,6 +375,19 @@ impl Default for GpuDepthState {
     }
 }
 
+impl Default for GpuRasterizationState {
+    /// Keep both orientations, draw unit-width lines and leave dithering off.
+    fn default() -> Self {
+        Self {
+            cull: GpuCullMode::None,
+            front_face: GpuFrontFace::Ccw,
+            line_width: 1.,
+            dither: false,
+            discard: false,
+        }
+    }
+}
+
 impl Default for GpuPipelineInfo {
     /// A procedural triangle pipeline with no declared inputs and no depth effects.
     fn default() -> Self {
@@ -382,8 +395,7 @@ impl Default for GpuPipelineInfo {
             primitive: GpuPrimitiveState::default(),
             blend: GpuBlendState::default(),
             depth: GpuDepthState::default(),
-            cull: GpuCullMode::None,
-            front_face: GpuFrontFace::Ccw,
+            rasterization: GpuRasterizationState::default(),
             vertex_buffer_count: 0,
             attribute_count: 0,
             binding_count: 0,

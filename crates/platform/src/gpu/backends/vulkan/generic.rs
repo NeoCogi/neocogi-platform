@@ -177,6 +177,7 @@ pub(super) fn device_features(_instance: &ash::Instance, _physical: vk::Physical
     let supported = unsafe { _instance.get_physical_device_features(_physical) };
     #[cfg(feature = "extended-rendering")]
     let features = features
+        .wide_lines(supported.wide_lines == vk::TRUE)
         .large_points(supported.large_points == vk::TRUE)
         .texture_compression_etc2(supported.texture_compression_etc2 == vk::TRUE);
     features
@@ -299,6 +300,26 @@ impl NativeResources for Backend {
     #[cfg(feature = "extended-rendering")]
     fn binding_limits(core: &Self::Core) -> crate::render::shader::BindingLimits {
         descriptor_limits(&core.limits)
+    }
+    #[cfg(feature = "extended-rendering")]
+    fn line_widths(core: &Self::Core) -> [f32; 2] {
+        if !core.wide_lines {
+            return [1.; 2];
+        }
+        // Some drivers include zero. Report the first positive hardware
+        // step so every advertised width passes the public admission check.
+        let [min, max] = core.limits.line_width_range;
+        let step = core.limits.line_width_granularity;
+        [
+            if min > 0. {
+                min
+            } else if step > 0. {
+                step.min(1.)
+            } else {
+                1.
+            },
+            max,
+        ]
     }
     #[cfg(feature = "extended-rendering")]
     fn point_sizes(core: &Self::Core) -> [f32; 2] {
@@ -440,6 +461,9 @@ pub struct Core {
     physical: vk::PhysicalDevice,
     /// Logical byte/resource budgets cannot replace Vulkan's per-device validity limits.
     limits: vk::PhysicalDeviceLimits,
+    /// Whether device creation enabled widths other than one.
+    #[cfg(feature = "extended-rendering")]
+    wide_lines: bool,
     /// Large points were explicitly enabled at logical device creation.
     #[cfg(feature = "extended-rendering")]
     large_points: bool,
@@ -519,6 +543,8 @@ impl Core {
             device,
             physical,
             limits,
+            #[cfg(feature = "extended-rendering")]
+            wide_lines: _features.wide_lines == vk::TRUE,
             #[cfg(feature = "extended-rendering")]
             large_points: _features.large_points == vk::TRUE,
             #[cfg(feature = "extended-rendering")]
@@ -1928,13 +1954,15 @@ impl Executor {
         let state = source.info();
         let raster = vk::PipelineRasterizationStateCreateInfo::default()
             .polygon_mode(vk::PolygonMode::FILL)
-            .line_width(1.)
-            .cull_mode(match state.cull {
+            .line_width(state.rasterization.line_width)
+            .rasterizer_discard_enable(state.rasterization.discard)
+            .cull_mode(match state.rasterization.cull {
+                GpuCullMode::FrontAndBack => vk::CullModeFlags::FRONT_AND_BACK,
                 GpuCullMode::None => vk::CullModeFlags::NONE,
                 GpuCullMode::Front => vk::CullModeFlags::FRONT,
                 _ => vk::CullModeFlags::BACK,
             })
-            .front_face(if state.front_face == GpuFrontFace::Ccw {
+            .front_face(if state.rasterization.front_face == GpuFrontFace::Ccw {
                 vk::FrontFace::COUNTER_CLOCKWISE
             } else {
                 vk::FrontFace::CLOCKWISE
@@ -1973,8 +2001,15 @@ impl Executor {
         #[cfg(feature = "extended-rendering")]
         let color = color.blend_constants(state.blend.constant);
         let dynamic = vk::PipelineDynamicStateCreateInfo::default().dynamic_states(&[vk::DynamicState::VIEWPORT, vk::DynamicState::SCISSOR]);
+        // Static rasterizer discard omits fragment shader state. Vulkan
+        // forbids listing the fragment stage in this case (VUID 06894).
+        let active = if cfg!(feature = "extended-rendering") && state.rasterization.discard {
+            &stages[..1]
+        } else {
+            &stages[..]
+        };
         let descriptor = vk::GraphicsPipelineCreateInfo::default()
-            .stages(&stages)
+            .stages(active)
             .vertex_input_state(&input)
             .input_assembly_state(&assembly)
             .viewport_state(&viewport)

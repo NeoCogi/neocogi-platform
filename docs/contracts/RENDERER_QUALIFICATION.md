@@ -35,12 +35,21 @@ The reference is native ES 3.0. Each row identifies a minimum distinguishing tes
 | Ordered linear copy, disjoint self-copy and retained readback in `extended-rendering` | Emulated | Emulated | Emulated | Pending |
 | Compact device rejects the optional projections and reports them unsupported | Native | Native | Native | Pending |
 | CPU mapping, explicit flush and readback through the same device in `extended-rendering` | Emulated | Emulated | Emulated | Pending |
+| Texture copy, linear-light mip generation and offset pack with readback after owner release | Emulated | Emulated | Emulated | Pending |
 | Pitched GPU transfers across three retained versions | Pending | Pending | Pending | Pending |
 | Seven modes, U8/U16/U32 strip restart, flat triangle values, disabled restart with record 65535 | Native pixels | Native pixels | Native pixels | Pending |
 | Unaligned binary16, signed and unsigned inputs, negative flat values, constant changes and five instances with divisor two | Native pixels | Native pixels | Native pixels on Vulkan and GL | Pending |
 | Directed lines consuming flat inputs | Native pixels | Unsupported | Native GL pixels, unsupported on Vulkan | Pending |
-| Discard through a void helper, 17 scalar varyings and a depth-only target | Pending | Pending | Pending | Pending |
-| Mip guards with distinct min and mag filters and integer loads | Pending | Pending | Pending | Pending |
+| Discard through a void helper and 17 scalar varyings | Native pixels | Native pixels | Native pixels | Pending |
+| Depth-only target | Pending | Pending | Pending | Pending |
+| Mip guards with distinct min and mag filters and integer loads | Native pixels | Native pixels | Native pixels | Pending |
+| Integer sampling with nearest filtering | Native pixels | Native pixels | Unsupported | Pending |
+| Constant blend factors and component masks | Native pixels | Native pixels | Native pixels | Pending |
+| Mixed constant color and alpha factors in one RGB equation | Native pixels | Native pixels | Unsupported | Pending |
+| Front and back culling with reversed winding and retained lines | Native pixels | Native pixels | Native pixels | Pending |
+| Rasterizer discard on triangles and lines | Native pixels | Native pixels | Emulated | Pending |
+| Aliased line widths on the adapters below | 1–7.375 px | 1/128–8 px | 1 px only | Pending |
+| Dither enable and draw | Native | Unsupported | Unsupported | Pending |
 | Sparse color targets, mixed numeric attachments and stencil state | Pending | Pending | Pending | Pending |
 | Packed depth/stencil round trip and BGRA capture before one present | Pending | Pending | Pending | Pending |
 | Per-occurrence queries and ordered synchronization | Pending | Pending | Pending | Pending |

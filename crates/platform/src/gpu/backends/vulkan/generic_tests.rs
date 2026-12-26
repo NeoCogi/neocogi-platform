@@ -911,7 +911,14 @@ fn front_face_and_culling_match_canonical_winding() {
         (GpuFrontFace::Ccw, GpuCullMode::Front, false),
         (GpuFrontFace::Cw, GpuCullMode::Front, true),
     ] {
-        let pipeline = pipeline_state(&mut gpu, &resources, GpuPipelineInfo { front_face, cull, ..Default::default() });
+        let pipeline = pipeline_state(
+            &mut gpu,
+            &resources,
+            GpuPipelineInfo {
+                rasterization: GpuRasterizationState { front_face, cull, ..Default::default() },
+                ..Default::default()
+            },
+        );
         let mut frame = gpu.begin_frame().into_result().unwrap();
         let root = Rect { x: 0, y: 0, width: 8, height: 8 };
         let mut view = gpu

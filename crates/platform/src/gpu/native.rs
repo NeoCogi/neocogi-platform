@@ -15,6 +15,11 @@ pub trait NativeResources: Sized + 'static {
     fn first_provoking(_core: &Self::Core) -> bool {
         false
     }
+    /// Inclusive aliased line-width interval on the selected device.
+    #[cfg(feature = "extended-rendering")]
+    fn line_widths(_core: &Self::Core) -> [f32; 2] {
+        [1.; 2]
+    }
     /// Rasterizer size range in pixels. A fixed-size backend accepts
     /// point lists but cannot consume a shader-controlled diameter.
     #[cfg(feature = "extended-rendering")]

@@ -210,6 +210,16 @@ enum Read {
     /// a zero returned by the guard from a swizzled zero texel.
     #[cfg(feature = "extended-rendering")]
     Selected(GpuMipmapFilter, &'static str),
+    /// Test rasterization against a known destination on every native path.
+    #[cfg(feature = "extended-rendering")]
+    Raster {
+        /// State for the second draw.
+        state: GpuRasterizationState,
+        /// Index of the first vertex of the test line, or a triangle for zero.
+        start: u32,
+        /// A valid request outside the available device features.
+        reject: bool,
+    },
     /// Restore a different blend constant before the second draw.
     #[cfg(feature = "extended-rendering")]
     Blend {
@@ -726,6 +736,60 @@ pub fn load_cases(_gpu: &mut IRenderDeviceWrapper) -> Vec<LoadCase> {
     {
         use GpuBlendFactor as F;
         let report = _gpu.capabilities().into_result().unwrap();
+        let limits = report.limits().into_result().unwrap();
+        eprintln!("Line widths in pixels: {}..={}", limits.min_line_width, limits.max_line_width);
+        assert!(limits.min_line_width > 0. && limits.min_line_width <= 1. && limits.max_line_width >= 1.);
+        assert_eq!(
+            report.feature(GpuFeature::LineWidth).into_result().unwrap() == GpuSupport::Native,
+            limits.max_line_width > 1.
+        );
+        assert_eq!(
+            report.feature(GpuFeature::RasterizerDiscard).into_result(),
+            Ok(if cfg!(feature = "wgpu") { GpuSupport::Emulated } else { GpuSupport::Native })
+        );
+        let dither = report.feature(GpuFeature::Dither).into_result().unwrap();
+        assert_eq!(
+            dither,
+            if cfg!(any(feature = "glow", feature = "webgl")) {
+                GpuSupport::Native
+            } else {
+                GpuSupport::Unsupported
+            }
+        );
+        let both = GpuRasterizationState {
+            cull: GpuCullMode::FrontAndBack,
+            ..Default::default()
+        };
+        let discard = GpuRasterizationState { discard: true, ..Default::default() };
+        let back = GpuRasterizationState {
+            cull: GpuCullMode::Back,
+            ..Default::default()
+        };
+        let wide = GpuRasterizationState { line_width: 4., ..both };
+        let wide_supported = limits.max_line_width >= 4.;
+        for (name, state, start, reject, visible) in [
+            ("discard triangle", discard, 0, false, false),
+            ("cull both", both, 0, false, false),
+            ("ccw winding", back, 0, false, true),
+            ("cw winding", GpuRasterizationState { front_face: GpuFrontFace::Cw, ..back }, 0, false, false),
+            (
+                "dither",
+                GpuRasterizationState { dither: true, ..Default::default() },
+                0,
+                dither == GpuSupport::Unsupported,
+                true,
+            ),
+            ("cull both keeps lines", both, 3, false, true),
+            ("discard line", discard, 3, false, false),
+            ("unit width misses pixel", both, 5, false, false),
+            ("wide line covers pixel", wide, 5, !wide_supported, true),
+        ] {
+            cases.push(LoadCase {
+                name,
+                operation: Read::Raster { state, start, reject },
+                expected: if visible && !reject { [0, 255, 0, 255] } else { [255; 4] },
+            });
+        }
         assert_eq!(report.feature(GpuFeature::BlendConstant).into_result(), Ok(GpuSupport::Native));
         let mixed = report.feature(GpuFeature::MixedConstantRgbFactors).into_result().unwrap();
         assert_eq!(
@@ -800,21 +864,25 @@ pub fn load_cases(_gpu: &mut IRenderDeviceWrapper) -> Vec<LoadCase> {
     cases
 }
 
-/// Two consecutive draws force the driver to replace the dynamic
-/// blend constant. Use the same shader on every backend and target.
+/// Draw white then overwrite with a blended triangle or solid green
+/// primitive. The vertical lines lie at x=4.5 and x=3 in an 8x8 target.
+/// Only a wide second line covers the sampled pixel center at x=4.5.
 #[cfg(feature = "extended-rendering")]
-fn blend_block(
+fn fixed_state_block(
     gpu: &mut IRenderDeviceWrapper,
     resources: &ComArc<IRenderResourcesAbi>,
     root: Rect,
-    state: GpuBlendState,
+    state: GpuPipelineInfo,
+    start: Option<u32>,
     reject: bool,
 ) -> ComBox<IRenderViewBlockAbi> {
     let source = Bytes::source(
         br#"(module
         (vertex vs ((i u32 (builtin vertex_index))) (returns vec4 (builtin position))
-            (let p ((array vec2 3) (vec2 -1.0 -1.0) (vec2 3.0 -1.0) (vec2 -1.0 3.0)))
+            (let p ((array vec2 7) (vec2 -1.0 -1.0) (vec2 3.0 -1.0) (vec2 -1.0 3.0)
+                (vec2 0.125 -1.0) (vec2 0.125 1.0) (vec2 -0.25 -1.0) (vec2 -0.25 1.0)))
             (return (vec4 (index p i) 0.0 1.0)))
+        (fragment green () (returns vec4 (location 0)) (return (vec4 0.0 1.0 0.0 1.0)))
         (fragment initial () (returns vec4 (location 0)) (return (vec4 1.0)))
         (fragment fs () (returns vec4 (location 0)) (return (vec4 1.0 1.0 1.0 0.5))))"#
             .to_vec(),
@@ -840,7 +908,9 @@ fn blend_block(
         constant: [1.; 4],
         ..GpuBlendState::equations(identity, identity)
     };
-    for (entry, blend) in [(b"initial".as_slice(), seed), (b"fs", state)] {
+    let last = if start.is_some() { b"green".as_slice() } else { b"fs" };
+    let seed = GpuPipelineInfo { blend: seed, ..Default::default() };
+    for (entry, state, first) in [(b"initial".as_slice(), seed, 0), (last, state, start.unwrap_or(0))] {
         let fs = gpu
             .create_shader(
                 resources.as_com_ref(),
@@ -849,22 +919,17 @@ fn blend_block(
                 NcCopyFromBufferOffset::new(0, entry),
             )
             .unwrap();
-        let desc = PipelineDesc {
-            state: GpuPipelineInfo { blend, ..Default::default() },
-            ..Default::default()
-        }
-        .source()
-        .unwrap();
+        let desc = PipelineDesc { state, ..Default::default() }.source().unwrap();
         let pipeline = gpu
             .create_pipeline(resources.as_com_ref(), desc.as_com_ref(), vs.as_com_ref(), fs.as_com_ref())
             .into_result();
-        if reject && entry == b"fs" {
+        if reject && entry == last {
             assert_eq!(pipeline.err(), Some(RENDER_E_UNSUPPORTED));
             continue;
         }
         let pipeline = pipeline.unwrap();
         gpu.bind_pipeline(view.as_com_mut(), pipeline.as_com_ref()).into_result().unwrap();
-        gpu.draw(view.as_com_mut(), 3, 1, 0).into_result().unwrap();
+        gpu.draw(view.as_com_mut(), if first == 0 { 3 } else { 2 }, 1, first).into_result().unwrap();
     }
     gpu.end_view(view.as_com_mut()).into_result().unwrap();
     let block = gpu.take_block(frame.as_com_mut()).into_result().unwrap();
@@ -1113,7 +1178,22 @@ fn integer_block(gpu: &mut IRenderDeviceWrapper, resources: &ComArc<IRenderResou
         .into_result()
         .unwrap();
     let mut test = format!("(== (load-offset image (ivec2 -1 0) (ivec2 1 0)) {expected})");
-    if !cfg!(feature = "wgpu") {
+    let sampling = gpu
+        .capabilities()
+        .into_result()
+        .unwrap()
+        .feature(GpuFeature::IntegerTextureSampling)
+        .into_result()
+        .unwrap();
+    assert_eq!(
+        sampling,
+        if cfg!(feature = "wgpu") {
+            GpuSupport::Unsupported
+        } else {
+            GpuSupport::Native
+        }
+    );
+    if sampling == GpuSupport::Native {
         test = format!("(select (bvec4 false) {test} (== (sample-level image (vec2 0.5) 0.0) {expected}))");
     }
     use GpuSwizzle as C;
@@ -1144,7 +1224,18 @@ pub fn load_block(
     let root = Rect { x: 0, y: 0, width: 8, height: 8 };
     Ok(match case.operation {
         #[cfg(feature = "extended-rendering")]
-        Read::Blend { state, reject } => blend_block(gpu, resources, root, state, reject),
+        Read::Blend { state, reject } => fixed_state_block(gpu, resources, root, GpuPipelineInfo { blend: state, ..Default::default() }, None, reject),
+        #[cfg(feature = "extended-rendering")]
+        Read::Raster { state, start, reject } => {
+            let mut info = GpuPipelineInfo {
+                rasterization: state,
+                ..Default::default()
+            };
+            if start != 0 {
+                info.primitive.topology = GpuPrimitiveTopology::Lines;
+            }
+            fixed_state_block(gpu, resources, root, info, Some(start), reject)
+        }
         #[cfg(feature = "extended-rendering")]
         Read::Depth(desc, ref mut retained) => return depth_block(gpu, resources, root, desc, retained, &mut case.expected, _draw),
         #[cfg(feature = "extended-rendering")]
