@@ -639,6 +639,14 @@ impl Core {
         self.image_levels(format, ImageShape::planar(width, height), usage)
     }
 
+    /// The transfer bit must be supported for optimal swapchain images.
+    #[cfg(feature = "extended-rendering")]
+    pub(super) fn copy_source(&self, format: vk::Format) -> bool {
+        // SAFETY: read-only format query on this core's physical device.
+        let props = unsafe { self.instance.get_physical_device_format_properties(self.physical, format) };
+        props.optimal_tiling_features.contains(vk::FormatFeatureFlags::TRANSFER_SRC)
+    }
+
     /// Intersect the framebuffer with a full-extent viewport at origin.
     fn framebuffer_extent(&self) -> [u32; 2] {
         let upper = self.limits.viewport_bounds_range[1] as u32;
@@ -1177,6 +1185,10 @@ struct Submitted {
     fence: vk::Fence,
     /// Exact device-free native snapshots referenced by that submission.
     _blocks: Vec<PreparedBlock>,
+    /// Retain the capture even on a rejected submission or presentation,
+    /// when the caller receives no completion proof.
+    #[cfg(feature = "extended-rendering")]
+    _capture: Option<Rc<readback::Readback>>,
 }
 
 /// Upload failure after submission prevents further native frame work on this executor.
@@ -2206,11 +2218,24 @@ impl Executor {
 
     /// Moves the recorded owners into previously reserved storage before native submission.
     /// The caller has retired any earlier entry for this same context-owned fence.
-    pub(in crate::gpu::backends::vulkan) fn submitted(&mut self, fence: vk::Fence, blocks: Vec<PreparedBlock>) {
-        if !blocks.is_empty() {
+    pub(in crate::gpu::backends::vulkan) fn submitted(
+        &mut self,
+        fence: vk::Fence,
+        blocks: Vec<PreparedBlock>,
+        #[cfg(feature = "extended-rendering")] capture: Option<Rc<readback::Readback>>,
+    ) {
+        let retain = !blocks.is_empty();
+        #[cfg(feature = "extended-rendering")]
+        let retain = retain || capture.is_some();
+        if retain {
             debug_assert!(self.submitted.len() < self.submitted.capacity());
             debug_assert!(self.submitted.iter().all(|entry| entry.fence != fence));
-            self.submitted.push(Submitted { fence, _blocks: blocks });
+            self.submitted.push(Submitted {
+                fence,
+                _blocks: blocks,
+                #[cfg(feature = "extended-rendering")]
+                _capture: capture,
+            });
         }
     }
 }

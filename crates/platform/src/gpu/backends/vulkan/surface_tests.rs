@@ -17,6 +17,12 @@ pub(crate) struct WindowProbe {
     pub(crate) reject_acquire: bool,
     /// Excludes the original format from the next real advertised list.
     pub(crate) exclude_format: Option<vk::Format>,
+    /// Expose the render-only subset of a real surface on the next rebuild.
+    #[cfg(feature = "extended-rendering")]
+    pub(crate) render_only: bool,
+    /// Prefer an actual sRGB surface when testing byte-preserving capture.
+    #[cfg(feature = "extended-rendering")]
+    pub(crate) prefer_srgb: bool,
     /// Reports rejection after a real successful present has queued its wait.
     pub(crate) reject_present: bool,
     /// Reports a terminal presentation error after a real accepted submission.
@@ -65,6 +71,13 @@ thread_local! {
 /// Select only from actual WSI support, excluding the old format once.
 pub(super) fn surface_formats(mut formats: Vec<vk::SurfaceFormatKHR>) -> Vec<vk::SurfaceFormatKHR> {
     WINDOW_PROBE.with_borrow_mut(|slot| {
+        #[cfg(feature = "extended-rendering")]
+        if slot.as_ref().is_some_and(|probe| probe.prefer_srgb) {
+            let srgb = |f: &vk::SurfaceFormatKHR| matches!(f.format, vk::Format::B8G8R8A8_SRGB | vk::Format::R8G8B8A8_SRGB);
+            if formats.iter().any(srgb) {
+                formats.retain(srgb);
+            }
+        }
         if let Some(old) = slot.as_mut().and_then(|probe| probe.exclude_format.take()) {
             formats.retain(|format| format.format != old && format.format != vk::Format::UNDEFINED);
             assert!(!formats.is_empty(), "fixture requires two advertised color formats");

@@ -17,7 +17,7 @@ pub(crate) struct CompletionFence {
     /// Destruction needs an idle fallback only for outstanding work.
     may_be_in_use: bool,
     /// Optional copy command and staging retained through the same proof.
-    pixels: Option<Readback>,
+    pixels: Option<Rc<Readback>>,
 }
 impl CompletionFence {
     /// Both batches are accepted together. No other code can reset or reuse these handles.
@@ -31,6 +31,16 @@ impl CompletionFence {
     }
     /// Tests can inject an observation error after the real Vulkan call.
     pub(super) fn submit(core: Rc<Core>, pixels: Option<Readback>, observe: impl FnOnce(()) -> Result<(), vk::Result>) -> Result<Self, String> {
+        ReservedFence::new(core)?.issue(pixels.map(Rc::new), observe)
+    }
+}
+
+/// Own both synchronization objects before acquisition. Only an issued
+/// fence implements the device completion interface.
+pub(super) struct ReservedFence(CompletionFence);
+impl ReservedFence {
+    /// Reserve every fallible synchronization allocation before recording.
+    pub(super) fn new(core: Rc<Core>) -> Result<Self, String> {
         core.check()?;
         // SAFETY: the device is live and no custom allocator is used. The guard
         // owns every successfully created handle, including on partial failure.
@@ -39,21 +49,35 @@ impl CompletionFence {
                 .device
                 .create_fence(&vk::FenceCreateInfo::default(), None)
                 .map_err(|e| core.failure("create completion fence", e))?;
-            let mut proof = Self {
+            let mut proof = CompletionFence {
                 core,
                 fence,
                 dependency: vk::Semaphore::null(),
                 may_be_in_use: false,
-                pixels,
+                pixels: None,
             };
             let core = &proof.core;
             proof.dependency = core
                 .device
                 .create_semaphore(&vk::SemaphoreCreateInfo::default(), None)
                 .map_err(|e| core.failure("create completion semaphore", e))?;
+            Ok(Self(proof))
+        }
+    }
+
+    /// The window copy is already in the frame's graphics submission.
+    /// An offscreen read supplies a separate private command buffer here.
+    pub(super) fn issue(self, pixels: Option<Rc<Readback>>, observe: impl FnOnce(()) -> Result<(), vk::Result>) -> Result<CompletionFence, String> {
+        let mut proof = self.0;
+        proof.pixels = pixels;
+        let core = &proof.core;
+        core.check()?;
+        // SAFETY: the core owns this queue and both reserved handles.
+        // Only the standalone read supplies a pending command buffer.
+        unsafe {
             let semaphore = [proof.dependency];
             let stages = [vk::PipelineStageFlags::ALL_COMMANDS];
-            let command = proof.pixels.as_ref().map(|p| p.command);
+            let command = proof.pixels.as_ref().and_then(|p| p.command());
             let batches = [
                 vk::SubmitInfo::default().command_buffers(command.as_slice()).signal_semaphores(&semaphore),
                 vk::SubmitInfo::default().wait_semaphores(&semaphore).wait_dst_stage_mask(&stages),
@@ -64,7 +88,7 @@ impl CompletionFence {
             // fallback before calling Vulkan, including on rejected receipts.
             proof.may_be_in_use = true;
             core.device
-                .queue_submit(core.queue, &batches, fence)
+                .queue_submit(core.queue, &batches, proof.fence)
                 .and_then(observe)
                 .map_err(|e| core.failure("submit completion fence", e))?;
             Ok(proof)

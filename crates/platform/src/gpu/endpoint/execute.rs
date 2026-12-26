@@ -1,7 +1,7 @@
 //! Native GPU execution remains local to this plugin; only construction differs between selected backends.
 use super::*;
 use neocogi_platform::render::{FrameError, RendererBackend};
-#[cfg(not(all(feature = "extended-rendering", feature = "wgpu")))]
+#[cfg(not(all(feature = "extended-rendering", any(feature = "wgpu", feature = "vulkan"))))]
 use neocogi_platform::render::RendererFrame;
 
 #[cfg(feature = "glow")]
@@ -349,10 +349,6 @@ impl Driver<Backend> for Renderer {
         let Prepared { frame_info, blocks, target, .. } = prepared;
         #[cfg(feature = "glow")]
         let offscreen = target.is_some();
-        #[cfg(all(feature = "extended-rendering", feature = "vulkan"))]
-        if capture.is_some() {
-            return Err(RENDER_E_UNSUPPORTED.into());
-        }
         #[cfg(all(feature = "extended-rendering", any(feature = "glow", feature = "webgl")))]
         let capture = capture
             .map(|out| {
@@ -365,7 +361,7 @@ impl Driver<Backend> for Renderer {
                 Ok::<_, FrameError>((out, copy))
             })
             .transpose()?;
-        #[cfg(all(feature = "extended-rendering", feature = "wgpu"))]
+        #[cfg(all(feature = "extended-rendering", any(feature = "wgpu", feature = "vulkan")))]
         let capture = capture.map(|out| self.prepare_capture(out)).transpose().map_err(FrameError::new)?;
         let mut frame = match target {
             #[cfg(feature = "vulkan")]
@@ -378,9 +374,9 @@ impl Driver<Backend> for Renderer {
             frame.execute_block(block);
         }
         // Drop abandons; consuming finish alone submits. Vulkan/WGPU also present inside their finish.
-        #[cfg(all(feature = "extended-rendering", feature = "wgpu"))]
+        #[cfg(all(feature = "extended-rendering", any(feature = "wgpu", feature = "vulkan")))]
         let completed = frame.finish_frame(capture)?;
-        #[cfg(not(all(feature = "extended-rendering", feature = "wgpu")))]
+        #[cfg(not(all(feature = "extended-rendering", any(feature = "wgpu", feature = "vulkan"))))]
         let completed = frame.finish()?;
         #[cfg(any(feature = "glow", feature = "webgl"))]
         {

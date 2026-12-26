@@ -290,6 +290,28 @@ pub struct VulkanRenderer {
     height: u32,
 }
 
+/// Raw window copies preserve stored bytes in either RGBA or BGRA order.
+#[cfg(feature = "extended-rendering")]
+fn presentation_bgra(format: vk::Format) -> Option<bool> {
+    match format {
+        vk::Format::R8G8B8A8_UNORM | vk::Format::R8G8B8A8_SRGB => Some(false),
+        vk::Format::B8G8R8A8_UNORM | vk::Format::B8G8R8A8_SRGB => Some(true),
+        _ => None,
+    }
+}
+
+/// A private allocation reserved before acquisition. After issue the
+/// frame fence and public receipt each retain their own reference.
+#[cfg(feature = "extended-rendering")]
+pub(crate) struct Capture<'a> {
+    /// Host-visible copy destination, never reused for a later frame.
+    pixels: Rc<generic::readback::Readback>,
+    /// Independent queue proof reserved before any native issue.
+    fence: completion::ReservedFence,
+    /// The result stays private until presentation and retirement succeed.
+    output: &'a mut Option<CompletionFence>,
+}
+
 /// The same format table controls admission and public presentation metadata.
 #[cfg(feature = "extended-rendering")]
 fn presentation_color(format: vk::Format) -> Option<crate::gpu::abi::GpuTargetFormat> {
@@ -374,7 +396,24 @@ impl VulkanRenderer {
             vk::Format::D24_UNORM_S8_UINT | vk::Format::D32_SFLOAT_S8_UINT => T::Depth24Plus,
             _ => return Err(RENDER_E_UNSUPPORTED),
         };
-        Ok(crate::gpu::resource::attachment::window_info(size, color, depth, 1))
+        let mut info = crate::gpu::resource::attachment::window_info(size, color, depth, 1);
+        if self.context.swapchain_usage.contains(vk::ImageUsageFlags::TRANSFER_SRC) {
+            info.window_capture = crate::gpu::abi::GpuSupport::Native;
+        }
+        Ok(info)
+    }
+
+    /// Allocate staging against the selected generation before image acquisition.
+    #[cfg(feature = "extended-rendering")]
+    pub(crate) fn prepare_capture<'a>(&self, out: &'a mut crate::gpu::readback::WindowCapture<CompletionFence>) -> Result<Capture<'a>> {
+        let bgra = presentation_bgra(self.context.swapchain_format).ok_or("unsupported presentation capture")?;
+        let read = if bgra { out.read.blue_first() } else { out.read };
+        let pixels = Rc::new(generic::readback::Readback::new(&self.context.core, read)?);
+        Ok(Capture {
+            pixels,
+            fence: completion::ReservedFence::new(self.context.core.clone())?,
+            output: &mut out.fence,
+        })
     }
 
     /// Returns the current physical WSI extent for Rust callers recording a frame.
@@ -471,9 +510,19 @@ impl VulkanRenderer {
     }
 
     /// Submit the queued blocks to the selected Vulkan target.
-    fn finish(&mut self, target: FrameTarget) -> std::result::Result<Option<Rc<Image>>, FrameError> {
+    fn finish(
+        &mut self,
+        target: FrameTarget,
+        #[cfg(feature = "extended-rendering")] capture: Option<Capture<'_>>,
+    ) -> std::result::Result<Option<Rc<Image>>, FrameError> {
         match target {
-            FrameTarget::Window { reobserve_extent } => self.finish_window(reobserve_extent).map(|_| None),
+            FrameTarget::Window { reobserve_extent } => self
+                .finish_window(
+                    reobserve_extent,
+                    #[cfg(feature = "extended-rendering")]
+                    capture,
+                )
+                .map(|_| None),
             FrameTarget::Texture(output) => {
                 let result = self.offscreen.as_mut().ok_or("offscreen execution was not initialized")?.render(
                     &self.generic,
@@ -490,7 +539,11 @@ impl VulkanRenderer {
     }
 
     /// Admits prepared blocks, retires prior uses and reserves completion storage before acquiring.
-    fn finish_window(&mut self, reobserve_extent: bool) -> std::result::Result<(), FrameError> {
+    fn finish_window(
+        &mut self,
+        reobserve_extent: bool,
+        #[cfg(feature = "extended-rendering")] capture: Option<Capture<'_>>,
+    ) -> std::result::Result<(), FrameError> {
         let mut commands = std::mem::take(&mut self.commands);
         let result = (|| {
             self.ensure_usable()?;
@@ -514,7 +567,10 @@ impl VulkanRenderer {
             // this slot and before acquiring or resetting its fence for a different submission.
             self.context.wait_for_frame_slot()?;
             self.generic.collect()?;
-            if !commands.is_empty() {
+            let retain = !commands.is_empty();
+            #[cfg(feature = "extended-rendering")]
+            let retain = retain || capture.is_some();
+            if retain {
                 self.generic.reserve_submission()?;
             }
             let acquired = self.context.acquire_frame()?;
@@ -524,7 +580,19 @@ impl VulkanRenderer {
                     depth_stencil: vk::ClearDepthStencilValue { depth: self.clear_depth, stencil: 0 },
                 },
             ];
-            self.context.draw_frame(acquired, clear, &mut commands, &mut self.generic)
+            self.context.draw_frame(
+                acquired,
+                clear,
+                &mut commands,
+                &mut self.generic,
+                #[cfg(feature = "extended-rendering")]
+                capture.as_ref().map(|c| c.pixels.clone()),
+            )?;
+            #[cfg(feature = "extended-rendering")]
+            if let Some(capture) = capture {
+                *capture.output = Some(capture.fence.issue(Some(capture.pixels), Ok)?);
+            }
+            Ok(())
         })();
         // Reuse command storage only if no submission took ownership of it.
         commands.clear();
@@ -580,12 +648,27 @@ impl VulkanFrame<'_> {
 
 impl RendererFrame for VulkanFrame<'_> {
     type Image = Rc<Image>;
+    fn finish(self) -> std::result::Result<Option<Rc<Image>>, FrameError> {
+        self.finish_frame(
+            #[cfg(feature = "extended-rendering")]
+            None,
+        )
+    }
+}
+impl VulkanFrame<'_> {
     /// Finish native work and return the first retirement failure on success or retry.
     /// Drop remains armed until both steps return, including after the target is consumed.
-    fn finish(mut self) -> std::result::Result<Option<Rc<Image>>, FrameError> {
+    pub(crate) fn finish_frame(
+        mut self,
+        #[cfg(feature = "extended-rendering")] capture: Option<Capture<'_>>,
+    ) -> std::result::Result<Option<Rc<Image>>, FrameError> {
         let target = self.target.take().expect("an active Vulkan frame owns its explicit target");
         let backend = self.backend.as_deref_mut().expect("an active Vulkan frame owns its backend");
-        let result = backend.finish(target);
+        let result = backend.finish(
+            target,
+            #[cfg(feature = "extended-rendering")]
+            capture,
+        );
         backend.commands.clear();
         let retirement = backend.generic.collect().map_err(FrameError::new);
         self.backend = None;
@@ -901,6 +984,9 @@ pub(in crate::gpu::backends::vulkan) struct VulkanContext {
     swapchain_images: Vec<vk::Image>,
     swapchain_image_views: Vec<vk::ImageView>,
     swapchain_format: vk::Format,
+    /// Negotiated with the surface and physical format on each rebuild.
+    #[cfg(feature = "extended-rendering")]
+    swapchain_usage: vk::ImageUsageFlags,
     depth_format: vk::Format,
     extent: vk::Extent2D,
     render_pass: vk::RenderPass,
@@ -1016,6 +1102,8 @@ impl VulkanContext {
             swapchain_images: Vec::new(),
             swapchain_image_views: Vec::new(),
             swapchain_format: vk::Format::UNDEFINED,
+            #[cfg(feature = "extended-rendering")]
+            swapchain_usage: vk::ImageUsageFlags::empty(),
             depth_format,
             extent: vk::Extent2D { width, height },
             render_pass: vk::RenderPass::null(),
@@ -1221,6 +1309,30 @@ impl VulkanContext {
         let present_mode = Self::choose_present_mode(&present_modes);
         self.core
             .image_extent(surface_format.format, extent.width, extent.height, vk::ImageUsageFlags::COLOR_ATTACHMENT)?;
+        let usage = vk::ImageUsageFlags::COLOR_ATTACHMENT;
+        #[cfg(feature = "extended-rendering")]
+        let usage = {
+            let format = surface_format.format;
+            let requested = usage | vk::ImageUsageFlags::TRANSFER_SRC;
+            let supported = surface_caps.supported_usage_flags;
+            #[cfg(test)]
+            let supported = surface_tests::WINDOW_PROBE.with_borrow(|slot| {
+                if slot.as_ref().is_some_and(|p| p.render_only) {
+                    supported & usage
+                } else {
+                    supported
+                }
+            });
+            if supported.contains(requested)
+                && presentation_bgra(format).is_some()
+                && self.core.copy_source(format)
+                && self.core.image_extent(format, extent.width, extent.height, requested).is_ok()
+            {
+                requested
+            } else {
+                usage
+            }
+        };
         let mut image_count = (surface_caps.min_image_count + 1).max(2);
         if surface_caps.max_image_count > 0 {
             image_count = image_count.min(surface_caps.max_image_count);
@@ -1235,11 +1347,12 @@ impl VulkanContext {
             .image_color_space(surface_format.color_space)
             .image_extent(extent)
             .image_array_layers(1)
-            .image_usage(vk::ImageUsageFlags::COLOR_ATTACHMENT)
+            .image_usage(usage)
             .pre_transform(surface_caps.current_transform)
             .composite_alpha(composition)
             .present_mode(present_mode)
-            .clipped(true)
+            // A clipped swapchain can leave obscured pixels undefined.
+            .clipped(!usage.contains(vk::ImageUsageFlags::TRANSFER_SRC))
             .image_sharing_mode(vk::SharingMode::EXCLUSIVE);
 
         if self.queue_indices.graphics_family != self.queue_indices.present_family {
@@ -1264,6 +1377,10 @@ impl VulkanContext {
         }
         self.swapchain_images = images;
         self.swapchain_format = surface_format.format;
+        #[cfg(feature = "extended-rendering")]
+        {
+            self.swapchain_usage = usage;
+        }
         self.extent = extent;
 
         Ok(())
@@ -1518,10 +1635,18 @@ impl VulkanContext {
         clear_values: [vk::ClearValue; 2],
         commands: &mut Vec<PreparedBlock>,
         generic: &mut generic::Executor,
+        #[cfg(feature = "extended-rendering")] capture: Option<Rc<generic::readback::Readback>>,
     ) -> std::result::Result<(), FrameError> {
         // Every exit after acquisition commits synchronization before reporting whether the
         // frame was accepted. Uncertain native work permanently disables the presentation path.
-        let result = self.draw_acquired_frame(acquired, clear_values, commands, generic);
+        let result = self.draw_acquired_frame(
+            acquired,
+            clear_values,
+            commands,
+            generic,
+            #[cfg(feature = "extended-rendering")]
+            capture,
+        );
         match self.presentation.finish(result)? {
             PresentOutcome::Accepted => Ok(()),
             PresentOutcome::Rejected => Err(FrameError::new("Vulkan presentation rejected an out-of-date swapchain after submission")),
@@ -1535,6 +1660,7 @@ impl VulkanContext {
         clear_values: [vk::ClearValue; 2],
         commands: &mut Vec<PreparedBlock>,
         generic: &mut generic::Executor,
+        #[cfg(feature = "extended-rendering")] capture: Option<Rc<generic::readback::Readback>>,
     ) -> Result<PresentOutcome> {
         if self.core.check().is_err() {
             return Err("device is lost; VulkanContext is disabled".into());
@@ -1546,7 +1672,15 @@ impl VulkanContext {
 
         // UI drawing and custom rendering share one graphics command buffer per acquired image.
         let command_buffer = self.command_buffers[frame];
-        self.record_command_buffer(command_buffer, image_index, clear_values, commands, generic)?;
+        self.record_command_buffer(
+            command_buffer,
+            image_index,
+            clear_values,
+            commands,
+            generic,
+            #[cfg(feature = "extended-rendering")]
+            capture.as_deref(),
+        )?;
         let wait_semaphores = [self.image_available_semaphores[frame]];
         // Include depth attachment work when reusing the acquired image's private depth backing.
         let wait_stages = [vk::PipelineStageFlags::ALL_GRAPHICS];
@@ -1569,7 +1703,12 @@ impl VulkanContext {
             self.device.reset_fences(&[fence]).map_err(|err| self.handle_vk_error("reset_fences", err))?;
             // Install native owners before the driver can observe this submission. An error
             // leaves them retained under the terminal acquired-frame state until idle/teardown.
-            generic.submitted(fence, std::mem::take(commands));
+            generic.submitted(
+                fence,
+                std::mem::take(commands),
+                #[cfg(feature = "extended-rendering")]
+                capture,
+            );
             self.device.queue_submit(self.graphics_queue, &submit_infos, fence)
         };
         #[cfg(test)]
@@ -1611,6 +1750,7 @@ impl VulkanContext {
         clear_values: [vk::ClearValue; 2],
         commands: &[PreparedBlock],
         generic: &generic::Executor,
+        #[cfg(feature = "extended-rendering")] capture: Option<&generic::readback::Readback>,
     ) -> Result<()> {
         // The caller retains the command owners during replay and moves them into the ledger
         // only after this command buffer is ready to submit.
@@ -1645,6 +1785,10 @@ impl VulkanContext {
 
         unsafe {
             self.device.cmd_end_render_pass(command_buffer);
+            #[cfg(feature = "extended-rendering")]
+            if let Some(pixels) = capture {
+                pixels.encode(command_buffer, self.swapchain_images[image_index as usize], true);
+            }
             self.device
                 .end_command_buffer(command_buffer)
                 .map_err(|err| format!("end_command_buffer failed: {err:?}"))?;

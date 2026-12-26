@@ -1484,3 +1484,88 @@ fn captured_window_pixels_belong_to_one_presentation() {
         }
     }
 }
+
+/// Clear-only captures have no draw snapshots to keep their staging alive.
+/// Force presentation rejection after a real submit and exercise a rebuilt
+/// surface which permits drawing but no longer permits direct transfers.
+#[cfg(all(feature = "vulkan", feature = "extended-rendering"))]
+#[test]
+#[ignore = "requires a native display with Vulkan swapchain transfer support"]
+fn vulkan_capture_tracks_the_selected_generation_and_clear_only_ownership() {
+    use crate::{
+        gpu::backends::vulkan::surface_tests::{WindowScope, WINDOW_PROBE},
+        render::abi::*,
+    };
+    use neocogi_com_sdk::{ComOption, NcOutputBuffer, NC_OK};
+    let _session = native_session();
+    let _scope = WindowScope::start();
+    WINDOW_PROBE.with_borrow_mut(|p| p.as_mut().unwrap().prefer_srgb = true);
+    let native = window();
+    let mut device = native.device;
+    let target = device.create_surface(RenderSurfaceDesc::Framebuffer).into_result().unwrap();
+    let info = |device: &mut ComBox<IRenderDeviceAbi>| {
+        device
+            .query_mut::<IRenderTargetsAbi>()
+            .unwrap()
+            .target_info(target.as_com_ref())
+            .into_result()
+            .unwrap()
+    };
+    let initial = info(&mut device);
+    assert_eq!(initial.window_capture, GpuSupport::Native);
+    let ComOption::Some(format) = initial.presentation else { unreachable!() };
+    eprintln!("Vulkan clear-only capture {format:?}");
+    let empty = stream(vec![]);
+    let region = Rect { x: 1, y: 3, width: 1, height: 1 };
+    let capture = |device: &mut ComBox<IRenderDeviceAbi>, invocation| {
+        device
+            .submit_window_result(
+                GpuPassInfo::window(SIZE, invocation, 0, [1., 0.5, 0., 0.25]),
+                empty.as_com_ref(),
+                ComOption::Some(region),
+            )
+            .into_result()
+            .unwrap()
+    };
+    let acquires = || WINDOW_PROBE.with_borrow(|p| p.as_ref().unwrap().acquires);
+    let work = capture(&mut device, 1);
+    assert_eq!(work.status().into_result(), Ok(NC_OK.code()));
+    assert_eq!(acquires(), 1);
+    WINDOW_PROBE.with_borrow_mut(|p| {
+        let probe = p.as_mut().unwrap();
+        probe.render_only = true;
+        probe.reject_present = true;
+    });
+    let rejected = capture(&mut device, 2);
+    assert_eq!(rejected.status().into_result(), Ok(RENDER_E_BACKEND.code()));
+    assert_eq!(acquires(), 2);
+    assert_eq!(info(&mut device).window_capture, GpuSupport::Unsupported);
+    let unavailable = capture(&mut device, 3);
+    assert_eq!(unavailable.status().into_result(), Ok(RENDER_E_UNSUPPORTED.code()));
+    assert_eq!(acquires(), 2);
+    device
+        .render_window(
+            RenderInfo {
+                size: SIZE,
+                invocation: 4,
+                clear: 0xff000000,
+                block_count: 0,
+            },
+            empty.as_com_ref(),
+        )
+        .unwrap();
+    assert_eq!(acquires(), 3);
+    let mut queue = device.query_mut::<IRenderCompletionAbi>().unwrap();
+    assert_eq!(queue.poll(rejected.as_com_ref()).into_result(), Err(RENDER_E_OWNER));
+    assert_eq!(queue.wait(work.as_com_ref(), 5_000_000_000).into_result(), Ok(GpuCompletion::Complete));
+    let mut out = NcOutputBuffer::new();
+    queue.readback(work.as_com_ref(), out.output(0, 4)).into_result().unwrap();
+    let bytes = out.as_slice();
+    assert_eq!([bytes[0], bytes[2], bytes[3]], [255, 0, 64]);
+    let green = if matches!(format, GpuTargetFormat::Bgra8Srgb | GpuTargetFormat::Texture(GpuTextureFormat::Rgba8Srgb)) {
+        188
+    } else {
+        128
+    };
+    assert!(bytes[1].abs_diff(green) <= 1, "{bytes:?}");
+}

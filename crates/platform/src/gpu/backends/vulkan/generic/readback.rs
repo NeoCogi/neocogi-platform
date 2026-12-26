@@ -10,21 +10,31 @@ pub(in crate::gpu::backends::vulkan) struct Readback {
     read: PixelRead,
     /// Host-visible, dedicated mapped transfer destination.
     buffer: Allocation,
-    /// Destroying this pool also frees the one command buffer.
-    pool: vk::CommandPool,
-    /// First batch of the completion semaphore pair.
-    pub(in crate::gpu::backends::vulkan) command: vk::CommandBuffer,
+    /// Only an offscreen copy owns its command pool. Window copies are
+    /// recorded inline in the context's existing graphics command buffer.
+    recording: Option<(vk::CommandPool, vk::CommandBuffer)>,
 }
 impl Readback {
-    /// Record a copy without altering the image layout observed by future draws.
-    pub(in crate::gpu::backends::vulkan) fn record(core: &Rc<Core>, image: &Texture, read: PixelRead) -> Result<Self, String> {
+    /// Called before the window is acquired or any command is recorded.
+    pub(in crate::gpu::backends::vulkan) fn new(core: &Rc<Core>, read: PixelRead) -> Result<Self, String> {
         core.check()?;
         let buffer = Allocation::new(core, read.packed_len(), None, vk::BufferUsageFlags::TRANSFER_DST)?;
-        let device = &core.device;
-        let rect = read.rect;
+        Ok(Self { read, buffer, recording: None })
+    }
+
+    /// The standalone transfer proof submits this command exactly once.
+    pub(in crate::gpu::backends::vulkan) fn command(&self) -> Option<vk::CommandBuffer> {
+        self.recording.map(|(_, command)| command)
+    }
+
+    /// Append the copy and restore the image layout expected by the
+    /// next consumer. The caller holds both native owners until retirement.
+    pub(in crate::gpu::backends::vulkan) fn encode(&self, command: vk::CommandBuffer, image: vk::Image, window: bool) {
+        let device = &self.buffer.core.device;
+        let rect = self.read.rect;
         let barrier = |old, new, src, dst| {
             vk::ImageMemoryBarrier::default()
-                .image(image.native.raw)
+                .image(image)
                 .old_layout(old)
                 .new_layout(new)
                 .src_access_mask(src)
@@ -47,6 +57,48 @@ impl Readback {
                 depth: 1,
             });
         let shaders = Stage::VERTEX_SHADER | Stage::FRAGMENT_SHADER;
+        let (layout, previous, next, access) = if window {
+            (Layout::PRESENT_SRC_KHR, Stage::empty(), Stage::BOTTOM_OF_PIPE, Access::empty())
+        } else {
+            (Layout::SHADER_READ_ONLY_OPTIMAL, shaders, shaders, Access::SHADER_READ)
+        };
+        // SAFETY: both sources have one color aspect, one mip, and one
+        // layer. The checked rectangle fits the preallocated staging range.
+        // The host barrier covers the copy, including non-coherent memory.
+        unsafe {
+            device.cmd_pipeline_barrier(
+                command,
+                previous | Stage::COLOR_ATTACHMENT_OUTPUT,
+                Stage::TRANSFER,
+                vk::DependencyFlags::empty(),
+                &[],
+                &[],
+                &[barrier(
+                    layout,
+                    Layout::TRANSFER_SRC_OPTIMAL,
+                    access | Access::COLOR_ATTACHMENT_WRITE,
+                    Access::TRANSFER_READ,
+                )],
+            );
+            device.cmd_copy_image_to_buffer(command, image, Layout::TRANSFER_SRC_OPTIMAL, self.buffer.raw, &[copy]);
+            device.cmd_pipeline_barrier(
+                command,
+                Stage::TRANSFER,
+                next | Stage::HOST,
+                vk::DependencyFlags::empty(),
+                &[vk::MemoryBarrier::default()
+                    .src_access_mask(Access::TRANSFER_WRITE)
+                    .dst_access_mask(Access::HOST_READ)],
+                &[],
+                &[barrier(Layout::TRANSFER_SRC_OPTIMAL, layout, Access::TRANSFER_READ, access)],
+            );
+        }
+    }
+
+    /// Record a copy without altering the image layout observed by future draws.
+    pub(in crate::gpu::backends::vulkan) fn record(core: &Rc<Core>, image: &Texture, read: PixelRead) -> Result<Self, String> {
+        let mut pixels = Self::new(core, read)?;
+        let device = &core.device;
         // SAFETY: the authenticated image is a stored RGBA8 color subresource
         // on this queue. Its validated area exactly fits the tight destination.
         // The construction guard can only destroy unsubmitted commands here.
@@ -76,44 +128,10 @@ impl Readback {
                     &vk::CommandBufferBeginInfo::default().flags(vk::CommandBufferUsageFlags::ONE_TIME_SUBMIT),
                 )
                 .map_err(|e| core.failure("begin pixel copy", e))?;
-            device.cmd_pipeline_barrier(
-                command,
-                shaders | Stage::COLOR_ATTACHMENT_OUTPUT,
-                Stage::TRANSFER,
-                vk::DependencyFlags::empty(),
-                &[],
-                &[],
-                &[barrier(
-                    Layout::SHADER_READ_ONLY_OPTIMAL,
-                    Layout::TRANSFER_SRC_OPTIMAL,
-                    Access::SHADER_READ | Access::COLOR_ATTACHMENT_WRITE,
-                    Access::TRANSFER_READ,
-                )],
-            );
-            device.cmd_copy_image_to_buffer(command, image.native.raw, Layout::TRANSFER_SRC_OPTIMAL, buffer.raw, &[copy]);
-            device.cmd_pipeline_barrier(
-                command,
-                Stage::TRANSFER,
-                shaders | Stage::HOST,
-                vk::DependencyFlags::empty(),
-                &[vk::MemoryBarrier::default()
-                    .src_access_mask(Access::TRANSFER_WRITE)
-                    .dst_access_mask(Access::HOST_READ)],
-                &[],
-                &[barrier(
-                    Layout::TRANSFER_SRC_OPTIMAL,
-                    Layout::SHADER_READ_ONLY_OPTIMAL,
-                    Access::TRANSFER_READ,
-                    Access::SHADER_READ,
-                )],
-            );
+            pixels.encode(command, image.native.raw, false);
             device.end_command_buffer(command).map_err(|e| core.failure("end pixel copy", e))?;
-            Ok(Self {
-                read,
-                buffer,
-                pool: pool.into_inner(),
-                command,
-            })
+            pixels.recording = Some((pool.into_inner(), command));
+            Ok(pixels)
         }
     }
 
@@ -138,6 +156,8 @@ impl Readback {
 impl Drop for Readback {
     fn drop(&mut self) {
         // SAFETY: unsubmitted, signalled or drained by the owning completion fence.
-        unsafe { self.buffer.core.device.destroy_command_pool(self.pool, None) };
+        if let Some((pool, _)) = self.recording {
+            unsafe { self.buffer.core.device.destroy_command_pool(pool, None) };
+        }
     }
 }

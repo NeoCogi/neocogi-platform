@@ -879,9 +879,16 @@ covers window capture and offscreen reads together.
 GLES supports direct capture from single-sampled RGB8 and RGBA8
 default buffers, including their sRGB variants. wgpu requests `COPY_SRC`
 only on advertised RGBA8 or BGRA8 surfaces with that usage and reorders
-BGRA bytes after mapping. Other window formats and the standalone Vulkan
-driver currently report capture as unsupported. Window blits remain
-unavailable independently of capture.
+BGRA bytes after mapping. Vulkan requests `TRANSFER_SRC` only for
+supported four-byte RGBA and BGRA surfaces. Such swapchains disable
+clipping so that even obscured pixels have defined contents. The copy
+runs in the frame command buffer between the pass and the signal for
+presentation. Both the graphics fence and the capture receipt retain
+the staging allocation. A rejected presentation therefore cannot free
+an outstanding transfer, even on a clear-only frame. Rebuilding a
+swapchain selects the usages again. A render-only swapchain still
+supports normal frames. Window blits remain unavailable independently
+of capture.
 
 The compact interface returns `RENDER_E_UNSUPPORTED` for explicit passes.
 Both profiles support the ordinary `render_window` helper.

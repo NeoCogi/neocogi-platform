@@ -357,7 +357,12 @@ impl Target {
             );
             self.core.device.end_command_buffer(self.command).unwrap();
             self.core.device.reset_fences(&[self.fence]).unwrap();
-            executor.submitted(self.fence, blocks);
+            executor.submitted(
+                self.fence,
+                blocks,
+                #[cfg(feature = "extended-rendering")]
+                None,
+            );
             self.core
                 .device
                 .queue_submit(self.core.queue, &[vk::SubmitInfo::default().command_buffers(&[self.command])], self.fence)

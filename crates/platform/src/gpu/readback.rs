@@ -78,7 +78,7 @@ impl PixelRead {
     }
 
     /// A raw BGRA transfer preserves stored RGB encoding and linear alpha.
-    #[cfg(any(test, feature = "wgpu"))]
+    #[cfg(any(test, feature = "wgpu", feature = "vulkan"))]
     pub(crate) fn blue_first(mut self) -> Self {
         self.bgra = true;
         self
