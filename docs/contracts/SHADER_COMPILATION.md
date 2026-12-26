@@ -138,9 +138,16 @@ strides must agree with std140; incompatible layouts reject before emission.
 Uniform reflection retains exact WGSL bytes, with native trailing padding private
 to the backend.
 
-Both frontends use the compact `lexical-parse-float` decimal parser to
-avoid a large static exponent table in the deployed library. The checker
-preserves the previous Rust parser's handling of extreme exponents. It
+Both frontends use the same [decimal parser](../../crates/platform/src/render/compiler/decimal.rs)
+for binary32 literals. It scans the entire bounded token and stores 45 integer
+places and 153 fractional places in 22 fixed words. Every binary32 rounding
+midpoint is a multiple of 2⁻¹⁵⁰ and has at most 150 fractional decimal
+places. A single bit records whether any discarded digit was nonzero.
+The parser normalizes with integer arithmetic and rounds to nearest with
+ties to even. This keeps large exponent tables out of the platform library
+and makes rounding independent of the host floating-point environment.
+
+The parser preserves Rust's handling of extreme exponents. It
 accumulates the magnitude up to and including the first digit that takes
 it to 65,536 or above, then validates the remaining digits without changing
 the value. This matters for long fractions with compensating exponents.

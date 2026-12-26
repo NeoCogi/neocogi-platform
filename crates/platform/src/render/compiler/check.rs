@@ -1,6 +1,7 @@
 //! Resolve source declarations and build one typed generation in source order.
 //! Validation finishes for every declaration before optimization or selection.
 use super::ir::*;
+use super::decimal::decimal;
 use super::{
     arena, CompileError, Diagnostic,
     arithmetic::{self, Facts, UNKNOWN},
@@ -1425,88 +1426,4 @@ fn intrinsic_type(op: Builtin, a: &[Operand], rows: &ProgramTables) -> Option<Ty
         Dimensions => Ty::Vector(Uint, 2),
         _ => t.clone(),
     })
-}
-/// Parse the entire decimal token into a single-precision value. The compact
-/// implementation avoids linking the standard parser's full exponent table.
-/// The source checker distinguishes malformed and non-finite literals.
-fn decimal(value: &str) -> Option<f32> {
-    let mut bytes = value.as_bytes();
-    // The original Rust parser stops accumulating once the magnitude
-    // reaches 65536. This is observable when a long mantissa cancels a
-    // large exponent. Validate every remaining byte before shortening it.
-    if bytes.len() >= 8
-        && let Some(e) = bytes.iter().position(|b| matches!(b, b'e' | b'E'))
-    {
-        let first = e + 1 + usize::from(matches!(bytes.get(e + 1), Some(b'+' | b'-')));
-        let mut exponent = 0u32;
-        for (i, &digit) in bytes[first..].iter().enumerate() {
-            if !digit.is_ascii_digit() {
-                return None;
-            }
-            if exponent < 65536 {
-                exponent = 10 * exponent + u32::from(digit - b'0');
-                if exponent >= 65536 {
-                    bytes = &bytes[..first + i + 1];
-                }
-            }
-        }
-    }
-    <f32 as lexical_parse_float::FromLexical>::from_lexical(bytes).ok()
-}
-
-/// Preserve Rust's accepted decimal syntax and bit-exact rounding, including
-/// signed zero, halfway cases, long mantissas and extreme exponents.
-#[test]
-fn compact_decimal_matches_source_literal_contract() {
-    fn check(s: &str) {
-        let expected = s.parse::<f32>().ok().map(f32::to_bits);
-        let actual = decimal(s).map(f32::to_bits);
-        assert_eq!(actual, expected, "token prefix {:?}", s.get(..80).unwrap_or(s));
-    }
-    fn forms(s: &mut String, remaining: usize) {
-        if s.contains(['.', 'E', 'e']) {
-            check(s);
-        }
-        if remaining == 0 {
-            return;
-        }
-        for c in ['+', '-', '.', '0', '1', '9', 'e', 'E', '_', 'x'] {
-            s.push(c);
-            forms(s, remaining - 1);
-            s.pop();
-        }
-    }
-    forms(&mut String::new(), 5);
-    for token in [
-        "-0.0",
-        "+.12e-5",
-        "1.000000059604644775390625",
-        "1.000000059604644775390626",
-        "1.000000178813934326171875",
-        "1.1754943508222875e-38",
-        "3.40282356779733661637539395458142568448e38",
-        "7.00649232162408535461864791644958065640130970938257885878534141944895541342930300743319094181060791015625e-46",
-        "1.0e-999999999999999999",
-        "-1.e999999999999999999",
-        "1.0f",
-        "1.0é",
-    ] {
-        check(token);
-    }
-    for n in [100, 65535, 65536, 655_350, 655_360, 999_980] {
-        check(&format!("1.000000059604644775390625{}1", "0".repeat(n)));
-        check(&format!("0.{}1e{n}", "0".repeat(n)));
-        check(&format!("1{}e-{n}", "0".repeat(n)));
-        check(&format!("1{}E-000{n}x", "0".repeat(n)));
-    }
-    // Every exponent, both signs, and several mantissas per binade.
-    for e in 0..255 {
-        for m in [0, 1, 2, 0x212345, 0x400000, 0x7ffffe, 0x7fffff] {
-            for sign in [0, 1u32 << 31] {
-                let value = f32::from_bits(sign | (e << 23) | m);
-                check(&format!("{value:e}"));
-                check(&format!("{value:.20}"));
-            }
-        }
-    }
 }

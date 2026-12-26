@@ -4,6 +4,7 @@
 mod arena;
 mod arithmetic;
 mod check;
+mod decimal;
 mod ir;
 #[cfg(all(test, feature = "test-support", not(target_arch = "wasm32")))]
 mod measurement;

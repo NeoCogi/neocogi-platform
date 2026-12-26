@@ -30,7 +30,6 @@ test-support = ["neocogi-platform-contracts/test-support", "wgpu?/counters"]
 neocogi-platform-contracts.workspace = true
 neocogi-com-sdk = { workspace = true, features = ["alloc", "std", "macros", "runtime"] }
 rs-math3d.workspace = true
-lexical-parse-float = { version = "=1.0.6", default-features = false, features = ["compact"] }
 spirv = { version = "=0.4.0", optional = true }
 glow = { workspace = true, optional = true }
 
