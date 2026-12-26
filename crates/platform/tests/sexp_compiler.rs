@@ -720,6 +720,7 @@ fn generated_wgsl_passes_native_module_validation() {
         programs.push((neocogi_platform_contracts::render::shader::testing::binding_source(16, 12), stage, entry));
         if stage == GpuShaderStage::Fragment {
             programs.push((VOID_CALL.into(), stage, entry));
+            programs.push((DISCARD.into(), stage, entry));
             for name in ["fs", "whole", "empty"] {
                 programs.push((READS.into(), stage, name));
             }
@@ -1230,5 +1231,90 @@ fn void_fragments_call_helpers_and_keep_live_bindings() {
                 .compile(GpuShaderStage::Vertex, &simple.replace("fragment", "vertex"), "fs", MAX_SHADER_ARTIFACT_BYTES)
                 .is_err()
         );
+    }
+}
+
+/// A statement helper can suppress attachment writes of its caller,
+/// including when reached through an expression helper.
+const DISCARD: &str = "(module
+    (fn shade ((a f32)) (returns vec4)
+        (call cut a) (return (vec4 a)))
+    (fn cut ((a f32)) (returns void)
+        (if (< a 0.5) (then (discard))))
+    (fragment fs ((x f32 (location 0))) (returns vec4 (location 0))
+        (return (shade x))))";
+
+/// Cross-check COM reflection with the emitted graphics artifact. Test
+/// early termination through both call forms, sibling paths and expressions.
+#[test]
+fn discard_tracks_surviving_paths_and_terminates_the_fragment() {
+    let all = "(module (fragment fs () (returns vec4 (location 0)) (discard)))";
+    let direct = DISCARD.replace("(call cut a)", "(if (< a 0.5) (then (discard)))");
+    let before = DISCARD.replace("(return (shade x))", "(return (+ (vec4 (dpdx x)) (shade x)))");
+    let after = DISCARD.replace("(return (shade x))", "(return (+ (shade x) (vec4 (dpdx x))))");
+    let opaque = "(module (texture image fragment 0)
+        (fn stop ((img texture)) (returns void) (let v (load img (ivec2 0))) (discard))
+        (fragment fs () (returns void) (call stop image)))";
+    let stage = GpuShaderStage::Fragment;
+    for target in targets() {
+        let compiler = Compiler::new(target).unwrap();
+        let reject = |s: &str| assert!(compiler.compile(stage, s, "fs", MAX_SHADER_ARTIFACT_BYTES).is_err(), "{s}");
+        if !cfg!(feature = "extended-rendering") {
+            reject(all);
+            reject(&direct);
+            continue;
+        }
+        for s in [DISCARD, &direct, all, opaque, &before] {
+            let shader = compile_report(target, stage, "fs", s);
+            assert!(shader.uses_discard);
+            validate(&shader);
+        }
+        let dead = DISCARD.replace("(return (shade x))", "(return (vec4 x))");
+        assert!(!compile_report(target, stage, "fs", &dead).uses_discard);
+        reject(&after);
+        reject(&DISCARD.replace("(return (vec4 a))", "(return (vec4 (dpdx a)))"));
+        reject(&DISCARD.replace("(discard)", "(discard 0.0)"));
+        reject(&DISCARD.replace("(discard)", "(discard) (return)"));
+        reject(&DISCARD.replace("(shade x)", "(discard)"));
+        reject(&all.replace("(discard)", "(if true (then (discard)))"));
+        let vertex = DISCARD
+            .replace("fragment fs", "vertex fs")
+            .replace("(returns vec4 (location 0))", "(returns vec4 (builtin position))");
+        assert!(compiler.compile(GpuShaderStage::Vertex, &vertex, "fs", MAX_SHADER_ARTIFACT_BYTES).is_err());
+    }
+}
+
+/// Reproduce the native GL adapter's source translation without depending
+/// on a window or a specific driver. Even a value helper whose only exit
+/// is discard needs a syntactic return in the final GLSL.
+#[cfg(all(feature = "extended-rendering", feature = "wgpu", target_os = "linux"))]
+#[test]
+fn discard_only_helpers_survive_wgsl_to_glsl_translation() {
+    use neocogi_platform_contracts::render::shader::ShaderCode;
+    use wgpu::naga::{self, back::glsl, valid};
+    for source in [
+        "(module (fn doomed () (returns vec4) (discard))
+             (fragment fs () (returns vec4 (location 0)) (return (doomed))))",
+        "(module (fragment fs ((p f32 (location 0))) (returns vec4 (location 0))
+             (if (> p 0.0) (then (discard)) (else (discard)))))",
+    ] {
+        let mut shader = compile_report(ShaderTarget::Wgsl, GpuShaderStage::Fragment, "fs", source);
+        let module = naga::front::wgsl::parse_str(shader.code.wgsl().unwrap()).unwrap();
+        let info = valid::Validator::new(valid::ValidationFlags::all(), valid::Capabilities::empty())
+            .validate(&module)
+            .unwrap();
+        let options = glsl::PipelineOptions {
+            shader_stage: naga::ShaderStage::Fragment,
+            entry_point: module.entry_points[0].name.clone(),
+            multiview: None,
+        };
+        let mut text = String::new();
+        glsl::Writer::new(&mut text, &module, &info, &glsl::Options::default(), &options, Default::default())
+            .unwrap()
+            .write()
+            .unwrap();
+        assert!(text.contains("discard"), "{text}");
+        shader.code = ShaderCode::GlslEs300(text);
+        validate(&shader);
     }
 }

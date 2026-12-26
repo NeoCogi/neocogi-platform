@@ -481,7 +481,14 @@ pub(crate) fn primitive_block(gpu: &mut IRenderDeviceWrapper, resources: &ComArc
                 (vec3 1.0) (vec3 1.0) (vec3 1.0) (vec3 1.0) (vec3 1.0) (vec3 1.0)
                 (vec3 1.0) (vec3 1.0) (vec3 1.0) (vec3 1.0) (vec3 1.0) (vec3 1.0)
                 (vec3 1.0) (vec3 1.0) (vec3 1.0) (vec3 1.0) (vec3 1.0)))))
-    (fn consume ((alpha f32)) (returns void) (if (< alpha 0.5) (then (return))))
+    (fn consume ((alpha f32)) (returns void) (if (< alpha 0.5) (then (discard))))
+    (fn mask ((alpha f32)) (returns vec4)
+        (call consume alpha)
+        (return (vec4 1.0 0.0 0.0 1.0)))
+    (fn doomed () (returns vec4) (discard))
+    (fragment kill_all () (returns vec4 (location 0)) (return (doomed)))
+    (fragment coverage ((p vec4 (builtin position))) (returns vec4 (location 0))
+        (return (mask (* 0.5 (. p x)))))
     (fragment no_color ((v f32 (location 1)) (dead f32 (location 0))) (returns void) (call consume v))
     (fragment fsflat ((v Out)) (returns vec4 (location 0))
       (let total (+ (+ (+ (+ (+ (+ (+ (+ (+ (+ (+ (+ (+ (+ (+ (+ (. v v0) (. v v1)) (. v v2)) (. v v3)) (. v v4)) (. v v5)) (. v v6)) (. v v7)) (. v v8)) (. v v9)) (. v v10)) (. v v11)) (. v v12)) (. v v13)) (. v v14)) (. v v15)) (. v v16)))
@@ -649,6 +656,45 @@ pub(crate) fn primitive_block(gpu: &mut IRenderDeviceWrapper, resources: &ComArc
         gpu.bind_pipeline(view.as_com_mut(), pipeline.as_com_ref()).into_result().unwrap();
         gpu.draw(view.as_com_mut(), 3, 1, 7).into_result().unwrap();
     }
+
+    // Pixel centers give alpha 0.25 and 0.75. A discard reached through
+    // both kinds of call must preserve the first white pixel.
+    let coverage = gpu
+        .create_shader(
+            resources.as_com_ref(),
+            GpuShaderStage::Fragment,
+            source.as_com_ref(),
+            NcCopyFromBufferOffset::new(0, b"coverage"),
+        )
+        .unwrap();
+    let desc = PipelineDesc::default().source().unwrap();
+    let pipeline = gpu
+        .create_pipeline(resources.as_com_ref(), desc.as_com_ref(), vs.as_com_ref(), coverage.as_com_ref())
+        .into_result()
+        .unwrap();
+    gpu.bind_pipeline(view.as_com_mut(), pipeline.as_com_ref()).into_result().unwrap();
+    gpu.push_clip(view.as_com_mut(), Rect { x: 0, y: 2, width: 2, height: 1 })
+        .into_result()
+        .unwrap();
+    gpu.draw(view.as_com_mut(), 3, 1, 7).into_result().unwrap();
+    gpu.pop(view.as_com_mut()).into_result().unwrap();
+
+    // The non-void helper must compile even through wgpu's GLSL backend.
+    // Every invocation terminates before its caller can modify the pattern.
+    let kill = gpu
+        .create_shader(
+            resources.as_com_ref(),
+            GpuShaderStage::Fragment,
+            source.as_com_ref(),
+            NcCopyFromBufferOffset::new(0, b"kill_all"),
+        )
+        .unwrap();
+    let pipeline = gpu
+        .create_pipeline(resources.as_com_ref(), desc.as_com_ref(), vs.as_com_ref(), kill.as_com_ref())
+        .into_result()
+        .unwrap();
+    gpu.bind_pipeline(view.as_com_mut(), pipeline.as_com_ref()).into_result().unwrap();
+    gpu.draw(view.as_com_mut(), 3, 1, 7).into_result().unwrap();
     gpu.end_view(view.as_com_mut()).into_result().unwrap();
     let block = gpu.take_block(frame.as_com_mut()).into_result().unwrap();
     gpu.end_frame(frame.as_com_mut()).into_result().unwrap();
@@ -669,6 +715,7 @@ pub(crate) fn assert_primitive_pixels(pixels: &[u8], first_provoking: bool) {
             5 => [64, 255, 255, 255],
             6 => [128, 255, 255, 255],
             7 => [0, 255, 0, 255],
+            17 => [255, 0, 0, 255],
             22 => [32, 64, 128, 255],
             23 => [64, 128, 64, 255],
             8..=15 if !first_provoking => [32, 255, 255, 255],

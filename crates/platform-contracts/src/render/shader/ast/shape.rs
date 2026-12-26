@@ -133,6 +133,7 @@ pub(super) fn validate(t: &ProgramTables, h: &ProgramHeader, extended: bool) -> 
                     root(condition)?;
                     block(body)?;
                 }
+                Discard => require(extended && h.stage == GpuShaderStage::Fragment)?,
                 Break | Continue => {}
             }
         }

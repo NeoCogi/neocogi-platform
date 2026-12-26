@@ -64,51 +64,27 @@ fn form<'a>(offset: usize, head: &'a str, mut tail: Vec<Node<'a>>) -> Result<Nod
     tail.insert(0, Node::word(offset, head));
     Node::form(offset, tail)
 }
-/// Reserved Python constructs reject rather than becoming surprising shader variable names.
+/// Python and shader words reserved in all profiles. Keep this table
+/// strictly sorted so every keyword shares the same binary search.
+const KEYWORDS: &[&str] = &[
+    "False", "None", "True", "and", "array", "as", "assert", "async", "await", "break", "case", "class", "continue", "def", "del", "elif", "else", "except",
+    "false", "finally", "for", "from", "global", "if", "import", "in", "is", "lambda", "match", "nonlocal", "not", "or", "pass", "raise", "return", "true",
+    "try", "while", "with", "yield",
+];
+
+#[test]
+fn keywords_are_sorted_and_unique() {
+    assert!(KEYWORDS.windows(2).all(|w| w[0] < w[1]));
+    assert!(KEYWORDS.iter().all(|word| reserved(word)));
+    assert_eq!(reserved("discard"), cfg!(feature = "extended-rendering"));
+}
+
+/// Reject reserved words when parsing user identifiers.
 fn reserved(word: &str) -> bool {
-    matches!(
-        word,
-        "def"
-            | "class"
-            | "if"
-            | "elif"
-            | "else"
-            | "while"
-            | "for"
-            | "in"
-            | "is"
-            | "and"
-            | "or"
-            | "not"
-            | "return"
-            | "break"
-            | "continue"
-            | "pass"
-            | "True"
-            | "False"
-            | "None"
-            | "import"
-            | "from"
-            | "as"
-            | "lambda"
-            | "with"
-            | "async"
-            | "await"
-            | "try"
-            | "except"
-            | "finally"
-            | "raise"
-            | "yield"
-            | "global"
-            | "nonlocal"
-            | "del"
-            | "assert"
-            | "match"
-            | "case"
-            | "array"
-            | "true"
-            | "false"
-    )
+    if cfg!(feature = "extended-rendering") && word == "discard" {
+        return true;
+    }
+    KEYWORDS.binary_search(&word).is_ok()
 }
 /// Source assignment targets must remain syntactic local paths, even if an
 /// identity operator or helper later lowers to an addressable typed value.
@@ -408,6 +384,12 @@ impl<'a> Parser<'a> {
                 let mut values = vec![self.expression(0)?];
                 values.extend(self.suite()?);
                 Ok(vec![form(token.offset, "while", values)?])
+            }
+            #[cfg(feature = "extended-rendering")]
+            Kind::Word("discard") => {
+                self.next();
+                self.expect(Kind::Newline, "discard takes no operands")?;
+                Ok(vec![form(token.offset, "discard", Vec::new())?])
             }
             Kind::Word("return" | "break" | "continue" | "pass") => {
                 self.next();

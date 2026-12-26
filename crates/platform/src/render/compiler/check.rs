@@ -322,7 +322,7 @@ impl Module {
                         stage,
                         resources: Declarations::default(),
                         calls: Declarations::default(),
-                        fragment_only: false,
+
                         offset: node.offset,
                     });
                     bodies.push((values[2].list()?, &values[4..]));
@@ -354,9 +354,7 @@ impl Module {
                 }
                 .into());
             }
-            let Checker {
-                locals, resources, calls, fragment_only, ..
-            } = checker;
+            let Checker { locals, resources, calls, .. } = checker;
             #[cfg(feature = "extended-rendering")]
             let statements = if returned {
                 statements
@@ -369,35 +367,41 @@ impl Module {
             };
             let body = arena.statements(statements)?;
             arena.finish(i, &module.functions[i], &locals, start, body)?;
-            metadata.push((resources, calls, fragment_only));
+            metadata.push((resources, calls));
         }
         // Release the interner and the immutable signature borrow before
         // propagating transitive effects through the completed call graph.
         let rows = arena.into_rows();
-        for (f, (resources, calls, fragment_only)) in module.functions.iter_mut().zip(metadata) {
+        for (f, (resources, calls)) in module.functions.iter_mut().zip(metadata) {
             f.resources = resources;
             f.calls = calls;
-            f.fragment_only = fragment_only;
         }
         // A bounded DFS rejects recursion and propagates resource/effect metadata once.
         let mut state = vec![0; module.functions.len()];
+        let mut order = Vec::new();
+        arena::reserve(&mut order, module.functions.len())?;
         for i in 0..module.functions.len() {
-            module.resolve_calls(i, &mut state)?;
+            module.resolve_calls(i, &mut state, &mut order)?;
         }
-        for (function, row) in module.functions.iter().zip(&rows.functions) {
-            if !uniform_control(&module, &rows, row.body, false).0 {
-                return Err(Diagnostic {
-                    offset: function.offset,
-                    message: "derivatives and implicit samples require unconditional control flow; use sample-level in conditional code".into(),
+        let mut control = ast::ControlFlow::default();
+        for index in order {
+            let function = &module.functions[index];
+            let effects = control.function(&rows, index).map_err(|status| {
+                if status == neocogi_com_sdk::NC_E_OUT_OF_MEMORY {
+                    CheckError::Build(CompileError::Allocation)
+                } else {
+                    CheckError::Source(Diagnostic {
+                        offset: function.offset,
+                        message: "derivatives and implicit samples require unconditional control flow, including after discard".into(),
+                    })
                 }
-                .into());
-            }
+            })?;
             if let Some(stage) = function.stage {
                 module.interface(function, stage)?;
-                if function.fragment_only && stage != GpuShaderStage::Fragment {
+                if (effects.derivatives || effects.uses_discard) && stage != GpuShaderStage::Fragment {
                     return Err(Diagnostic {
                         offset: function.offset,
-                        message: "derivatives and implicit texture sampling require fragment stage".into(),
+                        message: "discard, derivatives and implicit texture sampling require fragment stage".into(),
                     }
                     .into());
                 }
@@ -497,7 +501,7 @@ impl Module {
         })
     }
     /// Recursion is forbidden; a callee's entry decoration is never callable.
-    fn resolve_calls(&mut self, i: usize, state: &mut [u8]) -> Result<(), Diagnostic> {
+    fn resolve_calls(&mut self, i: usize, state: &mut [u8], order: &mut Vec<usize>) -> Result<(), Diagnostic> {
         if state[i] == 2 {
             return Ok(());
         }
@@ -515,13 +519,13 @@ impl Module {
                     message: "entry points cannot be called as helpers".into(),
                 });
             }
-            self.resolve_calls(c, state)?;
+            self.resolve_calls(c, state, order)?;
             let resources = self.functions[c].resources;
-            let fragment_only = self.functions[c].fragment_only;
+
             self.functions[i].resources.include(resources);
-            self.functions[i].fragment_only |= fragment_only;
         }
         state[i] = 2;
+        order.push(i);
         Ok(())
     }
     /// Validate every declaration without allocating or sorting a reflection
@@ -613,70 +617,6 @@ fn parse_stage(node: &Node<'_>) -> Result<GpuShaderStage, Diagnostic> {
     }
 }
 
-/// Preserve source diagnostics for derivatives and implicit samples. Check
-/// only after resolving forward calls, including helpers that will be inlined.
-/// The syntax depth bound applies to this original, unexpanded generation.
-fn uniform_control(m: &Module, t: &ProgramTables, body: StatementSpan, mut conditional: bool) -> (bool, bool) {
-    use ProgramStatement::*;
-    let mut exits = false;
-    for &stmt in t.block(body) {
-        let valid = |id| uniform_expression(m, t, id, conditional);
-        let ok = match stmt {
-            Let { initializer, .. } => Option::<ExprId>::from(initializer).is_none_or(valid),
-            Call { function, args } => (!conditional || !m.functions[function.index as usize].fragment_only) && t.arguments(args).iter().copied().all(valid),
-            Return(value) => {
-                exits = true;
-                Option::<ExprId>::from(value).is_none_or(valid)
-            }
-            Borrow { source, .. } | Capture { value: source, .. } => valid(source),
-            Store { destination, value } => valid(destination) && valid(value),
-            If { condition, then_block, else_block } => {
-                let (a, exits_a) = uniform_control(m, t, then_block, true);
-                let (b, exits_b) = uniform_control(m, t, else_block, true);
-                let ok = valid(condition) && a && b;
-                conditional |= exits_a || exits_b;
-                exits |= exits_a || exits_b;
-                ok
-            }
-            While { condition, body } => {
-                let (ok, exit) = uniform_control(m, t, body, true);
-                conditional |= exit;
-                exits |= exit;
-                ok && uniform_expression(m, t, condition, true)
-            }
-            Break | Continue => true,
-        };
-        if !ok {
-            return (false, exits);
-        }
-    }
-    (true, exits)
-}
-
-/// Logical operators evaluate the right child conditionally. Intrinsic
-/// arguments are eager and inherit the enclosing control context.
-fn uniform_expression(m: &Module, t: &ProgramTables, id: ExprId, conditional: bool) -> bool {
-    use ProgramExprKind::*;
-    let valid = |id| uniform_expression(m, t, id, conditional);
-    let arguments = |args| t.arguments(args).iter().copied().all(valid);
-    match t.expression(id).kind {
-        Local(_) | Resource(_) | Literal(_) => true,
-        Unary { operand, .. } | Field { base: operand, .. } | Swizzle { base: operand, .. } => valid(operand),
-        Index { base, index, .. } => valid(base) && valid(index),
-        Binary { op, left, right } => valid(left) && uniform_expression(m, t, right, conditional || matches!(op, ProgramBinary::And | ProgramBinary::Or)),
-        Construct(args) => arguments(args),
-        Call { function, args } => (!conditional || !m.functions[function.index as usize].fragment_only) && arguments(args),
-        Builtin { op, args } => {
-            (!conditional
-                || !matches!(
-                    op,
-                    ProgramBuiltin::Dpdx | ProgramBuiltin::Dpdy | ProgramBuiltin::Fwidth | ProgramBuiltin::Sample
-                ))
-                && arguments(args)
-        }
-    }
-}
-
 /// A complete source generation. Among other differences from a selected
 /// snapshot, this includes unused declarations, forward calls, several stages
 /// and stores whose dynamic operands have not been captured yet.
@@ -745,8 +685,6 @@ struct Checker<'a, 'b> {
     resources: Declarations,
     /// Direct helper calls, resolved to module indices.
     calls: Declarations,
-    /// Whether this body directly uses fragment-only operations.
-    fragment_only: bool,
     /// Enclosing while depth; break/continue require a positive value.
     loops: usize,
 }
@@ -851,7 +789,7 @@ impl<'a, 'b> Checker<'a, 'b> {
             locals,
             resources: Declarations::default(),
             calls: Declarations::default(),
-            fragment_only: false,
+
             loops: 0,
         }
     }
@@ -917,13 +855,19 @@ impl<'a, 'b> Checker<'a, 'b> {
         let mut returned = false;
         for node in nodes {
             if returned {
-                return Err(node.error("unreachable statement after return").into());
+                return Err(node.error("unreachable statement after return or discard").into());
             }
             let v = node.list()?;
             if v.is_empty() {
                 return Err(node.error("empty statement").into());
             }
             let statement = match v[0].atom()? {
+                #[cfg(feature = "extended-rendering")]
+                "discard" => {
+                    arity(node, v, 1)?;
+                    returned = true;
+                    ProgramStatement::Discard
+                }
                 "$pass" => {
                     arity(node, v, 1)?;
                     continue;
@@ -1364,9 +1308,6 @@ impl<'a, 'b> Checker<'a, 'b> {
             let ty = ast::builtin_type(rows, intrinsic.into(), rows.arguments(span))
                 .map(operation_type)
                 .ok_or_else(|| node.error(format!("invalid arguments to '{}'", op.unwrap())))?;
-            if matches!(intrinsic, Builtin::Dpdx | Builtin::Dpdy | Builtin::Fwidth | Builtin::Sample) {
-                self.fragment_only = true;
-            }
             if matches!(intrinsic, Builtin::Sample | Builtin::SampleLevel | Builtin::Load | Builtin::Dimensions)
                 && !matches!(
                     args.first().map(|a| self.arena.rows.expression(a.id).kind),

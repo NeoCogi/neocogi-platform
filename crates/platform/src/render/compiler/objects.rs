@@ -330,6 +330,7 @@ impl Exports {
         let header = ShaderHeader {
             fragment_position: shader.fragment_position,
             front_facing: shader.front_facing,
+            uses_discard: shader.uses_discard,
             revision: PROGRAM_REVISION,
             #[cfg(feature = "extended-rendering")]
             program_bytes: retained.program_bytes(),

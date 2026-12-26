@@ -95,8 +95,6 @@ pub(crate) struct Function {
     pub resources: Declarations,
     /// Direct module function indices, with recursion and entry calls excluded.
     pub calls: Declarations,
-    /// Transitive derivatives or implicit samples require fragment execution.
-    pub fragment_only: bool,
     /// Function declaration offset for control-flow and entry diagnostics.
     pub offset: usize,
 }

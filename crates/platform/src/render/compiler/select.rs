@@ -164,7 +164,7 @@ impl Move {
                 condition: self.expr(condition),
                 body: self.block(body),
             },
-            Break | Continue => s,
+            Break | Continue | Discard => s,
         })
     }
 }

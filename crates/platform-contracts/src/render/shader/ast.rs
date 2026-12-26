@@ -183,6 +183,8 @@ fn filled<T: Copy>(len: usize, value: T) -> Result<Vec<T>> {
     Ok(data)
 }
 
+mod control;
+pub use control::{ControlFlow, FunctionEffects};
 mod expression;
 mod scope;
 mod shape;
@@ -197,6 +199,8 @@ pub struct ProgramView<'a> {
     header: ProgramHeader,
     /// Per-slot image operations derived while validating the selected code.
     images: ImageUses,
+    /// Fragment termination recomputed across the selected call graph.
+    discard: bool,
     /// Source spelling checked for the portable identifier grammar.
     name: &'a str,
     /// This borrow prevents replacing a row while a view is being traversed.
@@ -230,8 +234,19 @@ impl<'a> ProgramView<'a> {
         for &expression in &tables.expressions {
             expression::validate(tables, expression)?;
         }
-        let images = scope::validate(tables, &header)?;
-        Ok(Self { header, name, tables, images })
+        let images = scope::validate(tables)?;
+        let mut flow = ControlFlow::default();
+        let mut discard = false;
+        for i in 0..tables.functions.len() {
+            let effects = flow.function(tables, i)?;
+            require(header.stage == GpuShaderStage::Fragment || !(effects.derivatives || effects.uses_discard))?;
+            discard |= effects.uses_discard;
+        }
+        Ok(Self { header, name, tables, images, discard })
+    }
+    /// True when a selected function can terminate this fragment invocation.
+    pub fn uses_discard(self) -> bool {
+        self.discard
     }
     /// Return reflection for an image declaration. No matching operation
     /// means the requested declaration does not belong to a reachable image.

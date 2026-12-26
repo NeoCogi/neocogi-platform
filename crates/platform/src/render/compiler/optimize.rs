@@ -630,6 +630,19 @@ impl Rewrite<'_> {
                     let body = self.statements(before)?;
                     push(&mut out, S::While { condition: self.boolean(true)?, body })?;
                 }
+                S::Discard => {
+                    // A caller may still have a lexical suffix when the callee
+                    // terminates on every path. Keep it outside the kill block.
+                    if let Some(exit) = scope.exit {
+                        let returned = self.local(exit.returned)?;
+                        let active = self.negate(returned)?;
+                        let mut body = Vec::new();
+                        push(&mut body, s)?;
+                        push(&mut out, self.guard(active, body)?)?;
+                    } else {
+                        push(&mut out, s)?;
+                    }
+                }
                 S::Break | S::Continue => {
                     push(&mut out, s)?;
                 }

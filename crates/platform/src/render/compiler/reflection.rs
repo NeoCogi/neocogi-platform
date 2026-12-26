@@ -14,6 +14,8 @@ pub(super) struct Reflection {
     pub fragment_position: bool,
     /// Fragment entry consumes the primitive facing flag.
     pub front_facing: bool,
+    /// Includes discard statements reached indirectly through helper calls.
+    pub uses_discard: bool,
     /// User entry outputs excluding builtins.
     pub outputs: Vec<IoLocation>,
     /// Slot and byte count. Only the selected GLSL writer adds a name.
@@ -55,7 +57,10 @@ impl Reflection {
     pub fn read(view: ProgramView<'_>) -> Result<Self, CompileError> {
         let t = view.tables();
         let f = view.function(view.header().entry).expect("validated entry");
-        let mut result = Self::default();
+        let mut result = Self {
+            uses_discard: view.uses_discard(),
+            ..Self::default()
+        };
         let mut wrapper = false;
         let mut builtins = 0;
         for param in &t.declarations(f.locals)[..f.parameter_count as usize] {
@@ -190,6 +195,7 @@ impl Reflection {
             stage,
             fragment_position: self.fragment_position,
             front_facing: self.front_facing,
+            uses_discard: self.uses_discard,
             entry: entry.into(),
             code: emitted.code,
             inputs: self.inputs,

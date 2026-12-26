@@ -29,6 +29,7 @@ impl Retained {
                 wrapper: false,
                 fragment_position: shader.fragment_position,
                 front_facing: shader.front_facing,
+                uses_discard: shader.uses_discard,
             },
         })
     }

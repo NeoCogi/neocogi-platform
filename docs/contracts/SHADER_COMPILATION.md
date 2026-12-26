@@ -216,6 +216,40 @@ or non-void for a value. An unbound void result never creates a local,
 output variable or empty result structure. SPIR-V still requires a result
 ID on the void `OpFunctionCall` instruction.
 
+Extended fragments can terminate an invocation with `(discard)`, spelled
+`discard` in the Python-like frontend. A discard inside a helper terminates
+the calling fragment too. A normal `return` in a void helper returns to its
+caller. Each surviving path in a value function still requires a return
+value. The following fragment leaves its attachments unchanged for alpha
+below 0.5.
+
+```lisp
+(module
+  (fn cut ((alpha f32)) (returns void)
+    (if (< alpha 0.5) (then (discard))))
+  (fragment fs ((alpha f32 (location 0))) (returns vec4 (location 0))
+    (call cut alpha)
+    (return (vec4 alpha))))
+```
+
+`ShaderHeader.uses_discard` and `Shader.uses_discard` describe reachable
+code in the selected entry. Compact artifacts and vertex shaders reject
+the flag. The compiler and V2 reader compute effects independently with
+`shader::ast::ControlFlow`. Callee summaries precede callers. One byte per
+expression and statement in the current body records whether execution
+uses derivatives, exits the function or discards the fragment. Ordered
+composition distinguishes a derivative evaluated before a possible
+discard from one that may execute after it.
+
+The text writers materialize calls and derivative expressions at their
+evaluation sites in shaders with discard. GLSL ES needs a syntactic return
+even if all paths in a value function discard. Both the GLSL and WGSL
+writers enclose such a body in `if (true)` and add an unreachable typed
+return outside it. This keeps WGSL valid when wgpu translates it to GLSL.
+SPIR-V closes the block
+with `OpKill`. Each target preserves fragment termination through nested
+calls, conditional evaluation and guarded accesses.
+
 In S-expressions, `index` in operator position always selects a subscript.
 It cannot name a helper or structure, even an unused one. It can name fields,
 parameters, locals, resources and entries. Atoms starting with `$` are private
@@ -238,7 +272,7 @@ arithmetic for diagnostics. The receiving writer independently validates
 the table structure, scopes, effects and declared result of each operation.
 Selection is eager in every writer. Derivatives and implicit `sample` operations
 are restricted to unconditional fragment control flow, including transitive
-helpers and paths following a possibly divergent return. Use explicit mip-zero
+helpers and paths following a possibly divergent return or discard. Use explicit mip-zero
 sampling in conditional helpers. This conservative rule is deliberate, not a claim
 of a general uniformity analysis.
 

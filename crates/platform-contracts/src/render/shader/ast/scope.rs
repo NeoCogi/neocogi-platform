@@ -18,23 +18,15 @@ enum State {
     Ended,
 }
 
-/// Return summaries propagated from children to their enclosing statements.
-#[derive(Default, Clone, Copy)]
-struct Exit {
-    /// Some path can exit the function, making subsequent effects conditional.
-    any: bool,
-    /// Every path exits, so further statements in this block are unreachable.
-    all: bool,
-}
-/// Check unreachable statements and combine the previously computed child facts.
-fn exits(facts: &[Exit], span: StatementSpan) -> Result<Exit> {
-    let mut result = Exit::default();
-    for entry in &facts[span.first.index as usize..][..span.count as usize] {
-        require(!result.all)?;
-        result.any |= entry.any;
-        result.all = entry.all;
+/// A block is terminal when every path through its last statement exits.
+/// Reaching another statement after a terminal row is invalid.
+fn exits(facts: &[bool], span: StatementSpan) -> Result<bool> {
+    let mut terminal = false;
+    for &exit in &facts[span.first.index as usize..][..span.count as usize] {
+        require(!terminal)?;
+        terminal = exit;
     }
-    Ok(result)
+    Ok(terminal)
 }
 
 /// One live lexical scope. The range is retained so definitions can be
@@ -44,77 +36,55 @@ struct Block {
     span: StatementSpan,
     /// Relative position within the block.
     next: u32,
-    /// Whether derivatives and implicit texture samples are prohibited.
-    conditional: bool,
     /// Whether break and continue are legal at this point.
     in_loop: bool,
 }
 
 /// Accumulated shader effects with one slot per function and one bit per resource.
 struct Effects {
-    /// Callee-first summaries of derivatives and implicit samples.
-    fragment: [bool; DECLARATIONS as usize],
     /// Resource declarations directly read anywhere in the closure.
     used: u32,
     /// Operation summaries over the same reachable resource declarations.
     images: ImageUses,
 }
 
-/// Walk one tree in the active lexical environment. The explicit stack also
-/// tracks conditional evaluation of short-circuit right operands.
-fn visit(
-    t: &ProgramTables,
-    live: &[State],
-    stack: &mut Vec<(ExprId, bool)>,
-    effects: &mut Effects,
-    function: usize,
-    root: ExprId,
-    conditional: bool,
-) -> Result<()> {
+/// Check reachability of local declarations and identify resource reads.
+/// Uniformity and fragment effects use the shared control-flow analysis.
+fn visit(t: &ProgramTables, live: &[State], stack: &mut Vec<ExprId>, effects: &mut Effects, root: ExprId) -> Result<()> {
     use ProgramExprKind::*;
-    stack.push((root, conditional));
-    while let Some((id, conditional)) = stack.pop() {
+    stack.push(root);
+    while let Some(id) = stack.pop() {
         let expr = t.expression(id);
         match expr.kind {
             Literal(_) => {}
             Local(id) => require(matches!(live[id.index as usize], State::Live | State::Captured(_)))?,
             Resource(id) => effects.used |= 1 << id.index,
-            Unary { operand: base, .. } | Field { base, .. } | Swizzle { base, .. } => stack.push((base, conditional)),
+            Unary { operand: base, .. } | Field { base, .. } | Swizzle { base, .. } => stack.push(base),
             Index { base, index, .. } => {
-                stack.push((index, conditional));
-                stack.push((base, conditional));
+                stack.push(index);
+                stack.push(base);
             }
-            Binary { op, left, right } => {
-                stack.push((right, conditional || matches!(op, ProgramBinary::And | ProgramBinary::Or)));
-                stack.push((left, conditional));
+            Binary { left, right, .. } => {
+                stack.push(right);
+                stack.push(left);
             }
             Construct(args) | Builtin { args, .. } | Call { args, .. } => {
                 let ids = t.arguments(args);
-                let restricted = match expr.kind {
-                    Call { function, .. } => effects.fragment[function.index as usize],
-                    Builtin { op, .. } => {
-                        let mask = match op {
-                            ProgramBuiltin::Sample | ProgramBuiltin::SampleLevel => Some(&mut effects.images.samples),
-                            ProgramBuiltin::Load => Some(&mut effects.images.loads),
-                            ProgramBuiltin::Dimensions => Some(&mut effects.images.dimensions),
-                            _ => None,
+                if let Builtin { op, .. } = expr.kind {
+                    let mask = match op {
+                        ProgramBuiltin::Sample | ProgramBuiltin::SampleLevel => Some(&mut effects.images.samples),
+                        ProgramBuiltin::Load => Some(&mut effects.images.loads),
+                        ProgramBuiltin::Dimensions => Some(&mut effects.images.dimensions),
+                        _ => None,
+                    };
+                    if let Some(mask) = mask {
+                        let Resource(r) = t.expression(ids[0]).kind else {
+                            return Err(NC_E_INVALID_ARG);
                         };
-                        if let Some(mask) = mask {
-                            let Resource(r) = t.expression(ids[0]).kind else {
-                                return Err(NC_E_INVALID_ARG);
-                            };
-                            *mask |= 1 << t.resources[r.index as usize].slot;
-                        }
-                        matches!(
-                            op,
-                            ProgramBuiltin::Sample | ProgramBuiltin::Dpdx | ProgramBuiltin::Dpdy | ProgramBuiltin::Fwidth
-                        )
+                        *mask |= 1 << t.resources[r.index as usize].slot;
                     }
-                    _ => false,
-                };
-                require(!conditional || !restricted)?;
-                effects.fragment[function] |= restricted;
-                stack.extend(ids.iter().rev().map(|&id| (id, conditional)));
+                }
+                stack.extend(ids.iter().rev().copied());
             }
         }
     }
@@ -161,29 +131,26 @@ fn writable(t: &ProgramTables, live: &[State], mut id: ExprId, value: ExprId) ->
 }
 
 /// Validate declaration order, function results, control flow and resource effects.
-pub(super) fn validate(t: &ProgramTables, h: &ProgramHeader) -> Result<ImageUses> {
+pub(super) fn validate(t: &ProgramTables) -> Result<ImageUses> {
     let mut live = filled(t.locals.len(), State::Pending)?;
-    let mut facts = filled(t.statements.len(), Exit::default())?;
+    let mut facts = filled(t.statements.len(), false)?;
     for (i, &stmt) in t.statements.iter().enumerate() {
         facts[i] = match stmt {
-            Stmt::Return(_) => Exit { any: true, all: true },
+            Stmt::Return(_) | Stmt::Discard => true,
             Stmt::If { then_block, else_block, .. } => {
+                // Validate both siblings, including a non-terminal else.
                 let a = exits(&facts, then_block)?;
                 let b = exits(&facts, else_block)?;
-                Exit { any: a.any || b.any, all: a.all && b.all }
+                a && b
             }
-            Stmt::While { body, .. } => Exit {
-                any: exits(&facts, body)?.any,
-                all: false,
-            },
-            _ => Exit::default(),
+            Stmt::While { body, .. } => {
+                exits(&facts, body)?;
+                false
+            }
+            _ => false,
         }
     }
-    let mut effects = Effects {
-        fragment: [false; DECLARATIONS as usize],
-        used: 0,
-        images: ImageUses::default(),
-    };
+    let mut effects = Effects { used: 0, images: ImageUses::default() };
     let mut blocks = Vec::new();
     let mut stack = Vec::new();
     // At most two pending blocks per active level. The expression worklist
@@ -191,18 +158,13 @@ pub(super) fn validate(t: &ProgramTables, h: &ProgramHeader) -> Result<ImageUses
     blocks
         .try_reserve_exact((t.statements.len() * 2 + 1).min(2 * shape::MAX_DEPTH as usize + 1))
         .map_err(|_| NC_E_OUT_OF_MEMORY)?;
-    for (i, f) in t.functions.iter().enumerate() {
+    for f in &t.functions {
         stack.try_reserve_exact(f.expressions.count as usize).map_err(|_| NC_E_OUT_OF_MEMORY)?;
         let void = t.kind(f.result_type) == T::Void;
         // The frontend makes void fallthrough explicit before selection.
-        require(exits(&facts, f.body)?.all)?;
+        require(exits(&facts, f.body)?)?;
         live[f.locals.first.index as usize..][..f.parameter_count as usize].fill(State::Live);
-        blocks.push(Block {
-            span: f.body,
-            next: 0,
-            conditional: false,
-            in_loop: false,
-        });
+        blocks.push(Block { span: f.body, next: 0, in_loop: false });
         let mut order = 0;
         while let Some(frame) = blocks.last_mut() {
             if frame.next == frame.span.count {
@@ -216,10 +178,9 @@ pub(super) fn validate(t: &ProgramTables, h: &ProgramHeader) -> Result<ImageUses
             }
             let row = (frame.span.first.index + frame.next) as usize;
             frame.next += 1;
-            let conditional = frame.conditional;
-            frame.conditional |= facts[row].any;
+
             let in_loop = frame.in_loop;
-            let mut check = |id, branch| visit(t, &live, &mut stack, &mut effects, i, id, branch);
+            let mut check = |id| visit(t, &live, &mut stack, &mut effects, id);
             let stmt = t.statements[row];
             match stmt {
                 Stmt::Let { local, .. } | Stmt::Borrow { local, .. } | Stmt::Capture { local, .. } => {
@@ -236,7 +197,7 @@ pub(super) fn validate(t: &ProgramTables, h: &ProgramHeader) -> Result<ImageUses
                     };
                     if let Some(id) = initializer {
                         require(t.expression(id).type_id == decl.type_id)?;
-                        check(id, conditional)?;
+                        check(id)?;
                     } else {
                         require(decl.mutable)?;
                     }
@@ -249,53 +210,40 @@ pub(super) fn validate(t: &ProgramTables, h: &ProgramHeader) -> Result<ImageUses
                 }
                 Stmt::Store { destination, value } => {
                     require(t.expression(destination).type_id == t.expression(value).type_id && writable(t, &live, destination, value))?;
-                    check(value, conditional)?;
-                    check(destination, conditional)?;
+                    check(value)?;
+                    check(destination)?;
                 }
                 Stmt::If { condition, then_block, else_block } => {
                     require(t.result(condition) == T::Scalar(ProgramScalar::Bool))?;
-                    check(condition, conditional)?;
+                    check(condition)?;
                     for span in [else_block, then_block] {
-                        blocks.push(Block {
-                            span,
-                            next: 0,
-                            conditional: true,
-                            in_loop,
-                        });
+                        blocks.push(Block { span, next: 0, in_loop });
                     }
                 }
                 Stmt::While { condition, body } => {
                     require(t.result(condition) == T::Scalar(ProgramScalar::Bool))?;
-                    check(condition, true)?;
-                    blocks.push(Block {
-                        span: body,
-                        next: 0,
-                        conditional: true,
-                        in_loop: true,
-                    });
+                    check(condition)?;
+                    blocks.push(Block { span: body, next: 0, in_loop: true });
                 }
+                Stmt::Discard => {}
                 Stmt::Break | Stmt::Continue => require(in_loop)?,
                 Stmt::Call { function, args } => {
                     let callee = &t.functions[function.index as usize];
                     require(t.kind(callee.result_type) == T::Void && expression::call_arguments(t, callee, args))?;
                     for &arg in t.arguments(args) {
-                        check(arg, conditional)?;
+                        check(arg)?;
                     }
-                    let restricted = effects.fragment[function.index as usize];
-                    require(!conditional || !restricted)?;
-                    effects.fragment[i] |= restricted;
                 }
                 Stmt::Return(value) => {
                     if let Some(id) = Option::<ExprId>::from(value) {
                         require(t.expression(id).type_id == f.result_type)?;
-                        check(id, conditional)?;
+                        check(id)?;
                     } else {
                         require(void)?;
                     }
                 }
             }
         }
-        require(h.stage == GpuShaderStage::Fragment || !effects.fragment[i])?;
     }
     require(!live.contains(&State::Pending))?;
     // Selected entries have at most 28 resources. A load or size

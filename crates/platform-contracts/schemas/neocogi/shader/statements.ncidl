@@ -25,4 +25,6 @@ enum ProgramStatement: u8 {
     Break,
     /// Resume the innermost while condition.
     Continue,
+    /// Terminate this fragment invocation without writing attachments.
+    Discard,
 }

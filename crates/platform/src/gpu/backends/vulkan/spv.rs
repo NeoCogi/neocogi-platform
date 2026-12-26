@@ -160,7 +160,10 @@ impl Body {
     /// A terminator closes one basic block; opening a label restores instruction admission.
     fn op(&mut self, op: Op, args: &[u32]) {
         instruction(&mut self.code, op, args);
-        if matches!(op, Op::Return | Op::ReturnValue | Op::Branch | Op::BranchConditional | Op::Unreachable) {
+        if matches!(
+            op,
+            Op::Return | Op::ReturnValue | Op::Branch | Op::BranchConditional | Op::Unreachable | Op::Kill
+        ) {
             self.closed = true;
         } else if op == Op::Label {
             self.closed = false;
@@ -577,6 +580,7 @@ impl Writer<'_> {
                     // OpFunctionCall requires a result ID even for OpTypeVoid.
                     self.call(b, &Ty::Void, function, args);
                 }
+                S::Discard => b.op(Op::Kill, &[]),
                 S::Return(v) => {
                     let value = Option::<ExprId>::from(v);
                     if let Some(e) = value {

@@ -176,6 +176,8 @@ pub struct Shader {
     pub fragment_position: bool,
     /// The fragment wrapper imports the facing flag.
     pub front_facing: bool,
+    /// At least one reachable statement can terminate the fragment.
+    pub uses_discard: bool,
     /// Selected source entry used for report identity and emitted by SPIR-V.
     /// WGSL uses a generated symbol and supplies one entry for the selected stage.
     pub entry: String,

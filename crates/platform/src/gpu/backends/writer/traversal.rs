@@ -119,7 +119,18 @@ where
             w.aliases.try_reserve_exact(f.locals.count as usize).map_err(|_| CompileError::Allocation)?;
             w.aliases.resize(f.locals.count as usize, None);
             w.signature(f, i == view.header().entry.index as usize);
+            // GLSL requires a syntactic return even in a function that always
+            // discards. This includes WGSL translated by wgpu's GL backend.
+            // Keep the unreachable return outside the terminated WGSL block.
+            let discard_only = view.uses_discard() && *m.ty(f.result_type) != Ty::Void && !m.rows.block(f.statements).iter().any(|s| matches!(s, S::Return(_)));
+            if discard_only {
+                w.line("if (true) {");
+            }
             w.statements(f.body);
+            if discard_only {
+                w.line("}");
+                w.line(format!("return {};", w.zero(m.ty(f.result_type))));
+            }
             w.line("}");
         }
         if w.out.error.is_none() {
@@ -286,6 +297,7 @@ where
                     }
                     self.line(format!("nc_f{i}({});", values.join(", ")));
                 }
+                S::Discard => self.line("discard;"),
                 S::Return(value) => {
                     let value = Option::<ExprId>::from(value).map(|e| self.expr(e));
                     self.line(format!("return{};", value.map_or(String::new(), |s| format!(" {s}"))));
@@ -526,12 +538,25 @@ where
             E::Call { function, args } => {
                 let i = self.m.rows.functions[function.index as usize].symbol_ordinal;
                 let args = self.m.rows.arguments(args).iter().map(|&arg| self.expr(arg)).collect::<Vec<_>>();
-                format!("nc_f{i}({})", args.join(", "))
+                let call = format!("nc_f{i}({})", args.join(", "));
+                // A helper can discard before the next operand executes. Keep
+                // its call at this evaluation site, even for a guarded access.
+                if self.m.view.uses_discard() { self.snapshot(ty, &call) } else { call }
             }
             E::Builtin { op, args } => {
                 let args = self.m.rows.arguments(args);
                 let values = self.operands(args, runtime);
-                self.intrinsic(Builtin::from_tag(op), args, ty, values)
+                let value = self.intrinsic(Builtin::from_tag(op), args, ty, values);
+                if self.m.view.uses_discard()
+                    && matches!(
+                        op,
+                        ProgramBuiltin::Sample | ProgramBuiltin::Dpdx | ProgramBuiltin::Dpdy | ProgramBuiltin::Fwidth
+                    )
+                {
+                    self.snapshot(ty, &value)
+                } else {
+                    value
+                }
             }
         }
     }

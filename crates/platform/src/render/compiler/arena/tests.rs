@@ -430,3 +430,42 @@ fn void_statement_calls_check_each_structural_and_type_edge() {
         .is_err()
     );
 }
+
+/// An imported call may hide a newly introduced discard. Recompute
+/// control effects from the rows even when every type and edge still fits.
+#[cfg(feature = "extended-rendering")]
+#[test]
+fn imported_discard_changes_control_after_the_call() {
+    for (stage, body, admitted) in [
+        (
+            GpuShaderStage::Vertex,
+            "(vertex fs () (returns vec4 (builtin position)) (call cut 0.5) (return (vec4 0.0)))",
+            false,
+        ),
+        (
+            GpuShaderStage::Fragment,
+            "(fragment fs ((a f32 (location 0))) (returns vec4 (location 0)) (call cut a) (return (vec4 (dpdx a))))",
+            false,
+        ),
+        (
+            GpuShaderStage::Fragment,
+            "(fragment fs ((a f32 (location 0))) (returns vec4 (location 0)) (call cut a) (return (vec4 a)))",
+            true,
+        ),
+    ] {
+        let source = format!("(module (fn cut ((x f32)) (returns void) (if (< x 0.5) (then (return)))) {body})");
+        let checked = Module::validate(&syntax::parse(&source).unwrap()).unwrap();
+        let selected = select::freeze(&optimize::run(&checked.rows).unwrap(), 1, stage, "fs").unwrap();
+        let program: ComArc<IShaderProgramV2Abi> = ComArc::new(selected);
+        let (header, mut t) = ProgramTables::read(&program).unwrap();
+        assert!(!ProgramView::new(header, &t).unwrap().uses_discard());
+        let i = t.functions[0].statements.first.index as usize;
+        assert!(matches!(t.statements[i], ProgramStatement::Return(_)));
+        t.statements[i] = ProgramStatement::Discard;
+        let view = ProgramView::new(header, &t);
+        assert_eq!(view.is_ok(), admitted);
+        if let Ok(view) = view {
+            assert!(view.uses_discard());
+        }
+    }
+}

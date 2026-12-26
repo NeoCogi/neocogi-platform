@@ -373,6 +373,7 @@ fn every_variant_crosses_the_generated_method_buffers() {
         While { condition: base, body: block },
         Break,
         Continue,
+        Discard,
     ];
     rows.types = [
         ProgramType::Scalar(ProgramScalar::Float),

@@ -55,6 +55,8 @@ struct ShaderHeader {
     fragment_position: bool,
     /// The emitted fragment entry consumes the facing built-in.
     front_facing: bool,
+    /// A reachable statement can discard the current fragment.
+    uses_discard: bool,
     /// Program and writer revision that produced the artifact.
     revision: u32,
     /// Decoded table bytes retained for specialization, zero for a standalone-only report.

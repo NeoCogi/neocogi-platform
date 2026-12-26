@@ -350,3 +350,32 @@ fn void_statement_calls_share_the_checked_representation() {
         }
     }
 }
+
+/// Discard has no value. It is legal in a helper when reached only from
+/// a fragment, and is distinct from returning from that helper.
+#[test]
+fn discard_propagates_from_a_statement_helper() {
+    let source =
+        "def cut(a: f32):\n    if a < 0.5:\n        discard\n@fragment\ndef fs(x: location[f32, 0]) -> location[vec4, 0]:\n    cut(x)\n    return vec4(x)\n";
+    let stage = GpuShaderStage::Fragment;
+    for target in targets() {
+        let compiler = Compiler::new(target).unwrap();
+        if cfg!(feature = "extended-rendering") {
+            let shader = compile(target, stage, source, "fs");
+            assert!(shader.uses_discard);
+            validate(&shader);
+            let returns = compile(target, stage, &source.replace("discard", "return"), "fs");
+            assert!(!returns.uses_discard);
+        } else {
+            assert!(compiler.compile(stage, source, "fs", MAX_SHADER_ARTIFACT_BYTES).is_err());
+        }
+        for invalid in ["discard x", "value = discard", "discard()", "discard\n        return"] {
+            assert!(
+                compiler
+                    .compile(stage, &source.replace("discard", invalid), "fs", MAX_SHADER_ARTIFACT_BYTES)
+                    .is_err(),
+                "{invalid}"
+            );
+        }
+    }
+}
