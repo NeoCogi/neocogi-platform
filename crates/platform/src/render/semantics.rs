@@ -81,7 +81,8 @@ impl Ty {
         })
     }
 
-    /// Boolean shape of componentwise comparisons.
+    /// Boolean shape used by SPIR-V comparisons and vector selection.
+    #[cfg(feature = "vulkan")]
     pub fn boolean(&self) -> Ty {
         if self.lanes() == 1 {
             Ty::Scalar(Scalar::Bool)

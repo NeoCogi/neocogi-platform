@@ -69,7 +69,9 @@ pub fn binary_type(op: B, a: T, b: T) -> Option<T> {
 }
 
 /// Validate explicit conversions, splats, packing and nominal constructors.
-fn construct(t: &ProgramTables, ty: T, ids: &[ExprId]) -> bool {
+/// All IDs and field spans must already address this generation's checked
+/// expression and declaration rows. Import validates the structure first.
+pub fn valid_constructor(t: &ProgramTables, ty: T, ids: &[ExprId]) -> bool {
     let arg = |i: usize| t.result(ids[i]);
     match ty {
         T::Scalar(s) => ids.len() == 1 && matches!(arg(0),T::Scalar(v) if (s==S::Bool)==(v==S::Bool)),
@@ -103,7 +105,9 @@ fn zero(t: &ProgramTables, id: ExprId) -> bool {
 
 /// Check exact arity before accessing arguments. Caller also checks texture
 /// provenance, uniform control and the selected stage.
-fn builtin(t: &ProgramTables, op: I, ids: &[ExprId]) -> Option<T> {
+/// The operands are existing expression IDs in this table, in evaluation
+/// order. A literal constraint uses the expression row as well as its type.
+pub fn builtin_type(t: &ProgramTables, op: I, ids: &[ExprId]) -> Option<T> {
     let a = t.result(*ids.first()?);
     let width = a.width();
     let float = width.is_some() && a.component() == Some(S::Float);
@@ -253,7 +257,7 @@ pub(super) fn validate(t: &ProgramTables, e: ProgramExpression) -> Result<()> {
                 }
         }
         Binary { op, left, right } => binary_type(op, t.result(left), t.result(right)) == Some(ty),
-        Construct(args) => construct(t, ty, t.arguments(args)),
+        Construct(args) => valid_constructor(t, ty, t.arguments(args)),
         Call { function, args } => {
             let f = t.functions[function.index as usize];
             f.result_type == e.type_id
@@ -263,7 +267,7 @@ pub(super) fn validate(t: &ProgramTables, e: ProgramExpression) -> Result<()> {
                     .zip(t.declarations(f.locals))
                     .all(|(id, param)| t.expression(*id).type_id == param.type_id)
         }
-        Builtin { op, args } => builtin(t, op, t.arguments(args)) == Some(ty),
+        Builtin { op, args } => builtin_type(t, op, t.arguments(args)) == Some(ty),
     };
     require(valid && ty != T::Void && runtime(t, e, ty))
 }

@@ -302,3 +302,63 @@ fn opaque_formals_leave_only_concrete_references_in_program_tables() {
         .collect::<Vec<_>>();
     assert_eq!(ids, [(1, 0), (0, 2), (0, 0)]);
 }
+
+/// Resolve declarations before validating expressions. Source diagnostics and
+/// independent V2 admission must agree on the operands and literal constraints.
+#[test]
+fn checked_and_imported_operation_signatures_agree() {
+    let s = "(module (texture image fragment 0)
+        (struct A (uv vec2)) (struct B (uv vec2))
+        (fragment fs () (returns vec4 (location 0))
+            (let p (vec2 0.0 1.0))
+            (let q (vec3 p 1.0))
+            (let basis (mat2 p p))
+            (let enabled (bvec2 true))
+            (let choice (select p p enabled))
+            (let flag (all enabled))
+            (let first (A choice)) (let second (A p))
+            (let pair ((array A 2) first second))
+            (return (sample-level image choice 0.0))))";
+    let checked = Module::validate(&syntax::parse(s).unwrap()).unwrap();
+    let program = select::freeze(&optimize::run(&checked.rows).unwrap(), 0, GpuShaderStage::Fragment, "fs").unwrap();
+    let program: ComArc<IShaderProgramV2Abi> = ComArc::new(program);
+    let (header, mut t) = ProgramTables::read(&program).unwrap();
+    ProgramView::new(header, &t).unwrap();
+
+    // Preserve every structural edge while changing an argument's type.
+    // The IDs remain within this scope and each new local is visible.
+    let mut changed = 0;
+    for (i, e) in t.expressions.clone().iter().enumerate() {
+        let (args, position, wrong_local) = match e.kind {
+            ProgramExprKind::Construct(args) if matches!(t.kind(e.type_id), ProgramType::Array { .. }) => (args, 1, 0),
+            ProgramExprKind::Builtin { op: ProgramBuiltin::Select, args } => (args, 2, 1),
+            ProgramExprKind::Builtin { op: ProgramBuiltin::All, args } => (args, 0, 0),
+            ProgramExprKind::Builtin { op: ProgramBuiltin::SampleLevel, args } => (args, 1, 1),
+            _ => continue,
+        };
+        let index = t.arguments(args)[position].index as usize;
+        let old = t.expressions[index];
+        let wrong = t.locals[wrong_local];
+        t.expressions[index].kind = ProgramExprKind::Local(LocalId { index: wrong_local as u32 });
+        t.expressions[index].type_id = wrong.type_id;
+        assert!(ProgramView::new(header, &t).is_err(), "row {i}");
+        t.expressions[index] = old;
+        changed += 1;
+    }
+    assert_eq!(changed, 4);
+    ProgramView::new(header, &t).unwrap();
+    for (old, invalid) in [
+        ("(vec2 0.0 1.0)", "(vec2 0.0 true)"),
+        ("(vec3 p 1.0)", "(vec3 p p)"),
+        ("(mat2 p p)", "(mat2 p q)"),
+        ("(select p p enabled)", "(select p p q)"),
+        ("(all enabled)", "(all p)"),
+        ("(all enabled)", "(all)"),
+        ("(A p)", "(B p)"),
+        ("(A p)", "(A q)"),
+        ("choice 0.0", "choice 1.0"),
+    ] {
+        let text = s.replace(old, invalid);
+        assert!(Module::validate(&syntax::parse(&text).unwrap()).is_err(), "{invalid}");
+    }
+}

@@ -7,9 +7,10 @@ use super::{
     arithmetic::{self, Facts, UNKNOWN},
     syntax::{Node, Value, SUBSCRIPT},
 };
-use neocogi_platform_contracts::render::{
-    shader::{ast::ProgramTables, ir::*},
-    shader::{IoLocation, IoShape, ShaderScalar, ShaderQualifier},
+use neocogi_platform_contracts::render::shader::{
+    ast::{self, ProgramTables},
+    ir::*,
+    IoLocation, IoShape, ShaderScalar, ShaderQualifier,
 };
 
 /// Reject nonportable or colliding source names before backend-specific escaping.
@@ -746,6 +747,11 @@ impl<'a, 'b> Checker<'a, 'b> {
     /// the runtime marker on the operation that established it.
     fn emit(&mut self, ty: Ty, kind: ProgramExprKind, runtime: Option<u8>) -> Result<Operand, CheckError> {
         let type_id = self.arena.ty(&ty)?;
+        self.emit_typed(ty, type_id, kind, runtime)
+    }
+
+    /// Reuse the type ID already interned for signature validation.
+    fn emit_typed(&mut self, ty: Ty, type_id: TypeId, kind: ProgramExprKind, runtime: Option<u8>) -> Result<Operand, CheckError> {
         let row = ProgramExpression {
             type_id,
             kind,
@@ -763,6 +769,19 @@ impl<'a, 'b> Checker<'a, 'b> {
         slots.extend(args.iter().map(|a| a.id));
         Ok(OperandSpan { first, count: arena::count(args.len())? })
     }
+    /// Check the exact operand span that will enter the program. Only
+    /// well-typed arguments reach constant evaluation or a writer.
+    fn construct(&mut self, node: &Node<'_>, ty: Ty, args: &[Operand], inputs: &[Facts; 4]) -> Result<(Operand, Facts), CheckError> {
+        let id = self.arena.ty(&ty)?;
+        let span = self.arguments(args)?;
+        let rows = &self.arena.rows;
+        if !ast::valid_constructor(rows, rows.kind(id), rows.arguments(span)) {
+            return Err(node.error("constructor arguments do not match the value type").into());
+        }
+        let (facts, runtime) = arithmetic::construct(&ty, args, inputs).map_err(|m| node.error(m))?;
+        Ok((self.emit_typed(ty, id, ProgramExprKind::Construct(span), runtime)?, facts))
+    }
+
     /// Source locals are capped at 1024 and cannot exceed the syntax budget.
     fn local(&self, index: usize) -> LocalId {
         LocalId { index: self.base + index as u32 }
@@ -1237,9 +1256,7 @@ impl<'a, 'b> Checker<'a, 'b> {
             if args.len() > 4096 || matches!(first.ty, Ty::Array(..) | Ty::Void | Ty::Texture(_)) || self.module.layout(&ty).1 > 65536 {
                 return Err(node.error("array literal exceeds the portable element or value-size limits").into());
             }
-            validate_constructor(self.module, &ty, &args).map_err(|m| node.error(m))?;
-            let span = self.arguments(&args)?;
-            return Ok((self.emit(ty, ProgramExprKind::Construct(span), None)?, UNKNOWN));
+            return self.construct(node, ty, &args, &inputs);
         }
         if let Some(operator) = op.filter(|_| !explicit_call).and_then(binary) {
             if args.len() != 2 {
@@ -1279,13 +1296,14 @@ impl<'a, 'b> Checker<'a, 'b> {
                 .or_else(|| self.module.structures.iter().position(|s| Some(s.name.as_str()) == op).map(Ty::Struct))
         };
         if let Some(ty) = construct {
-            validate_constructor(self.module, &ty, &args).map_err(|m| node.error(m))?;
-            let (facts, runtime_operand) = arithmetic::construct(&ty, &args, &inputs).map_err(|m| node.error(m))?;
-            let span = self.arguments(&args)?;
-            return Ok((self.emit(ty, ProgramExprKind::Construct(span), runtime_operand)?, facts));
+            return self.construct(node, ty, &args, &inputs);
         }
         if let Some(intrinsic) = op.and_then(builtin) {
-            let ty = intrinsic_type(intrinsic, &args, &self.arena.rows).ok_or_else(|| node.error(format!("invalid arguments to '{}'", op.unwrap())))?;
+            let span = self.arguments(&args)?;
+            let rows = &self.arena.rows;
+            let ty = ast::builtin_type(rows, intrinsic.into(), rows.arguments(span))
+                .map(operation_type)
+                .ok_or_else(|| node.error(format!("invalid arguments to '{}'", op.unwrap())))?;
             if matches!(intrinsic, Builtin::Dpdx | Builtin::Dpdy | Builtin::Fwidth | Builtin::Sample) {
                 self.fragment_only = true;
             }
@@ -1298,7 +1316,6 @@ impl<'a, 'b> Checker<'a, 'b> {
                 return Err(node.error("image operations require a declared texture name").into());
             }
             let runtime_operand = arithmetic::intrinsic(intrinsic, &ty, &inputs);
-            let span = self.arguments(&args)?;
             return Ok((
                 self.emit(ty, ProgramExprKind::Builtin { op: intrinsic.into(), args: span }, runtime_operand)?,
                 UNKNOWN,
@@ -1365,37 +1382,16 @@ fn binary(value: &str) -> Option<Binary> {
 }
 /// Component and matrix arithmetic has one authoritative signature checker.
 fn binary_type(rows: &ProgramTables, op: Binary, a: ExprId, b: ExprId) -> Option<Ty> {
-    let result = neocogi_platform_contracts::render::shader::ast::binary_type(op.into(), rows.result(a), rows.result(b))?;
-    Some(match result {
+    ast::binary_type(op.into(), rows.result(a), rows.result(b)).map(operation_type)
+}
+
+/// Builtin and binary signatures return scalar, vector or matrix values.
+fn operation_type(result: ProgramType) -> Ty {
+    match result {
         ProgramType::Scalar(s) => Ty::Scalar(Scalar::from_tag(s)),
         ProgramType::Vector { scalar, lanes } => Ty::Vector(Scalar::from_tag(scalar), lanes),
         ProgramType::Matrix { columns, rows, .. } => Ty::Matrix(columns, rows),
-        _ => unreachable!("binary operation on non-numeric aggregate"),
-    })
-}
-/// Constructors include explicit numeric conversions and aggregate initialization.
-fn validate_constructor(module: &Module, ty: &Ty, args: &[Operand]) -> Result<(), &'static str> {
-    use Ty::*;
-    let valid = match ty {
-        Scalar(s) => args.len() == 1 && matches!(args[0].ty, Scalar(_)) && ((*s == self::Scalar::Bool) == (args[0].ty.scalar() == Some(self::Scalar::Bool))),
-        Vector(s, n) => {
-            (args.len() == 1
-                && args[0].ty.lanes() == *n
-                && args[0].ty.scalar().is_some()
-                && !matches!(args[0].ty, Matrix(..))
-                && ((*s == self::Scalar::Bool) == (args[0].ty.scalar() == Some(self::Scalar::Bool))))
-                || (args.iter().all(|a| matches!(a.ty, Scalar(_) | Vector(..)) && a.ty.scalar() == Some(*s))
-                    && (args.iter().map(|a| u32::from(a.ty.lanes())).sum::<u32>() == u32::from(*n) || (args.len() == 1 && args[0].ty.lanes() == 1)))
-        }
-        Matrix(c, r) => args.len() == usize::from(*c) && args.iter().all(|a| a.ty == Vector(self::Scalar::Float, *r)),
-        Array(t, n) => args.len() == *n as usize && args.iter().all(|a| &a.ty == t.as_ref()),
-        Struct(i) => args.len() == module.structures[*i].fields.len() && args.iter().zip(&module.structures[*i].fields).all(|(a, f)| a.ty == f.ty),
-        Void | Texture(_) => false,
-    };
-    if valid {
-        Ok(())
-    } else {
-        Err("constructor arguments do not match the value type")
+        _ => unreachable!("unexpected operation result type"),
     }
 }
 /// Intrinsic spellings intentionally follow familiar WGSL names, with paired texture arguments implicit.
@@ -1443,51 +1439,5 @@ fn builtin(value: &str) -> Option<Builtin> {
         "all" => All,
         "any" => Any,
         _ => return None,
-    })
-}
-/// Checks overloads without allocating backend state or accepting arbitrary native builtins.
-fn intrinsic_type(op: Builtin, a: &[Operand], rows: &ProgramTables) -> Option<Ty> {
-    use Builtin::*;
-    use Scalar::*;
-    let first = a.first()?;
-    let t = &first.ty;
-    let float = matches!(t, Ty::Scalar(Float) | Ty::Vector(Float, _));
-    let numeric = matches!(t, Ty::Scalar(Float | Sint | Uint) | Ty::Vector(Float | Sint | Uint, _));
-    let same = |n| a.len() == n && a.iter().all(|e| &e.ty == t);
-    let valid = match op {
-        Abs => a.len() == 1 && numeric && t.scalar() != Some(Uint),
-        Min | Max => same(2) && numeric,
-        Clamp => same(3) && numeric,
-        Floor | Ceil | Fract | Round | Trunc | Sqrt | InverseSqrt | Sin | Cos | Tan | Asin | Acos | Atan | Exp | Exp2 | Log | Log2 | Dpdx | Dpdy | Fwidth => {
-            a.len() == 1 && float
-        }
-        Atan2 | Pow => same(2) && float,
-        Normalize => a.len() == 1 && matches!(t, Ty::Vector(Float, _)),
-        Dot | Distance => same(2) && matches!(t, Ty::Vector(Float, _)),
-        Cross => same(2) && t == &Ty::Vector(Float, 3),
-        Length => a.len() == 1 && float,
-        Reflect => same(2) && matches!(t, Ty::Vector(Float, _)),
-        Mix => same(3) && float,
-        Select => a.len() == 3 && a[1].ty == *t && matches!(t, Ty::Scalar(_) | Ty::Vector(..)) && (a[2].ty == Ty::Scalar(Bool) || a[2].ty == t.boolean()),
-        All | Any => a.len() == 1 && matches!(t, Ty::Vector(Bool, _)),
-        Sample => a.len() == 2 && matches!(t, Ty::Texture(_)) && a[1].ty == Ty::Vector(Float, 2),
-        SampleLevel => {
-            a.len() == 3
-                && matches!(t, Ty::Texture(_))
-                && a[1].ty == Ty::Vector(Float, 2)
-                && matches!(rows.expression(a[2].id).kind,ProgramExprKind::Literal(ProgramLiteral::Float(v)) if f32::from_bits(v)==0.0)
-        }
-        Load => a.len() == 2 && matches!(t, Ty::Texture(_)) && matches!(a[1].ty, Ty::Vector(Sint | Uint, 2)),
-        Dimensions => a.len() == 1 && matches!(t, Ty::Texture(_)),
-    };
-    if !valid {
-        return None;
-    }
-    Some(match op {
-        Dot | Distance | Length => Ty::Scalar(Float),
-        All | Any => Ty::Scalar(Bool),
-        Sample | SampleLevel | Load => Ty::Vector(Float, 4),
-        Dimensions => Ty::Vector(Uint, 2),
-        _ => t.clone(),
     })
 }

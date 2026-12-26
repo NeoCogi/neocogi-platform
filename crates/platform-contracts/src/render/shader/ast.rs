@@ -186,7 +186,7 @@ fn filled<T: Copy>(len: usize, value: T) -> Result<Vec<T>> {
 mod expression;
 mod scope;
 mod shape;
-pub use expression::binary_type;
+pub use expression::{binary_type, builtin_type, valid_constructor};
 mod layout;
 
 /// Immutable, validated program borrowed for one emission. Both the direct

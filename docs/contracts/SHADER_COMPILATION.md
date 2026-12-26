@@ -207,7 +207,13 @@ extends the sign bit and unsigned right shift fills with zero. Numeric scalar/ve
 broadcasts scalars explicitly during lowering. Matrix multiplication uses column
 semantics. Intrinsics include min/max/clamp, rounding, trigonometry, exponential
 functions, vector products, normalize/reflect, mix/select, all/any, and graphics
-derivatives. Intrinsic overloads and arities are validated independently of output.
+derivatives. Source checking and V2 program admission both use
+`shader::ast::{binary_type, builtin_type, valid_constructor}`. Each pass
+resolves the ordered argument IDs in its own tables. This checks nominal
+structure identity, scalar families, lane counts, arity and required literals
+before a writer runs. The source checker separately evaluates constant
+arithmetic for diagnostics. The receiving writer independently validates
+the table structure, scopes, effects and declared result of each operation.
 Selection is eager in every writer. Derivatives and implicit `sample` operations
 are restricted to unconditional fragment control flow, including transitive
 helpers and paths following a possibly divergent return. Use explicit mip-zero
@@ -1092,7 +1098,8 @@ the shared shader access rules.
 ### Selection and native emission
 
 The optimizer writes a fresh generation in source order. Each expansion
-maps parameters and locals onto a new consecutive range. Selection follows
+maps value parameters and locals onto a new consecutive range and
+substitutes concrete resources for texture parameters. Selection follows
 the surviving calls, visits callees first in sibling declaration order and
 closes type dependencies in reverse. It translates each function’s local,
 statement, expression and operand ranges to dense IDs, preserving separate
