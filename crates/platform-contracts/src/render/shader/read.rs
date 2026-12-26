@@ -253,6 +253,7 @@ fn reflection<const EXTENDED: bool>(
         if info.stage != stage
             || !info.sampled.valid_shader_type(EXTENDED)
             || (EXTENDED && target == ShaderTarget::Wgsl && info.uses_sample && info.sampled.sample != crate::render::abi::GpuSampleType::Float)
+            || (info.uses_load && info.sampled.dimension == crate::render::abi::GpuTextureDimension::Cube)
             || !(info.uses_sample || info.uses_load || info.uses_dimensions)
             || (!EXTENDED && info.count != 1)
         {

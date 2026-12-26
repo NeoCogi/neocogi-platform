@@ -161,8 +161,19 @@ impl Dialect for Writer<'_, Wgsl> {
             let group = if r.stage == GpuShaderStage::Vertex { 0 } else { 2 };
             if let Ty::Texture(sampled, _) = ty {
                 let scalar = self.scalar(super::writer::sample_scalar(*sampled));
+                let dimension = if cfg!(feature = "extended-rendering") {
+                    use crate::render::abi::GpuTextureDimension as D;
+                    match sampled.dimension {
+                        D::D3 => "3d",
+                        D::D2Array => "2d_array",
+                        D::Cube => "cube",
+                        _ => "2d",
+                    }
+                } else {
+                    "2d"
+                };
                 self.line(format!(
-                    "@group({group}) @binding({}) var {name}: texture_2d<{scalar}>;\n@group({group}) @binding({}) var nc_sampler{i}: sampler;",
+                    "@group({group}) @binding({}) var {name}: texture_{dimension}<{scalar}>;\n@group({group}) @binding({}) var nc_sampler{i}: sampler;",
                     r.slot * 2,
                     r.slot * 2 + 1
                 ));

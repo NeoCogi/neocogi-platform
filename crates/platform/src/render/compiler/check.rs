@@ -23,16 +23,30 @@ use neocogi_platform_contracts::render::shader::{
 /// A declaration and its opaque helper argument use the same spelling.
 /// Both frontends resolve the complete sample type here.
 pub(super) fn texture_type(word: &str) -> Option<GpuSampledType> {
-    use crate::render::abi::GpuSampleType;
-    let sample = match word {
-        "texture" => GpuSampleType::Float,
-        #[cfg(feature = "extended-rendering")]
-        "texture_i32" => GpuSampleType::Sint,
-        #[cfg(feature = "extended-rendering")]
-        "texture_u32" => GpuSampleType::Uint,
-        _ => return None,
-    };
-    Some(GpuSampledType { sample, ..GpuSampledType::FLOAT_2D })
+    if word == "texture" {
+        return Some(GpuSampledType::FLOAT_2D);
+    }
+    #[cfg(feature = "extended-rendering")]
+    {
+        use crate::render::abi::{GpuSampleType as S, GpuTextureDimension as D};
+        let (base, sample) = if let Some(base) = word.strip_suffix("_i32") {
+            (base, S::Sint)
+        } else if let Some(base) = word.strip_suffix("_u32") {
+            (base, S::Uint)
+        } else {
+            (word, S::Float)
+        };
+        let dimension = match base {
+            "texture" => D::D2,
+            "texture_3d" => D::D3,
+            "texture_cube" => D::Cube,
+            "texture_2d_array" => D::D2Array,
+            _ => return None,
+        };
+        Some(GpuSampledType { sample, dimension })
+    }
+    #[cfg(not(feature = "extended-rendering"))]
+    None
 }
 
 /// Reject nonportable or colliding source names before backend-specific escaping.

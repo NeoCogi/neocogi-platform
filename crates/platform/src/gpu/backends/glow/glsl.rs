@@ -172,7 +172,18 @@ impl Dialect for Writer<'_, Glsl> {
                     _ => "",
                 };
                 let precision = if cfg!(feature = "extended-rendering") { "highp " } else { "" };
-                self.line(format!("uniform {precision}{prefix}sampler2D {name};"));
+                let dimension = if cfg!(feature = "extended-rendering") {
+                    use crate::render::abi::GpuTextureDimension as D;
+                    match sampled.dimension {
+                        D::D3 => "3D",
+                        D::D2Array => "2DArray",
+                        D::Cube => "Cube",
+                        _ => "2D",
+                    }
+                } else {
+                    "2D"
+                };
+                self.line(format!("uniform {precision}{prefix}sampler{dimension} {name};"));
             } else {
                 self.line(format!("layout(std140) uniform {} {{ {} {name}; }};", block_name(&r), self.ty(ty)));
             }

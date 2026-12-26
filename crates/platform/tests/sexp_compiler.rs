@@ -730,6 +730,7 @@ fn generated_wgsl_passes_native_module_validation() {
             programs.push((neocogi_platform_contracts::render::shader::testing::STRUCTURED_FRAGMENT.into(), stage, entry));
             programs.push((neocogi_platform_contracts::render::shader::testing::OUTPUT_FRAGMENT.into(), stage, entry));
             programs.push((neocogi_platform_contracts::render::shader::testing::MATH_FRAGMENT.into(), stage, entry));
+            programs.push((IMAGE_DIMENSIONS.into(), stage, entry));
             programs.push((VOID_CALL.into(), stage, entry));
             programs.push((DISCARD.into(), stage, entry));
             for name in ["fs", "whole", "empty"] {
@@ -2219,5 +2220,76 @@ fn integer_textures_preserve_signedness_and_reject_unsupported_samples() {
         reject(&src.replace("s texture_i32", "s texture_i32 (out)"));
         reject(&src.replace("texture_i32 a", "texture a"));
         reject(&src.replace("texture_i32 a", "texture_bad a"));
+    }
+}
+
+/// Exercise overlapping names and widths in one module. A declaration
+/// array of volume textures still has an independent spatial Z axis.
+const IMAGE_DIMENSIONS: &str = "(module
+    (texture_2d_array layers fragment 0)
+    (texture_3d volumes fragment 1 2)
+    (texture_cube environment fragment 3)
+    (texture_2d_array_i32 ids fragment 4)
+    (texture_3d_u32 values fragment 5)
+    (texture_cube_u32 lookup fragment 6)
+    (fn read_volume ((v texture_3d) (p vec3)) (returns vec4)
+        (return (sample-grad-offset v p (vec3 0.1) (vec3 0.2) (ivec3 0 1 -8))))
+    (fragment fs ((p vec3 (location 0))) (returns vec4 (location 0))
+        (let xyz (dimensions (index volumes 1) 1))
+        (let layers_size (dimensions layers 1u))
+        (let face (dimensions environment))
+        (let size (dimensions lookup 0))
+        (let color (sample-grad environment p (vec3 0.1) (vec3 0.2)))
+        (let voxel (read_volume (index volumes 0) p))
+        (let texel (sample-grad-offset layers p (vec2 0.1) (vec2 0.2) (ivec2 1)))
+        (let bias (sample-bias-offset layers p 0.5 (ivec2 -1)))
+        (let shifted (load-offset ids (ivec3 -1 1 0) 0 (ivec2 1)))
+        (let volume (load-offset values (uvec3 0u) 0u (ivec3 1 -1 7)))
+        (let combined (+ (vec4 (uvec4 (+ xyz layers_size) 1u)) (vec4 (uvec4 face size))))
+        (return (+ (+ (+ color texel) (+ voxel bias)) (+ combined (+ (vec4 shifted) (vec4 volume)))))))";
+
+/// Cube directions have no integer fetch or texel offsets. Array layer
+/// coordinates participate in bounds checks and never in derivatives.
+#[test]
+fn image_dimensions_preserve_spatial_and_layer_operands() {
+    use neocogi_platform_contracts::render::abi::GpuTextureDimension as D;
+    let stage = GpuShaderStage::Fragment;
+    for target in targets() {
+        let compiler = Compiler::new(target).unwrap();
+        let reject = |s: &str| assert!(compiler.compile(stage, s, "fs", MAX_SHADER_ARTIFACT_BYTES).is_err(), "{s}");
+        if !cfg!(feature = "extended-rendering") {
+            reject(IMAGE_DIMENSIONS);
+            for name in ["texture_3d", "texture_cube", "texture_2d_array"] {
+                reject(&format!(
+                    "(module ({name} img fragment 0)
+                   (fragment fs () (returns vec4 (location 0)) (return (sample img (vec3 1.0)))))"
+                ));
+            }
+            continue;
+        }
+        let shader = compile_report(target, stage, "fs", IMAGE_DIMENSIONS);
+        validate(&shader);
+        assert_eq!(
+            shader.textures.iter().map(|t| t.info.sampled.dimension).collect::<Vec<_>>(),
+            [D::D2Array, D::D3, D::Cube, D::D2Array, D::D3, D::Cube]
+        );
+        for (from, to) in [
+            ("v texture_3d", "v texture_2d_array"),
+            ("(ivec3 0 1 -8)", "(ivec2 0 1)"),
+            ("(ivec3 0 1 -8)", "(ivec3 0 1 -9)"),
+            ("(vec2 0.1)", "(vec3 0.1)"),
+            ("(ivec2 1)", "(ivec3 1)"),
+            ("(ivec3 -1 1 0)", "(ivec2 -1 1)"),
+            ("(uvec3 0u)", "(uvec2 0u)"),
+            ("sample-grad environment p (vec3 0.1) (vec3 0.2)", "load environment (ivec3 0) 0"),
+            ("sample-grad environment p (vec3 0.1) (vec3 0.2)", "sample-offset environment p (ivec3 0)"),
+            ("sample-grad environment p (vec3 0.1) (vec3 0.2)", "sample-level environment (vec2 0.0) 0.0"),
+            ("dimensions lookup 0", "dimensions ids 0"),
+            ("texture_2d_array_i32", "texture_2d_array_i32_u32"),
+        ] {
+            let changed = IMAGE_DIMENSIONS.replace(from, to);
+            assert_ne!(changed, IMAGE_DIMENSIONS);
+            reject(&changed);
+        }
     }
 }

@@ -146,8 +146,23 @@ impl GpuSampledType {
     /// Only sampled classes that the selected program profile can
     /// express may cross either the writer or reflection boundary.
     pub(crate) fn valid_shader_type(self, extended: bool) -> bool {
-        self.dimension == GpuTextureDimension::D2
-            && (self.sample == GpuSampleType::Float || extended && matches!(self.sample, GpuSampleType::Sint | GpuSampleType::Uint))
+        use GpuTextureDimension as D;
+        self == Self::FLOAT_2D
+            || extended
+                && matches!(self.dimension, D::D2 | D::D3 | D::Cube | D::D2Array)
+                && matches!(self.sample, GpuSampleType::Float | GpuSampleType::Sint | GpuSampleType::Uint)
+    }
+
+    /// Lanes in a size query or an exact coordinate for this shader type.
+    /// A cube reports the extent of one face. A layer count never shrinks
+    /// with the mip level. Returns zero for an unknown dimension.
+    pub fn extent_width(self) -> u8 {
+        use GpuTextureDimension as D;
+        match self.dimension {
+            D::D2 | D::Cube => 2,
+            D::D3 | D::D2Array => 3,
+            _ => 0,
+        }
     }
 
     /// Compare complete raw tags so even an unknown value has stable

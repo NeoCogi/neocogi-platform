@@ -265,6 +265,18 @@ fn texture_array_admission_checks_declarations_and_every_element() {
             ..GpuSampledType::FLOAT_2D
         },
         GpuSampledType {
+            dimension: GpuTextureDimension::D2Array,
+            ..GpuSampledType::FLOAT_2D
+        },
+        GpuSampledType {
+            dimension: GpuTextureDimension::Cube,
+            ..GpuSampledType::FLOAT_2D
+        },
+        GpuSampledType {
+            dimension: GpuTextureDimension(255),
+            ..GpuSampledType::FLOAT_2D
+        },
+        GpuSampledType {
             sample: GpuSampleType::Shadow,
             ..GpuSampledType::FLOAT_2D
         },

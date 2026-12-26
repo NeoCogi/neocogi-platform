@@ -359,13 +359,20 @@ impl Writer<'_> {
     /// A paired descriptor uses the same component type for loads,
     /// implicit samples and explicit level operations. Keep the default
     /// 2D float declaration first, preserving compact module ordering.
-    fn image_type(&mut self, scalar: Scalar) -> u32 {
-        let component = self.ty(&Ty::Scalar(scalar));
+    fn image_type(&mut self, sampled: crate::render::abi::GpuSampledType) -> u32 {
+        use crate::render::abi::GpuTextureDimension as D;
+        let component = self.ty(&Ty::Scalar(super::writer::sample_scalar(sampled)));
+        let (dim, array) = match sampled.dimension {
+            D::D3 => (spirv::Dim::Dim3D, 0),
+            D::Cube => (spirv::Dim::DimCube, 0),
+            D::D2Array => (spirv::Dim::Dim2D, 1),
+            _ => (spirv::Dim::Dim2D, 0),
+        };
         let image = self.id();
         instruction(
             &mut self.declarations,
             Op::TypeImage,
-            &[image, component, spirv::Dim::Dim2D as u32, 0, 0, 0, 1, spirv::ImageFormat::Unknown as u32],
+            &[image, component, dim as u32, 0, array, 0, 1, spirv::ImageFormat::Unknown as u32],
         );
         image
     }
@@ -381,7 +388,7 @@ impl Writer<'_> {
         self.ext = self.id();
         let mut imports = vec![self.ext];
         imports.extend(string("GLSL.std.450"));
-        let float_image = self.image_type(super::writer::sample_scalar(crate::render::abi::GpuSampledType::FLOAT_2D));
+        let float_image = self.image_type(crate::render::abi::GpuSampledType::FLOAT_2D);
         self.sampler = self.id();
         instruction(&mut self.declarations, Op::TypeSampler, &[self.sampler]);
         let float_sampled = self.sampled_image_type(float_image);
@@ -395,7 +402,7 @@ impl Writer<'_> {
                 } else if let Some(&(_, image, combined)) = self.images.iter().find(|e| e.0 == _sampled) {
                     (image, combined)
                 } else {
-                    let image = self.image_type(super::writer::sample_scalar(_sampled));
+                    let image = self.image_type(_sampled);
                     let combined = self.sampled_image_type(image);
                     self.images.push((_sampled, image, combined));
                     (image, combined)
@@ -1231,11 +1238,15 @@ impl Writer<'_> {
     /// The wire validator requires an explicit constructor of signed
     /// literals. A normal runtime CompositeConstruct is not a ConstOffset.
     #[cfg(feature = "extended-rendering")]
-    fn image_offset(&mut self, id: ExprId) -> u32 {
+    fn image_offset(&mut self, id: ExprId, append_layer: bool) -> u32 {
         let E::Construct(args) = self.m.rows.expression(id).kind else {
             unreachable!("validated offset")
         };
-        let ty = self.ty(self.m.result(id));
+        let ty = if append_layer {
+            self.ty(&Ty::Vector(Scalar::Sint, 3))
+        } else {
+            self.ty(self.m.result(id))
+        };
         let dst = self.id();
         let mut operands = vec![ty, dst];
         for &id in self.m.rows.arguments(args) {
@@ -1243,6 +1254,11 @@ impl Writer<'_> {
                 unreachable!("validated offset lane")
             };
             operands.push(self.constant(&Ty::Scalar(Scalar::Sint), x as u32));
+        }
+        // An exact read adds the shift in shader arithmetic. Its third
+        // coordinate identifies an array layer and must remain unchanged.
+        if append_layer {
+            operands.push(self.constant(&Ty::Scalar(Scalar::Sint), 0));
         }
         instruction(&mut self.declarations, Op::ConstantComposite, &operands);
         dst
@@ -1252,9 +1268,9 @@ impl Writer<'_> {
     /// extents and constant offsets fit comfortably within signed i32.
     /// Reject unsigned high bits that could alias negative coordinates.
     #[cfg(feature = "extended-rendering")]
-    fn offset_bounds(&mut self, b: &mut Body, coord: u32, unsigned: bool, dimensions: u32, offset: u32) -> (u32, u32) {
-        let signed = Ty::Vector(Scalar::Sint, 2);
-        let bits = Ty::Vector(Scalar::Bool, 2);
+    fn offset_bounds(&mut self, b: &mut Body, coord: u32, unsigned: bool, dimensions: u32, offset: u32, width: u8) -> (u32, u32) {
+        let signed = Ty::Vector(Scalar::Sint, width);
+        let bits = Ty::Vector(Scalar::Bool, width);
         let p = if unsigned { self.value(b, Op::Bitcast, &signed, &[coord]) } else { coord };
         let size = self.value(b, Op::Bitcast, &signed, &[dimensions]);
         let lo = self.value(b, Op::SNegate, &signed, &[offset]);
@@ -1278,7 +1294,9 @@ impl Writer<'_> {
             && let Some(base) = image.without_offset()
         {
             let (&constant, rest) = args.split_last().expect("checked offset");
-            (Texture(base), rest, Some(self.image_offset(constant)))
+            let append_layer = base == TextureOp::Load
+                && matches!(self.m.result(rest[0]), Ty::Texture(s, _) if s.dimension == crate::render::abi::GpuTextureDimension::D2Array);
+            (Texture(base), rest, Some(self.image_offset(constant, append_layer)))
         } else {
             (op, args, None)
         };
@@ -1290,7 +1308,22 @@ impl Writer<'_> {
                 _ => unreachable!(),
             };
             let image = values[0];
+            #[cfg(feature = "extended-rendering")]
+            let Ty::Texture(kind, _) = *self.m.result(args[0]) else {
+                unreachable!("validated image")
+            };
             if !matches!(op, Load | Dimensions) {
+                #[cfg(feature = "extended-rendering")]
+                if kind.dimension == crate::render::abi::GpuTextureDimension::D2Array {
+                    // Vulkan may round half layers to even. Apply ES rounding
+                    // explicitly and let the sampler clamp to available layers.
+                    let float = Ty::Scalar(Scalar::Float);
+                    let half = self.constant(&float, 0.5f32.to_bits());
+                    let layer = self.value(b, Op::CompositeExtract, &float, &[values[1], 2]);
+                    let shifted = self.value(b, Op::FAdd, &float, &[layer, half]);
+                    let rounded = self.value(b, Op::ExtInst, &float, &[self.ext, Glsl::Floor as u32, shifted]);
+                    values[1] = self.value(b, Op::CompositeInsert, self.m.result(args[1]), &[rounded, values[1], 2]);
+                }
                 let NativeResource::Texture { sampler, sampled_type, .. } = self.resources[i] else {
                     unreachable!("validated texture operation")
                 };
@@ -1359,23 +1392,27 @@ impl Writer<'_> {
                     (self.constant(&Ty::Scalar(Scalar::Sint), 0), None)
                 }
             };
-            let dimensions = self.value(b, Op::ImageQuerySizeLod, &Ty::Vector(Scalar::Uint, 2), &[image, level]);
+            #[cfg(feature = "extended-rendering")]
+            let width = kind.extent_width();
+            #[cfg(not(feature = "extended-rendering"))]
+            let width = 2;
+            let dimensions = self.value(b, Op::ImageQuerySizeLod, &Ty::Vector(Scalar::Uint, width), &[image, level]);
             let result = if op == Dimensions {
                 dimensions
             } else {
-                let unsigned = *self.m.result(args[1]) == Ty::Vector(Scalar::Uint, 2);
+                let unsigned = *self.m.result(args[1]) == Ty::Vector(Scalar::Uint, width);
                 #[cfg(not(feature = "extended-rendering"))]
                 let offset: Option<u32> = None;
                 let (coordinate, compare) = match offset {
                     #[cfg(feature = "extended-rendering")]
-                    Some(shift) => self.offset_bounds(b, values[1], unsigned, dimensions, shift),
+                    Some(shift) => self.offset_bounds(b, values[1], unsigned, dimensions, shift, width),
                     _ => {
                         let coord = if unsigned {
                             values[1]
                         } else {
-                            self.value(b, Op::Bitcast, &Ty::Vector(Scalar::Uint, 2), &[values[1]])
+                            self.value(b, Op::Bitcast, &Ty::Vector(Scalar::Uint, width), &[values[1]])
                         };
-                        (values[1], self.value(b, Op::ULessThan, &Ty::Vector(Scalar::Bool, 2), &[coord, dimensions]))
+                        (values[1], self.value(b, Op::ULessThan, &Ty::Vector(Scalar::Bool, width), &[coord, dimensions]))
                     }
                 };
                 let valid = self.value(b, Op::All, &Ty::Scalar(Scalar::Bool), &[compare]);
@@ -1384,7 +1421,7 @@ impl Writer<'_> {
                 let merge = self.begin_guard(b, valid);
                 #[cfg(feature = "extended-rendering")]
                 let coordinate = if let Some(shift) = offset {
-                    self.value(b, Op::IAdd, &Ty::Vector(Scalar::Sint, 2), &[coordinate, shift])
+                    self.value(b, Op::IAdd, &Ty::Vector(Scalar::Sint, width), &[coordinate, shift])
                 } else {
                     coordinate
                 };

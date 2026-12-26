@@ -693,11 +693,41 @@ pairs and four blocks. Extended rendering has 16 pairs and 12 blocks.
 Check the device's [binding limits](GPU_RENDERING.md) at import.
 Stage-crossing resource use rejects.
 
+### Image dimensions
+
+Extended declarations, opaque parameters, and Python annotations use the
+same type names. Append `_i32` or `_u32` to any base name for integer
+components. Access to native images depends on `IGpuCapabilities::format`
+and `texture_support` for that dimension and encoding.
+
+| Base name | Sample coordinate | Each gradient | Load coordinate | Offset | Dimensions |
+| --- | --- | --- | --- | --- | --- |
+| `texture` | `vec2` | `vec2` | `ivec2` or `uvec2` | `ivec2` | `uvec2` |
+| `texture_3d` | `vec3` | `vec3` | `ivec3` or `uvec3` | `ivec3` | `uvec3` |
+| `texture_cube` | `vec3` direction | `vec3` | Unavailable | Unavailable | `uvec2` per face |
+| `texture_2d_array` | `vec3` with layer in Z | `vec2` | `ivec3` or `uvec3` | `ivec2` | `uvec3` with layers in Z |
+
+For a filtered array read, the layer is `floor(z + 0.5)` clamped to the
+available layers. An exact read checks the integer layer against the layer
+count and returns zero out of range. Offsets affect only X and Y in an
+array. A volume uses spatial Z, so its depth shrinks with each mip level.
+
+```lisp
+(texture_2d_array_u32 labels fragment 2)
+(texture_3d densities fragment 3 2)
+(let label (load-offset labels (ivec3 -1 0 4) 0 (ivec2 1 0)))
+(let density (sample-level (index densities 1) (vec3 0.5) 0.0))
+```
+
+The label comes from column zero of layer four. The density comes from
+the second separately bound volume. The optional declaration count
+always counts texture and sampler pairs, independent of the layer count.
+
 ### Integer textures
 
 Use `texture_i32` for signed integer texels and `texture_u32` for unsigned
 integer texels. A read returns `ivec4` or `uvec4`, including when the
-underlying component is 8 or 16 bits. Size queries return `uvec2`
+underlying component is 8 or 16 bits. A 2D size query returns `uvec2`
 for either class. Each declared array and helper parameter has one
 fixed sample type. Here a helper reads an unsigned image from a pair.
 
@@ -745,8 +775,8 @@ integer constant within the array. Reading an entire multi-element
 declaration as a scalar image, using a dynamic index or attempting to
 store a sampler in a value array fails before native compilation.
 
-An extended helper can take an immutable `texture`, `texture_i32` or
-`texture_u32` parameter. Supply a
+An extended helper can take an immutable parameter of any
+[image type](#image-dimensions). Supply a
 single declaration, a constant array element or a texture parameter of
 the calling helper. The same function can read different slots at different
 call sites.

@@ -540,6 +540,8 @@ enum ImageFault {
     ChangedCount,
     /// The second observation claims a different coordinate rank.
     ChangedDimension,
+    /// A cube has directions but no exact load coordinates.
+    CubeLoad,
     /// A deleted or unsupported declaration type must fail before use.
     WrongType,
     /// A well-formed identifier owned by a different stage or slot.
@@ -572,6 +574,7 @@ impl IShaderSampledTexture for ImageProbe {
             ImageFault::ChangedCount => info.count += u32::from(again),
             ImageFault::ChangedDimension if again => info.sampled.dimension = GpuTextureDimension::D3,
             ImageFault::ChangedDimension => {}
+            ImageFault::CubeLoad => info.sampled.dimension = GpuTextureDimension::Cube,
             ImageFault::WrongType => info.sampled.sample = GpuSampleType::Shadow,
             #[cfg(feature = "extended-rendering")]
             ImageFault::Alias(_) => {}
@@ -602,6 +605,7 @@ fn image_operation_reflection_rejects_empty_and_changing_flags() {
             ImageFault::Overflow,
             ImageFault::ChangedCount,
             ImageFault::ChangedDimension,
+            ImageFault::CubeLoad,
             ImageFault::WrongType,
         ] {
             let inner = compile_source(target, source);

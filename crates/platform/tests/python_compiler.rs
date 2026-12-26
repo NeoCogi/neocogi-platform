@@ -312,7 +312,19 @@ def fs() -> location[vec4, 0]:
             assert_eq!(a.textures, b.textures);
             assert_eq!(a.textures[0].slots(), 13..16);
             validate(&a);
-            for (name, value) in [("texture_i32", "ivec4"), ("texture_u32", "uvec4")] {
+            for (name, value) in [
+                ("texture_i32", "ivec4"),
+                ("texture_u32", "uvec4"),
+                ("texture_3d", "vec4"),
+                ("texture_2d_array_i32", "ivec4"),
+            ] {
+                let coord = if matches!(name, "texture_3d" | "texture_2d_array_i32") {
+                    "ivec3"
+                } else {
+                    "ivec2"
+                };
+                let python = python.replace("ivec2", coord);
+                let sexp = sexp.replace("ivec2", coord);
                 let python = python.replace("texture", name).replace("vec4", value);
                 let sexp = sexp.replace("texture", name).replace("vec4", value);
                 let p = compile(target, fragment, &python, "fs");

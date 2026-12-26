@@ -110,7 +110,7 @@ impl TextureOp {
     /// instructions even when the tables came from another compiler.
     pub(super) fn result(self, t: &ProgramTables, ids: &[ExprId], extended: bool) -> Option<T> {
         let (&first, args) = ids.split_first()?;
-        use crate::render::abi::GpuSampleType;
+        use crate::render::abi::{GpuSampleType, GpuTextureDimension as D};
         let T::Texture { sampled, .. } = t.result(first) else { return None };
         if !sampled.valid_shader_type(extended) {
             return None;
@@ -121,29 +121,33 @@ impl TextureOp {
             GpuSampleType::Uint => S::Uint,
             _ => return None,
         };
+        let cube = sampled.dimension == D::Cube;
+        let extent = sampled.extent_width();
+        // The cube direction has three derivatives. An array layer has none.
+        let spatial = if matches!(sampled.dimension, D::D3 | D::Cube) { 3 } else { 2 };
         let (op, args) = if let Some(op) = self.without_offset() {
             let (&offset, rest) = args.split_last()?;
-            if !extended || !Self::valid_offset(t, offset, 2) {
+            if !extended || cube || !Self::valid_offset(t, offset, spatial) {
                 return None;
             }
             (op, rest)
         } else {
             (self, args)
         };
-        let uv = lanes(S::Float, 2);
+        let uv = lanes(S::Float, if cube { 3 } else { extent });
         let valid = match (op, args) {
             (Self::Sample, &[xy]) => t.result(xy) == uv,
             (Self::SampleLevel, &[xy, level]) => t.result(xy) == uv && if extended { t.result(level) == T::Scalar(S::Float) } else { zero(t, level) },
             (Self::SampleBias, &[xy, bias]) => extended && t.result(xy) == uv && t.result(bias) == T::Scalar(S::Float),
-            (Self::SampleGrad, &[xy, dx, dy]) => extended && [xy, dx, dy].iter().all(|&id| t.result(id) == uv),
+            (Self::SampleGrad, &[xy, dx, dy]) => extended && t.result(xy) == uv && [dx, dy].iter().all(|&id| t.result(id) == lanes(S::Float, spatial)),
             (Self::Load | Self::Dimensions, _) => {
                 let load = op == Self::Load;
                 let required = usize::from(load);
                 (args.len() == required || (extended && args.len() == required + 1 && matches!(t.result(args[required]), T::Scalar(S::Sint | S::Uint))))
-                    && (!load || matches!(t.result(args[0]), T::Vector { scalar: S::Sint | S::Uint, lanes: 2 }))
+                    && (!load || !cube && matches!(t.result(args[0]), T::Vector { scalar: S::Sint | S::Uint, lanes } if lanes == extent))
             }
             _ => false,
         };
-        valid.then_some(if self == Self::Dimensions { lanes(S::Uint, 2) } else { lanes(scalar, 4) })
+        valid.then_some(if self == Self::Dimensions { lanes(S::Uint, extent) } else { lanes(scalar, 4) })
     }
 }
