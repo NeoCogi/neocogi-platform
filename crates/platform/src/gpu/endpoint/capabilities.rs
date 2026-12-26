@@ -62,7 +62,9 @@ impl IGpuCapabilities for Capabilities {
     }
 
     fn feature(&self, feature: GpuFeature) -> ComResult<GpuSupport, NcStatus> {
-        // The optional operations are not exposed by the current portable command set.
+        if feature == GpuFeature::Fence {
+            return ComResult::Ok(GpuSupport::Native);
+        }
         // Keep malformed integer tags distinct from recognized but unavailable requests.
         if feature.0 > GpuFeature::MixedAttachmentBlend.0 {
             return ComResult::Err(neocogi_com_sdk::NC_E_INVALID_TAG);

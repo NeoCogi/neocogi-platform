@@ -185,9 +185,16 @@ impl Core {
             return Err("unrelated GLES context".into());
         }
         select(&context)?;
-        // glow calls these during construction, before ordinary validation.
+        // Pin the loader's initialization calls and every operation required
+        // for the advertised Fence capability before accepting a provider.
         let mut required = [
             ("glBindFramebuffer", std::ptr::null()),
+            ("glFenceSync", std::ptr::null()),
+            ("glClientWaitSync", std::ptr::null()),
+            ("glWaitSync", std::ptr::null()),
+            ("glDeleteSync", std::ptr::null()),
+            ("glFlush", std::ptr::null()),
+            ("glGetError", std::ptr::null()),
             ("glGetString", std::ptr::null()),
             ("glGetStringi", std::ptr::null()),
             ("glGetIntegerv", std::ptr::null()),

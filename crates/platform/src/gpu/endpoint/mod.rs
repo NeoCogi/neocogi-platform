@@ -18,6 +18,7 @@ use neocogi_com_sdk::{com_object, ComBox, ComArc, ComInterface, ComRef, ComResul
 use std::rc::{Rc, Weak};
 
 mod capabilities;
+mod completion;
 mod encoder;
 pub(crate) mod execute;
 #[cfg(any(test, feature = "test-support"))]
@@ -41,6 +42,12 @@ fn new_driver_identity() -> DriverIdentity {
 /// Static dispatch over the build-selected renderer and a CPU test fixture.
 /// No independently constructed driver crosses the COM boundary.
 pub(crate) trait Driver<B: NativeResources>: Sized + 'static {
+    /// Prepared native resources own everything needed for issue.
+    type Prepared;
+    /// A point in the execution order of this exact device.
+    type Fence: crate::gpu::native::Fence;
+    /// Record completion of all preceding work on this device.
+    fn fence(&mut self) -> Result<Self::Fence, String>;
     /// Borrow the real physical owner without caching a second core.
     fn core_ref(&self) -> &Rc<B::Core>;
     /// Select the owning context before destruction, including early failure.
@@ -57,11 +64,12 @@ pub(crate) trait Driver<B: NativeResources>: Sized + 'static {
     fn upload_image(&mut self, size: Size, pixels: Option<&[u8]>) -> Result<Rc<B::Image>, String>;
     /// Prepare an imported version without acquiring a target.
     fn prepare_image(&mut self, texture: Rc<TextureVersion<B>>) -> Result<(), String>;
-    /// Execute a fully accepted list, retaining no stream or caller borrows.
+    /// Finish fallible resource preparation before target acquisition.
+    fn prepare(&mut self, info: RenderInfo, blocks: ValidatedBlocks<'_, B>) -> Result<Self::Prepared, RenderError>;
+    /// Consume a fully prepared list without borrowing the stream or resource table.
     fn execute(
         &mut self,
-        info: RenderInfo,
-        blocks: ValidatedBlocks<'_, B>,
+        prepared: Self::Prepared,
         #[cfg(all(feature = "glow", any(test, feature = "test-support")))] pixels: &mut Vec<u8>,
     ) -> Result<Option<Rc<B::Image>>, RenderError>;
     /// Check the canvas generation before a backing resize.
@@ -79,6 +87,8 @@ pub(crate) struct Device<B: NativeResources, D: Driver<B>> {
     render: RenderState<B>,
     /// All mutable resource storage and handle registrations.
     resources: ResourceManager<B>,
+    /// Submitted operations outlive their public handles and retire before the driver.
+    work: completion::Queue<D::Fence>,
     /// The concrete renderer, fixed for the lifetime of this object.
     driver: D,
     /// Stable child metadata, minted only by this device.
@@ -161,6 +171,7 @@ impl<B: NativeResources, D: Driver<B>> Device<B, D> {
         self.collect();
         self.resources.blocks.retain(|_, v| v.strong_count() != 0);
         self.resources.textures.retain(|_, v| v.strong_count() != 0);
+        self.work.maintain();
         let cleanup = self.driver.retire().map_err(failure);
         self.render.discard_dropped_frame();
         match result {
@@ -186,9 +197,9 @@ impl<B: NativeResources, D: Driver<B>> Device<B, D> {
                 return Err(RenderError::new(NC_E_INVALID_ARG, "window drawable size changed during frame preparation"));
             }
             let batch = submission.validate(self.driver.core_ref(), target)?;
+            let prepared = self.driver.prepare(info, batch)?;
             self.driver.execute(
-                info,
-                batch,
+                prepared,
                 #[cfg(all(feature = "glow", any(test, feature = "test-support")))]
                 &mut self.last_pixels,
             )
@@ -241,6 +252,21 @@ impl<B: NativeResources, D: Driver<B>> IRenderDevice for Device<B, D> {
     }
 }
 impl<B: NativeResources, D: Driver<B>> IRenderHost for Device<B, D> {
+    fn fence_result(&mut self) -> ComResult<ComBox<IGpuSubmissionAbi>, NcStatus> {
+        self.insert_fence().into()
+    }
+    fn poll(&mut self, work: ComRef<'_, IGpuSubmissionAbi>) -> ComResult<GpuCompletion, NcStatus> {
+        self.wait(work, 0)
+    }
+    fn wait(&mut self, work: ComRef<'_, IGpuSubmissionAbi>, timeout_ns: u64) -> ComResult<GpuCompletion, NcStatus> {
+        self.work.wait(work, timeout_ns).into()
+    }
+    fn wait_gpu(&mut self, work: ComRef<'_, IGpuSubmissionAbi>) -> ComResult<(), NcStatus> {
+        self.work.wait_gpu(work).into()
+    }
+    fn completion_result(&mut self, work: ComRef<'_, IGpuSubmissionAbi>) -> ComResult<ComArc<IRenderOutcomeAbi>, NcStatus> {
+        self.work.outcome(work, &self.success).into()
+    }
     fn maintain_result(&mut self) -> ComResult<ComArc<IRenderOutcomeAbi>, NcStatus> {
         let result = self.cleanup(Ok(()));
         ComResult::Ok(self.complete(result, "maintain renderer"))

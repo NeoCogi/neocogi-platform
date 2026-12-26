@@ -3,15 +3,15 @@ use super::*;
 use neocogi_platform::render::{Color, FrameError, FrameInfo, RendererBackend, RendererFrame, prelude::Dimensioni};
 
 #[cfg(feature = "glow")]
-pub(crate) use neocogi_platform::gpu::backends::glow::{Backend, Core, GLRenderer as Renderer};
+pub(crate) use neocogi_platform::gpu::backends::glow::{Backend, Core, GLRenderer as Renderer, CompletionFence, Output, PreparedBlock};
 #[cfg(feature = "vulkan")]
-pub(crate) use neocogi_platform::gpu::backends::vulkan::{Backend, VulkanRenderer as Renderer};
+pub(crate) use neocogi_platform::gpu::backends::vulkan::{Backend, VulkanRenderer as Renderer, CompletionFence, Output, PreparedBlock};
 #[cfg(feature = "vulkan")]
 pub(crate) use neocogi_platform::gpu::backends::vulkan::SurfaceObserver as Drawable;
 #[cfg(feature = "wgpu")]
-pub(crate) use neocogi_platform::gpu::backends::wgpu::{Backend, WgpuRenderer as Renderer};
+pub(crate) use neocogi_platform::gpu::backends::wgpu::{Backend, WgpuRenderer as Renderer, CompletionFence, Output, PreparedBlock};
 #[cfg(feature = "webgl")]
-pub(crate) use neocogi_platform::gpu::backends::glow::{Backend, Core, GLRenderer as Renderer};
+pub(crate) use neocogi_platform::gpu::backends::glow::{Backend, Core, GLRenderer as Renderer, CompletionFence, Output, PreparedBlock};
 
 use crate::gpu::attachment::OpenError;
 
@@ -107,6 +107,7 @@ impl NativeDevice {
         let extent = ComArc::try_new(Extent { identity: identity.clone(), drawable })?;
         let device = Self {
             limits: capabilities::limits(max_side),
+            work: completion::Queue::new(),
             #[cfg(any(test, feature = "test-support"))]
             alive: Rc::new(()),
             render: RenderState::new(),
@@ -153,6 +154,7 @@ impl NativeDevice {
         })?;
         let device = Self {
             limits: capabilities::limits(max_side),
+            work: completion::Queue::new(),
             #[cfg(any(test, feature = "test-support"))]
             alive: Rc::new(()),
             render: RenderState::new(),
@@ -177,7 +179,28 @@ impl NativeDevice {
 pub(crate) fn validate_target(actual: crate::render::shader::ShaderTarget, profile: BackendProfile) -> Result<(), NcStatus> {
     if actual == profile.writer.target { Ok(()) } else { Err(NC_E_INVALID_ARG) }
 }
+/// Compiled native inputs. Dropping these before issue cannot clear or present a target.
+pub(crate) struct Prepared {
+    /// Test readback needs the submitted extent.
+    #[cfg(all(feature = "glow", any(test, feature = "test-support")))]
+    size: Size,
+    /// Validated clear and render dimensions.
+    frame_info: FrameInfo,
+    /// Owned native draws and the versions they reference.
+    blocks: Vec<PreparedBlock>,
+    /// Offscreen destination, absent for the window.
+    target: Option<Output>,
+}
+
 impl Driver<Backend> for Renderer {
+    type Prepared = Prepared;
+    type Fence = CompletionFence;
+    fn fence(&mut self) -> Result<Self::Fence, String> {
+        #[cfg(feature = "vulkan")]
+        return self.insert_fence();
+        #[cfg(not(feature = "vulkan"))]
+        CompletionFence::insert(self.core_ref().clone())
+    }
     fn core_ref(&self) -> &Rc<<Backend as NativeResources>::Core> {
         Renderer::core_ref(self)
     }
@@ -213,12 +236,7 @@ impl Driver<Backend> for Renderer {
         // The caller just selected and rechecked this resource group.
         self.prepare_texture(texture)
     }
-    fn execute(
-        &mut self,
-        info: RenderInfo,
-        batch: ValidatedBlocks<'_, Backend>,
-        #[cfg(all(feature = "glow", any(test, feature = "test-support")))] last_pixels: &mut Vec<u8>,
-    ) -> Result<Option<Rc<<Backend as NativeResources>::Image>>, RenderError> {
+    fn prepare(&mut self, info: RenderInfo, batch: ValidatedBlocks<'_, Backend>) -> Result<Prepared, RenderError> {
         let (prepared, offscreen) = batch.into_parts();
         self.select().map_err(FrameError::new)?;
         #[cfg(feature = "vulkan")]
@@ -234,11 +252,27 @@ impl Driver<Backend> for Renderer {
         let dimensions = Dimensioni::new(info.size.width, info.size.height);
         let frame_info = FrameInfo::try_new(dimensions, Color { r, g, b, a }).map_err(|error| FrameError::new(error.to_string()))?;
         // Resource compilation/upload finishes before any target acquire or attachment clear.
-        let blocks = prepared
-            .iter()
-            .map(|block| self.prepare_block(block, target.is_some()))
-            .collect::<Result<Vec<_>, String>>()
-            .map_err(FrameError::new)?;
+        let mut blocks = Vec::new();
+        blocks.try_reserve_exact(prepared.len()).map_err(|_| NC_E_OUT_OF_MEMORY)?;
+        for block in prepared.iter() {
+            blocks.push(self.prepare_block(block, offscreen).map_err(FrameError::new)?);
+        }
+        Ok(Prepared {
+            #[cfg(all(feature = "glow", any(test, feature = "test-support")))]
+            size: info.size,
+            frame_info,
+            blocks,
+            target,
+        })
+    }
+    fn execute(
+        &mut self,
+        prepared: Prepared,
+        #[cfg(all(feature = "glow", any(test, feature = "test-support")))] last_pixels: &mut Vec<u8>,
+    ) -> Result<Option<Rc<<Backend as NativeResources>::Image>>, RenderError> {
+        let Prepared { frame_info, blocks, target, .. } = prepared;
+        #[cfg(feature = "glow")]
+        let offscreen = target.is_some();
         let mut frame = match target {
             #[cfg(feature = "vulkan")]
             None => self.prepared_window_frame(frame_info),
@@ -256,14 +290,14 @@ impl Driver<Backend> for Renderer {
             #[cfg(all(any(test, feature = "test-support"), feature = "glow"))]
             if !offscreen {
                 use glow::HasContext;
-                last_pixels.resize(info.size.width as usize * info.size.height as usize * 4, 0);
+                last_pixels.resize(prepared.size.width as usize * prepared.size.height as usize * 4, 0);
                 // SAFETY: The complete RGBA output is allocated, and the live native context remains current.
                 unsafe {
                     self.core_ref().dispatch().read_pixels(
                         0,
                         0,
-                        info.size.width,
-                        info.size.height,
+                        prepared.size.width,
+                        prepared.size.height,
                         glow::RGBA,
                         glow::UNSIGNED_BYTE,
                         glow::PixelPackData::Slice(Some(last_pixels)),

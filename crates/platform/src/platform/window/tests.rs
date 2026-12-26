@@ -198,11 +198,26 @@ fn linked_window_and_graphics_share_reservation_but_not_input() {
     window.text_input(TextInputArea::None).into_result().unwrap();
     assert_eq!(state.ime.get(), Some(size));
     crate::platform::tests::assert_no_bootstrap(&window.query().unwrap());
-    let retained = result.take_device().into_result().unwrap();
+    let mut retained = result.take_device().into_result().unwrap();
     let first = retained.driver_identity().into_result().unwrap();
     let report = retained.capabilities().into_result().unwrap();
     let side = report.limits().into_result().unwrap().max_2d;
     assert!(side >= 2048);
+    // Insert work through the linked COM entry point and keep an old receipt
+    // alive while a second physical generation takes over the drawable.
+    use crate::render::abi::{GpuCompletion, GpuFeature, GpuSupport, RENDER_E_BUSY, RENDER_E_OWNER};
+    assert_eq!(report.feature(GpuFeature::Fence).into_result(), Ok(GpuSupport::Native));
+    let fence = retained.fence_result().into_result().unwrap();
+    assert_eq!(fence.status().into_result(), Ok(neocogi_com_sdk::NC_OK.code()));
+    let work = fence.as_com_ref();
+    assert_eq!(retained.completion_result(work).into_result().err(), Some(RENDER_E_BUSY));
+    retained.wait_gpu(work).into_result().unwrap();
+    assert!(matches!(retained.poll(work).into_result(), Ok(GpuCompletion::Pending | GpuCompletion::Complete)));
+    assert_eq!(retained.wait(work,5_000_000_000).into_result(), Ok(GpuCompletion::Complete));
+    let completed = retained.completion_result(work).into_result().unwrap();
+    check_outcome(&completed, "fence").unwrap();
+    drop(retained.fence_result().into_result().unwrap());
+    retained.maintain_result().into_result().unwrap();
     drop((sink, window));
     assert!(!state.active.get());
     assert_eq!(state.released.get(), 2);
@@ -210,7 +225,8 @@ fn linked_window_and_graphics_share_reservation_but_not_input() {
     drop(retained);
     // A capability export remains readable and does not reserve the drawable.
     assert_eq!(report.limits().into_result().unwrap().max_2d, side);
-    let endpoint = graphics().take_device().into_result().unwrap();
+    let mut endpoint = graphics().take_device().into_result().unwrap();
+    assert_eq!(endpoint.poll(work).into_result(), Err(RENDER_E_OWNER));
     assert_ne!(identity(&first), identity(&endpoint.driver_identity().into_result().unwrap()));
     assert!(endpoint.query_ref::<IPlatformWindowAbi>().is_err());
     assert!(endpoint.query_ref::<IHostWindowAbi>().is_err());

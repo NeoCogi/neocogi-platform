@@ -615,6 +615,16 @@ interface IRenderEncoder: IRenderDriverBound {
 
 /// Trusted operations on the same exclusive device, including starting a CPU frame.
 interface IRenderHost: IRenderEncoder {
+    /// Insert an ordered completion point for all earlier work on this device.
+    fn fence_result(&mut self) -> ComResult<ComBox<IGpuSubmission>, Status>;
+    /// Observe without blocking. Accepted submissions remain pending until proven complete.
+    fn poll(&mut self, work: &IGpuSubmission) -> ComResult<GpuCompletion, Status>;
+    /// Wait up to the given nanoseconds. Zero polls. Positive waits require native support.
+    fn wait(&mut self, work: &IGpuSubmission, timeout_ns: u64) -> ComResult<GpuCompletion, Status>;
+    /// Order later GPU commands after the selected work on this device.
+    fn wait_gpu(&mut self, work: &IGpuSubmission) -> ComResult<(), Status>;
+    /// Retain the immutable final outcome. Pending work returns RENDER_E_BUSY.
+    fn completion_result(&mut self, work: &IGpuSubmission) -> ComResult<ComArc<IRenderOutcome>, Status>;
     /// Observe completed work and reclaim retired storage before quota-sensitive creation.
     /// No target is acquired, cleared or presented; incomplete work remains owned and charged.
     fn maintain_result(&mut self) -> ComResult<ComArc<IRenderOutcome>, Status>;
@@ -797,3 +807,16 @@ interface IGpuCapabilities {
     /// Primitive support independent of a particular vertex layout.
     fn topology(&self, topology: GpuPrimitiveTopology) -> ComResult<GpuSupport, Status>;
 }
+
+/// Execution state, independent of the immediate acceptance status.
+enum GpuCompletion: u8 {
+    /// No completion proof has been observed.
+    Pending,
+    /// The selected work has finished successfully.
+    Complete,
+    /// Execution failed after acceptance. The final report carries the error.
+    Failed,
+}
+
+/// Exclusive receipt. Dropping it abandons access to the result, leaving retirement to the driver.
+interface IGpuSubmission: IRenderOutcome {}

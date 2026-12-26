@@ -82,6 +82,11 @@ impl<T: Observe> IRenderDriverBound for Observed<T> {
 }
 impl<T: Observe> IRenderHost for Observed<T> {
     forward! {
+        fence_result() -> ComBox<IGpuSubmissionAbi>;
+        poll(work: ComRef<'_, IGpuSubmissionAbi>) -> GpuCompletion;
+        wait(work: ComRef<'_, IGpuSubmissionAbi>, timeout_ns: u64) -> GpuCompletion;
+        wait_gpu(work: ComRef<'_, IGpuSubmissionAbi>) -> ();
+        completion_result(work: ComRef<'_, IGpuSubmissionAbi>) -> ComArc<IRenderOutcomeAbi>;
         maintain_result() -> ComArc<IRenderOutcomeAbi>;
         create_surface(desc: RenderSurfaceDesc) -> ComArc<IRenderSurfaceAbi>;
         surface_size(surface: ComRef<'_, IRenderSurfaceAbi>) -> Size;

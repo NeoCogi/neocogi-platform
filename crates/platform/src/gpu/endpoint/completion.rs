@@ -1,0 +1,276 @@
+//! Completion is observed through the exclusive device. A public submission
+//! contains an immutable acceptance report and no native destruction authority.
+use super::*;
+use crate::gpu::native::Fence;
+use neocogi_com_sdk::INcStringAbi;
+
+/// Bounds both unobserved GPU work and retained user results on one device.
+const MAX_SUBMISSIONS: usize = 64;
+
+#[com_object(persist = false, interfaces(IGpuSubmission), ownership = exclusive)]
+/// The unique lifetime token prevents object address reuse from authenticating old work.
+struct Receipt {
+    /// Immutable even if a device is lost after issue.
+    immediate: ComArc<IRenderOutcomeAbi>,
+    /// Sole strong reference to this registration.
+    _lifetime: Rc<()>,
+}
+impl IRenderOutcome for Receipt {
+    fn status(&self) -> ComResult<i32, NcStatus> {
+        self.immediate.status()
+    }
+    fn message(&self) -> ComResult<ComArc<INcStringAbi>, NcStatus> {
+        self.immediate.message()
+    }
+}
+impl IGpuSubmission for Receipt {}
+
+/// Only a pending submission may change its public completion result.
+enum State<F> {
+    /// No completion proof yet.
+    Pending(F),
+    /// The driver proved completion and released its fence.
+    Complete,
+    /// Preserve the original diagnostic. A failed wait alone need not prove
+    /// that the driver has finished accessing the fence.
+    Failed(ComArc<IRenderOutcomeAbi>, Option<F>),
+}
+impl<F: Fence> State<F> {
+    /// Poll at most once. Never reissue the operation or overwrite its first failure.
+    fn advance(&mut self, timeout_ns: u64) -> GpuCompletion {
+        match self {
+            Self::Complete => GpuCompletion::Complete,
+            Self::Failed(..) => GpuCompletion::Failed,
+            Self::Pending(fence) => match fence.wait(timeout_ns) {
+                Ok(false) => GpuCompletion::Pending,
+                Ok(true) => {
+                    *self = Self::Complete;
+                    GpuCompletion::Complete
+                }
+                Err(error) => {
+                    let report = operation_result(Err(failure(error)));
+                    let Self::Pending(fence) = std::mem::replace(self, Self::Complete) else {
+                        unreachable!()
+                    };
+                    *self = Self::Failed(report, Some(fence));
+                    GpuCompletion::Failed
+                }
+            },
+        }
+    }
+    /// Maintenance may retry proof after failure without changing the outcome.
+    fn retired(&mut self) -> bool {
+        match self {
+            Self::Failed(_, held) => {
+                if held.as_mut().is_some_and(|f| f.wait(0) == Ok(true)) {
+                    *held = None;
+                }
+                held.is_none()
+            }
+            _ => self.advance(0) == GpuCompletion::Complete,
+        }
+    }
+}
+
+/// The device authenticates a live receipt by address and lifetime together.
+struct Work<F> {
+    /// Canonical COM identity, never dereferenced.
+    address: usize,
+    /// Expires on the last public release even if the address gets recycled.
+    lifetime: Weak<()>,
+    /// Device-owned driver proof and terminal result.
+    state: State<F>,
+}
+
+/// Small bounded table. Entries remain here after early release until retirement.
+pub(super) struct Queue<F>(Vec<Work<F>>);
+impl<F: Fence> Queue<F> {
+    /// A device with no submissions needs no allocation.
+    pub(super) fn new() -> Self {
+        Self(Vec::new())
+    }
+
+    /// Allocate the return object and table space before issuing any work.
+    fn issue(&mut self, success: &ComArc<IRenderOutcomeAbi>, issue: impl FnOnce() -> Result<F, RenderError>) -> Result<ComBox<IGpuSubmissionAbi>, NcStatus> {
+        self.maintain();
+        let lifetime = Rc::new(());
+        let marker = Rc::downgrade(&lifetime);
+        let receipt: ComBox<IGpuSubmissionAbi> = ComBox::try_new(Receipt {
+            immediate: success.clone(),
+            _lifetime: lifetime,
+        })?;
+        let result = if self.0.len() == MAX_SUBMISSIONS {
+            Err(RENDER_E_BUSY.into())
+        } else {
+            self.0.try_reserve(1).map_err(|_| NC_E_OUT_OF_MEMORY)?;
+            issue()
+        };
+        match result {
+            Ok(fence) => {
+                self.0.push(Work {
+                    address: receipt.as_raw().object as usize,
+                    lifetime: marker,
+                    state: State::Pending(fence),
+                });
+                Ok(receipt)
+            }
+            Err(error) => ComBox::try_new(Receipt {
+                immediate: operation_result(Err(error)),
+                _lifetime: Rc::new(()),
+            }),
+        }
+    }
+    /// A foreign implementation cannot authorize itself via callback data.
+    fn lookup(&mut self, work: ComRef<'_, IGpuSubmissionAbi>) -> Result<&mut State<F>, NcStatus> {
+        let address = work.as_raw().object as usize;
+        self.0
+            .iter_mut()
+            .find(|entry| entry.address == address && entry.lifetime.strong_count() != 0)
+            .map(|entry| &mut entry.state)
+            .ok_or(RENDER_E_OWNER)
+    }
+    /// A zero timeout is valid on all targets, including a browser's main thread.
+    pub(super) fn wait(&mut self, work: ComRef<'_, IGpuSubmissionAbi>, timeout_ns: u64) -> Result<GpuCompletion, NcStatus> {
+        let state = self.lookup(work)?;
+        #[cfg(target_arch = "wasm32")]
+        if timeout_ns != 0 {
+            return Err(RENDER_E_UNSUPPORTED);
+        }
+        Ok(state.advance(timeout_ns))
+    }
+    /// Enqueue a dependency without a CPU wait or a change in observed status.
+    pub(super) fn wait_gpu(&mut self, work: ComRef<'_, IGpuSubmissionAbi>) -> Result<(), NcStatus> {
+        match self.lookup(work)? {
+            State::Pending(fence) => fence.wait_gpu().map_err(|_| RENDER_E_BACKEND),
+            State::Complete => Ok(()),
+            State::Failed(..) => Err(RENDER_E_BACKEND),
+        }
+    }
+    /// Read a previously observed result without polling the driver.
+    pub(super) fn outcome(&mut self, work: ComRef<'_, IGpuSubmissionAbi>, success: &ComArc<IRenderOutcomeAbi>) -> Result<ComArc<IRenderOutcomeAbi>, NcStatus> {
+        match self.lookup(work)? {
+            State::Pending(_) => Err(RENDER_E_BUSY),
+            State::Complete => Ok(success.clone()),
+            State::Failed(result, _) => Ok(result.clone()),
+        }
+    }
+    /// A live handle pins its outcome. An unfinished operation pins its proof.
+    pub(super) fn maintain(&mut self) {
+        self.0.retain_mut(|entry| !entry.state.retired() || entry.lifetime.strong_count() != 0);
+    }
+}
+
+impl<B: NativeResources, D: Driver<B>> Device<B, D> {
+    /// Insert a fence after all earlier work, outside a recording scope.
+    pub(super) fn insert_fence(&mut self) -> Result<ComBox<IGpuSubmissionAbi>, NcStatus> {
+        self.work.issue(&self.success, || {
+            self.render.require_idle()?;
+            self.driver.fence().map_err(failure)
+        })
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::gpu::{endpoint::fixture::TestDevice, testing};
+    use neocogi_com_sdk::NC_OK;
+
+    /// Exercise inherited methods and all ownership checks across generated COM dispatch.
+    #[test]
+    fn submission_is_device_local_and_repeatable() {
+        let mut device = TestDevice::<testing::Backend>::new(testing::Core::new()).unwrap();
+        let mut other = TestDevice::<testing::Backend>::new(testing::Core::new()).unwrap();
+        let handle = device.fence_result().into_result().unwrap();
+        assert_eq!(handle.status().into_result(), Ok(NC_OK.code()));
+        let work = handle.as_com_ref();
+        assert_eq!(other.poll(work).into_result(), Err(RENDER_E_OWNER));
+        assert_eq!(other.wait_gpu(work).into_result(), Err(RENDER_E_OWNER));
+        assert_eq!(other.completion_result(work).into_result().err(), Some(RENDER_E_OWNER));
+        device.wait_gpu(work).into_result().unwrap();
+        assert_eq!(device.wait(work, 0).into_result(), Ok(GpuCompletion::Pending));
+        assert_eq!(device.completion_result(work).into_result().err(), Some(RENDER_E_BUSY));
+        assert_eq!(device.poll(work).into_result(), Ok(GpuCompletion::Complete));
+        let result = device.completion_result(work).into_result().unwrap();
+        assert_eq!(result.status().into_result(), Ok(NC_OK.code()));
+        device.maintain_result().into_result().unwrap();
+        assert_eq!(device.poll(work).into_result(), Ok(GpuCompletion::Complete));
+        assert_eq!(identity(&device.completion_result(work).into_result().unwrap()), identity(&result));
+        device.wait_gpu(work).into_result().unwrap();
+        drop(device);
+        assert_eq!(handle.status().into_result(), Ok(NC_OK.code()));
+    }
+
+    /// Only a failed operation has no table entry. An accepted submission that
+    /// later fails retains its diagnostic and driver ownership independently.
+    #[test]
+    fn rejected_and_failed_submissions_have_distinct_lifetimes() {
+        struct Fault(Rc<()>);
+        impl Fence for Fault {
+            fn wait(&mut self, _: u64) -> Result<bool, String> {
+                if Rc::strong_count(&self.0) > 1 {
+                    Err("post-issue failure".into())
+                } else {
+                    Ok(true)
+                }
+            }
+            fn wait_gpu(&self) -> Result<(), String> {
+                Ok(())
+            }
+        }
+        let success = operation_result(Ok(()));
+        let mut queue = Queue::<Fault>::new();
+        let rejected = queue.issue(&success, || Err(RENDER_E_STATE.into())).unwrap();
+        assert_eq!(rejected.status().into_result(), Ok(RENDER_E_STATE.code()));
+        assert_eq!(queue.wait(rejected.as_com_ref(), 0), Err(RENDER_E_OWNER));
+        assert!(queue.0.is_empty());
+        let held = Rc::new(());
+        let handle = queue.issue(&success, || Ok(Fault(held.clone()))).unwrap();
+        let work = handle.as_com_ref();
+        assert_eq!(queue.wait(work, 0), Ok(GpuCompletion::Failed));
+        let failure = queue.outcome(work, &success).unwrap();
+        assert_eq!(failure.status().into_result(), Ok(RENDER_E_BACKEND.code()));
+        assert_eq!(queue.wait_gpu(work), Err(RENDER_E_BACKEND));
+        queue.maintain();
+        assert_eq!(queue.wait(work, 0), Ok(GpuCompletion::Failed));
+        assert_eq!(handle.status().into_result(), Ok(NC_OK.code()));
+        assert_eq!(identity(&queue.outcome(work, &success).unwrap()), identity(&failure));
+        drop(handle);
+        queue.maintain();
+        assert_eq!(Rc::strong_count(&held), 2);
+        drop(held);
+        queue.maintain();
+        assert!(queue.0.is_empty());
+    }
+
+    /// Releasing a receipt does not grant space for new work while its proof is pending.
+    #[test]
+    fn abandoned_fences_stay_charged_until_retirement() {
+        struct Delayed(Rc<()>);
+        impl Fence for Delayed {
+            fn wait(&mut self, _: u64) -> Result<bool, String> {
+                Ok(Rc::strong_count(&self.0) == 1)
+            }
+            fn wait_gpu(&self) -> Result<(), String> {
+                Ok(())
+            }
+        }
+        let mut queue = Queue::new();
+        let success = operation_result(Ok(()));
+        let blockers: Vec<_> = (0..MAX_SUBMISSIONS).map(|_| Rc::new(())).collect();
+        for item in &blockers {
+            drop(queue.issue(&success, || Ok(Delayed(item.clone()))).unwrap());
+        }
+        let denied = queue.issue(&success, || panic!("must reserve before issue")).unwrap();
+        assert_eq!(denied.status().into_result(), Ok(RENDER_E_BUSY.code()));
+        assert_eq!(queue.0.len(), MAX_SUBMISSIONS);
+        // Model a stale address collision. No provider callbacks or stale authorization.
+        queue.0[0].address = denied.as_raw().object as usize;
+        assert_eq!(queue.wait(denied.as_com_ref(), 0), Err(RENDER_E_OWNER));
+        drop(blockers);
+        queue.maintain();
+        assert!(queue.0.is_empty());
+        let next = queue.issue(&success, || Ok(Delayed(Rc::new(())))).unwrap();
+        assert_eq!(queue.wait(next.as_com_ref(), 0), Ok(GpuCompletion::Complete));
+    }
+}

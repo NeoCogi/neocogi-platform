@@ -114,3 +114,11 @@ pub(crate) fn check_core<B: NativeResources>(core: &Rc<B::Core>, preparation: &m
     }
     B::check(preparation)
 }
+
+/// The driver retains the native proof until signalled or safely torn down.
+pub(crate) trait Fence {
+    /// Return true only for proven completion. Zero is a nonblocking observation.
+    fn wait(&mut self, timeout_ns: u64) -> Result<bool, String>;
+    /// Order later device commands after the fence without blocking the caller.
+    fn wait_gpu(&self) -> Result<(), String>;
+}

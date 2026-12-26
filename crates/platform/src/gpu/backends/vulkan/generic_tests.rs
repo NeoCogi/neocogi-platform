@@ -1595,3 +1595,24 @@ fn uncertain_texture_rewrites_exclude_uploads_and_other_compatible_executors() {
         assert_eq!(gpu.live_bytes(resources.as_com_ref()).unwrap(), 0);
     }
 }
+
+/// A driver error observed after submission cannot release queue objects early.
+#[test]
+#[ignore = "requires a native Vulkan graphics adapter"]
+fn uncertain_completion_submit_drains_before_destroying_objects() {
+    use crate::gpu::{backends::vulkan::CompletionFence, native::Fence};
+    let core = core();
+    let mut previous = CompletionFence::insert(core.clone()).unwrap();
+    let mut observed = false;
+    let failure = CompletionFence::submit(core.clone(), |()| {
+        observed = true;
+        Err(vk::Result::ERROR_OUT_OF_HOST_MEMORY)
+    });
+    assert!(observed);
+    assert!(failure.err().unwrap().contains("submit completion fence"));
+    // The rejected submit drained this device. The earlier marker is already
+    // signalled and subsequent submissions use a healthy queue.
+    assert!(previous.wait(0).unwrap());
+    let mut next = CompletionFence::insert(core).unwrap();
+    assert!(next.wait(5_000_000_000).unwrap());
+}

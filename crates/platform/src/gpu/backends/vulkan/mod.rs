@@ -48,6 +48,8 @@ use crate::gpu::{native_window::NativeWindow, attachment::OpenError};
 
 use crate::gpu::resource_guard::ResourceGuard;
 
+mod completion;
+pub(crate) use completion::CompletionFence;
 mod generic;
 mod offscreen;
 mod pass;
@@ -316,6 +318,12 @@ impl VulkanRenderer {
     /// Borrow the physical owner without adding a second core to the device.
     pub(crate) fn core_ref(&self) -> &Rc<Core> {
         &self.context.core
+    }
+    /// New queue submissions require the full renderer lifecycle to remain usable.
+    /// Previously issued proofs can still be observed after a presentation failure.
+    pub(crate) fn insert_fence(&self) -> Result<CompletionFence> {
+        self.ensure_usable()?;
+        CompletionFence::insert(self.core_ref().clone())
     }
     /// Every public native-work entry checks the genuine retained lifecycle owners.
     /// Collection, diagnostics and destruction remain available after terminal failure.

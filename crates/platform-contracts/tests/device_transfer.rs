@@ -37,6 +37,21 @@ impl IRenderDevice for Device {
     }
 }
 impl IRenderHost for Device {
+    fn fence_result(&mut self) -> ComResult<ComBox<IGpuSubmissionAbi>, NcStatus> {
+        ComResult::Err(RENDER_E_UNSUPPORTED)
+    }
+    fn poll(&mut self, _: ComRef<'_, IGpuSubmissionAbi>) -> ComResult<GpuCompletion, NcStatus> {
+        ComResult::Err(RENDER_E_UNSUPPORTED)
+    }
+    fn wait(&mut self, _: ComRef<'_, IGpuSubmissionAbi>, _: u64) -> ComResult<GpuCompletion, NcStatus> {
+        ComResult::Err(RENDER_E_UNSUPPORTED)
+    }
+    fn wait_gpu(&mut self, _: ComRef<'_, IGpuSubmissionAbi>) -> ComResult<(), NcStatus> {
+        ComResult::Err(RENDER_E_UNSUPPORTED)
+    }
+    fn completion_result(&mut self, _: ComRef<'_, IGpuSubmissionAbi>) -> ComResult<ComArc<IRenderOutcomeAbi>, NcStatus> {
+        ComResult::Err(RENDER_E_UNSUPPORTED)
+    }
     fn maintain_result(&mut self) -> ComResult<ComArc<IRenderOutcomeAbi>, NcStatus> {
         ComResult::Err(NC_E_INVALID_ARG)
     }

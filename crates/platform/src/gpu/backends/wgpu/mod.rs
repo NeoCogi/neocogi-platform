@@ -41,6 +41,8 @@ use neocogi_platform::render::{abi::Size};
 use crate::gpu::resource::BackingCharge;
 use neocogi_platform::render::prelude::*;
 use crate::gpu::native_window::NativeWindow;
+mod completion;
+pub(crate) use completion::CompletionFence;
 mod generic;
 pub use generic::{Backend, PreparedBlock};
 /// One fixed native depth format is an executor detail, never drawing authority.

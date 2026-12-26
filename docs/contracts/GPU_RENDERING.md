@@ -194,6 +194,52 @@ operation without an implementation has status `RENDER_E_UNSUPPORTED`
 (−1008). A group can deny even a supported operation. See
 [renderer qualification](RENDERER_QUALIFICATION.md) for the tested scope.
 
+## GPU completion
+
+`IRenderHost::fence_result` inserts a point after all earlier graphics work
+on the device. The immediate `status()` reports whether the device accepted
+the fence. A rejected fence has no work to poll. An accepted fence can still
+fail asynchronously. Keep the exclusive submission handle and use the same
+device for all observations.
+
+```rust
+let submission = device.fence_result().into_result()?;
+let status = NcStatus::from_code(submission.status().into_result()?);
+if status != NC_OK {
+    return Err(status);
+}
+let work = submission.as_com_ref();
+match device.poll(work).into_result()? {
+    GpuCompletion::Pending => { /* keep the handle and poll on a later tick */ }
+    GpuCompletion::Complete | GpuCompletion::Failed => {
+        let outcome = device.completion_result(work).into_result()?;
+        // Read the final status and diagnostic here.
+    }
+    _ => return Err(NC_E_INVALID_TAG),
+}
+```
+
+`wait(work, 0)` and `poll(work)` never wait for GPU progress. Native
+`wait` accepts a timeout in nanoseconds. Expiry returns `Pending`.
+WebGL rejects positive timeouts with `RENDER_E_UNSUPPORTED`. `wait_gpu`
+orders subsequent commands without waiting on the CPU. GL uses a server
+wait, Vulkan pairs a queue signal and wait at fence insertion, and wgpu
+uses its single ordered queue. This covers rendering work, not scanout.
+
+`completion_result` returns `RENDER_E_BUSY` until completion has been
+observed, then returns the same immutable outcome. The immediate status
+never changes. The device rejects a foreign or rejected handle with
+`RENDER_E_OWNER`. Up to 64 pending or retained receipts may occupy the
+table. A full table rejects new fences with `RENDER_E_BUSY` before issue.
+Dropping a receipt makes its result inaccessible. The device retains its
+native proof while work is outstanding. Maintenance and further submissions
+poll this table, and shutdown retires or safely abandons native work.
+
+The native wgpu implementation observes loss delivered by the device-lost
+callback. wgpu 30 can itself terminate execution on a fatal HAL error inside
+`Device::poll`. In that case control never returns to the renderer and a
+completion report cannot be delivered.
+
 ## Geometry, ranges and instances
 
 Create one `IGpuGeometry` for a mesh or a collection of submeshes with the

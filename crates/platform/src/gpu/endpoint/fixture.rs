@@ -11,7 +11,22 @@ struct Cpu<B: NativeResources> {
     /// Used only to verify storage and physical identity in backend tests.
     core: Rc<B::Core>,
 }
+/// Deterministic stand-in for a device that needs one maintenance pass before signalling.
+struct CpuFence(bool);
+impl crate::gpu::native::Fence for CpuFence {
+    fn wait(&mut self, timeout_ns: u64) -> Result<bool, String> {
+        Ok(std::mem::replace(&mut self.0, true) || timeout_ns != 0)
+    }
+    fn wait_gpu(&self) -> Result<(), String> {
+        Ok(())
+    }
+}
 impl<B: NativeResources> Driver<B> for Cpu<B> {
+    type Prepared = ();
+    type Fence = CpuFence;
+    fn fence(&mut self) -> Result<CpuFence, String> {
+        Ok(CpuFence(false))
+    }
     fn core_ref(&self) -> &Rc<B::Core> {
         &self.core
     }
@@ -27,7 +42,10 @@ impl<B: NativeResources> Driver<B> for Cpu<B> {
     fn prepare_image(&mut self, _: Rc<TextureVersion<B>>) -> Result<(), String> {
         Err("CPU fixture".into())
     }
-    fn execute(&mut self, _: RenderInfo, _: ValidatedBlocks<'_, B>, #[cfg(feature = "glow")] _: &mut Vec<u8>) -> Result<Option<Rc<B::Image>>, RenderError> {
+    fn prepare(&mut self, _: RenderInfo, _: ValidatedBlocks<'_, B>) -> Result<(), RenderError> {
+        Err(RENDER_E_BACKEND.into())
+    }
+    fn execute(&mut self, _: (), #[cfg(feature = "glow")] _: &mut Vec<u8>) -> Result<Option<Rc<B::Image>>, RenderError> {
         Err(RENDER_E_BACKEND.into())
     }
     #[cfg(target_arch = "wasm32")]
@@ -89,6 +107,7 @@ impl<B: NativeResources> TestDevice<B> {
         let extent = ComArc::new(TestExtent { identity: identity.clone() });
         let device = Device::<B, Cpu<B>> {
             limits: capabilities::limits(16_384),
+            work: completion::Queue::new(),
             alive: Rc::new(()),
             driver: Cpu { core },
             compiler,
@@ -317,7 +336,12 @@ fn initial_capabilities_distinguish_unsupported_operations_from_invalid_tags() {
     assert_eq!((limits.attributes, limits.streams, limits.max_stride), (16, 8, 252));
     assert_eq!(limits.total_bindings, 2 * (limits.textures_per_stage + limits.uniform_blocks_per_stage));
     for i in 0..=GpuFeature::MixedAttachmentBlend.0 {
-        assert_eq!(report.feature(GpuFeature(i)).into_result(), Ok(GpuSupport::Unsupported));
+        let expected = if i == GpuFeature::Fence.0 {
+            GpuSupport::Native
+        } else {
+            GpuSupport::Unsupported
+        };
+        assert_eq!(report.feature(GpuFeature(i)).into_result(), Ok(expected));
     }
     for i in 0..=GpuPrimitiveTopology::TriangleFan.0 {
         let mode = GpuPrimitiveTopology(i);

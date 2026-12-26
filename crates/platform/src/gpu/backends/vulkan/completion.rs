@@ -1,0 +1,94 @@
+//! A host fence and a queue dependency independent of recycled frame fences.
+use super::Core;
+use crate::gpu::native::Fence;
+use ash::vk;
+use std::rc::Rc;
+
+/// The same submit both signals and consumes a private binary semaphore.
+/// This orders later work even on implementations that overlap queue batches.
+pub(crate) struct CompletionFence {
+    /// Exact logical device and graphics queue.
+    core: Rc<Core>,
+    /// Last batch completion, observable any number of times.
+    fence: vk::Fence,
+    /// Single signal and wait, both covered by the fence.
+    dependency: vk::Semaphore,
+    /// Destruction needs an idle fallback only for outstanding work.
+    may_be_in_use: bool,
+}
+impl CompletionFence {
+    /// Both batches are accepted together. No other code can reset or reuse these handles.
+    pub(crate) fn insert(core: Rc<Core>) -> Result<Self, String> {
+        Self::submit(core, Ok)
+    }
+    /// Tests can inject an observation error after the real Vulkan call.
+    pub(super) fn submit(core: Rc<Core>, observe: impl FnOnce(()) -> Result<(), vk::Result>) -> Result<Self, String> {
+        core.check()?;
+        // SAFETY: the device is live and no custom allocator is used. The guard
+        // owns every successfully created handle, including on partial failure.
+        unsafe {
+            let fence = core
+                .device
+                .create_fence(&vk::FenceCreateInfo::default(), None)
+                .map_err(|e| core.failure("create completion fence", e))?;
+            let mut proof = Self {
+                core,
+                fence,
+                dependency: vk::Semaphore::null(),
+                may_be_in_use: false,
+            };
+            let core = &proof.core;
+            proof.dependency = core
+                .device
+                .create_semaphore(&vk::SemaphoreCreateInfo::default(), None)
+                .map_err(|e| core.failure("create completion semaphore", e))?;
+            let semaphore = [proof.dependency];
+            let stages = [vk::PipelineStageFlags::ALL_COMMANDS];
+            let batches = [
+                vk::SubmitInfo::default().signal_semaphores(&semaphore),
+                vk::SubmitInfo::default().wait_semaphores(&semaphore).wait_dst_stage_mask(&stages),
+            ];
+            // Exclusive device access serializes host queue submissions. The
+            // semaphore is signalled exactly once before its unique wait.
+            // An error can leave queue ownership uncertain. Arm the idle
+            // fallback before calling Vulkan, including on rejected receipts.
+            proof.may_be_in_use = true;
+            core.device
+                .queue_submit(core.queue, &batches, fence)
+                .and_then(observe)
+                .map_err(|e| core.failure("submit completion fence", e))?;
+            Ok(proof)
+        }
+    }
+}
+impl Fence for CompletionFence {
+    fn wait(&mut self, timeout_ns: u64) -> Result<bool, String> {
+        self.core.check()?;
+        // SAFETY: no concurrent reset, destruction or reuse of this submitted fence.
+        match unsafe { self.core.device.wait_for_fences(&[self.fence], true, timeout_ns) } {
+            Ok(()) => {
+                self.may_be_in_use = false;
+                Ok(true)
+            }
+            Err(vk::Result::TIMEOUT) => Ok(false),
+            Err(e) => Err(self.core.failure("wait for completion fence", e)),
+        }
+    }
+    fn wait_gpu(&self) -> Result<(), String> {
+        // The ALL_COMMANDS wait is already queued ahead of subsequent graphics work.
+        self.core.check()
+    }
+}
+impl Drop for CompletionFence {
+    fn drop(&mut self) {
+        if self.may_be_in_use {
+            self.core.wait_idle();
+        }
+        // SAFETY: never submitted, completed, or quiesced on shutdown. Vulkan
+        // permits a null semaphore after a failed create.
+        unsafe {
+            self.core.device.destroy_semaphore(self.dependency, None);
+            self.core.device.destroy_fence(self.fence, None);
+        }
+    }
+}
