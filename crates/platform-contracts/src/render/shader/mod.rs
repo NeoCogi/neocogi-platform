@@ -16,7 +16,7 @@ pub const SHADER_E_TARGET_UNAVAILABLE: neocogi_com_sdk::NcStatus = neocogi_com_s
 /// Scalar/vector shape compared across independent shader modules and vertex layouts.
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub struct IoShape {
-    /// Floating-point or unsigned integer scalar family.
+    /// Floating-point, signed or unsigned integer scalar family.
     pub kind: ShaderScalar,
     /// One for scalars, otherwise the vector width.
     pub components: u8,
@@ -42,7 +42,7 @@ impl IoLocation {
             && (1..=4).contains(&self.shape.components)
             && match self.shape.kind {
                 ShaderScalar::Float32 => matches!(self.qualifier, Q::Flat | Q::PerspectiveCenter | Q::PerspectiveCentroid),
-                ShaderScalar::Uint32 => self.qualifier == Q::Flat,
+                ShaderScalar::Uint32 | ShaderScalar::Sint32 => self.qualifier == Q::Flat,
                 _ => false,
             }
     }

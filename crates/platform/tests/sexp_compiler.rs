@@ -608,6 +608,37 @@ fn normalized_qualifiers_link_across_stages() {
     }
 }
 
+/// A signed value keeps its integer type and flat interpolation through
+/// program tables, native emission, and the public reflection arrays.
+#[test]
+fn signed_locations_preserve_shape_and_require_flat_interpolation() {
+    use neocogi_platform_contracts::render::shader::{ShaderQualifier, ShaderScalar};
+    for target in targets() {
+        for (ty, width) in [("i32", 1), ("ivec2", 2), ("ivec3", 3), ("ivec4", 4)] {
+            let scalar = if width == 1 { "v" } else { "(. v x)" };
+            let code = format!(
+                "(module
+                (struct Output (position vec4 (builtin position)) (v {ty} (location 3)))
+                (vertex vs ((v {ty} (location 3))) (returns Output) (return (Output (vec4 1.0) v)))
+                (fragment fs ((v {ty} (location 3) (interpolate flat))) (returns vec4 (location 0)) (return (vec4 (f32 {scalar})))))"
+            );
+            let vs = compile_report(target, GpuShaderStage::Vertex, "vs", &code);
+            let fs = compile_report(target, GpuShaderStage::Fragment, "fs", &code);
+            assert_eq!(vs.inputs, vs.outputs);
+            assert_eq!(vs.outputs, fs.inputs);
+            let [field] = fs.inputs.as_slice() else {
+                panic!("one input");
+            };
+            assert_eq!(field.location, 3);
+            assert_eq!(field.shape.kind, ShaderScalar::Sint32);
+            assert_eq!(field.shape.components, width);
+            assert_eq!(field.qualifier, ShaderQualifier::Flat);
+            validate(&vs);
+            validate(&fs);
+        }
+    }
+}
+
 /// Source admission remains global, while text quota covers only the
 /// optimized entry and its dependencies, in original declaration order.
 #[test]

@@ -214,6 +214,7 @@ impl Interface {
                 let kind = match scalar {
                     S::Float => ShaderScalar::Float32,
                     S::Uint => ShaderScalar::Uint32,
+                    S::Sint => ShaderScalar::Sint32,
                     _ => return Err(NC_E_INVALID_ARG),
                 };
                 let io = IoLocation {

@@ -450,7 +450,8 @@ impl Module {
             let (kind, default) = match ty {
                 Ty::Scalar(Scalar::Float) | Ty::Vector(Scalar::Float, _) => (ShaderScalar::Float32, Q::PerspectiveCenter),
                 Ty::Scalar(Scalar::Uint) | Ty::Vector(Scalar::Uint, _) => (ShaderScalar::Uint32, Q::Flat),
-                _ => return Err(node.error("graphics locations require f32/u32 scalar/vector values")),
+                Ty::Scalar(Scalar::Sint) | Ty::Vector(Scalar::Sint, _) => (ShaderScalar::Sint32, Q::Flat),
+                _ => return Err(node.error("graphics locations require numeric scalar or vector values")),
             };
             let value = IoLocation {
                 location,

@@ -108,8 +108,8 @@ STAGE is `vertex` or `fragment`. Parameters use `(NAME TYPE [ATTRS...])`. Interf
 `(interpolate perspective|flat [center|centroid])`. Builtin stage/direction/types
 are checked, including inactive entries. Integer varyings are flat. Linear
 interpolation and sample-frequency qualifiers reject because ES 3.00 cannot
-represent the complete requested portable contract. User locations admit f32/u32
-scalars or vectors only, with no duplicates and locations below sixteen.
+represent the complete requested portable contract. User locations admit `f32`, `i32` and `u32`
+scalars or vectors, with no duplicates and locations below sixteen.
 Entry structure members have direct builtin/location bindings; nested IO
 structures and IO attributes on helper signatures reject.
 
@@ -117,7 +117,9 @@ Every declared structure checks the shape of each bound member and rejects
 duplicate locations or builtins, even when no entry uses that structure.
 Reflection carries one `ShaderQualifier` per location. Floating-point values
 default to `PerspectiveCenter` and also allow `PerspectiveCentroid` and
-`Flat`. Unsigned values always use `Flat`. An explicit `flat` takes no
+`Flat`. Signed and unsigned integers always use `Flat`. The compiler,
+program reader and writer retain the distinction between `Sint32` and
+`Uint32` when linking attributes and varyings. An explicit `flat` takes no
 sampling argument. Both sides of a varying must agree on the normalized
 qualifier. Rebuild producers and consumers together for the changed
 `ShaderLocationInfo` signature. Generated text includes only structures

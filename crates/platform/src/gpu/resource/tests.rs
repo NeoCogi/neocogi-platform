@@ -930,6 +930,65 @@ fn packed_color_footprint_uses_webgpu_alignment() {
     }
 }
 
+/// The byte footprint and interpolation agree in every case. Only equal
+/// signedness at both the attribute and the stage link is admissible.
+#[test]
+fn signed_locations_reject_unsigned_aliases() {
+    let mut device = new_device(ComArc::new(
+        neocogi_platform::render::compiler::CompilerObject::new(neocogi_platform::render::shader::ShaderTarget::Wgsl).unwrap(),
+    ));
+    let (_controller, factory) = resource_group(&mut device, RenderGroupLimits::default());
+    for ty in ["i32", "u32"] {
+        let code = format!(
+            r#"(module
+          (struct Out (p vec4 (builtin position)) (n i32 (location 0)))
+          (vertex vs ((n i32 (location 0))) (returns Out) (return (Out (vec4 1.0) n)))
+          (fragment fs ((n {ty} (location 0))) (returns vec4 (location 0)) (return (vec4 (f32 n)))))"#
+        );
+        let source = crate::gpu::source::Bytes::source(code.into_bytes());
+        let vs = device
+            .create_shader(
+                factory.as_com_ref(),
+                GpuShaderStage::Vertex,
+                source.as_com_ref(),
+                NcCopyFromBufferOffset::new(0, b"vs"),
+            )
+            .unwrap();
+        let fs = device
+            .create_shader(
+                factory.as_com_ref(),
+                GpuShaderStage::Fragment,
+                source.as_com_ref(),
+                NcCopyFromBufferOffset::new(0, b"fs"),
+            )
+            .unwrap();
+        for format in [GpuVertexFormat::Sint32, GpuVertexFormat::Uint32] {
+            let desc = crate::gpu::source::PipelineDesc {
+                vertex_buffers: vec![GpuVertexBufferLayout {
+                    slot: 0,
+                    stride: 4,
+                    step: GpuStepMode::Vertex,
+                }],
+                attributes: vec![GpuVertexAttribute::stream(0, 0, 0, format, 1, GpuVertexConversion::Integer)],
+                ..Default::default()
+            }
+            .source()
+            .unwrap();
+            let result = device
+                .create_pipeline(factory.as_com_ref(), desc.as_com_ref(), vs.as_com_ref(), fs.as_com_ref())
+                .into_result();
+            assert_eq!(
+                result.err(),
+                if format == GpuVertexFormat::Sint32 && ty == "i32" {
+                    None
+                } else {
+                    Some(NC_E_INVALID_ARG)
+                }
+            );
+        }
+    }
+}
+
 /// Equal varying shapes with conflicting interpolation reject before any native driver linking.
 #[test]
 fn independent_shader_stages_require_matching_interpolation() {

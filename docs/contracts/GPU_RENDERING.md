@@ -448,8 +448,8 @@ let attributes = [
 `format.packed_stride(components)` gives the size of a tightly packed
 field. Its byte offset plus this size must fit the record. Query
 `capabilities.vertex_format(format, components, conversion)` for a matching,
-aligned field. Direct formats are one through four `Float32` or `Uint32`
-lanes with `Float` or `Integer` conversion respectively, and four normalized
+aligned field. Direct formats are one through four `Float32` lanes with `Float` conversion,
+`Sint32` or `Uint32` lanes with `Integer` conversion, and four normalized
 `Uint8` lanes. The compact provider requires four-byte alignment for every
 offset and stride. Each field must match the shader width.
 
@@ -459,15 +459,15 @@ The extended provider also converts fields using these rules.
 | --- | --- |
 | `Float16`, `Float32`, signed `Fixed16x16` | `Float`. Fixed point divides by 65,536. |
 | `Uint8`, `Uint16`, `Uint32` | `Integer` for a uint shader input, `Float` for the numeric value, `Normalized` for [0,1]. |
-| `Sint8`, `Sint16`, `Sint32` | `Float` or `Normalized` for [−1,1]. Signed shader inputs await signed shader reflection. |
+| `Sint8`, `Sint16`, `Sint32` | `Integer` for a signed shader input, `Float` for the numeric value, `Normalized` for [−1,1]. |
 | `Uint2101010Rev`, `Sint2101010Rev` | `Float` or `Normalized`. Require exactly four components in one little-endian word. X occupies the low ten bits and W the high two bits. |
 
 Signed normalization divides by the largest positive value of the field
 and clamps the minimum to −1. Unsigned normalization divides by the largest
 unsigned value. A shorter field takes missing lanes from (0,0,0,1). A
-longer field drops excess lanes. `ConstantFloat` and `ConstantUint` take
-four lanes and require no public stream. `ConstantSint` and signed integer
-fetch are unavailable until the shader type can be linked. GLES restores
+longer field drops excess lanes. `ConstantFloat`, `ConstantSint` and
+`ConstantUint` take four lanes and require no public stream. The scalar
+family, including signedness, must match the reflected shader input. GLES restores
 the constant values after disabling attribute arrays on every replay.
 Vulkan and wgpu use a private per-instance record in a free stream slot.
 A pipeline requiring a private slot when none is available is unsupported.
@@ -780,7 +780,7 @@ profile. Vertex and fragment stages support read-only uniform blocks and paired
 non-comparison sampled 2D float textures/samplers. Storage, atomics, compute,
 workgroup state, binding arrays and additional color attachments are rejected,
 including unused declarations. A fragment entry emits exactly one `vec4<f32>`
-color at location zero. Portable location inputs use f32/u32 scalars or vectors.
+color at location zero. Portable location inputs use f32, i32 or u32 scalars or vectors.
 Shader linkage compares locations, shapes, interpolation and sampling qualifiers.
 
 Dynamic array and uniform-buffer accesses remain within valid storage. Each direct

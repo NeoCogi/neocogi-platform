@@ -39,13 +39,13 @@ pub fn cases() -> Vec<Case> {
             GpuShaderStage::Vertex,
         ),
         (
-            "signed input",
-            "(vertex outside ((p ivec4 (location 0))) (returns vec4 (builtin position)) (return (vec4 p)))",
+            "interpolated signed input",
+            "(vertex outside ((p ivec4 (location 0) (interpolate perspective))) (returns vec4 (builtin position)) (return (vec4 p)))",
             GpuShaderStage::Vertex,
         ),
         (
-            "signed output",
-            "(struct V (p vec4 (builtin position)) (n i32 (location 0) (interpolate flat))) (vertex outside () (returns V) (return (V (vec4 1.0) 1)))",
+            "interpolated signed output",
+            "(struct V (p vec4 (builtin position)) (n i32 (location 0) (interpolate perspective centroid))) (vertex outside () (returns V) (return (V (vec4 1.0) 1)))",
             GpuShaderStage::Vertex,
         ),
         (

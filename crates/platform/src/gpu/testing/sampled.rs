@@ -616,10 +616,11 @@ fn fetch_points(gpu: &mut IRenderDeviceWrapper, resources: &ComArc<IRenderResour
     use neocogi_com_sdk::ComOption::{None as Empty, Some as Stream};
     let code = Bytes::source(
         br#"(module
-      (struct Out (p vec4 (builtin position)) (id u32 (location 0)))
-      (vertex vs ((i u32 (builtin instance_index)) (y vec4 (location 0)) (red u32 (location 1)) (dx f32 (location 2)) (bias u32 (location 3))) (returns Out)
-        (return (Out (vec4 (+ dx (* (f32 i) 0.25)) (. y x) (. y z) (. y w)) (+ red bias))))
-      (fragment fs ((id u32 (location 0))) (returns vec4 (location 0)) (return (vec4 (/ (f32 id) 16.0) 1.0 1.0 1.0))))"#
+      (struct Out (p vec4 (builtin position)) (id i32 (location 0)))
+      (vertex vs ((i u32 (builtin instance_index)) (y vec4 (location 0)) (red u32 (location 1)) (dx f32 (location 2)) (bias u32 (location 3))
+         (small i32 (location 4)) (word i32 (location 5)) (k i32 (location 6))) (returns Out)
+        (return (Out (vec4 (+ dx (* (f32 i) 0.25)) (. y x) (. y z) (. y w)) (+ (i32 (+ red bias)) (+ small (+ word k))))))
+      (fragment fs ((id i32 (location 0))) (returns vec4 (location 0)) (return (vec4 (/ (f32 (+ id 16)) 16.0) 1.0 1.0 1.0))))"#
             .to_vec(),
     );
     let vs = gpu
@@ -642,13 +643,16 @@ fn fetch_points(gpu: &mut IRenderDeviceWrapper, resources: &ComArc<IRenderResour
         topology: GpuPrimitiveTopology::Points,
         restart: false,
     };
-    // One unaligned half (0.875), a pad byte, then three integer records.
-    let data = Bytes::source(vec![99, 0, 0x3b, 99, 1, 2, 3]);
+    // An unaligned half, signed byte -1, three uint records, padding and
+    // a direct signed word -11. The signed flat varying stays negative.
+    let mut values = vec![99, 0, 0x3b, 255, 1, 2, 3, 0];
+    values.extend_from_slice(&(-11i32).to_le_bytes());
+    let data = Bytes::source(values);
     let buffer = gpu
         .create_buffer(
             resources.as_com_ref(),
             GpuBufferDesc {
-                byte_len: 7,
+                byte_len: 12,
                 usage: GpuBufferUsage::VERTEX,
                 update: GpuBufferUpdate::Static,
             },
@@ -658,13 +662,14 @@ fn fetch_points(gpu: &mut IRenderDeviceWrapper, resources: &ComArc<IRenderResour
         .unwrap();
     let mut spans = [GpuVertexStreamInfo::EMPTY; 16];
     spans[0] = GpuVertexStreamInfo { offset: 1, stride: 3, element_count: 1 };
+    spans[2] = GpuVertexStreamInfo { offset: 8, stride: 4, element_count: 1 };
     let mesh = gpu
         .create_geometry(
             resources.as_com_ref(),
             primitive,
             Stream(buffer.as_com_ref()),
             Empty,
-            Empty,
+            Stream(buffer.as_com_ref()),
             Empty,
             Empty,
             Empty,
@@ -706,8 +711,19 @@ fn fetch_points(gpu: &mut IRenderDeviceWrapper, resources: &ComArc<IRenderResour
                     stride: 1,
                     step: GpuStepMode::Instance { divisor: 2 },
                 },
+                GpuVertexBufferLayout {
+                    slot: 2,
+                    stride: 4,
+                    step: GpuStepMode::Vertex,
+                },
             ],
             attributes: vec![
+                GpuVertexAttribute::stream(4, 0, 2, GpuVertexFormat::Sint8, 1, GpuVertexConversion::Integer),
+                GpuVertexAttribute::stream(5, 2, 0, GpuVertexFormat::Sint32, 1, GpuVertexConversion::Integer),
+                GpuVertexAttribute {
+                    location: 6,
+                    source: GpuVertexSource::ConstantSint([-4, 0, 0, 0]),
+                },
                 GpuVertexAttribute::stream(0, 0, 0, GpuVertexFormat::Float16, 1, GpuVertexConversion::Float),
                 GpuVertexAttribute::stream(1, slot, 0, GpuVertexFormat::Uint8, 1, GpuVertexConversion::Integer),
                 GpuVertexAttribute {

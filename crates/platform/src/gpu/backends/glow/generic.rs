@@ -1022,7 +1022,7 @@ impl Executor {
                 gl.enable_vertex_attrib_array(attribute.location);
                 let (components, kind, normalized) = vertex_format(attribute.format);
                 let offset = (*offset + u64::from(attribute.offset)) as i32;
-                if kind == glow::UNSIGNED_INT {
+                if matches!(kind, glow::UNSIGNED_INT | glow::INT) {
                     gl.vertex_attrib_pointer_i32(attribute.location, components, kind, layout.stride as i32, offset);
                 } else {
                     gl.vertex_attrib_pointer_f32(attribute.location, components, kind, normalized, layout.stride as i32, offset);
@@ -1150,6 +1150,10 @@ fn vertex_format(value: crate::gpu::vertex::Format) -> (i32, u32, bool) {
         crate::gpu::vertex::Format::Uint32x2 => (2, glow::UNSIGNED_INT, false),
         crate::gpu::vertex::Format::Uint32x3 => (3, glow::UNSIGNED_INT, false),
         crate::gpu::vertex::Format::Uint32x4 => (4, glow::UNSIGNED_INT, false),
+        crate::gpu::vertex::Format::Sint32 => (1, glow::INT, false),
+        crate::gpu::vertex::Format::Sint32x2 => (2, glow::INT, false),
+        crate::gpu::vertex::Format::Sint32x3 => (3, glow::INT, false),
+        crate::gpu::vertex::Format::Sint32x4 => (4, glow::INT, false),
         crate::gpu::vertex::Format::Unorm8x4 => (4, glow::UNSIGNED_BYTE, true),
     }
 }

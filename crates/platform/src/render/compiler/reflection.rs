@@ -29,6 +29,7 @@ fn locations(view: ProgramView<'_>, ty: TypeId, binding: Option<ProgramBinding>,
             };
             let kind = match scalar {
                 ProgramScalar::Uint => ShaderScalar::Uint32,
+                ProgramScalar::Sint => ShaderScalar::Sint32,
                 ProgramScalar::Float => ShaderScalar::Float32,
                 _ => unreachable!("checked location component"),
             };

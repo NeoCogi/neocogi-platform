@@ -431,7 +431,7 @@ fn initial_capabilities_distinguish_unsupported_operations_from_invalid_tags() {
 }
 
 /// Query all component widths and conversion rules through the generated
-/// vtable. A legal encoding can still lack a matching signed shader type.
+/// vtable. Integer fetch preserves the source signedness.
 #[test]
 fn vertex_format_capabilities_cover_every_encoding_and_conversion() {
     use GpuVertexConversion as C;
@@ -442,18 +442,18 @@ fn vertex_format_capabilities_cover_every_encoding_and_conversion() {
     } else {
         GpuSupport::Unsupported
     };
-    for (format, width, integer, signed, packed) in [
-        (F::Float32, 4, false, false, false),
-        (F::Float16, 2, false, false, false),
-        (F::Fixed16x16, 4, false, false, false),
-        (F::Uint8, 1, true, false, false),
-        (F::Sint8, 1, true, true, false),
-        (F::Uint16, 2, true, false, false),
-        (F::Sint16, 2, true, true, false),
-        (F::Uint32, 4, true, false, false),
-        (F::Sint32, 4, true, true, false),
-        (F::Uint2101010Rev, 1, true, false, true),
-        (F::Sint2101010Rev, 1, true, true, true),
+    for (format, width, integer, packed) in [
+        (F::Float32, 4, false, false),
+        (F::Float16, 2, false, false),
+        (F::Fixed16x16, 4, false, false),
+        (F::Uint8, 1, true, false),
+        (F::Sint8, 1, true, false),
+        (F::Uint16, 2, true, false),
+        (F::Sint16, 2, true, false),
+        (F::Uint32, 4, true, false),
+        (F::Sint32, 4, true, false),
+        (F::Uint2101010Rev, 1, true, true),
+        (F::Sint2101010Rev, 1, true, true),
     ] {
         for n in 0..=5 {
             let valid = (1..=4).contains(&n) && (!packed || n == 4);
@@ -462,12 +462,10 @@ fn vertex_format_capabilities_cover_every_encoding_and_conversion() {
                 let expected = if !valid || (!integer && conversion != C::Float) || (packed && conversion == C::Integer) {
                     Err(NC_E_INVALID_ARG)
                 } else if format == F::Float32
-                    || (format == F::Uint32 && conversion == C::Integer)
+                    || (matches!(format, F::Uint32 | F::Sint32) && conversion == C::Integer)
                     || (format == F::Uint8 && n == 4 && conversion == C::Normalized)
                 {
                     Ok(GpuSupport::Native)
-                } else if signed && conversion == C::Integer {
-                    Ok(GpuSupport::Unsupported)
                 } else {
                     Ok(emulated)
                 };

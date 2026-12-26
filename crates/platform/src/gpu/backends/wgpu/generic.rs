@@ -1187,6 +1187,10 @@ fn vertex_format(value: crate::gpu::vertex::Format) -> wgpu::VertexFormat {
         crate::gpu::vertex::Format::Uint32x2 => wgpu::VertexFormat::Uint32x2,
         crate::gpu::vertex::Format::Uint32x3 => wgpu::VertexFormat::Uint32x3,
         crate::gpu::vertex::Format::Uint32x4 => wgpu::VertexFormat::Uint32x4,
+        crate::gpu::vertex::Format::Sint32 => wgpu::VertexFormat::Sint32,
+        crate::gpu::vertex::Format::Sint32x2 => wgpu::VertexFormat::Sint32x2,
+        crate::gpu::vertex::Format::Sint32x3 => wgpu::VertexFormat::Sint32x3,
+        crate::gpu::vertex::Format::Sint32x4 => wgpu::VertexFormat::Sint32x4,
         crate::gpu::vertex::Format::Unorm8x4 => wgpu::VertexFormat::Unorm8x4,
     }
 }

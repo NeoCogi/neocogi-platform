@@ -73,6 +73,7 @@ impl<'a> Context<'a> {
             ProgramBinding::Location { location, qualifier } => {
                 let kind = match ty.scalar() {
                     Some(Scalar::Uint) => ShaderScalar::Uint32,
+                    Some(Scalar::Sint) => ShaderScalar::Sint32,
                     Some(Scalar::Float) => ShaderScalar::Float32,
                     _ => unreachable!("validated location type"),
                 };

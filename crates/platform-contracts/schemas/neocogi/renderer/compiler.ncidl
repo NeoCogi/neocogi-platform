@@ -4,6 +4,8 @@ enum ShaderScalar: u8 {
     Float32,
     /// Unsigned integer.
     Uint32,
+    /// Signed integer.
+    Sint32,
 }
 
 /// Direction relative to the selected entry point.
@@ -16,7 +18,7 @@ enum ShaderDirection: u8 {
 
 /// Normalized portable interpolation for one graphics location.
 enum ShaderQualifier: u8 {
-    /// Constant across the primitive. Required for unsigned integers.
+    /// Constant across the primitive. Required for all integer locations.
     Flat,
     /// Perspective-correct interpolation at the pixel center.
     PerspectiveCenter,

@@ -27,6 +27,14 @@ pub enum Format {
     Uint32x3,
     /// Four unsigned words.
     Uint32x4,
+    /// One signed word.
+    Sint32,
+    /// Two signed words.
+    Sint32x2,
+    /// Three signed words.
+    Sint32x3,
+    /// Four signed words.
+    Sint32x4,
     /// Four unsigned bytes mapped to the unit interval.
     Unorm8x4,
 }
@@ -43,6 +51,10 @@ impl Format {
             (ShaderScalar::Uint32, 2) => Ok(Self::Uint32x2),
             (ShaderScalar::Uint32, 3) => Ok(Self::Uint32x3),
             (ShaderScalar::Uint32, 4) => Ok(Self::Uint32x4),
+            (ShaderScalar::Sint32, 1) => Ok(Self::Sint32),
+            (ShaderScalar::Sint32, 2) => Ok(Self::Sint32x2),
+            (ShaderScalar::Sint32, 3) => Ok(Self::Sint32x3),
+            (ShaderScalar::Sint32, 4) => Ok(Self::Sint32x4),
             _ => Err(NC_E_INVALID_ARG),
         }
     }
@@ -65,8 +77,8 @@ pub struct Attribute {
 pub(crate) struct Field {
     /// Source footprint before conversion.
     size: u32,
-    /// Signed integer reflection arrives with the signed shader scalar.
-    kind: Option<ShaderScalar>,
+    /// Scalar family seen by the shader after conversion.
+    kind: ShaderScalar,
     /// Portable direct fetch when record and shader widths agree.
     native: Option<Format>,
 }
@@ -80,20 +92,17 @@ impl Field {
         let size = format.packed_stride(components)?;
         let kind = match conversion {
             C::Integer => match format {
-                F::Uint8 | F::Uint16 | F::Uint32 => Some(ShaderScalar::Uint32),
-                F::Sint8 | F::Sint16 | F::Sint32 => None,
+                F::Uint8 | F::Uint16 | F::Uint32 => ShaderScalar::Uint32,
+                F::Sint8 | F::Sint16 | F::Sint32 => ShaderScalar::Sint32,
                 _ => return Err(NC_E_INVALID_ARG),
             },
             C::Normalized if matches!(format, F::Float32 | F::Float16 | F::Fixed16x16) => return Err(NC_E_INVALID_ARG),
-            C::Normalized | C::Float => Some(ShaderScalar::Float32),
+            C::Normalized | C::Float => ShaderScalar::Float32,
             _ => return Err(NC_E_INVALID_TAG),
         };
         let native = match (format, conversion) {
             (F::Uint8, C::Normalized) if components == 4 => Some(Format::Unorm8x4),
-            (F::Float32, C::Float) | (F::Uint32, C::Integer) => Some(Format::words(IoShape {
-                kind: kind.ok_or(NC_E_INVALID_ARG)?,
-                components,
-            })?),
+            (F::Float32, C::Float) | (F::Uint32 | F::Sint32, C::Integer) => Some(Format::words(IoShape { kind, components })?),
             _ => None,
         };
         Ok(Self { size, kind, native })
@@ -103,7 +112,7 @@ impl Field {
     pub(crate) fn support(&self) -> GpuSupport {
         if self.native.is_some() {
             GpuSupport::Native
-        } else if cfg!(feature = "extended-rendering") && self.kind.is_some() {
+        } else if cfg!(feature = "extended-rendering") {
             GpuSupport::Emulated
         } else {
             GpuSupport::Unsupported
@@ -188,15 +197,16 @@ impl Input {
                     return Err(RENDER_E_UNSUPPORTED);
                 }
                 match (attr.source, shape.kind) {
-                    (GpuVertexSource::ConstantFloat(_), ShaderScalar::Float32) | (GpuVertexSource::ConstantUint(_), ShaderScalar::Uint32) => continue,
-                    (GpuVertexSource::ConstantSint(_), _) => return Err(RENDER_E_UNSUPPORTED),
+                    (GpuVertexSource::ConstantFloat(_), ShaderScalar::Float32)
+                    | (GpuVertexSource::ConstantUint(_), ShaderScalar::Uint32)
+                    | (GpuVertexSource::ConstantSint(_), ShaderScalar::Sint32) => continue,
                     _ => return Err(NC_E_INVALID_ARG),
                 }
             };
             let layout = layouts.iter().find(|v| v.slot == slot).ok_or(NC_E_INVALID_ARG)?;
             used |= 1 << slot;
             let field = Field::new(format, components, conversion)?;
-            if offset.checked_add(field.size).is_none_or(|end| end > layout.stride) || field.kind != Some(shape.kind) {
+            if offset.checked_add(field.size).is_none_or(|end| end > layout.stride) || field.kind != shape.kind {
                 return Err(NC_E_INVALID_ARG);
             }
             let format = if let Some(native) = field.native.filter(|_| components == shape.components && offset.is_multiple_of(4)) {
@@ -352,10 +362,10 @@ impl Input {
                 Format::Float32x2 => (2, 1f32.to_bits()),
                 Format::Float32x3 => (3, 1f32.to_bits()),
                 Format::Float32x4 => (4, 1f32.to_bits()),
-                Format::Uint32 => (1, 1),
-                Format::Uint32x2 => (2, 1),
-                Format::Uint32x3 => (3, 1),
-                Format::Uint32x4 => (4, 1),
+                Format::Uint32 | Format::Sint32 => (1, 1),
+                Format::Uint32x2 | Format::Sint32x2 => (2, 1),
+                Format::Uint32x3 | Format::Sint32x3 => (3, 1),
+                Format::Uint32x4 | Format::Sint32x4 => (4, 1),
                 Format::Unorm8x4 => unreachable!("converted records always contain words"),
             };
             for (i, record) in dest.chunks_exact_mut(layout.stride as usize).enumerate() {
