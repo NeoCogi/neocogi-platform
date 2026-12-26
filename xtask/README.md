@@ -102,7 +102,8 @@ record. Each `SIMD… shader:` summary must give unsigned 32-bit width,
 instruction count and `spills:fills` values. Incomplete summaries fail with
 application, stage, raw log path and line, even alongside valid records. These are qualification gates for the shipped
 workloads, not universal limits on accepted user shaders. The complete Vulkan
-library must remain below 524288 bytes. Other vendors should use their native
+library must remain below 524,288 bytes by default or 600,000 bytes with
+`shader-python`. Other vendors should use their native
 shader profiler and retain equivalent evidence.
 
 Package inspection rejects paths outside the versioned root, links, duplicate

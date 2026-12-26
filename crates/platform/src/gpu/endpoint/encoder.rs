@@ -164,7 +164,7 @@ impl<B: NativeResources, D: Driver<B>> IRenderEncoder for Device<B, D> {
             self.render.discard_dropped_frame();
             let domain = self.resources.resource_group(resources)?;
             let source = Option::from(initial_data);
-            let len = TextureObject::<B>::validate(desc, source.is_some())?;
+            let len = crate::gpu::resource::texture_bytes(desc, source.is_some())?;
             self.check_texture_size(desc.size())?;
             self.select_storage(&domain)?;
             self.collect();

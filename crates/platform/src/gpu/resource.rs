@@ -9,7 +9,8 @@ mod link;
 #[cfg(feature = "extended-rendering")]
 mod mapping;
 mod texture;
-pub(crate) use texture::{TextureObject, TextureUpload};
+pub(crate) use texture::{TextureObject, TextureUpload, texture_bytes};
+pub(crate) use texture::sampled_format;
 mod storage;
 pub(crate) use storage::ContentKey;
 use storage::VersionedStorage;

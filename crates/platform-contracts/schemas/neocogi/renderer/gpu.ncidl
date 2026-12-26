@@ -1127,6 +1127,33 @@ struct GpuLimits {
     max_texture_bytes: u64,
 }
 
+/// Per-operation support for the requested format, dimension and sample count.
+/// Pair, group permission and resource quota checks still apply.
+struct GpuFormatSupport {
+    /// Per-sample cost for aggregated color limits, or zero without a byte budget.
+    color_bytes_per_sample: u32,
+    /// Byte alignment before adding this target's cost, one if unrestricted.
+    color_alignment: u32,
+    /// Read the texture from a shader.
+    sampled: GpuSupport,
+    /// Linear color sampling.
+    linear_filter: GpuSupport,
+    /// Attach a user-created subresource to a pass.
+    attachment: GpuSupport,
+    /// Enable blending on the attachment.
+    blend: GpuSupport,
+    /// Generate lower mip levels.
+    mip_generation: GpuSupport,
+    /// Depth comparison through a shadow sampler.
+    comparison: GpuSupport,
+    /// Transfer from the texture.
+    copy_src: GpuSupport,
+    /// Transfer into the texture.
+    copy_dst: GpuSupport,
+    /// Read a region back to the host.
+    readback: GpuSupport,
+}
+
 /// A device snapshot independent of any window, controller or current recording.
 interface IGpuCapabilities {
     /// Application-visible limits after accounting for internal resources.
@@ -1137,6 +1164,12 @@ interface IGpuCapabilities {
     fn vertex_format(&self, format: GpuVertexFormat, components: u8, conversion: GpuVertexConversion) -> ComResult<GpuSupport, Status>;
     /// Primitive support independent of a particular vertex layout.
     fn topology(&self, topology: GpuPrimitiveTopology) -> ComResult<GpuSupport, Status>;
+    /// Validate an allocation independently of quotas and initial data.
+    fn buffer_support(&self, desc: GpuBufferDesc) -> ComResult<GpuSupport, Status>;
+    /// Validate format, shape, combined usage and update authority.
+    fn texture_support(&self, desc: GpuTextureDesc, samples: u32) -> ComResult<GpuSupport, Status>;
+    /// Return per-operation support, with one sample for ordinary textures.
+    fn format(&self, format: GpuTextureFormat, dimension: GpuTextureDimension, samples: u32) -> ComResult<GpuFormatSupport, Status>;
 }
 
 /// Execution state, independent of the immediate acceptance status.

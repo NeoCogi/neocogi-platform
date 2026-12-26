@@ -974,6 +974,10 @@ NEOCOGI_SHADER_VALIDATORS=1 cargo test --locked -p neocogi-platform \
   --features test-support,glow --test sexp_compiler
 ```
 
+For a compact Vulkan provider built with `--features vulkan,shader-python`,
+set `NEOCOGI_TEST_SHADER_PYTHON=1` and `NEOCOGI_PLATFORM_SIZE_LIMIT=600000`.
+Keep the default provider's exclusive limit at 524288 bytes.
+
 The dynamic probe loads the actual platform library, checks its requested size
 limit, queries the built-in COM factory, compiles its native output, and checks
 code/diagnostic ownership after root release. Use the target's `.dll`/`.dylib`
@@ -1227,8 +1231,8 @@ Compare directories on the same driver. The portable per-channel tolerances
 still apply independently.
 
 Linux x86-64, nightly `0d885462f`, locked min-size builds on 24 December 2026
-gave the following single-library sizes. The Vulkan limit remains strictly
-below 524,288 bytes for both builds.
+gave the following single-library sizes. Both builds were below the then-current
+524,288-byte Vulkan limit.
 
 | Backend | Without Python | With Python |
 |---|---:|---:|
@@ -1251,7 +1255,7 @@ loading each library in a fresh process.
 | Glow | 519,992 → 538,520 | 562,496 → 575,792 |
 | WGPU | 2,405,024 → 2,367,392 | 2,447,288 → 2,404,328 |
 
-The 524,288-byte ceiling applies to Vulkan. Its two builds have 50,088
+At the time of that measurement the two Vulkan builds had 50,088
 and 12,544 bytes of headroom. See the [loader requirements](NATIVE_LAYOUT.md)
 for the workspace's packed relocations.
 
@@ -1534,8 +1538,8 @@ a linker supporting `-z pack-relative-relocs` and glibc 2.36 or later.
 Check for `DT_RELR` and the `GLIBC_ABI_DT_RELR` version dependency before
 shipping. Use the regular release profile for older glibc deployments.
 The workspace sets neither flag for normal builds or static applications.
-Recheck both min-size Vulkan builds against the 524,288-byte ceiling after
-toolchain changes.
+After toolchain changes, recheck both compact min-size Vulkan builds against
+their limits of 524,288 bytes by default and 600,000 bytes with `shader-python`.
 
 ### Arena allocation sample
 

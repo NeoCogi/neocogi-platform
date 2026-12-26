@@ -111,4 +111,64 @@ impl IGpuCapabilities for Capabilities {
             _ => ComResult::Err(neocogi_com_sdk::NC_E_INVALID_TAG),
         }
     }
+
+    fn buffer_support(&self, desc: GpuBufferDesc) -> ComResult<GpuSupport, NcStatus> {
+        ComResult::from_fn(|| {
+            desc.checked_len()?;
+            if desc.byte_len > self.limits.max_buffer_bytes || desc.usage.contains(GpuBufferUsage::TRANSFORM_FEEDBACK) {
+                return Ok(GpuSupport::Unsupported);
+            }
+            // Copies use the charged staging path in both directions.
+            // The least direct requested use determines the result.
+            if !cfg!(feature = "extended-rendering") && desc.update == GpuBufferUpdate::Device {
+                return Ok(GpuSupport::Unsupported);
+            }
+            if cfg!(feature = "extended-rendering") && (desc.update == GpuBufferUpdate::Device || desc.usage.contains(GpuBufferUsage::COPY_SRC)) {
+                return Ok(GpuSupport::Emulated);
+            }
+            Ok(GpuSupport::Native)
+        })
+    }
+
+    fn texture_support(&self, desc: GpuTextureDesc, samples: u32) -> ComResult<GpuSupport, NcStatus> {
+        if samples == 0 {
+            return ComResult::Err(NC_E_INVALID_ARG);
+        }
+        let supplied = desc.update == GpuBufferUpdate::Static;
+        match crate::gpu::resource::texture_bytes(desc, supplied) {
+            Ok(bytes) if samples == 1 && bytes as u64 <= self.limits.max_texture_bytes && desc.width.max(desc.height) <= self.limits.max_2d => {
+                ComResult::Ok(GpuSupport::Native)
+            }
+            Ok(_) | Err(RENDER_E_UNSUPPORTED) => ComResult::Ok(GpuSupport::Unsupported),
+            Err(e) => ComResult::Err(e),
+        }
+    }
+
+    fn format(&self, format: GpuTextureFormat, dimension: GpuTextureDimension, samples: u32) -> ComResult<GpuFormatSupport, NcStatus> {
+        if format.0 > GpuTextureFormat::Stencil8.0 || dimension.0 > GpuTextureDimension::D2Array.0 {
+            return ComResult::Err(neocogi_com_sdk::NC_E_INVALID_TAG);
+        }
+        if samples == 0 {
+            return ComResult::Err(NC_E_INVALID_ARG);
+        }
+        let no = GpuSupport::Unsupported;
+        let sampled = if crate::gpu::resource::sampled_format(format, dimension, samples) {
+            GpuSupport::Native
+        } else {
+            no
+        };
+        ComResult::Ok(GpuFormatSupport {
+            color_bytes_per_sample: 0,
+            color_alignment: 1,
+            sampled,
+            linear_filter: sampled,
+            attachment: no,
+            blend: no,
+            mip_generation: no,
+            comparison: no,
+            copy_src: no,
+            copy_dst: no,
+            readback: no,
+        })
+    }
 }

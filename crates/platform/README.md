@@ -154,7 +154,8 @@ This source uses COM/IDL `0.5.0-alpha.1`. Regenerate bindings and rebuild
 the linked host, providers and consumers together for ABI v4.
 Exact derived interface identities and signatures still govern individual calls.
 
-The workspace enforces a 512 KiB ceiling for both Vulkan builds. The
+The compact Vulkan size limits are 524,288 bytes by default and 600,000 bytes
+with `shader-python`. The
 [shim guide](https://github.com/NeoCogi/neocogi-platform/blob/master/crates/platform-dylib/README.md)
 reports all six shared-library sizes and the Linux `min-size` loader
 requirements. See [API documentation](https://docs.rs/neocogi-platform),

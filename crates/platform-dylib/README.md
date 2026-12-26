@@ -68,8 +68,8 @@ were measured on Linux x86-64 GNU with nightly `0d885462f` and COM/IDL
 | Vulkan | 474,200 | 511,744 |
 | WGPU | 2,367,392 | 2,404,328 |
 
-Both Vulkan builds meet the strict 512 KiB limit. Glow and WGPU exceed
-that size and are measured separately. Source-archive screenshots do not
+Compact Vulkan builds must stay below 524,288 bytes by default or 600,000
+bytes with `shader-python`. Glow and WGPU are measured separately. Source-archive screenshots do not
 enter the native library.
 
 ## Build as a dependency

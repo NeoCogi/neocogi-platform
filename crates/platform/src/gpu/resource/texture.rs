@@ -11,40 +11,32 @@ pub(crate) struct TextureObject<B: NativeResources> {
     _owner: ResourceCharge,
 }
 
-impl<B: NativeResources> TextureObject<B> {
-    /// Validate format, usage and the entire payload before the first callback.
-    pub(crate) fn validate(desc: GpuTextureDesc, supplied: bool) -> Result<usize, NcStatus> {
-        if !desc.usage.valid()
-            || desc.usage.contains(GpuTextureUsage::RENDER_ATTACHMENT)
-            || desc.usage.contains(GpuTextureUsage::COPY_DST) != (desc.update == GpuBufferUpdate::Device)
-            || desc.mip_count == 0
-            || desc.width == 0
-            || desc.height == 0
-            || desc.depth_or_layers == 0
-        {
-            return Err(NC_E_INVALID_ARG);
-        }
-        #[cfg(feature = "extended-rendering")]
-        let bytes = desc.texture_bytes(MAX_IMAGE_BYTES as u64)?;
-        // Wider encodings and shapes have a checked CPU representation,
-        // but need matching storage and shader support before sampling.
-        if !matches!(desc.format, GpuTextureFormat::Rgba8Unorm | GpuTextureFormat::Rgba8Srgb)
-            || desc.mip_count != 1
-            || desc.dimension != GpuTextureDimension::D2
-            || desc.depth_or_layers != 1
-        {
-            return Err(RENDER_E_UNSUPPORTED);
-        }
-        buffer::check_initial(desc.update, supplied)?;
-        if desc.width > i32::MAX as u32 || desc.height > i32::MAX as u32 {
-            return Err(NC_E_OUT_OF_RANGE);
-        }
-        #[cfg(feature = "extended-rendering")]
-        return Ok(bytes as usize);
-        #[cfg(not(feature = "extended-rendering"))]
-        rgba_bytes(desc.size())
+/// Validate format, usage and the entire payload before the first callback.
+pub(crate) fn texture_bytes(desc: GpuTextureDesc, supplied: bool) -> Result<usize, NcStatus> {
+    if !desc.usage.valid()
+        || desc.usage.contains(GpuTextureUsage::RENDER_ATTACHMENT)
+        || desc.usage.contains(GpuTextureUsage::COPY_DST) != (desc.update == GpuBufferUpdate::Device)
+    {
+        return Err(NC_E_INVALID_ARG);
     }
+    let bytes = desc.texture_bytes(MAX_IMAGE_BYTES as u64)?;
+    // Wider encodings and shapes have a checked CPU representation,
+    // but need matching storage and shader support before sampling.
+    if !sampled_format(desc.format, desc.dimension, 1) || desc.usage != GpuTextureUsage::SAMPLED || desc.mip_count != 1 {
+        return Err(RENDER_E_UNSUPPORTED);
+    }
+    buffer::check_initial(desc.update, supplied)?;
+    // The complete chain fits MAX_IMAGE_BYTES, which also bounds
+    // every admitted RGBA8 dimension below i32::MAX.
+    Ok(bytes as usize)
+}
 
+/// Admission shared by creation and the detached report. Restrict
+/// this to encodings realized by every active native driver.
+pub(crate) fn sampled_format(format: GpuTextureFormat, dimension: GpuTextureDimension, samples: u32) -> bool {
+    matches!(format, GpuTextureFormat::Rgba8Unorm | GpuTextureFormat::Rgba8Srgb) && dimension == GpuTextureDimension::D2 && samples == 1
+}
+impl<B: NativeResources> TextureObject<B> {
     /// A complete provider is read only for the initial version.
     pub(crate) fn create(
         domain: &Rc<ResourceGroup<B>>,

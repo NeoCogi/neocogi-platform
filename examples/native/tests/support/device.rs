@@ -116,6 +116,15 @@ impl IGpuCapabilities for ObservedCapabilities {
     fn topology(&self, topology: GpuPrimitiveTopology) -> ComResult<GpuSupport, NcStatus> {
         self.inner.topology(topology)
     }
+    fn buffer_support(&self, desc: GpuBufferDesc) -> ComResult<GpuSupport, NcStatus> {
+        self.inner.buffer_support(desc)
+    }
+    fn texture_support(&self, desc: GpuTextureDesc, samples: u32) -> ComResult<GpuSupport, NcStatus> {
+        self.inner.texture_support(desc, samples)
+    }
+    fn format(&self, format: GpuTextureFormat, dimension: GpuTextureDimension, samples: u32) -> ComResult<GpuFormatSupport, NcStatus> {
+        self.inner.format(format, dimension, samples)
+    }
 }
 impl<T: Observe> IRenderEncoder for Observed<T> {
     fn capabilities(&self) -> ComResult<ComArc<IGpuCapabilitiesAbi>, NcStatus> {

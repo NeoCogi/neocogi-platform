@@ -378,6 +378,36 @@ A report can outlive the device and carries no execution or resource authority.
 Read it after opening the device. Offline shader compilation remains independent.
 Each new device needs its own report.
 
+Both profiles expose the format and allocation queries directly on
+`IGpuCapabilities`. No device, window or resource reference is retained.
+
+```rust
+let caps = encoder.capabilities().into_result()?;
+let desc = GpuTextureDesc::sampled_2d(
+    Size {width:64,height:32}, GpuTextureFormat::Rgba8Unorm, GpuBufferUpdate::Dynamic,
+);
+let format = caps.format(desc.format, desc.dimension, 1).into_result()?;
+let texture = caps.texture_support(desc, 1).into_result()?;
+let buffer = caps.buffer_support(GpuBufferDesc {
+    byte_len: 4096,
+    usage: GpuBufferUsage::VERTEX | GpuBufferUsage::COPY_SRC,
+    update: GpuBufferUpdate::Static,
+}).into_result()?;
+```
+
+`format` reports individual operations for a dimension and positive
+sample count. Unsupported tuples have all operations disabled. A zero
+sample count is invalid. The per-descriptor checks combine size, shape,
+usage and update policy for a group allocation with the required initial
+data. They check neither current quota nor live permissions. The report
+describes the least direct requested operation. For example, a vertex
+buffer that can also be copied reports `Emulated` while copies use
+staging in the extended profile. In compact builds a linear `COPY_SRC`
+allocation supports CPU reads. Check `GpuFeature::BufferCopy` separately
+before submitting device copies. A texture copy flag is unavailable until the associated copy
+path exists. A render-attachment flag on a group allocation is invalid.
+A host image target does not grant user-created texture attachment support.
+
 ```rust
 let report = encoder.capabilities().into_result()?;
 let limits = report.limits().into_result()?;

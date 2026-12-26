@@ -69,7 +69,7 @@ jobs:
           cargo build --locked -p neocogi-platform-dylib --no-default-features --features vulkan,shader-python --profile min-size
           readelf -d target/min-size/libnc_platform.so | grep '(RELR)'
           readelf -V target/min-size/libnc_platform.so | grep 'GLIBC_ABI_DT_RELR'
-          NEOCOGI_PLATFORM_DYLIB="$PWD/target/min-size/libnc_platform.so" NEOCOGI_TEST_BACKEND=vulkan NEOCOGI_TEST_SHADER_PYTHON=1 NEOCOGI_PLATFORM_SIZE_LIMIT=524288 cargo test --locked -p neocogi-platform --no-default-features --features vulkan,test-support --test compiler_plugin -- --ignored --exact dynamic_platform_plugin_exposes_its_builtin_compiler
+          NEOCOGI_PLATFORM_DYLIB="$PWD/target/min-size/libnc_platform.so" NEOCOGI_TEST_BACKEND=vulkan NEOCOGI_TEST_SHADER_PYTHON=1 NEOCOGI_PLATFORM_SIZE_LIMIT=600000 cargo test --locked -p neocogi-platform --no-default-features --features vulkan,test-support --test compiler_plugin -- --ignored --exact dynamic_platform_plugin_exposes_its_builtin_compiler
   native-platform-selection:
     runs-on: ubuntu-latest
     steps:

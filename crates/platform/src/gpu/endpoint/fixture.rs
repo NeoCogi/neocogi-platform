@@ -501,3 +501,143 @@ fn vertex_format_capabilities_cover_every_encoding_and_conversion() {
         );
     }
 }
+
+/// Descriptor checks stay usable after the device closes. Verify
+/// normalized support rows and malformed arguments through generated COM.
+#[test]
+fn resource_capabilities_are_detached_and_bound_to_the_active_profile() {
+    use crate::gpu::testing;
+    let mut device = TestDevice::<testing::Backend>::new(testing::Core::new()).unwrap();
+    device.local().unwrap().limits = capabilities::limits(4);
+    let report = device.encoder().capabilities().into_result().unwrap();
+    drop(device);
+    assert_eq!(report.limits().into_result().unwrap().max_2d, 4);
+    use GpuTextureDimension as D;
+    use GpuTextureFormat as F;
+    let invalid = neocogi_com_sdk::NC_E_INVALID_TAG;
+    assert_eq!(report.format(F(255), D::D2, 1).into_result().err(), Some(invalid));
+    assert_eq!(report.format(F::Rgba8Unorm, D(255), 1).into_result().err(), Some(invalid));
+    assert_eq!(report.format(F::Rgba8Unorm, D::D2, 0).into_result().err(), Some(NC_E_INVALID_ARG));
+    for format in (0..=F::Stencil8.0).map(F) {
+        for dimension in [D::D2, D::D3, D::Cube, D::D2Array] {
+            for samples in [1, 2, 4, u32::MAX] {
+                let row = report.format(format, dimension, samples).into_result().unwrap();
+                let yes = matches!(format, F::Rgba8Unorm | F::Rgba8Srgb) && dimension == D::D2 && samples == 1;
+                assert_eq!(row.sampled, if yes { GpuSupport::Native } else { GpuSupport::Unsupported });
+                assert_eq!(row.linear_filter, row.sampled);
+                assert_eq!((row.color_bytes_per_sample, row.color_alignment), (0, 1));
+                for op in [
+                    row.copy_src,
+                    row.copy_dst,
+                    row.readback,
+                    row.attachment,
+                    row.blend,
+                    row.mip_generation,
+                    row.comparison,
+                ] {
+                    assert_eq!(op, GpuSupport::Unsupported);
+                }
+            }
+        }
+    }
+    let d = GpuTextureDesc::sampled_2d(Size { width: 4, height: 2 }, F::Rgba8Srgb, GpuBufferUpdate::Dynamic);
+    assert_eq!(report.texture_support(d, 1).into_result(), Ok(GpuSupport::Native));
+    assert_eq!(report.texture_support(d, 2).into_result(), Ok(GpuSupport::Unsupported));
+    assert_eq!(report.texture_support(d, 0).into_result(), Err(NC_E_INVALID_ARG));
+    assert_eq!(
+        report.texture_support(GpuTextureDesc { width: 5, ..d }, 1).into_result(),
+        Ok(GpuSupport::Unsupported)
+    );
+    assert_eq!(report.texture_support(GpuTextureDesc { width: 0, ..d }, 1).into_result(), Err(NC_E_INVALID_ARG));
+}
+
+/// Every usage/update pair is either malformed, disabled or creatable.
+/// Compare the report with actual allocation through the same device.
+#[test]
+fn resource_capabilities_match_all_group_usage_masks() {
+    use crate::gpu::testing;
+    use neocogi_com_sdk::ComOption;
+    let mut device = TestDevice::<testing::Backend>::new(testing::Core::new()).unwrap();
+    let owner = device.group(Default::default(), Default::default()).unwrap();
+    let resources = owner.resources().into_result().unwrap();
+    let report = device.encoder().capabilities().into_result().unwrap();
+    let data = crate::gpu::source::Bytes::source(vec![0; 4]);
+    let compare = |reported: Result<GpuSupport, NcStatus>, actual: Result<(), NcStatus>| match reported {
+        Ok(GpuSupport::Native | GpuSupport::Emulated) => assert_eq!(actual, Ok(())),
+        Ok(GpuSupport::Unsupported) => assert_eq!(actual, Err(RENDER_E_UNSUPPORTED)),
+        Ok(_) => panic!("unknown support tag"),
+        Err(status) => assert_eq!(actual, Err(status)),
+    };
+    for update in [
+        GpuBufferUpdate::Static,
+        GpuBufferUpdate::Dynamic,
+        GpuBufferUpdate::Streamed,
+        GpuBufferUpdate::Device,
+    ] {
+        let initial = if update == GpuBufferUpdate::Static {
+            ComOption::Some(data.as_com_ref())
+        } else {
+            ComOption::None
+        };
+        for bits in 0..=32 {
+            let desc = GpuBufferDesc {
+                byte_len: 4,
+                usage: GpuBufferUsage { bits },
+                update,
+            };
+            compare(
+                report.buffer_support(desc).into_result(),
+                device.create_buffer(resources.as_com_ref(), desc, initial).into_result().map(drop),
+            );
+        }
+        for bits in 0..=16 {
+            let desc = GpuTextureDesc {
+                usage: GpuTextureUsage { bits },
+                ..GpuTextureDesc::sampled_2d(Size { width: 1, height: 1 }, GpuTextureFormat::Rgba8Unorm, update)
+            };
+            compare(
+                report.texture_support(desc, 1).into_result(),
+                device.create_texture(resources.as_com_ref(), desc, initial).into_result().map(drop),
+            );
+        }
+    }
+}
+
+/// Invalid shapes have the same errors on every profile. Only a
+/// well-formed chain can be rejected for lack of implementation.
+#[test]
+fn texture_capabilities_reject_malformed_storage_before_profile_checks() {
+    use crate::gpu::testing;
+    use neocogi_com_sdk::{ComOption, NC_E_OUT_OF_RANGE};
+    let mut device = TestDevice::<testing::Backend>::new(testing::Core::new()).unwrap();
+    let owner = device.group(Default::default(), Default::default()).unwrap();
+    let resources = owner.resources().into_result().unwrap();
+    let report = device.encoder().capabilities().into_result().unwrap();
+    let d = GpuTextureDesc::sampled_2d(Size { width: 1, height: 1 }, GpuTextureFormat::Rgba8Unorm, GpuBufferUpdate::Dynamic);
+    for (desc, error) in [
+        (GpuTextureDesc { depth_or_layers: 2, ..d }, NC_E_INVALID_ARG),
+        (
+            GpuTextureDesc {
+                dimension: GpuTextureDimension::Cube,
+                depth_or_layers: 6,
+                height: 2,
+                ..d
+            },
+            NC_E_INVALID_ARG,
+        ),
+        (GpuTextureDesc { format: GpuTextureFormat::Stencil8, ..d }, NC_E_INVALID_ARG),
+        (GpuTextureDesc { mip_count: 2, ..d }, NC_E_OUT_OF_RANGE),
+        (GpuTextureDesc { width: 2, mip_count: 2, ..d }, RENDER_E_UNSUPPORTED),
+    ] {
+        let expected = if error == RENDER_E_UNSUPPORTED {
+            Ok(GpuSupport::Unsupported)
+        } else {
+            Err(error)
+        };
+        assert_eq!(report.texture_support(desc, 1).into_result(), expected);
+        assert_eq!(
+            device.create_texture(resources.as_com_ref(), desc, ComOption::None).into_result().err(),
+            Some(error)
+        );
+    }
+}
