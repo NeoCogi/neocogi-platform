@@ -24,7 +24,11 @@ fn core() -> Rc<Core> {
         })
         .expect("a graphics-capable Vulkan device is required");
     let queues = [vk::DeviceQueueCreateInfo::default().queue_family_index(family).queue_priorities(&[1.])];
-    let device = unsafe { instance.create_device(physical, &vk::DeviceCreateInfo::default().queue_create_infos(&queues), None) }.unwrap();
+    // SAFETY: This queue family belongs to the selected physical device.
+    // Use production dispatch even when no surface extension is requested.
+    let device =
+        unsafe { crate::gpu::backends::vulkan::dispatch::create(&entry, &instance, physical, &vk::DeviceCreateInfo::default().queue_create_infos(&queues)) }
+            .unwrap();
     Core::new(entry, instance, physical, device, family)
 }
 
@@ -998,22 +1002,19 @@ fn logical_images_exceeding_native_dimensions_reject_before_native_allocation() 
         .unwrap();
     let resources = controller.resources().into_result().unwrap();
     let bytes = Bytes::source(vec![255; width as usize * 4]);
+    // The device now applies its reported limit at creation. Exercise the
+    // driver's independent extent check without constructing an invalid image.
     let image = gpu
         .create_texture(
             resources.as_com_ref(),
             GpuTextureDesc::sampled_2d(Size { width: width as i32, height: 1 }, GpuTextureFormat::Rgba8Unorm, GpuBufferUpdate::Static),
             neocogi_com_sdk::ComOption::Some(bytes.as_com_ref()),
         )
-        .into_result()
-        .unwrap();
-    let snapshot = gpu.texture_snapshot(resources.as_com_ref(), image.as_com_ref()).unwrap();
-    let error = snapshot
-        .native(&mut Preparation {
-            executor: &mut executor,
-            pass: vk::RenderPass::null(),
-        })
-        .err()
-        .unwrap();
+        .into_result();
+    assert!(matches!(image, Err(neocogi_com_sdk::NC_E_OUT_OF_RANGE)));
+    let error = core
+        .image_extent(vk::Format::R8G8B8A8_UNORM, width, 1, vk::ImageUsageFlags::SAMPLED)
+        .unwrap_err();
     assert_eq!(error, "Vulkan image dimensions exceed device limits");
     assert_eq!(core.memory_count.get(), 0);
     assert!(!executor.unusable());

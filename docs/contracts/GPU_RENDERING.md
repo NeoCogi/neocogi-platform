@@ -981,11 +981,15 @@ native allocations and device-free byte/capacity receipts until the queue's
 completion callback is observed. That callback owns only an atomic completion
 flag; UI-thread resource owners stay in the executor's completion collection.
 
-The Vulkan backend requests core 1.1 and loads device commands through
-that version. It loads KHR_swapchain separately. The private ash device
-uses ash's unavailable-command handlers for core 1.2 and 1.3, even on newer
-drivers. Raising this ceiling requires changing both the instance request
-and device dispatch initialization.
+The Vulkan backend requests core 1.1. Its window and offscreen paths use
+the same list of required core device commands in `vulkan/dispatch.rs`.
+All of those commands currently belong to core 1.0. Each new device
+resolves only those entries and loads KHR_swapchain separately when needed.
+Resolution of vkDestroyDevice through the parent instance precedes device
+creation. A missing required command then releases the new device before
+returning an error. All other slots retain ash's unavailable-command handlers.
+Add new core device calls to the typed list and exercise the dispatch tests.
+Moving beyond 1.1 also requires changing the instance request.
 
 Vulkan prepares explicit buffers, sampled images, descriptor sets and compatible
 pipelines before target acquisition. Native allocations retain only the physical
