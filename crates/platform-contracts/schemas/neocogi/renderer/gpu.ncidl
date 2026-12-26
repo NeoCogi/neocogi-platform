@@ -96,12 +96,138 @@ enum GpuStepMode: u8 {
     Instance { divisor: u32 },
 }
 
-/// Sampled texture formats in the portable profile.
+/// Canonical texel and block encodings. Device support is checked separately.
 enum GpuTextureFormat: u8 {
-    /// Four linear normalized bytes.
+    /// R with 8-bit unsigned normalized components.
+    R8Unorm,
+    /// RG with 8-bit unsigned normalized components.
+    Rg8Unorm,
+    /// RGB with 8-bit unsigned normalized components.
+    Rgb8Unorm,
+    /// RGBA with 8-bit unsigned normalized components.
     Rgba8Unorm,
-    /// Four bytes with sRGB color transfer.
+    /// R with 8-bit signed normalized components.
+    R8Snorm,
+    /// RG with 8-bit signed normalized components.
+    Rg8Snorm,
+    /// RGB with 8-bit signed normalized components.
+    Rgb8Snorm,
+    /// RGBA with 8-bit signed normalized components.
+    Rgba8Snorm,
+    /// RGB with 8-bit sRGB color components.
+    Rgb8Srgb,
+    /// RGBA with 8-bit sRGB color components and linear alpha.
     Rgba8Srgb,
+    /// Normalized RGB packed into a 16-bit word, red in the high five bits.
+    Rgb565Unorm,
+    /// Normalized RGBA packed into four nibbles, red first from the high end.
+    Rgba4Unorm,
+    /// Normalized RGB with one low alpha bit in a 16-bit word.
+    Rgb5A1Unorm,
+    /// Normalized 10-bit RGB and 2-bit alpha with red in the low bits.
+    Rgb10A2Unorm,
+    /// Unsigned 10-bit RGB and 2-bit alpha with red in the low bits.
+    Rgb10A2Uint,
+    /// Three positive packed floats with 11, 11 and 10 bits.
+    R11G11B10Float,
+    /// Three nine-bit mantissas and a shared five-bit exponent.
+    Rgb9E5Float,
+    /// R with 8-bit signed integer components.
+    R8Sint,
+    /// R with 8-bit unsigned integer components.
+    R8Uint,
+    /// R with 16-bit signed integer components.
+    R16Sint,
+    /// R with 16-bit unsigned integer components.
+    R16Uint,
+    /// R with 16-bit floating-point components.
+    R16Float,
+    /// R with 32-bit signed integer components.
+    R32Sint,
+    /// R with 32-bit unsigned integer components.
+    R32Uint,
+    /// R with 32-bit floating-point components.
+    R32Float,
+    /// RG with 8-bit signed integer components.
+    Rg8Sint,
+    /// RG with 8-bit unsigned integer components.
+    Rg8Uint,
+    /// RG with 16-bit signed integer components.
+    Rg16Sint,
+    /// RG with 16-bit unsigned integer components.
+    Rg16Uint,
+    /// RG with 16-bit floating-point components.
+    Rg16Float,
+    /// RG with 32-bit signed integer components.
+    Rg32Sint,
+    /// RG with 32-bit unsigned integer components.
+    Rg32Uint,
+    /// RG with 32-bit floating-point components.
+    Rg32Float,
+    /// RGB with 8-bit signed integer components.
+    Rgb8Sint,
+    /// RGB with 8-bit unsigned integer components.
+    Rgb8Uint,
+    /// RGB with 16-bit signed integer components.
+    Rgb16Sint,
+    /// RGB with 16-bit unsigned integer components.
+    Rgb16Uint,
+    /// RGB with 16-bit floating-point components.
+    Rgb16Float,
+    /// RGB with 32-bit signed integer components.
+    Rgb32Sint,
+    /// RGB with 32-bit unsigned integer components.
+    Rgb32Uint,
+    /// RGB with 32-bit floating-point components.
+    Rgb32Float,
+    /// RGBA with 8-bit signed integer components.
+    Rgba8Sint,
+    /// RGBA with 8-bit unsigned integer components.
+    Rgba8Uint,
+    /// RGBA with 16-bit signed integer components.
+    Rgba16Sint,
+    /// RGBA with 16-bit unsigned integer components.
+    Rgba16Uint,
+    /// RGBA with 16-bit floating-point components.
+    Rgba16Float,
+    /// RGBA with 32-bit signed integer components.
+    Rgba32Sint,
+    /// RGBA with 32-bit unsigned integer components.
+    Rgba32Uint,
+    /// RGBA with 32-bit floating-point components.
+    Rgba32Float,
+    /// Unsigned normalized depth stored in two bytes.
+    Depth16Unorm,
+    /// Unsigned normalized depth in the low 24 bits of a zero-extended word.
+    Depth24Unorm,
+    /// Single-precision floating-point depth.
+    Depth32Float,
+    /// Normalized depth in the upper 24 bits and stencil in the low byte.
+    Depth24Stencil8,
+    /// Single-precision depth followed by a zero-extended stencil byte in a second word.
+    Depth32FloatStencil8,
+    /// EAC normalized red, eight bytes per 4x4 block.
+    EacR11Unorm,
+    /// EAC signed normalized red, eight bytes per 4x4 block.
+    EacR11Snorm,
+    /// EAC normalized red and green, sixteen bytes per 4x4 block.
+    EacRg11Unorm,
+    /// EAC signed normalized red and green, sixteen bytes per 4x4 block.
+    EacRg11Snorm,
+    /// ETC2 linear RGB, eight bytes per 4x4 block.
+    Etc2Rgb8Unorm,
+    /// ETC2 sRGB, eight bytes per 4x4 block.
+    Etc2Rgb8Srgb,
+    /// ETC2 linear RGB with punch-through alpha, eight bytes per 4x4 block.
+    Etc2Rgb8A1Unorm,
+    /// ETC2 sRGB with punch-through alpha, eight bytes per 4x4 block.
+    Etc2Rgb8A1Srgb,
+    /// ETC2 linear RGB with EAC alpha, sixteen bytes per 4x4 block.
+    Etc2Rgba8Unorm,
+    /// ETC2 sRGB with EAC alpha, sixteen bytes per 4x4 block.
+    Etc2Rgba8Srgb,
+    /// Eight-bit stencil. Only renderbuffer attachments may use this format.
+    Stencil8,
 }
 
 /// Sampling filter for one texture axis/magnification decision.

@@ -156,6 +156,40 @@ the slice argument's byte offset. `encoder.read_buffer(buffer, output)` fills
 exactly the requested capacity at the output's byte offset. It reads the
 current CPU-authored contents. Imported images expose no linear interface.
 
+### Texture sizes and transfer layout
+
+`GpuTextureFormat::info()` describes the 65 logical storage encodings.
+The [format table](../../crates/platform-contracts/src/render/abi/format.rs)
+records bytes per texel or block, component count, scalar family, sRGB
+transfer and the color filtering and rendering rules from
+[ES 3.0 tables 3.13 and 3.14](https://registry.khronos.org/OpenGL/specs/es/3.0/es_spec_3.0.pdf#page=143).
+It describes the encoding independently of the driver's supported uses.
+Texture creation currently admits single-level 2D RGBA8 in linear and
+sRGB encodings. Other encodings cannot fall through to an RGBA8 upload.
+
+`desc.level_extent(mip)` validates dimensions and the mip chain.
+A cube has six square faces ordered +X, −X, +Y, −Y, +Z, −Z.
+At each mip halve each spatial axis with a minimum of one. Volume depth
+shrinks, array layer count and cube face count stay fixed. Texture
+storage excludes stencil-only renderbuffers and volumes with
+[depth](https://registry.khronos.org/OpenGL/specs/es/3.0/es_spec_3.0.pdf#page=140)
+or [ETC2/EAC](https://registry.khronos.org/OpenGL/specs/es/3.0/es_spec_3.0.pdf#page=161)
+encodings.
+
+`desc.texture_bytes(limit)` checks the complete canonical payload. Mip
+levels, then slices, then rows are contiguous starting at zero. Rows
+start at the top and pixels run left to right. Compressed data consists
+of unchanged 4×4 blocks, rounding each axis up before multiplication.
+A cube with 256² RGBA8 faces and nine levels needs 2,097,144 bytes.
+
+`desc.footprint(region, layout)` checks one region and computes independently
+the texture byte offset, storage strides, active bytes per row, block row
+count and exclusive end of the pitched image. The caller checks
+`image_end` against the logical byte capacity. For a 5×3×2 RGBA8 transfer
+with offset 8, row pitch 32 and slice pitch 96, the last active byte ends
+at 188. A compressed region starts on a block boundary and may end with
+partial blocks only at the right or bottom mip edge.
+
 Use `GpuTextureDesc::sampled_2d` for one level of tightly packed RGBA8.
 `upload_texture(texture, region, layout, source)` accepts a nonempty
 rectangle in level zero with z = 0 and depth = 1. For width W and height H,

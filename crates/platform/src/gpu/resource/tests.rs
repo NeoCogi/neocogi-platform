@@ -664,6 +664,8 @@ fn malformed_shapes_and_overflowing_uploads_reject_before_state_changes() {
     for desc in [
         GpuTextureDesc::sampled_2d(Size { width: 0, height: 1 }, GpuTextureFormat::Rgba8Unorm, GpuBufferUpdate::Static),
         GpuTextureDesc::sampled_2d(Size { width: 1, height: 1 }, GpuTextureFormat(255), GpuBufferUpdate::Static),
+        GpuTextureDesc::sampled_2d(Size { width: 1, height: 1 }, GpuTextureFormat::R32Uint, GpuBufferUpdate::Static),
+        GpuTextureDesc::sampled_2d(Size { width: 1, height: 1 }, GpuTextureFormat::Stencil8, GpuBufferUpdate::Static),
     ] {
         assert!(
             device
@@ -1783,5 +1785,57 @@ fn compact_pipelines_charge_fragment_builtins_at_creation() {
             .create_pipeline(factory.as_com_ref(), desc.as_com_ref(), vs.as_com_ref(), fs.as_com_ref())
             .into_result();
         assert_eq!(result.err(), (entry == "over").then_some(NC_E_OUT_OF_RANGE));
+    }
+}
+
+/// Exercise the CPU storage path independently of native sampling support.
+/// A pitched two-slice patch changes only active bytes of mip one. A
+/// retained snapshot keeps all original bytes even for streamed storage.
+#[cfg(feature = "extended-rendering")]
+#[test]
+fn texture_patch_copies_active_rows_across_slices_and_preserves_captures() {
+    let mut device = new_device(ComArc::new(
+        neocogi_platform::render::compiler::CompilerObject::new(neocogi_platform::render::shader::ShaderTarget::Wgsl).unwrap(),
+    ));
+    let (_controller, factory) = resource_group(&mut device, Default::default());
+    let group = device.domain(factory.as_com_ref()).unwrap();
+    for (index, update) in [GpuBufferUpdate::Dynamic, GpuBufferUpdate::Streamed].into_iter().enumerate() {
+        let desc = GpuTextureDesc {
+            width: 12,
+            height: 8,
+            depth_or_layers: 4,
+            mip_count: 3,
+            format: GpuTextureFormat::Rg8Unorm,
+            dimension: GpuTextureDimension::D3,
+            usage: GpuTextureUsage::SAMPLED,
+            update,
+        };
+        let len = desc.texture_bytes(MAX_IMAGE_BYTES as u64).unwrap() as usize;
+        assert_eq!(len, 768 + 96 + 12);
+        let (initial, _, _) = source(vec![55; len], ReadMode::Exact);
+        let key = ContentKey { storage: 1 + index as u64, revision: 0 };
+        let mut texture = TextureObject::create(&group, key, desc, len, Some(initial.as_com_ref())).unwrap();
+        let old = texture.texture().unwrap().clone();
+        let region = GpuTextureRegion {
+            mip: 1,
+            x: 3,
+            y: 1,
+            z: 0,
+            width: 2,
+            height: 2,
+            depth: 2,
+        };
+        let layout = GpuImageLayout { offset: 1, row_bytes: 7, slice_bytes: 15 };
+        let input = (0..27u8).collect::<Vec<_>>();
+        let (data, reads, _) = source(input.clone(), ReadMode::Exact);
+        let patch = TextureUpload::read(&group, desc, region, layout, data.as_com_ref(), || {}).unwrap();
+        texture.upload(patch).unwrap();
+        assert_eq!(reads.get(), 1);
+        let mut expected = vec![if update == GpuBufferUpdate::Dynamic { 55 } else { 0 }; len];
+        for (dst, src) in [(786, 1), (798, 8), (834, 16), (846, 23)] {
+            expected[dst..dst + 4].copy_from_slice(&input[src..src + 4]);
+        }
+        assert_eq!(texture.texture().unwrap().pixels().unwrap().as_slice(), expected);
+        assert_eq!(old.pixels().unwrap().as_slice(), vec![55; len]);
     }
 }
