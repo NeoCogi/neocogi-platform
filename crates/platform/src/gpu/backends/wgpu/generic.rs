@@ -103,10 +103,7 @@ impl NativeResources for Backend {
             _resource: native.clone(),
             _receipt: Some(source.receipt()),
         });
-        let bytes = source
-            .pixels()
-            .map(|bytes| bytes.as_slice())
-            .ok_or("immutable imported image cannot be updated")?;
+        let bytes = source.pixels().ok_or("immutable imported image cannot be updated")?;
         executor
             .core
             .scoped(|| write_levels(&executor.core.queue, &native._texture, source.desc(), bytes))
@@ -136,7 +133,7 @@ impl NativeResources for Backend {
             } else {
                 wgpu::TextureFormat::Rgba8Unorm
             },
-            source.pixels().map(|p| p.as_slice()),
+            source.pixels(),
             Some(source.receipt()),
             false,
         )

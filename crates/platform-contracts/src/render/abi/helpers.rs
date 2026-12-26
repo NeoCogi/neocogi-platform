@@ -136,7 +136,48 @@ impl GpuVertexStreamInfo {
     }
 }
 
+impl Default for GpuTextureView {
+    /// Identity mapping of the base level.
+    fn default() -> Self {
+        Self::level(0)
+    }
+}
+impl GpuTextureView {
+    /// Preserve each component, including the default alpha of one.
+    pub const IDENTITY: [GpuSwizzle; 4] = [GpuSwizzle::R, GpuSwizzle::G, GpuSwizzle::B, GpuSwizzle::A];
+
+    /// Select a single level and expose it as relative level zero.
+    pub const fn level(mip: u32) -> Self {
+        Self {
+            base_mip: mip,
+            mip_count: 1,
+            swizzle: Self::IDENTITY,
+        }
+    }
+
+    /// Check a nonempty interval without forming a wrapping end.
+    pub fn validate(self, desc: GpuTextureDesc) -> Result<(), NcStatus> {
+        if self.swizzle.iter().any(|c| c.0 > GpuSwizzle::One.0) {
+            return Err(neocogi_com_sdk::NC_E_INVALID_TAG);
+        }
+        if self.mip_count == 0 {
+            return Err(NC_E_INVALID_ARG);
+        }
+        if self.base_mip >= desc.mip_count || self.mip_count > desc.mip_count - self.base_mip {
+            return Err(neocogi_com_sdk::NC_E_OUT_OF_RANGE);
+        }
+        Ok(())
+    }
+}
 impl GpuTextureDesc {
+    /// Expose the full chain in its original order.
+    pub fn view(self) -> GpuTextureView {
+        GpuTextureView {
+            mip_count: self.mip_count,
+            ..Default::default()
+        }
+    }
+
     /// One level of 2D sampled pixels. The driver validates dimensions and format at creation.
     pub fn sampled_2d(size: Size, format: GpuTextureFormat, update: GpuBufferUpdate) -> Self {
         Self {

@@ -631,7 +631,7 @@ fn texture_upload_preserves_pixels_outside_the_admitted_dynamic_patch() {
     for row in 0..201 {
         expected[((row + 7) * 256 + 5) * 4..((row + 7) * 256 + 206) * 4].copy_from_slice(&patch[row * 201 * 4..(row + 1) * 201 * 4]);
     }
-    assert_eq!(snapshot.pixels().unwrap().as_slice(), expected);
+    assert_eq!(snapshot.pixels().unwrap(), expected);
 }
 
 /// All pointer-free descriptors still reject unknown open-enum and inconsistent size values.
@@ -1109,8 +1109,8 @@ fn owned_versions_stay_distinct_across_drivers_updates_and_owner_release() {
         assert!(before.native(&mut crate::gpu::testing::Preparation::new(&other)).is_err());
         assert_eq!(other.created(), 0);
         drop(texture);
-        assert_eq!(before.pixels().unwrap().as_slice(), [pixel; 4]);
-        assert_eq!(after.pixels().unwrap().as_slice(), [pixel + 1; 4]);
+        assert_eq!(before.pixels().unwrap(), [pixel; 4]);
+        assert_eq!(after.pixels().unwrap(), [pixel + 1; 4]);
         retained.extend([before, after]);
         native.extend([a, b]);
     }
@@ -1513,7 +1513,7 @@ fn texture_upload_reclaims_an_owner_dropped_during_header() {
     assert_eq!(reads.get(), 1);
     assert_eq!(gpu.live_bytes(r.as_com_ref()).unwrap(), 4);
     let snapshot = gpu.texture_snapshot(r.as_com_ref(), image.as_com_ref()).unwrap();
-    assert_eq!(snapshot.pixels().unwrap().as_slice(), &[5, 6, 7, 8]);
+    assert_eq!(snapshot.pixels().unwrap(), &[5, 6, 7, 8]);
 }
 
 /// Never continue bulk reads after a callback revoked the group.
@@ -1835,7 +1835,7 @@ fn texture_patch_copies_active_rows_across_slices_and_preserves_captures() {
         for (dst, src) in [(786, 1), (798, 8), (834, 16), (846, 23)] {
             expected[dst..dst + 4].copy_from_slice(&input[src..src + 4]);
         }
-        assert_eq!(texture.texture().unwrap().pixels().unwrap().as_slice(), expected);
-        assert_eq!(old.pixels().unwrap().as_slice(), vec![55; len]);
+        assert_eq!(texture.texture().unwrap().pixels().unwrap(), expected);
+        assert_eq!(old.pixels().unwrap(), vec![55; len]);
     }
 }

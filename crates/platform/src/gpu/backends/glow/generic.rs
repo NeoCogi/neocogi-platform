@@ -132,10 +132,7 @@ impl NativeResources for Backend {
             _image: native.clone(),
             _receipt: Some(source.receipt()),
         });
-        let bytes = source
-            .pixels()
-            .map(|bytes| bytes.as_slice())
-            .ok_or("immutable imported image cannot be updated")?;
+        let bytes = source.pixels().ok_or("immutable imported image cannot be updated")?;
         let levels = source.desc().levels().map_err(|e| e.to_string())?;
         // SAFETY: The full initialized RGBA extent matches this existing image,
         // unpack addressing is reset before the CPU slice reaches GL, and concrete
@@ -186,7 +183,7 @@ impl NativeResources for Backend {
         executor.create_texture(
             desc,
             format,
-            Some(source.pixels().ok_or("missing pixel contents")?.as_slice()),
+            Some(source.pixels().ok_or("missing pixel contents")?),
             Some(source.receipt()),
             true,
         )

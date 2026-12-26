@@ -324,10 +324,7 @@ fn validate_masks_and_initial_contents_on_the_generated_interfaces() {
     assert!(buffer.query_ref::<IGpuTextureAbi>().is_err());
     assert!(texture.query_ref::<IGpuBufferAbi>().is_err());
     assert_eq!(gpu.texture_info(texture.as_com_ref()).into_result(), Ok(image));
-    assert_eq!(
-        gpu.texture_snapshot(group, texture.as_com_ref()).unwrap().pixels().unwrap().as_slice(),
-        &[1, 2, 3, 4]
-    );
+    assert_eq!(gpu.texture_snapshot(group, texture.as_com_ref()).unwrap().pixels().unwrap(), &[1, 2, 3, 4]);
     assert_eq!(gpu.buffer_snapshot(group, buffer.as_com_ref()).unwrap().bytes().as_slice(), &[1, 2, 3, 4]);
     assert_eq!(gpu.live_bytes(group).unwrap(), 8);
 }
@@ -376,11 +373,7 @@ fn pitched_texture_transfers_validate_before_replacing_rows() {
         ComResult::Err(NC_E_OUT_OF_RANGE)
     );
     assert_eq!(
-        gpu.texture_snapshot(resources.as_com_ref(), texture.as_com_ref())
-            .unwrap()
-            .pixels()
-            .unwrap()
-            .as_slice(),
+        gpu.texture_snapshot(resources.as_com_ref(), texture.as_com_ref()).unwrap().pixels().unwrap(),
         &[0; 24]
     );
     gpu.upload_texture(texture.as_com_mut(), region, layout, source.as_com_ref())
@@ -388,7 +381,7 @@ fn pitched_texture_transfers_validate_before_replacing_rows() {
         .unwrap();
     let capture = gpu.texture_snapshot(resources.as_com_ref(), texture.as_com_ref()).unwrap();
     assert_eq!(
-        capture.pixels().unwrap().as_slice(),
+        capture.pixels().unwrap(),
         &[0, 0, 0, 0, 1, 2, 3, 4, 0, 0, 0, 0, 0, 0, 0, 0, 5, 6, 7, 8, 0, 0, 0, 0]
     );
 }

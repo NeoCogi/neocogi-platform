@@ -103,12 +103,14 @@ impl<B: NativeResources> Version for TextureVersion<B> {
         self.native.idle()
     }
     fn contents(&self) -> Result<&[u8], NcStatus> {
-        Ok(self.pixels().ok_or(RENDER_E_PERMISSION)?.as_slice())
+        self.pixels().ok_or(RENDER_E_PERMISSION)
     }
     fn writable(&mut self) -> Result<&mut [u8], NcStatus> {
         match &mut self.contents {
             TextureContents::Pixels(bytes) => bytes.writable(),
             TextureContents::Imported { .. } => Err(RENDER_E_PERMISSION),
+            #[cfg(feature = "extended-rendering")]
+            TextureContents::Levels { .. } => Err(RENDER_E_PERMISSION),
         }
     }
     fn spare(&self, charge: Rc<ByteCharge>) -> Result<Self, NcStatus> {

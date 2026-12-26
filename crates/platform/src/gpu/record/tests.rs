@@ -980,7 +980,14 @@ fn sampled_and_uniform_versions_are_captured_per_draw() {
     .unwrap();
     assert_eq!(VALIDATED.get(), 3);
     device
-        .bind_texture(view.as_com_mut(), GpuShaderStage::Fragment, 0, texture.as_com_ref(), sampler.as_com_ref())
+        .bind_texture(
+            view.as_com_mut(),
+            GpuShaderStage::Fragment,
+            0,
+            texture.as_com_ref(),
+            Default::default(),
+            sampler.as_com_ref(),
+        )
         .into_result()
         .unwrap();
     let a = floats(&[1.0; 4]);
@@ -1023,8 +1030,8 @@ fn sampled_and_uniform_versions_are_captured_per_draw() {
         assert_eq!((data.offset(), data.byte_len()), (256, 16));
         assert_eq!(data.bytes(), expected);
     }
-    assert_eq!(first.textures[0].texture.pixels().unwrap().as_slice(), [255; 4]);
-    assert_eq!(last.textures[0].texture.pixels().unwrap().as_slice(), [0; 4]);
+    assert_eq!(first.textures[0].texture.pixels().unwrap(), [255; 4]);
+    assert_eq!(last.textures[0].texture.pixels().unwrap(), [0; 4]);
     drop((block, owner));
     assert_eq!(device.recording_usage(factory.as_com_ref()).unwrap().0, 0);
     assert_eq!(device.live_bytes(factory.as_com_ref()).unwrap(), 0);
@@ -1117,7 +1124,7 @@ fn pending_draw_capacity_tracks_the_selected_binding_kinds() {
                     .unwrap();
                 let sampler = device.create_sampler(factory.as_com_ref(), GpuSamplerDesc::default()).into_result().unwrap();
                 device
-                    .bind_texture(view.as_com_mut(), stage, 0, texture.as_com_ref(), sampler.as_com_ref())
+                    .bind_texture(view.as_com_mut(), stage, 0, texture.as_com_ref(), Default::default(), sampler.as_com_ref())
                     .into_result()
                     .unwrap();
                 (texture, sampler)
@@ -2273,10 +2280,17 @@ fn first_missing_binding_in_each_stage_is_rejected() {
             let status = if sampled {
                 let last = limits.textures_per_stage - 1;
                 device
-                    .bind_texture(view.as_com_mut(), stage, last, texture.as_com_ref(), sampler.as_com_ref())
+                    .bind_texture(view.as_com_mut(), stage, last, texture.as_com_ref(), Default::default(), sampler.as_com_ref())
                     .into_result()
                     .unwrap();
-                device.bind_texture(view.as_com_mut(), stage, last + 1, texture.as_com_ref(), sampler.as_com_ref())
+                device.bind_texture(
+                    view.as_com_mut(),
+                    stage,
+                    last + 1,
+                    texture.as_com_ref(),
+                    Default::default(),
+                    sampler.as_com_ref(),
+                )
             } else {
                 let last = limits.uniform_blocks_per_stage - 1;
                 let buffer = crate::gpu::testing::bind_uniform(&mut device, factory.as_com_ref(), &mut view, stage, last, &[0; 16]).unwrap();
@@ -2392,11 +2406,128 @@ fn color_texture_rejects_comparison_sampler() {
         .unwrap();
     assert_eq!(
         device
-            .bind_texture(view.as_com_mut(), GpuShaderStage::Fragment, 0, texture.as_com_ref(), shadow.as_com_ref())
+            .bind_texture(
+                view.as_com_mut(),
+                GpuShaderStage::Fragment,
+                0,
+                texture.as_com_ref(),
+                Default::default(),
+                shadow.as_com_ref()
+            )
             .into_result(),
         Err(NC_E_INVALID_ARG)
     );
 
     assert_eq!(device.view_state(frame.as_com_mut()).into_result(), Ok(RenderViewState::Rejected));
     device.abort_frame(frame.as_com_mut()).into_result().unwrap();
+}
+
+/// Invalid selections fail on the COM call even if no draw follows.
+/// A rejected view cannot be reused for a subsequent boundary check.
+#[test]
+fn texture_view_validation_at_bind() {
+    use neocogi_com_sdk::{NC_E_INVALID_TAG, NC_E_OUT_OF_RANGE};
+    let mut device = new_device(ComArc::new(
+        neocogi_platform::render::compiler::CompilerObject::new(neocogi_platform::render::shader::ShaderTarget::Wgsl).unwrap(),
+    ));
+    let (_controller, factory) = resource_group(&mut device, RenderGroupLimits::default());
+    let desc = GpuTextureDesc::sampled_2d(Size { width: 1, height: 1 }, GpuTextureFormat::Rgba8Unorm, GpuBufferUpdate::Dynamic);
+    let texture = device
+        .create_texture(factory.as_com_ref(), desc, neocogi_com_sdk::ComOption::None)
+        .into_result()
+        .unwrap();
+    let sampler = device.create_sampler(factory.as_com_ref(), GpuSamplerDesc::default()).into_result().unwrap();
+    let default = desc.view();
+    assert_eq!(default.validate(desc), Ok(()));
+    for (selection, error) in [
+        (GpuTextureView { mip_count: 0, ..default }, NC_E_INVALID_ARG),
+        (GpuTextureView { mip_count: u32::MAX, ..default }, NC_E_OUT_OF_RANGE),
+        (GpuTextureView::level(1), NC_E_OUT_OF_RANGE),
+        (GpuTextureView::level(u32::MAX), NC_E_OUT_OF_RANGE),
+        (GpuTextureView { swizzle: [GpuSwizzle(6); 4], ..default }, NC_E_INVALID_TAG),
+        (GpuTextureView { swizzle: [GpuSwizzle::One; 4], ..default }, RENDER_E_UNSUPPORTED),
+    ] {
+        if error != RENDER_E_UNSUPPORTED {
+            assert_eq!(selection.validate(desc), Err(error));
+        }
+        let mut frame = device.begin_frame().into_result().unwrap();
+        let mut view = device.begin_view(frame.as_com_mut(), root(), factory.as_com_ref()).into_result().unwrap();
+        let result = device.bind_texture(
+            view.as_com_mut(),
+            GpuShaderStage::Fragment,
+            0,
+            texture.as_com_ref(),
+            selection,
+            sampler.as_com_ref(),
+        );
+        assert_eq!(result.into_result(), Err(error));
+        // Generated ABI enum checks run before dispatch. Only a command
+        // that reaches the recorder can change the state of this view.
+        let expected = if error == NC_E_INVALID_TAG {
+            RenderViewState::Recording
+        } else {
+            RenderViewState::Rejected
+        };
+        assert_eq!(device.view_state(frame.as_com_mut()).into_result(), Ok(expected), "{selection:?}");
+        device.abort_frame(frame.as_com_mut()).into_result().unwrap();
+    }
+}
+
+/// No intervening resource call should be needed to collect a dropped
+/// registration before a selected backing can reserve its four bytes.
+#[cfg(feature = "extended-rendering")]
+#[test]
+fn mip_selection_reclaims_dropped_registrations_on_draw() {
+    let mut device = Fixture::new(crate::gpu::testing::Core::new()).unwrap();
+    let limits = RenderGroupLimits {
+        live_bytes: 1 << 20,
+        ..Default::default()
+    };
+    let (_controller, factory) = resource_group(&mut device, limits);
+    let stage = GpuShaderStage::Fragment;
+    let pipeline = make_pipeline(
+        &mut device,
+        &factory,
+        "(module (texture image fragment 0)
+         (vertex vs ((i u32 (builtin vertex_index))) (returns vec4 (builtin position)) (return (vec4 (f32 i) 0.0 0.5 1.0)))
+         (fragment fs () (returns vec4 (location 0)) (return (sample image (vec2 0.5)))))",
+        vec![],
+        vec![],
+        vec![GpuShaderBinding {
+            stage,
+            slot: 0,
+            kind: GpuBindingKind::SampledTexture,
+        }],
+    );
+    let desc = GpuTextureDesc {
+        mip_count: 2,
+        ..GpuTextureDesc::sampled_2d(Size { width: 2, height: 2 }, GpuTextureFormat::Rgba8Unorm, GpuBufferUpdate::Dynamic)
+    };
+    let texture = device
+        .create_texture(factory.as_com_ref(), desc, neocogi_com_sdk::ComOption::None)
+        .into_result()
+        .unwrap();
+    let sampler = device.create_sampler(factory.as_com_ref(), GpuSamplerDesc::default()).into_result().unwrap();
+    let mut frame = device.begin_frame().into_result().unwrap();
+    let mut view = device.begin_view(frame.as_com_mut(), root(), factory.as_com_ref()).into_result().unwrap();
+    device.bind_pipeline(view.as_com_mut(), pipeline.as_com_ref()).into_result().unwrap();
+    device
+        .bind_texture(
+            view.as_com_mut(),
+            stage,
+            0,
+            texture.as_com_ref(),
+            GpuTextureView::level(1),
+            sampler.as_com_ref(),
+        )
+        .into_result()
+        .unwrap();
+    let used = device.live_bytes(factory.as_com_ref()).unwrap();
+    let temporary = positions(&mut device, &factory, vec![0; (limits.live_bytes - used) as usize]);
+    assert_eq!(device.live_bytes(factory.as_com_ref()).unwrap(), limits.live_bytes);
+    drop(temporary);
+    device.draw(view.as_com_mut(), 3, 1, 0).into_result().unwrap();
+    assert_eq!(device.live_bytes(factory.as_com_ref()).unwrap(), used + 4);
+    device.cancel_view(view.as_com_mut()).into_result().unwrap();
+    assert_eq!(device.live_bytes(factory.as_com_ref()).unwrap(), used);
 }

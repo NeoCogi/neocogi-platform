@@ -1084,7 +1084,14 @@ fn hdr_interpolation_probe() {
                 )
                 .into_result()?;
             encoder
-                .bind_texture(view.as_com_mut(), GpuShaderStage::Fragment, 1, image.as_com_ref(), sampler.as_com_ref())
+                .bind_texture(
+                    view.as_com_mut(),
+                    GpuShaderStage::Fragment,
+                    1,
+                    image.as_com_ref(),
+                    Default::default(),
+                    sampler.as_com_ref(),
+                )
                 .into_result()?;
             encoder.draw(view.as_com_mut(), 3, 1, 0).into_result()
         })

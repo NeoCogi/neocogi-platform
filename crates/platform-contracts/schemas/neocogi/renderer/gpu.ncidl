@@ -455,6 +455,33 @@ struct GpuTextureDesc {
     update: GpuBufferUpdate,
 }
 
+/// A channel or constant selected after a successful shader read.
+enum GpuSwizzle: u8 {
+    /// First component.
+    R,
+    /// Second component.
+    G,
+    /// Third component.
+    B,
+    /// Fourth component.
+    A,
+    /// Numeric zero.
+    Zero,
+    /// Numeric one.
+    One,
+}
+
+/// A by-value selection on a sampled binding. Mip addresses in the
+/// shader are relative to this selection. No resource handle is created.
+struct GpuTextureView {
+    /// First storage level made visible as shader level zero.
+    base_mip: u32,
+    /// Positive number of consecutive levels.
+    mip_count: u32,
+    /// Source channel for each output lane, in RGBA order.
+    swizzle: [GpuSwizzle; 4],
+}
+
 /// Rectangular volume expressed in texels at one level.
 struct GpuTextureRegion {
     /// Selected mip level.
@@ -917,7 +944,7 @@ interface IRenderEncoder: IRenderDriverBound {
     fn bind_instance_buffer(&mut self, view: &mut IRenderView, slot: u32, buffer: &IGpuBuffer,
                             stream: GpuVertexStreamInfo) -> ComResult<(), Status>;
     /// Install a sampled texture/sampler pair in a stage slot.
-    fn bind_texture(&mut self, view: &mut IRenderView, stage: GpuShaderStage, slot: u32, texture: &IGpuTexture, sampler: &IGpuSampler) -> ComResult<(), Status>;
+    fn bind_texture(&mut self, view: &mut IRenderView, stage: GpuShaderStage, slot: u32, texture: &IGpuTexture, selection: GpuTextureView, sampler: &IGpuSampler) -> ComResult<(), Status>;
     /// Observe fixed uniform storage; draws capture its selected completed write and exact range.
     fn bind_uniform_buffer(&mut self, view: &mut IRenderView, stage: GpuShaderStage, slot: u32, buffer: &IGpuBuffer, offset: u64, byte_len: u64) -> ComResult<(), Status>;
     /// Procedural drawing with no vertex or instance streams.

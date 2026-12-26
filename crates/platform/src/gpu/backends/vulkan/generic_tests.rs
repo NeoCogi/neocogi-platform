@@ -69,7 +69,7 @@ fn uncertain_upload_status_retains_owners_until_idle_and_rejects_reuse() {
         let error = match executor.upload_image(
             source.desc().size(),
             vk::Format::R8G8B8A8_UNORM,
-            Some(source.pixels().unwrap().as_slice()),
+            Some(source.pixels().unwrap()),
             Some(source.receipt()),
         ) {
             Ok(_) => panic!("injected observation failure must reject the upload"),
@@ -813,9 +813,16 @@ fn indexed_texture_case(operation: GpuBlendEquation, imported: bool) {
         .into_result()
         .unwrap();
     gpu.bind_pipeline(view.as_com_mut(), pipeline.as_com_ref()).into_result().unwrap();
-    gpu.bind_texture(view.as_com_mut(), GpuShaderStage::Fragment, 0, image.as_com_ref(), sampler.as_com_ref())
-        .into_result()
-        .unwrap();
+    gpu.bind_texture(
+        view.as_com_mut(),
+        GpuShaderStage::Fragment,
+        0,
+        image.as_com_ref(),
+        Default::default(),
+        sampler.as_com_ref(),
+    )
+    .into_result()
+    .unwrap();
     let white: Vec<_> = [1.0f32; 4].into_iter().flat_map(f32::to_le_bytes).collect();
     let _uniform = crate::gpu::testing::bind_uniform(&mut gpu, resources.as_com_ref(), &mut view, GpuShaderStage::Fragment, 0, &white).unwrap();
     gpu.push_view(view.as_com_mut(), Rect { x: 0, y: 0, width: 4, height: 8 })
@@ -834,9 +841,16 @@ fn indexed_texture_case(operation: GpuBlendEquation, imported: bool) {
             .into_result()
             .unwrap();
         let image_b = import_native_image(&mut gpu, &resources, &mut executor, pixel);
-        gpu.bind_texture(view.as_com_mut(), GpuShaderStage::Fragment, 0, image_b.as_com_ref(), sampler.as_com_ref())
-            .into_result()
-            .unwrap();
+        gpu.bind_texture(
+            view.as_com_mut(),
+            GpuShaderStage::Fragment,
+            0,
+            image_b.as_com_ref(),
+            Default::default(),
+            sampler.as_com_ref(),
+        )
+        .into_result()
+        .unwrap();
         Some(image_b)
     } else {
         crate::gpu::testing::write_pixels(&mut gpu, image.as_com_mut(), Rect { x: 0, y: 0, width: 2, height: 2 }, &[255; 16]).unwrap();
@@ -1059,12 +1073,7 @@ fn import_native_image(
 ) -> ComBox<IGpuTextureAbi> {
     let source = gpu.texture_snapshot(resources.as_com_ref(), pixel.as_com_ref()).unwrap();
     let native = executor
-        .create_image(
-            source.desc().size(),
-            vk::Format::R8G8B8A8_UNORM,
-            Some(source.pixels().unwrap().as_slice()),
-            None,
-        )
+        .create_image(source.desc().size(), vk::Format::R8G8B8A8_UNORM, Some(source.pixels().unwrap()), None)
         .unwrap();
     gpu.import_native(resources.as_com_ref(), native).unwrap()
 }

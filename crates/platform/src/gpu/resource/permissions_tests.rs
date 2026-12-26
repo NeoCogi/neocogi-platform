@@ -174,7 +174,7 @@ fn uploads_obey_permission_independently_of_creation_and_drawing() {
         let bytes = device.buffer_snapshot(resources.as_com_ref(), linear.as_com_ref()).unwrap();
         assert_eq!(bytes.bytes().as_slice(), if writable { &[9; 4] } else { &[0; 4] });
         let pixels = device.texture_snapshot(resources.as_com_ref(), texture.as_com_ref()).unwrap();
-        assert_eq!(pixels.pixels().unwrap().as_slice(), if writable { &[9; 4] } else { &[0; 4] });
+        assert_eq!(pixels.pixels().unwrap(), if writable { &[9; 4] } else { &[0; 4] });
     }
 }
 
@@ -344,12 +344,7 @@ fn denied_upload_preserves_initialized_storage_and_logical_capacity() {
         &[0; 4]
     );
     assert_eq!(
-        device
-            .texture_snapshot(resources.as_com_ref(), texture.as_com_ref())
-            .unwrap()
-            .pixels()
-            .unwrap()
-            .as_slice(),
+        device.texture_snapshot(resources.as_com_ref(), texture.as_com_ref()).unwrap().pixels().unwrap(),
         &[0; 4]
     );
 }

@@ -355,6 +355,7 @@ impl IRenderEncoder for Device {
         _stage: GpuShaderStage,
         _slot: u32,
         _texture: ComRef<'_, IGpuTextureAbi>,
+        _selection: GpuTextureView,
         _sampler: ComRef<'_, IGpuSamplerAbi>,
     ) -> ComResult<(), NcStatus> {
         ComResult::Err(NC_E_INVALID_ARG)

@@ -7,6 +7,10 @@ pub(crate) struct TextureObject<B: NativeResources> {
     pub(crate) domain: Rc<ResourceGroup<B>>,
     /// All revisions share shape, format and access policy.
     storage: VersionedStorage<TextureVersion<B>>,
+    /// Non-owning lookup for simultaneously captured intervals of
+    /// this exact head. Never pins a slot or retains a quota charge.
+    #[cfg(feature = "extended-rendering")]
+    views: Vec<LevelSelection<B>>,
     /// Public registration quota independent of retained physical contents.
     _owner: ResourceCharge,
 }
@@ -70,6 +74,8 @@ impl<B: NativeResources> TextureObject<B> {
         Ok(Self {
             domain: domain.clone(),
             storage,
+            #[cfg(feature = "extended-rendering")]
+            views: Vec::new(),
             _owner: owner,
         })
     }
@@ -79,6 +85,8 @@ impl<B: NativeResources> TextureObject<B> {
         Self {
             domain,
             storage: VersionedStorage::immutable(value),
+            #[cfg(feature = "extended-rendering")]
+            views: Vec::new(),
             _owner: owner,
         }
     }
@@ -103,7 +111,12 @@ impl<B: NativeResources> TextureObject<B> {
                     dest[target..target + upload.width].copy_from_slice(&upload.bytes[start..start + upload.width]);
                 }
             }
-        })
+        })?;
+        // Only a successful mutation replaces the head. Live recorded
+        // selections still own their original version and its charge.
+        #[cfg(feature = "extended-rendering")]
+        self.views.clear();
+        Ok(())
     }
 }
 
@@ -217,5 +230,76 @@ impl TextureUpload {
             width: width as usize,
             rows: rows as usize,
         })
+    }
+}
+
+/// Weak cache entry for a subrange. Its native allocation is shared
+/// across slots, stages and blocks while any capture is still live.
+#[cfg(feature = "extended-rendering")]
+struct LevelSelection<B: NativeResources> {
+    /// First logical storage level. Combined with the selected count
+    /// this uniquely identifies the contiguous mip payload.
+    base: u32,
+    /// The selection owns no registration and disappears with its
+    /// final logical capture. Physical retirement retains its receipt.
+    version: Weak<TextureVersion<B>>,
+}
+
+#[cfg(feature = "extended-rendering")]
+impl<B: NativeResources> ResourceManager<B> {
+    /// Capture the exact current revision with levels relative to a new
+    /// base. Native drivers reupload only this interval from the shared
+    /// canonical payload. No GL object parameters on the root are changed.
+    pub(crate) fn select_mips(&mut self, handle: &Binding<IGpuTextureAbi>, selection: GpuTextureView) -> Result<Rc<TextureVersion<B>>, NcStatus> {
+        let texture = self.gpu_textures.resolve(handle)?;
+        let source = texture.texture()?;
+        let desc = source.desc();
+        selection.validate(desc)?;
+        if let Some(v) = texture
+            .views
+            .iter()
+            .filter(|e| e.base == selection.base_mip)
+            .filter_map(|e| e.version.upgrade())
+            .find(|v| v.desc().mip_count == selection.mip_count)
+        {
+            return Ok(v);
+        }
+        let first = desc.level(selection.base_mip)?;
+        let [width, height, depth_or_layers] = first.extent;
+        let selected = GpuTextureDesc {
+            width,
+            height,
+            depth_or_layers,
+            mip_count: selection.mip_count,
+            update: GpuBufferUpdate::Static,
+            usage: GpuTextureUsage::SAMPLED,
+            ..desc
+        };
+        let len = selected.texture_bytes(first.total - first.offset)? as usize;
+        let bytes = first.offset as usize..first.offset as usize + len;
+        if source.pixels().and_then(|data| data.get(bytes.clone())).is_none() {
+            return Err(RENDER_E_UNSUPPORTED);
+        }
+        let charge = Rc::new(texture.domain.account.bytes(len)?);
+        let source = source.clone();
+        let current = Rc::new(TextureVersion {
+            core: source.core.clone(),
+            key: self.content_key()?,
+            desc: selected,
+            dirty: Cell::new(false),
+            contents: TextureContents::Levels { source, bytes },
+            native: NativeSlot::default(),
+            charge,
+        });
+        let views = &mut self.gpu_textures.resolve_mut(handle)?.views;
+        // At most one live entry per distinct interval. Prune expired
+        // entries before reserving, so repeated failed draws cannot grow it.
+        views.retain(|e| e.version.strong_count() > 0);
+        views.try_reserve(1).map_err(|_| NC_E_OUT_OF_MEMORY)?;
+        views.push(LevelSelection {
+            base: selection.base_mip,
+            version: Rc::downgrade(&current),
+        });
+        Ok(current)
     }
 }

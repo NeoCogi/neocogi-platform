@@ -141,7 +141,7 @@ impl NativeResources for Backend {
             } else {
                 vk::Format::R8G8B8A8_UNORM
             },
-            source.pixels().ok_or("missing texture pixels")?.as_slice(),
+            source.pixels().ok_or("missing texture pixels")?,
             Some(source.receipt()),
         )
     }
@@ -1336,7 +1336,7 @@ impl Executor {
             return Err("Vulkan graphics executor is unavailable".into());
         }
         let upload = native.upload.as_ref().ok_or("immutable texture has no writable upload storage")?;
-        let pixels = source.pixels().map(|bytes| bytes.as_slice()).ok_or("imported image cannot be updated")?;
+        let pixels = source.pixels().ok_or("imported image cannot be updated")?;
         upload.overwrite(pixels.len(), Some(pixels))?;
         self.upload_image_storage(
             native.native.clone(),

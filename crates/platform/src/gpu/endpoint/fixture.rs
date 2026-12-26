@@ -736,9 +736,90 @@ fn static_texture_data_covers_exactly_the_declared_levels() {
                     let texture = result.unwrap();
                     assert_eq!(device.live_bytes(group.as_com_ref()).unwrap(), len as u64);
                     let image = device.texture_snapshot(group.as_com_ref(), texture.as_com_ref()).unwrap();
-                    assert_eq!(image.pixels().unwrap().as_slice(), vec![5; n]);
+                    assert_eq!(image.pixels().unwrap(), vec![5; n]);
                 }
             }
         }
     }
+}
+
+/// A capture shares its source's CPU payload. Matching selections use
+/// one charged native backing. Updates publish a distinct version.
+#[cfg(feature = "extended-rendering")]
+#[test]
+fn mip_captures_share_live_views_and_survive_replacement() {
+    use crate::gpu::testing;
+    use neocogi_com_sdk::ComOption;
+    let mut device = TestDevice::<testing::Backend>::new(testing::Core::new()).unwrap();
+    let owner = device.group(Default::default(), Default::default()).unwrap();
+    let group = owner.resources().into_result().unwrap();
+    let desc = GpuTextureDesc {
+        mip_count: 3,
+        ..GpuTextureDesc::sampled_2d(Size { width: 5, height: 3 }, GpuTextureFormat::Rgba8Unorm, GpuBufferUpdate::Dynamic)
+    };
+    let source = crate::gpu::source::Bytes::source((0..72).collect());
+    let mut texture = device
+        .create_texture(group.as_com_ref(), desc, ComOption::Some(source.as_com_ref()))
+        .into_result()
+        .unwrap();
+    let handle = device.tables().gpu_textures.binding(texture.as_com_ref()).unwrap();
+    let view = GpuTextureView {
+        base_mip: 1,
+        mip_count: 2,
+        ..Default::default()
+    };
+    let original = device.texture_snapshot(group.as_com_ref(), texture.as_com_ref()).unwrap();
+    let a = device.local().unwrap().resources.select_mips(&handle, view).unwrap();
+    let b = device.local().unwrap().resources.select_mips(&handle, view).unwrap();
+    assert!(Rc::ptr_eq(&a, &b));
+    assert_eq!(a.desc().size(), Size { width: 2, height: 1 });
+    assert_eq!(a.desc().mip_count, 2);
+    assert_eq!(a.pixels().unwrap().as_ptr(), original.pixels().unwrap()[60..].as_ptr());
+    assert_eq!(device.live_bytes(group.as_com_ref()).unwrap(), 72 + 12);
+    testing::write_mip(&mut device, texture.as_com_mut(), 2, Rect { x: 0, y: 0, width: 1, height: 1 }, &[255; 4]).unwrap();
+    let c = device.local().unwrap().resources.select_mips(&handle, view).unwrap();
+    assert!(!Rc::ptr_eq(&a, &c));
+    assert_ne!(a.key, c.key);
+    assert_eq!(&a.pixels().unwrap()[8..], &[68, 69, 70, 71]);
+    assert_eq!(&c.pixels().unwrap()[8..], &[255; 4]);
+    assert_eq!(device.live_bytes(group.as_com_ref()).unwrap(), 2 * (72 + 12));
+    drop((texture, original));
+    assert!(matches!(
+        device.local().unwrap().resources.select_mips(&handle, view),
+        Err(neocogi_com_sdk::NC_E_DROPPED)
+    ));
+    assert_eq!(device.live_bytes(group.as_com_ref()).unwrap(), 2 * (72 + 12));
+    drop((a, b, c));
+    assert_eq!(device.live_bytes(group.as_com_ref()).unwrap(), 0);
+}
+
+/// A failed selection consumes no storage. The cache cannot keep an
+/// expired view charged or suppress reuse of an idle source slot.
+#[cfg(feature = "extended-rendering")]
+#[test]
+fn mip_view_admission_is_bounded_by_live_bytes() {
+    use crate::gpu::testing;
+    use neocogi_com_sdk::{ComOption, NC_E_OUT_OF_RANGE};
+    let mut device = TestDevice::<testing::Backend>::new(testing::Core::new()).unwrap();
+    let owner = device
+        .group(RenderGroupLimits { live_bytes: 80, ..Default::default() }, Default::default())
+        .unwrap();
+    let group = owner.resources().into_result().unwrap();
+    let desc = GpuTextureDesc {
+        mip_count: 3,
+        ..GpuTextureDesc::sampled_2d(Size { width: 5, height: 3 }, GpuTextureFormat::Rgba8Unorm, GpuBufferUpdate::Dynamic)
+    };
+    let texture = device.create_texture(group.as_com_ref(), desc, ComOption::None).into_result().unwrap();
+    let handle = device.tables().gpu_textures.binding(texture.as_com_ref()).unwrap();
+    let a = device.local().unwrap().resources.select_mips(&handle, GpuTextureView::level(2)).unwrap();
+    assert!(matches!(
+        device.local().unwrap().resources.select_mips(&handle, GpuTextureView::level(1)),
+        Err(NC_E_OUT_OF_RANGE)
+    ));
+    assert_eq!(device.live_bytes(group.as_com_ref()).unwrap(), 76);
+    drop(a);
+    let b = device.local().unwrap().resources.select_mips(&handle, GpuTextureView::level(1)).unwrap();
+    assert_eq!(device.live_bytes(group.as_com_ref()).unwrap(), 80);
+    drop(b);
+    assert_eq!(device.live_bytes(group.as_com_ref()).unwrap(), 72);
 }

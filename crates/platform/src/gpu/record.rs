@@ -484,6 +484,9 @@ struct BoundTexture {
     slot: u32,
     /// Checked weak sampled texture construction proof.
     texture: Binding<IGpuTextureAbi>,
+    /// Base and length validated against immutable storage at bind.
+    #[cfg(feature = "extended-rendering")]
+    selection: GpuTextureView,
     /// Checked weak sampler construction proof.
     sampler: Binding<IGpuSamplerAbi>,
 }
@@ -678,6 +681,8 @@ impl<B: crate::gpu::native::NativeResources> Recorder<B> {
                 return Err(NC_E_INVALID_ARG);
             }
         }
+        let state = self.stack.current();
+        let empty = count == 0 || instances == 0 || state.clip.width == 0 || state.clip.height == 0;
         for binding in &pipeline.bindings {
             match binding.kind {
                 GpuBindingKind::Uniform(byte_len) => {
@@ -720,6 +725,14 @@ impl<B: crate::gpu::native::NativeResources> Recorder<B> {
                         same_domain(&self.domain, &sampler.domain)?;
                         Ok::<_, NcStatus>(sampler.current.clone())
                     }?;
+                    // Recheck every recording input even on an empty draw.
+                    // Only materialized draws need a selected backing.
+                    #[cfg(feature = "extended-rendering")]
+                    let texture = if !empty && (bound.selection.base_mip != 0 || bound.selection.mip_count != texture.desc().mip_count) {
+                        resources.select_mips(&bound.texture, bound.selection)?
+                    } else {
+                        texture
+                    };
                     textures.push(SampledBinding {
                         stage: bound.stage,
                         slot: bound.slot,
@@ -729,8 +742,7 @@ impl<B: crate::gpu::native::NativeResources> Recorder<B> {
                 }
             }
         }
-        let state = self.stack.current();
-        if count == 0 || instances == 0 || state.clip.width == 0 || state.clip.height == 0 {
+        if empty {
             return Ok(());
         }
         self.commands.try_reserve_exact(1).map_err(|_| NC_E_OUT_OF_MEMORY)?;
@@ -805,6 +817,7 @@ impl<B: crate::gpu::native::NativeResources> Recorder<B> {
         stage: GpuShaderStage,
         slot: u32,
         texture: ComRef<'_, IGpuTextureAbi>,
+        selection: GpuTextureView,
         sampler: ComRef<'_, IGpuSamplerAbi>,
     ) -> Result<(), NcStatus> {
         stage_slot(stage, slot, B::binding_limits(&self.domain.target.core).textures)?;
@@ -813,7 +826,12 @@ impl<B: crate::gpu::native::NativeResources> Recorder<B> {
         {
             let texture = resources.gpu_textures.resolve(&texture)?;
             same_domain(&self.domain, &texture.domain)?;
-            if !texture.texture()?.desc().usage.contains(GpuTextureUsage::SAMPLED) {
+            let desc = texture.texture()?.desc();
+            selection.validate(desc)?;
+            if selection.swizzle != GpuTextureView::IDENTITY {
+                return Err(RENDER_E_UNSUPPORTED);
+            }
+            if !desc.usage.contains(GpuTextureUsage::SAMPLED) {
                 return Err(RENDER_E_PERMISSION);
             }
         }
@@ -824,7 +842,14 @@ impl<B: crate::gpu::native::NativeResources> Recorder<B> {
         if matches!(state.current.desc().compare, neocogi_com_sdk::ComOption::Some(_)) {
             return Err(NC_E_INVALID_ARG);
         }
-        let next = BoundTexture { stage, slot, texture, sampler };
+        let next = BoundTexture {
+            stage,
+            slot,
+            texture,
+            sampler,
+            #[cfg(feature = "extended-rendering")]
+            selection,
+        };
         if let Some(bound) = self.textures.iter_mut().find(|bound| bound.stage == stage && bound.slot == slot) {
             *bound = next;
         } else {

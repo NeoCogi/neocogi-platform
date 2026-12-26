@@ -305,7 +305,7 @@ impl<T: Observe> IRenderEncoder for Observed<T> {
             range_index: u32,
             instances: u32,
         ) -> ();
-        bind_texture(view: ComMut<'_, IRenderViewAbi>, stage: GpuShaderStage, slot: u32, texture: ComRef<'_, IGpuTextureAbi>, sampler: ComRef<'_, IGpuSamplerAbi>) -> ();
+        bind_texture(view: ComMut<'_, IRenderViewAbi>, stage: GpuShaderStage, slot: u32, texture: ComRef<'_, IGpuTextureAbi>, selection:GpuTextureView, sampler: ComRef<'_, IGpuSamplerAbi>) -> ();
         bind_uniform_buffer(view: ComMut<'_, IRenderViewAbi>, stage: GpuShaderStage, slot: u32, buffer: ComRef<'_, IGpuBufferAbi>, offset: u64, byte_len: u64) -> ();
         draw(view: ComMut<'_, IRenderViewAbi>, vertices: u32, instances: u32, first_vertex: u32) -> ();
         clear_color(view: ComMut<'_, IRenderViewAbi>, rgba: u32) -> ();

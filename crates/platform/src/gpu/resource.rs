@@ -254,6 +254,16 @@ impl<I: ComInterface, T> Table<I, T> {
             .map(|(_, v)| v)
             .ok_or(NC_E_DROPPED)
     }
+    /// Resolve an exclusive table entry from exactly the weak generation
+    /// authenticated at bind time, including after object address reuse.
+    #[cfg(feature = "extended-rendering")]
+    pub(crate) fn resolve_mut(&mut self, key: &Binding<I>) -> Result<&mut T, NcStatus> {
+        self.entries
+            .get_mut(&key.object)
+            .filter(|(m, _)| key.live() && Weak::ptr_eq(m, &key.lifetime))
+            .map(|(_, v)| v)
+            .ok_or(NC_E_DROPPED)
+    }
     /// Test observation uses the same lifetime rule as a direct handle lookup.
     #[cfg(any(test, feature = "test-support"))]
     pub(crate) fn contains(&self, key: usize) -> bool {
@@ -261,6 +271,12 @@ impl<I: ComInterface, T> Table<I, T> {
     }
 }
 impl<I, T> Table<I, T> {
+    /// One marker belongs to the table and one to each live generation.
+    /// This check never walks the allocation or calls a destructor.
+    fn has_dropped(&self) -> bool {
+        self.entries.len() + 1 > Rc::strong_count(&self.live)
+    }
+
     /// Remove dead registrations before charging more resources.
     pub(crate) fn collect(&mut self) {
         self.collect_with(|_| ());
@@ -271,7 +287,7 @@ impl<I, T> Table<I, T> {
     fn collect_with(&mut self, mut removed: impl FnMut(&T)) {
         // Clean tables take constant time, including during bulk creation.
         // Dropping an allocation can in turn release another public handle.
-        if self.entries.len() + 1 == Rc::strong_count(&self.live) {
+        if !self.has_dropped() {
             return;
         }
         // Scanning capacity on every temporary release is costly after a
@@ -282,7 +298,7 @@ impl<I, T> Table<I, T> {
         {
             removed(&entry.remove().1);
         }
-        while self.entries.len() + 1 > Rc::strong_count(&self.live) {
+        while self.has_dropped() {
             self.entries.retain(|_, (m, value)| {
                 if m.strong_count() == 0 {
                     removed(value);
@@ -419,6 +435,22 @@ impl<B: NativeResources> ResourceManager<B> {
     #[cfg(test)]
     pub(crate) fn fail_next_vertex_registration(&mut self) {
         self.vertices.fail_next_reservation = true;
+    }
+
+    /// Extended draws can allocate selected mip images and converted
+    /// streams. Check the tables that can release live byte charges
+    /// before walking mappings or converted streams on the draw path.
+    #[cfg(feature = "extended-rendering")]
+    pub(crate) fn has_dropped_resources(&self) -> bool {
+        self.buffers.has_dropped()
+            || self.vertices.has_dropped()
+            || self.geometries.has_dropped()
+            || self.gpu_textures.has_dropped()
+            || self.maps.has_dropped()
+            || self.samplers.has_dropped()
+            || self.pipelines.has_dropped()
+            || self.shaders.has_dropped()
+            || self.surfaces.has_dropped()
     }
 
     /// Reclaim dead entries before quota-sensitive operations and during maintenance.
@@ -698,6 +730,15 @@ pub struct TextureVersion<B: NativeResources> {
 enum TextureContents<B: NativeResources> {
     /// Complete initialized pixels; writes require exclusive idle-slot ownership.
     Pixels(VersionBytes),
+    /// A selected interval of a single authored revision. A view never
+    /// points to another view. Only direct registrations can be selected.
+    #[cfg(feature = "extended-rendering")]
+    Levels {
+        /// Keeps canonical CPU bytes immutable across later updates.
+        source: Rc<TextureVersion<B>>,
+        /// Validated contiguous mip interval relative to the root payload.
+        bytes: std::ops::Range<usize>,
+    },
     /// Import checks that the image belongs to this core. Only the native image is retained.
     Imported {
         /// Actual independently owned native pixels.
@@ -706,9 +747,11 @@ enum TextureContents<B: NativeResources> {
 }
 impl<B: NativeResources> TextureVersion<B> {
     /// Imported images have no CPU contents and reject uploads and CPU reads.
-    pub fn pixels(&self) -> Option<&VersionBytes> {
+    pub fn pixels(&self) -> Option<&[u8]> {
         match &self.contents {
-            TextureContents::Pixels(bytes) => Some(bytes),
+            TextureContents::Pixels(bytes) => Some(bytes.as_slice()),
+            #[cfg(feature = "extended-rendering")]
+            TextureContents::Levels { source, bytes } => source.pixels()?.get(bytes.clone()),
             TextureContents::Imported { .. } => None,
         }
     }
@@ -717,6 +760,8 @@ impl<B: NativeResources> TextureVersion<B> {
         match &self.contents {
             TextureContents::Imported { image } => Some(image),
             TextureContents::Pixels(_) => None,
+            #[cfg(feature = "extended-rendering")]
+            TextureContents::Levels { .. } => None,
         }
     }
     /// No passive source expiry or COM owner is retained in native work.

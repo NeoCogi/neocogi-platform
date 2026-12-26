@@ -138,6 +138,13 @@ impl<B: NativeResources, D: Driver<B>> Device<B, D> {
             self.render.reject_draw(view, error.status);
             return Err(error.status);
         }
+        // Storage selection can release handles. Run destructors before
+        // the final frame, permission and binding checks. A destructor
+        // can also release a resource from a table already visited.
+        #[cfg(feature = "extended-rendering")]
+        while self.resources.has_dropped_resources() {
+            self.collect();
+        }
         self.render.command(view, |_, r| r.draw(&mut self.resources, request))
     }
 }
@@ -620,9 +627,10 @@ impl<B: NativeResources, D: Driver<B>> IRenderEncoder for Device<B, D> {
         stage: GpuShaderStage,
         slot: u32,
         texture: ComRef<'_, IGpuTextureAbi>,
+        selection: GpuTextureView,
         sampler: ComRef<'_, IGpuSamplerAbi>,
     ) -> ComResult<(), NcStatus> {
-        self.command(view, |resources, _, r| r.bind_texture(resources, stage, slot, texture, sampler))
+        self.command(view, |resources, _, r| r.bind_texture(resources, stage, slot, texture, selection, sampler))
     }
     fn bind_uniform_buffer(
         &mut self,

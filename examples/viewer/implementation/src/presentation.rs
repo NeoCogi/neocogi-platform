@@ -469,6 +469,7 @@ impl Graphics {
                     GpuShaderStage::Fragment,
                     0,
                     gpu_material.texture.as_com_ref(),
+                    Default::default(),
                     self.sampler.as_com_ref(),
                 )
                 .into_result()?;
@@ -510,6 +511,7 @@ impl Graphics {
                 GpuShaderStage::Fragment,
                 1,
                 self.environment.as_com_ref(),
+                Default::default(),
                 self.sampler.as_com_ref(),
             )
             .into_result()

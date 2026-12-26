@@ -113,9 +113,16 @@ fn image_block(host: &mut IRenderDeviceWrapper, resources: &ComArc<IRenderResour
         .into_result()
         .unwrap();
     host.bind_pipeline(view.as_com_mut(), pipeline.as_com_ref()).into_result().unwrap();
-    host.bind_texture(view.as_com_mut(), GpuShaderStage::Fragment, 0, imported.as_com_ref(), sampler.as_com_ref())
-        .into_result()
-        .unwrap();
+    host.bind_texture(
+        view.as_com_mut(),
+        GpuShaderStage::Fragment,
+        0,
+        imported.as_com_ref(),
+        Default::default(),
+        sampler.as_com_ref(),
+    )
+    .into_result()
+    .unwrap();
     host.draw(view.as_com_mut(), 3, 1, 0).into_result().unwrap();
     host.end_view(view.as_com_mut()).into_result().unwrap();
     let block = host.take_block(frame.as_com_mut()).into_result().unwrap();

@@ -40,7 +40,15 @@ fn block_fragment(
         )
         .into_result()
         .unwrap();
-    record_fragment(gpu, resources, root, texture.as_com_ref(), Default::default(), expression)
+    record_fragment(
+        gpu,
+        resources,
+        root,
+        texture.as_com_ref(),
+        &[Default::default()],
+        Default::default(),
+        expression,
+    )
 }
 
 /// Sample an existing texture through actual shader/pipeline and COM recording calls.
@@ -50,7 +58,15 @@ pub fn buffer_block(
     root: Rect,
     texture: ComRef<'_, IGpuTextureAbi>,
 ) -> ComBox<IRenderViewBlockAbi> {
-    record_fragment(gpu, resources, root, texture, Default::default(), "(sample image (. v uv))")
+    record_fragment(
+        gpu,
+        resources,
+        root,
+        texture,
+        &[Default::default()],
+        Default::default(),
+        "(sample image (. v uv))",
+    )
 }
 
 /// Recording owns immutable snapshots independently of how the caller created its texture.
@@ -59,17 +75,20 @@ fn record_fragment(
     resources: &ComArc<IRenderResourcesAbi>,
     root: Rect,
     texture: ComRef<'_, IGpuTextureAbi>,
+    selections: &[GpuTextureView],
     sampling: GpuSamplerDesc,
     expression: &str,
 ) -> ComBox<IRenderViewBlockAbi> {
+    let second = if selections.len() == 2 { "(texture other fragment 1)" } else { "" };
     let source = r#"(module
-  (texture image fragment 0)
+  (texture image fragment 0) OTHER
   (fn origin ((m mat2)) (returns ivec2) (return (ivec2 (index m 0))))
   (struct V (p vec4 (builtin position)) (uv vec2 (location 0)))
   (vertex vs ((i u32 (builtin vertex_index))) (returns V)
     (let p ((array vec2 3) (vec2 (- 1.0) (- 1.0)) (vec2 3.0 (- 1.0)) (vec2 (- 1.0) 3.0)))
     (return (V (vec4 (index p i) 0.0 1.0) (+ (* (index p i) (vec2 0.5 (- 0.5))) (vec2 0.5)))))
   (fragment fs ((v V)) (returns vec4 (location 0)) (return REPLACEMENT)))"#
+        .replace("OTHER", second)
         .replace("REPLACEMENT", expression);
     let code = Bytes::source(source.into_bytes());
     let vs = gpu
@@ -89,11 +108,13 @@ fn record_fragment(
         )
         .unwrap();
     let desc = PipelineDesc {
-        bindings: vec![GpuShaderBinding {
-            stage: GpuShaderStage::Fragment,
-            slot: 0,
-            kind: GpuBindingKind::SampledTexture,
-        }],
+        bindings: (0..selections.len() as u32)
+            .map(|slot| GpuShaderBinding {
+                stage: GpuShaderStage::Fragment,
+                slot,
+                kind: GpuBindingKind::SampledTexture,
+            })
+            .collect(),
         ..Default::default()
     }
     .source()
@@ -109,9 +130,18 @@ fn record_fragment(
         .into_result()
         .unwrap();
     gpu.bind_pipeline(view.as_com_mut(), pipeline.as_com_ref()).into_result().unwrap();
-    gpu.bind_texture(view.as_com_mut(), GpuShaderStage::Fragment, 0, texture, sampler.as_com_ref())
+    for (slot, &selection) in selections.iter().enumerate() {
+        gpu.bind_texture(
+            view.as_com_mut(),
+            GpuShaderStage::Fragment,
+            slot as u32,
+            texture,
+            selection,
+            sampler.as_com_ref(),
+        )
         .into_result()
         .unwrap();
+    }
     gpu.draw(view.as_com_mut(), 3, 1, 0).into_result().unwrap();
     gpu.end_view(view.as_com_mut()).into_result().unwrap();
     let block = gpu.take_block(frame.as_com_mut()).into_result().unwrap();
@@ -138,6 +168,9 @@ enum Read {
     /// Three distinguishable NPOT levels including one pitched patch.
     #[cfg(feature = "extended-rendering")]
     Mip(GpuMipmapFilter, &'static str),
+    /// Read two distinct subranges of one texture in the same shader.
+    #[cfg(feature = "extended-rendering")]
+    Pair,
 }
 impl LoadCase {
     /// Guarded failures must give exact zeros. Color rounding may
@@ -257,6 +290,12 @@ pub fn load_cases() -> Vec<LoadCase> {
             expected,
         });
     }
+    #[cfg(feature = "extended-rendering")]
+    cases.push(LoadCase {
+        name: "two views of one image",
+        operation: Read::Pair,
+        expected: [0, 128, 128, 255],
+    });
     cases
 }
 /// A fetch alone retains the pair. Filter probes always use a real sampler.
@@ -272,7 +311,7 @@ pub fn load_block(gpu: &mut IRenderDeviceWrapper, resources: &ComArc<IRenderReso
             &format!("(load image {coordinate})"),
         ),
         #[cfg(feature = "extended-rendering")]
-        Read::Mip(mipmap_filter, lod) => {
+        Read::Mip(..) | Read::Pair => {
             let desc = GpuTextureDesc {
                 mip_count: 3,
                 ..GpuTextureDesc::sampled_2d(Size { width: 5, height: 3 }, GpuTextureFormat::Rgba8Unorm, GpuBufferUpdate::Dynamic)
@@ -309,14 +348,32 @@ pub fn load_block(gpu: &mut IRenderDeviceWrapper, resources: &ComArc<IRenderReso
             )
             .into_result()
             .unwrap();
-            record_fragment(
-                gpu,
-                resources,
-                root,
-                texture.as_com_ref(),
-                GpuSamplerDesc { mipmap_filter, ..Default::default() },
-                &format!("(sample-level image (vec2 0.5) {lod})"),
-            )
+            if let Read::Mip(mipmap_filter, lod) = case.operation {
+                record_fragment(
+                    gpu,
+                    resources,
+                    root,
+                    texture.as_com_ref(),
+                    &[desc.view()],
+                    GpuSamplerDesc { mipmap_filter, ..Default::default() },
+                    &format!("(sample-level image (vec2 0.5) {lod})"),
+                )
+            } else {
+                // Level eight clamps to the last selected level (green).
+                // A relative fetch at level zero of the other view is blue.
+                record_fragment(
+                    gpu,
+                    resources,
+                    root,
+                    texture.as_com_ref(),
+                    &[GpuTextureView { mip_count: 2, ..Default::default() }, GpuTextureView::level(2)],
+                    GpuSamplerDesc {
+                        mipmap_filter: GpuMipmapFilter::Nearest,
+                        ..Default::default()
+                    },
+                    "(mix (sample-level image (vec2 0.5) 8.0) (load other (ivec2 0)) 0.5)",
+                )
+            }
         }
         Read::Filter(sampler, expression) => {
             let checker = Bytes::source(vec![0, 0, 0, 255, 255, 255, 255, 255, 255, 255, 255, 255, 0, 0, 0, 255]);
@@ -328,7 +385,7 @@ pub fn load_block(gpu: &mut IRenderDeviceWrapper, resources: &ComArc<IRenderReso
                 )
                 .into_result()
                 .unwrap();
-            record_fragment(gpu, resources, root, texture.as_com_ref(), sampler, expression)
+            record_fragment(gpu, resources, root, texture.as_com_ref(), &[Default::default()], sampler, expression)
         }
     }
 }
@@ -1099,7 +1156,7 @@ fn all_bindings(gpu: &mut IRenderDeviceWrapper, resources: &ComArc<IRenderResour
             .into_result()
             .unwrap();
         for slot in 0..textures {
-            gpu.bind_texture(view.as_com_mut(), stage, slot, image.as_com_ref(), sampler.as_com_ref())
+            gpu.bind_texture(view.as_com_mut(), stage, slot, image.as_com_ref(), Default::default(), sampler.as_com_ref())
                 .into_result()
                 .unwrap();
             bindings.push(GpuShaderBinding {
@@ -1184,7 +1241,7 @@ fn array_bindings(gpu: &mut IRenderDeviceWrapper, resources: &ComArc<IRenderReso
             )
             .into_result()
             .unwrap();
-        gpu.bind_texture(view.as_com_mut(), stage, slot, image.as_com_ref(), sampler.as_com_ref())
+        gpu.bind_texture(view.as_com_mut(), stage, slot, image.as_com_ref(), Default::default(), sampler.as_com_ref())
             .into_result()
             .unwrap();
         images.push(image);

@@ -265,6 +265,33 @@ the group after callbacks, then copy only active pixels. A dynamic upload
 preserves other pixels. A streamed upload zeroes them. Invalid pitches,
 short data, revoked authority and occupied slots leave the texture intact.
 
+### Selecting a mip interval
+
+Pass a `GpuTextureView` value in each `bind_texture` call. The default
+exposes only level zero. Use `desc.view()` for the complete chain,
+`GpuTextureView::level(2)` for the blue pixel above or an explicit
+nonempty interval for a subset.
+
+```rust
+let selection = GpuTextureView { base_mip: 1, mip_count: 2, ..Default::default() };
+encoder.bind_texture(view.as_com_mut(), GpuShaderStage::Fragment, 0,
+                     texture.as_com_ref(), selection, sampler.as_com_ref()).into_result()?;
+```
+
+Here shader level zero is the 2×1 image. Binding checks the interval
+against the texture and rejects invalid swizzle tags. Only the identity
+swizzle is currently supported. The binding keeps weak references to
+the resources. A nonempty draw captures the current texture revision.
+A complete selection uses that revision directly. A subrange shares
+its CPU bytes and charges the group for the selected levels of a
+separate native image. This allows simultaneous views of one texture
+even where base and maximum levels are texture parameters.
+
+Repeated captures of the same live interval and revision share the
+native image. The lookup itself holds only weak references. A successful
+upload clears the lookup and leaves recorded draws intact. The caller
+has no additional view handle to release.
+
 ### Sampler state
 
 `GpuSamplerDesc::default()` selects nearest filtering, disables mip
