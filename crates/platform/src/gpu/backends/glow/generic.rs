@@ -60,6 +60,12 @@ fn sampled_format(format: GpuTextureFormat) -> Option<(u32, u32, u32)> {
         #[cfg(feature = "extended-rendering")]
         GpuTextureFormat::Rgba16Float => (glow::RGBA16F, glow::RGBA, glow::HALF_FLOAT),
         #[cfg(feature = "extended-rendering")]
+        GpuTextureFormat::R32Float => (glow::R32F, glow::RED, glow::FLOAT),
+        #[cfg(feature = "extended-rendering")]
+        GpuTextureFormat::Rg32Float => (glow::RG32F, glow::RG, glow::FLOAT),
+        #[cfg(feature = "extended-rendering")]
+        GpuTextureFormat::Rgba32Float => (glow::RGBA32F, glow::RGBA, glow::FLOAT),
+        #[cfg(feature = "extended-rendering")]
         GpuTextureFormat::Rgb10A2Unorm => (glow::RGB10_A2, glow::RGBA, glow::UNSIGNED_INT_2_10_10_10_REV),
         #[cfg(feature = "extended-rendering")]
         GpuTextureFormat::R11G11B10Float => (glow::R11F_G11F_B10F, glow::RGB, glow::UNSIGNED_INT_10F_11F_11F_REV),

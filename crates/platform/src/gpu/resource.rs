@@ -811,6 +811,12 @@ pub struct ShaderVersion<B: NativeResources> {
     /// Native pipelines retain only the opaque receipt, not this source version.
     pub(crate) _charge: Rc<ByteCharge>,
 }
+/// A single logical pipeline can see a different filtering class at each
+/// slot. Bound the retained combinations independently of draw count.
+/// Prepared commands own their executables until native completion.
+#[cfg(feature = "extended-rendering")]
+const MAX_PIPELINE_VARIANTS: usize = 64;
+
 /// Successful native variants are owned by one immutable pipeline definition.
 type PipelineVariants<B> = Vec<(<B as NativeResources>::PipelineKey, Rc<<B as NativeResources>::Pipeline>)>;
 
@@ -949,16 +955,25 @@ impl<B: NativeResources> PipelineVersion<B> {
         {
             return Ok(value.clone());
         }
-        self.variants
-            .try_borrow_mut()
-            .map_err(|_| "pipeline variants are busy")?
-            .try_reserve(1)
-            .map_err(|error| error.to_string())?;
+        {
+            let mut cache = self.variants.try_borrow_mut().map_err(|_| "pipeline variants are busy")?;
+            #[cfg(feature = "extended-rendering")]
+            let reserve = cache.len() < MAX_PIPELINE_VARIANTS;
+            #[cfg(not(feature = "extended-rendering"))]
+            let reserve = true;
+            if reserve {
+                cache.try_reserve(1).map_err(|error| error.to_string())?;
+            }
+        }
         let value = B::pipeline(self, &key, preparation)?;
-        self.variants
-            .try_borrow_mut()
-            .map_err(|_| "pipeline variants are busy")?
-            .push((key, value.clone()));
+        let mut cache = self.variants.try_borrow_mut().map_err(|_| "pipeline variants are busy")?;
+        // Evict the oldest insertion only after a replacement succeeds.
+        // A failed native validation leaves every working variant in place.
+        #[cfg(feature = "extended-rendering")]
+        if cache.len() == MAX_PIPELINE_VARIANTS {
+            cache.remove(0);
+        }
+        cache.push((key, value.clone()));
         Ok(value)
     }
 }

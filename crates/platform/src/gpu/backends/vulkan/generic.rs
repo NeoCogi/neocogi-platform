@@ -41,6 +41,12 @@ fn sampled_format(format: GpuTextureFormat) -> Option<vk::Format> {
         #[cfg(feature = "extended-rendering")]
         GpuTextureFormat::Rgba16Float => vk::Format::R16G16B16A16_SFLOAT,
         #[cfg(feature = "extended-rendering")]
+        GpuTextureFormat::R32Float => vk::Format::R32_SFLOAT,
+        #[cfg(feature = "extended-rendering")]
+        GpuTextureFormat::Rg32Float => vk::Format::R32G32_SFLOAT,
+        #[cfg(feature = "extended-rendering")]
+        GpuTextureFormat::Rgba32Float => vk::Format::R32G32B32A32_SFLOAT,
+        #[cfg(feature = "extended-rendering")]
         GpuTextureFormat::Rgb10A2Unorm => vk::Format::A2B10G10R10_UNORM_PACK32,
         #[cfg(feature = "extended-rendering")]
         GpuTextureFormat::R11G11B10Float => vk::Format::B10G11R11_UFLOAT_PACK32,
@@ -101,6 +107,7 @@ pub(super) fn device_features(_instance: &ash::Instance, _physical: vk::Physical
 impl NativeResources for Backend {
     #[cfg(feature = "extended-rendering")]
     fn sampled_limits(core: &Self::Core, format: GpuTextureFormat) -> Option<[u32; 3]> {
+        let linear = format.info().ok()?.filterable;
         let format = sampled_format(format)?;
         let usage = vk::ImageUsageFlags::SAMPLED | vk::ImageUsageFlags::TRANSFER_DST;
         // SAFETY: Both read-only queries use the physical device of
@@ -123,7 +130,8 @@ impl NativeResources for Backend {
                 .ok()?;
             (flags, properties)
         };
-        if !flags.contains(vk::FormatFeatureFlags::SAMPLED_IMAGE | vk::FormatFeatureFlags::SAMPLED_IMAGE_FILTER_LINEAR | vk::FormatFeatureFlags::TRANSFER_DST)
+        if !flags.contains(vk::FormatFeatureFlags::SAMPLED_IMAGE | vk::FormatFeatureFlags::TRANSFER_DST)
+            || (linear && !flags.contains(vk::FormatFeatureFlags::SAMPLED_IMAGE_FILTER_LINEAR))
             || !properties.sample_counts.contains(vk::SampleCountFlags::TYPE_1)
         {
             return None;

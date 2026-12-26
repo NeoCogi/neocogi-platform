@@ -845,6 +845,22 @@ fn pipeline_retains_shader_artifacts_after_exclusive_shader_owners_expire() {
         &captured.native(0, &mut crate::gpu::testing::Preparation::new(&core)).unwrap()
     ));
     let second = captured.native(1, &mut crate::gpu::testing::Preparation::new(&core)).unwrap();
+    #[cfg(feature = "extended-rendering")]
+    {
+        let mut preparation = crate::gpu::testing::Preparation::new(&core);
+        for id in 2..MAX_PIPELINE_VARIANTS {
+            captured.native(id as u8, &mut preparation).unwrap();
+        }
+        let next = MAX_PIPELINE_VARIANTS as u8;
+        core.fail_next();
+        assert!(captured.native(next, &mut preparation).is_err());
+        assert!(Rc::ptr_eq(&first, &captured.native(0, &mut preparation).unwrap()));
+        captured.native(next, &mut preparation).unwrap();
+        assert_eq!(captured.variants.borrow().len(), MAX_PIPELINE_VARIANTS);
+        assert!(Rc::ptr_eq(&second, &captured.native(1, &mut preparation).unwrap()));
+        assert!(!Rc::ptr_eq(&first, &captured.native(0, &mut preparation).unwrap()));
+        assert_eq!(captured.variants.borrow().len(), MAX_PIPELINE_VARIANTS);
+    }
     let weak_source = Rc::downgrade(&captured);
     drop((captured, pipeline));
     device.tables();
@@ -859,8 +875,11 @@ fn pipeline_retains_shader_artifacts_after_exclusive_shader_owners_expire() {
     assert!(account.live_bytes() > 0);
     drop(second);
     assert_eq!(account.live_bytes(), 0);
+    #[cfg(feature = "extended-rendering")]
+    assert_eq!(core.created(), MAX_PIPELINE_VARIANTS + 2);
+    #[cfg(not(feature = "extended-rendering"))]
     assert_eq!(core.created(), 2);
-    assert_eq!(core.destroyed(), 2);
+    assert_eq!(core.destroyed(), core.created());
     assert!(!weak_vertex.live());
 }
 

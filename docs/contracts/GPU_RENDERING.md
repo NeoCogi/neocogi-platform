@@ -165,7 +165,7 @@ transfer and the color filtering and rendering rules from
 [ES 3.0 tables 3.13 and 3.14](https://registry.khronos.org/OpenGL/specs/es/3.0/es_spec_3.0.pdf#page=143).
 It describes the encoding independently of the driver's supported uses.
 The compact profile accepts 2D `Rgba8Unorm` and `Rgba8Srgb`.
-Extended rendering also accepts the following filterable color encodings
+Extended rendering also accepts these color encodings
 on devices with the required native support.
 
 | Encoded components | Texture formats |
@@ -173,11 +173,15 @@ on devices with the required native support.
 | Eight-bit unsigned normalized | `R8Unorm`, `Rg8Unorm` |
 | Eight-bit signed normalized | `R8Snorm`, `Rg8Snorm`, `Rgba8Snorm` |
 | Binary16 | `R16Float`, `Rg16Float`, `Rgba16Float` |
+| Binary32, nearest only | `R32Float`, `Rg32Float`, `Rgba32Float` |
 | Packed 32-bit | `Rgb10A2Unorm`, `R11G11B10Float`, `Rgb9E5Float` |
 
 The multi-byte paths require a little-endian host. The device records
-usable formats when it opens. Vulkan checks optimal tiling, linear
-sampling, transfer destination and exact image limits. wgpu uses
+usable formats when it opens. Vulkan checks optimal tiling, sampled image
+support, transfer destination and exact image limits. Filterable formats
+also require linear sampling. Binary32 rejects linear minification,
+magnification and mip filtering at `bind_texture`, even on a device
+that can filter these formats. wgpu uses
 guarantees for the enabled features and actual texture usage. GLES
 uses the core color formats with byte-aligned unpacking. All paths keep
 the original storage encoding. Query `format` for the operation family
@@ -1177,6 +1181,17 @@ one `GpuShaderBinding` and one `bind_texture` call per paired slot. Even if
 GL removes an inactive member, the public layout and the draw still
 require that member. Import checks the end of the interval against the
 actual device limit. Each element may use its own texture and sampler.
+
+In wgpu a float shader can sample both RGBA8 and R32Float. The former
+uses a filterable binding and the latter requires a nonfiltering sampler
+and texture binding on the baseline device. Each extended native pipeline
+variant includes a mask of the slots that require nonfiltering access,
+with vertex slots in bits 0–15 and fragment slots in 16–31. Alternating
+these two formats at one slot reuses two variants across texture updates.
+An extended pipeline caches up to 64 native variants. A successful
+insertion at capacity evicts the oldest entry. A failed creation leaves
+the cache intact. Prepared commands retain their own references through
+queue completion.
 
 For an ordinary 2D atlas the pipeline declaration is
 

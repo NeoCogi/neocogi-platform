@@ -22,7 +22,7 @@ pub trait NativeResources: Sized + 'static {
         [1.0, 1.0]
     }
     /// Maximum width, height and level count for sampled 2D storage,
-    /// linear filtering and uploads. The GL ES core and CPU fixtures
+    /// its permitted filtering modes and uploads. The GL ES core and CPU fixtures
     /// use the global device limit for the admitted core color formats.
     fn sampled_limits(_core: &Self::Core, _format: crate::gpu::abi::GpuTextureFormat) -> Option<[u32; 3]> {
         Some([u32::MAX; 3])

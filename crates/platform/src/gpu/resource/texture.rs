@@ -55,6 +55,9 @@ pub(crate) fn sampled_format(format: GpuTextureFormat, dimension: GpuTextureDime
                     GpuTextureFormat::R16Float
                         | GpuTextureFormat::Rg16Float
                         | GpuTextureFormat::Rgba16Float
+                        | GpuTextureFormat::R32Float
+                        | GpuTextureFormat::Rg32Float
+                        | GpuTextureFormat::Rgba32Float
                         | GpuTextureFormat::Rgb10A2Unorm
                         | GpuTextureFormat::R11G11B10Float
                         | GpuTextureFormat::Rgb9E5Float

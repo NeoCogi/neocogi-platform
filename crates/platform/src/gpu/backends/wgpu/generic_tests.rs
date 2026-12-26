@@ -1077,6 +1077,8 @@ fn gl_adapter_preserves_flat_primitive_order() {
     let (native, queue) = pollster::block_on(adapter.request_device(&wgpu::DeviceDescriptor::default())).unwrap();
     assert_eq!(native.adapter_info().backend, wgpu::Backend::Gl);
     assert_fragment_depth(&native, &queue);
+    #[cfg(target_endian = "little")]
+    assert_float_layouts(&native, &queue);
     let mut executor = crate::gpu::backends::wgpu::generic::Executor::new(Core::new(native.clone(), queue.clone()));
     let mut gpu = Fixture::new(executor.core.clone()).unwrap();
     gpu.set_stream_limit(executor.core.max_streams());
@@ -1291,4 +1293,109 @@ fn assert_fragment_depth(native: &wgpu::Device, queue: &wgpu::Queue) {
 fn fragment_depth_replaces_interpolated_depth_on_surviving_samples() {
     let (native, queue) = device();
     assert_fragment_depth(&native, &queue);
+}
+
+/// One public pipeline must choose two native layouts and then reuse
+/// both, independent of texture identity. Compare real sampled pixels
+/// and the identity of the executable retained by each prepared draw.
+#[cfg(all(feature = "extended-rendering", target_endian = "little"))]
+fn assert_float_layouts(native: &wgpu::Device, queue: &wgpu::Queue) {
+    let mut executor = crate::gpu::backends::wgpu::generic::Executor::new(Core::new(native.clone(), queue.clone()));
+    let mut gpu = Fixture::new(executor.core.clone()).unwrap();
+    let controller = gpu.group(Default::default(), RenderGroupPermissions::default()).unwrap();
+    let resources = controller.resources().into_result().unwrap();
+    let code = Bytes::source(
+        br#"(module (texture image fragment 0)
+        (vertex vs ((i u32 (builtin vertex_index))) (returns vec4 (builtin position))
+          (let p ((array vec2 3) (vec2 -1.0 -1.0) (vec2 3.0 -1.0) (vec2 -1.0 3.0)))
+          (return (vec4 (index p i) 0.0 1.0)))
+        (fragment fs () (returns vec4 (location 0)) (return (sample image (vec2 0.5)))))"#
+            .to_vec(),
+    );
+    let mut shader = |stage, name: &[u8]| {
+        gpu.create_shader(resources.as_com_ref(), stage, code.as_com_ref(), NcCopyFromBufferOffset::new(0, name))
+            .unwrap()
+    };
+    let vs = shader(GpuShaderStage::Vertex, b"vs");
+    let fs = shader(GpuShaderStage::Fragment, b"fs");
+    let desc = PipelineDesc {
+        bindings: vec![GpuShaderBinding {
+            stage: GpuShaderStage::Fragment,
+            slot: 0,
+            kind: GpuBindingKind::SampledTexture(GpuSampledType::FLOAT_2D),
+        }],
+        ..Default::default()
+    }
+    .source()
+    .unwrap();
+    let pipeline = gpu
+        .create_pipeline(resources.as_com_ref(), desc.as_com_ref(), vs.as_com_ref(), fs.as_com_ref())
+        .into_result()
+        .unwrap();
+    let nearest = gpu.create_sampler(resources.as_com_ref(), Default::default()).into_result().unwrap();
+    let linear = gpu
+        .create_sampler(
+            resources.as_com_ref(),
+            GpuSamplerDesc {
+                min_filter: GpuFilter::Linear,
+                mag_filter: GpuFilter::Linear,
+                ..Default::default()
+            },
+        )
+        .into_result()
+        .unwrap();
+    let mut variants = Vec::new();
+    let rect = Rect { x: 0, y: 0, width: 8, height: 8 };
+    for (format, bytes, expected) in [
+        (GpuTextureFormat::Rgba8Unorm, vec![17, 19, 23, 255], [17, 19, 23, 255]),
+        (GpuTextureFormat::R32Float, 1f32.to_le_bytes().to_vec(), [255, 0, 0, 255]),
+        (GpuTextureFormat::Rgba8Unorm, vec![50, 80, 70, 255], [50, 80, 70, 255]),
+        (GpuTextureFormat::Rg32Float, [0f32.to_le_bytes(), 1f32.to_le_bytes()].concat(), [0, 255, 0, 255]),
+        (GpuTextureFormat::Rg8Unorm, vec![87, 67], [87, 67, 0, 255]),
+    ] {
+        let sampler = if format.info().unwrap().filterable { &linear } else { &nearest };
+        let input = Bytes::source(bytes);
+        let desc = GpuTextureDesc::sampled_2d(Size { width: 1, height: 1 }, format, GpuBufferUpdate::Static);
+        let texture = gpu
+            .create_texture(resources.as_com_ref(), desc, Some(input.as_com_ref()).into())
+            .into_result()
+            .unwrap();
+        let mut frame = gpu.begin_frame().into_result().unwrap();
+        let mut view = gpu
+            .begin_view(frame.as_com_mut(), RenderViewRoot { local: rect, target: rect }, resources.as_com_ref())
+            .into_result()
+            .unwrap();
+        gpu.bind_pipeline(view.as_com_mut(), pipeline.as_com_ref()).into_result().unwrap();
+        gpu.bind_texture(
+            view.as_com_mut(),
+            GpuShaderStage::Fragment,
+            0,
+            texture.as_com_ref(),
+            Default::default(),
+            sampler.as_com_ref(),
+        )
+        .into_result()
+        .unwrap();
+        gpu.draw(view.as_com_mut(), 3, 1, 0).into_result().unwrap();
+        gpu.end_view(view.as_com_mut()).into_result().unwrap();
+        let block = gpu.take_block(frame.as_com_mut()).into_result().unwrap();
+        gpu.end_frame(frame.as_com_mut()).into_result().unwrap();
+        let snapshot = gpu.block_snapshot(block.as_com_ref()).unwrap();
+        let prepared = executor.prepare(&snapshot, wgpu::TextureFormat::Rgba8Unorm, true).unwrap();
+        variants.push(prepared.first_pipeline());
+        let pixels = render_pixels(&mut executor, native, queue, prepared, wgpu::Color::BLUE);
+        assert_eq!(pixels[144..148], expected, "{format:?}");
+    }
+    assert!(!Rc::ptr_eq(&variants[0], &variants[1]));
+    assert!(Rc::ptr_eq(&variants[0], &variants[2]));
+    assert!(Rc::ptr_eq(&variants[1], &variants[3]));
+    assert!(Rc::ptr_eq(&variants[0], &variants[4]));
+}
+
+#[cfg(all(feature = "extended-rendering", target_endian = "little"))]
+#[test]
+#[ignore = "requires a native wgpu adapter"]
+fn float_sampling_reuses_compatible_pipeline_layouts() {
+    let (native, queue) = device();
+    assert_float_layouts(&native, &queue);
 }

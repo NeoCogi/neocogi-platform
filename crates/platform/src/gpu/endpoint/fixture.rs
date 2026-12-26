@@ -536,12 +536,27 @@ fn resource_capabilities_are_detached_and_bound_to_the_active_profile() {
                     || cfg!(all(feature = "extended-rendering", target_endian = "little"))
                         && matches!(
                             format,
-                            F::R16Float | F::Rg16Float | F::Rgba16Float | F::Rgb10A2Unorm | F::R11G11B10Float | F::Rgb9E5Float
+                            F::R16Float
+                                | F::Rg16Float
+                                | F::Rgba16Float
+                                | F::R32Float
+                                | F::Rg32Float
+                                | F::Rgba32Float
+                                | F::Rgb10A2Unorm
+                                | F::R11G11B10Float
+                                | F::Rgb9E5Float
                         ))
                     && dimension == D::D2
                     && samples == 1;
                 assert_eq!(row.sampled, if yes { GpuSupport::Native } else { GpuSupport::Unsupported });
-                assert_eq!(row.linear_filter, row.sampled);
+                assert_eq!(
+                    row.linear_filter,
+                    if format.info().unwrap().filterable {
+                        row.sampled
+                    } else {
+                        GpuSupport::Unsupported
+                    }
+                );
                 assert_eq!((row.color_bytes_per_sample, row.color_alignment), (0, 1));
                 for op in [
                     row.copy_src,

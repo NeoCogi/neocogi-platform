@@ -257,6 +257,12 @@ pub fn load_cases() -> Vec<LoadCase> {
         #[cfg(target_endian = "little")]
         (GpuTextureFormat::Rgba16Float, "Rgba16Float", [128, 64, 191, 255]),
         #[cfg(target_endian = "little")]
+        (GpuTextureFormat::R32Float, "R32Float", [128, 0, 0, 255]),
+        #[cfg(target_endian = "little")]
+        (GpuTextureFormat::Rg32Float, "Rg32Float", [128, 64, 0, 255]),
+        #[cfg(target_endian = "little")]
+        (GpuTextureFormat::Rgba32Float, "Rgba32Float", [128, 64, 191, 255]),
+        #[cfg(target_endian = "little")]
         (GpuTextureFormat::Rgb10A2Unorm, "Rgb10A2Unorm", [128, 64, 191, 255]),
         #[cfg(target_endian = "little")]
         (GpuTextureFormat::R11G11B10Float, "R11G11B10Float", [128, 64, 191, 255]),
@@ -491,7 +497,11 @@ pub fn load_block(
             let capabilities = gpu.capabilities().into_result().unwrap();
             assert_eq!(capabilities.texture_support(desc, 1).into_result(), Ok(GpuSupport::Native), "{format:?}");
             let support = capabilities.format(format, GpuTextureDimension::D2, 1).into_result().unwrap();
-            assert_eq!((support.sampled, support.linear_filter), (GpuSupport::Native, GpuSupport::Native));
+            assert_eq!(support.sampled, GpuSupport::Native);
+            assert_eq!(
+                support.linear_filter,
+                if info.filterable { GpuSupport::Native } else { GpuSupport::Unsupported }
+            );
             let texture = retained.get_or_insert_with(|| {
                 gpu.create_texture(resources.as_com_ref(), desc, neocogi_com_sdk::ComOption::None)
                     .into_result()

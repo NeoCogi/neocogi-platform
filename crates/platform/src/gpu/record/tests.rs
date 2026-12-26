@@ -2417,11 +2417,37 @@ fn sampler_state_validation_precedes_registration() {
     assert_eq!(create(default), Ok(()));
 }
 
-/// A comparison sampler is legal state on its own. Pairing it with
-/// a color image rejects the recording before any native preparation.
+/// Valid sampler state can still conflict with the bound color format.
+/// The COM call rejects the view immediately, even if no draw follows.
 #[cfg(feature = "extended-rendering")]
 #[test]
-fn color_texture_rejects_comparison_sampler() {
+fn color_texture_rejects_incompatible_sampler() {
+    let default = GpuSamplerDesc::default();
+    rejects_sampler(
+        GpuTextureFormat::Rgba8Unorm,
+        GpuSamplerDesc {
+            compare: neocogi_com_sdk::ComOption::Some(GpuCompare::Less),
+            ..default
+        },
+    );
+    #[cfg(target_endian = "little")]
+    for format in [GpuTextureFormat::R32Float, GpuTextureFormat::Rg32Float, GpuTextureFormat::Rgba32Float] {
+        for state in [
+            GpuSamplerDesc { min_filter: GpuFilter::Linear, ..default },
+            GpuSamplerDesc { mag_filter: GpuFilter::Linear, ..default },
+            GpuSamplerDesc {
+                mipmap_filter: GpuMipmapFilter::Linear,
+                ..default
+            },
+        ] {
+            rejects_sampler(format, state);
+        }
+    }
+}
+
+/// Give each invalid pair a fresh view and check its terminal state.
+#[cfg(feature = "extended-rendering")]
+fn rejects_sampler(format: GpuTextureFormat, state: GpuSamplerDesc) {
     let mut device = new_device(ComArc::new(
         neocogi_platform::render::compiler::CompilerObject::new(neocogi_platform::render::shader::ShaderTarget::Wgsl).unwrap(),
     ));
@@ -2429,23 +2455,14 @@ fn color_texture_rejects_comparison_sampler() {
     let texture = device
         .create_texture(
             factory.as_com_ref(),
-            GpuTextureDesc::sampled_2d(Size { width: 1, height: 1 }, GpuTextureFormat::Rgba8Unorm, GpuBufferUpdate::Dynamic),
+            GpuTextureDesc::sampled_2d(Size { width: 1, height: 1 }, format, GpuBufferUpdate::Dynamic),
             neocogi_com_sdk::ComOption::None,
         )
         .into_result()
         .unwrap();
     let mut frame = device.begin_frame().into_result().unwrap();
     let mut view = device.begin_view(frame.as_com_mut(), root(), factory.as_com_ref()).into_result().unwrap();
-    let shadow = device
-        .create_sampler(
-            factory.as_com_ref(),
-            GpuSamplerDesc {
-                compare: neocogi_com_sdk::ComOption::Some(GpuCompare::Less),
-                ..Default::default()
-            },
-        )
-        .into_result()
-        .unwrap();
+    let sampler = device.create_sampler(factory.as_com_ref(), state).into_result().unwrap();
     assert_eq!(
         device
             .bind_texture(
@@ -2454,7 +2471,7 @@ fn color_texture_rejects_comparison_sampler() {
                 0,
                 texture.as_com_ref(),
                 Default::default(),
-                shadow.as_com_ref()
+                sampler.as_com_ref()
             )
             .into_result(),
         Err(NC_E_INVALID_ARG)

@@ -42,6 +42,12 @@ fn sampled_format(format: GpuTextureFormat) -> Option<wgpu::TextureFormat> {
         #[cfg(feature = "extended-rendering")]
         GpuTextureFormat::Rgba16Float => wgpu::TextureFormat::Rgba16Float,
         #[cfg(feature = "extended-rendering")]
+        GpuTextureFormat::R32Float => wgpu::TextureFormat::R32Float,
+        #[cfg(feature = "extended-rendering")]
+        GpuTextureFormat::Rg32Float => wgpu::TextureFormat::Rg32Float,
+        #[cfg(feature = "extended-rendering")]
+        GpuTextureFormat::Rgba32Float => wgpu::TextureFormat::Rgba32Float,
+        #[cfg(feature = "extended-rendering")]
         GpuTextureFormat::Rgb10A2Unorm => wgpu::TextureFormat::Rgb10a2Unorm,
         #[cfg(feature = "extended-rendering")]
         GpuTextureFormat::R11G11B10Float => wgpu::TextureFormat::Rg11b10Ufloat,
@@ -65,6 +71,57 @@ pub struct Preparation<'a> {
     /// Exclusive existing driver; native construction never borrows a foreign capability.
     executor: &'a mut Executor,
 }
+/// Source-owned variants share immutable shader, vertex, depth and
+/// raster state. Only target compatibility and the resolved texture
+/// layout can change across draws with the same logical pipeline.
+#[derive(Clone, Copy, Eq, PartialEq)]
+pub struct PipelineKey {
+    /// Physical color encoding of the destination.
+    format: wgpu::TextureFormat,
+    /// Presence of the host depth attachment.
+    depth: bool,
+    /// One bit per paired binding requiring nonfiltering access. A
+    /// texture revision or a change to another filterable format does
+    /// not require a different physical layout.
+    #[cfg(feature = "extended-rendering")]
+    nonfiltering: u32,
+}
+impl PipelineKey {
+    /// Stage-separated logical slots have already been checked at draw.
+    #[cfg(feature = "extended-rendering")]
+    fn bit(stage: GpuShaderStage, slot: u32) -> u32 {
+        1u32 << (slot + if stage == GpuShaderStage::Vertex { 0 } else { 16 })
+    }
+    /// Resolve actual image formats before probing the pipeline cache.
+    fn new(format: wgpu::TextureFormat, depth: bool, _draw: &Draw) -> Self {
+        #[cfg(feature = "extended-rendering")]
+        let nonfiltering = _draw.textures.iter().fold(0, |mask, pair| {
+            if pair.texture.desc().format.info().expect("admitted format").filterable {
+                mask
+            } else {
+                mask | Self::bit(pair.stage, pair.slot)
+            }
+        });
+        Self {
+            format,
+            depth,
+            #[cfg(feature = "extended-rendering")]
+            nonfiltering,
+        }
+    }
+    /// Select both halves of the layout from the same bit.
+    fn filterable(&self, _stage: GpuShaderStage, _slot: u32) -> bool {
+        #[cfg(feature = "extended-rendering")]
+        {
+            self.nonfiltering & Self::bit(_stage, _slot) == 0
+        }
+        #[cfg(not(feature = "extended-rendering"))]
+        {
+            true
+        }
+    }
+}
+
 impl NativeResources for Backend {
     #[cfg(feature = "extended-rendering")]
     fn sampled_limits(core: &Self::Core, format: GpuTextureFormat) -> Option<[u32; 3]> {
@@ -72,7 +129,9 @@ impl NativeResources for Backend {
         // adapter feature that was never requested cannot authorize a view.
         let capabilities = sampled_format(format)?.guaranteed_format_features(core.device.features());
         let usages = wgpu::TextureUsages::TEXTURE_BINDING | wgpu::TextureUsages::COPY_DST | wgpu::TextureUsages::COPY_SRC;
-        if !capabilities.allowed_usages.contains(usages) || !capabilities.flags.contains(wgpu::TextureFormatFeatureFlags::FILTERABLE) {
+        if !capabilities.allowed_usages.contains(usages)
+            || (format.info().ok()?.filterable && !capabilities.flags.contains(wgpu::TextureFormatFeatureFlags::FILTERABLE))
+        {
             return None;
         }
         let side = core.device.limits().max_texture_dimension_2d;
@@ -99,7 +158,7 @@ impl NativeResources for Backend {
     type Image = Image;
     type Sampler = Sampler;
     type Pipeline = Pipeline;
-    type PipelineKey = (wgpu::TextureFormat, bool);
+    type PipelineKey = PipelineKey;
     type Preparation<'a> = Preparation<'a>;
     fn storage_available(core: &Core) -> Result<(), String> {
         core.check()
@@ -158,7 +217,7 @@ impl NativeResources for Backend {
     }
     fn pipeline(source: &PipelineVersion, key: &Self::PipelineKey, preparation: &mut Preparation<'_>) -> Result<Rc<Pipeline>, String> {
         let core = preparation.executor.core.clone();
-        core.scoped(|| preparation.executor.pipeline(source, key.0, key.1))
+        core.scoped(|| preparation.executor.pipeline(source, *key))
     }
     fn image(source: &TextureVersion, preparation: &mut Preparation<'_>) -> Result<Rc<Image>, String> {
         let executor = &mut preparation.executor;
@@ -331,8 +390,14 @@ pub struct PreparedBlock(Rc<PreparedData>);
 impl PreparedBlock {
     /// Observe actual native reuse, without adding a production registry or performance counter.
     pub(in crate::gpu::backends::wgpu) fn first_pipeline(&self) -> Rc<Pipeline> {
-        let PreparedCommand::Draw(draw) = &self.0.commands[0] else { panic!("draw") };
-        draw.pipeline.clone()
+        self.0
+            .commands
+            .iter()
+            .find_map(|cmd| match cmd {
+                PreparedCommand::Draw(draw) => Some(draw.pipeline.clone()),
+                PreparedCommand::Clear { .. } => None,
+            })
+            .expect("a prepared draw")
     }
 }
 /// Concrete native lowering and original metadata receipts share one completion lifetime.
@@ -750,7 +815,7 @@ impl Executor {
     /// Captures every binding owner before constructing borrowed bind-group descriptors.
     fn draw(&mut self, draw: &Draw, format: wgpu::TextureFormat, depth: bool) -> Result<PreparedDraw, String> {
         let mut preparation = Preparation { executor: self };
-        let pipeline = draw.pipeline.native((format, depth), &mut preparation)?;
+        let pipeline = draw.pipeline.native(PipelineKey::new(format, depth, draw), &mut preparation)?;
         let textures: Vec<_> = draw
             .textures
             .iter()
@@ -845,7 +910,8 @@ impl Executor {
     }
 
     /// Creates an exact reflected layout and complete fixed-state variant for the host target.
-    fn pipeline(&mut self, source: &PipelineVersion, format: wgpu::TextureFormat, depth: bool) -> Result<Rc<Pipeline>, String> {
+    fn pipeline(&mut self, source: &PipelineVersion, key: PipelineKey) -> Result<Rc<Pipeline>, String> {
+        let PipelineKey { format, depth, .. } = key;
         if !depth && (source.info().depth.write || source.info().depth.compare != GpuCompare::Always) {
             return Err("graphics pipeline requires a host depth attachment".into());
         }
@@ -871,12 +937,13 @@ impl Executor {
                         },
                     });
                 } else if matches!(binding.kind, GpuBindingKind::SampledTexture(_)) && texture_group(binding.stage) == group as u32 {
+                    let filterable = key.filterable(binding.stage, binding.slot);
                     entries.push(wgpu::BindGroupLayoutEntry {
                         binding: binding.slot * 2,
                         visibility,
                         count: None,
                         ty: wgpu::BindingType::Texture {
-                            sample_type: wgpu::TextureSampleType::Float { filterable: true },
+                            sample_type: wgpu::TextureSampleType::Float { filterable },
                             view_dimension: wgpu::TextureViewDimension::D2,
                             multisampled: false,
                         },
@@ -885,7 +952,11 @@ impl Executor {
                         binding: binding.slot * 2 + 1,
                         visibility,
                         count: None,
-                        ty: wgpu::BindingType::Sampler(wgpu::SamplerBindingType::Filtering),
+                        ty: wgpu::BindingType::Sampler(if filterable {
+                            wgpu::SamplerBindingType::Filtering
+                        } else {
+                            wgpu::SamplerBindingType::NonFiltering
+                        }),
                     });
                 }
             }

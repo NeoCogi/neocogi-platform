@@ -53,7 +53,7 @@ impl<B: NativeResources, D: Driver<B>> Device<B, D> {
     }
 }
 
-/// Frozen dimensions for filterable color images. The rows contain no
+/// Frozen dimensions for sampled color images. The rows contain no
 /// dispatch or device references. Only the extended profile allocates the
 /// table, shared by the device and any detached capability reports.
 #[derive(Clone)]
@@ -237,7 +237,11 @@ impl IGpuCapabilities for Capabilities {
             color_bytes_per_sample: 0,
             color_alignment: 1,
             sampled,
-            linear_filter: sampled,
+            linear_filter: if cfg!(feature = "extended-rendering") && !format.info().is_ok_and(|i| i.filterable) {
+                no
+            } else {
+                sampled
+            },
             attachment: no,
             blend: no,
             mip_generation: no,
