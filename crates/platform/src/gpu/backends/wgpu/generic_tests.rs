@@ -310,6 +310,7 @@ fn indexed_texture_case(operation: GpuBlendEquation, imported: bool) {
         )
         .unwrap();
     let desc = PipelineDesc {
+        feedback_varyings: Vec::new(),
         state: GpuPipelineInfo {
             blend: GpuBlendState::equations(operation, operation),
             ..Default::default()
@@ -622,6 +623,7 @@ fn partial_preparation_failure_keeps_resource_versions_charged_through_upload_co
             )
             .unwrap();
         let desc = PipelineDesc {
+            feedback_varyings: Vec::new(),
             state: Default::default(),
             vertex_buffers: vec![GpuVertexBufferLayout {
                 slot: 0,

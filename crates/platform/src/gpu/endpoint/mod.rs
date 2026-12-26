@@ -447,6 +447,37 @@ impl<B: NativeResources, D: Driver<B>> IRenderCompletion for Device<B, D> {
     fn readback(&mut self, work: ComRef<'_, IGpuSubmissionAbi>, output: neocogi_com_sdk::NcOutputWriter<'_, u8>) -> ComResult<(), NcStatus> {
         self.work.readback(work, output).into()
     }
+    fn feedback_info(&mut self, work: ComRef<'_, IGpuSubmissionAbi>, index: GpuResultIndex, slot: u32) -> ComResult<GpuFeedbackInfo, NcStatus> {
+        self.work.feedback(work, index, slot).map(|o| o.info).into()
+    }
+    fn feedback_buffer(
+        &mut self,
+        work: ComRef<'_, IGpuSubmissionAbi>,
+        index: GpuResultIndex,
+        slot: u32,
+        resources: ComRef<'_, IRenderResourcesAbi>,
+    ) -> ComResult<ComBox<IGpuBufferAbi>, NcStatus> {
+        ComResult::from_fn(|| {
+            self.render.discard_dropped_frame();
+            let group = self.resources.resource_group(resources)?;
+            let data = self.work.feedback(work, index, slot)?.data.clone();
+            data.authorize(&group)?;
+            self.select_resource_storage(&group).map_err(|e| e.status)?;
+            self.collect();
+            let buffer = crate::gpu::resource::BufferObject::feedback(&group, self.resources.content_key()?, &data)?;
+            self.resources.register_buffer(self.identity.clone(), buffer)
+        })
+    }
+    fn store_feedback_result(
+        &mut self,
+        work: ComRef<'_, IGpuSubmissionAbi>,
+        index: GpuResultIndex,
+        slot: u32,
+        dst: neocogi_com_sdk::ComMut<'_, IGpuBufferAbi>,
+        dst_offset: u64,
+    ) -> ComResult<ComBox<IGpuSubmissionAbi>, NcStatus> {
+        self.store_feedback(work, index, slot, dst.as_com_ref(), dst_offset)
+    }
     fn query_result(&mut self, work: ComRef<'_, IGpuSubmissionAbi>, index: GpuResultIndex) -> ComResult<u64, NcStatus> {
         self.work.query_result(work, index).into()
     }

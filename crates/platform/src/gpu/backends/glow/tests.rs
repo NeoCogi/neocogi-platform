@@ -644,7 +644,14 @@ fn shader_handoff_adapts_varied_glsl_and_culling() {
     for offscreen in [false, true] {
         let vertex = shader_adapter::vertex(vertex, offscreen).unwrap();
         let (fragment, height) = shader_adapter::fragment(fragment, offscreen).unwrap();
-        let program = create_program(&gl, &vertex, &fragment).unwrap();
+        let program = create_program(
+            &gl,
+            &vertex,
+            &fragment,
+            #[cfg(feature = "extended-rendering")]
+            None,
+        )
+        .unwrap();
         // SAFETY: linked program and VAO are created in this current context;
         // no caller data pointer is used by the procedural draw.
         unsafe {

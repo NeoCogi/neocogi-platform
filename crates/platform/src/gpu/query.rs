@@ -8,7 +8,8 @@ use super::{
     command::Command,
     native::NativeResources,
     record::Block,
-    resource::ResourceGroup,
+    resource::{Binding as PipelineBinding, ResourceGroup},
+    feedback,
 };
 use neocogi_com_sdk::{NcStatus, NC_E_DROPPED, NC_E_INVALID_TAG, NC_E_OUT_OF_MEMORY, NC_E_OUT_OF_RANGE};
 use std::{
@@ -24,18 +25,40 @@ const MAX_RESULTS: usize = 65_536;
 /// One operation in begin order. Its ordinal is its index in the block.
 pub(crate) struct Operation {
     /// The two visibility modes share one exclusion class.
-    kind: GpuQuery,
+    kind: Kind,
     /// Half-open command interval, closed before sealing.
     commands: Range<usize>,
     /// Retained exactly as long as this logical range.
     _charge: PendingCharge,
 }
 
+/// The two result families share a single block-local ordinal space.
+enum Kind {
+    /// An occlusion or primitive query.
+    Query(GpuQuery),
+    /// Fixed output ranges for this logical capture.
+    Feedback(feedback::Plan),
+}
+/// The registration is weak and must be resolved anew on resume or draw.
+struct Active {
+    /// Local operation number.
+    operation: u32,
+    /// Original pipeline, protected against address reuse.
+    pipeline: PipelineBinding<IGpuPipelineAbi>,
+    /// Paused scopes allow arbitrary intervening draws.
+    paused: bool,
+}
 /// Both classes may overlap but nesting within one class is invalid.
 #[derive(Default)]
 pub(crate) struct Scopes {
     /// The ordinal of the active visibility test.
     visibility: Option<u32>,
+    /// Independent of both query classes.
+    capture: Option<Active>,
+    /// Only query operations count against the group's query quota.
+    queries: u32,
+    /// A single replay must fit even before admission of the full stream.
+    capacity: u64,
     /// The ordinal of the active feedback count.
     primitives: Option<u32>,
     /// Logical ranges move into the sealed block in begin order.
@@ -57,16 +80,17 @@ impl Scopes {
             return Err(RENDER_E_STATE);
         }
         let ordinal = self.operations.len() as u32;
-        if ordinal >= group.account.limits.query_count {
+        if self.queries >= group.account.limits.query_count || self.operations.len() >= MAX_RESULTS {
             return Err(NC_E_OUT_OF_RANGE);
         }
         let charge = group.account.pending(size_of::<Operation>())?;
         self.operations.try_reserve_exact(1).map_err(|_| NC_E_OUT_OF_MEMORY)?;
         self.operations.push(Operation {
-            kind,
+            kind: Kind::Query(kind),
             commands: start..start,
             _charge: charge,
         });
+        self.queries += 1;
         *slot = Some(ordinal);
         Ok(ordinal)
     }
@@ -83,9 +107,77 @@ impl Scopes {
         *slot = None;
         Ok(())
     }
+    /// Append a capture with no native state. Empty captures retain typed metadata.
+    pub(crate) fn begin_capture(
+        &mut self,
+        account: &Rc<Account>,
+        pipeline: PipelineBinding<IGpuPipelineAbi>,
+        plan: feedback::Plan,
+        start: usize,
+    ) -> Result<u32, NcStatus> {
+        if self.capture.is_some() {
+            return Err(RENDER_E_STATE);
+        }
+        let capacity = self.capacity.checked_add(plan.capacities.iter().sum()).ok_or(NC_E_OUT_OF_RANGE)?;
+        if self.operations.len() >= MAX_RESULTS || capacity > account.limits.feedback_bytes {
+            return Err(NC_E_OUT_OF_RANGE);
+        }
+        let operation = self.operations.len() as u32;
+        let charge = account.pending(size_of::<Operation>())?;
+        self.operations.try_reserve_exact(1).map_err(|_| NC_E_OUT_OF_MEMORY)?;
+        self.operations.push(Operation {
+            kind: Kind::Feedback(plan),
+            commands: start..start,
+            _charge: charge,
+        });
+        self.capture = Some(Active { operation, pipeline, paused: false });
+        self.capacity = capacity;
+        Ok(operation)
+    }
+    /// Finish the selected operation, including while paused.
+    pub(crate) fn end_capture(&mut self, operation: u32, end: usize) -> Result<(), NcStatus> {
+        if self.capture.as_ref().is_none_or(|c| c.operation != operation) {
+            return Err(RENDER_E_STATE);
+        }
+        self.operations[operation as usize].commands.end = end;
+        self.capture = None;
+        Ok(())
+    }
+    /// Suspend exactly once between resume points.
+    pub(crate) fn pause(&mut self) -> Result<(), NcStatus> {
+        self.capture.as_mut().filter(|c| !c.paused).ok_or(RENDER_E_STATE)?.paused = true;
+        Ok(())
+    }
+    /// Resume only the original, still-live registration.
+    pub(crate) fn resume(&mut self, pipeline: &PipelineBinding<IGpuPipelineAbi>) -> Result<(), NcStatus> {
+        let c = self.capture.as_mut().ok_or(RENDER_E_STATE)?;
+        if !c.paused || !c.pipeline.matches(pipeline) || !pipeline.live() {
+            return Err(RENDER_E_STATE);
+        }
+        c.paused = false;
+        Ok(())
+    }
+    /// Reject internal clear programs and pipeline changes during active capture.
+    pub(crate) fn check_binding(&self, pipeline: Option<&PipelineBinding<IGpuPipelineAbi>>) -> Result<(), NcStatus> {
+        if let Some(c) = &self.capture
+            && !c.paused
+            && pipeline.is_none_or(|p| !c.pipeline.matches(p))
+        {
+            return Err(RENDER_E_STATE);
+        }
+        Ok(())
+    }
+    /// Access only the unpaused cursor.
+    pub(crate) fn active(&mut self) -> Option<(u32, &mut feedback::Plan)> {
+        let operation = self.capture.as_ref().filter(|c| !c.paused)?.operation;
+        let Kind::Feedback(plan) = &mut self.operations[operation as usize].kind else {
+            unreachable!()
+        };
+        Some((operation, plan))
+    }
     /// Neither sealing nor stack reset implicitly closes any scope.
     pub(crate) fn balanced(&self) -> Result<(), NcStatus> {
-        if self.visibility.is_some() || self.primitives.is_some() {
+        if self.visibility.is_some() || self.primitives.is_some() || self.capture.is_some() {
             Err(RENDER_E_STATE)
         } else {
             Ok(())
@@ -114,6 +206,8 @@ enum Value {
     Visibility(Range<usize>),
     /// Complete primitives emitted by the captured draws.
     Primitives(u64),
+    /// A feedback operation has no scalar query result.
+    Feedback(Range<usize>),
 }
 
 /// The submission owns one read interface to its concrete pass allocation.
@@ -126,6 +220,14 @@ pub(crate) trait Reader {
     /// Called only after the frame fence signals. Browser availability can
     /// still lag behind that fence. A false result exposes no partial data.
     fn read(&self, words: &mut [u64]) -> Result<bool, String>;
+    /// Resolve written prefixes only after all segment counters agree.
+    fn read_feedback(&self, outputs: &mut [feedback::Output]) -> Result<bool, String> {
+        if outputs.is_empty() {
+            Ok(true)
+        } else {
+            Err("transform feedback unavailable".into())
+        }
+    }
 }
 
 /// Compact per-occurrence map. Entries follow command order and never
@@ -135,10 +237,17 @@ pub(crate) struct Slots {
     base: u32,
     /// Command positions with a native test.
     commands: Vec<usize>,
+    /// Discard-only draw positions and pass-wide capture indices.
+    captures: Vec<(usize, usize)>,
     /// Keep the map charged for the lifetime of the prepared commands.
     _storage: ByteCharge,
 }
 impl Slots {
+    /// Match one discard-only capture draw.
+    #[cfg(any(feature = "glow", feature = "webgl", feature = "vulkan"))]
+    pub(crate) fn capture(&self, command: usize) -> Option<usize> {
+        self.captures.binary_search_by_key(&command, |p| p.0).ok().map(|i| self.captures[i].1)
+    }
     /// Match a prepared draw without inserting query commands into the raster stream.
     pub(crate) fn index(&self, command: usize) -> Option<u32> {
         self.commands.binary_search(&command).ok().map(|i| self.base + i as u32)
@@ -163,6 +272,8 @@ pub(crate) struct Results {
     occurrences: Vec<Occurrence>,
     /// Preallocated native result words, released with the receipt.
     words: Vec<u64>,
+    /// Canonical completed capture bytes, in pass slot order.
+    outputs: Vec<feedback::Output>,
     /// Kept until all native values become available.
     reader: Option<Rc<dyn Reader>>,
 }
@@ -181,11 +292,16 @@ struct Admission {
 }
 impl Admission {
     /// All sizes are bounded by MAX_RESULTS and MAX_SEGMENTS before this call.
-    fn reserve(account: &Rc<Account>, operations: usize, segments: usize, native_bytes: usize) -> Result<Self, NcStatus> {
-        let count = account.queries(operations as u32)?;
+    fn reserve(account: &Rc<Account>, operations: usize, queries: usize, segments: usize, captures: usize, native_bytes: usize) -> Result<Self, NcStatus> {
+        let count = account.queries(queries as u32)?;
         let logical = account.bytes(size_of::<Occurrence>() + operations * size_of::<Value>() + segments * size_of::<u64>())?;
-        let mapping = account.bytes(segments * size_of::<usize>())?;
-        let native = account.bytes(segments.checked_mul(native_bytes).ok_or(NC_E_OUT_OF_RANGE)?)?;
+        let mapping = account.bytes(segments * size_of::<usize>() + captures * size_of::<(usize, usize)>())?;
+        let native = account.bytes(
+            (segments + captures)
+                .checked_mul(native_bytes)
+                .and_then(|n| n.checked_add(captures * size_of::<feedback::Write>()))
+                .ok_or(NC_E_OUT_OF_RANGE)?,
+        )?;
         Ok(Self { count, logical, mapping, native })
     }
 }
@@ -194,6 +310,9 @@ impl Admission {
 /// Outward rounding preserves every nonempty logical intersection.
 fn visible<B: NativeResources>(command: &Command<B>, size: Size) -> Result<bool, NcStatus> {
     let Command::Draw(draw) = command else { return Ok(false) };
+    if draw.feedback.is_some() || draw.pipeline.info.rasterization.discard {
+        return Ok(false);
+    }
     Ok(super::scope::physical_rect(draw.clip, size, size)?.is_some() && super::scope::physical_rect(draw.viewport, size, size)?.is_some())
 }
 
@@ -204,7 +323,7 @@ impl Results {
         destination: Option<&mut Self>,
         blocks: &[Rc<Block<B>>],
         size: Size,
-        allocate: impl FnOnce(u32, Vec<ByteCharge>) -> Result<Rc<Q>, String>,
+        allocate: impl FnOnce(u32, Vec<ByteCharge>, feedback::Batch) -> Result<Rc<Q>, String>,
     ) -> Result<Vec<Binding<Q>>, RenderError> {
         if blocks.iter().all(|block| block.operations.is_empty()) {
             return Ok(Vec::new());
@@ -212,26 +331,27 @@ impl Results {
         let results = destination.ok_or(RENDER_E_STATE)?;
         let mut layout = Vec::new();
         let mut native = Vec::new();
+        let mut batch = feedback::Batch::default();
         let mut total = 0;
         for (index, block) in blocks.iter().enumerate().filter(|(_, b)| !b.operations.is_empty()) {
             total += block.operations.len();
             if total > MAX_RESULTS {
                 return Err(NC_E_OUT_OF_RANGE.into());
             }
-            let (slots, storage) = results.append(block, index as u32, size, Q::bytes_per_slot())?;
-            if !slots.commands.is_empty() {
+            let (slots, storage) = results.append(block, index as u32, size, Q::bytes_per_slot(), &mut batch)?;
+            if !slots.commands.is_empty() || !slots.captures.is_empty() {
                 layout.try_reserve(1).map_err(|_| NC_E_OUT_OF_MEMORY)?;
                 native.try_reserve(1).map_err(|_| NC_E_OUT_OF_MEMORY)?;
                 layout.push((index, slots));
                 native.push(storage);
             }
         }
-        if results.words.is_empty() {
+        if results.words.is_empty() && batch.writes.is_empty() {
             return Ok(Vec::new());
         }
         let mut bindings = Vec::new();
         bindings.try_reserve_exact(layout.len()).map_err(|_| NC_E_OUT_OF_MEMORY)?;
-        let pool = allocate(results.words.len() as u32, native).map_err(|message| RenderError::new(RENDER_E_BACKEND, message))?;
+        let pool = allocate(results.words.len() as u32, native, batch).map_err(|message| RenderError::new(RENDER_E_BACKEND, message))?;
         for (block, slots) in layout {
             bindings.push(Binding { block, pool: pool.clone(), slots });
         }
@@ -241,14 +361,29 @@ impl Results {
 
     /// Count segments first. Logical, command and native reservations must
     /// all succeed before creating storage for this execution.
-    fn append<B: NativeResources>(&mut self, block: &Block<B>, index: u32, size: Size, native_bytes: usize) -> Result<(Slots, ByteCharge), NcStatus> {
+    fn append<B: NativeResources>(
+        &mut self,
+        block: &Block<B>,
+        index: u32,
+        size: Size,
+        native_bytes: usize,
+        batch: &mut feedback::Batch,
+    ) -> Result<(Slots, ByteCharge), NcStatus> {
         let group = &block.domain;
         group.ensure_open()?;
-        if !group.permissions.allow_queries {
+        let query_count = block.operations.iter().filter(|op| matches!(op.kind, Kind::Query(_))).count();
+        if query_count > 0 && !group.permissions.allow_queries {
+            return Err(RENDER_E_PERMISSION);
+        }
+        if query_count < block.operations.len() && !group.permissions.allow_feedback {
             return Err(RENDER_E_PERMISSION);
         }
         let mut segments = 0;
-        for op in block.operations.iter().filter(|op| op.kind != GpuQuery::PrimitivesWritten) {
+        for op in block
+            .operations
+            .iter()
+            .filter(|op| matches!(op.kind,Kind::Query(k) if k!=GpuQuery::PrimitivesWritten))
+        {
             for command in &block.commands[op.commands.clone()] {
                 if visible(command, size)? {
                     segments += 1;
@@ -258,19 +393,59 @@ impl Results {
                 }
             }
         }
-        let admission = Admission::reserve(&group.account, block.operations.len(), segments, native_bytes)?;
+        let captures = block
+            .commands
+            .iter()
+            .filter(|cmd| matches!(cmd,Command::Draw(draw) if draw.feedback.is_some()))
+            .count();
+        if captures > MAX_SEGMENTS - batch.writes.len() {
+            return Err(NC_E_OUT_OF_RANGE);
+        }
+        let admission = Admission::reserve(&group.account, block.operations.len(), query_count, segments, captures, native_bytes)?;
         let mut values = Vec::new();
         let mut slots = Slots {
             base: self.words.len() as u32,
             commands: Vec::new(),
+            captures: Vec::new(),
             _storage: admission.mapping,
         };
+        slots.captures.try_reserve_exact(captures).map_err(|_| NC_E_OUT_OF_MEMORY)?;
+        batch.writes.try_reserve(captures).map_err(|_| NC_E_OUT_OF_MEMORY)?;
         values.try_reserve_exact(block.operations.len()).map_err(|_| NC_E_OUT_OF_MEMORY)?;
         slots.commands.try_reserve_exact(segments).map_err(|_| NC_E_OUT_OF_MEMORY)?;
         self.words.try_reserve_exact(segments).map_err(|_| NC_E_OUT_OF_MEMORY)?;
         for op in &block.operations {
-            if op.kind == GpuQuery::PrimitivesWritten {
-                values.push(Value::Primitives(0));
+            if let Kind::Feedback(plan) = &op.kind {
+                let range = batch.push(&group.account, plan, &mut self.outputs)?;
+                let mut written = 0u32;
+                for position in op.commands.clone() {
+                    if let Command::Draw(draw) = &block.commands[position]
+                        && let Some(segment) = draw.feedback
+                    {
+                        if segment.operation as usize != values.len() || segment.first != written {
+                            return Err(RENDER_E_STATE);
+                        }
+                        written = written.checked_add(segment.records).ok_or(NC_E_OUT_OF_RANGE)?;
+                        slots.captures.push((position, batch.writes.len()));
+                        batch.writes.push(feedback::Write { slots: range.clone(), segment });
+                    }
+                }
+                if written != plan.records {
+                    return Err(RENDER_E_STATE);
+                }
+                values.push(Value::Feedback(range));
+                continue;
+            }
+            if matches!(op.kind, Kind::Query(GpuQuery::PrimitivesWritten)) {
+                let mut count = 0u64;
+                for command in &block.commands[op.commands.clone()] {
+                    if let Command::Draw(draw) = command
+                        && let Some(segment) = draw.feedback
+                    {
+                        count = count.checked_add(u64::from(segment.primitives)).ok_or(NC_E_OUT_OF_RANGE)?;
+                    }
+                }
+                values.push(Value::Primitives(count));
                 continue;
             }
             let start = self.words.len();
@@ -295,7 +470,7 @@ impl Results {
     /// Release the native pool as soon as all answers are available.
     pub(crate) fn resolve(&mut self) -> Result<bool, String> {
         if let Some(reader) = &self.reader
-            && !reader.read(&mut self.words)?
+            && (!reader.read(&mut self.words)? || !reader.read_feedback(&mut self.outputs)?)
         {
             return Ok(false);
         }
@@ -303,7 +478,7 @@ impl Results {
         Ok(true)
     }
     /// Repeated reads require an open controller and exactly the submitted ordinal.
-    pub(crate) fn get(&self, index: GpuResultIndex) -> Result<u64, NcStatus> {
+    fn value(&self, index: GpuResultIndex) -> Result<&Value, NcStatus> {
         let i = self
             .occurrences
             .binary_search_by_key(&index.block_index, |o| o.block)
@@ -312,9 +487,21 @@ impl Results {
         if occurrence.open.strong_count() == 0 {
             return Err(NC_E_DROPPED);
         }
-        match occurrence.values.get(index.operation as usize).ok_or(NC_E_OUT_OF_RANGE)? {
+        occurrence.values.get(index.operation as usize).ok_or(NC_E_OUT_OF_RANGE)
+    }
+    /// Look up an exact slot, never a slot belonging to a neighboring operation.
+    pub(crate) fn output(&self, index: GpuResultIndex, slot: u32) -> Result<&feedback::Output, NcStatus> {
+        let Value::Feedback(range) = self.value(index)? else {
+            return Err(neocogi_com_sdk::NC_E_INVALID_ARG);
+        };
+        self.outputs[range.clone()].get(slot as usize).ok_or(NC_E_OUT_OF_RANGE)
+    }
+    /// Query selectors cannot alias feedback ordinals.
+    pub(crate) fn get(&self, index: GpuResultIndex) -> Result<u64, NcStatus> {
+        match self.value(index)? {
             Value::Visibility(range) => Ok(u64::from(self.words[range.clone()].iter().any(|v| *v != 0))),
             Value::Primitives(count) => Ok(*count),
+            Value::Feedback(_) => Err(neocogi_com_sdk::NC_E_INVALID_ARG),
         }
     }
 }
@@ -338,7 +525,7 @@ mod tests {
                 ..Default::default()
             })
             .unwrap();
-            let admission = Admission::reserve(&account, 2, 3, 16);
+            let admission = Admission::reserve(&account, 2, 2, 3, 0, 16);
             if limit < exact {
                 assert_eq!(admission.err(), Some(NC_E_OUT_OF_RANGE));
                 assert_eq!(account.live_bytes(), 0);

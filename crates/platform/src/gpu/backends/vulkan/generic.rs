@@ -3,6 +3,8 @@
 use crate::gpu::{command::IndexFormat, resource::LinearRole};
 use ash::{Entry, vk};
 #[cfg(feature = "extended-rendering")]
+pub(super) mod feedback;
+#[cfg(feature = "extended-rendering")]
 pub(super) mod readback;
 #[cfg(feature = "extended-rendering")]
 mod stencil;
@@ -443,6 +445,10 @@ impl NativeResources for Backend {
     type Pipeline = Pipeline;
     type PipelineKey = Signature;
     type Preparation<'a> = Preparation<'a>;
+    #[cfg(feature = "extended-rendering")]
+    fn transform_feedback(core: &Core) -> bool {
+        core.feedback.is_some()
+    }
     fn storage_available(core: &Core) -> Result<(), String> {
         core.check()
     }
@@ -556,6 +562,9 @@ macro_rules! notifying {
 pub struct Core {
     /// A native device-loss observation permanently invalidates every old slot.
     lost: Cell<bool>,
+    /// Extension dispatch exists only after feature and property checks.
+    #[cfg(feature = "extended-rendering")]
+    feedback: Option<feedback::Dispatch>,
     /// Loader must remain live until instance and device destruction completes.
     _entry: Entry,
     /// Parent of the logical device; no swapchain or cache is owned here.
@@ -629,6 +638,7 @@ impl Core {
         device: ash::Device,
         family: u32,
         _features: &vk::PhysicalDeviceFeatures,
+        #[cfg(feature = "extended-rendering")] feedback: feedback::Support,
     ) -> Rc<Self> {
         // SAFETY: Bootstrap owns a live physical/logical device and requested queue zero.
         let memory = unsafe { instance.get_physical_device_memory_properties(physical) };
@@ -646,6 +656,8 @@ impl Core {
         let queue = unsafe { device.get_device_queue(family, 0) };
         Rc::new(Self {
             lost: Cell::new(false),
+            #[cfg(feature = "extended-rendering")]
+            feedback: feedback.load(&instance, &device),
             _entry: entry,
             instance,
             device,
@@ -1677,7 +1689,9 @@ impl Executor {
                 if mask.contains(GpuBufferUsage::COPY_SRC) {
                     flags |= vk::BufferUsageFlags::TRANSFER_SRC;
                 }
-                if mask.contains(GpuBufferUsage::COPY_DST) {
+                // Completed capture stores use a private transfer destination.
+                // Ordinary copies still require COPY_DST on the public descriptor.
+                if mask.contains(GpuBufferUsage::COPY_DST) || (cfg!(feature = "extended-rendering") && mask.contains(GpuBufferUsage::TRANSFORM_FEEDBACK)) {
                     flags |= vk::BufferUsageFlags::TRANSFER_DST;
                 }
                 flags
@@ -2405,7 +2419,19 @@ impl Executor {
                             device.cmd_begin_query(command, pool, slot, vk::QueryControlFlags::empty());
                         }
                         match draw.range {
-                            DrawRange::Vertices { first, count, instances } => device.cmd_draw(command, count, instances, first, 0),
+                            DrawRange::Vertices { first, count, instances } => {
+                                #[cfg(feature = "extended-rendering")]
+                                if let Some(binding) = &block.0.queries
+                                    && let Some(index) = binding.slots.capture(_position)
+                                {
+                                    binding
+                                        .pool
+                                        .feedback
+                                        .draw(command, index, || device.cmd_draw(command, count, instances, first, 0))?;
+                                    continue;
+                                }
+                                device.cmd_draw(command, count, instances, first, 0)
+                            }
                             DrawRange::Indices { first, count, instances } => {
                                 let (buffer, format, offset) = draw.index.as_ref().ok_or("missing prepared index binding")?;
                                 device.cmd_bind_index_buffer(command, buffer.allocation.raw, *offset, *format);

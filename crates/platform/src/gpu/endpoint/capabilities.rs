@@ -14,6 +14,9 @@ pub(super) fn limits(max_2d: u32) -> GpuLimits {
         max_stride: crate::gpu::vertex::MAX_STRIDE,
         max_element_index: (1 << 24) - 1,
         vertex_output_components: 64,
+        feedback_buffers: 0,
+        feedback_components: 0,
+        feedback_separate_components: 0,
         fragment_input_components: 64,
         textures_per_stage: bindings.textures,
         uniform_blocks_per_stage: bindings.uniforms,
@@ -340,6 +343,7 @@ impl IGpuCapabilities for Capabilities {
         }
         #[cfg(feature = "extended-rendering")]
         match feature {
+            GpuFeature::TransformFeedback if self.limits.feedback_buffers != 0 => return ComResult::Ok(GpuSupport::Native),
             GpuFeature::Occlusion if self.sampled_formats.exact_occlusion => return ComResult::Ok(GpuSupport::Native),
             GpuFeature::ConservativeOcclusion => return ComResult::Ok(GpuSupport::Native),
             GpuFeature::PrimitiveQuery => return ComResult::Ok(GpuSupport::Emulated),
@@ -426,7 +430,7 @@ impl IGpuCapabilities for Capabilities {
     fn buffer_support(&self, desc: GpuBufferDesc) -> ComResult<GpuSupport, NcStatus> {
         ComResult::from_fn(|| {
             desc.checked_len()?;
-            if desc.byte_len > self.limits.max_buffer_bytes || desc.usage.contains(GpuBufferUsage::TRANSFORM_FEEDBACK) {
+            if desc.byte_len > self.limits.max_buffer_bytes || (self.limits.feedback_buffers == 0 && desc.usage.contains(GpuBufferUsage::TRANSFORM_FEEDBACK)) {
                 return Ok(GpuSupport::Unsupported);
             }
             // Copies use the charged staging path in both directions.

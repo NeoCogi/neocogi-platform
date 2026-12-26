@@ -271,6 +271,7 @@ impl Graphics {
         }));
         let mut pipeline = |front_face, cull| -> Result<ComBox<IGpuPipelineAbi>, RenderError> {
             let descriptor = PipelineDesc {
+                feedback_varyings: Vec::new(),
                 state: GpuPipelineInfo {
                     depth: GpuDepthState {
                         write: true,

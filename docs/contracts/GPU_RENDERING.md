@@ -102,8 +102,8 @@ uses, such as `GpuBufferUsage::VERTEX | GpuBufferUsage::UNIFORM`. The driver
 allocates one storage version with both native binding flags. Empty and
 unknown masks are invalid. A copy destination or transform feedback
 destination requires `Device` updates. Extended providers support both buffer
-and texture copy destinations. Transform feedback currently returns
-`RENDER_E_UNSUPPORTED`. Index data belongs to geometry.
+and texture copy destinations. Check [transform feedback](#transform-feedback)
+before requesting a `TRANSFORM_FEEDBACK` destination. Index data belongs to geometry.
 
 The linear capacity must be positive and at most 64 MiB. At geometry
 creation and instance binding, `GpuVertexStreamInfo` supplies a byte offset,
@@ -1477,6 +1477,106 @@ the source draw and element costs of each occurrence against the group's
 `frame_draws` and `frame_indices`. The aggregate draw and regional clear
 count cannot exceed `MAX_RENDER_BLOCKS`. All checks precede acquisition
 and attachment writes.
+
+## Transform feedback
+
+Query `GpuFeature::TransformFeedback` and grant `allow_feedback` with a
+positive `feedback_bytes` group budget. Extended GLES checks all three
+limits at context creation. Vulkan requires `VK_EXT_transform_feedback`,
+the enabled feature, a usable stream zero and sufficient buffer and
+stride limits. Native wgpu and compact builds report `Unsupported` and
+zero feedback limits. Check shader support separately when supplying
+[an external writer](SHADER_COMPILATION.md#vertex-outputs-for-transform-feedback).
+
+`GpuFeedbackMode::Interleaved` allows one output with up to
+`feedback_components` (64) 32-bit components per vertex. `Separate`
+permits up to `feedback_buffers` (4) independent outputs of at most
+`feedback_separate_components` (4) components each. Location selectors
+name individual logical leaves, including matrix columns. A selector
+must be present exactly once in the list. Only shaders that write
+`PointSize` may capture it.
+
+`PipelineDesc::source` derives the count from the ordered selectors.
+For a vertex shader writing clip position and a vec2 at location 16,
+the following declaration gives a 24-byte record.
+
+```rust
+let mut desc = PipelineDesc::default();
+desc.state.feedback = ComOption::Some(GpuFeedbackState {
+    mode: GpuFeedbackMode::Interleaved,
+    varying_count: 0,
+});
+desc.feedback_varyings = vec![GpuFeedbackVarying::Location(16), GpuFeedbackVarying::Position];
+let source = desc.source()?;
+let pipeline = device.create_pipeline(group.as_com_ref(), source.as_com_ref(),
+    vertex.as_com_ref(), fragment.as_com_ref()).into_result()?;
+device.bind_pipeline(view.as_com_mut(), pipeline.as_com_ref()).into_result()?;
+let operation = device.begin_transform_feedback(
+    view.as_com_mut(), GpuFeedbackPrimitive::Triangles,
+    NcCopyFromBufferOffset::new(0, &[144]),
+).into_result()?;
+device.draw(view.as_com_mut(), 4, 2, 0).into_result()?;
+device.end_transform_feedback(view.as_com_mut(), operation).into_result()?;
+```
+
+Each instance contributes three complete vertices. Its fourth vertex
+is ignored, so the two instances fill exactly 144 bytes. Separate mode
+would need two capacities of 48 and 96 bytes. Capacities are positive
+multiples of four. The recorder rejects overflow before issuing commands.
+Each submitted occurrence independently reserves the full capacities,
+including empty captures. Reservations remain charged until both the
+native work and retained results retire.
+
+Begin on a bound pipeline with the same independent points, lines or
+triangles as the requested primitive. Indexed geometry, connected
+topologies, program changes and regional clears are invalid during active
+capture. `pause_transform_feedback` permits ordinary draws, clears and
+pipeline changes. Bind the original live pipeline before
+`resume_transform_feedback`. End can close either state. Queries and
+captures share operation numbers. A block can contain both, with separate
+permissions and quotas.
+
+On active draws the device invokes a specialized vertex stage with
+rasterizer discard and the original nonindexed vertex order. It captures
+canonical position before the target's clip conversion. This happens even
+under an empty clip. If visible raster work remains, a second invocation
+uses the ordinary linked pair. The frame pays for both invocations. This
+keeps the full varying budget available to the raster pass and applies
+blending, stencil and visibility testing exactly once. There are at most
+4,096 capture segments per submission. Each segment writes a disjoint
+range. GLES and Vulkan with stream queries verify the emitted primitive
+count after completion. The fixed list calculation supplies the count
+on Vulkan devices without this query capability.
+
+Use the same submission and block index as for [query results](#queries-on-submitted-blocks).
+After successful completion, the group can reuse each nonempty stream.
+
+```rust
+let index = GpuResultIndex { block_index: 0, operation };
+let mut completion = device.query_mut::<IRenderCompletionAbi>()?;
+let info = completion.feedback_info(work.as_com_ref(), index, 0).into_result()?;
+if info.element_count != 0 {
+    let vertices = completion.feedback_buffer(
+        work.as_com_ref(), index, 0, group.as_com_ref(),
+    ).into_result()?;
+    let stream = GpuVertexStream {
+        buffer: vertices.as_com_ref(), offset: 0,
+        stride: info.stride, element_count: info.element_count,
+    };
+    // Supply the stream to create_geometry in this group.
+}
+```
+
+The new registration contains just the written prefix. It has Device
+updates and VERTEX usage. COPY_SRC is present only with `allow_transfers`.
+Zero records still have a stride and return `NC_E_NOT_FOUND` for a buffer.
+Registration and store currently copy the completed bytes through charged
+host memory. `store_feedback_result(work, index, slot, dst, dst_offset)`
+requires `allow_transfers`, `write_resources` and a Device destination
+in the originating group with TRANSFORM_FEEDBACK usage. The offset must
+be four-byte aligned and the entire prefix must fit. It preserves other
+bytes, returns a separate submission and orders even an empty store.
+Ordinary copies still require COPY_DST. Closing the group revokes access.
 
 ## GPU completion
 

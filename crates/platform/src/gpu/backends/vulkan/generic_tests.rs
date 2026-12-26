@@ -25,18 +25,32 @@ fn core() -> Rc<Core> {
         .expect("a graphics-capable Vulkan device is required");
     let queues = [vk::DeviceQueueCreateInfo::default().queue_family_index(family).queue_priorities(&[1.])];
     let features = device_features(&instance, physical);
+    let info = vk::DeviceCreateInfo::default().queue_create_infos(&queues).enabled_features(&features);
+    #[cfg(feature = "extended-rendering")]
+    let support = feedback::Support::probe(&instance, physical);
+    #[cfg(feature = "extended-rendering")]
+    let extensions = support.extensions(&[]);
+    #[cfg(feature = "extended-rendering")]
+    let mut xfb = vk::PhysicalDeviceTransformFeedbackFeaturesEXT::default().transform_feedback(true);
+    #[cfg(feature = "extended-rendering")]
+    let info = if support.enabled() {
+        info.enabled_extension_names(&extensions).push_next(&mut xfb)
+    } else {
+        info
+    };
     // SAFETY: This queue family belongs to the selected physical device.
     // Use production dispatch even when no surface extension is requested.
-    let device = unsafe {
-        crate::gpu::backends::vulkan::dispatch::create(
-            &entry,
-            &instance,
-            physical,
-            &vk::DeviceCreateInfo::default().queue_create_infos(&queues).enabled_features(&features),
-        )
-    }
-    .unwrap();
-    Core::new(entry, instance, physical, device, family, &features)
+    let device = unsafe { crate::gpu::backends::vulkan::dispatch::create(&entry, &instance, physical, &info) }.unwrap();
+    Core::new(
+        entry,
+        instance,
+        physical,
+        device,
+        family,
+        &features,
+        #[cfg(feature = "extended-rendering")]
+        support,
+    )
 }
 
 /// Uncertain submit/wait observations keep the real transfer and accounting alive,
@@ -713,6 +727,7 @@ fn indexed_texture_case(operation: GpuBlendEquation, imported: bool) {
         )
         .unwrap();
     let desc = PipelineDesc {
+        feedback_varyings: Vec::new(),
         state: GpuPipelineInfo {
             blend: GpuBlendState::equations(operation, operation),
             ..Default::default()

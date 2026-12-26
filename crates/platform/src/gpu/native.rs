@@ -59,6 +59,11 @@ pub trait NativeResources: Sized + 'static {
     fn first_provoking(_core: &Self::Core) -> bool {
         false
     }
+    /// True only after enabling the complete portable capture limits.
+    #[cfg(feature = "extended-rendering")]
+    fn transform_feedback(_core: &Self::Core) -> bool {
+        false
+    }
     /// Some adapters expose only conservative occlusion tests.
     #[cfg(feature = "extended-rendering")]
     fn exact_occlusion(_core: &Self::Core) -> bool {

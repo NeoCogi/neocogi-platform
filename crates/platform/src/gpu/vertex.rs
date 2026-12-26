@@ -121,6 +121,7 @@ impl Field {
 }
 
 /// Immutable pipeline fetch rules. Compact builds keep just the direct layouts.
+#[cfg_attr(feature = "extended-rendering", derive(Clone))]
 pub(crate) struct Input {
     /// Shader-facing records in the same order as the logical declarations.
     pub(crate) layouts: Vec<GpuVertexBufferLayout>,

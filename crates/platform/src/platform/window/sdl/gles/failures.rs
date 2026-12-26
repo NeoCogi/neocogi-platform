@@ -167,6 +167,28 @@ fn import_binds_default_and_failed_swap_is_terminal() {
             "glEndQuery",
             #[cfg(feature = "extended-rendering")]
             "glGetQueryObjectuiv",
+            #[cfg(feature = "extended-rendering")]
+            "glGenTransformFeedbacks",
+            #[cfg(feature = "extended-rendering")]
+            "glBindTransformFeedback",
+            #[cfg(feature = "extended-rendering")]
+            "glDeleteTransformFeedbacks",
+            #[cfg(feature = "extended-rendering")]
+            "glBeginTransformFeedback",
+            #[cfg(feature = "extended-rendering")]
+            "glEndTransformFeedback",
+            #[cfg(feature = "extended-rendering")]
+            "glTransformFeedbackVaryings",
+            #[cfg(feature = "extended-rendering")]
+            "glGetTransformFeedbackVarying",
+            #[cfg(feature = "extended-rendering")]
+            "glGetProgramiv",
+            #[cfg(feature = "extended-rendering")]
+            "glBindBufferRange",
+            #[cfg(feature = "extended-rendering")]
+            "glBindBufferBase",
+            #[cfg(feature = "extended-rendering")]
+            "glDrawArraysInstanced",
             "glDrawBuffers",
             "glFramebufferTexture2D",
             "glTexStorage2D",

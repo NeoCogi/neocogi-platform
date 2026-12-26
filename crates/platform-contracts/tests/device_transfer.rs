@@ -215,6 +215,23 @@ impl IRenderEncoder for Device {
     fn begin_query(&mut self, _view: ComMut<'_, IRenderViewAbi>, _kind: GpuQuery) -> ComResult<u32, NcStatus> {
         ComResult::Err(NC_E_INVALID_ARG)
     }
+    fn begin_transform_feedback(
+        &mut self,
+        _view: ComMut<'_, IRenderViewAbi>,
+        _primitive: GpuFeedbackPrimitive,
+        _capacities: NcCopyFromBufferOffset<'_, u64>,
+    ) -> ComResult<u32, NcStatus> {
+        ComResult::Err(NC_E_INVALID_ARG)
+    }
+    fn pause_transform_feedback(&mut self, _view: ComMut<'_, IRenderViewAbi>) -> ComResult<(), NcStatus> {
+        ComResult::Err(NC_E_INVALID_ARG)
+    }
+    fn resume_transform_feedback(&mut self, _view: ComMut<'_, IRenderViewAbi>) -> ComResult<(), NcStatus> {
+        ComResult::Err(NC_E_INVALID_ARG)
+    }
+    fn end_transform_feedback(&mut self, _view: ComMut<'_, IRenderViewAbi>, _operation: u32) -> ComResult<(), NcStatus> {
+        ComResult::Err(NC_E_INVALID_ARG)
+    }
     fn end_query(&mut self, _view: ComMut<'_, IRenderViewAbi>, _operation: u32) -> ComResult<(), NcStatus> {
         ComResult::Err(NC_E_INVALID_ARG)
     }

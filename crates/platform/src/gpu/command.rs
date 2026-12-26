@@ -110,6 +110,9 @@ pub enum DrawRange {
 pub struct Draw<B: crate::gpu::native::NativeResources> {
     /// Captured logical pipeline and shader dependencies.
     pub pipeline: Rc<PipelineVersion<B>>,
+    /// Only a discard-only capture command writes a subrange of a result.
+    #[cfg(feature = "extended-rendering")]
+    pub(crate) feedback: Option<crate::gpu::feedback::Segment>,
     /// Only streams consumed by this pipeline, not stale unrelated binding state.
     pub vertex_buffers: Vec<VertexBinding<B>>,
     /// Present exactly for indexed draws.

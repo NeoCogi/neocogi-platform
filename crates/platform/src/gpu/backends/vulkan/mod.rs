@@ -1222,7 +1222,17 @@ impl VulkanContext {
         let (physical_device, queue_indices) = Self::select_physical_device(bootstrap.instance(), bootstrap.surface_loader(), surface)?;
 
         let features = generic::device_features(bootstrap.instance(), physical_device);
-        let device = Self::create_logical_device(&entry, bootstrap.instance(), physical_device, &queue_indices, &features)?;
+        #[cfg(feature = "extended-rendering")]
+        let feedback = generic::feedback::Support::probe(bootstrap.instance(), physical_device);
+        let device = Self::create_logical_device(
+            &entry,
+            bootstrap.instance(),
+            physical_device,
+            &queue_indices,
+            &features,
+            #[cfg(feature = "extended-rendering")]
+            feedback,
+        )?;
         bootstrap.device = Some(device);
         let graphics_queue = unsafe { bootstrap.device().get_device_queue(queue_indices.graphics_family, 0) };
         let present_queue = unsafe { bootstrap.device().get_device_queue(queue_indices.present_family, 0) };
@@ -1237,6 +1247,8 @@ impl VulkanContext {
             device.clone(),
             queue_indices.graphics_family,
             &features,
+            #[cfg(feature = "extended-rendering")]
+            feedback,
         );
         let surface = Rc::new(SurfaceObserver {
             core: core.clone(),
@@ -1349,6 +1361,7 @@ impl VulkanContext {
         physical_device: vk::PhysicalDevice,
         indices: &QueueFamilyIndices,
         device_features: &vk::PhysicalDeviceFeatures,
+        #[cfg(feature = "extended-rendering")] feedback: generic::feedback::Support,
     ) -> Result<ash::Device> {
         let unique_indices = if indices.graphics_family == indices.present_family {
             vec![indices.graphics_family]
@@ -1368,10 +1381,16 @@ impl VulkanContext {
 
         let device_extensions = [khr::swapchain::NAME.as_ptr()];
 
+        #[cfg(feature = "extended-rendering")]
+        let device_extensions = feedback.extensions(&device_extensions);
         let device_info = vk::DeviceCreateInfo::default()
             .queue_create_infos(&queue_infos)
             .enabled_extension_names(&device_extensions)
             .enabled_features(device_features);
+        #[cfg(feature = "extended-rendering")]
+        let mut xfb = vk::PhysicalDeviceTransformFeedbackFeaturesEXT::default().transform_feedback(true);
+        #[cfg(feature = "extended-rendering")]
+        let device_info = if feedback.enabled() { device_info.push_next(&mut xfb) } else { device_info };
 
         // SAFETY: The selected physical device and both queue families were
         // queried from this instance. Priorities and names outlive the call.
@@ -1945,6 +1964,10 @@ impl VulkanContext {
 
         unsafe {
             self.device.cmd_end_render_pass(command_buffer);
+            #[cfg(feature = "extended-rendering")]
+            if let Some(pool) = commands.iter().find_map(PreparedBlock::query_pool) {
+                pool.feedback.finish(command_buffer);
+            }
             #[cfg(feature = "extended-rendering")]
             if let Some(pixels) = capture {
                 pixels.encode(command_buffer, self.swapchain_images[image_index as usize], true);

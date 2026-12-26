@@ -433,6 +433,7 @@ impl Default for GpuPipelineInfo {
             stencil: neocogi_com_sdk::ComOption::None,
             rasterization: GpuRasterizationState::default(),
             multisample: GpuMultisampleState::default(),
+            feedback: neocogi_com_sdk::ComOption::None,
             vertex_buffer_count: 0,
             attribute_count: 0,
             binding_count: 0,

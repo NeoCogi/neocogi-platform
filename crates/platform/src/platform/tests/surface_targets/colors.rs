@@ -2,6 +2,7 @@
 use super::*;
 mod depth;
 mod exports;
+mod feedback;
 mod layers;
 mod multisample;
 use crate::gpu::source::TargetDesc;

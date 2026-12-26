@@ -43,22 +43,71 @@ impl Framebuffer {
     }
 }
 
-/// A private pack buffer is bound both at issue and at result resolution.
-pub(super) fn save_pack(core: &Core) -> Result<impl FnOnce() + '_, String> {
+/// A transfer must leave both application and null bindings intact.
+#[derive(Clone, Copy)]
+pub(super) enum TransferBuffer {
+    /// Pixel readback and mapping.
+    Pack,
+    /// Read completed feedback bytes.
+    CopyRead,
+    /// Allocate feedback buffers without indexing or vertex binding.
+    CopyWrite,
+    /// The generic binding is distinct from the object's indexed slots.
+    Feedback,
+}
+impl TransferBuffer {
+    /// Query the actual context so objects created externally also survive.
+    pub(super) fn save(self, core: &Core) -> Result<impl FnOnce() + '_, String> {
+        let (target, name) = match self {
+            Self::Pack => (glow::PIXEL_PACK_BUFFER, glow::PIXEL_PACK_BUFFER_BINDING),
+            Self::CopyRead => (glow::COPY_READ_BUFFER, glow::COPY_READ_BUFFER_BINDING),
+            Self::CopyWrite => (glow::COPY_WRITE_BUFFER, glow::COPY_WRITE_BUFFER_BINDING),
+            Self::Feedback => (glow::TRANSFORM_FEEDBACK_BUFFER, glow::TRANSFORM_FEEDBACK_BUFFER_BINDING),
+        };
+        #[cfg(not(target_arch = "wasm32"))]
+        {
+            let gl = core.dispatch();
+            // SAFETY: the caller keeps this generation current through restoration.
+            let value = unsafe { gl.get_parameter_buffer(name) };
+            core.check_error("save transfer buffer binding")?;
+            Ok(move || unsafe { gl.bind_buffer(target, value) })
+        }
+        #[cfg(target_arch = "wasm32")]
+        {
+            let gl = core.webgl()?;
+            let value = binding::<web_sys::WebGlBuffer>(&gl, name)?;
+            core.check_error("save transfer buffer binding")?;
+            Ok(move || gl.bind_buffer(target, value.as_ref()))
+        }
+    }
+}
+
+/// An inactive application feedback object owns its own indexed bindings.
+pub(super) fn save_feedback(core: &Core) -> Result<impl FnOnce() + '_, String> {
+    let buffer = TransferBuffer::Feedback.save(core)?;
     #[cfg(not(target_arch = "wasm32"))]
     {
         let gl = core.dispatch();
-        // SAFETY: the same generation stays current and owns this name.
-        let value = unsafe { gl.get_parameter_buffer(glow::PIXEL_PACK_BUFFER_BINDING) };
-        core.check_error("save pack binding")?;
-        Ok(move || unsafe { gl.bind_buffer(glow::PIXEL_PACK_BUFFER, value) })
+        // SAFETY: the same generation stays current through restoration.
+        let object = unsafe { gl.get_parameter_transform_feedback(glow::TRANSFORM_FEEDBACK_BINDING) };
+        core.check_error("save transform feedback object")?;
+        Ok(move || {
+            // SAFETY: the original object belongs to the current context.
+            unsafe {
+                gl.bind_transform_feedback(glow::TRANSFORM_FEEDBACK, object);
+            }
+            buffer();
+        })
     }
     #[cfg(target_arch = "wasm32")]
     {
         let gl = core.webgl()?;
-        let value = binding::<web_sys::WebGlBuffer>(&gl, glow::PIXEL_PACK_BUFFER_BINDING)?;
-        core.check_error("save pack binding")?;
-        Ok(move || gl.bind_buffer(glow::PIXEL_PACK_BUFFER, value.as_ref()))
+        let object = binding::<web_sys::WebGlTransformFeedback>(&gl, glow::TRANSFORM_FEEDBACK_BINDING)?;
+        core.check_error("save transform feedback object")?;
+        Ok(move || {
+            gl.bind_transform_feedback(glow::TRANSFORM_FEEDBACK, object.as_ref());
+            buffer();
+        })
     }
 }
 

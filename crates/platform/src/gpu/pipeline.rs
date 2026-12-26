@@ -64,6 +64,15 @@ pub(crate) fn create<B: crate::gpu::native::NativeResources>(
     if (info.depth.compare != GpuCompare::Always || info.depth.write) && !domain.target.has_depth() {
         return Err(NC_E_INVALID_ARG);
     }
+    if let neocogi_com_sdk::ComOption::Some(feedback) = info.feedback {
+        #[cfg(not(feature = "extended-rendering"))]
+        {
+            let _ = feedback;
+            return Err(RENDER_E_UNSUPPORTED);
+        }
+        #[cfg(feature = "extended-rendering")]
+        crate::gpu::feedback::Layout::count(feedback, limits, permissions)?;
+    }
     let owner = domain.account.resource()?;
     let byte_len = std::mem::size_of::<GpuPipelineInfo>()
         + info.vertex_buffer_count as usize * std::mem::size_of::<GpuVertexBufferLayout>()
@@ -220,6 +229,8 @@ pub(crate) fn create<B: crate::gpu::native::NativeResources>(
         variants: std::cell::RefCell::new(Vec::new()),
         #[cfg(feature = "extended-rendering")]
         raster: std::cell::OnceCell::new(),
+        #[cfg(feature = "extended-rendering")]
+        feedback: crate::gpu::feedback::Pipeline::Ordinary,
         info,
         #[cfg(feature = "extended-rendering")]
         procedural_indices: resource::primitive_list(info.primitive.topology) != info.primitive.topology
@@ -229,6 +240,11 @@ pub(crate) fn create<B: crate::gpu::native::NativeResources>(
         vertex,
         fragment,
         _charge: Rc::new(charge),
+    };
+    #[cfg(feature = "extended-rendering")]
+    let version = resource::PipelineVersion {
+        feedback: crate::gpu::feedback::pipeline(&version, domain, limits, source, byte_len)?,
+        ..version
     };
     Ok(resource::PipelineObject {
         domain: domain.clone(),

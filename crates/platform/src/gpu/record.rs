@@ -496,6 +496,7 @@ impl<B: NativeResources> RenderState<B> {
     }
 }
 /// Caller input for a single draw. A mesh range can only be selected by ordinal.
+#[derive(Clone, Copy)]
 pub(crate) enum DrawRequest<'a> {
     /// Procedural vertex IDs with no declared streams.
     Procedural {
@@ -675,10 +676,54 @@ impl<B: crate::gpu::native::NativeResources> Recorder<B> {
 
     /// Post-selection admission resolves all registrations again. Geometry
     /// already proved the index and vertex bounds for every range at creation.
-    pub(crate) fn draw(&mut self, resources: &mut ResourceManager<B>, request: DrawRequest<'_>) -> Result<(), NcStatus> {
+    pub(crate) fn draw(&mut self, resources: &mut ResourceManager<B>, request: DrawRequest<'_>, _work: &mut FrameCounters) -> Result<(), NcStatus> {
+        #[cfg(feature = "extended-rendering")]
+        if let Some((operation, plan)) = self.scopes.active() {
+            let (count, instances) = match request {
+                DrawRequest::Procedural { count, instances, .. } => (count, instances),
+                DrawRequest::Geometry { geometry, range_index, instances } => {
+                    let mesh = resources.geometries.get(geometry)?;
+                    same_domain(&self.domain, &mesh.domain)?;
+                    if matches!(mesh.info().indices, neocogi_com_sdk::ComOption::Some(_)) {
+                        return Err(NC_E_INVALID_ARG);
+                    }
+                    (mesh.count(range_index)?, instances)
+                }
+            };
+            if let Some(segment) = plan.append(operation, count, instances)? {
+                let original = resources.pipelines.resolve(self.pipeline.as_ref().ok_or(RENDER_E_STATE)?)?;
+                let discard = original.current.info.rasterization.discard;
+                let clip = self.stack.current().clip;
+                let raster = !discard && clip.width != 0 && clip.height != 0;
+                if raster {
+                    self.charge(_work, u64::from(count) * u64::from(instances))?;
+                }
+                self.emit_draw(resources, request, Some(segment))?;
+                if !raster {
+                    return Ok(());
+                }
+            }
+        }
+        self.emit_draw(
+            resources,
+            request,
+            #[cfg(feature = "extended-rendering")]
+            None,
+        )
+    }
+    /// Validate the same immutable input set for both native invocations.
+    /// There are no application callbacks between them.
+    fn emit_draw(
+        &mut self,
+        resources: &mut ResourceManager<B>,
+        request: DrawRequest<'_>,
+        #[cfg(feature = "extended-rendering")] feedback: Option<crate::gpu::feedback::Segment>,
+    ) -> Result<(), NcStatus> {
         let pipeline = resources.pipelines.resolve(self.pipeline.as_ref().ok_or(RENDER_E_STATE)?)?;
         same_domain(&self.domain, &pipeline.domain)?;
         let pipeline = pipeline.current.clone();
+        #[cfg(feature = "extended-rendering")]
+        let pipeline = if feedback.is_some() { pipeline.feedback.sibling()?.clone() } else { pipeline };
         let primitive = pipeline.info().primitive;
         let (geometry, range, index) = match request {
             DrawRequest::Procedural { first, count, instances } => {
@@ -705,6 +750,14 @@ impl<B: crate::gpu::native::NativeResources> Recorder<B> {
                 if primitive.topology != mesh.primitive.topology || primitive.restart != mesh.primitive.restart {
                     return Err(NC_E_INVALID_ARG);
                 }
+                #[cfg(feature = "extended-rendering")]
+                let (range, index) = if feedback.is_some() {
+                    let GpuDrawRange { first, count } = mesh.range(range_index)?;
+                    (DrawRange::Vertices { first, count, instances }, None)
+                } else {
+                    mesh.capture(range_index, instances)?
+                };
+                #[cfg(not(feature = "extended-rendering"))]
                 let (range, index) = mesh.capture(range_index, instances)?;
                 // Admission depends on source work, even if a marker or an
                 // incomplete tail leaves the compiled list empty.
@@ -756,7 +809,20 @@ impl<B: crate::gpu::native::NativeResources> Recorder<B> {
             }
         }
         let state = self.stack.current();
-        let empty = count == 0 || instances == 0 || state.clip.width == 0 || state.clip.height == 0;
+        #[cfg(feature = "extended-rendering")]
+        let bounds = if feedback.is_some() {
+            // Capture uses a discard-only pipeline and never touches an
+            // attachment. Keep a valid native viewport even when the view
+            // root itself is empty at the far edge of the target.
+            let unit = Rect { x: 0, y: 0, width: 1, height: 1 };
+            (unit, unit)
+        } else {
+            (self.stack.target(state.viewport)?, self.stack.target(state.clip)?)
+        };
+        #[cfg(not(feature = "extended-rendering"))]
+        let bounds = (self.stack.target(state.viewport)?, self.stack.target(state.clip)?);
+        let (viewport, clip) = bounds;
+        let empty = count == 0 || instances == 0 || clip.width == 0 || clip.height == 0;
         for binding in &pipeline.bindings {
             match binding.kind {
                 GpuBindingKind::Uniform(byte_len) => {
@@ -825,8 +891,6 @@ impl<B: crate::gpu::native::NativeResources> Recorder<B> {
             return Ok(());
         }
         self.commands.try_reserve_exact(1).map_err(|_| NC_E_OUT_OF_MEMORY)?;
-        let viewport = self.stack.target(state.viewport)?;
-        let clip = self.stack.target(state.clip)?;
         #[cfg(feature = "extended-rendering")]
         for binding in pipeline.metadata_bindings() {
             let stage = binding.stage;
@@ -842,6 +906,8 @@ impl<B: crate::gpu::native::NativeResources> Recorder<B> {
             instances,
         )?;
         self.commands.push(Command::Draw(Draw {
+            #[cfg(feature = "extended-rendering")]
+            feedback,
             pipeline,
             vertex_buffers: streams,
             index,
@@ -876,6 +942,30 @@ impl<B: crate::gpu::native::NativeResources> Recorder<B> {
         }
         Ok(())
     }
+    /// A logical capture starts at the current pipeline and no native destination.
+    #[cfg(feature = "extended-rendering")]
+    pub(crate) fn begin_capture(&mut self, resources: &ResourceManager<B>, primitive: GpuFeedbackPrimitive, capacities: &[u64]) -> Result<u32, NcStatus> {
+        let binding = self.pipeline.as_ref().ok_or(RENDER_E_STATE)?;
+        let pipeline = resources.pipelines.resolve(binding)?;
+        same_domain(&self.domain, &pipeline.domain)?;
+        let plan = crate::gpu::feedback::Plan::new(&pipeline.current, primitive, capacities, &self.domain)?;
+        self.scopes.begin_capture(&self.domain.account, binding.clone(), plan, self.commands.len())
+    }
+    /// Permit ordinary draws and program changes.
+    #[cfg(feature = "extended-rendering")]
+    pub(crate) fn pause_capture(&mut self) -> Result<(), NcStatus> {
+        self.scopes.pause()
+    }
+    /// Continue with the original live pipeline.
+    #[cfg(feature = "extended-rendering")]
+    pub(crate) fn resume_capture(&mut self) -> Result<(), NcStatus> {
+        self.scopes.resume(self.pipeline.as_ref().ok_or(RENDER_E_STATE)?)
+    }
+    /// Close the matching capture.
+    #[cfg(feature = "extended-rendering")]
+    pub(crate) fn end_capture(&mut self, operation: u32) -> Result<(), NcStatus> {
+        self.scopes.end_capture(operation, self.commands.len())
+    }
     /// Append an operation without allocating any native query.
     #[cfg(feature = "extended-rendering")]
     pub(crate) fn begin_query(&mut self, kind: GpuQuery) -> Result<u32, NcStatus> {
@@ -897,6 +987,8 @@ impl<B: crate::gpu::native::NativeResources> Recorder<B> {
     pub(crate) fn bind_pipeline(&mut self, resources: &ResourceManager<B>, pipeline: ComRef<'_, IGpuPipelineAbi>) -> Result<(), NcStatus> {
         let observer = resources.pipelines.binding(pipeline)?;
         same_domain(&self.domain, &resources.pipelines.resolve(&observer)?.domain)?;
+        #[cfg(feature = "extended-rendering")]
+        self.scopes.check_binding(Some(&observer))?;
         self.pipeline = Some(observer);
         Ok(())
     }
@@ -1005,6 +1097,8 @@ impl<B: crate::gpu::native::NativeResources> Recorder<B> {
     /// Attempted work remains charged on denial, which rejects the session without appending a command.
     pub(crate) fn clear_color(&mut self, work: &mut FrameCounters, rgba: u32) -> Result<(), NcStatus> {
         self.charge(work, 3)?;
+        #[cfg(feature = "extended-rendering")]
+        self.scopes.check_binding(None)?;
         if !self.domain.permissions.clear_color || self.domain.permissions.color_slots & 1 == 0 {
             return Err(RENDER_E_PERMISSION);
         }
@@ -1030,6 +1124,8 @@ impl<B: crate::gpu::native::NativeResources> Recorder<B> {
     /// allowed calls still validate finite `[0, 1]` values and remain within the effective view clip.
     pub(crate) fn clear_depth(&mut self, work: &mut FrameCounters, depth: f32) -> Result<(), NcStatus> {
         self.charge(work, 3)?;
+        #[cfg(feature = "extended-rendering")]
+        self.scopes.check_binding(None)?;
         if !self.domain.permissions.clear_depth {
             return Err(RENDER_E_PERMISSION);
         }
@@ -1051,6 +1147,8 @@ impl<B: crate::gpu::native::NativeResources> Recorder<B> {
     #[cfg(feature = "extended-rendering")]
     pub(crate) fn clear_stencil(&mut self, work: &mut FrameCounters, value: u32, mask: u32) -> Result<(), NcStatus> {
         self.charge(work, 3)?;
+        #[cfg(feature = "extended-rendering")]
+        self.scopes.check_binding(None)?;
         if !self.domain.permissions.clear_stencil {
             return Err(RENDER_E_PERMISSION);
         }

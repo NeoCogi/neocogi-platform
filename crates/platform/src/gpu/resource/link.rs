@@ -3,7 +3,7 @@
 //! raster interface. Its single successful pair is shared across target keys.
 use super::*;
 use crate::render::shader::{ShaderCode, MAX_DIAGNOSTIC_BYTES};
-use neocogi_com_sdk::{ComBytesExt, ComOption, ComStringExt, NcCopyFromBufferOffset, NC_OK};
+use neocogi_com_sdk::{ComBytesExt, ComStringExt, NcCopyFromBufferOffset, NC_OK};
 
 /// A distinct payload and the receipt needed if a native pipeline outlives
 /// the CPU version. Identical bytes reuse the original stage and its receipt.
@@ -50,7 +50,7 @@ impl<B: NativeResources> PipelineVersion<B> {
     /// With no interstage leaves, standalone code already describes both
     /// sides completely. All subsequent draws reuse the prepared pair.
     pub(crate) fn needs_link(&self) -> bool {
-        !self.vertex.artifact.outputs.is_empty() && self.raster.get().is_none()
+        self.raster.get().is_none() && (!self.vertex.artifact.outputs.is_empty() || self.feedback.layout().is_some())
     }
 
     /// Both reports are imported without a registry or native cache borrow.
@@ -63,6 +63,12 @@ impl<B: NativeResources> PipelineVersion<B> {
         if !Rc::ptr_eq(&self.core, &group.target.core) {
             return Err(RENDER_E_OWNER.into());
         }
+        if let Some(layout) = self.feedback.layout() {
+            let rows = crate::render::compiler::variant::capture_map(&self.vertex.artifact, &layout.selectors, B::interstage_components(&self.core))?;
+            let vertex = self.vertex.link_stage(group, &rows, Some(layout))?;
+            group.ensure_open()?;
+            return self.raster.set(Raster { vertex, fragment: None }).map_err(|_| RenderError::from(RENDER_E_BUSY));
+        }
         // Pipeline creation matched every active fragment input against
         // its producer. Both stages now use exactly the same physical rows.
         let rows = crate::render::compiler::variant::raster_map(
@@ -70,8 +76,8 @@ impl<B: NativeResources> PipelineVersion<B> {
             B::interstage_components(&self.core),
             self.info.primitive.topology == GpuPrimitiveTopology::Points,
         )?;
-        let vertex = self.vertex.link_stage(group, &rows)?;
-        let fragment = self.fragment.link_stage(group, &rows)?;
+        let vertex = self.vertex.link_stage(group, &rows, None)?;
+        let fragment = self.fragment.link_stage(group, &rows, None)?;
         group.ensure_open()?;
         self.raster.set(Raster { vertex, fragment }).map_err(|_| RenderError::from(RENDER_E_BUSY))
     }
@@ -99,7 +105,12 @@ impl<B: NativeResources> ShaderVersion<B> {
     /// Link one stage using its projection of the pipeline map. The public
     /// declaration was sorted and checked at import and matched at pipeline
     /// creation. The writer checks the supplied projection independently.
-    fn link_stage(&self, group: &ResourceGroup<B>, rows: &[ShaderVaryingAssignment]) -> Result<Option<Stage>, RenderError> {
+    fn link_stage(
+        &self,
+        group: &ResourceGroup<B>,
+        rows: &[ShaderVaryingAssignment],
+        capture: Option<&crate::gpu::feedback::Layout>,
+    ) -> Result<Option<Stage>, RenderError> {
         self.check_report(group)?;
         let source = &self.compilation;
         let cap = group.account.remaining_bytes().min(source.max_code_bytes as u64) as usize;
@@ -113,11 +124,15 @@ impl<B: NativeResources> ShaderVersion<B> {
             .report
             .specialize_result(
                 ShaderVariantRequest {
-                    kind: ShaderVariantKind::Raster,
-                    feedback: ComOption::None,
+                    kind: if capture.is_some() {
+                        ShaderVariantKind::CaptureOnly
+                    } else {
+                        ShaderVariantKind::Raster
+                    },
+                    feedback: capture.map(|l| l.mode).into(),
                 },
                 NcCopyFromBufferOffset::new(0, rows),
-                NcCopyFromBufferOffset::new(0, &[]),
+                NcCopyFromBufferOffset::new(0, capture.map_or(&[][..], |l| l.selectors.as_slice())),
                 cap as u64,
             )
             .into_result()?;

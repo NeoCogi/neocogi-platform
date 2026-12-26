@@ -1,6 +1,7 @@
 //! Independently clear, load and discard both aspects. Infer each
 //! stencil byte from the pixels that pass a subsequent comparison.
 use super::*;
+mod feedback;
 use neocogi_com_sdk::NC_E_OUT_OF_RANGE;
 
 fn select(host: &mut Device, storage: &Attachment, color: Option<&Attachment>, packed: bool) -> Surface {

@@ -943,6 +943,9 @@ pub struct PipelineVersion<B: NativeResources> {
     /// or to preserve the last provoking vertex of a flat triangle.
     #[cfg(feature = "extended-rendering")]
     pub(crate) procedural_indices: bool,
+    /// A raster pipeline may own a discard-only sibling with its own link and native cache.
+    #[cfg(feature = "extended-rendering")]
+    pub(crate) feedback: crate::gpu::feedback::Pipeline<B>,
     /// Logical bindings and the validated physical vertex layout.
     pub(crate) input: crate::gpu::vertex::Input,
     /// Exact reflected stage-local resource declarations.

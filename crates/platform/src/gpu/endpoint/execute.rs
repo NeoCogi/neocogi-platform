@@ -215,6 +215,12 @@ impl NativeDevice {
             [self.limits.min_point_size, self.limits.max_point_size] = Backend::point_sizes(core);
             [self.limits.max_cube, self.limits.max_3d, self.limits.max_layers] = Backend::texture_limits(core);
         }
+        #[cfg(feature = "extended-rendering")]
+        if Backend::transform_feedback(core) {
+            self.limits.feedback_buffers = 4;
+            self.limits.feedback_components = 64;
+            self.limits.feedback_separate_components = 4;
+        }
         let bindings = Backend::binding_limits(core);
         self.limits.textures_per_stage = bindings.textures;
         self.limits.uniform_blocks_per_stage = bindings.uniforms;
@@ -320,8 +326,8 @@ impl Driver<Backend> for Renderer {
         };
         let (prepared, destination) = batch.into_parts();
         #[cfg(feature = "extended-rendering")]
-        let bindings = query::Results::prepare(queries, prepared, size, |count, storage| {
-            QueryPool::new(self.core_ref().clone(), count, storage)
+        let bindings = query::Results::prepare(queries, prepared, size, |count, storage, batch| {
+            QueryPool::new(self.core_ref().clone(), count, storage, batch)
         })?;
         let offscreen = destination == prepared::Destination::Offscreen;
         self.select().map_err(FrameError::new)?;

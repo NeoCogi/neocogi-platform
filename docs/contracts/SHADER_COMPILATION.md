@@ -1270,7 +1270,10 @@ the original entry point and resource bindings.
 
 An extended GLSL ES or SPIR-V compiler can specialize a retained vertex
 entry for capture. A successful specialization proves the shader layout.
-Execution also requires the device's transform feedback capability.
+Execution also requires the device's [transform feedback capability](GPU_RENDERING.md#transform-feedback).
+The recorder uses a capture-only invocation and a separate raster invocation
+to preserve vertex order and the full varying budget. The combined variant
+remains available to callers specializing a shader directly.
 WGSL capture requests return `RENDER_E_UNSUPPORTED`.
 
 ```rust

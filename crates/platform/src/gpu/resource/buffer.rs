@@ -202,7 +202,12 @@ impl<B: NativeResources> BufferObject<B> {
                 return Err(NC_E_INVALID_ARG);
             }
             if desc.usage.contains(GpuBufferUsage::TRANSFORM_FEEDBACK) {
-                return Err(RENDER_E_UNSUPPORTED);
+                if !B::transform_feedback(&domain.target.core) {
+                    return Err(RENDER_E_UNSUPPORTED);
+                }
+                if !domain.permissions.allow_feedback {
+                    return Err(RENDER_E_PERMISSION);
+                }
             }
         } else {
             check_initial(desc.update, source.is_some())?;
@@ -224,6 +229,34 @@ impl<B: NativeResources> BufferObject<B> {
             info: desc,
             storage,
             #[cfg(feature = "extended-rendering")]
+            mapping: Weak::new(),
+            _owner: owner,
+        })
+    }
+    /// A completed capture is immutable Device storage. Only the explicit
+    /// transfer permission can make these bytes available for a later read.
+    #[cfg(feature = "extended-rendering")]
+    pub(crate) fn feedback(domain: &Rc<ResourceGroup<B>>, key: ContentKey, data: &crate::gpu::feedback::Data) -> Result<Self, NcStatus> {
+        data.authorize(domain)?;
+        let len = data.bytes.len();
+        if len == 0 {
+            return Err(neocogi_com_sdk::NC_E_NOT_FOUND);
+        }
+        let owner = domain.account.resource()?;
+        let charge = Rc::new(domain.account.bytes(len)?);
+        let mut bytes = zeroed(len)?;
+        bytes.copy_from_slice(&data.bytes);
+        let mut usage = GpuBufferUsage::VERTEX;
+        if domain.permissions.allow_transfers {
+            usage = usage | GpuBufferUsage::COPY_SRC;
+        }
+        let update = GpuBufferUpdate::Device;
+        let info = GpuBufferDesc { usage, update, byte_len: len as u64 };
+        let version = BufferVersion::linear(domain, key, LinearRole::Buffer(usage), update, VersionBytes::Owned(bytes), charge);
+        Ok(Self {
+            domain: domain.clone(),
+            info,
+            storage: VersionedStorage::immutable(Rc::new(version)),
             mapping: Weak::new(),
             _owner: owner,
         })

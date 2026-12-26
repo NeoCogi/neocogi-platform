@@ -83,6 +83,30 @@ pub(crate) fn raster_map(fragment: &crate::render::shader::Shader, physical: (u3
     assign(leaves, rows)
 }
 
+/// A capture-only link has no consumer. Select just the requested leaves,
+/// sorted in declaration order for the stage-local writer validation.
+pub(crate) fn capture_map(
+    vertex: &crate::render::shader::Shader,
+    selectors: &[GpuFeedbackVarying],
+    physical: (u32, u32),
+) -> Result<Vec<ShaderVaryingAssignment>, NcStatus> {
+    let target = vertex.code.target();
+    let leaves: Vec<_> = vertex
+        .outputs
+        .iter()
+        .copied()
+        .filter(|l| selectors.contains(&GpuFeedbackVarying::Location(l.location)))
+        .collect();
+    if leaves.iter().map(|l| u32::from(l.shape.components)).sum::<u32>() > super::component_limits(target, physical).0 {
+        return Err(NC_E_OUT_OF_RANGE);
+    }
+    if target == ShaderTarget::GlslEs300 {
+        logical(&leaves)
+    } else {
+        assign(&leaves, physical.0 / 4)
+    }
+}
+
 /// Prefer the original declarations when every ID is addressable. Otherwise
 /// pack wider values first and use increasing logical ID as the tie breaker.
 /// The bounded search visits at most 64 leaves and 16 rows.

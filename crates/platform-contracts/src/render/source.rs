@@ -40,6 +40,8 @@ pub struct PipelineDesc {
     pub attributes: Vec<GpuVertexAttribute>,
     /// Exact reflected stage-local resource declarations.
     pub bindings: Vec<GpuShaderBinding>,
+    /// Selected vertex outputs in capture order. Requires a feedback mode in the fixed state.
+    pub feedback_varyings: Vec<GpuFeedbackVarying>,
 }
 impl PipelineDesc {
     /// Publishes fixed counts after checked conversion; admission validates all descriptor content.
@@ -47,6 +49,11 @@ impl PipelineDesc {
         self.state.vertex_buffer_count = self.vertex_buffers.len().try_into().map_err(|_| NC_E_OUT_OF_RANGE)?;
         self.state.attribute_count = self.attributes.len().try_into().map_err(|_| NC_E_OUT_OF_RANGE)?;
         self.state.binding_count = self.bindings.len().try_into().map_err(|_| NC_E_OUT_OF_RANGE)?;
+        if let neocogi_com_sdk::ComOption::Some(ref mut feedback) = self.state.feedback {
+            feedback.varying_count = self.feedback_varyings.len().try_into().map_err(|_| NC_E_OUT_OF_RANGE)?;
+        } else if !self.feedback_varyings.is_empty() {
+            return Err(NC_E_INVALID_ARG);
+        }
         ComArc::try_new(self)
     }
 }
@@ -66,6 +73,10 @@ impl IGpuPipelineSource for PipelineDesc {
     /// Copies exactly the requested resource declaration interval.
     fn bindings(&self, output: NcOutputWriter<'_, GpuShaderBinding>) -> ComResult<(), NcStatus> {
         copy(&self.bindings, output).into()
+    }
+    /// Copies the requested output selectors in declared order.
+    fn feedback_varyings(&self, output: NcOutputWriter<'_, GpuFeedbackVarying>) -> ComResult<(), NcStatus> {
+        copy(&self.feedback_varyings, output).into()
     }
 }
 

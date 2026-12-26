@@ -186,6 +186,10 @@ impl<T: Observe> IRenderEncoder for Observed<T> {
         pop(view: ComMut<'_, IRenderViewAbi>) -> ();
         reset(view: ComMut<'_, IRenderViewAbi>) -> ();
         begin_query(view: ComMut<'_, IRenderViewAbi>, kind: GpuQuery) -> u32;
+        begin_transform_feedback(view: ComMut<'_, IRenderViewAbi>, primitive: GpuFeedbackPrimitive, capacities: NcCopyFromBufferOffset<'_, u64>) -> u32;
+        pause_transform_feedback(view: ComMut<'_, IRenderViewAbi>) -> ();
+        resume_transform_feedback(view: ComMut<'_, IRenderViewAbi>) -> ();
+        end_transform_feedback(view: ComMut<'_, IRenderViewAbi>, operation: u32) -> ();
         end_query(view: ComMut<'_, IRenderViewAbi>, operation: u32) -> ();
         bind_pipeline(view: ComMut<'_, IRenderViewAbi>, pipeline: ComRef<'_, IGpuPipelineAbi>) -> ();
         create_geometry(

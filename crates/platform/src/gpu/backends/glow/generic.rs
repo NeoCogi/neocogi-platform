@@ -317,6 +317,10 @@ impl NativeResources for Backend {
     type Pipeline = Pipeline;
     type PipelineKey = bool;
     type Preparation<'a> = Preparation<'a>;
+    #[cfg(feature = "extended-rendering")]
+    fn transform_feedback(core: &Core) -> bool {
+        core.feedback
+    }
     fn storage_available(core: &Core) -> Result<(), String> {
         core.current()
     }
@@ -1155,9 +1159,35 @@ impl Executor {
             .filter(|attr| !matches!(attr.source, GpuVertexSource::Stream { .. }))
             .collect();
         let layouts = Self::copied(source.vertex_buffers())?;
-        let vertex = super::shader_adapter::vertex(source.vertex_code().glsl().ok_or("GL requires a GLSL artifact")?, offscreen)?;
-        let (fragment, height_name) = super::shader_adapter::fragment(source.fragment_code().glsl().ok_or("GL requires a GLSL artifact")?, offscreen)?;
-        let raw = super::create_program(&self.gl, &vertex, &fragment).map_err(|error| error.to_string())?;
+        let code = source.vertex_code().glsl().ok_or("GL requires a GLSL artifact")?;
+        let raster = || -> Result<_, String> {
+            let vertex = super::shader_adapter::vertex(code, offscreen)?;
+            let (fragment, height) = super::shader_adapter::fragment(source.fragment_code().glsl().ok_or("GL requires a GLSL artifact")?, offscreen)?;
+            Ok((vertex, fragment, height))
+        };
+        #[cfg(feature = "extended-rendering")]
+        let capture = source
+            .feedback
+            .layout()
+            .map(|l| super::feedback::Varyings::new(l, &source.vertex.artifact))
+            .transpose()?;
+        #[cfg(feature = "extended-rendering")]
+        let (vertex, fragment, height_name) = if capture.is_some() {
+            // CaptureOnly writes canonical gl_Position. Never apply the window flip.
+            (code.to_owned(), "#version 300 es\nprecision highp float;\nvoid main() {}\n".to_owned(), None)
+        } else {
+            raster()?
+        };
+        #[cfg(not(feature = "extended-rendering"))]
+        let (vertex, fragment, height_name) = raster()?;
+        let raw = super::create_program(
+            &self.gl,
+            &vertex,
+            &fragment,
+            #[cfg(feature = "extended-rendering")]
+            capture.as_ref(),
+        )
+        .map_err(|error| error.to_string())?;
         // SAFETY: The linked program belongs to this checked current context and exact reflected stages.
         let target_height = height_name.and_then(|name| unsafe { self.gl.get_uniform_location(raw, &name) });
         let value = Rc::new(Pipeline {
@@ -1313,10 +1343,23 @@ impl Executor {
                         if let Some(binding) = &block.data.queries
                             && let Some(slot) = binding.slots.index(_position)
                         {
-                            binding.pool.draw(slot, || self.draw(draw, logical, physical, offscreen))?;
+                            binding.pool.draw(slot, || self.draw(draw, logical, physical, offscreen, None))?;
                             continue;
                         }
-                        self.draw(draw, logical, physical, offscreen)?;
+                        #[cfg(feature = "extended-rendering")]
+                        let capture = block
+                            .data
+                            .queries
+                            .as_ref()
+                            .and_then(|b| b.slots.capture(_position).map(|i| (&b.pool.feedback, i)));
+                        self.draw(
+                            draw,
+                            logical,
+                            physical,
+                            offscreen,
+                            #[cfg(feature = "extended-rendering")]
+                            capture,
+                        )?;
                     }
                 }
             }
@@ -1325,7 +1368,14 @@ impl Executor {
     }
 
     /// Establishes complete fixed/binding state and issues one checked list command.
-    fn draw(&self, draw: &PreparedDraw, logical: Size, physical: Size, offscreen: bool) -> Result<(), String> {
+    fn draw(
+        &self,
+        draw: &PreparedDraw,
+        logical: Size,
+        physical: Size,
+        offscreen: bool,
+        #[cfg(feature = "extended-rendering")] capture: Option<(&super::feedback::Buffers, usize)>,
+    ) -> Result<(), String> {
         let Some(view) = physical_rect(draw.viewport, logical, physical).map_err(|error| error.to_string())? else {
             return Ok(());
         };
@@ -1486,7 +1536,14 @@ impl Executor {
                 gl.bind_buffer_range(glow::UNIFORM_BUFFER, *unit, Some(uniform.raw), *offset as i32, *len);
             }
             match draw.range {
-                DrawRange::Vertices { first, count, instances } => gl.draw_arrays_instanced(mode, first as i32, count as i32, instances as i32),
+                DrawRange::Vertices { first, count, instances } => {
+                    let issue = || gl.draw_arrays_instanced(mode, first as i32, count as i32, instances as i32);
+                    #[cfg(feature = "extended-rendering")]
+                    if let Some((buffers, index)) = capture {
+                        return buffers.draw(index, mode, issue);
+                    }
+                    issue();
+                }
                 DrawRange::Indices { first, count, instances } => {
                     let (buffer, format, offset) = draw.index.as_ref().ok_or("prepared index binding missing")?;
                     let (kind, size) = if *format == IndexFormat::U16 {

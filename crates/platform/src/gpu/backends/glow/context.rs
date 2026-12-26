@@ -53,6 +53,9 @@ pub struct Core {
     pub(super) etc2: bool,
     /// Separate shader interface limits from this selected context.
     pub(super) interstage: (u32, u32),
+    /// True only if the generation can realize the portable capture layout.
+    #[cfg(feature = "extended-rendering")]
+    pub(super) feedback: bool,
     /// Dispatch is kept beside its real physical lifetime; it is not itself the lifetime guard.
     gl: Rc<glow::Context>,
     /// Shared allocations can encounter terminal native failure from Drop through &self.
@@ -269,6 +272,11 @@ impl Core {
             #[cfg(feature = "extended-rendering")]
             unmap_buffer,
             interstage: Self::interstage_limits(&gl),
+            #[cfg(feature="extended-rendering")]
+            // SAFETY: these are scalar limits in the selected ES3 or WebGL2 context.
+            feedback:unsafe {gl.get_parameter_i32(glow::MAX_TRANSFORM_FEEDBACK_INTERLEAVED_COMPONENTS)>=64
+                && gl.get_parameter_i32(glow::MAX_TRANSFORM_FEEDBACK_SEPARATE_ATTRIBS)>=4
+                && gl.get_parameter_i32(glow::MAX_TRANSFORM_FEEDBACK_SEPARATE_COMPONENTS)>=4},
             #[cfg(feature = "extended-rendering")]
             bindings: Self::binding_limits(&gl),
             #[cfg(feature = "extended-rendering")]
@@ -366,6 +374,28 @@ impl Core {
             ("glEndQuery", std::ptr::null()),
             #[cfg(feature = "extended-rendering")]
             ("glGetQueryObjectuiv", std::ptr::null()),
+            #[cfg(feature = "extended-rendering")]
+            ("glGenTransformFeedbacks", std::ptr::null()),
+            #[cfg(feature = "extended-rendering")]
+            ("glBindTransformFeedback", std::ptr::null()),
+            #[cfg(feature = "extended-rendering")]
+            ("glDeleteTransformFeedbacks", std::ptr::null()),
+            #[cfg(feature = "extended-rendering")]
+            ("glBeginTransformFeedback", std::ptr::null()),
+            #[cfg(feature = "extended-rendering")]
+            ("glEndTransformFeedback", std::ptr::null()),
+            #[cfg(feature = "extended-rendering")]
+            ("glTransformFeedbackVaryings", std::ptr::null()),
+            #[cfg(feature = "extended-rendering")]
+            ("glGetTransformFeedbackVarying", std::ptr::null()),
+            #[cfg(feature = "extended-rendering")]
+            ("glGetProgramiv", std::ptr::null()),
+            #[cfg(feature = "extended-rendering")]
+            ("glBindBufferRange", std::ptr::null()),
+            #[cfg(feature = "extended-rendering")]
+            ("glBindBufferBase", std::ptr::null()),
+            #[cfg(feature = "extended-rendering")]
+            ("glDrawArraysInstanced", std::ptr::null()),
             ("glDrawBuffers", std::ptr::null()),
             ("glFramebufferTexture2D", std::ptr::null()),
             ("glTexStorage2D", std::ptr::null()),
@@ -538,6 +568,11 @@ impl Core {
         let gl = Rc::new(glow::Context::from_webgl2_context(context.clone()));
         let core = Rc::new(Self {
             interstage: Self::interstage_limits(&gl),
+            #[cfg(feature="extended-rendering")]
+            // SAFETY: these are scalar limits in the selected ES3 or WebGL2 context.
+            feedback:unsafe {gl.get_parameter_i32(glow::MAX_TRANSFORM_FEEDBACK_INTERLEAVED_COMPONENTS)>=64
+                && gl.get_parameter_i32(glow::MAX_TRANSFORM_FEEDBACK_SEPARATE_ATTRIBS)>=4
+                && gl.get_parameter_i32(glow::MAX_TRANSFORM_FEEDBACK_SEPARATE_COMPONENTS)>=4},
             #[cfg(feature = "extended-rendering")]
             bindings: Self::binding_limits(&gl),
             #[cfg(feature = "extended-rendering")]

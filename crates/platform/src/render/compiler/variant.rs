@@ -121,7 +121,7 @@ pub(crate) mod feedback;
 #[path = "packing.rs"]
 mod packing;
 #[cfg(feature = "extended-rendering")]
-pub(crate) use packing::raster_map;
+pub(crate) use packing::{raster_map, capture_map};
 #[cfg(feature = "extended-rendering")]
 #[path = "es_layout.rs"]
 mod es_layout;

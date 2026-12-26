@@ -270,6 +270,20 @@ impl<F: Fence> Queue<F> {
             State::Complete => entry.queries.get(index),
         }
     }
+    /// Only completed occurrences may lend their immutable output storage.
+    pub(super) fn feedback(
+        &mut self,
+        work: ComRef<'_, IGpuSubmissionAbi>,
+        index: GpuResultIndex,
+        slot: u32,
+    ) -> Result<&crate::gpu::feedback::Output, NcStatus> {
+        let entry = self.lookup(work)?;
+        match &entry.state {
+            State::Pending(_) => Err(RENDER_E_BUSY),
+            State::Failed(..) => Err(RENDER_E_BACKEND),
+            State::Complete => entry.queries.output(index, slot),
+        }
+    }
     /// Inspect a completed result without driving the native queue or revisiting the source.
     pub(super) fn readback(&mut self, work: ComRef<'_, IGpuSubmissionAbi>, output: neocogi_com_sdk::NcOutputWriter<'_, u8>) -> Result<(), NcStatus> {
         let entry = self.lookup(work)?;

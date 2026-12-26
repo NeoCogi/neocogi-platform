@@ -90,6 +90,15 @@ enum Inputs<B: NativeResources, F> {
         /// of the canonical bytes retained for repeated result access.
         _staging: Option<ByteCharge>,
     },
+    /// Both sides of an accepted feedback export survive early handle release.
+    Feedback {
+        /// The completed immutable prefix.
+        _data: Rc<crate::gpu::feedback::Data>,
+        /// Prior contents supplying any untouched bytes.
+        _previous: Rc<BufferVersion<B>>,
+        /// Charged until the new fence retires.
+        _transfer: TransferCharge,
+    },
     /// The previous destination supplies all bytes outside the edited interval.
     Copy {
         /// May be the previous destination for a self-copy.
@@ -307,6 +316,75 @@ impl Handle<'_> {
 }
 
 impl<B: NativeResources, D: Driver<B>> Device<B, D> {
+    /// Feedback stores require their own usage bit. Ordinary copy rights
+    /// cannot authorize them and they do not grant ordinary copy rights.
+    pub(super) fn store_feedback(
+        &mut self,
+        work: ComRef<'_, IGpuSubmissionAbi>,
+        index: GpuResultIndex,
+        slot: u32,
+        dst: ComRef<'_, IGpuBufferAbi>,
+        offset: u64,
+    ) -> ComResult<ComBox<IGpuSubmissionAbi>, NcStatus> {
+        let authorization = (|| -> Result<_, RenderError> {
+            self.render.require_idle()?;
+            let data = self.work.feedback(work, index, slot)?.data.clone();
+            let target = self.resources.buffer(dst)?;
+            let group = target.domain.clone();
+            data.authorize(&group)?;
+            let info = target.info();
+            if !group.permissions.write_resources
+                || !group.permissions.allow_transfers
+                || info.update != GpuBufferUpdate::Device
+                || !info.usage.contains(GpuBufferUsage::TRANSFORM_FEEDBACK)
+            {
+                return Err(RENDER_E_PERMISSION.into());
+            }
+            if !offset.is_multiple_of(4) {
+                return Err(NC_E_INVALID_ARG.into());
+            }
+            let end = offset
+                .checked_add(data.bytes.len() as u64)
+                .filter(|v| *v <= info.byte_len)
+                .ok_or(NC_E_OUT_OF_RANGE)?;
+            self.select_resource_storage(&group)?;
+            group.ensure_open()?;
+            Ok((group, data, offset as usize..end as usize))
+        })();
+        self.work
+            .issue_result(&self.success, |_| {
+                let (group, data, range) = authorization?;
+                self.resources.remove_dropped_handles();
+                self.driver.retire().map_err(failure)?;
+                self.resources.remove_dropped_handles();
+                group.ensure_open()?;
+                let target = self.resources.buffer_mut(dst)?;
+                let previous = target.linear()?.clone();
+                if range.is_empty() {
+                    let proof = self.driver.fence().map_err(failure)?;
+                    group.ensure_open()?;
+                    return Ok((SubmissionFence::standalone(proof), None));
+                }
+                let transfer = group.account.transfer(range.len())?;
+                let (slot, candidate) = target.copy_candidate(range.len(), |bytes| {
+                    bytes[range].copy_from_slice(&data.bytes);
+                    Ok(())
+                })?;
+                self.driver.prepare_buffer(&candidate).map_err(failure)?;
+                group.ensure_open()?;
+                let fence = self.driver.fence().map_err(failure)?;
+                group.ensure_open()?;
+                target.install_copy(slot, &previous, candidate);
+                self.resources.invalidate_vertices(previous.key);
+                let inputs = Inputs::Feedback {
+                    _data: data,
+                    _previous: previous,
+                    _transfer: transfer,
+                };
+                Ok((SubmissionFence { fence, _inputs: inputs }, None))
+            })
+            .into()
+    }
     /// A copy is installed only after the native upload and queue fence
     /// both succeed and the resource group is still open. During either
     /// native call an external provider can revoke the group.

@@ -62,6 +62,10 @@ impl IGpuPipelineSource for PipelineSource {
     fn bindings(&self, output: NcOutputWriter<'_, GpuShaderBinding>) -> ComResult<(), NcStatus> {
         copy(&self.bindings, output).into()
     }
+    /// This fixture declares no transform feedback.
+    fn feedback_varyings(&self, _: NcOutputWriter<'_, GpuFeedbackVarying>) -> ComResult<(), NcStatus> {
+        ComResult::Err(NC_E_INVALID_ARG)
+    }
 }
 
 /// Translated visible panel, distinct from its widget-local root origin.

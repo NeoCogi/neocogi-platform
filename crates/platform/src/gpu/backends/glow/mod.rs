@@ -39,6 +39,8 @@ mod multisample;
 #[cfg(feature = "extended-rendering")]
 pub(crate) use completion::CompletionFence;
 #[cfg(feature = "extended-rendering")]
+mod feedback;
+#[cfg(feature = "extended-rendering")]
 mod queries;
 #[cfg(feature = "extended-rendering")]
 pub(crate) use queries::QueryPool;
@@ -853,7 +855,12 @@ impl RendererBackend for GLRenderer {
 }
 
 /// Compiles and links a GL program from vertex/fragment shader sources.
-fn create_program(gl: &glow::Context, vertex_shader_source: &str, fragment_shader_source: &str) -> Result<Program, io::Error> {
+fn create_program(
+    gl: &glow::Context,
+    vertex_shader_source: &str,
+    fragment_shader_source: &str,
+    #[cfg(feature = "extended-rendering")] capture: Option<&feedback::Varyings>,
+) -> Result<Program, io::Error> {
     unsafe {
         // Program and shader guards cover allocation errors, compile/link errors, and unwinding.
         // Handles leave these guards only after a successful link.
@@ -876,11 +883,19 @@ fn create_program(gl: &glow::Context, vertex_shader_source: &str, fragment_shade
         }
 
         // Link once both stages compiled successfully.
+        #[cfg(feature = "extended-rendering")]
+        if let Some(link) = capture {
+            link.bind(gl, *program.get());
+        }
         gl.link_program(*program.get());
         if !gl.get_program_link_status(*program.get()) {
             return Err(io::Error::other(gl.get_program_info_log(*program.get())));
         }
 
+        #[cfg(feature = "extended-rendering")]
+        if let Some(link) = capture {
+            link.verify(gl, *program.get())?;
+        }
         for shader in shaders {
             let shader = shader.into_inner();
             gl.detach_shader(*program.get(), shader);

@@ -714,6 +714,34 @@ struct GpuMultisampleState {
     coverage: ComOption<GpuCoverage>,
 }
 
+/// Ordered vertex outputs to capture when a feedback scope is active.
+struct GpuFeedbackState {
+    /// Interleaved records or a separate stream for each output.
+    mode: GpuFeedbackMode,
+    /// Exact number of selectors supplied by the pipeline source.
+    varying_count: u32,
+}
+
+/// Assembly accepted by transform feedback, excluding strips and indexed draws.
+enum GpuFeedbackPrimitive: u8 {
+    /// One vertex per record.
+    Points,
+    /// Pairs of consecutive vertices.
+    Lines,
+    /// Triples of consecutive vertices.
+    Triangles,
+}
+
+/// Written prefix of one slot of a submitted capture operation.
+struct GpuFeedbackInfo {
+    /// Complete records only, excluding reserved tail bytes.
+    byte_len: u64,
+    /// Bytes in one vertex record.
+    stride: u32,
+    /// Number of vertices in complete primitives.
+    element_count: u32,
+}
+
 /// Primitive assembly and graphics state plus exact source-array counts.
 struct GpuPipelineInfo {
     /// Logical primitive assembly, shared with every geometry on the pipeline.
@@ -728,6 +756,8 @@ struct GpuPipelineInfo {
     rasterization: GpuRasterizationState,
     /// Additional sample masks. The attachment set determines the sample count.
     multisample: GpuMultisampleState,
+    /// Optional transform feedback declaration.
+    feedback: ComOption<GpuFeedbackState>,
     /// At most sixteen distinct stream slots, subject to the device limit.
     vertex_buffer_count: u32,
     /// At most sixteen distinct attribute locations.
@@ -903,6 +933,8 @@ interface IGpuPipelineSource {
     fn attributes(&self, output: &mut [GpuVertexAttribute]) -> ComResult<(), Status>;
     /// Copies stage resource declarations at the requested element offset.
     fn bindings(&self, output: &mut [GpuShaderBinding]) -> ComResult<(), Status>;
+    /// Copy the requested interval in capture order.
+    fn feedback_varyings(&self, output: &mut [GpuFeedbackVarying]) -> ComResult<(), Status>;
 }
 
 /// Exclusive operation result retaining either a shader owner or a bounded immutable failure.
@@ -1102,6 +1134,14 @@ interface IRenderEncoder: IRenderDriverBound {
     fn begin_query(&mut self, view: &mut IRenderView, kind: GpuQuery) -> ComResult<u32, Status>;
     /// End the matching open query. Each occurrence in the submitted stream has its own result.
     fn end_query(&mut self, view: &mut IRenderView, operation: u32) -> ComResult<(), Status>;
+    /// Reserve one or more byte capacities and return a block-local operation number.
+    fn begin_transform_feedback(&mut self, view: &mut IRenderView, primitive: GpuFeedbackPrimitive, capacities: &[u64]) -> ComResult<u32, Status>;
+    /// Suspend capture so intervening draws can use other pipelines.
+    fn pause_transform_feedback(&mut self, view: &mut IRenderView) -> ComResult<(), Status>;
+    /// Continue with the original bound pipeline and the next record in each slot.
+    fn resume_transform_feedback(&mut self, view: &mut IRenderView) -> ComResult<(), Status>;
+    /// Seal the matching capture, whether paused or active.
+    fn end_transform_feedback(&mut self, view: &mut IRenderView, operation: u32) -> ComResult<(), Status>;
     /// Seal balanced commands for take_block. A dropped handle alone never seals work.
     fn end_view(&mut self, view: &mut IRenderView) -> ComResult<(), Status>;
     /// Discard a healthy view. Preserve attempted work and the first error.
@@ -1166,6 +1206,13 @@ interface IRenderCompletion: IRenderDriverBound {
     fn completion_result(&mut self, work: &IGpuSubmission) -> ComResult<ComArc<IRenderOutcome>, Status>;
     /// Read an observed completed query without polling. Boolean answers are zero or one.
     fn query_result(&mut self, work: &IGpuSubmission, index: GpuResultIndex) -> ComResult<u64, Status>;
+    /// Describe a completed feedback slot, including empty captures.
+    fn feedback_info(&mut self, work: &IGpuSubmission, index: GpuResultIndex, slot: u32) -> ComResult<GpuFeedbackInfo, Status>;
+    /// Copy the written prefix into same-group device storage, preserving other bytes.
+    fn store_feedback_result(&mut self, work: &IGpuSubmission, index: GpuResultIndex, slot: u32,
+                             dst: &mut IGpuBuffer, dst_offset: u64) -> ComResult<ComBox<IGpuSubmission>, Status>;
+    /// Create an immutable group-local vertex registration for a nonempty result.
+    fn feedback_buffer(&mut self, work: &IGpuSubmission, index: GpuResultIndex, slot: u32, resources: &IRenderResources) -> ComResult<ComBox<IGpuBuffer>, Status>;
 }
 
 /// Immutable identity of host-controlled renderable storage.
@@ -1521,6 +1568,12 @@ struct GpuLimits {
     max_element_index: u32,
     /// Maximum user components before topology-dependent deductions.
     vertex_output_components: u32,
+    /// Independent output buffers per capture.
+    feedback_buffers: u32,
+    /// Total components in one interleaved record.
+    feedback_components: u32,
+    /// Components per separate record.
+    feedback_separate_components: u32,
     /// Maximum input components before fragment built-in deductions.
     fragment_input_components: u32,
     /// Texture and sampler pairs per stage.

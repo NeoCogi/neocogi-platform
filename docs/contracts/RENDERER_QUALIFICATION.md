@@ -69,7 +69,8 @@ The reference is native ES 3.0. Each row identifies a minimum distinguishing tes
 | Front and back stencil operations, masked regional clears and independent packed loads and discards | S8, D24S8, D32FS8 | S8, D24S8, D32FS8 | S8 and D32FS8 on Vulkan | Pending |
 | Packed depth/stencil round trip and BGRA capture before one present | Pending | Pending | Pending | Pending |
 | Repeated block visibility, clear exclusion, query budgets and shared window capture | GLES 3.2 | Vulkan 1.1 path with validation | Vulkan adapter | Pending |
-| Separate feedback targets and canonical clip position under varying pressure | Pending | Pending | Unsupported | Pending |
+| Interleaved and separate feedback, pause, clipped and instanced draws, repeated blocks, stores and vertex reuse | Native counters and bytes | EXT counters and bytes | Unsupported | Pending |
+| Canonical position with all 64 varying components live, one primitive, one visibility result, one blend and stencil update | Pass | Pass | Unsupported | Pending |
 
 ## Starting measurements
 

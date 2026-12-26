@@ -21,7 +21,15 @@ pub(crate) struct QueryPool {
 }
 impl QueryPool {
     /// Reserve all three objects under validation scopes before acquisition.
-    pub(crate) fn new(core: Rc<Core>, count: u32, storage: Vec<crate::gpu::budget::ByteCharge>) -> Result<Rc<Self>, String> {
+    pub(crate) fn new(
+        core: Rc<Core>,
+        count: u32,
+        storage: Vec<crate::gpu::budget::ByteCharge>,
+        batch: crate::gpu::feedback::Batch,
+    ) -> Result<Rc<Self>, String> {
+        if !batch.slots.is_empty() {
+            return Err("transform feedback unavailable".into());
+        }
         let size = u64::from(count) * wgpu::QUERY_SIZE as u64;
         if count > wgpu::QUERY_SET_MAX_QUERIES || size > core.device.limits().max_buffer_size {
             return Err("occlusion result exceeds adapter limits".into());

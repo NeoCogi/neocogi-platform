@@ -145,7 +145,7 @@ impl<B: NativeResources, D: Driver<B>> Device<B, D> {
         while self.resources.has_dropped_resources() {
             self.collect();
         }
-        self.render.command(view, |_, r| r.draw(&mut self.resources, request))
+        self.render.command(view, |work, r| r.draw(&mut self.resources, request, work))
     }
 }
 
@@ -700,6 +700,50 @@ impl<B: NativeResources, D: Driver<B>> IRenderEncoder for Device<B, D> {
     fn end_query(&mut self, view: ComMut<'_, IRenderViewAbi>, operation: u32) -> ComResult<(), NcStatus> {
         #[cfg(feature = "extended-rendering")]
         return self.command(view, |_, _, r| r.end_query(operation));
+        #[cfg(not(feature = "extended-rendering"))]
+        {
+            let _ = operation;
+            self.command(view, |_, _, _| Err(RENDER_E_UNSUPPORTED))
+        }
+    }
+    fn begin_transform_feedback(
+        &mut self,
+        view: ComMut<'_, IRenderViewAbi>,
+        primitive: GpuFeedbackPrimitive,
+        capacities: NcCopyFromBufferOffset<'_, u64>,
+    ) -> ComResult<u32, NcStatus> {
+        #[cfg(feature = "extended-rendering")]
+        return self.command(view, |resources, _, r| {
+            if capacities.offset() != 0 {
+                return Err(NC_E_INVALID_ARG);
+            }
+            r.begin_capture(resources, primitive, capacities.as_slice())
+        });
+        #[cfg(not(feature = "extended-rendering"))]
+        {
+            let _ = (primitive, capacities);
+            self.command(view, |_, _, _| Err(RENDER_E_UNSUPPORTED))
+        }
+    }
+    fn pause_transform_feedback(&mut self, view: ComMut<'_, IRenderViewAbi>) -> ComResult<(), NcStatus> {
+        #[cfg(feature = "extended-rendering")]
+        return self.command(view, |_, _, r| r.pause_capture());
+        #[cfg(not(feature = "extended-rendering"))]
+        {
+            self.command(view, |_, _, _| Err(RENDER_E_UNSUPPORTED))
+        }
+    }
+    fn resume_transform_feedback(&mut self, view: ComMut<'_, IRenderViewAbi>) -> ComResult<(), NcStatus> {
+        #[cfg(feature = "extended-rendering")]
+        return self.command(view, |_, _, r| r.resume_capture());
+        #[cfg(not(feature = "extended-rendering"))]
+        {
+            self.command(view, |_, _, _| Err(RENDER_E_UNSUPPORTED))
+        }
+    }
+    fn end_transform_feedback(&mut self, view: ComMut<'_, IRenderViewAbi>, operation: u32) -> ComResult<(), NcStatus> {
+        #[cfg(feature = "extended-rendering")]
+        return self.command(view, |_, _, r| r.end_capture(operation));
         #[cfg(not(feature = "extended-rendering"))]
         {
             let _ = operation;

@@ -157,7 +157,7 @@ impl CompletionFence {
     fn allocate(core: &Rc<Core>, read: PixelRead) -> Result<Readback, String> {
         core.current()?;
         let gl = core.dispatch();
-        let restore = bindings::save_pack(core)?;
+        let restore = bindings::TransferBuffer::Pack.save(core)?;
         // SAFETY: tightly packed bytes are bounded by the host result limit.
         // Ownership begins before any fallible storage operation.
         let pixels = unsafe {
@@ -199,7 +199,7 @@ impl CompletionFence {
                 None => None,
             };
             let restore_read = bindings::Framebuffer::Read.save(&core)?;
-            let restore = bindings::save_pack(&core)?;
+            let restore = bindings::TransferBuffer::Pack.save(&core)?;
             let saved = names.map(|name| gl.get_parameter_i32(name));
             let previous = if let Some((image, fbo)) = &fbo {
                 gl.bind_framebuffer(glow::READ_FRAMEBUFFER, Some(fbo.raw));
@@ -260,7 +260,7 @@ impl Fence for CompletionFence {
         // SAFETY: temporarily select the now-signalled private buffer on
         // the owning context. Restore even after map or unmap failure.
         unsafe {
-            let restore = bindings::save_pack(&self.core)?;
+            let restore = bindings::TransferBuffer::Pack.save(&self.core)?;
             gl.bind_buffer(glow::PIXEL_PACK_BUFFER, Some(pixels.pack));
             let result = pixels.copy(bytes);
             restore();

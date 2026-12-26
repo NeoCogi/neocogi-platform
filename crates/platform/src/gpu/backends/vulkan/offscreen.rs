@@ -217,6 +217,10 @@ impl Offscreen {
         unsafe {
             device.cmd_end_render_pass(self.command_buffer);
             #[cfg(feature = "extended-rendering")]
+            if let Some(pool) = blocks.iter().find_map(PreparedBlock::query_pool) {
+                pool.feedback.finish(self.command_buffer);
+            }
+            #[cfg(feature = "extended-rendering")]
             if let Some((depth, transfer, regions)) = blit {
                 blit_depth(device, self.command_buffer, depth, transfer, &regions);
             }

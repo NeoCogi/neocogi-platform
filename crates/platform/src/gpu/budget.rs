@@ -14,6 +14,9 @@ pub(crate) struct Account {
     /// Logical results, including each replay of the same block.
     #[cfg(feature = "extended-rendering")]
     queries: Cell<u32>,
+    /// Reserved capture capacities, including all occurrences still in flight.
+    #[cfg(feature = "extended-rendering")]
+    feedback: Cell<u64>,
     /// Active copy intervals and retained readback payloads share this limit.
     #[cfg(feature = "extended-rendering")]
     transfers: Cell<u64>,
@@ -51,6 +54,8 @@ impl Account {
             transfers: Cell::new(0),
             #[cfg(feature = "extended-rendering")]
             queries: Cell::new(0),
+            #[cfg(feature = "extended-rendering")]
+            feedback: Cell::new(0),
             pending: Cell::new(0),
             views: Cell::new(0),
         }))
@@ -68,6 +73,18 @@ impl Account {
         Ok(ResourceCharge(self.clone()))
     }
 
+    /// One capacity debit shared by the native output and the completed result.
+    #[cfg(feature = "extended-rendering")]
+    pub(crate) fn feedback(self: &Rc<Self>, count: u64) -> Result<Rc<FeedbackCharge>, NcStatus> {
+        let next = self
+            .feedback
+            .get()
+            .checked_add(count)
+            .filter(|n| *n <= self.limits.feedback_bytes)
+            .ok_or(NC_E_OUT_OF_RANGE)?;
+        self.feedback.set(next);
+        Ok(Rc::new(FeedbackCharge { account: self.clone(), count }))
+    }
     /// Pending submissions and retained receipts share the result limit.
     #[cfg(feature = "extended-rendering")]
     pub(crate) fn queries(self: &Rc<Self>, count: u32) -> Result<QueryCharge, NcStatus> {
@@ -158,6 +175,21 @@ impl Account {
     #[cfg(any(test, feature = "test-support"))]
     pub(crate) fn live_views(&self) -> u32 {
         self.views.get()
+    }
+}
+
+/// Capture capacity remains reserved until both native and result owners retire.
+#[cfg(feature = "extended-rendering")]
+pub(crate) struct FeedbackCharge {
+    /// Independent quota authority, without any device ownership.
+    account: Rc<Account>,
+    /// Reserved bytes including unused tails.
+    count: u64,
+}
+#[cfg(feature = "extended-rendering")]
+impl Drop for FeedbackCharge {
+    fn drop(&mut self) {
+        self.account.feedback.set(self.account.feedback.get() - self.count);
     }
 }
 

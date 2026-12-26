@@ -25,6 +25,8 @@ pub(crate) mod attachment;
 mod blit;
 mod budget;
 pub mod command;
+#[cfg(feature = "extended-rendering")]
+mod feedback;
 pub mod native;
 #[cfg(all(not(target_arch = "wasm32"), any(feature = "vulkan", feature = "wgpu")))]
 pub(crate) mod native_window;

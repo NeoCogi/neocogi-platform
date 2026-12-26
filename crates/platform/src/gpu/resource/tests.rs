@@ -762,6 +762,10 @@ impl IGpuPipelineSource for PipelineSource {
     fn bindings(&self, output: NcOutputWriter<'_, GpuShaderBinding>) -> ComResult<(), NcStatus> {
         copy(&self.bindings, output).into()
     }
+    /// This fixture declares no transform feedback.
+    fn feedback_varyings(&self, _: NcOutputWriter<'_, GpuFeedbackVarying>) -> ComResult<(), NcStatus> {
+        ComResult::Err(NC_E_INVALID_ARG)
+    }
 }
 
 /// Shader source used by a generic float3 position pipeline, with no scene object.
@@ -1610,6 +1614,9 @@ fn pipeline_rechecks_group_between_descriptor_callbacks() {
             ComResult::Ok(())
         }
         fn attributes(&self, _: NcOutputWriter<'_, GpuVertexAttribute>) -> ComResult<(), NcStatus> {
+            ComResult::Err(NC_E_INVALID_ARG)
+        }
+        fn feedback_varyings(&self, _: NcOutputWriter<'_, GpuFeedbackVarying>) -> ComResult<(), NcStatus> {
             ComResult::Err(NC_E_INVALID_ARG)
         }
         fn bindings(&self, _: NcOutputWriter<'_, GpuShaderBinding>) -> ComResult<(), NcStatus> {
