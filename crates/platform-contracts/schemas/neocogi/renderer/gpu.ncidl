@@ -1170,6 +1170,24 @@ struct GpuTargetInfo {
     window_blit: GpuSupport,
 }
 
+/// One color or aspect transfer in top-left coordinates.
+struct GpuBlit {
+    /// Source read point.
+    src: GpuAttachmentPoint,
+    /// Destination write point.
+    dst: GpuAttachmentPoint,
+    /// Nonempty and contained in the selected source.
+    src_rect: Rect,
+    /// Destination extent after scaling.
+    dst_rect: Rect,
+    /// Reverse the horizontal source direction.
+    flip_x: bool,
+    /// Reverse the vertical source direction.
+    flip_y: bool,
+    /// Interpolation applied when mapping destination centers into the source.
+    filter: GpuFilter,
+}
+
 /// Clear values in the destination's numeric class.
 enum GpuClearColor: u8 {
     /// Floating-point or normalized storage.
@@ -1256,6 +1274,8 @@ interface IRenderTargets: IRenderDriverBound {
     fn completed_attachment(&mut self, attachment: &IRenderAttachment) -> ComResult<ComArc<ITexture>, Status>;
     /// Inspect the immutable snapshot and its exportable usages.
     fn image_info(&mut self, image: &ITexture) -> ComResult<GpuTextureDesc, Status>;
+    /// Copy one initialized rectangle to a new version of an offscreen destination.
+    fn blit_result(&mut self, src: &IRenderSurface, dst: &IRenderSurface, blit: GpuBlit) -> ComResult<ComBox<IGpuSubmission>, Status>;
     /// Capture a top-left rectangle of a stored offscreen image. Read its pitched bytes through IRenderCompletion.
     fn read_pixels_result(&mut self, src: &IRenderSurface, point: GpuAttachmentPoint, rect: Rect, layout: GpuImageLayout) -> ComResult<ComBox<IGpuSubmission>, Status>;
     /// Submit one offscreen pass. Use IRenderCompletion on the same device.

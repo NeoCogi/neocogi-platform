@@ -21,6 +21,8 @@ pub mod backends;
 pub(crate) mod endpoint;
 
 pub(crate) mod attachment;
+#[cfg(feature = "extended-rendering")]
+mod blit;
 mod budget;
 pub mod command;
 pub mod native;

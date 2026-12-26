@@ -826,6 +826,49 @@ through `IRenderCompletion`. Use `render_image` and `completed_image`
 only on the separate convenience image surface. Window target metadata
 is currently unavailable through `target_info`.
 
+### Blit between offscreen surfaces
+
+Check `GpuFeature::Blit` and submit a `GpuBlit` through `IRenderTargets`.
+Both surfaces must belong to this device. The current path accepts
+`Color(0)` on single-sample RGBA8 explicit targets and convenience image
+surfaces. It rejects the window at either endpoint. Like host readback,
+a blit uses the authority of the surface even if the attachment is private.
+
+```rust
+let point = GpuAttachmentPoint::Color(0);
+let region = GpuBlit {
+    src: point,
+    dst: point,
+    src_rect: Rect { x: 0, y: 0, width: 64, height: 32 },
+    dst_rect: Rect { x: 4, y: 8, width: 128, height: 64 },
+    flip_x: true,
+    flip_y: false,
+    filter: GpuFilter::Linear,
+};
+let copy = device.query_mut::<IRenderTargetsAbi>()?
+    .blit_result(src.as_com_ref(), dst.as_com_ref(), region).into_result()?;
+check_outcome(&copy, "blit")?;
+```
+
+This example doubles both dimensions and mirrors the image horizontally.
+Rectangles must be nonempty and in bounds. Destination pixel centers
+map into the directed source rectangle. Use `Nearest` to select one
+texel or `Linear` to interpolate adjacent texels. The source must have
+stored contents. Two selections of the same attachment cannot have
+overlapping source and destination rectangles.
+
+The destination always receives a new version. A partial update copies
+the previous contents first, or starts from transparent black when
+there is no initialized image of the current size. A full overwrite
+can omit the preservation copy. Rejected submissions leave the previous
+version intact. Keep the receipt to poll or wait for completion.
+
+GLES uses framebuffer blits. Vulkan checks optimal tiling for both
+blit directions and linear filtering, then transitions each distinct
+source once, including disjoint copies on the same image. wgpu reports
+`Emulated` and uses a scissored draw with a cached private pipeline.
+No CPU pixel round trip is required.
+
 ### Read pixels from an offscreen surface
 
 The extended profile reports `GpuFeature::PixelReadback` for single-sample

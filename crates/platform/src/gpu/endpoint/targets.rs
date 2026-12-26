@@ -37,6 +37,41 @@ fn color_pass(pass: GpuPassInfo, info: GpuTargetInfo, initialized: bool) -> Resu
     }
     Ok((render, color.load, color.store))
 }
+/// Host transfers operate on a stored image even when the group cannot
+/// sample it. A resize leaves the previous export intact but invalidates
+/// the surface as a transfer source until its new extent is initialized.
+fn stored<B: NativeResources>(resources: &ResourceManager<B>, record: &SurfaceRecord<B>) -> Result<Option<Rc<B::Image>>, NcStatus> {
+    if let Some(target) = &record.target.selection {
+        return Ok(resources.images.contents(&target.color)?.image.clone());
+    }
+    let size = record.image_size.ok_or(RENDER_E_UNSUPPORTED)?;
+    let image = record.completed.as_ref().map(|handle| resources.texture(handle.as_com_ref())).transpose()?;
+    if image.as_ref().is_some_and(|image| B::image_size(image) != size) {
+        return Err(RENDER_E_STATE);
+    }
+    Ok(image)
+}
+
+/// No output is observable until the renderer has accepted all work,
+/// serviced retirement, and established a real queue completion point.
+fn execute_offscreen<B: NativeResources, D: Driver<B>>(
+    driver: &mut D,
+    info: RenderInfo,
+    blocks: ValidatedBlocks<'_, B>,
+    init: Option<ColorInit<B::Image>>,
+    #[cfg(all(feature = "glow", any(test, feature = "test-support")))] last_pixels: &mut Vec<u8>,
+) -> Result<(Rc<B::Image>, D::Fence), RenderError> {
+    let prepared = driver.prepare(info, blocks, init)?;
+    let image = driver
+        .execute(
+            prepared,
+            #[cfg(all(feature = "glow", any(test, feature = "test-support")))]
+            last_pixels,
+        )?
+        .ok_or(RENDER_E_BACKEND)?;
+    driver.retire().map_err(failure)?;
+    Ok((image, driver.fence().map_err(failure)?))
+}
 impl<B: NativeResources, D: Driver<B>> IRenderTargets for Device<B, D> {
     fn create_attachment(&mut self, desc: GpuAttachmentDesc) -> ComResult<ComArc<IRenderAttachmentAbi>, NcStatus> {
         self.collect();
@@ -86,6 +121,62 @@ impl<B: NativeResources, D: Driver<B>> IRenderTargets for Device<B, D> {
             ))
         })
     }
+    fn blit_result(
+        &mut self,
+        src: ComRef<'_, IRenderSurfaceAbi>,
+        dst: ComRef<'_, IRenderSurfaceAbi>,
+        blit: GpuBlit,
+    ) -> ComResult<ComBox<IGpuSubmissionAbi>, NcStatus> {
+        self.collect();
+        self.work
+            .issue(&self.success, || {
+                self.render.require_idle()?;
+                let source = stored(&self.resources, self.resources.surfaces.get(src)?)?.ok_or(NC_E_NOT_FOUND)?;
+                let destination = self.resources.surfaces.get(dst)?;
+                let size = destination.image_size.ok_or(RENDER_E_UNSUPPORTED)?;
+                let surface = destination.target.clone();
+                // A resized destination has no initialized pixels in its new extent.
+                let previous = match stored(&self.resources, destination) {
+                    Err(RENDER_E_STATE) => None,
+                    value => value?,
+                };
+                let source_size = B::image_size(&source);
+                let init = ColorInit::blit(source, source_size, previous, size, blit)?;
+                if !self.sampled_formats.blit || size.width as u32 > self.limits.max_render_width || size.height as u32 > self.limits.max_render_height {
+                    return Err(RENDER_E_UNSUPPORTED.into());
+                }
+                self.driver.retire().map_err(failure)?;
+                let blocks = ValidatedBlocks::new(&[], self.driver.core_ref(), SubmissionTarget::Exact(&surface))?;
+                let write = surface
+                    .selection
+                    .as_ref()
+                    .map(|target| self.resources.images.contents_mut(&target.color)?.write())
+                    .transpose()?;
+                let info = RenderInfo {
+                    size,
+                    invocation: 1,
+                    block_count: 0,
+                    clear: 0,
+                };
+                let (image, fence) = execute_offscreen(
+                    &mut self.driver,
+                    info,
+                    blocks,
+                    Some(init),
+                    #[cfg(all(feature = "glow", any(test, feature = "test-support")))]
+                    &mut self.last_pixels,
+                )?;
+                if let Some(write) = write {
+                    write.accept(&image, GpuStore::Store);
+                } else {
+                    let handle = self.resources.register_texture(self.identity.clone(), image.clone())?;
+                    self.resources.surfaces.get_mut(dst)?.completed = Some(handle);
+                }
+                Ok(transfer::SubmissionFence::rendered(fence, image))
+            })
+            .into()
+    }
+
     fn read_pixels_result(
         &mut self,
         src: ComRef<'_, IRenderSurfaceAbi>,
@@ -101,17 +192,7 @@ impl<B: NativeResources, D: Driver<B>> IRenderTargets for Device<B, D> {
                 if point != GpuAttachmentPoint::Color(0) {
                     return Err(NC_E_INVALID_ARG.into());
                 }
-                // Host authority is independent of sampled and copy export rights.
-                let image = if let Some(target) = &surface.target.selection {
-                    self.resources.images.contents(&target.color)?.image.clone().ok_or(NC_E_NOT_FOUND)?
-                } else {
-                    let size = surface.image_size.ok_or(RENDER_E_UNSUPPORTED)?;
-                    let image = self.resources.texture(surface.completed.as_ref().ok_or(NC_E_NOT_FOUND)?.as_com_ref())?;
-                    if B::image_size(&image) != size {
-                        return Err(RENDER_E_STATE.into());
-                    }
-                    image
-                };
+                let image = stored(&self.resources, surface)?.ok_or(NC_E_NOT_FOUND)?;
                 let read = crate::gpu::readback::PixelRead::new(B::image_size(&image), rect, layout)?;
                 if read.len > MAX_IMAGE_BYTES.saturating_sub(retained) {
                     return Err(RENDER_E_BUSY.into());
@@ -151,17 +232,15 @@ impl<B: NativeResources, D: Driver<B>> IRenderTargets for Device<B, D> {
                 None
             };
             let write = contents.write()?;
-            let prepared = self.driver.prepare(info, blocks, previous)?;
-            let image = self
-                .driver
-                .execute(
-                    prepared,
-                    #[cfg(all(feature = "glow", any(test, feature = "test-support")))]
-                    &mut self.last_pixels,
-                )?
-                .ok_or(RENDER_E_BACKEND)?;
-            self.driver.retire().map_err(failure)?;
-            let fence = self.driver.fence().map_err(failure)?;
+            let init = previous.map(|image| ColorInit { previous: Some(image), blit: None });
+            let (image, fence) = execute_offscreen(
+                &mut self.driver,
+                info,
+                blocks,
+                init,
+                #[cfg(all(feature = "glow", any(test, feature = "test-support")))]
+                &mut self.last_pixels,
+            )?;
             write.accept(&image, store);
             Ok(transfer::SubmissionFence::rendered(fence, image))
         });

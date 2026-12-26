@@ -2,57 +2,7 @@
 use super::{Core, Image, FramebufferAllocation};
 use crate::gpu::readback::PixelRead;
 
-/// Preserve actual bindings, including the default framebuffer. Only the
-/// issue step changes the read framebuffer. Mapping affects the PBO alone.
-#[cfg(not(target_arch = "wasm32"))]
-fn save_bindings(core: &Core, read_framebuffer: bool) -> Result<impl FnOnce() + '_, String> {
-    let gl = core.dispatch();
-    // SAFETY: both callers hold this context current through restoration.
-    let (buffer, framebuffer) = unsafe {
-        (
-            gl.get_parameter_buffer(glow::PIXEL_PACK_BUFFER_BINDING),
-            read_framebuffer.then(|| gl.get_parameter_framebuffer(glow::READ_FRAMEBUFFER_BINDING)),
-        )
-    };
-    core.check_error("save pixel readback bindings")?;
-    Ok(move || {
-        // SAFETY: the original objects remain live on this same generation.
-        unsafe {
-            gl.bind_buffer(glow::PIXEL_PACK_BUFFER, buffer);
-            if let Some(binding) = framebuffer {
-                gl.bind_framebuffer(glow::READ_FRAMEBUFFER, binding);
-            }
-        }
-    })
-}
-
-/// glow's WebGL name lookup requires an entry in its object table, which
-/// neither null bindings nor objects created by the page have.
-#[cfg(target_arch = "wasm32")]
-fn save_bindings(core: &Core, read_framebuffer: bool) -> Result<impl FnOnce(), String> {
-    use wasm_bindgen::JsCast;
-    use web_sys::{WebGl2RenderingContext as Gl, WebGlBuffer, WebGlFramebuffer};
-    fn binding<T: JsCast>(gl: &Gl, name: u32) -> Result<Option<T>, String> {
-        let value = gl.get_parameter(name).map_err(|_| "cannot read WebGL binding")?;
-        if value.is_null() {
-            Ok(None)
-        } else {
-            value.dyn_into::<T>().map(Some).map_err(|_| "unexpected WebGL binding type".into())
-        }
-    }
-    let gl = core.webgl()?;
-    let buffer = binding::<WebGlBuffer>(&gl, Gl::PIXEL_PACK_BUFFER_BINDING)?;
-    let framebuffer = read_framebuffer
-        .then(|| binding::<WebGlFramebuffer>(&gl, Gl::READ_FRAMEBUFFER_BINDING))
-        .transpose()?;
-    core.check_error("save pixel readback bindings")?;
-    Ok(move || {
-        gl.bind_buffer(Gl::PIXEL_PACK_BUFFER, buffer.as_ref());
-        if let Some(binding) = framebuffer {
-            gl.bind_framebuffer(Gl::READ_FRAMEBUFFER, binding.as_ref());
-        }
-    })
-}
+use super::bindings;
 
 /// ReadPixels writes to this private buffer before the fence signals.
 struct Readback {
@@ -137,7 +87,8 @@ impl CompletionFence {
                 pack: gl.create_buffer()?,
                 read,
             };
-            let restore = save_bindings(&core, true)?;
+            let restore_read = bindings::Framebuffer::Read.save(&core)?;
+            let restore = bindings::save_pack(&core)?;
             let saved = names.map(|name| gl.get_parameter_i32(name));
             gl.bind_framebuffer(glow::READ_FRAMEBUFFER, Some(fbo.raw));
             gl.framebuffer_texture_2d(glow::READ_FRAMEBUFFER, glow::COLOR_ATTACHMENT0, glow::TEXTURE_2D, Some(image.raw), 0);
@@ -163,6 +114,7 @@ impl CompletionFence {
                 }
             }
             restore();
+            restore_read();
             core.check_error("copy pixels to pack buffer")?;
             if !complete {
                 return Err("incomplete pixel read framebuffer".into());
@@ -195,7 +147,7 @@ impl Fence for CompletionFence {
         // SAFETY: temporarily select the now-signalled private buffer on
         // the owning context. Restore even after map or unmap failure.
         unsafe {
-            let restore = save_bindings(&self.core, false)?;
+            let restore = bindings::save_pack(&self.core)?;
             gl.bind_buffer(glow::PIXEL_PACK_BUFFER, Some(pixels.pack));
             let result = pixels.copy(bytes);
             restore();

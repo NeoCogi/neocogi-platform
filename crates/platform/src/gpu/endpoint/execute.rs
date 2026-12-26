@@ -289,7 +289,7 @@ impl Driver<Backend> for Renderer {
         &mut self,
         info: RenderInfo,
         batch: ValidatedBlocks<'_, Backend>,
-        #[cfg(feature = "extended-rendering")] load: Option<Rc<<Backend as NativeResources>::Image>>,
+        #[cfg(feature = "extended-rendering")] init: Option<ColorInit<<Backend as NativeResources>::Image>>,
     ) -> Result<Prepared, RenderError> {
         let (prepared, offscreen) = batch.into_parts();
         self.select().map_err(FrameError::new)?;
@@ -303,9 +303,14 @@ impl Driver<Backend> for Renderer {
             None
         };
         #[cfg(feature = "extended-rendering")]
-        let target = if let Some(image) = load {
+        let target = if let Some(init) = init {
             let mut output = target.ok_or(NC_E_INVALID_ARG)?;
-            output.load_from(image)?;
+            if let Some(previous) = init.previous {
+                output.load_from(previous)?;
+            }
+            if let Some(blit) = init.blit {
+                output.blit_from(blit)?;
+            }
             Some(output)
         } else {
             target

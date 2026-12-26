@@ -1034,7 +1034,13 @@ impl Executor {
             if initialize {
                 self.uploads.push(Upload::Image { _image: image.clone(), _receipt: None });
             }
-            super::GLRenderer::prepare_upload(&self.gl);
+            if initialize || pixels.is_some() {
+                super::GLRenderer::prepare_upload(&self.gl);
+            } else {
+                // Allocating immutable storage for an output consumes no
+                // pixel data and must leave all unpack parameters alone.
+                self.gl.active_texture(glow::TEXTURE0);
+            }
             self.gl.bind_texture(target, Some(image.raw));
             self.gl.tex_parameter_i32(target, glow::TEXTURE_BASE_LEVEL, 0);
             self.gl.tex_parameter_i32(target, glow::TEXTURE_MAX_LEVEL, desc.mip_count as i32 - 1);

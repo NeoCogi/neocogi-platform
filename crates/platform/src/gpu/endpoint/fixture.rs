@@ -64,7 +64,12 @@ impl<B: NativeResources> Driver<B> for Cpu<B> {
         }
         Err("CPU fixture".into())
     }
-    fn prepare(&mut self, _: RenderInfo, _: ValidatedBlocks<'_, B>, #[cfg(feature = "extended-rendering")] _: Option<Rc<B::Image>>) -> Result<(), RenderError> {
+    fn prepare(
+        &mut self,
+        _: RenderInfo,
+        _: ValidatedBlocks<'_, B>,
+        #[cfg(feature = "extended-rendering")] _: Option<ColorInit<B::Image>>,
+    ) -> Result<(), RenderError> {
         Err(RENDER_E_BACKEND.into())
     }
     fn execute(&mut self, _: (), #[cfg(feature = "glow")] _: &mut Vec<u8>) -> Result<Option<Rc<B::Image>>, RenderError> {
@@ -462,7 +467,7 @@ fn initial_capabilities_distinguish_unsupported_operations_from_invalid_tags() {
             }
         } else if cfg!(feature = "extended-rendering")
             && (i == GpuFeature::BufferMapping.0
-                || (cfg!(feature = "wgpu") && i == GpuFeature::RasterizerDiscard.0)
+                || (cfg!(feature = "wgpu") && (i == GpuFeature::RasterizerDiscard.0 || i == GpuFeature::Blit.0))
                 || i == GpuFeature::BufferCopy.0
                 || i == GpuFeature::TextureCopy.0
                 || i == GpuFeature::PrimitiveRestart.0
@@ -473,6 +478,7 @@ fn initial_capabilities_distinguish_unsupported_operations_from_invalid_tags() {
         } else if cfg!(feature = "extended-rendering")
             && (i == GpuFeature::Fence.0
                 || i == GpuFeature::PixelReadback.0
+                || (!cfg!(feature = "wgpu") && i == GpuFeature::Blit.0)
                 || (cfg!(any(feature = "glow", feature = "webgl")) && i == GpuFeature::Dither.0)
                 || (!cfg!(feature = "wgpu") && (i == GpuFeature::IntegerTextureSampling.0 || i == GpuFeature::RasterizerDiscard.0))
                 || i == GpuFeature::BlendConstant.0

@@ -1120,6 +1120,8 @@ fn private_output_uses_production_pass_upload_and_completion_paths() {
     let output = Rc::new(crate::gpu::backends::vulkan::OutputState {
         #[cfg(feature = "extended-rendering")]
         previous: None,
+        #[cfg(feature = "extended-rendering")]
+        blit: None,
         image: executor.own_image(native.clone(), size, None),
         framebuffer: Some(crate::gpu::backends::vulkan::FramebufferAllocation {
             core: core.clone(),

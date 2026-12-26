@@ -997,3 +997,222 @@ fn pixel_readback_preserves_the_submitted_rectangle_on_every_backend() {
         );
     }
 }
+
+/// Test directed source edges, partial initialization, disjoint copies
+/// through aliased surfaces and linear interpolation using real pixels.
+#[cfg(feature = "extended-rendering")]
+#[test]
+#[ignore = "requires a native display and graphics adapter"]
+fn offscreen_blits_preserve_prior_pixels_and_flip_either_axis() {
+    use crate::{gpu::source::TargetDesc, render::abi::*};
+    use neocogi_com_sdk::{NcOutputBuffer, NC_E_NOT_FOUND, NC_E_OUT_OF_RANGE, NC_OK};
+    let _session = native_session();
+    let native = window();
+    let mut device = native.device;
+    let two = Size { width: 2, height: 2 };
+    let size = Size { width: 8, height: 6 };
+    let src = device.create_surface(RenderSurfaceDesc::Image(two)).into_result().unwrap();
+    let window = device.create_surface(RenderSurfaceDesc::Framebuffer).into_result().unwrap();
+    let group = device
+        .create_group(Default::default(), src.as_com_ref(), color_permissions())
+        .into_result()
+        .unwrap();
+    let resources = group.resources().into_result().unwrap();
+    let (dst, alias) = {
+        let mut targets = device.query_mut::<IRenderTargetsAbi>().unwrap();
+        let mut desc = GpuAttachmentDesc::color(size);
+        desc.texture.usage = GpuTextureUsage::RENDER_ATTACHMENT;
+        let attachment = targets.create_attachment(desc).into_result().unwrap();
+        let source = TargetDesc::color(attachment).source().unwrap();
+        (
+            targets.create_target(source.as_com_ref()).into_result().unwrap(),
+            targets.create_target(source.as_com_ref()).into_result().unwrap(),
+        )
+    };
+    let point = GpuAttachmentPoint::Color(0);
+    let check = |device: &mut ComBox<IRenderDeviceAbi>, src: &ComArc<IRenderSurfaceAbi>, dst: &ComArc<IRenderSurfaceAbi>, blit: GpuBlit, expected: NcStatus| {
+        let work = device
+            .query_mut::<IRenderTargetsAbi>()
+            .unwrap()
+            .blit_result(src.as_com_ref(), dst.as_com_ref(), blit)
+            .into_result()
+            .unwrap();
+        assert_eq!(work.status().into_result(), Ok(expected.code()));
+        let mut q = device.query_mut::<IRenderCompletionAbi>().unwrap();
+        if expected == NC_OK {
+            assert_eq!(q.wait(work.as_com_ref(), 5_000_000_000).into_result(), Ok(GpuCompletion::Complete));
+        } else {
+            assert_eq!(q.poll(work.as_com_ref()).into_result(), Err(RENDER_E_OWNER));
+        }
+    };
+    let pixels = |device: &mut ComBox<IRenderDeviceAbi>, target: &ComArc<IRenderSurfaceAbi>, size: Size| {
+        let work = device
+            .query_mut::<IRenderTargetsAbi>()
+            .unwrap()
+            .read_pixels_result(
+                target.as_com_ref(),
+                point,
+                Rect {
+                    x: 0,
+                    y: 0,
+                    width: size.width,
+                    height: size.height,
+                },
+                GpuImageLayout::tightly_packed(size.width as u64 * 4, size.height as u32).unwrap(),
+            )
+            .into_result()
+            .unwrap();
+        assert_eq!(work.status().into_result(), Ok(NC_OK.code()));
+        let mut completion = device.query_mut::<IRenderCompletionAbi>().unwrap();
+        assert_eq!(completion.wait(work.as_com_ref(), 5_000_000_000).into_result(), Ok(GpuCompletion::Complete));
+        let mut out = NcOutputBuffer::new();
+        completion
+            .readback(work.as_com_ref(), out.output(0, (size.width * size.height * 4) as usize))
+            .into_result()
+            .unwrap();
+        out.as_slice().as_chunks::<4>().0.to_vec()
+    };
+    let small = Rect { x: 0, y: 0, width: 2, height: 2 };
+    let large = Rect { x: 1, y: 1, width: 4, height: 4 };
+    let blit = GpuBlit {
+        src: point,
+        dst: point,
+        src_rect: small,
+        dst_rect: large,
+        flip_x: false,
+        flip_y: false,
+        filter: GpuFilter::Nearest,
+    };
+    check(&mut device, &src, &dst, blit, NC_E_NOT_FOUND);
+    let colors = [[255, 0, 0, 255], [0, 255, 0, 255], [0, 0, 255, 255], [255, 255, 255, 255]];
+    let blocks = stream(
+        colors
+            .iter()
+            .enumerate()
+            .map(|(i, &color)| {
+                clear_block(
+                    &mut device,
+                    &resources,
+                    Rect {
+                        x: i as i32 % 2,
+                        y: i as i32 / 2,
+                        width: 1,
+                        height: 1,
+                    },
+                    u32::from_le_bytes(color),
+                )
+            })
+            .collect(),
+    );
+    device
+        .render_image(
+            src.as_com_ref(),
+            RenderInfo {
+                size: two,
+                block_count: 4,
+                invocation: 1,
+                clear: 0xff000000,
+            },
+            blocks.as_com_ref(),
+        )
+        .unwrap();
+    assert_eq!(pixels(&mut device, &src, two), colors);
+    check(&mut device, &window, &dst, blit, RENDER_E_UNSUPPORTED);
+    check(&mut device, &src, &window, blit, RENDER_E_UNSUPPORTED);
+    #[cfg(feature = "glow")]
+    {
+        use glow::HasContext;
+        let core = native.probe.local(&mut device).unwrap().physical().clone();
+        core.current().unwrap();
+        let gl = core.dispatch();
+        // SAFETY: this test exclusively owns the current context and GL
+        // names. Install distinct read/draw state and nontrivial unpack inputs.
+        unsafe {
+            let read = gl.create_framebuffer().unwrap();
+            let draw = gl.create_framebuffer().unwrap();
+            let unpack = gl.create_buffer().unwrap();
+            gl.bind_framebuffer(glow::READ_FRAMEBUFFER, Some(read));
+            gl.bind_framebuffer(glow::DRAW_FRAMEBUFFER, Some(draw));
+            gl.read_buffer(glow::NONE);
+            gl.draw_buffers(&[glow::NONE]);
+            gl.bind_buffer(glow::PIXEL_UNPACK_BUFFER, Some(unpack));
+            gl.pixel_store_i32(glow::UNPACK_ROW_LENGTH, 11);
+            gl.pixel_store_i32(glow::UNPACK_SKIP_PIXELS, 2);
+            check(&mut device, &src, &dst, blit, NC_OK);
+            assert_eq!(gl.get_parameter_framebuffer(glow::READ_FRAMEBUFFER_BINDING), Some(read));
+            assert_eq!(gl.get_parameter_framebuffer(glow::DRAW_FRAMEBUFFER_BINDING), Some(draw));
+            assert_eq!(gl.get_parameter_i32(glow::READ_BUFFER), glow::NONE as i32);
+            assert_eq!(gl.get_parameter_i32(glow::DRAW_BUFFER0), glow::NONE as i32);
+            assert_eq!(gl.get_parameter_buffer(glow::PIXEL_UNPACK_BUFFER_BINDING), Some(unpack));
+            assert_eq!(gl.get_parameter_i32(glow::UNPACK_ROW_LENGTH), 11);
+            assert_eq!(gl.get_parameter_i32(glow::UNPACK_SKIP_PIXELS), 2);
+            gl.delete_framebuffer(read);
+            gl.delete_framebuffer(draw);
+            gl.delete_buffer(unpack);
+            gl.pixel_store_i32(glow::UNPACK_ROW_LENGTH, 0);
+            gl.pixel_store_i32(glow::UNPACK_SKIP_PIXELS, 0);
+        }
+    }
+    let mut expected = vec![[0; 4]; 48];
+    for (flip_x, flip_y) in [(false, false), (true, false), (false, true), (true, true)] {
+        check(&mut device, &src, &dst, GpuBlit { flip_x, flip_y, ..blit }, NC_OK);
+        for y in 0..4 {
+            for x in 0..4 {
+                let col = (x / 2) ^ usize::from(flip_x);
+                let row = (y / 2) ^ usize::from(flip_y);
+                expected[(y + 1) * 8 + x + 1] = colors[row * 2 + col];
+            }
+        }
+        assert_eq!(pixels(&mut device, &alias, size), expected);
+    }
+    let copy = GpuBlit {
+        src_rect: Rect { x: 1, y: 1, ..small },
+        dst_rect: Rect { x: 6, y: 0, ..small },
+        ..blit
+    };
+    check(&mut device, &dst, &alias, GpuBlit { dst_rect: small, ..copy }, NC_E_INVALID_ARG);
+    check(
+        &mut device,
+        &dst,
+        &alias,
+        GpuBlit { dst_rect: Rect { x: 7, ..small }, ..copy },
+        NC_E_OUT_OF_RANGE,
+    );
+    assert_eq!(pixels(&mut device, &dst, size), expected);
+    check(&mut device, &dst, &alias, copy, NC_OK);
+    for n in [6, 7, 14, 15] {
+        expected[n] = colors[3];
+    }
+    assert_eq!(pixels(&mut device, &dst, size), expected);
+    // A single pixel centered on four different RGB values must average them.
+    check(
+        &mut device,
+        &src,
+        &dst,
+        GpuBlit {
+            filter: GpuFilter::Linear,
+            dst_rect: Rect { x: 0, y: 5, width: 1, height: 1 },
+            ..blit
+        },
+        NC_OK,
+    );
+    let actual = pixels(&mut device, &dst, size);
+    assert!(actual[40][..3].iter().all(|&v| (127..=128).contains(&v)));
+    expected[40] = [actual[40][0], actual[40][1], actual[40][2], 255];
+    assert_eq!(actual, expected);
+    // A full overwrite in the opposite direction can drop the prior destination.
+    check(
+        &mut device,
+        &alias,
+        &src,
+        GpuBlit {
+            src_rect: large,
+            dst_rect: small,
+            flip_x: true,
+            flip_y: true,
+            ..blit
+        },
+        NC_OK,
+    );
+    assert_eq!(pixels(&mut device, &src, two), colors);
+}

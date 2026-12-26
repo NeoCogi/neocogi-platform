@@ -24,6 +24,8 @@ mod prepared;
 #[cfg(feature = "extended-rendering")]
 mod transfer;
 use prepared::{ValidatedBlocks, Submission};
+#[cfg(feature = "extended-rendering")]
+use crate::gpu::blit::ColorInit;
 mod resources;
 mod surface;
 #[cfg(feature = "extended-rendering")]
@@ -75,12 +77,12 @@ pub(crate) trait Driver<B: NativeResources>: Sized + 'static {
     fn prepare_image(&mut self, texture: Rc<TextureVersion<B>>) -> Result<(), String>;
     /// Finish fallible resource preparation before target acquisition.
     /// An explicit Load supplies the exact previous accepted image. All
-    /// other pass starts use the clear color in the validated envelope.
+    /// blits preserve untouched pixels or start with transparent black.
     fn prepare(
         &mut self,
         info: RenderInfo,
         blocks: ValidatedBlocks<'_, B>,
-        #[cfg(feature = "extended-rendering")] load: Option<Rc<B::Image>>,
+        #[cfg(feature = "extended-rendering")] init: Option<ColorInit<B::Image>>,
     ) -> Result<Self::Prepared, RenderError>;
     /// Consume a fully prepared list without borrowing the stream or resource table.
     fn execute(

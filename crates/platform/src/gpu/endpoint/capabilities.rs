@@ -84,6 +84,9 @@ type FormatLimits = [Option<[u32; 4]>; GpuTextureDimension::D2Array.0 as usize +
 /// table, shared by the device and any detached capability reports.
 #[derive(Clone)]
 pub(super) struct SampledFormats {
+    /// Both filters are available on stored RGBA8 images.
+    #[cfg(feature = "extended-rendering")]
+    pub(super) blit: bool,
     /// A device restriction on allocated level zero, separate from
     /// the logical rules for partial blocks at lower mips.
     #[cfg(feature = "extended-rendering")]
@@ -104,14 +107,19 @@ impl SampledFormats {
         let inferred = B::inferred_array_target(_core);
         #[cfg(not(feature = "extended-rendering"))]
         let inferred = false;
-        Self::new(B::BLOCK_ALIGNED_TEXTURES, inferred, |format, dimension| {
+        let formats = Self::new(B::BLOCK_ALIGNED_TEXTURES, inferred, |format, dimension| {
             B::sampled_limits(_core, format, dimension)
-        })
+        });
+        #[cfg(feature = "extended-rendering")]
+        let formats = Self { blit: B::supports_blit(_core), ..formats };
+        formats
     }
 
     /// Keep test probes on the same logical admission path as real hardware.
     pub(super) fn new(_block_aligned: bool, _inferred_array: bool, _query: impl Fn(GpuTextureFormat, GpuTextureDimension) -> Option<[u32; 4]>) -> Self {
         Self {
+            #[cfg(feature = "extended-rendering")]
+            blit: true,
             #[cfg(feature = "extended-rendering")]
             block_aligned: _block_aligned,
             #[cfg(feature = "extended-rendering")]
@@ -204,6 +212,10 @@ impl IGpuCapabilities for Capabilities {
         }
         if cfg!(all(feature = "extended-rendering", not(feature = "wgpu"))) && feature == GpuFeature::IntegerTextureSampling {
             return ComResult::Ok(GpuSupport::Native);
+        }
+        #[cfg(feature = "extended-rendering")]
+        if feature == GpuFeature::Blit && self.sampled_formats.blit && self.limits.max_render_width > 0 && self.limits.max_render_height > 0 {
+            return ComResult::Ok(if cfg!(feature = "wgpu") { GpuSupport::Emulated } else { GpuSupport::Native });
         }
         if cfg!(feature = "extended-rendering") && feature == GpuFeature::PixelReadback && self.limits.max_render_width > 0 && self.limits.max_render_height > 0
         {
