@@ -57,9 +57,19 @@ pub struct Core {
     device: wgpu::Device,
     /// Native submission queue belongs to the same compatible device instance.
     queue: wgpu::Queue,
+    /// The chosen HAL determines which vertex supplies a flat varying.
+    #[cfg(feature = "extended-rendering")]
+    first_provoking: bool,
     /// Native loss or uncertain initialization submission permanently invalidates this compatible core.
     unavailable: Arc<AtomicBool>,
 }
+/// The GL adapter uses its native last vertex. Other native wgpu backends
+/// take the first vertex of a list. Freeze this with the actual device.
+#[cfg(feature = "extended-rendering")]
+fn first_provoking(backend: wgpu::Backend) -> bool {
+    backend != wgpu::Backend::Gl
+}
+
 impl Core {
     /// Read the granted device limits, which can be lower than the adapter maximum.
     pub(crate) fn max_texture_side(&self) -> u32 {
@@ -85,7 +95,13 @@ impl Core {
         let unavailable = Arc::new(AtomicBool::new(false));
         let signal = unavailable.clone();
         device.set_device_lost_callback(move |_, _| signal.store(true, Ordering::Release));
-        Rc::new(Self { device, queue, unavailable })
+        Rc::new(Self {
+            #[cfg(feature = "extended-rendering")]
+            first_provoking: first_provoking(device.adapter_info().backend),
+            device,
+            queue,
+            unavailable,
+        })
     }
     /// Native loss is terminal: old Ready slots cannot be reused on a replacement device.
     fn check(&self) -> Result<(), String> {

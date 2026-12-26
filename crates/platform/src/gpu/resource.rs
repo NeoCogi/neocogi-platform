@@ -12,7 +12,15 @@ use storage::VersionedStorage;
 mod geometry;
 #[cfg(test)]
 pub(crate) use geometry::VALIDATED;
-pub(crate) use geometry::{Geometry, IndexData, VertexInputs};
+pub(crate) use geometry::{Geometry, IndexData, VertexInputs, validate_primitive};
+#[cfg(feature = "extended-rendering")]
+pub(crate) use geometry::{primitive_list, Ramp};
+
+/// Compact admission only accepts independent triangles.
+#[cfg(not(feature = "extended-rendering"))]
+pub(crate) fn primitive_list(_: GpuPrimitiveTopology) -> GpuPrimitiveTopology {
+    GpuPrimitiveTopology::Triangles
+}
 mod vertex;
 use vertex::{BufferEntry, VertexBuffer};
 pub(crate) use buffer::BufferObject;
@@ -700,8 +708,12 @@ type PipelineVariants<B> = Vec<(<B as NativeResources>::PipelineKey, Rc<<B as Na
 pub struct PipelineVersion<B: NativeResources> {
     /// All shader/resources and target variants belong to this compatible native core.
     pub(crate) core: Rc<B::Core>,
-    /// Admitted triangle, blend, depth and raster state.
+    /// Admitted primitive, blend, depth and raster state.
     pub(crate) info: GpuPipelineInfo,
+    /// Nonindexed procedural commands need a list for strip/loop/fan order
+    /// or to preserve the last provoking vertex of a flat triangle.
+    #[cfg(feature = "extended-rendering")]
+    pub(crate) procedural_indices: bool,
     /// Explicit portable stream stepping.
     pub(crate) vertex_buffers: Vec<GpuVertexBufferLayout>,
     /// Checked locations, formats and offsets.

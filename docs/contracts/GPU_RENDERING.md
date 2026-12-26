@@ -398,8 +398,10 @@ and reports the number granted by its device.
 Omit `indices` for direct ranges or supply a `GpuIndexDesc` with
 `GpuIndexData::U8`, `U16` or `U32` and an independent write policy.
 The default primitive is independent triangles with restart disabled.
-Other modes currently report `RENDER_E_UNSUPPORTED`. Restart requires
-indexed geometry. It borrows each original buffer and the input slices only
+The compact provider supports this default. Extended builds also support
+points, lines, line strips, line loops, triangle strips and triangle fans.
+Set the same `GpuPrimitiveState` on the geometry and pipeline. Restart
+requires indexed geometry. The helper borrows the buffers and input only
 until that call returns. All resources must belong to the same device and
 open group. Rebuild clients and native plugins together for this ABI.
 The [Vulkan measurements](../benchmarks/geometry-2026-12-25.md) cover the
@@ -419,7 +421,7 @@ or private index elements for indexed geometry. Ranges can overlap, leave
 gaps or have zero count. The checked end must fit the storage, including
 for an empty range. With no streams, direct ranges fit a signed 32-bit end.
 For indexed meshes, supply a nonempty typed slice at creation. The device
-validates **every** index once, including gaps. Each value must fit the
+validates **every** index once, including gaps. Each real vertex index must fit the
 shortest remaining vertex stream and be below `1 << 24` even with no streams.
 With restart disabled, 255 and 65,535 are ordinary vertex indices. U8
 widens to U16. On a target with mandatory fixed restart, U16 widens to
@@ -429,6 +431,52 @@ to inspect the original descriptor. A hole returns `NC_E_INVALID_ARG`
 and a slot outside the sixteen-entry table returns `NC_E_OUT_OF_RANGE`.
 The original and widened index data and the range table
 each have a 64 MiB limit. The driver creates native buffers lazily.
+
+### Primitive assembly
+
+The drivers issue independent point, line and triangle lists with native
+restart disabled. The built-in vertex writers use one-pixel points. Custom writers
+must produce the same default, including `PointSize` on Vulkan. A pipeline
+can be reused for direct and indexed draws of any width with matching
+primitive state. Native wgpu sees lists with no strip index format.
+
+Extended builds compile the other modes to independent lists. For each
+range, start at its first element. With restart enabled, the maximum value
+of the original index width ends the current segment. Discard incomplete
+primitives at each boundary. For example, a U8 strip
+`0 1 2 3 255 4 5 6` emits `012 213 456`. Each odd triangle exchanges its
+first two vertices. A two-vertex loop emits both directed edges. Keep
+degenerates and preserve the final vertex in each assembled primitive.
+
+Flat values come from the final ES vertex. Extended Vulkan and first-provoking wgpu adapters
+rotate each triangle `(a, b, c)` to `(c, a, b)` after winding correction.
+Geometry can predate its pipeline, so those drivers also compile ordinary
+triangle geometry this way. Procedural triangle lists need the rotation
+only when the fragment shader consumes flat data. Reversing line endpoints
+can change coverage. Vulkan and first-provoking wgpu adapters reject flat-consuming line
+pipelines with `RENDER_E_UNSUPPORTED`. Native wgpu takes the convention
+from its device at creation. Its GL adapter uses the last vertex, like GLES.
+The compact provider keeps the native
+provoking convention on its original triangle path.
+
+Each compiled range reserves space for its longest possible list, including
+future edits that remove markers. Overlapping ranges count separately.
+For a source length N, a triangle strip or fan needs at most 3 × max(N−2, 0)
+elements. The total physical list is capped at 64 MiB per storage version.
+Editable expansions also charge the group for a 32-bit copy of each source
+element and the physical range table, together capped at 64 MiB. Static
+expansions retain no editable copy. Dynamic edits rebuild intersected
+ranges. Streamed replacement resets the other indices and rebuilds all
+ranges. Earlier commands keep the exact range count and immutable buffer
+version selected before the edit.
+
+Lowered direct draws use an implicit index sequence beginning
+at the requested first vertex. Nonempty lowered draws must fit the device
+element-index limit. A procedural draw caches its most recent sequence
+by topology, first vertex and count for the current view. Geometry builds
+it once at creation. Instance numbers remain unchanged.
+
+### Recording and editing
 
 | Operation | Units and effect |
 |---|---|
@@ -443,6 +491,8 @@ a current view binding with enough remaining records. Both must match the
 declared stride. Unused instance bindings are ignored. For an instance-only
 pipeline, create geometry with an empty stream list. A zero count, zero
 instances or empty clip still validates bindings and appends no draw.
+Nonempty source ranges require sufficient instance records even when every
+index is a restart marker or all segments end with incomplete primitives.
 
 One attempt consumes one `frame_draws` unit before native context selection.
 A valid range also consumes `count * max(instances, 1)` from `frame_indices`.
@@ -476,7 +526,7 @@ width, ranges or stream membership requires a new geometry.
 | Foreign or unregistered object, wrong group | `RENDER_E_OWNER` |
 | Closed group, expired required binding or dropped frame | `NC_E_DROPPED` |
 | Missing stream or pipeline, procedural draw with streams, index update on direct geometry | `RENDER_E_STATE` |
-| Extra stream, missing vertex usage, wrong stride or width, restart on direct geometry, empty initial indices or range list, nonzero creation slice offset | `NC_E_INVALID_ARG` |
+| Extra stream, missing vertex usage, wrong stride or width, incompatible primitive state, restart on direct geometry, empty initial indices or range list, nonzero creation slice offset | `NC_E_INVALID_ARG` |
 | Unknown update tag rejected by the generated decoder before dispatch | `NC_E_INVALID_TAG` |
 | Invalid element, base, ordinal, extent, arithmetic or quota | `NC_E_OUT_OF_RANGE` |
 | Static indices or missing write permission | `RENDER_E_PERMISSION` |

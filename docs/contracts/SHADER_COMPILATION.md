@@ -660,7 +660,10 @@ command regenerates this evidence; these temporary paths are not SDK inputs.
 ### Renderer migration baseline
 
 The fixtures in [tests/support/baseline](../../crates/platform/tests/support/baseline)
-capture the selected artifacts at `d3cf102`. The first line is the exact byte
+originate at `d3cf102`. The ES and Vulkan vertex snapshots include the
+subsequent explicit one-pixel point size, shared by compact and extended
+providers so their vertex modules can serve point-list pipelines.
+The first line is the exact byte
 budget including the UTF-8 entry point. The remaining header records the entry,
 stage, target, ordered locations, uniforms and samplers using the renderer's
 numeric tags and native names. The body preserves every text byte or every

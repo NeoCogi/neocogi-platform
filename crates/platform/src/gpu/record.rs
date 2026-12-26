@@ -496,6 +496,9 @@ pub(crate) struct Recorder<B: crate::gpu::native::NativeResources> {
     stack: ViewStack,
     /// Pipeline binding is observed weakly until each draw captures it.
     pipeline: Option<Binding<IGpuPipelineAbi>>,
+    /// Most recent lowered procedural sequence, released with the view.
+    #[cfg(feature = "extended-rendering")]
+    ramp: Option<Ramp<B>>,
     /// Fixed sixteen slots, indexed by physical pipeline slot.
     instances: Vec<Option<BoundInstance>>,
     /// At most four sampled slots per stage.
@@ -523,6 +526,8 @@ impl<B: crate::gpu::native::NativeResources> Recorder<B> {
         let mut result = Self {
             stack,
             pipeline: None,
+            #[cfg(feature = "extended-rendering")]
+            ramp: None,
             instances: Vec::new(),
             textures: Vec::new(),
             uniforms: Vec::new(),
@@ -575,25 +580,40 @@ impl<B: crate::gpu::native::NativeResources> Recorder<B> {
 
     /// Post-selection admission resolves all registrations again. Geometry
     /// already proved the index and vertex bounds for every range at creation.
-    pub(crate) fn draw(&mut self, resources: &ResourceManager<B>, request: DrawRequest<'_>) -> Result<(), NcStatus> {
+    pub(crate) fn draw(&mut self, resources: &mut ResourceManager<B>, request: DrawRequest<'_>) -> Result<(), NcStatus> {
         let pipeline = resources.pipelines.resolve(self.pipeline.as_ref().ok_or(RENDER_E_STATE)?)?;
         same_domain(&self.domain, &pipeline.domain)?;
         let pipeline = pipeline.current.clone();
+        let primitive = pipeline.info().primitive;
         let (geometry, range, index) = match request {
             DrawRequest::Procedural { first, count, instances } => {
-                if !pipeline.vertex_buffers.is_empty() {
+                if !pipeline.vertex_buffers.is_empty() || primitive.restart {
                     return Err(RENDER_E_STATE);
                 }
                 if first.checked_add(count).is_none_or(|end| end > i32::MAX as u32) {
                     return Err(NC_E_OUT_OF_RANGE);
                 }
-                (None, DrawRange::Vertices { first, count, instances }, None)
+                let direct = (None, DrawRange::Vertices { first, count, instances }, None);
+                #[cfg(feature = "extended-rendering")]
+                if count > 0 && instances > 0 && pipeline.procedural_indices {
+                    let (range, index) = Ramp::capture(&mut self.ramp, resources, &self.domain, primitive, GpuDrawRange { first, count }, instances)?;
+                    (None, range, index)
+                } else {
+                    direct
+                }
+                #[cfg(not(feature = "extended-rendering"))]
+                direct
             }
             DrawRequest::Geometry { geometry, range_index, instances } => {
                 let mesh = resources.geometries.get(geometry)?;
                 same_domain(&self.domain, &mesh.domain)?;
+                if primitive.topology != mesh.primitive.topology || primitive.restart != mesh.primitive.restart {
+                    return Err(NC_E_INVALID_ARG);
+                }
                 let (range, index) = mesh.capture(range_index, instances)?;
-                (Some(mesh), range, index)
+                // Admission depends on source work, even if a marker or an
+                // incomplete tail leaves the compiled list empty.
+                (Some((mesh, mesh.count(range_index)?)), range, index)
             }
         };
         let (count, instances) = match range {
@@ -623,7 +643,7 @@ impl<B: crate::gpu::native::NativeResources> Recorder<B> {
         streams.try_reserve_exact(pipeline.vertex_buffers.len()).map_err(|_| NC_E_OUT_OF_MEMORY)?;
         textures.try_reserve_exact(texture_count).map_err(|_| NC_E_OUT_OF_MEMORY)?;
         uniforms.try_reserve_exact(uniform_count).map_err(|_| NC_E_OUT_OF_MEMORY)?;
-        if let Some(mesh) = geometry {
+        if let Some((mesh, source_count)) = geometry {
             // Validated pipeline layouts use unique slots. Equal counts after
             // finding all required slots rule out additional vertex inputs.
             let mut matched = 0;
@@ -633,7 +653,7 @@ impl<B: crate::gpu::native::NativeResources> Recorder<B> {
                         matched += 1;
                         mesh.vertex(resources, layout.slot, layout.stride)?
                     }
-                    GpuStepMode::Instance => self.instance(resources, layout, if count == 0 { 0 } else { instances })?,
+                    GpuStepMode::Instance => self.instance(resources, layout, if source_count == 0 { 0 } else { instances })?,
                     _ => return Err(NC_E_INVALID_ARG),
                 });
             }

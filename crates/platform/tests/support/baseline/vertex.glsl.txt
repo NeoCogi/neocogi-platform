@@ -1,4 +1,4 @@
-677
+697
 entry vs stage 0 target 2
 in 0 0 3 1
 in 1 0 2 1
@@ -29,6 +29,7 @@ nc_arg1 = nc_attribute1;
 nc_s2 nc_result = nc_f1(nc_arg0, nc_arg1);
 gl_Position = nc_result.m0;
 nc_varying0 = nc_result.m1;
+gl_PointSize = 1.0;
 gl_Position.y = -gl_Position.y;
 gl_Position.z = 2.0 * gl_Position.z - gl_Position.w;
 }

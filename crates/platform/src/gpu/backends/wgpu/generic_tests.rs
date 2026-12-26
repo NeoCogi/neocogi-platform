@@ -469,59 +469,12 @@ fn indexed_texture_case(operation: GpuBlendEquation, imported: bool) {
     // This fixture separates the CPU recorder and the native executor.
     // Release dead registrations before executing with only prepared owners.
     gpu.maintain().unwrap();
-    let target = native.create_texture(&wgpu::TextureDescriptor {
-        label: Some("indexed acceptance color"),
-        size: wgpu::Extent3d {
-            width: 8,
-            height: 8,
-            depth_or_array_layers: 1,
-        },
-        mip_level_count: 1,
-        sample_count: 1,
-        dimension: wgpu::TextureDimension::D2,
-        format: wgpu::TextureFormat::Rgba8Unorm,
-        usage: wgpu::TextureUsages::RENDER_ATTACHMENT | wgpu::TextureUsages::COPY_SRC,
-        view_formats: &[],
-    });
-    let target_view = target.create_view(&wgpu::TextureViewDescriptor::default());
-    let depth = WgpuRenderer::create_depth_target(&executor.core, 8, 8).unwrap();
-    let mut encoder = native.create_command_encoder(&wgpu::CommandEncoderDescriptor::default());
-    {
-        let mut pass = encoder.begin_render_pass(&wgpu::RenderPassDescriptor {
-            label: None,
-            color_attachments: &[Some(wgpu::RenderPassColorAttachment {
-                view: &target_view,
-                depth_slice: None,
-                resolve_target: None,
-                ops: wgpu::Operations {
-                    load: wgpu::LoadOp::Clear(if operation == GpuBlendEquation::Min {
-                        wgpu::Color::WHITE
-                    } else {
-                        wgpu::Color::BLACK
-                    }),
-                    store: wgpu::StoreOp::Store,
-                },
-            })],
-            depth_stencil_attachment: Some(wgpu::RenderPassDepthStencilAttachment {
-                view: &depth.view,
-                depth_ops: Some(wgpu::Operations {
-                    load: wgpu::LoadOp::Clear(0.),
-                    store: wgpu::StoreOp::Store,
-                }),
-                stencil_ops: None,
-            }),
-            timestamp_writes: None,
-            occlusion_query_set: None,
-            multiview_mask: None,
-        });
-        executor
-            .record(&mut pass, &prepared, Size { width: 8, height: 8 }, Size { width: 8, height: 8 })
-            .unwrap();
-    }
-    queue.submit(Some(encoder.finish()));
-    executor.reserve_submission().unwrap();
-    executor.submitted(vec![prepared], Vec::new());
-    let pixels = texture_pixels(&native, &queue, &target, Dimensioni::new(8, 8));
+    let clear = if operation == GpuBlendEquation::Min {
+        wgpu::Color::WHITE
+    } else {
+        wgpu::Color::BLACK
+    };
+    let pixels = render_pixels(&mut executor, &native, &queue, prepared, clear);
     let pixel = |x: usize, y: usize| &pixels[(y * 8 + x) * 4..(y * 8 + x) * 4 + 4];
     assert_eq!(pixel(0, 0), [255, 0, 0, 255]);
     assert_eq!(pixel(3, 0), [0, 255, 0, 255]);
@@ -1030,4 +983,102 @@ fn uploaded_resource_slots_keep_native_storage_across_queue_updates() {
     executor.collect().unwrap();
     assert_eq!(gpu.live_bytes(resources.as_com_ref()).unwrap(), 0);
     assert!(pollster::block_on(scope.pop()).is_none());
+}
+
+/// Submit one 8x8 offscreen pass and read the native output in canonical order.
+fn render_pixels(
+    executor: &mut crate::gpu::backends::wgpu::generic::Executor,
+    native: &wgpu::Device,
+    queue: &wgpu::Queue,
+    prepared: PreparedBlock,
+    clear: wgpu::Color,
+) -> Vec<u8> {
+    let target = native.create_texture(&wgpu::TextureDescriptor {
+        label: Some("indexed acceptance color"),
+        size: wgpu::Extent3d {
+            width: 8,
+            height: 8,
+            depth_or_array_layers: 1,
+        },
+        mip_level_count: 1,
+        sample_count: 1,
+        dimension: wgpu::TextureDimension::D2,
+        format: wgpu::TextureFormat::Rgba8Unorm,
+        usage: wgpu::TextureUsages::RENDER_ATTACHMENT | wgpu::TextureUsages::COPY_SRC,
+        view_formats: &[],
+    });
+    let target_view = target.create_view(&wgpu::TextureViewDescriptor::default());
+    let depth = WgpuRenderer::create_depth_target(&executor.core, 8, 8).unwrap();
+    let mut encoder = native.create_command_encoder(&wgpu::CommandEncoderDescriptor::default());
+    {
+        let mut pass = encoder.begin_render_pass(&wgpu::RenderPassDescriptor {
+            label: None,
+            color_attachments: &[Some(wgpu::RenderPassColorAttachment {
+                view: &target_view,
+                depth_slice: None,
+                resolve_target: None,
+                ops: wgpu::Operations {
+                    load: wgpu::LoadOp::Clear(clear),
+                    store: wgpu::StoreOp::Store,
+                },
+            })],
+            depth_stencil_attachment: Some(wgpu::RenderPassDepthStencilAttachment {
+                view: &depth.view,
+                depth_ops: Some(wgpu::Operations {
+                    load: wgpu::LoadOp::Clear(0.),
+                    store: wgpu::StoreOp::Store,
+                }),
+                stencil_ops: None,
+            }),
+            timestamp_writes: None,
+            occlusion_query_set: None,
+            multiview_mask: None,
+        });
+        executor
+            .record(&mut pass, &prepared, Size { width: 8, height: 8 }, Size { width: 8, height: 8 })
+            .unwrap();
+    }
+    queue.submit(Some(encoder.finish()));
+    executor.reserve_submission().unwrap();
+    executor.submitted(vec![prepared], Vec::new());
+    texture_pixels(native, queue, &target, Dimensioni::new(8, 8))
+}
+
+/// A GL fallback uses the last vertex even when the default wgpu adapter
+/// on the same host uses Vulkan. Exercise the device selection and actual pixels.
+#[cfg(all(feature = "extended-rendering", target_os = "linux"))]
+#[test]
+#[ignore = "requires the wgpu native GL adapter"]
+fn gl_adapter_preserves_flat_primitive_order() {
+    let instance = wgpu::Instance::new(wgpu::InstanceDescriptor {
+        backends: wgpu::Backends::GL,
+        ..wgpu::InstanceDescriptor::new_without_display_handle()
+    });
+    let Ok(adapter) = pollster::block_on(instance.request_adapter(&wgpu::RequestAdapterOptions::default())) else {
+        eprintln!("Native wgpu GL adapter unavailable");
+        return;
+    };
+    let (native, queue) = pollster::block_on(adapter.request_device(&wgpu::DeviceDescriptor::default())).unwrap();
+    assert_eq!(native.adapter_info().backend, wgpu::Backend::Gl);
+    let mut executor = crate::gpu::backends::wgpu::generic::Executor::new(Core::new(native.clone(), queue.clone()));
+    let mut gpu = Fixture::new(executor.core.clone()).unwrap();
+    gpu.set_stream_limit(executor.core.max_streams());
+    let group = gpu
+        .group(
+            Default::default(),
+            RenderGroupPermissions {
+                color_slots: 1,
+                write_color: true,
+                ..RenderGroupPermissions::none()
+            },
+        )
+        .unwrap();
+    let resources = group.resources().into_result().unwrap();
+    let owner = sampled::primitive_block(&mut gpu, &resources, false);
+    let snapshot = gpu.block_snapshot(owner.as_com_ref()).unwrap();
+    let prepared = executor.prepare(&snapshot, wgpu::TextureFormat::Rgba8Unorm, true).unwrap();
+    let pixels = render_pixels(&mut executor, &native, &queue, prepared, wgpu::Color::GREEN);
+    sampled::assert_primitive_pixels(&pixels, false);
+    native.poll(wgpu::PollType::wait_indefinitely()).unwrap();
+    executor.collect().unwrap();
 }

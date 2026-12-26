@@ -1317,6 +1317,17 @@ impl Writer<'_> {
         let output = self.m.field(f.result_type, f.result_binding.into());
         let result = self.value(&mut b, Op::FunctionCall, &output.ty, &args);
         self.output(&mut b, &output, result);
+        // One vertex module can serve multiple primitive pipelines. Vulkan
+        // point lists require a defined PointSize even at the default width.
+        if self.stage == GpuShaderStage::Vertex {
+            let scalar = Ty::Scalar(Scalar::Float);
+            let ty = self.ty(&scalar);
+            let point = self.global(ty, Storage::Output);
+            self.entry.push(point);
+            self.decorate(point, Dec::BuiltIn, &[Io::PointSize as u32]);
+            let one = self.constant(&scalar, 1.0f32.to_bits());
+            b.op(Op::Store, &[point, one]);
+        }
         b.op(Op::Return, &[]);
         prefix.extend(b.variables);
         prefix.extend(b.code);

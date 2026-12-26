@@ -98,6 +98,20 @@ pub(crate) fn create<B: crate::gpu::native::NativeResources>(
             return Err(NC_E_INVALID_ARG);
         }
     }
+    // Reversing a directed line can change endpoint coverage. Until a
+    // last-provoking native mode is available, reject only the combination
+    // that actually consumes a flat varying.
+    #[cfg(feature = "extended-rendering")]
+    let first_flat = B::first_provoking(&domain.target.core)
+        && fragment
+            .artifact
+            .inputs
+            .iter()
+            .any(|v| v.qualifier == crate::render::shader::ShaderQualifier::Flat);
+    #[cfg(feature = "extended-rendering")]
+    if first_flat && resource::primitive_list(info.primitive.topology) == GpuPrimitiveTopology::Lines {
+        return Err(RENDER_E_UNSUPPORTED);
+    }
     let mut expected = Vec::new();
     for shader in [&vertex.artifact, &fragment.artifact] {
         for uniform in &shader.uniforms {
@@ -127,6 +141,9 @@ pub(crate) fn create<B: crate::gpu::native::NativeResources>(
         core: domain.target.core.clone(),
         variants: std::cell::RefCell::new(Vec::new()),
         info,
+        #[cfg(feature = "extended-rendering")]
+        procedural_indices: resource::primitive_list(info.primitive.topology) != info.primitive.topology
+            || (first_flat && info.primitive.topology == GpuPrimitiveTopology::Triangles),
         vertex_buffers: layouts,
         attributes,
         bindings,
@@ -160,9 +177,7 @@ pub(crate) fn vertex_format(format: GpuVertexFormat) -> Result<(u32, u32, IoShap
 
 /// Rejects every unknown open-enum/fixed-state value before dispatching native API mappings.
 fn validate_state(info: GpuPipelineInfo, limits: &GpuLimits) -> Result<(), NcStatus> {
-    if info.primitive.topology != GpuPrimitiveTopology::Triangles || info.primitive.restart {
-        return Err(RENDER_E_UNSUPPORTED);
-    }
+    resource::validate_primitive(info.primitive)?;
     if info.vertex_buffer_count > limits.streams || info.attribute_count > limits.attributes || info.binding_count > limits.total_bindings {
         return Err(NC_E_OUT_OF_RANGE);
     }

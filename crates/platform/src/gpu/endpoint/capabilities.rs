@@ -62,7 +62,7 @@ impl IGpuCapabilities for Capabilities {
     }
 
     fn feature(&self, feature: GpuFeature) -> ComResult<GpuSupport, NcStatus> {
-        if cfg!(feature = "extended-rendering") && matches!(feature, GpuFeature::BufferMapping | GpuFeature::BufferCopy) {
+        if cfg!(feature = "extended-rendering") && matches!(feature, GpuFeature::BufferMapping | GpuFeature::BufferCopy | GpuFeature::PrimitiveRestart) {
             return ComResult::Ok(GpuSupport::Emulated);
         }
         if cfg!(feature = "extended-rendering") && feature == GpuFeature::Fence {
@@ -79,6 +79,8 @@ impl IGpuCapabilities for Capabilities {
         use GpuPrimitiveTopology as T;
         match topology {
             T::Triangles => ComResult::Ok(GpuSupport::Native),
+            T::Points | T::Lines if cfg!(feature = "extended-rendering") => ComResult::Ok(GpuSupport::Native),
+            T::LineStrip | T::LineLoop | T::TriangleStrip | T::TriangleFan if cfg!(feature = "extended-rendering") => ComResult::Ok(GpuSupport::Emulated),
             T::Points | T::Lines | T::LineStrip | T::LineLoop | T::TriangleStrip | T::TriangleFan => ComResult::Ok(GpuSupport::Unsupported),
             _ => ComResult::Err(neocogi_com_sdk::NC_E_INVALID_TAG),
         }

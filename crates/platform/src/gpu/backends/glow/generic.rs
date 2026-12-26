@@ -929,13 +929,18 @@ impl Executor {
         Ok(())
     }
 
-    /// Establishes complete fixed/binding state and issues one checked direct triangle command.
+    /// Establishes complete fixed/binding state and issues one checked list command.
     fn draw(&self, draw: &PreparedDraw, logical: Size, physical: Size, offscreen: bool) -> Result<(), String> {
         let Some(view) = physical_rect(draw.viewport, logical, physical).map_err(|error| error.to_string())? else {
             return Ok(());
         };
         let gl = &self.gl;
         let info = draw.pipeline.info;
+        let mode = match crate::gpu::resource::primitive_list(info.primitive.topology) {
+            GpuPrimitiveTopology::Points => glow::POINTS,
+            GpuPrimitiveTopology::Lines => glow::LINES,
+            _ => glow::TRIANGLES,
+        };
         let y = if offscreen { view.y } else { physical.height as u32 - view.y - view.height };
         // SAFETY: Prepared resources belong to this context; every byte range and layout is checked
         // by immutable draw admission. CPU snapshots cannot be changed during this replay.
@@ -1011,7 +1016,7 @@ impl Executor {
                 gl.bind_buffer_range(glow::UNIFORM_BUFFER, *unit, Some(uniform.raw), *offset as i32, *len);
             }
             match draw.range {
-                DrawRange::Vertices { first, count, instances } => gl.draw_arrays_instanced(glow::TRIANGLES, first as i32, count as i32, instances as i32),
+                DrawRange::Vertices { first, count, instances } => gl.draw_arrays_instanced(mode, first as i32, count as i32, instances as i32),
                 DrawRange::Indices { first, count, instances } => {
                     let (buffer, format, offset) = draw.index.as_ref().ok_or("prepared index binding missing")?;
                     let (kind, size) = if *format == IndexFormat::U16 {
@@ -1020,7 +1025,7 @@ impl Executor {
                         (glow::UNSIGNED_INT, 4)
                     };
                     gl.bind_buffer(glow::ELEMENT_ARRAY_BUFFER, Some(buffer.raw));
-                    gl.draw_elements_instanced(glow::TRIANGLES, count as i32, kind, (offset + u64::from(first) * size) as i32, instances as i32);
+                    gl.draw_elements_instanced(mode, count as i32, kind, (offset + u64::from(first) * size) as i32, instances as i32);
                     gl.bind_buffer(glow::ELEMENT_ARRAY_BUFFER, None);
                 }
             }

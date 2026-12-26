@@ -35,6 +35,10 @@ pub struct Preparation<'a> {
     executor: &'a mut Executor,
 }
 impl NativeResources for Backend {
+    #[cfg(feature = "extended-rendering")]
+    fn first_provoking(core: &Self::Core) -> bool {
+        core.first_provoking
+    }
     fn shader_target(_core: &Self::Core) -> crate::render::shader::ShaderTarget {
         crate::render::shader::ShaderTarget::Wgsl
     }
@@ -909,7 +913,11 @@ impl Executor {
                 buffers: &buffers,
             },
             primitive: wgpu::PrimitiveState {
-                topology: wgpu::PrimitiveTopology::TriangleList,
+                topology: match crate::gpu::resource::primitive_list(state.primitive.topology) {
+                    GpuPrimitiveTopology::Points => wgpu::PrimitiveTopology::PointList,
+                    GpuPrimitiveTopology::Lines => wgpu::PrimitiveTopology::LineList,
+                    _ => wgpu::PrimitiveTopology::TriangleList,
+                },
                 front_face: if state.front_face == GpuFrontFace::Ccw {
                     wgpu::FrontFace::Ccw
                 } else {

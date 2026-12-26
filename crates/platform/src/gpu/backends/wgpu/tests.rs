@@ -253,6 +253,21 @@ fn independent_texture_frames_preserve_pixels_and_native_surface_configuration()
     frame.execute_block(&prepared);
     let image = frame.finish().unwrap().unwrap();
     sampled::assert_zero_storage_pixels(&pixels(&renderer, &image));
+    #[cfg(feature = "extended-rendering")]
+    {
+        let owner = sampled::primitive_block(&mut gpu, &resources, renderer.core_ref().device.adapter_info().backend != wgpu::Backend::Gl);
+        let prepared = renderer.prepare_block(&gpu.block_snapshot(owner.as_com_ref()).unwrap(), true).unwrap();
+        let output = renderer.create_render_texture(Size { width: 8, height: 8 }).unwrap();
+        let mut frame = renderer
+            .texture_frame(FrameInfo::try_new(Dimensioni::new(8, 8), color(0, 255, 0, 255)).unwrap(), output)
+            .unwrap();
+        frame.execute_block(&prepared);
+        let image = frame.finish().unwrap().unwrap();
+        sampled::assert_primitive_pixels(
+            &pixels(&renderer, &image),
+            renderer.core_ref().device.adapter_info().backend != wgpu::Backend::Gl,
+        );
+    }
     let empty = sampled::block_initial(
         &mut gpu,
         &resources,
@@ -287,3 +302,13 @@ mod generic;
 use crate::gpu::sampled_fixture as sampled;
 
 use crate::gpu::derivative_fixture as derivatives;
+
+/// A wgpu renderer can select either convention even on the same host.
+#[cfg(feature = "extended-rendering")]
+#[test]
+fn flat_inputs_follow_the_selected_adapter() {
+    assert!(!first_provoking(wgpu::Backend::Gl));
+    for backend in [wgpu::Backend::Vulkan, wgpu::Backend::Metal, wgpu::Backend::Dx12] {
+        assert!(first_provoking(backend));
+    }
+}

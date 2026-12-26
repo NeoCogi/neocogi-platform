@@ -9,6 +9,12 @@ use std::{cell::RefCell, rc::Rc};
 /// Implementors keep hardware lifetime in Core, completion/channel state in the existing driver,
 /// and retain only native owners plus opaque receipts in submitted work and retirement packets.
 pub trait NativeResources: Sized + 'static {
+    /// True when the first vertex supplies flat list attributes. The public
+    /// contract uses the last vertex of each ES primitive.
+    #[cfg(feature = "extended-rendering")]
+    fn first_provoking(_core: &Self::Core) -> bool {
+        false
+    }
     /// Hardware/context lifetime only; no renderer, resource map, channel endpoint or submitted work.
     type Core: 'static;
     /// Initialized native vertex/index allocation, independent of its source version.

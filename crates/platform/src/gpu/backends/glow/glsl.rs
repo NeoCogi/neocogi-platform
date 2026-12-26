@@ -373,6 +373,7 @@ impl Writer<'_, Glsl> {
             self.line(format!("{} = {path};", self.native_io(leaf.binding.as_ref().unwrap(), stage, false)));
         }
         if stage == GpuShaderStage::Vertex {
+            self.line("gl_PointSize = 1.0;");
             self.line("gl_Position.y = -gl_Position.y;\ngl_Position.z = 2.0 * gl_Position.z - gl_Position.w;");
         }
         self.line("}");

@@ -396,7 +396,9 @@ fn initial_capabilities_distinguish_unsupported_operations_from_invalid_tags() {
     assert_eq!((limits.attributes, limits.streams, limits.max_stride), (16, 16, 252));
     assert_eq!(limits.total_bindings, 2 * (limits.textures_per_stage + limits.uniform_blocks_per_stage));
     for i in 0..=GpuFeature::BufferMapping.0 {
-        let expected = if cfg!(feature = "extended-rendering") && (i == GpuFeature::BufferMapping.0 || i == GpuFeature::BufferCopy.0) {
+        let expected = if cfg!(feature = "extended-rendering")
+            && (i == GpuFeature::BufferMapping.0 || i == GpuFeature::BufferCopy.0 || i == GpuFeature::PrimitiveRestart.0)
+        {
             GpuSupport::Emulated
         } else if cfg!(feature = "extended-rendering") && i == GpuFeature::Fence.0 {
             GpuSupport::Native
@@ -407,8 +409,12 @@ fn initial_capabilities_distinguish_unsupported_operations_from_invalid_tags() {
     }
     for i in 0..=GpuPrimitiveTopology::TriangleFan.0 {
         let mode = GpuPrimitiveTopology(i);
-        let expected = if mode == GpuPrimitiveTopology::Triangles {
+        let expected = if mode == GpuPrimitiveTopology::Triangles
+            || cfg!(feature = "extended-rendering") && matches!(mode, GpuPrimitiveTopology::Points | GpuPrimitiveTopology::Lines)
+        {
             GpuSupport::Native
+        } else if cfg!(feature = "extended-rendering") {
+            GpuSupport::Emulated
         } else {
             GpuSupport::Unsupported
         };

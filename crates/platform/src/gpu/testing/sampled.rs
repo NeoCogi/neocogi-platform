@@ -209,7 +209,7 @@ pub fn zero_storage_block(gpu: &mut IRenderDeviceWrapper, resources: &ComArc<IRe
         .create_buffer(
             resources.as_com_ref(),
             GpuBufferDesc {
-                byte_len: 48,
+                byte_len: 16 * 65536,
                 // A uniform-capable allocation must also work as a vertex stream.
                 usage: GpuBufferUsage::VERTEX | GpuBufferUsage::UNIFORM,
                 update: GpuBufferUpdate::Streamed,
@@ -221,7 +221,11 @@ pub fn zero_storage_block(gpu: &mut IRenderDeviceWrapper, resources: &ComArc<IRe
     use neocogi_com_sdk::ComOption::{None as Empty, Some as Stream};
     let ranges = [GpuDrawRange { first: 0, count: 3 }];
     let mut streams = [GpuVertexStreamInfo::EMPTY; 16];
-    streams[0] = GpuVertexStreamInfo { offset: 0, stride: 16, element_count: 3 };
+    streams[0] = GpuVertexStreamInfo {
+        offset: 0,
+        stride: 16,
+        element_count: 65536,
+    };
     let direct = gpu
         .create_geometry(
             resources.as_com_ref(),
@@ -371,9 +375,15 @@ pub fn zero_storage_block(gpu: &mut IRenderDeviceWrapper, resources: &ComArc<IRe
         .unwrap();
     gpu.draw_geometry(view.as_com_mut(), indexed.as_com_ref(), 0, 1).into_result().unwrap();
     gpu.pop(view.as_com_mut()).into_result().unwrap();
-    let red: Vec<_> = [1f32, 0., 0., 1.].into_iter().cycle().take(12).flat_map(f32::to_le_bytes).collect();
+    // Record zero remains transparent. The triangle requires a real
+    // attribute fetch at 65535, not merely a numerically correct vertex ID.
+    let mut red = vec![0u8; 16 * 65536];
+    for i in [65535, 1, 2] {
+        red[i * 16..i * 16 + 4].copy_from_slice(&1f32.to_le_bytes());
+        red[i * 16 + 12..i * 16 + 16].copy_from_slice(&1f32.to_le_bytes());
+    }
     crate::gpu::testing::write_buffer(gpu, vertices.as_com_mut(), 0, &red).unwrap();
-    gpu.update_indices_u16(indexed.as_com_mut(), NcCopyFromBufferOffset::new(3, &[0, 1, 2]))
+    gpu.update_indices_u16(indexed.as_com_mut(), NcCopyFromBufferOffset::new(3, &[65535, 1, 2]))
         .into_result()
         .unwrap();
     gpu.push_view(view.as_com_mut(), Rect { x: 4, y: 0, width: 2, height: 8 })
@@ -420,5 +430,179 @@ pub fn assert_zero_storage_pixels(pixels: &[u8]) {
                 "column {x}"
             );
         }
+    }
+}
+
+/// Draw one clipped row per topology with a shared vertex module. The final
+/// strip only becomes a full triangle after the restart splits a short tail.
+#[cfg(all(test, feature = "extended-rendering"))]
+pub(crate) fn primitive_block(gpu: &mut IRenderDeviceWrapper, resources: &ComArc<IRenderResourcesAbi>, first_provoking: bool) -> ComBox<IRenderViewBlockAbi> {
+    use GpuPrimitiveTopology as T;
+    let source = Bytes::source(
+        br#"(module
+    (struct Out (p vec4 (builtin position)) (id u32 (location 0)))
+    (fn pos ((i u32)) (returns vec4)
+      (let p ((array vec2 14)
+        (vec2 -0.875 0.875)
+        (vec2 -1.0 0.625) (vec2 1.0 0.625)
+        (vec2 -1.0 0.375) (vec2 1.0 0.375)
+        (vec2 -1.0 0.125) (vec2 1.0 0.125)
+        (vec2 -1.0 -1.0) (vec2 3.0 -1.0) (vec2 -1.0 3.0)
+        (vec2 -1.0 1.0) (vec2 1.0 1.0) (vec2 -1.0 -1.0) (vec2 1.0 -1.0)))
+      (return (vec4 (index p i) 0.5 1.0)))
+    (vertex vs ((i u32 (builtin vertex_index))) (returns vec4 (builtin position)) (return (pos i)))
+    (vertex vsflat ((i u32 (builtin vertex_index))) (returns Out) (return (Out (pos i) i)))
+    (fragment fsflat ((id u32 (location 0))) (returns vec4 (location 0)) (return (vec4 (/ (f32 id) 16.0) 1.0 1.0 1.0)))
+    (fragment fs () (returns vec4 (location 0)) (return (vec4 1.0))))"#
+            .to_vec(),
+    );
+    let vs = gpu
+        .create_shader(
+            resources.as_com_ref(),
+            GpuShaderStage::Vertex,
+            source.as_com_ref(),
+            NcCopyFromBufferOffset::new(0, b"vs"),
+        )
+        .unwrap();
+    let fs = gpu
+        .create_shader(
+            resources.as_com_ref(),
+            GpuShaderStage::Fragment,
+            source.as_com_ref(),
+            NcCopyFromBufferOffset::new(0, b"fs"),
+        )
+        .unwrap();
+    let flat_vs = gpu
+        .create_shader(
+            resources.as_com_ref(),
+            GpuShaderStage::Vertex,
+            source.as_com_ref(),
+            NcCopyFromBufferOffset::new(0, b"vsflat"),
+        )
+        .unwrap();
+    let flat_fs = gpu
+        .create_shader(
+            resources.as_com_ref(),
+            GpuShaderStage::Fragment,
+            source.as_com_ref(),
+            NcCopyFromBufferOffset::new(0, b"fsflat"),
+        )
+        .unwrap();
+    let root = Rect { x: 0, y: 0, width: 8, height: 8 };
+    let mut frame = gpu.begin_frame().into_result().unwrap();
+    let mut view = gpu
+        .begin_view(frame.as_com_mut(), RenderViewRoot { local: root, target: root }, resources.as_com_ref())
+        .into_result()
+        .unwrap();
+    for (y, (topology, first, count)) in [
+        (T::Points, 0, 1),
+        (T::Lines, 1, 2),
+        (T::LineStrip, 3, 2),
+        (T::LineLoop, 5, 2),
+        (T::Triangles, 7, 3),
+        (T::TriangleStrip, 10, 4),
+        (T::TriangleFan, 7, 3),
+        (T::TriangleStrip, 0, 7),
+    ]
+    .into_iter()
+    .enumerate()
+    {
+        let primitive = GpuPrimitiveState { topology, restart: y == 7 };
+        let desc = PipelineDesc {
+            state: GpuPipelineInfo { primitive, ..Default::default() },
+            ..Default::default()
+        }
+        .source()
+        .unwrap();
+        if topology == T::Lines && first_provoking {
+            let flat_lines = gpu
+                .create_pipeline(resources.as_com_ref(), desc.as_com_ref(), flat_vs.as_com_ref(), flat_fs.as_com_ref())
+                .into_result();
+            assert_eq!(flat_lines.err(), Some(RENDER_E_UNSUPPORTED));
+        }
+        let (vs, fs) = if y >= 4 || (topology == T::Lines && !first_provoking) {
+            (&flat_vs, &flat_fs)
+        } else {
+            (&vs, &fs)
+        };
+        let pipeline = gpu
+            .create_pipeline(resources.as_com_ref(), desc.as_com_ref(), vs.as_com_ref(), fs.as_com_ref())
+            .into_result()
+            .unwrap();
+        gpu.bind_pipeline(view.as_com_mut(), pipeline.as_com_ref()).into_result().unwrap();
+        gpu.push_clip(view.as_com_mut(), Rect { x: 0, y: y as i32, width: 8, height: 1 })
+            .into_result()
+            .unwrap();
+        if primitive.restart {
+            use neocogi_com_sdk::ComOption::None as Empty;
+            macro_rules! strip {
+                ($method:ident,$marker:expr) => {
+                    gpu.$method(
+                        resources.as_com_ref(),
+                        primitive,
+                        Empty,
+                        Empty,
+                        Empty,
+                        Empty,
+                        Empty,
+                        Empty,
+                        Empty,
+                        Empty,
+                        Empty,
+                        Empty,
+                        Empty,
+                        Empty,
+                        Empty,
+                        Empty,
+                        Empty,
+                        Empty,
+                        [GpuVertexStreamInfo::EMPTY; 16],
+                        NcCopyFromBufferOffset::new(0, &[GpuDrawRange { first, count }]),
+                        GpuBufferUpdate::Static,
+                        NcCopyFromBufferOffset::new(0, &[7, 7, $marker, 7, 8, 9, $marker]),
+                    )
+                    .into_result()
+                    .unwrap()
+                };
+            }
+            let strips = [
+                strip!(create_indexed_geometry_u16, u16::MAX),
+                strip!(create_indexed_geometry_u32, u32::MAX),
+                strip!(create_indexed_geometry_u8, u8::MAX),
+            ];
+            for (mesh, x, width) in [(&strips[0], 0, 2), (&strips[1], 2, 3), (&strips[2], 5, 3)] {
+                gpu.push_clip(view.as_com_mut(), Rect { x, y: 7, width, height: 1 }).into_result().unwrap();
+                gpu.draw_geometry(view.as_com_mut(), mesh.as_com_ref(), 0, 1).into_result().unwrap();
+                gpu.pop(view.as_com_mut()).into_result().unwrap();
+            }
+        } else {
+            gpu.draw(view.as_com_mut(), count, 1, first).into_result().unwrap();
+        }
+        gpu.pop(view.as_com_mut()).into_result().unwrap();
+    }
+    gpu.end_view(view.as_com_mut()).into_result().unwrap();
+    let block = gpu.take_block(frame.as_com_mut()).into_result().unwrap();
+    gpu.end_frame(frame.as_com_mut()).into_result().unwrap();
+    block
+}
+
+/// Check exact coverage at pixel centers in the canonical top-left orientation.
+#[cfg(all(test, feature = "extended-rendering"))]
+pub(crate) fn assert_primitive_pixels(pixels: &[u8], first_provoking: bool) {
+    assert_eq!(pixels.len(), 256);
+    for (i, pixel) in pixels.as_chunks::<4>().0.iter().enumerate() {
+        // Flat values encode the last logical vertex index. The strip on
+        // row five crosses its diagonal at one pixel center, where either
+        // adjacent triangle can cover it under the native fill convention.
+        let expected = match i {
+            1..=7 => [0, 255, 0, 255],
+            8..=15 if !first_provoking => [32, 255, 255, 255],
+            40..=41 => [191, 255, 255, 255],
+            42 if pixel[0] == 191 => [191, 255, 255, 255],
+            42..=47 => [207, 255, 255, 255],
+            32..=39 | 48..=63 => [143, 255, 255, 255],
+            _ => [255; 4],
+        };
+        assert_eq!(*pixel, expected, "primitive pixel ({},{})", i % 8, i / 8);
     }
 }

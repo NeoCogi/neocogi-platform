@@ -138,7 +138,7 @@ impl<B: NativeResources, D: Driver<B>> Device<B, D> {
             self.render.reject_draw(view, error.status);
             return Err(error.status);
         }
-        self.render.command(view, |_, r| r.draw(&self.resources, request))
+        self.render.command(view, |_, r| r.draw(&mut self.resources, request))
     }
 }
 

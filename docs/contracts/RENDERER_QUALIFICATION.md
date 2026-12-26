@@ -36,7 +36,8 @@ The reference is native ES 3.0. Each row identifies a minimum distinguishing tes
 | Compact device rejects the optional projections and reports them unsupported | Native | Native | Native | Pending |
 | CPU mapping, explicit flush and readback through the same device in `extended-rendering` | Emulated | Emulated | Emulated | Pending |
 | Pitched GPU transfers across three retained versions | Pending | Pending | Pending | Pending |
-| U8, U16 and U32 strips with restart and record 65535 | Pending | Pending | Pending | Pending |
+| Seven modes, U8/U16/U32 strip restart, flat triangle values, disabled restart with record 65535 | Native pixels | Native pixels | Native pixels | Pending |
+| Directed lines consuming flat inputs | Native pixels | Unsupported | Native GL pixels, unsupported on Vulkan | Pending |
 | Discard through a void helper, 17 scalar varyings and a depth-only target | Pending | Pending | Pending | Pending |
 | Mip guards with distinct min and mag filters and integer loads | Pending | Pending | Pending | Pending |
 | Sparse color targets, mixed numeric attachments and stencil state | Pending | Pending | Pending | Pending |

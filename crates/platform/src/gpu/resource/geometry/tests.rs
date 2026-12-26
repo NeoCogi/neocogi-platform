@@ -907,3 +907,195 @@ fn maximum_disabled_restart_index_survives_physical_conversion() {
     data.copy_to(data.physical(true, None), &mut bytes);
     assert_eq!(bytes, [0, 0, 0, 0, 255, 255, 0, 0]);
 }
+
+/// Decode just the submitted slice. Prefix and tail capacity stay private.
+#[cfg(feature = "extended-rendering")]
+fn physical(gpu: &mut Fixture, mesh: &ComBox<IGpuGeometryAbi>, ordinal: u32) -> Vec<u32> {
+    let (range, binding) = gpu.tables().geometries.get(mesh.as_com_ref()).unwrap().capture(ordinal, 1).unwrap();
+    let DrawRange::Indices { first, count, .. } = range else {
+        panic!("expected indexed list")
+    };
+    let binding = binding.unwrap();
+    let width = binding.format.width();
+    binding
+        .buffer
+        .bytes
+        .as_slice()
+        .chunks_exact(width)
+        .skip(first as usize)
+        .take(count as usize)
+        .map(|chunk| {
+            let mut buf = [0; 4];
+            buf[..width].copy_from_slice(chunk);
+            u32::from_le_bytes(buf)
+        })
+        .collect()
+}
+
+/// Use the real encoder thunks over all source widths, with and without
+/// splitting. The odd strip triangle must keep its winding and last vertex.
+#[cfg(feature = "extended-rendering")]
+#[test]
+fn declared_widths_and_modes_assemble_the_same_primitives() {
+    use GpuPrimitiveTopology as T;
+    let (mut gpu, _owner, r) = setup(true);
+    let cases: &[(T, &[u32], &[u32])] = &[
+        (T::Points, &[0, 1, 2, 3], &[0, 1, 2, 3, 4, 5, 6]),
+        (T::Lines, &[0, 1, 2, 3], &[0, 1, 2, 3, 4, 5]),
+        (T::LineStrip, &[0, 1, 1, 2, 2, 3], &[0, 1, 1, 2, 2, 3, 4, 5, 5, 6]),
+        (T::LineLoop, &[0, 1, 1, 2, 2, 3, 3, 0], &[0, 1, 1, 2, 2, 3, 3, 0, 4, 5, 5, 6, 6, 4]),
+        (T::Triangles, &[0, 1, 2, 3], &[0, 1, 2, 4, 5, 6]),
+        (T::TriangleStrip, &[0, 1, 2, 2, 1, 3], &[0, 1, 2, 2, 1, 3, 4, 5, 6]),
+        (T::TriangleFan, &[0, 1, 2, 0, 2, 3], &[0, 1, 2, 0, 2, 3, 4, 5, 6]),
+    ];
+    for &(topology, whole, split) in cases {
+        for restart in [false, true] {
+            let values = &[u32::MAX, 0, 1, 2, 3, u32::MAX, u32::MAX, 4, 5, 6, u32::MAX];
+            let shorts = values.map(|x| x as u16);
+            let bytes = values.map(|x| x as u8);
+            let ranges = [if restart {
+                GpuDrawRange { first: 0, count: 11 }
+            } else {
+                GpuDrawRange { first: 1, count: 4 }
+            }];
+            // Use valid gap elements even for wide disabled-restart input.
+            let plain = values.map(|x| x.min(6));
+            for data in [
+                GpuIndexData::U8(&bytes),
+                GpuIndexData::U16(&shorts),
+                GpuIndexData::U32(if restart { values } else { &plain }),
+            ] {
+                let mesh = create_geometry(
+                    &mut gpu.encoder(),
+                    r.as_com_ref(),
+                    GpuGeometryDesc {
+                        streams: &[],
+                        primitive: GpuPrimitiveState { topology, restart },
+                        indices: Some(GpuIndexDesc { data, update: GpuBufferUpdate::Static }),
+                        ranges: &ranges,
+                    },
+                )
+                .unwrap();
+                // Native independent lists leave tail assembly to the GPU.
+                assert_eq!(
+                    physical(&mut gpu, &mesh, 0),
+                    if restart { split } else { whole },
+                    "mode {topology:?}, restart {restart}"
+                );
+                assert_eq!(gpu.geometry_range(mesh.as_com_ref(), 0).into_result().unwrap().count, ranges[0].count);
+            }
+        }
+    }
+}
+
+/// Joining overlapping strips changes counts and parity. Earlier recordings
+/// retain the old bytes, while failed or busy patches keep the active table.
+#[cfg(feature = "extended-rendering")]
+#[test]
+fn restart_patches_preserve_prior_versions_and_recompile_intersections() {
+    use crate::render::geometry::update_indices;
+    let (mut gpu, _owner, r) = setup(true);
+    let v = gpu
+        .create_buffer(
+            r.as_com_ref(),
+            GpuBufferDesc {
+                byte_len: 28,
+                usage: GpuBufferUsage::VERTEX,
+                update: GpuBufferUpdate::Dynamic,
+            },
+            ComOption::None,
+        )
+        .into_result()
+        .unwrap();
+    let ranges = [
+        GpuDrawRange { first: 0, count: 8 },
+        GpuDrawRange { first: 1, count: 7 },
+        GpuDrawRange { first: 5, count: 3 },
+        GpuDrawRange { first: 3, count: 2 },
+    ];
+    for update in [GpuBufferUpdate::Dynamic, GpuBufferUpdate::Streamed] {
+        let mut mesh = create_geometry(
+            &mut gpu.encoder(),
+            r.as_com_ref(),
+            GpuGeometryDesc {
+                streams: &[Some(GpuVertexStream {
+                    buffer: v.as_com_ref(),
+                    offset: 0,
+                    stride: 4,
+                    element_count: 7,
+                })],
+                primitive: GpuPrimitiveState {
+                    topology: GpuPrimitiveTopology::TriangleStrip,
+                    restart: true,
+                },
+                indices: Some(GpuIndexDesc {
+                    data: GpuIndexData::U8(&[0, 1, 2, 3, 255, 4, 5, 6]),
+                    update,
+                }),
+                ranges: &ranges,
+            },
+        )
+        .unwrap();
+        assert_eq!(physical(&mut gpu, &mesh, 0), [0, 1, 2, 2, 1, 3, 4, 5, 6]);
+        assert_eq!(physical(&mut gpu, &mesh, 1), [1, 2, 3, 4, 5, 6]);
+        let old = snapshot(&mut gpu, &mesh);
+        let old_bytes = old.bytes.as_slice().to_vec();
+        assert_eq!(update_indices(&mut gpu.encoder(), &mut mesh, 4, GpuIndexData::U8(&[7])), Err(NC_E_OUT_OF_RANGE));
+        assert!(Rc::ptr_eq(&snapshot(&mut gpu, &mesh), &old));
+        update_indices(&mut gpu.encoder(), &mut mesh, 4, GpuIndexData::U8(&[2])).unwrap();
+        assert!(physical(&mut gpu, &mesh, 3).is_empty());
+        if update == GpuBufferUpdate::Dynamic {
+            assert_eq!(physical(&mut gpu, &mesh, 0), [0, 1, 2, 2, 1, 3, 2, 3, 2, 2, 3, 4, 2, 4, 5, 5, 4, 6]);
+            assert_eq!(physical(&mut gpu, &mesh, 1), [1, 2, 3, 3, 2, 2, 3, 2, 4, 4, 2, 5, 4, 5, 6]);
+            assert_eq!(physical(&mut gpu, &mesh, 2), [4, 5, 6]);
+            let current = snapshot(&mut gpu, &mesh);
+            assert_eq!(update_indices(&mut gpu.encoder(), &mut mesh, 4, GpuIndexData::U8(&[255])), Err(RENDER_E_BUSY));
+            assert_eq!(physical(&mut gpu, &mesh, 0).len(), 18);
+            drop(current);
+            update_indices(&mut gpu.encoder(), &mut mesh, 4, GpuIndexData::U8(&[255])).unwrap();
+            assert_eq!(physical(&mut gpu, &mesh, 0), [0, 1, 2, 2, 1, 3, 4, 5, 6]);
+        } else {
+            assert_eq!(physical(&mut gpu, &mesh, 0), [0, 0, 0, 0, 0, 0, 0, 0, 2, 2, 0, 0, 2, 0, 0, 0, 0, 0]);
+            assert_eq!(physical(&mut gpu, &mesh, 2), [0, 0, 0]);
+        }
+        assert_eq!(old.bytes.as_slice(), old_bytes);
+    }
+}
+
+/// Implicit vertex numbers must survive lowering. Bound total expansion
+/// across overlapping ranges before any native storage is reserved.
+#[cfg(feature = "extended-rendering")]
+#[test]
+fn direct_loops_use_original_numbers_and_sum_overlapping_ranges() {
+    let (mut gpu, _owner, r) = setup(true);
+    let make = |gpu: &mut Fixture, restart, ranges: &[GpuDrawRange]| {
+        create_geometry(
+            &mut gpu.encoder(),
+            r.as_com_ref(),
+            GpuGeometryDesc {
+                streams: &[],
+                primitive: GpuPrimitiveState {
+                    topology: GpuPrimitiveTopology::LineLoop,
+                    restart,
+                },
+                indices: None,
+                ranges,
+            },
+        )
+    };
+    assert_eq!(make(&mut gpu, true, TRIANGLE).err(), Some(NC_E_INVALID_ARG));
+    let baseline = gpu.live_bytes(r.as_com_ref()).unwrap();
+    assert_eq!(
+        make(&mut gpu, false, &[GpuDrawRange { first: 1, count: 4_194_305 }; 2]).err(),
+        Some(NC_E_OUT_OF_RANGE)
+    );
+    assert_eq!(gpu.live_bytes(r.as_com_ref()).unwrap(), baseline);
+    let mut mesh = make(&mut gpu, false, &[GpuDrawRange { first: 17, count: 2 }, GpuDrawRange { first: 0, count: 1 }]).unwrap();
+    assert_eq!(physical(&mut gpu, &mesh, 0), [17, 18, 18, 17]);
+    assert!(physical(&mut gpu, &mesh, 1).is_empty());
+    assert!(matches!(gpu.geometry_info(mesh.as_com_ref()).into_result().unwrap().indices, ComOption::None));
+    assert_eq!(
+        gpu.update_indices_u32(mesh.as_com_mut(), NcCopyFromBufferOffset::new(0, &[0])),
+        ComResult::Err(RENDER_E_STATE)
+    );
+}

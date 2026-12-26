@@ -1062,6 +1062,18 @@ fn unsubmitted_target_variants_release_the_source_and_all_charges() {
     frame.execute_block(&prepared);
     let image = frame.finish().unwrap().unwrap();
     sampled::assert_zero_storage_pixels(&read_image(&renderer.gl, &image, 8, 8));
+    #[cfg(feature = "extended-rendering")]
+    {
+        let owner = sampled::primitive_block(&mut gpu, &resources, false);
+        let prepared = renderer.prepare_block(&gpu.block_snapshot(owner.as_com_ref()).unwrap(), true).unwrap();
+        let output = renderer.create_render_texture(Size { width: 8, height: 8 }).unwrap();
+        let mut frame = renderer
+            .texture_frame(FrameInfo::try_new(Dimensioni::new(8, 8), color(0, 255, 0, 255)).unwrap(), output)
+            .unwrap();
+        frame.execute_block(&prepared);
+        let image = frame.finish().unwrap().unwrap();
+        sampled::assert_primitive_pixels(&read_image(&renderer.gl, &image, 8, 8), false);
+    }
 }
 
 /// Exact mip-zero texel reads retain explicit coordinate guards on windows and FBOs.

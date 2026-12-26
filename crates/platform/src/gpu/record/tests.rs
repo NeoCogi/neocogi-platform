@@ -323,6 +323,19 @@ fn make_pipeline(
     attributes: Vec<GpuVertexAttribute>,
     bindings: Vec<GpuShaderBinding>,
 ) -> ComBox<IGpuPipelineAbi> {
+    primitive_pipeline(device, factory, code, layouts, attributes, bindings, Default::default())
+}
+
+/// Install a specific input assembly while keeping the same shader entry points.
+fn primitive_pipeline(
+    device: &mut Fixture,
+    factory: &ComArc<IRenderResourcesAbi>,
+    code: &str,
+    layouts: Vec<GpuVertexBufferLayout>,
+    attributes: Vec<GpuVertexAttribute>,
+    bindings: Vec<GpuShaderBinding>,
+    primitive: GpuPrimitiveState,
+) -> ComBox<IGpuPipelineAbi> {
     let source = bytes(code.as_bytes().to_vec());
     let vertex = device
         .create_shader(
@@ -341,6 +354,7 @@ fn make_pipeline(
         )
         .unwrap();
     let info = GpuPipelineInfo {
+        primitive,
         vertex_buffer_count: layouts.len() as u32,
         attribute_count: attributes.len() as u32,
         binding_count: bindings.len() as u32,
@@ -1758,6 +1772,218 @@ fn map_after_binding_excludes_geometry_and_instances() {
         );
         drop(map);
         assert_eq!(device.end_view(view.as_com_mut()), ComResult::Err(RENDER_E_BUSY));
+        device.abort_frame(frame.as_com_mut()).into_result().unwrap();
+    }
+}
+
+/// Ten thousand draws reuse one compiled strip. Its command keeps its old
+/// count even when a later edit joins the segments of the same geometry.
+#[cfg(feature = "extended-rendering")]
+#[test]
+fn strip_admission_charges_input_and_never_rechecks_indices() {
+    let mut device = Fixture::new(crate::gpu::testing::Core::new()).unwrap();
+    let (_controller, factory) = resource_group(
+        &mut device,
+        RenderGroupLimits {
+            // The automatic regional depth clear costs three vertices.
+            frame_indices: 3 + 10001 * 8,
+            ..Default::default()
+        },
+    );
+    let primitive = GpuPrimitiveState {
+        topology: GpuPrimitiveTopology::TriangleStrip,
+        restart: true,
+    };
+    let pipeline = primitive_pipeline(&mut device, &factory, PROCEDURAL, vec![], vec![], vec![], primitive);
+    VALIDATED.set(0);
+    let mut mesh = create_geometry(
+        &mut device.encoder(),
+        factory.as_com_ref(),
+        GpuGeometryDesc {
+            streams: &[],
+            primitive,
+            indices: Some(GpuIndexDesc {
+                data: GpuIndexData::U8(&[0, 1, 2, 3, 255, 4, 5, 6]),
+                update: GpuBufferUpdate::Dynamic,
+            }),
+            ranges: &[GpuDrawRange { first: 0, count: 8 }],
+        },
+    )
+    .unwrap();
+    assert_eq!(VALIDATED.get(), 8);
+    let mut frame = device.begin_frame().into_result().unwrap();
+    let mut view = device.begin_view(frame.as_com_mut(), root(), factory.as_com_ref()).into_result().unwrap();
+    device.bind_pipeline(view.as_com_mut(), pipeline.as_com_ref()).into_result().unwrap();
+    for _ in 0..10000 {
+        device.draw_geometry(view.as_com_mut(), mesh.as_com_ref(), 0, 1).into_result().unwrap();
+    }
+    assert_eq!(VALIDATED.get(), 8);
+    device
+        .update_indices_u8(mesh.as_com_mut(), NcCopyFromBufferOffset::new(4, &[2]))
+        .into_result()
+        .unwrap();
+    device.draw_geometry(view.as_com_mut(), mesh.as_com_ref(), 0, 1).into_result().unwrap();
+    assert_eq!(VALIDATED.get(), 9);
+    device.end_view(view.as_com_mut()).into_result().unwrap();
+    let owner = device.take_block(frame.as_com_mut()).into_result().unwrap();
+    device.end_frame(frame.as_com_mut()).into_result().unwrap();
+    drop(mesh);
+    let block = device.block_snapshot(owner.as_com_ref()).unwrap();
+    let Command::Draw(a) = &block.commands[1] else { panic!() };
+    let Command::Draw(b) = block.commands.last().unwrap() else { panic!() };
+    assert!(matches!(a.range, DrawRange::Indices { count: 9, .. }));
+    assert!(matches!(b.range, DrawRange::Indices { count: 18, .. }));
+    assert_ne!(a.index.as_ref().unwrap().buffer.key, b.index.as_ref().unwrap().buffer.key);
+}
+
+/// Reuse the ramp by complete input range. Changing first must also change
+/// the generated vertex IDs. Direct draws reject a restart-enabled pipeline.
+#[cfg(feature = "extended-rendering")]
+#[test]
+fn procedural_fans_preserve_first_and_reject_mismatched_assembly() {
+    let mut device = Fixture::new(crate::gpu::testing::Core::new()).unwrap();
+    let (_controller, factory) = resource_group(&mut device, Default::default());
+    let primitive = GpuPrimitiveState {
+        topology: GpuPrimitiveTopology::TriangleFan,
+        restart: false,
+    };
+    let pipeline = primitive_pipeline(&mut device, &factory, PROCEDURAL, vec![], vec![], vec![], primitive);
+    let mut frame = device.begin_frame().into_result().unwrap();
+    let mut view = device.begin_view(frame.as_com_mut(), root(), factory.as_com_ref()).into_result().unwrap();
+    device.bind_pipeline(view.as_com_mut(), pipeline.as_com_ref()).into_result().unwrap();
+    for first in [7, 7, 9] {
+        device.draw(view.as_com_mut(), 4, 2, first).into_result().unwrap();
+    }
+    device.end_view(view.as_com_mut()).into_result().unwrap();
+    let owner = device.take_block(frame.as_com_mut()).into_result().unwrap();
+    device.end_frame(frame.as_com_mut()).into_result().unwrap();
+    let block = device.block_snapshot(owner.as_com_ref()).unwrap();
+    let captures: Vec<_> = block
+        .commands
+        .iter()
+        .filter_map(|cmd| {
+            if let Command::Draw(d) = cmd {
+                assert!(matches!(d.range, DrawRange::Indices { count: 6, instances: 2, .. }));
+                Some(&d.index.as_ref().unwrap().buffer)
+            } else {
+                None
+            }
+        })
+        .collect();
+    assert_eq!(captures.len(), 3);
+    assert!(Rc::ptr_eq(captures[0], captures[1]));
+    assert!(!Rc::ptr_eq(captures[0], captures[2]));
+    assert_eq!(
+        captures[2]
+            .bytes
+            .as_slice()
+            .as_chunks::<4>()
+            .0
+            .iter()
+            .copied()
+            .map(u32::from_le_bytes)
+            .collect::<Vec<_>>(),
+        [9, 10, 11, 9, 11, 12]
+    );
+    let mesh = create_geometry(
+        &mut device.encoder(),
+        factory.as_com_ref(),
+        GpuGeometryDesc {
+            streams: &[],
+            primitive,
+            indices: None,
+            ranges: &[GpuDrawRange { first: 7, count: 4 }],
+        },
+    )
+    .unwrap();
+    for (state, error) in [
+        (GpuPrimitiveState { restart: true, ..primitive }, RENDER_E_STATE),
+        (GpuPrimitiveState::default(), NC_E_INVALID_ARG),
+    ] {
+        let other = primitive_pipeline(&mut device, &factory, PROCEDURAL, vec![], vec![], vec![], state);
+        let mut frame = device.begin_frame().into_result().unwrap();
+        let mut view = device.begin_view(frame.as_com_mut(), root(), factory.as_com_ref()).into_result().unwrap();
+        device.bind_pipeline(view.as_com_mut(), other.as_com_ref()).into_result().unwrap();
+        let result = if state.restart {
+            device.draw(view.as_com_mut(), 4, 1, 0)
+        } else {
+            device.draw_geometry(view.as_com_mut(), mesh.as_com_ref(), 0, 1)
+        };
+        assert_eq!(result, ComResult::Err(error));
+        device.abort_frame(frame.as_com_mut()).into_result().unwrap();
+    }
+}
+
+/// Native list assembly and CPU expansion must reject the same instance
+/// overrun, including when no primitive survives the segment boundary.
+#[cfg(feature = "extended-rendering")]
+#[test]
+fn all_marker_and_incomplete_ranges_still_require_instance_capacity() {
+    let mut device = Fixture::new(crate::gpu::testing::Core::new()).unwrap();
+    let (_controller, factory) = resource_group(&mut device, Default::default());
+    let v = positions(&mut device, &factory, floats(&[1.0; 3]));
+    let primitive = GpuPrimitiveState {
+        topology: GpuPrimitiveTopology::TriangleStrip,
+        restart: true,
+    };
+    let code = r#"(module
+      (vertex vs ((position vec3 (location 0))) (returns vec4 (builtin position))
+        (return (vec4 position 1.0)))
+      (fragment fs () (returns vec4 (location 0)) (return (vec4 1.0))))"#;
+    let pipeline = primitive_pipeline(
+        &mut device,
+        &factory,
+        code,
+        vec![GpuVertexBufferLayout {
+            slot: 0,
+            stride: 12,
+            step: GpuStepMode::Instance,
+        }],
+        vec![GpuVertexAttribute {
+            location: 0,
+            slot: 0,
+            offset: 0,
+            format: GpuVertexFormat::Float32x3,
+        }],
+        vec![],
+        primitive,
+    );
+    let mesh = create_geometry(
+        &mut device.encoder(),
+        factory.as_com_ref(),
+        GpuGeometryDesc {
+            primitive,
+            streams: &[],
+            indices: Some(GpuIndexDesc {
+                data: GpuIndexData::U8(&[0, 1, 255, 255, 255]),
+                update: GpuBufferUpdate::Static,
+            }),
+            ranges: &[
+                GpuDrawRange { first: 0, count: 2 },
+                GpuDrawRange { first: 2, count: 3 },
+                GpuDrawRange { first: 5, count: 0 },
+            ],
+        },
+    )
+    .unwrap();
+    for ordinal in [0, 1] {
+        let mut frame = device.begin_frame().into_result().unwrap();
+        let mut view = device.begin_view(frame.as_com_mut(), root(), factory.as_com_ref()).into_result().unwrap();
+        device.bind_pipeline(view.as_com_mut(), pipeline.as_com_ref()).into_result().unwrap();
+        device
+            .bind_instance_buffer(
+                view.as_com_mut(),
+                0,
+                v.as_com_ref(),
+                GpuVertexStreamInfo { offset: 0, stride: 12, element_count: 1 },
+            )
+            .into_result()
+            .unwrap();
+        device.draw_geometry(view.as_com_mut(), mesh.as_com_ref(), 2, 2).into_result().unwrap();
+        assert_eq!(
+            device.draw_geometry(view.as_com_mut(), mesh.as_com_ref(), ordinal, 2),
+            ComResult::Err(NC_E_OUT_OF_RANGE)
+        );
         device.abort_frame(frame.as_com_mut()).into_result().unwrap();
     }
 }

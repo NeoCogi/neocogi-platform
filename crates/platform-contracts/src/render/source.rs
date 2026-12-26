@@ -32,7 +32,7 @@ impl IGpuDataSource for Bytes {
 #[com_object(persist = false, interfaces(IGpuPipelineSource))]
 /// Immutable owned pipeline description; its counts are derived from the owned arrays.
 pub struct PipelineDesc {
-    /// Fixed triangle, color, depth and raster state; array counts are replaced by `source`.
+    /// Fixed primitive, color, depth and raster state; array counts are replaced by `source`.
     pub state: GpuPipelineInfo,
     /// Explicit byte stepping and per-vertex/per-instance advancement.
     pub vertex_buffers: Vec<GpuVertexBufferLayout>,

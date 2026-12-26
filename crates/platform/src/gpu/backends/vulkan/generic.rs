@@ -36,6 +36,10 @@ pub struct Preparation<'a> {
     pass: vk::RenderPass,
 }
 impl NativeResources for Backend {
+    #[cfg(feature = "extended-rendering")]
+    fn first_provoking(_core: &Self::Core) -> bool {
+        true
+    }
     fn shader_target(_core: &Self::Core) -> crate::render::shader::ShaderTarget {
         crate::render::shader::ShaderTarget::SpirV
     }
@@ -1591,7 +1595,11 @@ impl Executor {
             .vertex_binding_descriptions(&streams)
             .vertex_attribute_descriptions(&attributes);
         let assembly = vk::PipelineInputAssemblyStateCreateInfo::default()
-            .topology(vk::PrimitiveTopology::TRIANGLE_LIST)
+            .topology(match crate::gpu::resource::primitive_list(source.info().primitive.topology) {
+                GpuPrimitiveTopology::Points => vk::PrimitiveTopology::POINT_LIST,
+                GpuPrimitiveTopology::Lines => vk::PrimitiveTopology::LINE_LIST,
+                _ => vk::PrimitiveTopology::TRIANGLE_LIST,
+            })
             .primitive_restart_enable(false);
         let viewport = vk::PipelineViewportStateCreateInfo::default().viewport_count(1).scissor_count(1);
         let state = source.info();

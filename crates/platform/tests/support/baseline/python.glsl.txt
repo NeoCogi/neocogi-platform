@@ -1,4 +1,4 @@
-484
+504
 entry vs stage 0 target 2
 #version 300 es
 precision highp float;
@@ -15,6 +15,7 @@ uint nc_arg0 = 0u;
 nc_arg0 = uint(gl_VertexID);
 vec4 nc_result = nc_f0(nc_arg0);
 gl_Position = nc_result;
+gl_PointSize = 1.0;
 gl_Position.y = -gl_Position.y;
 gl_Position.z = 2.0 * gl_Position.z - gl_Position.w;
 }

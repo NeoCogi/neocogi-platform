@@ -4,6 +4,22 @@ use super::*;
 use crate::gpu::command::{DrawRange, IndexBinding, IndexFormat, VertexBinding};
 use buffer::UploadBytes;
 
+#[cfg(feature = "extended-rendering")]
+mod assembly;
+#[cfg(feature = "extended-rendering")]
+pub(crate) use assembly::{list as primitive_list, Ramp};
+
+/// Accept only recognized modes, even when called by an in-process producer.
+pub(crate) fn validate_primitive(primitive: GpuPrimitiveState) -> Result<(), NcStatus> {
+    if primitive.topology.0 > GpuPrimitiveTopology::TriangleFan.0 {
+        return Err(neocogi_com_sdk::NC_E_INVALID_TAG);
+    }
+    if !cfg!(feature = "extended-rendering") && (primitive.restart || primitive.topology != GpuPrimitiveTopology::Triangles) {
+        return Err(RENDER_E_UNSUPPORTED);
+    }
+    Ok(())
+}
+
 /// One entry per physical slot. Borrowed only during construction.
 pub(crate) type VertexInputs<'a> = [Option<ComRef<'a, IGpuBufferAbi>>; 16];
 
@@ -51,9 +67,7 @@ impl<B: NativeResources> Geometry<B> {
         if primitive.restart && data.is_none() {
             return Err(NC_E_INVALID_ARG);
         }
-        if primitive.topology != GpuPrimitiveTopology::Triangles || primitive.restart {
-            return Err(RENDER_E_UNSUPPORTED);
-        }
+        validate_primitive(primitive)?;
         if ranges.is_empty() {
             return Err(NC_E_INVALID_ARG);
         }
@@ -94,9 +108,21 @@ impl<B: NativeResources> Geometry<B> {
         }
         let mut saved = Vec::new();
         saved.try_reserve_exact(ranges.len()).map_err(|_| NC_E_OUT_OF_MEMORY)?;
-        let indices = data
-            .map(|(update, input)| IndexBuffer::new(&domain, resources.content_key()?, update, capacity, input))
-            .transpose()?;
+        let direct = |resources: &mut ResourceManager<B>, data: Option<(GpuBufferUpdate, IndexData<'_>)>| {
+            data.map(|(update, input)| IndexBuffer::new(&domain, resources.content_key()?, update, capacity, input))
+                .transpose()
+        };
+        #[cfg(feature = "extended-rendering")]
+        let indices = if primitive.restart
+            || primitive_list(primitive.topology) != primitive.topology
+            || (B::first_provoking(&domain.target.core) && primitive.topology == GpuPrimitiveTopology::Triangles)
+        {
+            Some(assembly::build(&domain, resources.content_key()?, primitive, ranges, capacity, data)?)
+        } else {
+            direct(resources, data)?
+        };
+        #[cfg(not(feature = "extended-rendering"))]
+        let indices = direct(resources, data)?;
         saved.extend_from_slice(ranges);
         Ok(Self {
             domain,
@@ -114,13 +140,13 @@ impl<B: NativeResources> Geometry<B> {
     pub(crate) fn update_indices(&mut self, first: u64, data: IndexData<'_>) -> Result<(), NcStatus> {
         self.domain.ensure_open()?;
         let indices = self.indices.as_mut().ok_or(RENDER_E_STATE)?;
-        if data.format() != indices.source {
+        if data.format() != indices.source.ok_or(RENDER_E_STATE)? {
             return Err(NC_E_INVALID_ARG);
         }
         if !self.domain.permissions.write_resources || indices.update == GpuBufferUpdate::Static {
             return Err(RENDER_E_PERMISSION);
         }
-        indices.patch(&self.domain.account, first, self.capacity, data)
+        indices.patch(&self.domain.account, first, self.capacity, data, &self.ranges)
     }
 
     /// Describe only declared input, irrespective of the native index width.
@@ -139,10 +165,12 @@ impl<B: NativeResources> Geometry<B> {
             indices: self
                 .indices
                 .as_ref()
-                .map(|b| GpuIndexInfo {
-                    format: b.source,
-                    update: b.update,
-                    element_count: b.capacity,
+                .and_then(|b| {
+                    b.source.map(|format| GpuIndexInfo {
+                        format,
+                        update: b.update,
+                        element_count: b.capacity,
+                    })
                 })
                 .into(),
         }
@@ -172,7 +200,14 @@ impl<B: NativeResources> Geometry<B> {
     pub(crate) fn capture(&self, ordinal: u32, instances: u32) -> Result<(DrawRange, Option<IndexBinding<B>>), NcStatus> {
         let GpuDrawRange { first, count } = self.range(ordinal)?;
         Ok(match &self.indices {
-            Some(indices) => (DrawRange::Indices { first, count, instances }, Some(indices.capture())),
+            Some(indices) => {
+                #[cfg(feature = "extended-rendering")]
+                if let Some(expanded) = &indices.expanded {
+                    let GpuDrawRange { first, count } = expanded.ranges[ordinal as usize];
+                    return Ok((DrawRange::Indices { first, count, instances }, Some(indices.capture())));
+                }
+                (DrawRange::Indices { first, count, instances }, Some(indices.capture()))
+            }
             None => (DrawRange::Vertices { first, count, instances }, None),
         })
     }
@@ -264,14 +299,32 @@ impl IndexData<'_> {
         }
         Ok(self.len() as u32)
     }
+    /// Restart uses the exact source width, even when physical indices widen.
+    #[cfg(feature = "extended-rendering")]
+    fn maximum(&self) -> u32 {
+        match self {
+            Self::U8(_) => 255,
+            Self::U16(_) => 65535,
+            Self::U32(_) => u32::MAX,
+        }
+    }
+
     /// Check every supplied element, including gaps between named ranges.
     /// Vertex-ID draws still obey the portable 24-bit Vulkan index ceiling.
     fn validate(&self, capacity: Option<u32>) -> Result<(), NcStatus> {
+        self.validate_with_marker(capacity, None)
+    }
+    /// Ignore only the explicitly enabled sentinel, including in unused gaps.
+    fn validate_with_marker(&self, capacity: Option<u32>, marker: Option<u32>) -> Result<(), NcStatus> {
         let limit = capacity.unwrap_or(1 << 24).min(1 << 24);
         let check = |index: u32| {
             #[cfg(test)]
             VALIDATED.set(VALIDATED.get() + 1);
-            if index >= limit { Err(NC_E_OUT_OF_RANGE) } else { Ok(()) }
+            if index >= limit && Some(index) != marker {
+                Err(NC_E_OUT_OF_RANGE)
+            } else {
+                Ok(())
+            }
         };
         match self {
             Self::U8(data) => data.iter().try_for_each(|&i| check(u32::from(i))),
@@ -308,8 +361,11 @@ impl IndexData<'_> {
 
 /// Owned by one geometry. No public byte upload or buffer registration exists.
 struct IndexBuffer<B: NativeResources> {
-    /// Width of all future application patches.
-    source: GpuIndexFormat,
+    /// Absent for an internal ramp on nonindexed geometry.
+    source: Option<GpuIndexFormat>,
+    /// Only expanded geometry pays for an editable source and physical ranges.
+    #[cfg(feature = "extended-rendering")]
+    expanded: Option<assembly::Expansion>,
     /// Native binding width selected once.
     format: IndexFormat,
     /// Fixed element count, without native padding.
@@ -354,7 +410,9 @@ impl<B: NativeResources> IndexBuffer<B> {
             &domain.account,
         )?;
         Ok(Self {
-            source: data.format(),
+            source: Some(data.format()),
+            #[cfg(feature = "extended-rendering")]
+            expanded: None,
             format,
             capacity,
             update,
@@ -364,13 +422,21 @@ impl<B: NativeResources> IndexBuffer<B> {
 
     /// Validate the replacement slice before modifying any slot. Untouched
     /// dynamic elements were already validated against the same capacity.
-    fn patch(&mut self, account: &Rc<Account>, first: u64, vertices: Option<u32>, data: IndexData<'_>) -> Result<(), NcStatus> {
+    fn patch(&mut self, account: &Rc<Account>, first: u64, vertices: Option<u32>, data: IndexData<'_>, _ranges: &[GpuDrawRange]) -> Result<(), NcStatus> {
         let end = first
             .checked_add(data.len() as u64)
             .filter(|&end| end <= u64::from(self.capacity))
             .ok_or(NC_E_OUT_OF_RANGE)?;
         if data.len() == 0 {
             return Ok(());
+        }
+        #[cfg(feature = "extended-rendering")]
+        if let Some(expanded) = &mut self.expanded {
+            data.validate_with_marker(vertices, expanded.marker)?;
+            let streamed = self.update == GpuBufferUpdate::Streamed;
+            return self
+                .storage
+                .patch(account, |bytes| expanded.patch(_ranges, first as usize, data, streamed, self.format, bytes));
         }
         data.validate(vertices)?;
         let start = first as usize * self.format.width();

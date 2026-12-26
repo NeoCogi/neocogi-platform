@@ -356,7 +356,7 @@ enum GpuBlendState: u8 {
     },
 }
 
-/// Triangle-list graphics state plus exact source-array counts.
+/// Primitive assembly and graphics state plus exact source-array counts.
 struct GpuPipelineInfo {
     /// Logical primitive assembly, shared with every geometry on the pipeline.
     primitive: GpuPrimitiveState,

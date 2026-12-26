@@ -80,7 +80,7 @@ pub struct UniformBinding<B: crate::gpu::native::NativeResources> {
 /// Validated direct-draw range; restart, indirect draws and nonzero bases are excluded.
 #[derive(Clone, Copy, Debug)]
 pub enum DrawRange {
-    /// Non-indexed triangle-list vertices.
+    /// Non-indexed list vertices.
     Vertices {
         /// First vertex relative to each stream's captured byte base.
         first: u32,
@@ -89,7 +89,7 @@ pub enum DrawRange {
         /// Number of instances; first instance is zero.
         instances: u32,
     },
-    /// Indexed triangle-list vertices.
+    /// Indexed list vertices.
     Indices {
         /// First element relative to the captured index-buffer byte base.
         first: u32,
@@ -124,7 +124,7 @@ pub struct Draw<B: crate::gpu::native::NativeResources> {
 
 /// One ordered generic operation; all coordinates are already flattened and bounded.
 pub enum Command<B: crate::gpu::native::NativeResources> {
-    /// Bind complete captured state and issue a direct triangle draw.
+    /// Bind complete captured state and issue the selected list draw.
     Draw(Draw<B>),
     /// Exact unblended regional color replacement, independent of drawing pipeline masks.
     ClearColor {
