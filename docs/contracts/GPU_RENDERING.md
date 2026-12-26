@@ -801,15 +801,23 @@ let exported = targets.image_info(image.as_com_ref()).into_result()?;
 `Clear` clamps finite float components to the RGBA8 range. `DontCare`
 initializes uncovered pixels to transparent black. `Store` makes the
 new immutable image available in queue order. `Discard` invalidates
-the attachment without affecting earlier snapshots. `Load` requires
-initialized content and currently returns `RENDER_E_UNSUPPORTED` for
-an initialized attachment. `completed_attachment` returns
+the attachment without affecting earlier snapshots. `Load` preserves
+the last stored image, including pixels outside the new draws. It
+returns `RENDER_E_STATE` before the first store and after discard.
+`completed_attachment` returns
 `NC_E_NOT_FOUND` before the first store and after discard, or
 `RENDER_E_PERMISSION` without export rights. The sampled snapshot carries
 only `SAMPLED`. Import it through a group with `import_images` permission.
 
-Each pass prepares a distinct destination before touching the accepted
-image. The device retains at most three live versions per attachment.
+Each pass prepares a distinct destination. A `Load` pass retains its
+source until the copy completes. GL blits from a separate read
+framebuffer. Vulkan transitions the two images for a copy, restores
+the source for shader reads and starts the destination pass with
+`LOAD`. wgpu records a texture copy before the render pass. Thus
+a draw may sample the previous version of its own attachment safely.
+The copy uses the entire image, even for a small regional update.
+
+The device retains at most three live versions per attachment.
 Exports, imports and pending work may hold earlier versions. When all
 slots are occupied, release unused snapshots and service completions
 before retrying `RENDER_E_BUSY`. A rejected submission leaves the

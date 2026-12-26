@@ -71,7 +71,14 @@ pub(crate) trait Driver<B: NativeResources>: Sized + 'static {
     /// Prepare an imported version without acquiring a target.
     fn prepare_image(&mut self, texture: Rc<TextureVersion<B>>) -> Result<(), String>;
     /// Finish fallible resource preparation before target acquisition.
-    fn prepare(&mut self, info: RenderInfo, blocks: ValidatedBlocks<'_, B>) -> Result<Self::Prepared, RenderError>;
+    /// An explicit Load supplies the exact previous accepted image. All
+    /// other pass starts use the clear color in the validated envelope.
+    fn prepare(
+        &mut self,
+        info: RenderInfo,
+        blocks: ValidatedBlocks<'_, B>,
+        #[cfg(feature = "extended-rendering")] load: Option<Rc<B::Image>>,
+    ) -> Result<Self::Prepared, RenderError>;
     /// Consume a fully prepared list without borrowing the stream or resource table.
     fn execute(
         &mut self,
@@ -225,7 +232,12 @@ impl<B: NativeResources, D: Driver<B>> Device<B, D> {
             }
             #[cfg(not(feature = "extended-rendering"))]
             let batch = submission.validate(self.driver.core_ref(), target)?;
-            let prepared = self.driver.prepare(info, batch)?;
+            let prepared = self.driver.prepare(
+                info,
+                batch,
+                #[cfg(feature = "extended-rendering")]
+                None,
+            )?;
             self.driver.execute(
                 prepared,
                 #[cfg(all(feature = "glow", any(test, feature = "test-support")))]

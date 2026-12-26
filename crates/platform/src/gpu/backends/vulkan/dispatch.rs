@@ -127,6 +127,7 @@ device_commands! {
     cmd_draw: PFN_vkCmdDraw,
     cmd_draw_indexed: PFN_vkCmdDrawIndexed,
     cmd_copy_buffer_to_image: PFN_vkCmdCopyBufferToImage,
+    cmd_copy_image: PFN_vkCmdCopyImage,
     cmd_copy_image_to_buffer: PFN_vkCmdCopyImageToBuffer,
     cmd_clear_attachments: PFN_vkCmdClearAttachments,
     cmd_pipeline_barrier: PFN_vkCmdPipelineBarrier,

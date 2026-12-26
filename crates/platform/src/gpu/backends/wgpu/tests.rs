@@ -181,6 +181,23 @@ fn independent_texture_frames_preserve_pixels_and_native_surface_configuration()
     let mut frame = renderer.texture_frame(info, output).unwrap();
     frame.execute_block(&prepared);
     let first = frame.finish().unwrap().unwrap();
+    #[cfg(feature = "extended-rendering")]
+    {
+        // Replace only the upper-right texel. A full clear or an accidental
+        // vertical flip would change at least two other values in this pattern.
+        let patch = [99, 73, 41, 128];
+        let spot = crate::gpu::abi::Rect { x: 1, y: 0, width: 1, height: 1 };
+        let edit = sampled::block(&mut gpu, &resources, spot, Size { width: 1, height: 1 }, &patch);
+        let draw = renderer.prepare_block(&gpu.block_snapshot(edit.as_com_ref()).unwrap(), true).unwrap();
+        let mut output = renderer.create_render_texture(Size { width: 2, height: 2 }).unwrap();
+        output.load_from(first.clone()).unwrap();
+        let mut update = renderer.texture_frame(info, output).unwrap();
+        update.execute_block(&draw);
+        let edited = update.finish().unwrap().unwrap();
+        let mut expected = source;
+        expected[4..8].copy_from_slice(&patch);
+        assert_eq!(pixels(&renderer, &edited), expected);
+    }
     assert_eq!(pixels(&renderer, &first), source);
     assert_eq!((renderer.presentation.config().width, renderer.presentation.config().height), (64, 64));
     let output = renderer.create_render_texture(Size { width: 3, height: 1 }).unwrap();

@@ -222,13 +222,27 @@ impl Drop for Image {
 pub struct Output {
     /// Exact native pixels, retained independently of any public image or driver facade.
     image: Rc<Image>,
+    /// Immutable image to copy into the unpublished output before the pass.
+    #[cfg(feature = "extended-rendering")]
+    previous: Option<Rc<Image>>,
+}
+#[cfg(feature = "extended-rendering")]
+impl Output {
+    /// Only compatible accepted images can seed this full-size copy.
+    pub(crate) fn load_from(&mut self, previous: Rc<Image>) -> Result<(), FrameError> {
+        if previous.size != self.image.size || !Rc::ptr_eq(&previous.core, &self.image.core) || Rc::ptr_eq(&previous, &self.image) {
+            return Err(FrameError::new("incompatible wgpu load image"));
+        }
+        self.previous = Some(previous);
+        Ok(())
+    }
 }
 /// Exclusively acquired window or consumed unpublished image.
 enum FrameTarget {
     /// Presented only after successful recording, submission and diagnostic resolution.
     Window(wgpu::SurfaceTexture),
     /// The exact attachment also follows submission completion, including zero-block clears.
-    Texture(Rc<Image>),
+    Texture(Output),
 }
 
 /// Depth texture retained beside the surface configuration that determines its dimensions.
@@ -544,19 +558,34 @@ impl WgpuRenderer {
     fn finish_target(&mut self, target: FrameTarget, present: &mut Option<wgpu::SurfaceTexture>) -> Result<Option<Rc<Image>>, FrameError> {
         let view = match &target {
             FrameTarget::Window(frame) => frame.texture.create_view(&Default::default()),
-            FrameTarget::Texture(image) => image.view.clone(),
+            FrameTarget::Texture(output) => output.image.view.clone(),
         };
         let has_depth = matches!(target, FrameTarget::Window(_));
         let mut encoder = self
             .core
             .device
             .create_command_encoder(&wgpu::CommandEncoderDescriptor { label: Some("neocogi.encoder") });
-        self.record_commands(&mut encoder, &view, has_depth)?;
-        let blocks = std::mem::take(&mut self.commands);
-        let attachments = match &target {
-            FrameTarget::Texture(image) => vec![image.clone()],
-            FrameTarget::Window(_) => Vec::new(),
+        let mut attachments = Vec::new();
+        let load = match &target {
+            FrameTarget::Texture(output) => {
+                attachments.push(output.image.clone());
+                #[cfg(feature = "extended-rendering")]
+                if let Some(source) = &output.previous {
+                    encoder.copy_texture_to_texture(source._texture.as_image_copy(), output.image._texture.as_image_copy(), source._texture.size());
+                    attachments.push(source.clone());
+                    true
+                } else {
+                    false
+                }
+                #[cfg(not(feature = "extended-rendering"))]
+                {
+                    false
+                }
+            }
+            FrameTarget::Window(_) => false,
         };
+        self.record_commands(&mut encoder, &view, has_depth, load)?;
+        let blocks = std::mem::take(&mut self.commands);
         self.generic
             .submit(Some(encoder.finish()), blocks, attachments, Vec::new())
             .map_err(FrameError::new)?;
@@ -565,12 +594,12 @@ impl WgpuRenderer {
                 *present = Some(frame);
                 Ok(None)
             }
-            FrameTarget::Texture(image) => Ok(Some(image)),
+            FrameTarget::Texture(output) => Ok(Some(output.image)),
         }
     }
 
     /// One pass preserves depth and painter order; each block establishes complete native state.
-    fn record_commands(&mut self, encoder: &mut wgpu::CommandEncoder, view: &wgpu::TextureView, has_depth: bool) -> Result<(), FrameError> {
+    fn record_commands(&mut self, encoder: &mut wgpu::CommandEncoder, view: &wgpu::TextureView, has_depth: bool, load: bool) -> Result<(), FrameError> {
         // One pass preserves depth between draws and ordered views. Client regional clears
         // initialize only their own roots; they never become attachment-wide load operations.
         {
@@ -581,12 +610,16 @@ impl WgpuRenderer {
                     depth_slice: None,
                     resolve_target: None,
                     ops: wgpu::Operations {
-                        load: wgpu::LoadOp::Clear(wgpu::Color {
-                            r: self.clear_color.r as f64 / 255.0,
-                            g: self.clear_color.g as f64 / 255.0,
-                            b: self.clear_color.b as f64 / 255.0,
-                            a: self.clear_color.a as f64 / 255.0,
-                        }),
+                        load: if load {
+                            wgpu::LoadOp::Load
+                        } else {
+                            wgpu::LoadOp::Clear(wgpu::Color {
+                                r: self.clear_color.r as f64 / 255.0,
+                                g: self.clear_color.g as f64 / 255.0,
+                                b: self.clear_color.b as f64 / 255.0,
+                                a: self.clear_color.a as f64 / 255.0,
+                            })
+                        },
                         store: wgpu::StoreOp::Store,
                     },
                 })],
@@ -697,7 +730,11 @@ impl RendererBackend for WgpuRenderer {
         neocogi_platform::render::checked_rgba_len(size.width, size.height)?;
         self.generic
             .image(size, wgpu::TextureFormat::Rgba8Unorm, None, None, true)
-            .map(|image| Output { image })
+            .map(|image| Output {
+                image,
+                #[cfg(feature = "extended-rendering")]
+                previous: None,
+            })
             .map_err(TextureError::backend)
     }
     /// Consumes only a compatible destination; a completed image cannot be passed here again.
@@ -710,7 +747,7 @@ impl RendererBackend for WgpuRenderer {
         self.begin(size.width, size.height, info.clear());
         Ok(WgpuFrame {
             backend: self,
-            target: Some(FrameTarget::Texture(output.image)),
+            target: Some(FrameTarget::Texture(output)),
             error: None,
         })
     }

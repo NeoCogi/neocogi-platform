@@ -624,6 +624,8 @@ impl RendererBackend for VulkanRenderer {
         Ok(Output {
             state: Rc::new(OutputState {
                 image,
+                #[cfg(feature = "extended-rendering")]
+                previous: None,
                 framebuffer: Some(framebuffer),
                 retired: self.generic.sender(),
             }),
@@ -659,7 +661,10 @@ impl RendererBackend for VulkanRenderer {
 
 /// Keep physical-device capability checks and RGBA8 allocation in sync.
 fn output_usage() -> vk::ImageUsageFlags {
-    vk::ImageUsageFlags::SAMPLED | vk::ImageUsageFlags::COLOR_ATTACHMENT | vk::ImageUsageFlags::TRANSFER_SRC
+    let usage = vk::ImageUsageFlags::SAMPLED | vk::ImageUsageFlags::COLOR_ATTACHMENT | vk::ImageUsageFlags::TRANSFER_SRC;
+    #[cfg(feature = "extended-rendering")]
+    let usage = usage | vk::ImageUsageFlags::TRANSFER_DST;
+    usage
 }
 
 /// Single-use unpublished native output; no Clone or initialized-image getter is provided.
@@ -667,10 +672,30 @@ pub struct Output {
     /// Private target aggregate moves into one frame and cannot be reacquired after publication.
     state: Rc<OutputState>,
 }
+#[cfg(feature = "extended-rendering")]
+impl Output {
+    /// The renderer exclusively owns this new output until frame submission.
+    /// The source must be an earlier stored color image from the same core.
+    pub(crate) fn load_from(&mut self, previous: Rc<Image>) -> std::result::Result<(), FrameError> {
+        use crate::gpu::native::NativeResources;
+        let state = Rc::get_mut(&mut self.state).ok_or_else(|| FrameError::new("output is already in use"))?;
+        if Backend::image_size(&previous) != Backend::image_size(&state.image)
+            || !Rc::ptr_eq(Backend::image_core(&previous), Backend::image_core(&state.image))
+            || Rc::ptr_eq(&previous.native, &state.image.native)
+        {
+            return Err(FrameError::new("incompatible Vulkan load image"));
+        }
+        state.previous = Some(previous);
+        Ok(())
+    }
+}
 /// Private completed/uncertain work shares the actual framebuffer/image aggregate.
 struct OutputState {
     /// Exact native pixels, retained independently of any public image or driver facade.
     image: Rc<Image>,
+    /// Earlier accepted image retained through successful or uncertain copy.
+    #[cfg(feature = "extended-rendering")]
+    previous: Option<Rc<Image>>,
     /// Attachment ownership follows uncertain use, including an empty host clear.
     framebuffer: Option<FramebufferAllocation>,
     /// Only this native target/backing clones the existing driver producer.

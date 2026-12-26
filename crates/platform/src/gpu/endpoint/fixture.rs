@@ -60,7 +60,7 @@ impl<B: NativeResources> Driver<B> for Cpu<B> {
         }
         Err("CPU fixture".into())
     }
-    fn prepare(&mut self, _: RenderInfo, _: ValidatedBlocks<'_, B>) -> Result<(), RenderError> {
+    fn prepare(&mut self, _: RenderInfo, _: ValidatedBlocks<'_, B>, #[cfg(feature = "extended-rendering")] _: Option<Rc<B::Image>>) -> Result<(), RenderError> {
         Err(RENDER_E_BACKEND.into())
     }
     fn execute(&mut self, _: (), #[cfg(feature = "glow")] _: &mut Vec<u8>) -> Result<Option<Rc<B::Image>>, RenderError> {

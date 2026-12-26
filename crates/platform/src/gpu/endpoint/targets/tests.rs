@@ -137,8 +137,9 @@ fn target_selection_rejects_overlaps_dimensions_and_wrong_aspects() {
 fn one_color_pass_checks_its_complete_envelope() {
     let info = attachment::color_info(SIZE);
     let valid = GpuPassInfo::color(SIZE, 77, 1, [-1., 0.25, 2., 0.]);
-    let (render, store) = color_pass(valid, info, false).unwrap();
+    let (render, load, store) = color_pass(valid, info, false).unwrap();
     assert_eq!(render.clear.to_le_bytes(), [0, 64, 255, 0]);
+    assert_eq!(load, GpuLoad::Clear);
     assert_eq!(store, GpuStore::Store);
     let ComOption::Some(color) = valid.colors[0] else { unreachable!() };
     let mut missing = valid;
@@ -190,5 +191,5 @@ fn one_color_pass_checks_its_complete_envelope() {
     assert_eq!(color_pass(dont_care, info, false).unwrap().0.clear, 0);
     let load = with(GpuColorOps { load: GpuLoad::Load, ..color });
     assert_eq!(color_pass(load, info, false).err(), Some(RENDER_E_STATE));
-    assert_eq!(color_pass(load, info, true).err(), Some(RENDER_E_UNSUPPORTED));
+    assert_eq!(color_pass(load, info, true).unwrap().1, GpuLoad::Load);
 }

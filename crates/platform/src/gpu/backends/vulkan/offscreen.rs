@@ -18,6 +18,9 @@ pub(super) struct Offscreen {
     core: Rc<generic::Core>,
     /// RGBA8 attachment contract is compatible with generic color-only pipelines.
     pub(super) render_pass: vk::RenderPass,
+    /// Compatible pass used only after preserving the previous revision.
+    #[cfg(feature = "extended-rendering")]
+    load_pass: vk::RenderPass,
     /// Resettable command storage is independent of all presentation frame slots.
     command_pool: vk::CommandPool,
     /// Only Ready permits resetting this command buffer.
@@ -48,6 +51,21 @@ impl Offscreen {
             // SAFETY: This unpublished pass has no submitted users and belongs to this device.
             |pass| unsafe { device.destroy_render_pass(pass, None) },
         );
+        #[cfg(feature = "extended-rendering")]
+        let load_pass = ResourceGuard::new(
+            pass::with_color_load(
+                device,
+                generic::Signature {
+                    color: vk::Format::R8G8B8A8_UNORM,
+                    depth: None,
+                },
+                vk::ImageLayout::SHADER_READ_ONLY_OPTIMAL,
+                None,
+                true,
+            )?,
+            // SAFETY: construction has not published or submitted this pass.
+            |pass| unsafe { device.destroy_render_pass(pass, None) },
+        );
         let pool_info = vk::CommandPoolCreateInfo::default()
             .queue_family_index(core.family)
             .flags(vk::CommandPoolCreateFlags::RESET_COMMAND_BUFFER);
@@ -72,6 +90,8 @@ impl Offscreen {
         Ok(Self {
             core: core.clone(),
             render_pass: render_pass.into_inner(),
+            #[cfg(feature = "extended-rendering")]
+            load_pass: load_pass.into_inner(),
             command_pool: command_pool.into_inner(),
             command_buffer,
             fence: fence.into_inner(),
@@ -128,10 +148,18 @@ impl Offscreen {
                     &vk::CommandBufferBeginInfo::default().flags(vk::CommandBufferUsageFlags::ONE_TIME_SUBMIT),
                 )
                 .map_err(|e| format!("begin offscreen commands: {e:?}"))?;
+            let pass = self.render_pass;
+            #[cfg(feature = "extended-rendering")]
+            let pass = if let Some(previous) = &output.previous {
+                preserve(device, self.command_buffer, previous.native.raw, output.image.native.raw, extent);
+                self.load_pass
+            } else {
+                pass
+            };
             device.cmd_begin_render_pass(
                 self.command_buffer,
                 &vk::RenderPassBeginInfo::default()
-                    .render_pass(self.render_pass)
+                    .render_pass(pass)
                     .framebuffer(framebuffer)
                     .render_area(vk::Rect2D {
                         offset: vk::Offset2D { x: 0, y: 0 },
@@ -207,7 +235,91 @@ impl Drop for Offscreen {
         unsafe {
             self.core.device.destroy_fence(self.fence, None);
             self.core.device.destroy_command_pool(self.command_pool, None);
+            #[cfg(feature = "extended-rendering")]
+            self.core.device.destroy_render_pass(self.load_pass, None);
             self.core.device.destroy_render_pass(self.render_pass, None);
         }
+    }
+}
+
+/// Copy the complete initialized RGBA8 source before beginning a Load pass.
+/// Restore the old image for sampling, including by the upcoming draw.
+///
+/// # Safety
+/// Both images must be distinct and owned by this command buffer's device.
+/// The source is in shader-read layout and the destination is unpublished.
+/// Both have the given extent and are retained by the submitted OutputState.
+#[cfg(feature = "extended-rendering")]
+unsafe fn preserve(device: &ash::Device, command: vk::CommandBuffer, src: vk::Image, dst: vk::Image, size: vk::Extent2D) {
+    use vk::{PipelineStageFlags as Stage, AccessFlags as Access, ImageLayout as Layout};
+    let range = vk::ImageSubresourceRange::default()
+        .aspect_mask(vk::ImageAspectFlags::COLOR)
+        .level_count(1)
+        .layer_count(1);
+    let transition = |image, old, new, before, after| {
+        vk::ImageMemoryBarrier::default()
+            .src_queue_family_index(vk::QUEUE_FAMILY_IGNORED)
+            .dst_queue_family_index(vk::QUEUE_FAMILY_IGNORED)
+            .image(image)
+            .subresource_range(range)
+            .old_layout(old)
+            .new_layout(new)
+            .src_access_mask(before)
+            .dst_access_mask(after)
+    };
+    let layers = vk::ImageSubresourceLayers::default().aspect_mask(vk::ImageAspectFlags::COLOR).layer_count(1);
+    let copy = vk::ImageCopy::default().src_subresource(layers).dst_subresource(layers).extent(vk::Extent3D {
+        width: size.width,
+        height: size.height,
+        depth: 1,
+    });
+    let stages = Stage::VERTEX_SHADER | Stage::FRAGMENT_SHADER | Stage::COLOR_ATTACHMENT_OUTPUT;
+    // SAFETY: All accesses refer to the sole color subresource. Consecutive
+    // commands share one queue. The source can have earlier shader readers,
+    // while only the destination receives attachment reads and writes.
+    unsafe {
+        device.cmd_pipeline_barrier(
+            command,
+            stages,
+            Stage::TRANSFER,
+            vk::DependencyFlags::empty(),
+            &[],
+            &[],
+            &[
+                transition(
+                    src,
+                    Layout::SHADER_READ_ONLY_OPTIMAL,
+                    Layout::TRANSFER_SRC_OPTIMAL,
+                    Access::SHADER_READ | Access::COLOR_ATTACHMENT_WRITE,
+                    Access::TRANSFER_READ,
+                ),
+                transition(dst, Layout::UNDEFINED, Layout::TRANSFER_DST_OPTIMAL, Access::empty(), Access::TRANSFER_WRITE),
+            ],
+        );
+        device.cmd_copy_image(command, src, Layout::TRANSFER_SRC_OPTIMAL, dst, Layout::TRANSFER_DST_OPTIMAL, &[copy]);
+        device.cmd_pipeline_barrier(
+            command,
+            Stage::TRANSFER,
+            stages,
+            vk::DependencyFlags::empty(),
+            &[],
+            &[],
+            &[
+                transition(
+                    src,
+                    Layout::TRANSFER_SRC_OPTIMAL,
+                    Layout::SHADER_READ_ONLY_OPTIMAL,
+                    Access::TRANSFER_READ,
+                    Access::SHADER_READ,
+                ),
+                transition(
+                    dst,
+                    Layout::TRANSFER_DST_OPTIMAL,
+                    Layout::COLOR_ATTACHMENT_OPTIMAL,
+                    Access::TRANSFER_WRITE,
+                    Access::COLOR_ATTACHMENT_READ | Access::COLOR_ATTACHMENT_WRITE,
+                ),
+            ],
+        );
     }
 }

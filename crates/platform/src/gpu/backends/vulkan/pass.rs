@@ -10,6 +10,19 @@ pub(super) fn create(
     color_final: vk::ImageLayout,
     depth_final: Option<vk::ImageLayout>,
 ) -> Result<vk::RenderPass> {
+    with_color_load(device, signature, color_final, depth_final, false)
+}
+
+/// A preserved color starts in attachment layout after a transfer. Format,
+/// samples, references and dependencies stay identical to the clear pass
+/// for render pass compatibility with existing framebuffers and pipelines.
+pub(super) fn with_color_load(
+    device: &ash::Device,
+    signature: generic::Signature,
+    color_final: vk::ImageLayout,
+    depth_final: Option<vk::ImageLayout>,
+    load: bool,
+) -> Result<vk::RenderPass> {
     if signature.depth.is_some() != depth_final.is_some() {
         return Err("depth format/final layout mismatch".into());
     }
@@ -17,11 +30,15 @@ pub(super) fn create(
         vk::AttachmentDescription::default()
             .format(signature.color)
             .samples(vk::SampleCountFlags::TYPE_1)
-            .load_op(vk::AttachmentLoadOp::CLEAR)
+            .load_op(if load { vk::AttachmentLoadOp::LOAD } else { vk::AttachmentLoadOp::CLEAR })
             .store_op(vk::AttachmentStoreOp::STORE)
             .stencil_load_op(vk::AttachmentLoadOp::DONT_CARE)
             .stencil_store_op(vk::AttachmentStoreOp::DONT_CARE)
-            .initial_layout(vk::ImageLayout::UNDEFINED)
+            .initial_layout(if load {
+                vk::ImageLayout::COLOR_ATTACHMENT_OPTIMAL
+            } else {
+                vk::ImageLayout::UNDEFINED
+            })
             .final_layout(color_final),
     ];
     let color = vk::AttachmentReference::default()

@@ -279,7 +279,12 @@ impl Driver<Backend> for Renderer {
         // The caller just selected and rechecked this resource group.
         self.prepare_texture(texture)
     }
-    fn prepare(&mut self, info: RenderInfo, batch: ValidatedBlocks<'_, Backend>) -> Result<Prepared, RenderError> {
+    fn prepare(
+        &mut self,
+        info: RenderInfo,
+        batch: ValidatedBlocks<'_, Backend>,
+        #[cfg(feature = "extended-rendering")] load: Option<Rc<<Backend as NativeResources>::Image>>,
+    ) -> Result<Prepared, RenderError> {
         let (prepared, offscreen) = batch.into_parts();
         self.select().map_err(FrameError::new)?;
         #[cfg(feature = "vulkan")]
@@ -290,6 +295,14 @@ impl Driver<Backend> for Renderer {
             Some(self.create_render_texture(info.size).map_err(|e| FrameError::new(e.to_string()))?)
         } else {
             None
+        };
+        #[cfg(feature = "extended-rendering")]
+        let target = if let Some(image) = load {
+            let mut output = target.ok_or(NC_E_INVALID_ARG)?;
+            output.load_from(image)?;
+            Some(output)
+        } else {
+            target
         };
         let [r, g, b, a] = info.clear.to_le_bytes();
         let dimensions = Dimensioni::new(info.size.width, info.size.height);

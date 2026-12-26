@@ -665,6 +665,53 @@ fn explicit_passes_keep_their_last_stored_attachment_and_export_snapshots() {
         assert_eq!(&rgba[..4], &[255, 0, 0, 255]);
         assert_eq!(&rgba[200..204], &[0, 255, 0, 128]);
     }
+    // Load previous contents through the other target. Replace a small
+    // region, leaving the rest of both the clear and the prior draw intact.
+    let other = device
+        .create_group(Default::default(), second.as_com_ref(), color_permissions())
+        .into_result()
+        .unwrap();
+    let edits = stream(vec![clear_block(
+        &mut device,
+        &other.resources().into_result().unwrap(),
+        Rect { x: 0, y: 0, width: 2, height: 2 },
+        0xffff0000,
+    )]);
+    submit(&mut device, &second, load, &edits, NC_OK);
+    let loaded = device
+        .query_mut::<IRenderTargetsAbi>()
+        .unwrap()
+        .completed_attachment(attachment.as_com_ref())
+        .into_result()
+        .unwrap();
+    #[cfg(feature = "glow")]
+    {
+        let mut expected = read(&mut device, &old);
+        assert_eq!(&expected[..4], &[255, 0, 0, 255]);
+        for y in 0..2 {
+            let offset = y * SIZE.width as usize * 4;
+            expected[offset..offset + 8].copy_from_slice(&[0, 0, 255, 255, 0, 0, 255, 255]);
+        }
+        assert_eq!(read(&mut device, &loaded), expected);
+    }
+    // The old image must be shader-readable again before the very
+    // first draw of the pass that copies it into a fresh destination.
+    let sample = stream(vec![
+        clear_block(&mut device, &resources, bounds, 0xff1f1f1f),
+        image_block(&mut device, &resources, &loaded),
+    ]);
+    submit(&mut device, &first, GpuPassInfo { block_count: 2, ..load }, &sample, NC_OK);
+    #[cfg(feature = "glow")]
+    {
+        let sampled = device
+            .query_mut::<IRenderTargetsAbi>()
+            .unwrap()
+            .completed_attachment(attachment.as_com_ref())
+            .into_result()
+            .unwrap();
+        assert_eq!(read(&mut device, &sampled), read(&mut device, &loaded));
+    }
+    drop((sample, other, edits, loaded));
     let solid = GpuPassInfo::color(SIZE, 2, 0, [0., 0., 1., 1.]);
     let mut blank = solid;
     let ComOption::Some(color) = &mut blank.colors[0] else { unreachable!() };

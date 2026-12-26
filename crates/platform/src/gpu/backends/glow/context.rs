@@ -326,6 +326,10 @@ impl Core {
             ("glBlendColor", std::ptr::null()),
             #[cfg(feature = "extended-rendering")]
             ("glLineWidth", std::ptr::null()),
+            #[cfg(feature = "extended-rendering")]
+            ("glBlitFramebuffer", std::ptr::null()),
+            #[cfg(feature = "extended-rendering")]
+            ("glReadBuffer", std::ptr::null()),
         ];
         for (name, p) in &mut required {
             *p = resolve(&context, name)?;

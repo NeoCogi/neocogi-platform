@@ -117,6 +117,9 @@ impl Drop for FramebufferAllocation {
 struct OutputState {
     /// Immutable image can be published only by successful frame finish.
     image: Rc<Image>,
+    /// The old image is attached only as a read source, never for drawing.
+    #[cfg(feature = "extended-rendering")]
+    load: Option<(Rc<Image>, FramebufferAllocation)>,
     /// Taken exactly once by final target destruction; packet owns real allocation dependencies.
     allocation: Option<FramebufferAllocation>,
     /// Notifier remains outside the actual owned attachment packet.
@@ -130,6 +133,12 @@ impl OutputState {
 }
 impl Drop for OutputState {
     fn drop(&mut self) {
+        #[cfg(feature = "extended-rendering")]
+        if let Some((_, read)) = self.load.take()
+            && let Err(SendError(packet)) = self.retired.send(generic::Retirement::Framebuffer(read))
+        {
+            drop(packet);
+        }
         if let Some(allocation) = self.allocation.take()
             && let Err(SendError(retired)) = self.retired.send(generic::Retirement::Framebuffer(allocation))
         {
@@ -141,6 +150,40 @@ impl Drop for OutputState {
 pub struct Output {
     /// Only native work can clone the attachment owner; callers receive no mutable pixels.
     state: Rc<OutputState>,
+}
+#[cfg(feature = "extended-rendering")]
+impl Output {
+    /// Attach the previous image to a private read framebuffer during preparation.
+    /// Keep both owners until the driver retires the issued blit.
+    pub(crate) fn load_from(&mut self, previous: Rc<Image>) -> Result<(), FrameError> {
+        let state = Rc::get_mut(&mut self.state).ok_or_else(|| FrameError::new("output is already in use"))?;
+        if previous.size != state.image.size || !Rc::ptr_eq(&previous.core, &state.image.core) || Rc::ptr_eq(&previous, &state.image) {
+            return Err(FrameError::new("incompatible GL load image"));
+        }
+        let core = previous.core.clone();
+        core.current().map_err(FrameError::new)?;
+        let gl = core.dispatch();
+        // SAFETY: the owning context is current. The source is a compatible
+        // initialized RGBA8 image and the new FBO is owned before any check.
+        let read = unsafe {
+            let read = FramebufferAllocation {
+                core: core.clone(),
+                raw: gl.create_framebuffer().map_err(FrameError::new)?,
+                _image: previous.allocation.clone(),
+            };
+            gl.bind_framebuffer(glow::READ_FRAMEBUFFER, Some(read.raw));
+            gl.framebuffer_texture_2d(glow::READ_FRAMEBUFFER, glow::COLOR_ATTACHMENT0, glow::TEXTURE_2D, Some(previous.raw), 0);
+            gl.read_buffer(glow::COLOR_ATTACHMENT0);
+            let status = gl.check_framebuffer_status(glow::READ_FRAMEBUFFER);
+            gl.bind_framebuffer(glow::READ_FRAMEBUFFER, None);
+            if status != glow::FRAMEBUFFER_COMPLETE {
+                return Err(FrameError::new("incomplete GL load framebuffer"));
+            }
+            read
+        };
+        state.load = Some((previous, read));
+        Ok(())
+    }
 }
 /// Target authority belongs to the exclusively borrowed frame, not recorded commands.
 enum DrawTarget {
@@ -309,6 +352,28 @@ impl GLRenderer {
         // SAFETY: The selected live target and full clip belong to this exclusively borrowed driver.
         unsafe {
             self.bind_target(self.full_clip());
+            #[cfg(feature = "extended-rendering")]
+            if let DrawTarget::Texture(output) = &self.target
+                && let Some((_, read)) = &output.load
+            {
+                // Both images use top-left row zero. Same coordinates on each
+                // side preserve that convention, independent of window origin.
+                self.gl.bind_framebuffer(glow::READ_FRAMEBUFFER, Some(read.raw));
+                self.gl.blit_framebuffer(
+                    0,
+                    0,
+                    size.width,
+                    size.height,
+                    0,
+                    0,
+                    size.width,
+                    size.height,
+                    glow::COLOR_BUFFER_BIT,
+                    glow::NEAREST,
+                );
+                self.gl.bind_framebuffer(glow::READ_FRAMEBUFFER, None);
+                return self.generic.check().map_err(FrameError::new);
+            }
             self.gl
                 .clear_color(color.r as f32 / 255., color.g as f32 / 255., color.b as f32 / 255., color.a as f32 / 255.);
             let mut attachments = glow::COLOR_BUFFER_BIT;
@@ -423,6 +488,8 @@ impl RendererBackend for GLRenderer {
         };
         Ok(Output {
             state: Rc::new(OutputState {
+                #[cfg(feature = "extended-rendering")]
+                load: None,
                 allocation: Some(FramebufferAllocation {
                     core,
                     raw: framebuffer,

@@ -6,7 +6,7 @@ use neocogi_com_sdk::ComOption;
 
 /// Validate the envelope before reading any stream blocks. The RGBA8
 /// destination is new, so a DontCare load explicitly initializes to zero.
-fn color_pass(pass: GpuPassInfo, info: GpuTargetInfo, initialized: bool) -> Result<(RenderInfo, GpuStore), NcStatus> {
+fn color_pass(pass: GpuPassInfo, info: GpuTargetInfo, initialized: bool) -> Result<(RenderInfo, GpuLoad, GpuStore), NcStatus> {
     let mut render = RenderInfo {
         size: pass.size,
         invocation: pass.invocation,
@@ -32,10 +32,10 @@ fn color_pass(pass: GpuPassInfo, info: GpuTargetInfo, initialized: bool) -> Resu
         }
         GpuLoad::DontCare => {}
         GpuLoad::Load if !initialized => return Err(RENDER_E_STATE),
-        GpuLoad::Load => return Err(RENDER_E_UNSUPPORTED),
+        GpuLoad::Load => {}
         _ => return Err(NC_E_INVALID_ARG),
     }
-    Ok((render, color.store))
+    Ok((render, color.load, color.store))
 }
 impl<B: NativeResources, D: Driver<B>> IRenderTargets for Device<B, D> {
     fn create_attachment(&mut self, desc: GpuAttachmentDesc) -> ComResult<ComArc<IRenderAttachmentAbi>, NcStatus> {
@@ -98,15 +98,23 @@ impl<B: NativeResources, D: Driver<B>> IRenderTargets for Device<B, D> {
             let surface = self.resources.surfaces.get(target)?.target.clone();
             let selection = surface.selection.as_ref().ok_or(NC_E_INVALID_ARG)?;
             let initialized = self.resources.images.contents(&selection.color)?.image.is_some();
-            let (info, store) = color_pass(pass, selection.info, initialized)?;
+            let (info, load, store) = color_pass(pass, selection.info, initialized)?;
             let mut submission = Submission::new(&mut self.render.prepared);
             submission.read(info, stream, &self.resources)?;
             self.resources.remove_dropped_handles();
             let blocks = submission.validate(self.driver.core_ref(), SubmissionTarget::Exact(&surface))?;
             self.driver.retire().map_err(failure)?;
             blocks.recheck()?;
-            let write = self.resources.images.contents_mut(&selection.color)?.write()?;
-            let prepared = self.driver.prepare(info, blocks)?;
+            // Snapshot only the old image, never the storage owner. The
+            // pending destination remains private until all issue checks pass.
+            let contents = self.resources.images.contents_mut(&selection.color)?;
+            let previous = if load == GpuLoad::Load {
+                Some(contents.image.clone().ok_or(RENDER_E_STATE)?)
+            } else {
+                None
+            };
+            let write = contents.write()?;
+            let prepared = self.driver.prepare(info, blocks, previous)?;
             let image = self
                 .driver
                 .execute(
