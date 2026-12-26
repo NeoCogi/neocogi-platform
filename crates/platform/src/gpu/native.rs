@@ -21,6 +21,9 @@ pub trait NativeResources: Sized + 'static {
     fn point_sizes(_core: &Self::Core) -> [f32; 2] {
         [1.0, 1.0]
     }
+    /// Whether a compressed allocation's base extent must consist of
+    /// whole blocks. Other mips may still end in a partial block.
+    const BLOCK_ALIGNED_TEXTURES: bool = false;
     /// Maximum width, height and level count for sampled 2D storage,
     /// its permitted filtering modes and uploads. The GL ES core and CPU fixtures
     /// use the global device limit for the admitted core color formats.

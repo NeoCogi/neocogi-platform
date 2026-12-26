@@ -58,6 +58,10 @@ impl<B: NativeResources, D: Driver<B>> Device<B, D> {
 /// table, shared by the device and any detached capability reports.
 #[derive(Clone)]
 pub(super) struct SampledFormats {
+    /// A device restriction on allocated level zero, separate from
+    /// the logical rules for partial blocks at lower mips.
+    #[cfg(feature = "extended-rendering")]
+    block_aligned: bool,
     /// One exact 2D usage probe per admitted encoding. Each successful
     /// row bounds width, height and mip count separately.
     #[cfg(feature = "extended-rendering")]
@@ -67,12 +71,14 @@ pub(super) struct SampledFormats {
 impl SampledFormats {
     /// Probe before exporting a device. This never calls application code.
     pub(super) fn probe<B: NativeResources>(_core: &B::Core) -> Self {
-        Self::new(|format| B::sampled_limits(_core, format))
+        Self::new(B::BLOCK_ALIGNED_TEXTURES, |format| B::sampled_limits(_core, format))
     }
 
     /// Keep test probes on the same logical admission path as real hardware.
-    pub(super) fn new(_query: impl Fn(GpuTextureFormat) -> Option<[u32; 3]>) -> Self {
+    pub(super) fn new(_block_aligned: bool, _query: impl Fn(GpuTextureFormat) -> Option<[u32; 3]>) -> Self {
         Self {
+            #[cfg(feature = "extended-rendering")]
+            block_aligned: _block_aligned,
             #[cfg(feature = "extended-rendering")]
             rows: Rc::new(std::array::from_fn(|i| {
                 let format = GpuTextureFormat(i as u8);
@@ -88,6 +94,9 @@ impl SampledFormats {
     pub(super) fn supports(&self, desc: GpuTextureDesc) -> bool {
         #[cfg(feature = "extended-rendering")]
         {
+            if self.block_aligned && crate::gpu::resource::partial_blocks(desc) {
+                return false;
+            }
             self.bounds(desc.format)
                 .is_some_and(|[w, h, n]| desc.width <= w && desc.height <= h && desc.mip_count <= n)
         }

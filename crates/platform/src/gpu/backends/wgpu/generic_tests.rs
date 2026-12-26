@@ -1074,7 +1074,11 @@ fn gl_adapter_preserves_flat_primitive_order() {
         eprintln!("Native wgpu GL adapter unavailable");
         return;
     };
-    let (native, queue) = pollster::block_on(adapter.request_device(&wgpu::DeviceDescriptor::default())).unwrap();
+    let (native, queue) = pollster::block_on(adapter.request_device(&wgpu::DeviceDescriptor {
+        required_features: adapter.features() & wgpu::Features::TEXTURE_COMPRESSION_ETC2,
+        ..Default::default()
+    }))
+    .unwrap();
     assert_eq!(native.adapter_info().backend, wgpu::Backend::Gl);
     assert_fragment_depth(&native, &queue);
     #[cfg(target_endian = "little")]
@@ -1211,6 +1215,7 @@ fn half_conversion_rounds_all_binary16_intervals() {
 fn assert_fragment_depth(native: &wgpu::Device, queue: &wgpu::Queue) {
     let mut executor = crate::gpu::backends::wgpu::generic::Executor::new(Core::new(native.clone(), queue.clone()));
     let mut gpu = Fixture::new(executor.core.clone()).unwrap();
+    crate::gpu::backends::wgpu::tests::compressed_limits(&mut gpu, native.features());
     let controller = gpu.group(Default::default(), RenderGroupPermissions::default()).unwrap();
     let resources = controller.resources().into_result().unwrap();
     let source = Bytes::source(

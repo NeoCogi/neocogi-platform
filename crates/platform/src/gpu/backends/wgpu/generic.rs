@@ -26,6 +26,26 @@ fn sampled_format(format: GpuTextureFormat) -> Option<wgpu::TextureFormat> {
         GpuTextureFormat::Rgba8Unorm => wgpu::TextureFormat::Rgba8Unorm,
         GpuTextureFormat::Rgba8Srgb => wgpu::TextureFormat::Rgba8UnormSrgb,
         #[cfg(feature = "extended-rendering")]
+        GpuTextureFormat::EacR11Unorm => wgpu::TextureFormat::EacR11Unorm,
+        #[cfg(feature = "extended-rendering")]
+        GpuTextureFormat::EacR11Snorm => wgpu::TextureFormat::EacR11Snorm,
+        #[cfg(feature = "extended-rendering")]
+        GpuTextureFormat::EacRg11Unorm => wgpu::TextureFormat::EacRg11Unorm,
+        #[cfg(feature = "extended-rendering")]
+        GpuTextureFormat::EacRg11Snorm => wgpu::TextureFormat::EacRg11Snorm,
+        #[cfg(feature = "extended-rendering")]
+        GpuTextureFormat::Etc2Rgb8Unorm => wgpu::TextureFormat::Etc2Rgb8Unorm,
+        #[cfg(feature = "extended-rendering")]
+        GpuTextureFormat::Etc2Rgb8Srgb => wgpu::TextureFormat::Etc2Rgb8UnormSrgb,
+        #[cfg(feature = "extended-rendering")]
+        GpuTextureFormat::Etc2Rgb8A1Unorm => wgpu::TextureFormat::Etc2Rgb8A1Unorm,
+        #[cfg(feature = "extended-rendering")]
+        GpuTextureFormat::Etc2Rgb8A1Srgb => wgpu::TextureFormat::Etc2Rgb8A1UnormSrgb,
+        #[cfg(feature = "extended-rendering")]
+        GpuTextureFormat::Etc2Rgba8Unorm => wgpu::TextureFormat::Etc2Rgba8Unorm,
+        #[cfg(feature = "extended-rendering")]
+        GpuTextureFormat::Etc2Rgba8Srgb => wgpu::TextureFormat::Etc2Rgba8UnormSrgb,
+        #[cfg(feature = "extended-rendering")]
         GpuTextureFormat::R8Sint => wgpu::TextureFormat::R8Sint,
         #[cfg(feature = "extended-rendering")]
         GpuTextureFormat::R8Uint => wgpu::TextureFormat::R8Uint,
@@ -162,10 +182,17 @@ impl PipelineKey {
 
 impl NativeResources for Backend {
     #[cfg(feature = "extended-rendering")]
+    const BLOCK_ALIGNED_TEXTURES: bool = true;
+    #[cfg(feature = "extended-rendering")]
     fn sampled_limits(core: &Self::Core, format: GpuTextureFormat) -> Option<[u32; 3]> {
         // Use only guarantees enabled on the actual device. A stronger
         // adapter feature that was never requested cannot authorize a view.
-        let capabilities = sampled_format(format)?.guaranteed_format_features(core.device.features());
+        let native = sampled_format(format)?;
+        let enabled = core.device.features();
+        if !enabled.contains(native.required_features()) {
+            return None;
+        }
+        let capabilities = native.guaranteed_format_features(enabled);
         let usages = wgpu::TextureUsages::TEXTURE_BINDING | wgpu::TextureUsages::COPY_DST | wgpu::TextureUsages::COPY_SRC;
         if !capabilities.allowed_usages.contains(usages)
             || (format.info().ok()?.filterable && !capabilities.flags.contains(wgpu::TextureFormatFeatureFlags::FILTERABLE))
@@ -265,9 +292,21 @@ impl NativeResources for Backend {
             });
             return Ok(image.clone());
         }
+        #[cfg(feature = "extended-rendering")]
+        if let Some((desc, base, pixels)) = source.prefixed_upload() {
+            return executor.create_image(
+                desc,
+                base,
+                sampled_format(desc.format).ok_or("unsupported compressed texture encoding")?,
+                Some(pixels),
+                Some(source.receipt()),
+                false,
+            );
+        }
         let (desc, bytes) = source.upload_pixels()?;
         executor.create_image(
             desc,
+            0,
             sampled_format(desc.format).ok_or("unsupported sampled texture encoding")?,
             Some(&bytes),
             Some(source.receipt()),
@@ -293,7 +332,9 @@ fn write_levels(queue: &wgpu::Queue, texture: &wgpu::Texture, desc: GpuTextureDe
                 bytes_per_row: Some(level.row as u32),
                 rows_per_image: Some(height.div_ceil(level.info.block[1])),
             },
-            wgpu::Extent3d { width, height, depth_or_array_layers },
+            // Queue copies count the full edge blocks. Dimensions and
+            // shader guards continue to see the logical texel extent.
+            wgpu::Extent3d { width, height, depth_or_array_layers }.physical_size(texture.format()),
         );
     }
     Ok(())
@@ -789,12 +830,15 @@ impl Executor {
         target: bool,
     ) -> Result<Rc<Image>, String> {
         let desc = GpuTextureDesc::sampled_2d(size, GpuTextureFormat::Rgba8Unorm, GpuBufferUpdate::Static);
-        self.preflight(Vec::new(), |executor| executor.create_image(desc, format, pixels, charge, target))
+        self.preflight(Vec::new(), |executor| executor.create_image(desc, 0, format, pixels, charge, target))
     }
-    /// Generic textures, ordinary images and private outputs use exactly one owned native allocation.
+    /// Generic textures, ordinary images and private outputs use exactly
+    /// one owned native allocation. A nonzero base hides earlier mips
+    /// needed for compressed alignment from the shader-visible view.
     fn create_image(
         &mut self,
         desc: GpuTextureDesc,
+        base_mip: u32,
         format: wgpu::TextureFormat,
         pixels: Option<&[u8]>,
         charge: Option<BackingCharge>,
@@ -828,7 +872,19 @@ impl Executor {
                     },
                 view_formats: &[],
             });
-            let view = raw.create_view(&Default::default());
+            let view = raw.create_view(&wgpu::TextureViewDescriptor {
+                base_mip_level: base_mip,
+                ..Default::default()
+            });
+            let size = if base_mip == 0 {
+                size
+            } else {
+                let [width, height, _] = desc.level_extent(base_mip).map_err(|e| e.to_string())?;
+                Size {
+                    width: width as i32,
+                    height: height as i32,
+                }
+            };
             let image = Rc::new(Image {
                 allocation: Some(ImageAllocation {
                     core: core.clone(),

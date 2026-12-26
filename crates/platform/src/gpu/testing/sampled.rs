@@ -684,23 +684,31 @@ fn compressed_block(
     )
     .into_result()?;
     *expected = color;
-    let read = if signed {
-        "(- (load image (ivec2 5 2) 1))"
+    let mut views = vec![desc.view()];
+    // The third draw binds two different partial-block mip intervals
+    // at once. Both must see relative level zero with the correct size.
+    let mut read = if draw == 2 {
+        views = vec![GpuTextureView::level(1), GpuTextureView::level(2)];
+        "(select (vec4 0.0) (load image (ivec2 5 2))
+          (&& (all (== (dimensions image) (uvec2 6u 4u))) (all (== (dimensions other) (uvec2 3u 2u)))))"
+            .to_owned()
     } else {
-        "(load image (ivec2 5 2) 1)"
+        "(load image (ivec2 5 2) 1)".to_owned()
     };
-    let expression = if signed { format!("(vec4 (. {read} xy) 0.0 1.0)") } else { read.to_owned() };
+    if signed {
+        read = format!("(vec4 (. (- {read}) xy) 0.0 1.0)");
+    }
     Ok(record_fragment(
         gpu,
         resources,
         root,
         texture.as_com_ref(),
-        &[desc.view()],
+        &views,
         GpuSamplerDesc {
             mipmap_filter: GpuMipmapFilter::Nearest,
             ..Default::default()
         },
-        &expression,
+        &read,
     ))
 }
 

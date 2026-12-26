@@ -306,6 +306,13 @@ impl<B: NativeResources> TestDevice<B> {
         same_domain(&group, &value.domain)?;
         value.texture().cloned()
     }
+    /// Exercise the same selected-range admission used by a recorded draw.
+    #[cfg(all(test, feature = "extended-rendering", feature = "wgpu"))]
+    pub(crate) fn selected_texture_snapshot(&mut self, texture: ComRef<'_, IGpuTextureAbi>, view: GpuTextureView) -> Result<Rc<TextureVersion<B>>, NcStatus> {
+        let handle = self.tables().gpu_textures.binding(texture)?;
+        self.local()?.resources.select_mips(&handle, view)
+    }
+
     /// Capture the same immutable version used in command validation.
     pub fn sampler_snapshot(
         &mut self,
@@ -404,7 +411,7 @@ fn reduced_texture_limit_is_enforced_and_independent_of_device_lifetime() {
 /// fixed-width tags exercise the generated ABI's rejection path.
 #[test]
 fn initial_capabilities_distinguish_unsupported_operations_from_invalid_tags() {
-    let report = capabilities::export(capabilities::limits(2048), capabilities::SampledFormats::new(|_| Some([u32::MAX; 3]))).unwrap();
+    let report = capabilities::export(capabilities::limits(2048), capabilities::SampledFormats::new(false, |_| Some([u32::MAX; 3]))).unwrap();
     let limits = report.limits().into_result().unwrap();
     assert_eq!((limits.attributes, limits.streams, limits.max_stride), (16, 16, crate::gpu::vertex::MAX_STRIDE));
     assert_eq!(limits.total_bindings, 2 * (limits.textures_per_stage + limits.uniform_blocks_per_stage));
@@ -462,7 +469,7 @@ fn initial_capabilities_distinguish_unsupported_operations_from_invalid_tags() {
 fn vertex_format_capabilities_cover_every_encoding_and_conversion() {
     use GpuVertexConversion as C;
     use GpuVertexFormat as F;
-    let report = capabilities::export(capabilities::limits(512), capabilities::SampledFormats::new(|_| Some([u32::MAX; 3]))).unwrap();
+    let report = capabilities::export(capabilities::limits(512), capabilities::SampledFormats::new(false, |_| Some([u32::MAX; 3]))).unwrap();
     let emulated = if cfg!(feature = "extended-rendering") {
         GpuSupport::Emulated
     } else {
@@ -893,7 +900,7 @@ fn sampled_format_probes_constrain_creation_and_detached_reports() {
     use crate::gpu::testing;
     use neocogi_com_sdk::ComOption;
     let mut device = TestDevice::<testing::Backend>::new(testing::Core::new()).unwrap();
-    device.local().unwrap().sampled_formats = capabilities::SampledFormats::new(|format| match format {
+    device.local().unwrap().sampled_formats = capabilities::SampledFormats::new(false, |format| match format {
         GpuTextureFormat::R8Unorm => Some([8, 4, 2]),
         GpuTextureFormat::Rg8Unorm => Some([4, 4, 0]),
         GpuTextureFormat::Rgba8Unorm => Some([8, 4, 2]),

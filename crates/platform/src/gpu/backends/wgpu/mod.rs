@@ -408,7 +408,11 @@ impl WgpuRenderer {
 
         let (device, queue) = pollster::block_on(adapter.request_device(&wgpu::DeviceDescriptor {
             label: Some("neocogi.wgpu.device"),
-            required_features: wgpu::Features::empty(),
+            required_features: if cfg!(feature = "extended-rendering") {
+                adapter.features() & wgpu::Features::TEXTURE_COMPRESSION_ETC2
+            } else {
+                wgpu::Features::empty()
+            },
             required_limits: wgpu::Limits {
                 max_vertex_buffers: adapter.limits().max_vertex_buffers.min(16),
                 #[cfg(feature = "extended-rendering")]

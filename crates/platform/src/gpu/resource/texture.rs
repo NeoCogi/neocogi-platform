@@ -131,6 +131,38 @@ pub(crate) fn sampled_format(format: GpuTextureFormat, dimension: GpuTextureDime
     matches!(info.class, GpuTextureClass::Float | GpuTextureClass::Sint | GpuTextureClass::Uint)
         && (info.compressed() || cfg!(target_endian = "little") || byte_channels)
 }
+/// True only for a valid compressed image whose last block is partial.
+/// Such extents can occur at any mip, including a strict subrange base.
+#[cfg(feature = "extended-rendering")]
+pub(crate) fn partial_blocks(desc: GpuTextureDesc) -> bool {
+    desc.format
+        .info()
+        .is_ok_and(|info| !desc.width.is_multiple_of(info.block[0]) || !desc.height.is_multiple_of(info.block[1]))
+}
+
+#[cfg(all(feature = "extended-rendering", feature = "wgpu"))]
+impl<B: NativeResources> TextureVersion<B> {
+    /// A restricted interval starting on a partial block cannot become
+    /// its own wgpu allocation. Upload the original aligned prefix through
+    /// the last requested level, then expose only the selected native view.
+    /// The private copy keeps simultaneous intervals independent on GL.
+    pub(crate) fn prefixed_upload(&self) -> Option<(GpuTextureDesc, u32, &[u8])> {
+        let TextureContents::Levels { source, bytes, base_mip } = &self.contents else {
+            return None;
+        };
+        if *base_mip == 0 {
+            return None;
+        }
+        let desc = GpuTextureDesc {
+            mip_count: *base_mip + self.desc.mip_count,
+            usage: self.desc.usage,
+            update: self.desc.update,
+            ..source.desc
+        };
+        Some((desc, *base_mip, &source.pixels().expect("selected CPU chain")[..bytes.end]))
+    }
+}
+
 /// Classify the admitted storage and sampler once, before replacing a
 /// binding. Neither descriptor changes across uploads. This is independent
 /// of the eventual pipeline and its stage-local expected type.
@@ -405,14 +437,24 @@ impl<B: NativeResources> ResourceManager<B> {
         if source.pixels().and_then(|data| data.get(bytes.clone())).is_none() {
             return Err(RENDER_E_UNSUPPORTED);
         }
-        let charge = Rc::new(texture.domain.account.bytes(slot_bytes(selected.format, len)?)?);
+        // An independent native allocation can start on the first
+        // selected mip unless the driver would reject its block extent.
+        // In that case reserve the actual uploaded prefix up front.
+        let prefixed = B::BLOCK_ALIGNED_TEXTURES && partial_blocks(selected);
+        let capacity = if prefixed { bytes.end } else { len };
+        let charge = Rc::new(texture.domain.account.bytes(slot_bytes(selected.format, capacity)?)?);
         let source = source.clone();
         let current = Rc::new(TextureVersion {
             core: source.core.clone(),
             key: self.content_key()?,
             desc: selected,
             dirty: Cell::new(false),
-            contents: TextureContents::Levels { source, bytes },
+            contents: TextureContents::Levels {
+                source,
+                bytes,
+                #[cfg(feature = "wgpu")]
+                base_mip: if prefixed { selection.base_mip } else { 0 },
+            },
             native: NativeSlot::default(),
             charge,
         });

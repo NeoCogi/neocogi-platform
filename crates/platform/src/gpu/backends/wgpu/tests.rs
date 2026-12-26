@@ -150,6 +150,8 @@ fn independent_texture_frames_preserve_pixels_and_native_surface_configuration()
     let source = [255, 0, 0, 255, 0, 255, 0, 255, 0, 0, 255, 255, 255, 255, 0, 255];
     let mut gpu = crate::gpu::testing::TestDevice::<crate::gpu::backends::wgpu::Backend>::new(renderer.core()).unwrap();
     gpu.set_stream_limit(renderer.core_ref().max_streams());
+    #[cfg(feature = "extended-rendering")]
+    compressed_limits(&mut gpu, renderer.core_ref().device.features());
     let domain = gpu
         .group(
             Default::default(),
@@ -321,4 +323,55 @@ fn binding_counts_fit_device_and_adapter_tables() {
     limits.max_samplers_per_shader_stage = 5;
     limits.max_sampled_textures_per_shader_stage = 4;
     assert_eq!(binding_limits(&limits, Vulkan), BindingLimits { textures: 4, uniforms: 12 });
+}
+
+/// The native device may expose a subset of adapter features. Never
+/// advertise ETC2 on an unenabled device. Reject an unaligned root and
+/// charge the whole physical prefix for a 3 by 2 restricted interval.
+#[cfg(feature = "extended-rendering")]
+pub(super) fn compressed_limits(gpu: &mut crate::gpu::testing::TestDevice<Backend>, enabled: wgpu::Features) {
+    use crate::gpu::abi::*;
+    use neocogi_com_sdk::{ComOption, NC_E_OUT_OF_RANGE};
+    let caps = gpu.capabilities().into_result().unwrap();
+    let format = GpuTextureFormat::Etc2Rgb8Unorm;
+    let supported = enabled.contains(wgpu::Features::TEXTURE_COMPRESSION_ETC2);
+    let desc = GpuTextureDesc {
+        mip_count: 4,
+        ..GpuTextureDesc::sampled_2d(Size { width: 12, height: 8 }, format, GpuBufferUpdate::Dynamic)
+    };
+    assert_eq!(
+        caps.texture_support(desc, 1).into_result(),
+        Ok(if supported { GpuSupport::Native } else { GpuSupport::Unsupported })
+    );
+    if !supported {
+        return;
+    }
+    // Root levels have 6, 2, 1 and 1 blocks. Selecting level two
+    // requires a second image with the first three levels (nine blocks).
+    for limit in [151, 152] {
+        let controller = gpu
+            .group(RenderGroupLimits { live_bytes: limit, ..Default::default() }, Default::default())
+            .unwrap();
+        let group = controller.resources().into_result().unwrap();
+        for invalid in [GpuTextureDesc { height: 9, ..desc }, GpuTextureDesc { width: 11, ..desc }] {
+            assert_eq!(caps.texture_support(invalid, 1).into_result(), Ok(GpuSupport::Unsupported));
+            assert_eq!(
+                gpu.create_texture(group.as_com_ref(), invalid, ComOption::None).into_result().err(),
+                Some(RENDER_E_UNSUPPORTED)
+            );
+        }
+        let image = gpu.create_texture(group.as_com_ref(), desc, ComOption::None).into_result().unwrap();
+        let selected = gpu.selected_texture_snapshot(image.as_com_ref(), GpuTextureView::level(2));
+        if limit == 151 {
+            assert!(matches!(selected, Err(NC_E_OUT_OF_RANGE)));
+        } else {
+            let view = selected.unwrap();
+            assert_eq!(view.desc().size(), Size { width: 3, height: 2 });
+            assert_eq!(view.pixels().unwrap().len(), 8);
+            let (physical, base, bytes) = view.prefixed_upload().unwrap();
+            assert_eq!((physical.mip_count, base, bytes.len()), (3, 2, 72));
+            assert_eq!(gpu.live_bytes(group.as_com_ref()).unwrap(), 152);
+        }
+        assert_eq!(gpu.live_bytes(group.as_com_ref()).unwrap(), 80);
+    }
 }

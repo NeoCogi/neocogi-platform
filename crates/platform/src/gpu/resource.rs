@@ -14,7 +14,7 @@ mod texture;
 pub(crate) use texture::{TextureObject, TextureUpload, texture_bytes};
 pub(crate) use texture::{sampled_format, sampled_support, sampled_type};
 #[cfg(feature = "extended-rendering")]
-pub(crate) use texture::physical_format;
+pub(crate) use texture::{partial_blocks, physical_format};
 mod storage;
 pub(crate) use storage::ContentKey;
 use storage::VersionedStorage;
@@ -742,6 +742,10 @@ enum TextureContents<B: NativeResources> {
         source: Rc<TextureVersion<B>>,
         /// Validated contiguous mip interval relative to the root payload.
         bytes: std::ops::Range<usize>,
+        /// Native level where the requested interval begins. wgpu can
+        /// require complete blocks at physical level zero.
+        #[cfg(feature = "wgpu")]
+        base_mip: u32,
     },
     /// Import checks that the image belongs to this core. Only the native image is retained.
     Imported {
@@ -755,7 +759,7 @@ impl<B: NativeResources> TextureVersion<B> {
         match &self.contents {
             TextureContents::Pixels(bytes) => Some(bytes.as_slice()),
             #[cfg(feature = "extended-rendering")]
-            TextureContents::Levels { source, bytes } => source.pixels()?.get(bytes.clone()),
+            TextureContents::Levels { source, bytes, .. } => source.pixels()?.get(bytes.clone()),
             TextureContents::Imported { .. } => None,
         }
     }

@@ -213,9 +213,26 @@ swapping applies.
 GLES 3 uses its core compressed texture entry points. WebGL 2 requires
 successful activation of `WEBGL_compressed_texture_etc`. Vulkan enables
 `textureCompressionETC2` when available, then probes the storage and
-sampling flags for each encoding. The wgpu profile currently reports
-these encodings as unavailable. Use `texture_support` to check a
-descriptor before supplying encoded blocks.
+sampling flags for each encoding. The extended wgpu profile requests
+`TEXTURE_COMPRESSION_ETC2` when available. It checks the features
+actually enabled on the device, including on externally supplied test
+devices. Use `texture_support` to check a descriptor before supplying
+encoded blocks.
+
+wgpu requires the allocated base width and height to be multiples of four.
+Each queue write covers whole blocks, including any partial block at
+a lower mip. Shader coordinates still use the logical width and height.
+A selected mip interval that begins with a partial block uses a private
+image starting at the original level zero. It contains levels through
+the last selected mip. A native texture view hides the earlier levels.
+The group reserves the entire private image, and releasing one selection
+cannot change a different selection's base mip.
+
+For a 12×8 ETC2 RGB8 texture with four levels, the block counts are
+6, 2, 1 and 1. Storage uses 80 bytes. Selecting just level two gives a
+3×2 image. Its private allocation includes the first nine blocks,
+requiring 72 additional bytes. A second draw sharing that exact live
+selection incurs no additional backing charge.
 
 For example, a 12×8 image has a 6×4 mip at level one. A patch at
 `(4, 0)` of size 2×4 consumes one full block. A 2×4 patch at `(0, 0)`
