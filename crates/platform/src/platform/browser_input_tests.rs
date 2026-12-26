@@ -59,6 +59,76 @@ fn surface_clear(host: &mut IRenderDeviceWrapper, group: &neocogi_com_sdk::ComBo
     })
 }
 
+/// The default bindings and external objects are both absent from glow's
+/// object table. Check them after issue and again after async resolution.
+#[cfg(feature = "extended-rendering")]
+async fn browser_pixel_readback() {
+    use web_sys::WebGl2RenderingContext as Gl;
+    let size = Size { width: 8, height: 8 };
+    let (object, mut device) = PlatformObject::new().window("WebGL pixel readback", size).unwrap();
+    let gl = object.window.get_context("webgl2").unwrap().unwrap().dyn_into::<Gl>().unwrap();
+    let image = device.create_surface(RenderSurfaceDesc::Image(size)).into_result().unwrap();
+    let stream: ComArc<IRenderStreamAbi> = ComArc::new(SurfaceBlocks { blocks: Vec::new() });
+    device
+        .render_image(
+            image.as_com_ref(),
+            RenderInfo {
+                size,
+                clear: 0xff0000ff,
+                invocation: 1,
+                block_count: 0,
+            },
+            stream.as_com_ref(),
+        )
+        .unwrap();
+    for foreign in [false, true] {
+        let buffer = foreign.then(|| gl.create_buffer().unwrap());
+        let framebuffer = foreign.then(|| gl.create_framebuffer().unwrap());
+        gl.bind_buffer(Gl::PIXEL_PACK_BUFFER, buffer.as_ref());
+        gl.bind_framebuffer(Gl::READ_FRAMEBUFFER, framebuffer.as_ref());
+        let check = || {
+            assert_eq!(
+                gl.get_parameter(Gl::PIXEL_PACK_BUFFER_BINDING).unwrap(),
+                buffer.clone().map(JsValue::from).unwrap_or(JsValue::NULL)
+            );
+            assert_eq!(
+                gl.get_parameter(Gl::READ_FRAMEBUFFER_BINDING).unwrap(),
+                framebuffer.clone().map(JsValue::from).unwrap_or(JsValue::NULL)
+            );
+            assert_eq!(gl.get_error(), Gl::NO_ERROR);
+        };
+        let receipt = device
+            .query_mut::<IRenderTargetsAbi>()
+            .unwrap()
+            .read_pixels_result(
+                image.as_com_ref(),
+                GpuAttachmentPoint::Color(0),
+                Rect { x: 1, y: 2, width: 1, height: 1 },
+                GpuImageLayout::tightly_packed(4, 1).unwrap(),
+            )
+            .into_result()
+            .unwrap();
+        assert_eq!(receipt.status().into_result(), Ok(neocogi_com_sdk::NC_OK.code()));
+        check();
+        let mut completion = device.query_mut::<IRenderCompletionAbi>().unwrap();
+        for attempt in 0..200 {
+            match completion.poll(receipt.as_com_ref()).into_result().unwrap() {
+                GpuCompletion::Complete => break,
+                GpuCompletion::Pending if attempt < 199 => {
+                    wasm_bindgen_futures::JsFuture::from(next_test_task()).await.unwrap();
+                }
+                status => panic!("WebGL pixel readback did not complete: {status:?}"),
+            }
+        }
+        let mut out = neocogi_com_sdk::NcOutputBuffer::new();
+        completion.readback(receipt.as_com_ref(), out.output(0, 4)).into_result().unwrap();
+        assert_eq!(out.as_slice(), &[255, 0, 0, 255]);
+        check();
+        gl.delete_framebuffer(framebuffer.as_ref());
+        gl.delete_buffer(buffer.as_ref());
+    }
+}
+
 /// Actual WebGL COM submission distinguishes framebuffer views from exact image targets.
 /// Pixel readback verifies that a view's regional clear preserves the rest of the parent frame.
 fn browser_surface_targets() {
@@ -1324,6 +1394,8 @@ pub async fn run_platform_input_tests() {
     browser_text_backlog_recovers_through_com();
     canonical_browser_derivatives().await;
     browser_surface_targets();
+    #[cfg(feature = "extended-rendering")]
+    browser_pixel_readback().await;
     geometry_tests::canvas_content_coordinates_through_com();
     clamped_drawing_buffer_uses_physical_coordinates();
     drawable_loss_keeps_render_diagnostics();

@@ -826,6 +826,48 @@ through `IRenderCompletion`. Use `render_image` and `completed_image`
 only on the separate convenience image surface. Window target metadata
 is currently unavailable through `target_info`.
 
+### Read pixels from an offscreen surface
+
+The extended profile reports `GpuFeature::PixelReadback` for single-sample
+RGBA8 targets. A host can read a stored color attachment even when the
+attachment has no export rights. No texture handle or group permission
+is involved. The same call accepts a convenience image surface. The
+window framebuffer cannot be read through this operation.
+
+```rust
+let rect = Rect { x: 4, y: 2, width: 8, height: 3 };
+let layout = GpuImageLayout { offset: 2, row_bytes: 40, slice_bytes: 120 };
+let read = device.query_mut::<IRenderTargetsAbi>()?
+    .read_pixels_result(target.as_com_ref(), GpuAttachmentPoint::Color(0), rect, layout)
+    .into_result()?;
+check_outcome(&read, "capture pixels")?;
+// Keep the receipt. After poll or wait reports Complete, read any subrange.
+let mut bytes = NcOutputBuffer::new();
+device.query_mut::<IRenderCompletionAbi>()?
+    .readback(read.as_com_ref(), bytes.output(0, 114)).into_result()?;
+```
+
+Coordinates start at the top left. The rectangle must be nonempty
+and entirely inside the stored image. The layout follows the same
+pitch rules as a texture transfer. Here the three 32-byte rows start
+at offsets 2, 42 and 82. The result ends at 114. Prefix and inter-row
+padding read as zero. Native padding is never exposed.
+
+An absent or discarded image returns `NC_E_NOT_FOUND`. A convenience
+surface whose last stored size differs from its current extent returns
+`RENDER_E_STATE`. An accepted read retains the exact source, even after
+subsequent rendering, resize or public handle release. Pending and live
+completed host pixel results together may use up to 64 MiB per device.
+A single larger footprint returns `NC_E_OUT_OF_RANGE`. When earlier
+receipts occupy the available capacity, release unused receipts and
+service completions before retrying `RENDER_E_BUSY`.
+
+GLES copies into a private pixel pack buffer and checks the mapping
+after the sync signals. Vulkan restores the source for shader reads and
+invalidates noncoherent staging memory after the fence signals. wgpu
+waits for both the queue and the mapping callback. A failed mapping
+produces a stable failed completion and exposes no partial data.
+
 ## GPU completion
 
 Query `IRenderCompletion` on the exclusive device when `GpuFeature::Fence`

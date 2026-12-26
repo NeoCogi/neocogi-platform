@@ -266,6 +266,23 @@ fn framebuffer_views_and_image_targets_select_actual_surfaces_without_ui_roles()
     assert_eq!(device.surface_size(image.as_com_ref(),).into_result().unwrap(), extent);
     assert_eq!(identity(&device.completed_image(image.as_com_ref(),).into_result().unwrap()), identity(&old));
 
+    #[cfg(feature = "extended-rendering")]
+    let capture = |device: &mut ComBox<IRenderDeviceAbi>| {
+        use crate::render::abi::*;
+        device
+            .query_mut::<IRenderTargetsAbi>()
+            .unwrap()
+            .read_pixels_result(
+                image.as_com_ref(),
+                GpuAttachmentPoint::Color(0),
+                Rect { x: 6, y: 6, width: 1, height: 1 },
+                GpuImageLayout::tightly_packed(4, 1).unwrap(),
+            )
+            .into_result()
+            .unwrap()
+    };
+    #[cfg(feature = "extended-rendering")]
+    let original = capture(&mut device);
     let old_identity = identity(&old);
     // A group cannot substitute another image merely because its size and device match.
     let other = device.create_surface(RenderSurfaceDesc::Image(extent)).into_result().unwrap();
@@ -345,6 +362,16 @@ fn framebuffer_views_and_image_targets_select_actual_surfaces_without_ui_roles()
         );
     }
     device.resize(image.as_com_ref(), Size { width: 16, height: 16 }).into_result().unwrap();
+    #[cfg(feature = "extended-rendering")]
+    {
+        use crate::render::abi::*;
+        assert_eq!(capture(&mut device).status().into_result(), Ok(RENDER_E_STATE.code()));
+        let mut completion = device.query_mut::<IRenderCompletionAbi>().unwrap();
+        assert_eq!(completion.wait(original.as_com_ref(), 5_000_000_000).into_result(), Ok(GpuCompletion::Complete));
+        let mut output = neocogi_com_sdk::NcOutputBuffer::new();
+        completion.readback(original.as_com_ref(), output.output(0, 4)).into_result().unwrap();
+        assert_eq!(output.as_slice(), &[0, 0, 255, 255]);
+    }
     assert_eq!(old.size().into_result().unwrap(), extent);
     assert_eq!(
         device.completed_image(image.as_com_ref(),).into_result().unwrap().size().into_result().unwrap(),
@@ -665,6 +692,39 @@ fn explicit_passes_keep_their_last_stored_attachment_and_export_snapshots() {
         assert_eq!(&rgba[..4], &[255, 0, 0, 255]);
         assert_eq!(&rgba[200..204], &[0, 255, 0, 128]);
     }
+    // Compare the entire stored target through the public projection on
+    // each backend, including the alpha of untouched clear pixels.
+    let pixels = |device: &mut ComBox<IRenderDeviceAbi>| {
+        let work = device
+            .query_mut::<IRenderTargetsAbi>()
+            .unwrap()
+            .read_pixels_result(
+                first.as_com_ref(),
+                GpuAttachmentPoint::Color(0),
+                Rect {
+                    x: 0,
+                    y: 0,
+                    width: SIZE.width,
+                    height: SIZE.height,
+                },
+                GpuImageLayout::tightly_packed(SIZE.width as u64 * 4, SIZE.height as u32).unwrap(),
+            )
+            .into_result()
+            .unwrap();
+        assert_eq!(work.status().into_result(), Ok(NC_OK.code()));
+        let mut completion = device.query_mut::<IRenderCompletionAbi>().unwrap();
+        assert_eq!(completion.wait(work.as_com_ref(), 5_000_000_000).into_result(), Ok(GpuCompletion::Complete));
+        let mut out = neocogi_com_sdk::NcOutputBuffer::new();
+        completion
+            .readback(work.as_com_ref(), out.output(0, (SIZE.width * SIZE.height * 4) as usize))
+            .into_result()
+            .unwrap();
+        out.into_vec()
+    };
+    let mut expected: Vec<u8> = (0..SIZE.height)
+        .flat_map(|_| (0..SIZE.width).flat_map(|x| if x < 32 { [255, 0, 0, 255] } else { [0, 255, 0, 128] }))
+        .collect();
+    assert_eq!(pixels(&mut device), expected);
     // Load previous contents through the other target. Replace a small
     // region, leaving the rest of both the clear and the prior draw intact.
     let other = device
@@ -694,6 +754,11 @@ fn explicit_passes_keep_their_last_stored_attachment_and_export_snapshots() {
         }
         assert_eq!(read(&mut device, &loaded), expected);
     }
+    for y in 0..2 {
+        let offset = y * SIZE.width as usize * 4;
+        expected[offset..offset + 8].copy_from_slice(&[0, 0, 255, 255, 0, 0, 255, 255]);
+    }
+    assert_eq!(pixels(&mut device), expected);
     // The old image must be shader-readable again before the very
     // first draw of the pass that copies it into a fresh destination.
     let sample = stream(vec![
@@ -711,6 +776,7 @@ fn explicit_passes_keep_their_last_stored_attachment_and_export_snapshots() {
             .unwrap();
         assert_eq!(read(&mut device, &sampled), read(&mut device, &loaded));
     }
+    assert_eq!(pixels(&mut device), expected);
     drop((sample, other, edits, loaded));
     let solid = GpuPassInfo::color(SIZE, 2, 0, [0., 0., 1., 1.]);
     let mut blank = solid;
@@ -727,6 +793,7 @@ fn explicit_passes_keep_their_last_stored_attachment_and_export_snapshots() {
             .unwrap();
         assert!(read(&mut device, &image).iter().all(|&v| v == 0));
     }
+    assert!(pixels(&mut device).into_iter().all(|v| v == 0));
     let mut discard = solid;
     let ComOption::Some(color) = &mut discard.colors[0] else { unreachable!() };
     color.store = GpuStore::Discard;
@@ -778,5 +845,155 @@ fn explicit_passes_keep_their_last_stored_attachment_and_export_snapshots() {
             assert_eq!(pixel(&mut device, &native.probe, 4, 32), if index == 0 { [255, 0, 0, 255] } else { blue });
             assert_eq!(pixel(&mut device, &native.probe, 50, 32), if index == 0 { [0, 255, 0, 255] } else { blue });
         }
+    }
+}
+
+/// Host readback does not grant export rights. Keep one result unobserved
+/// through a replacement pass and the release of every public source handle.
+#[cfg(feature = "extended-rendering")]
+#[test]
+#[ignore = "requires a native display and graphics adapter"]
+fn pixel_readback_preserves_the_submitted_rectangle_on_every_backend() {
+    use crate::{gpu::source::TargetDesc, render::abi::*};
+    use neocogi_com_sdk::{NcOutputBuffer, NC_E_NOT_FOUND, NC_E_OUT_OF_RANGE, NC_OK};
+    let _session = native_session();
+    let native = window();
+    let mut device = native.device;
+    let mut desc = GpuAttachmentDesc::color(SIZE);
+    desc.texture.usage = GpuTextureUsage::RENDER_ATTACHMENT;
+    let (attachment, target) = {
+        let mut targets = device.query_mut::<IRenderTargetsAbi>().unwrap();
+        let attachment = targets.create_attachment(desc).into_result().unwrap();
+        let source = TargetDesc::color(attachment.clone()).source().unwrap();
+        let target = targets.create_target(source.as_com_ref()).into_result().unwrap();
+        (attachment, target)
+    };
+    let group = device
+        .create_group(Default::default(), target.as_com_ref(), color_permissions())
+        .into_result()
+        .unwrap();
+    let resources = group.resources().into_result().unwrap();
+    let bounds = Rect { x: 0, y: 0, width: 6, height: 7 };
+    let blocks = stream(vec![clear_block(&mut device, &resources, bounds, 0xff0000ff)]);
+    let empty = stream(vec![]);
+    let rect = Rect { x: 5, y: 6, width: 2, height: 2 };
+    let point = GpuAttachmentPoint::Color(0);
+    let layout = GpuImageLayout {
+        offset: 3,
+        row_bytes: 11,
+        slice_bytes: 22,
+    };
+    let capture = |device: &mut ComBox<IRenderDeviceAbi>, src: &ComArc<IRenderSurfaceAbi>, point, rect, layout, status: NcStatus| {
+        let work = device
+            .query_mut::<IRenderTargetsAbi>()
+            .unwrap()
+            .read_pixels_result(src.as_com_ref(), point, rect, layout)
+            .into_result()
+            .unwrap();
+        assert_eq!(work.status().into_result(), Ok(status.code()));
+        work
+    };
+    let submit = |device: &mut ComBox<IRenderDeviceAbi>, pass, blocks: &ComArc<IRenderStreamAbi>| {
+        let work = device
+            .query_mut::<IRenderTargetsAbi>()
+            .unwrap()
+            .submit_result(target.as_com_ref(), pass, blocks.as_com_ref())
+            .into_result()
+            .unwrap();
+        assert_eq!(work.status().into_result(), Ok(NC_OK.code()));
+    };
+    let framebuffer = device.create_surface(RenderSurfaceDesc::Framebuffer).into_result().unwrap();
+    capture(&mut device, &framebuffer, point, rect, layout, RENDER_E_UNSUPPORTED);
+    capture(&mut device, &target, point, rect, layout, NC_E_NOT_FOUND);
+    submit(&mut device, GpuPassInfo::color(SIZE, 1, 1, [0., 1., 0., 0.5]), &blocks);
+    assert_eq!(
+        device
+            .query_mut::<IRenderTargetsAbi>()
+            .unwrap()
+            .completed_attachment(attachment.as_com_ref())
+            .into_result()
+            .err(),
+        Some(RENDER_E_PERMISSION)
+    );
+    for invalid in [GpuAttachmentPoint::Depth, GpuAttachmentPoint::Color(1)] {
+        capture(&mut device, &target, invalid, rect, layout, NC_E_INVALID_ARG);
+    }
+    capture(&mut device, &target, point, Rect { x: SIZE.width - 1, ..rect }, layout, NC_E_OUT_OF_RANGE);
+    capture(&mut device, &target, point, rect, GpuImageLayout { row_bytes: 7, ..layout }, NC_E_INVALID_ARG);
+    // Surround the entire issue and map with nondefault pack bindings.
+    #[cfg(feature = "glow")]
+    {
+        use glow::HasContext;
+        let core = native.probe.local(&mut device).unwrap().physical().clone();
+        core.current().unwrap();
+        let gl = core.dispatch();
+        let names = [glow::PACK_ALIGNMENT, glow::PACK_ROW_LENGTH, glow::PACK_SKIP_ROWS, glow::PACK_SKIP_PIXELS];
+        let settings = [8, 17, 2, 3];
+        // SAFETY: the test exclusively owns this current context. Leave
+        // unrelated pack and framebuffer objects bound during the read.
+        let (buffer, fbo) = unsafe {
+            let buffer = gl.create_buffer().unwrap();
+            let fbo = gl.create_framebuffer().unwrap();
+            gl.bind_buffer(glow::PIXEL_PACK_BUFFER, Some(buffer));
+            gl.bind_framebuffer(glow::READ_FRAMEBUFFER, Some(fbo));
+            gl.read_buffer(glow::NONE);
+            for (name, value) in names.into_iter().zip(settings) {
+                gl.pixel_store_i32(name, value);
+            }
+            (buffer, fbo)
+        };
+        let work = capture(&mut device, &target, point, rect, layout, NC_OK);
+        assert_eq!(
+            device
+                .query_mut::<IRenderCompletionAbi>()
+                .unwrap()
+                .wait(work.as_com_ref(), 5_000_000_000)
+                .into_result(),
+            Ok(GpuCompletion::Complete)
+        );
+        // SAFETY: same selected generation and live test-owned bindings.
+        unsafe {
+            assert_eq!(names.map(|name| gl.get_parameter_i32(name)), settings);
+            assert_eq!(gl.get_parameter_buffer(glow::PIXEL_PACK_BUFFER_BINDING), Some(buffer));
+            assert_eq!(gl.get_parameter_framebuffer(glow::READ_FRAMEBUFFER_BINDING), Some(fbo));
+            assert_eq!(gl.get_parameter_i32(glow::READ_BUFFER), glow::NONE as i32);
+            gl.delete_buffer(buffer);
+            gl.delete_framebuffer(fbo);
+            for (name, value) in names.into_iter().zip([4, 0, 0, 0]) {
+                gl.pixel_store_i32(name, value);
+            }
+        }
+    }
+    let red = capture(&mut device, &target, point, rect, layout, NC_OK);
+    let mut bytes = NcOutputBuffer::new();
+    assert_eq!(
+        device
+            .query_mut::<IRenderCompletionAbi>()
+            .unwrap()
+            .readback(red.as_com_ref(), bytes.output(0, 22))
+            .into_result(),
+        Err(RENDER_E_BUSY)
+    );
+    submit(&mut device, GpuPassInfo::color(SIZE, 2, 0, [0., 0., 1., 1.]), &empty);
+    let blue = capture(&mut device, &target, point, rect, layout, NC_OK);
+    drop(capture(&mut device, &target, point, rect, layout, NC_OK));
+    drop((blocks, group, resources, attachment, target));
+    let mut completion = device.query_mut::<IRenderCompletionAbi>().unwrap();
+    let mut expected = [0u8; 22];
+    for (work, first, rest) in [(&blue, [0, 0, 255, 255], [0, 0, 255, 255]), (&red, [255, 0, 0, 255], [0, 255, 0, 128])] {
+        expected[3..7].copy_from_slice(&first);
+        for start in [7, 14, 18] {
+            expected[start..start + 4].copy_from_slice(&rest);
+        }
+        assert_eq!(completion.wait(work.as_com_ref(), 5_000_000_000).into_result(), Ok(GpuCompletion::Complete));
+        assert_eq!(completion.poll(work.as_com_ref()).into_result(), Ok(GpuCompletion::Complete));
+        completion.readback(work.as_com_ref(), bytes.output(0, 22)).into_result().unwrap();
+        assert_eq!(bytes.as_slice(), expected);
+        completion.readback(work.as_com_ref(), bytes.output(4, 13)).into_result().unwrap();
+        assert_eq!(bytes.as_slice(), &expected[4..17]);
+        assert_eq!(
+            completion.readback(work.as_com_ref(), bytes.output(21, 2)).into_result(),
+            Err(NC_E_OUT_OF_RANGE)
+        );
     }
 }

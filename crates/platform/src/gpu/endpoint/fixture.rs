@@ -31,6 +31,10 @@ impl<B: NativeResources> Driver<B> for Cpu<B> {
     #[cfg(feature = "extended-rendering")]
     type Fence = CpuFence;
     #[cfg(feature = "extended-rendering")]
+    fn read_pixels(&mut self, _: &Rc<B::Image>, _: crate::gpu::readback::PixelRead) -> Result<Self::Fence, String> {
+        Err("CPU fixture has no native pixel storage".into())
+    }
+    #[cfg(feature = "extended-rendering")]
     fn fence(&mut self) -> Result<CpuFence, String> {
         #[cfg(test)]
         if std::mem::take(&mut self.reject_next) {
@@ -468,6 +472,7 @@ fn initial_capabilities_distinguish_unsupported_operations_from_invalid_tags() {
             GpuSupport::Emulated
         } else if cfg!(feature = "extended-rendering")
             && (i == GpuFeature::Fence.0
+                || i == GpuFeature::PixelReadback.0
                 || (cfg!(any(feature = "glow", feature = "webgl")) && i == GpuFeature::Dither.0)
                 || (!cfg!(feature = "wgpu") && (i == GpuFeature::IntegerTextureSampling.0 || i == GpuFeature::RasterizerDiscard.0))
                 || i == GpuFeature::BlendConstant.0

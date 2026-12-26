@@ -1657,7 +1657,7 @@ fn uncertain_completion_submit_drains_before_destroying_objects() {
     let core = core();
     let mut previous = CompletionFence::insert(core.clone()).unwrap();
     let mut observed = false;
-    let failure = CompletionFence::submit(core.clone(), |()| {
+    let failure = CompletionFence::submit(core.clone(), None, |()| {
         observed = true;
         Err(vk::Result::ERROR_OUT_OF_HOST_MEMORY)
     });

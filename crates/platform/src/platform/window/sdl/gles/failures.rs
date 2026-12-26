@@ -151,6 +151,12 @@ fn import_binds_default_and_failed_swap_is_terminal() {
             "glBlitFramebuffer",
             #[cfg(feature = "extended-rendering")]
             "glReadBuffer",
+            #[cfg(feature = "extended-rendering")]
+            "glReadPixels",
+            #[cfg(feature = "extended-rendering")]
+            "glMapBufferRange",
+            #[cfg(feature = "extended-rendering")]
+            "glUnmapBuffer",
         ] {
             hooks.fault.set(Fault::Missing(symbol));
             assert!(matches!(acquire(), Err(OpenError::Rejected(error)) if error.message.contains(symbol)));

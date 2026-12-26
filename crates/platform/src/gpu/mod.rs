@@ -27,6 +27,8 @@ pub mod native;
 #[cfg(all(not(target_arch = "wasm32"), any(feature = "vulkan", feature = "wgpu")))]
 pub(crate) mod native_window;
 mod pipeline;
+#[cfg(feature = "extended-rendering")]
+mod readback;
 mod vertex;
 // Native construction cleanup is crate-private; callers receive concrete completed resources.
 pub mod record;

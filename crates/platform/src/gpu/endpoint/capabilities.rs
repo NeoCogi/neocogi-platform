@@ -205,6 +205,10 @@ impl IGpuCapabilities for Capabilities {
         if cfg!(all(feature = "extended-rendering", not(feature = "wgpu"))) && feature == GpuFeature::IntegerTextureSampling {
             return ComResult::Ok(GpuSupport::Native);
         }
+        if cfg!(feature = "extended-rendering") && feature == GpuFeature::PixelReadback && self.limits.max_render_width > 0 && self.limits.max_render_height > 0
+        {
+            return ComResult::Ok(GpuSupport::Native);
+        }
         if cfg!(feature = "extended-rendering") && feature == GpuFeature::RasterizerDiscard {
             return ComResult::Ok(if cfg!(feature = "wgpu") { GpuSupport::Emulated } else { GpuSupport::Native });
         }

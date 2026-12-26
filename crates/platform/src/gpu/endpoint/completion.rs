@@ -37,13 +37,21 @@ enum State<F> {
 }
 impl<F: Fence> State<F> {
     /// Poll at most once. Never reissue the operation or overwrite its first failure.
-    fn advance(&mut self, timeout_ns: u64) -> GpuCompletion {
+    fn advance(&mut self, timeout_ns: u64, result: Option<&mut transfer::Readback>) -> GpuCompletion {
         match self {
             Self::Complete => GpuCompletion::Complete,
             Self::Failed(..) => GpuCompletion::Failed,
             Self::Pending(fence) => match fence.wait(timeout_ns) {
                 Ok(false) => GpuCompletion::Pending,
                 Ok(true) => {
+                    if let Some(transfer::Readback::Pixels(bytes)) = result
+                        && let Err(error) = fence.resolve_pixels(bytes)
+                    {
+                        // The GPU has finished. No further wait can repair
+                        // a failed map, so release its staging immediately.
+                        *self = Self::Failed(operation_result(Err(failure(error))), None);
+                        return GpuCompletion::Failed;
+                    }
                     *self = Self::Complete;
                     GpuCompletion::Complete
                 }
@@ -59,7 +67,7 @@ impl<F: Fence> State<F> {
         }
     }
     /// Maintenance may retry proof after failure without changing the outcome.
-    fn retired(&mut self) -> bool {
+    fn retired(&mut self, result: Option<&mut transfer::Readback>) -> bool {
         match self {
             Self::Failed(_, held) => {
                 if held.as_mut().is_some_and(|f| f.wait(0) == Ok(true)) {
@@ -67,7 +75,10 @@ impl<F: Fence> State<F> {
                 }
                 held.is_none()
             }
-            _ => self.advance(0) == GpuCompletion::Complete,
+            _ => {
+                self.advance(0, result);
+                matches!(self, Self::Complete | Self::Failed(_, None))
+            }
         }
     }
 }
@@ -98,7 +109,7 @@ impl<F: Fence> Queue<F> {
         success: &ComArc<IRenderOutcomeAbi>,
         issue: impl FnOnce() -> Result<F, RenderError>,
     ) -> Result<ComBox<IGpuSubmissionAbi>, NcStatus> {
-        self.issue_result(success, || issue().map(|fence| (fence, None)))
+        self.issue_result(success, |_| issue().map(|fence| (fence, None)))
     }
 
     /// All registration capacity and the success receipt exist before
@@ -106,7 +117,7 @@ impl<F: Fence> Queue<F> {
     pub(super) fn issue_result(
         &mut self,
         success: &ComArc<IRenderOutcomeAbi>,
-        issue: impl FnOnce() -> Result<(F, Option<transfer::Readback>), RenderError>,
+        issue: impl FnOnce(usize) -> Result<(F, Option<transfer::Readback>), RenderError>,
     ) -> Result<ComBox<IGpuSubmissionAbi>, NcStatus> {
         self.maintain();
         let lifetime = Rc::new(());
@@ -119,7 +130,17 @@ impl<F: Fence> Queue<F> {
             Err(RENDER_E_BUSY.into())
         } else {
             self.0.try_reserve(1).map_err(|_| NC_E_OUT_OF_MEMORY)?;
-            issue()
+            // The trusted host has no delegated resource account. Bound all
+            // retained pixel results together, including abandoned pending copies.
+            let pixels = self
+                .0
+                .iter()
+                .filter_map(|entry| match &entry.result {
+                    Some(transfer::Readback::Pixels(bytes)) => Some(bytes.len()),
+                    _ => None,
+                })
+                .sum();
+            issue(pixels)
         };
         match result {
             Ok((fence, result)) => {
@@ -152,7 +173,7 @@ impl<F: Fence> Queue<F> {
         if timeout_ns != 0 {
             return Err(RENDER_E_UNSUPPORTED);
         }
-        Ok(entry.state.advance(timeout_ns))
+        Ok(entry.state.advance(timeout_ns, entry.result.as_mut()))
     }
     /// Enqueue a dependency without a CPU wait or a change in observed status.
     pub(super) fn wait_gpu(&mut self, work: ComRef<'_, IGpuSubmissionAbi>) -> Result<(), NcStatus> {
@@ -181,7 +202,8 @@ impl<F: Fence> Queue<F> {
     }
     /// A live handle pins its outcome. An unfinished operation pins its proof.
     pub(super) fn maintain(&mut self) {
-        self.0.retain_mut(|entry| !entry.state.retired() || entry.lifetime.strong_count() != 0);
+        self.0
+            .retain_mut(|entry| !entry.state.retired(entry.result.as_mut()) || entry.lifetime.strong_count() != 0);
     }
 }
 
@@ -264,6 +286,52 @@ mod tests {
         queue.maintain();
         assert_eq!(Rc::strong_count(&held), 2);
         drop(held);
+        queue.maintain();
+        assert!(queue.0.is_empty());
+    }
+
+    /// A signalled copy can still fail to map. Never expose a copied prefix,
+    /// re-run the map or retain a fence that is already safe to destroy.
+    #[test]
+    fn failed_pixel_resolution_is_terminal() {
+        struct InvalidMap(Rc<()>);
+        impl Fence for InvalidMap {
+            fn resolve_pixels(&mut self, bytes: &mut [u8]) -> Result<(), String> {
+                assert_eq!(Rc::strong_count(&self.0), 2);
+                bytes[0] = 1;
+                Err("discarded mapping".into())
+            }
+            fn wait(&mut self, _: u64) -> Result<bool, String> {
+                Ok(true)
+            }
+            fn wait_gpu(&self) -> Result<(), String> {
+                Ok(())
+            }
+        }
+        let success = operation_result(Ok(()));
+        let mut queue = Queue::new();
+        let token = Rc::new(());
+        let receipt = queue
+            .issue_result(&success, |retained| {
+                assert_eq!(retained, 0);
+                Ok((InvalidMap(token.clone()), Some(transfer::Readback::Pixels(vec![0; 4]))))
+            })
+            .unwrap();
+        let work = receipt.as_com_ref();
+        assert_eq!(queue.wait(work, 0), Ok(GpuCompletion::Failed));
+        assert_eq!(Rc::strong_count(&token), 1);
+        let failure = queue.outcome(work, &success).unwrap();
+        assert_eq!(failure.status().into_result(), Ok(RENDER_E_BACKEND.code()));
+        queue.maintain();
+        assert_eq!(queue.wait(work, 1), Ok(GpuCompletion::Failed));
+        assert_eq!(identity(&failure), identity(&queue.outcome(work, &success).unwrap()));
+        let mut out = [0u8; 4];
+        let mut written = 0;
+        // SAFETY: four writable u8 slots and a distinct count live past this call.
+        let writer = unsafe { neocogi_com_sdk::NcOutputWriter::<u8>::from_raw(0, out.as_mut_ptr(), 4, &mut written) }.unwrap();
+        assert_eq!(queue.readback(work, writer), Err(RENDER_E_BACKEND));
+        assert_eq!((written, out), (0, [0; 4]));
+        drop(receipt);
         queue.maintain();
         assert!(queue.0.is_empty());
     }

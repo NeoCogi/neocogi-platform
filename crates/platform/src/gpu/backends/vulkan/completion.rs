@@ -1,5 +1,6 @@
 //! A host fence and a queue dependency independent of recycled frame fences.
-use super::Core;
+use super::{Core, Image, generic::readback::Readback};
+use crate::gpu::readback::PixelRead;
 use crate::gpu::native::Fence;
 use ash::vk;
 use std::rc::Rc;
@@ -15,14 +16,21 @@ pub(crate) struct CompletionFence {
     dependency: vk::Semaphore,
     /// Destruction needs an idle fallback only for outstanding work.
     may_be_in_use: bool,
+    /// Optional copy command and staging retained through the same proof.
+    pixels: Option<Readback>,
 }
 impl CompletionFence {
     /// Both batches are accepted together. No other code can reset or reuse these handles.
     pub(crate) fn insert(core: Rc<Core>) -> Result<Self, String> {
-        Self::submit(core, Ok)
+        Self::submit(core, None, Ok)
+    }
+    /// Signal the same completion primitive after the pixel copy.
+    pub(crate) fn read_pixels(core: Rc<Core>, image: &Image, read: PixelRead) -> Result<Self, String> {
+        let pixels = Readback::record(&core, image, read)?;
+        Self::submit(core, Some(pixels), Ok)
     }
     /// Tests can inject an observation error after the real Vulkan call.
-    pub(super) fn submit(core: Rc<Core>, observe: impl FnOnce(()) -> Result<(), vk::Result>) -> Result<Self, String> {
+    pub(super) fn submit(core: Rc<Core>, pixels: Option<Readback>, observe: impl FnOnce(()) -> Result<(), vk::Result>) -> Result<Self, String> {
         core.check()?;
         // SAFETY: the device is live and no custom allocator is used. The guard
         // owns every successfully created handle, including on partial failure.
@@ -36,6 +44,7 @@ impl CompletionFence {
                 fence,
                 dependency: vk::Semaphore::null(),
                 may_be_in_use: false,
+                pixels,
             };
             let core = &proof.core;
             proof.dependency = core
@@ -44,8 +53,9 @@ impl CompletionFence {
                 .map_err(|e| core.failure("create completion semaphore", e))?;
             let semaphore = [proof.dependency];
             let stages = [vk::PipelineStageFlags::ALL_COMMANDS];
+            let command = proof.pixels.as_ref().map(|p| p.command);
             let batches = [
-                vk::SubmitInfo::default().signal_semaphores(&semaphore),
+                vk::SubmitInfo::default().command_buffers(command.as_slice()).signal_semaphores(&semaphore),
                 vk::SubmitInfo::default().wait_semaphores(&semaphore).wait_dst_stage_mask(&stages),
             ];
             // Exclusive device access serializes host queue submissions. The
@@ -62,6 +72,12 @@ impl CompletionFence {
     }
 }
 impl Fence for CompletionFence {
+    fn resolve_pixels(&mut self, bytes: &mut [u8]) -> Result<(), String> {
+        if self.may_be_in_use {
+            return Err("Vulkan pixel staging still in use".into());
+        }
+        self.pixels.as_ref().ok_or("missing Vulkan pixel copy")?.resolve(bytes)
+    }
     fn wait(&mut self, timeout_ns: u64) -> Result<bool, String> {
         self.core.check()?;
         // SAFETY: no concurrent reset, destruction or reuse of this submitted fence.

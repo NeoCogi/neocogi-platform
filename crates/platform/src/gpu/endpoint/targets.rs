@@ -86,6 +86,43 @@ impl<B: NativeResources, D: Driver<B>> IRenderTargets for Device<B, D> {
             ))
         })
     }
+    fn read_pixels_result(
+        &mut self,
+        src: ComRef<'_, IRenderSurfaceAbi>,
+        point: GpuAttachmentPoint,
+        rect: Rect,
+        layout: GpuImageLayout,
+    ) -> ComResult<ComBox<IGpuSubmissionAbi>, NcStatus> {
+        self.collect();
+        self.work
+            .issue_result(&self.success, |retained| {
+                self.render.require_idle()?;
+                let surface = self.resources.surfaces.get(src)?;
+                if point != GpuAttachmentPoint::Color(0) {
+                    return Err(NC_E_INVALID_ARG.into());
+                }
+                // Host authority is independent of sampled and copy export rights.
+                let image = if let Some(target) = &surface.target.selection {
+                    self.resources.images.contents(&target.color)?.image.clone().ok_or(NC_E_NOT_FOUND)?
+                } else {
+                    let size = surface.image_size.ok_or(RENDER_E_UNSUPPORTED)?;
+                    let image = self.resources.texture(surface.completed.as_ref().ok_or(NC_E_NOT_FOUND)?.as_com_ref())?;
+                    if B::image_size(&image) != size {
+                        return Err(RENDER_E_STATE.into());
+                    }
+                    image
+                };
+                let read = crate::gpu::readback::PixelRead::new(B::image_size(&image), rect, layout)?;
+                if read.len > MAX_IMAGE_BYTES.saturating_sub(retained) {
+                    return Err(RENDER_E_BUSY.into());
+                }
+                let result = transfer::Readback::Pixels(crate::gpu::resource::zeroed(read.len)?);
+                self.driver.retire().map_err(failure)?;
+                let fence = self.driver.read_pixels(&image, read).map_err(failure)?;
+                Ok((transfer::SubmissionFence::rendered(fence, image), Some(result)))
+            })
+            .into()
+    }
     fn submit_result(
         &mut self,
         target: ComRef<'_, IRenderSurfaceAbi>,

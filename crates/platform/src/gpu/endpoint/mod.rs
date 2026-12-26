@@ -51,6 +51,9 @@ pub(crate) trait Driver<B: NativeResources>: Sized + 'static {
     /// Record completion of all preceding work on this device.
     #[cfg(feature = "extended-rendering")]
     fn fence(&mut self) -> Result<Self::Fence, String>;
+    /// Copy a stored image rectangle into private native staging.
+    #[cfg(feature = "extended-rendering")]
+    fn read_pixels(&mut self, image: &Rc<B::Image>, read: crate::gpu::readback::PixelRead) -> Result<Self::Fence, String>;
     /// Initialize a new destination before accepting its copy.
     #[cfg(feature = "extended-rendering")]
     fn prepare_buffer(&mut self, buffer: &crate::gpu::resource::BufferVersion<B>) -> Result<(), String>;

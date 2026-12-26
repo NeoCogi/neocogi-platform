@@ -1256,6 +1256,8 @@ interface IRenderTargets: IRenderDriverBound {
     fn completed_attachment(&mut self, attachment: &IRenderAttachment) -> ComResult<ComArc<ITexture>, Status>;
     /// Inspect the immutable snapshot and its exportable usages.
     fn image_info(&mut self, image: &ITexture) -> ComResult<GpuTextureDesc, Status>;
+    /// Capture a top-left rectangle of a stored offscreen image. Read its pitched bytes through IRenderCompletion.
+    fn read_pixels_result(&mut self, src: &IRenderSurface, point: GpuAttachmentPoint, rect: Rect, layout: GpuImageLayout) -> ComResult<ComBox<IGpuSubmission>, Status>;
     /// Submit one offscreen pass. Use IRenderCompletion on the same device.
     fn submit_result(&mut self, target: &IRenderSurface, pass: GpuPassInfo, stream: &IRenderStream) -> ComResult<ComBox<IGpuSubmission>, Status>;
 }

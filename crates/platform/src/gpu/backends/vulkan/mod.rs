@@ -331,7 +331,7 @@ impl VulkanRenderer {
     }
     /// Every public native-work entry checks the genuine retained lifecycle owners.
     /// Collection, diagnostics and destruction remain available after terminal failure.
-    fn ensure_usable(&self) -> Result<()> {
+    pub(crate) fn ensure_usable(&self) -> Result<()> {
         if self.context.is_unusable() || self.generic.unusable() || self.offscreen.as_ref().is_some_and(offscreen::Offscreen::unusable) {
             Err("Vulkan renderer is unavailable after a native lifecycle failure".into())
         } else {

@@ -226,6 +226,10 @@ pub(crate) fn check_core<B: NativeResources>(core: &Rc<B::Core>, preparation: &m
 /// The driver retains the native proof until signalled or safely torn down.
 #[cfg(feature = "extended-rendering")]
 pub(crate) trait Fence {
+    /// Resolve a submitted pixel copy exactly once, only after a successful wait.
+    fn resolve_pixels(&mut self, _bytes: &mut [u8]) -> Result<(), String> {
+        Err("submission has no pixel transfer".into())
+    }
     /// Return true only for proven completion. Zero is a nonblocking observation.
     fn wait(&mut self, timeout_ns: u64) -> Result<bool, String>;
     /// Order later device commands after the fence without blocking the caller.

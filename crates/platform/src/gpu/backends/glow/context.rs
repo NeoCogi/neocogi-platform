@@ -27,6 +27,9 @@ const WEBGL_LOSS_REASON: &str = "WebGL context was lost; recreate the driver and
 /// Actual context/device lifetime, independent of renderer state, input routing and cleanup transport.
 /// Allocations may retain this core after every renderer facade has been released.
 pub struct Core {
+    /// glow discards the GLboolean which reports invalidated mapping contents.
+    #[cfg(all(feature = "extended-rendering", not(target_arch = "wasm32")))]
+    pub(super) unmap_buffer: unsafe extern "system" fn(u32) -> u8,
     /// Public binding counts after checking stage and context limits.
     #[cfg(feature = "extended-rendering")]
     pub(super) bindings: crate::render::shader::BindingLimits,
@@ -242,14 +245,26 @@ impl Core {
     #[cfg(not(target_arch = "wasm32"))]
     pub(crate) unsafe fn from_context(gl: Rc<glow::Context>, context: ComArc<IGlesContextAbi>) -> Result<Rc<Self>, String> {
         select(&context).map_err(|e| crate::render::abi::RenderError::from(e).message)?;
-        Ok(Self::from_current(gl, context))
+        Self::from_current(gl, context).map_err(|e| crate::render::abi::RenderError::from(e).message)
     }
 
     /// Resolution must preserve the verified selection until this dispatch
     /// is adopted. A repeated selection could fail independently.
     #[cfg(not(target_arch = "wasm32"))]
-    fn from_current(gl: Rc<glow::Context>, context: ComArc<IGlesContextAbi>) -> Rc<Self> {
-        Rc::new(Self {
+    fn from_current(gl: Rc<glow::Context>, context: ComArc<IGlesContextAbi>) -> Result<Rc<Self>, OpenError> {
+        #[cfg(feature = "extended-rendering")]
+        let unmap_buffer = {
+            let ptr = resolve(&context, "glUnmapBuffer")?;
+            if ptr.is_null() {
+                return Err("missing GLES function glUnmapBuffer".into());
+            }
+            // SAFETY: both construction paths require a trusted current ES3
+            // dispatch. GLenum is u32 and GLboolean is an unsigned byte.
+            unsafe { std::mem::transmute::<*const std::ffi::c_void, unsafe extern "system" fn(u32) -> u8>(ptr) }
+        };
+        Ok(Rc::new(Self {
+            #[cfg(feature = "extended-rendering")]
+            unmap_buffer,
             interstage: Self::interstage_limits(&gl),
             #[cfg(feature = "extended-rendering")]
             bindings: Self::binding_limits(&gl),
@@ -263,7 +278,7 @@ impl Core {
             texture_limits: Self::texture_limits(&gl),
             gl,
             state: RefCell::new(State::Live(Physical { context })),
-        })
+        }))
     }
 
     /// Import the dispatch of a dedicated current ES3 generation.
@@ -330,6 +345,10 @@ impl Core {
             ("glBlitFramebuffer", std::ptr::null()),
             #[cfg(feature = "extended-rendering")]
             ("glReadBuffer", std::ptr::null()),
+            #[cfg(feature = "extended-rendering")]
+            ("glReadPixels", std::ptr::null()),
+            #[cfg(feature = "extended-rendering")]
+            ("glMapBufferRange", std::ptr::null()),
         ];
         for (name, p) in &mut required {
             *p = resolve(&context, name)?;
@@ -386,7 +405,7 @@ impl Core {
         }
         // SAFETY: dispatch and default framebuffer were just verified on this thread.
         let max_side = unsafe { Self::current_max_texture_side(&gl) }?;
-        Ok((Self::from_current(Rc::new(gl), context), max_side))
+        Ok((Self::from_current(Rc::new(gl), context)?, max_side))
     }
 
     /// Copy out the owner before a foreign call. Even terminal failure
@@ -476,6 +495,16 @@ impl Core {
     /// Read-only dispatch for trusted native execution; allocation lifetime stays with this Core.
     pub fn dispatch(&self) -> &Rc<glow::Context> {
         &self.gl
+    }
+
+    /// Snapshot the actual browser dispatch without retaining a state borrow
+    /// across JS calls. Bindings may have been created outside glow.
+    #[cfg(all(target_arch = "wasm32", feature = "extended-rendering"))]
+    pub(super) fn webgl(&self) -> Result<WebGl2RenderingContext, String> {
+        match &*self.state.borrow() {
+            State::Live(physical) => Ok(physical.context.clone()),
+            State::Failed(reason) => Err(reason.clone()),
+        }
     }
 
     /// Observes the actual WebGL drawing buffer without depending on the renderer's

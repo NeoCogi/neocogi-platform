@@ -240,6 +240,12 @@ impl Driver<Backend> for Renderer {
         #[cfg(not(feature = "vulkan"))]
         CompletionFence::insert(self.core_ref().clone())
     }
+    #[cfg(feature = "extended-rendering")]
+    fn read_pixels(&mut self, image: &Rc<<Backend as NativeResources>::Image>, read: crate::gpu::readback::PixelRead) -> Result<Self::Fence, String> {
+        #[cfg(feature = "vulkan")]
+        self.ensure_usable()?;
+        CompletionFence::read_pixels(self.core_ref().clone(), image, read)
+    }
     fn core_ref(&self) -> &Rc<<Backend as NativeResources>::Core> {
         Renderer::core_ref(self)
     }

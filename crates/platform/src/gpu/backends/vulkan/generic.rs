@@ -2,6 +2,8 @@
 //! Native allocations retain a narrow device core and opaque accounting, without source versions.
 use crate::gpu::{command::IndexFormat, resource::LinearRole};
 use ash::{Entry, vk};
+#[cfg(feature = "extended-rendering")]
+pub(super) mod readback;
 use crate::gpu::{
     abi::*,
     command::{DrawRange, CommandCharge},

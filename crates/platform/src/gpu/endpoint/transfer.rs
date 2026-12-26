@@ -13,20 +13,29 @@ use neocogi_com_sdk::{ComMut, NcOutputWriter, NC_E_OUT_OF_RANGE};
 use std::ops::Range;
 
 /// Host result, separate from the source, driver, context and group authority.
-pub(super) struct Readback {
-    /// Exact requested interval with offset zero relative to the result.
-    bytes: Vec<u8>,
-    /// The result consumes both the global storage and explicit transfer quotas.
-    _storage: ByteCharge,
-    /// Retain transfer admission through all repeated reads.
-    _transfer: TransferCharge,
+pub(super) enum Readback {
+    /// Group transfers already contain the accepted immutable CPU bytes.
+    Transfer {
+        /// Exact requested interval with offset zero relative to the result.
+        bytes: Vec<u8>,
+        /// The result consumes both the global storage and explicit transfer quotas.
+        _storage: ByteCharge,
+        /// Retain transfer admission through all repeated reads.
+        _transfer: TransferCharge,
+    },
+    /// Host results occupy the device pixel budget. Resolve native bytes
+    /// into this zeroed allocation only after the fence signals.
+    Pixels(Vec<u8>),
 }
 impl Readback {
     /// Validate even empty reads at the end before writing to the caller.
     pub(super) fn read(&self, mut out: NcOutputWriter<'_, u8>) -> Result<(), NcStatus> {
         let start = usize::try_from(out.offset()).map_err(|_| NC_E_OUT_OF_RANGE)?;
         let end = start.checked_add(out.capacity()).ok_or(NC_E_OUT_OF_RANGE)?;
-        out.extend_from_slice(self.bytes.get(start..end).ok_or(NC_E_OUT_OF_RANGE)?)
+        let bytes = match self {
+            Self::Transfer { bytes, .. } | Self::Pixels(bytes) => bytes,
+        };
+        out.extend_from_slice(bytes.get(start..end).ok_or(NC_E_OUT_OF_RANGE)?)
     }
 }
 
@@ -74,6 +83,9 @@ impl<B: NativeResources, F> SubmissionFence<B, F> {
     }
 }
 impl<B: NativeResources, F: Fence> Fence for SubmissionFence<B, F> {
+    fn resolve_pixels(&mut self, bytes: &mut [u8]) -> Result<(), String> {
+        self.fence.resolve_pixels(bytes)
+    }
     fn wait(&mut self, timeout_ns: u64) -> Result<bool, String> {
         self.fence.wait(timeout_ns)
     }
@@ -260,7 +272,7 @@ impl<B: NativeResources, D: Driver<B>> Device<B, D> {
             Ok(domain)
         })();
         self.work
-            .issue_result(&self.success, || {
+            .issue_result(&self.success, |_| {
                 let domain = authorization?;
                 domain.ensure_open()?;
                 // An older proof may have released the last pinned version.
@@ -287,7 +299,7 @@ impl<B: NativeResources, D: Driver<B>> Device<B, D> {
                         let storage = domain.account.bytes(count)?;
                         let mut bytes = zeroed(count)?;
                         write(&mut bytes)?;
-                        let result = Readback {
+                        let result = Readback::Transfer {
                             bytes,
                             _transfer: transfer,
                             _storage: storage,

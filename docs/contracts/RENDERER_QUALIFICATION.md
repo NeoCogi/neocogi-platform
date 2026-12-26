@@ -50,8 +50,9 @@ The reference is native ES 3.0. Each row identifies a minimum distinguishing tes
 | Rasterizer discard on triangles and lines | Native pixels | Native pixels | Emulated | Pending |
 | Aliased line widths on the adapters below | 1–7.375 px | 1/128–8 px | 1 px only | Pending |
 | Dither enable and draw | Native | Unsupported | Unsupported | Pending |
-| Explicit RGBA8 pass, shared storage, discard, replacement and sampling earlier snapshots | Native pixels | Native submission, pixel check pending | Native submission, pixel check pending | Pending |
+| Explicit RGBA8 pass, shared storage, discard, replacement and sampling earlier snapshots | Native pixels | Native pixels | Native pixels | Pending |
 | Load, partial overwrite, retained source and top-left orientation | Native pixels | Native pixels | Native pixels | Pending |
+| Pitched RGBA8 host readback after overwrite and handle release, including private targets | Native pixels | Native pixels | Native pixels | Pending |
 | Sparse color targets, mixed numeric attachments and stencil state | Pending | Pending | Pending | Pending |
 | Packed depth/stencil round trip and BGRA capture before one present | Pending | Pending | Pending | Pending |
 | Per-occurrence queries and ordered synchronization | Pending | Pending | Pending | Pending |
