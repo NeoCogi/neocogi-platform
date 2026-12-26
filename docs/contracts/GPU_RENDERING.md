@@ -190,6 +190,44 @@ with offset 8, row pitch 32 and slice pitch 96, the last active byte ends
 at 188. A compressed region starts on a block boundary and may end with
 partial blocks only at the right or bottom mip edge.
 
+#### Encoding a tight upload
+
+`encode_pixels(src: PixelSlice<'_>, format: GpuTextureFormat, dst: &mut [u8])`
+converts interleaved components directly into the canonical bytes. It
+checks the exact count, component family and integer ranges before
+writing. No intermediate buffer is allocated. All words use little-endian
+order and all channels appear in R, G, B, A order when present.
+
+```rust
+let mut packed = [0; 2];
+encode_pixels(PixelSlice::U8(&[255, 0, 0]), GpuTextureFormat::Rgb565Unorm, &mut packed)?;
+assert_eq!(packed, [0, 248]);
+```
+
+| Source | Destination and interpretation |
+|---|---|
+| `U8` | Unsigned normalized and sRGB bytes. Supplied sRGB bytes are already encoded. Packed normalized colors quantize from the byte range. |
+| `F32` | Linear color, normalized channels or depth. Clamp normalized values and round to the nearest representable value, ties to even. Convert RGB to sRGB when requested, keeping alpha linear. |
+| `I32` and `U32` | Corresponding integer formats, including 10/10/10/2 unsigned. Each component must fit exactly. |
+| `DepthStencil` | Pairs of normalized depth and an 8-bit stencil. |
+| `Blocks` | Whole ETC2 or EAC blocks copied unchanged. |
+
+The 16-bit packed colors put red in the high bits and the last channel
+in the low bits. The 32-bit packed colors put red in the low bits.
+Depth24 uses the low 24 bits of a zero-extended word. D24S8 puts depth
+in the high 24 bits, D32FS8 uses an IEEE float and a second zero-extended
+stencil word. All depth inputs must be finite and clamp to [0,1].
+
+Binary32 colors keep their bits. Binary16 and the
+[unsigned 11- and 10-bit floats](https://registry.khronos.org/OpenGL/specs/es/3.0/es_spec_3.0.pdf#page=21)
+round once from binary32, with ties to even. All three preserve
+positive infinity and represent NaN with a quiet NaN. Binary16 preserves
+negative infinity. Unsigned values clamp negative inputs to zero and
+finite overflow to the largest finite value.
+The [shared-exponent encoding](https://registry.khronos.org/OpenGL/specs/es/3.0/es_spec_3.0.pdf#page=142)
+requires finite RGB, clamps to [0,65408] and rounds half up on the shared
+mantissa grid. Nonfinite normalized inputs fail.
+
 Use `GpuTextureDesc::sampled_2d` for one level of tightly packed RGBA8.
 `upload_texture(texture, region, layout, source)` accepts a nonempty
 rectangle in level zero with z = 0 and depth = 1. For width W and height H,

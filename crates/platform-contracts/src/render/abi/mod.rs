@@ -67,6 +67,9 @@ include!(env!("IDL_NEOCOGI_RENDERER"));
 mod format;
 pub use format::*;
 
+mod pixels;
+pub use pixels::*;
+
 mod helpers;
 pub use helpers::*;
 
