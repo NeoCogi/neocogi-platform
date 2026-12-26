@@ -2,6 +2,9 @@
 use neocogi_com_sdk::ComResult;
 use super::*;
 
+#[cfg(feature = "extended-rendering")]
+mod colors;
+
 #[com_object(persist = false, interfaces(IRenderStream))]
 /// Owns complete sealed contributions until the synchronous renderer consumes their snapshots.
 struct Blocks {

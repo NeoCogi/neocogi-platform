@@ -106,6 +106,9 @@ pub(in crate::gpu::backends::glow) struct FramebufferAllocation {
     raw: Framebuffer,
     /// Pixels outlive attachment destruction even when sampling/retirement owners overlap.
     _image: Rc<ImageAllocation>,
+    /// Additional raw image owners outlive deletion of a sparse framebuffer.
+    #[cfg(feature = "extended-rendering")]
+    _colors: crate::gpu::blit::Images<ImageAllocation>,
 }
 impl Drop for FramebufferAllocation {
     fn drop(&mut self) {
@@ -119,6 +122,9 @@ impl Drop for FramebufferAllocation {
 struct OutputState {
     /// Immutable image can be published only by successful frame finish.
     image: Rc<Image>,
+    /// Sparse outputs and the individual read framebuffers for Load.
+    #[cfg(feature = "extended-rendering")]
+    colors: Option<MultiColor>,
     /// The old image is attached only as a read source, never for drawing.
     #[cfg(feature = "extended-rendering")]
     load: Option<(Rc<Image>, FramebufferAllocation)>,
@@ -130,6 +136,28 @@ struct OutputState {
     /// Notifier remains outside the actual owned attachment packet.
     retired: Sender<generic::Retirement>,
 }
+/// GLES blits to every enabled draw buffer. Per-slot preservation therefore
+/// uses a separate source FBO and temporarily enables exactly one destination.
+#[cfg(feature = "extended-rendering")]
+struct MultiColor {
+    /// The pass retains the old and new image owners until retirement.
+    set: crate::gpu::blit::ColorSet<Image>,
+    /// Only slots with Load allocate a read framebuffer.
+    reads: crate::gpu::blit::Colors<FramebufferAllocation>,
+}
+
+/// GL draw-buffer index i must name COLOR_ATTACHMENTi or NONE.
+#[cfg(feature = "extended-rendering")]
+fn draw_buffers(mask: u8) -> [u32; 4] {
+    std::array::from_fn(|i| {
+        if mask & (1 << i) == 0 {
+            glow::NONE
+        } else {
+            glow::COLOR_ATTACHMENT0 + i as u32
+        }
+    })
+}
+
 impl OutputState {
     /// An active shared target always owns its attachment; only final Drop can take it.
     fn framebuffer(&self) -> Framebuffer {
@@ -139,7 +167,13 @@ impl OutputState {
 impl Drop for OutputState {
     fn drop(&mut self) {
         #[cfg(feature = "extended-rendering")]
-        for read in [self.load.take().map(|v| v.1), self.blit.take().map(|v| v.1)].into_iter().flatten() {
+        for read in self
+            .colors
+            .take()
+            .into_iter()
+            .flat_map(|colors| colors.reads.into_iter().flatten())
+            .chain([self.load.take().map(|v| v.1), self.blit.take().map(|v| v.1)].into_iter().flatten())
+        {
             if let Err(SendError(packet)) = self.retired.send(generic::Retirement::Framebuffer(read)) {
                 drop(packet);
             }
@@ -158,6 +192,11 @@ pub struct Output {
 }
 #[cfg(feature = "extended-rendering")]
 impl Output {
+    /// Return all private candidates to the device without publishing them.
+    pub(crate) fn images(&self) -> crate::gpu::blit::Images<Image> {
+        crate::gpu::blit::ColorSet::snapshots(self.state.colors.as_ref().map(|c| &c.set), &self.state.image)
+    }
+
     /// Attach the previous image to a private read framebuffer during preparation.
     /// Keep both owners until the driver retires the issued blit.
     pub(crate) fn load_from(&mut self, previous: Rc<Image>) -> Result<(), FrameError> {
@@ -193,6 +232,7 @@ impl Output {
                 core: core.clone(),
                 raw: gl.create_framebuffer().map_err(FrameError::new)?,
                 _image: previous.allocation.clone(),
+                _colors: Default::default(),
             };
             let restore = bindings::Framebuffer::Read.save(&core).map_err(FrameError::new)?;
             gl.bind_framebuffer(glow::READ_FRAMEBUFFER, Some(read.raw));
@@ -348,6 +388,47 @@ impl GLRenderer {
     pub fn prepare_texture(&mut self, source: Rc<crate::gpu::resource::TextureVersion<Backend>>) -> Result<(), String> {
         self.generic.prepare_texture(source)
     }
+    /// Build the complete sparse framebuffer before issuing clears or draws.
+    #[cfg(feature = "extended-rendering")]
+    pub(crate) fn attach_colors(&mut self, output: &mut Output, init: crate::gpu::blit::Colors<crate::gpu::blit::ColorInit<Image>>) -> Result<(), String> {
+        let state = Rc::get_mut(&mut output.state).ok_or("output is already in use")?;
+        let set = crate::gpu::blit::ColorSet::new(state.image.clone(), init, || {
+            self.generic.create_image(state.image.size, glow::RGBA8, None, None, false)
+        })?;
+        let mut reads: crate::gpu::blit::Colors<FramebufferAllocation> = Default::default();
+        for (i, color) in set.init.iter().enumerate() {
+            if let Some(source) = color.as_ref().and_then(|c| c.previous.as_ref()) {
+                reads[i] = Some(Output::read_framebuffer(source).map_err(|e| e.to_string())?);
+            }
+        }
+        let allocation = state.allocation.as_mut().ok_or("missing output framebuffer")?;
+        allocation._colors = set.images.each_ref().map(|image| image.as_ref().map(|v| v.allocation.clone()));
+        let restore = bindings::Framebuffer::Draw.save(&self.core)?;
+        // SAFETY: All images share this context and dimensions. Attachment
+        // names are fixed by location and ownership precedes the first bind.
+        let status = unsafe {
+            self.gl.bind_framebuffer(glow::DRAW_FRAMEBUFFER, Some(allocation.raw));
+            for (i, image) in set.images.iter().enumerate() {
+                self.gl.framebuffer_texture_2d(
+                    glow::DRAW_FRAMEBUFFER,
+                    glow::COLOR_ATTACHMENT0 + i as u32,
+                    glow::TEXTURE_2D,
+                    image.as_ref().map(|v| v.raw),
+                    0,
+                );
+            }
+            self.gl.draw_buffers(&draw_buffers(set.mask()));
+            self.gl.check_framebuffer_status(glow::DRAW_FRAMEBUFFER)
+        };
+        restore();
+        self.generic.check()?;
+        if status != glow::FRAMEBUFFER_COMPLETE {
+            return Err(format!("incomplete color framebuffer: 0x{status:04x}"));
+        }
+        state.colors = Some(MultiColor { set, reads });
+        Ok(())
+    }
+
     /// Returns the full default framebuffer in the UI's top-left coordinates.
     fn full_clip(&self) -> Recti {
         Recti::new(0, 0, self.width as i32, self.height as i32)
@@ -365,6 +446,13 @@ impl GLRenderer {
                 }
                 DrawTarget::Texture(output) => {
                     self.gl.bind_framebuffer(glow::DRAW_FRAMEBUFFER, Some(output.framebuffer()));
+                    #[cfg(feature = "extended-rendering")]
+                    if let Some(colors) = &output.colors {
+                        self.gl.draw_buffers(&draw_buffers(colors.set.mask()));
+                    } else {
+                        self.gl.draw_buffers(&[glow::COLOR_ATTACHMENT0]);
+                    }
+                    #[cfg(not(feature = "extended-rendering"))]
                     self.gl.draw_buffers(&[glow::COLOR_ATTACHMENT0]);
                 }
             }
@@ -435,6 +523,39 @@ impl GLRenderer {
         let [r, g, b, a] = info.clear();
         // SAFETY: The selected live target and full clip belong to this exclusively borrowed driver.
         unsafe {
+            #[cfg(feature = "extended-rendering")]
+            if let DrawTarget::Texture(output) = &self.target
+                && let Some(colors) = &output.colors
+            {
+                let restore = bindings::Framebuffer::Read.save(&self.core).map_err(FrameError::new)?;
+                self.bind_target(self.full_clip());
+                for (i, init) in colors.set.init.iter().enumerate() {
+                    let Some(init) = init else { continue };
+                    self.gl.draw_buffers(&draw_buffers(1 << i));
+                    if let Some(read) = &colors.reads[i] {
+                        self.gl.bind_framebuffer(glow::READ_FRAMEBUFFER, Some(read.raw));
+                        self.gl.blit_framebuffer(
+                            0,
+                            0,
+                            size.width,
+                            size.height,
+                            0,
+                            0,
+                            size.width,
+                            size.height,
+                            glow::COLOR_BUFFER_BIT,
+                            glow::NEAREST,
+                        );
+                    } else {
+                        let [r, g, b, a] = init.clear;
+                        self.gl.clear_color(r, g, b, a);
+                        self.gl.clear(glow::COLOR_BUFFER_BIT);
+                    }
+                }
+                self.gl.draw_buffers(&draw_buffers(colors.set.mask()));
+                restore();
+                return self.generic.check().map_err(FrameError::new);
+            }
             #[cfg(feature = "extended-rendering")]
             if let DrawTarget::Texture(output) = &self.target
                 && (output.load.is_some() || output.blit.is_some())
@@ -606,11 +727,15 @@ impl RendererBackend for GLRenderer {
                 #[cfg(feature = "extended-rendering")]
                 load: None,
                 #[cfg(feature = "extended-rendering")]
+                colors: None,
+                #[cfg(feature = "extended-rendering")]
                 blit: None,
                 allocation: Some(FramebufferAllocation {
                     core,
                     raw: framebuffer,
                     _image: image.allocation.clone(),
+                    #[cfg(feature = "extended-rendering")]
+                    _colors: Default::default(),
                 }),
                 image,
                 retired: self.generic.sender(),

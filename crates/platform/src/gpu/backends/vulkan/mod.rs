@@ -458,6 +458,67 @@ impl VulkanRenderer {
         })
     }
 
+    /// Compile against this output's exact subpass. Load operations do
+    /// not change compatibility, but the set of fragment locations does.
+    #[cfg(feature = "extended-rendering")]
+    pub(crate) fn prepare_output_block(&mut self, block: &crate::gpu::record::Block<Backend>, output: &Output) -> Result<PreparedBlock> {
+        if let Some(colors) = &output.state.colors {
+            let pass = output.state.color_pass()?;
+            return self.generic.prepare(block, pass, generic::Signature::colors(colors.mask()));
+        }
+        self.prepare_block(block, true)
+    }
+
+    /// Realize a sparse pass and its dense framebuffer before recording.
+    /// Allocation guards keep all failures private, including FBO rejection.
+    #[cfg(feature = "extended-rendering")]
+    pub(crate) fn attach_colors(&mut self, output: &mut Output, init: crate::gpu::blit::Colors<crate::gpu::blit::ColorInit<Image>>) -> Result<()> {
+        use crate::gpu::native::NativeResources;
+        let state = Rc::get_mut(&mut output.state).ok_or("output is already in use")?;
+        let size = Backend::image_size(&state.image);
+        let core = &self.context.core;
+        let set = crate::gpu::blit::ColorSet::new(state.image.clone(), init, || {
+            let native = generic::Image::allocate(core, size, vk::Format::R8G8B8A8_UNORM, output_usage(), vk::ImageAspectFlags::COLOR)?;
+            Ok(self.generic.own_image(native, size, None))
+        })?;
+        let loads = set
+            .init
+            .iter()
+            .enumerate()
+            .fold(0u8, |mask, (i, op)| mask | (u8::from(op.as_ref().is_some_and(|c| c.previous.is_some())) << i));
+        let device = &self.context.device;
+        let pass = ResourceGuard::new(
+            pass::with_color_load(
+                device,
+                generic::Signature::colors(set.mask()),
+                vk::ImageLayout::SHADER_READ_ONLY_OPTIMAL,
+                None,
+                loads,
+            )?,
+            // SAFETY: an unpublished pass is not used by any submitted commands.
+            |pass| unsafe { device.destroy_render_pass(pass, None) },
+        );
+        let views: Vec<_> = set.images.iter().flatten().map(|image| image.native.view).collect();
+        let info = vk::FramebufferCreateInfo::default()
+            .render_pass(*pass.get())
+            .attachments(&views)
+            .width(size.width as u32)
+            .height(size.height as u32)
+            .layers(1);
+        // SAFETY: the view array is in the exact order of the pass's
+        // attachment descriptions. Raw allocations follow the framebuffer.
+        let raw = unsafe { device.create_framebuffer(&info, None) }.map_err(|e| format!("color framebuffer: {e:?}"))?;
+        state.framebuffer = Some(FramebufferAllocation {
+            core: core.clone(),
+            raw,
+            _native: state.image.native.clone(),
+            pass: Some(pass.into_inner()),
+            _colors: set.images.each_ref().map(|image| image.as_ref().map(|v| v.native.clone())),
+        });
+        state.colors = Some(set);
+        Ok(())
+    }
+
     /// Compiles immutable resources before acquiring or clearing a presentation target.
     pub fn prepare_block(&mut self, block: &crate::gpu::record::Block<Backend>, offscreen: bool) -> Result<PreparedBlock> {
         self.ensure_usable()?;
@@ -469,6 +530,7 @@ impl VulkanRenderer {
                 block,
                 self.offscreen.as_ref().expect("initialized above").render_pass,
                 generic::Signature {
+                    mask: 1,
                     color: vk::Format::R8G8B8A8_UNORM,
                     depth: None,
                 },
@@ -736,6 +798,10 @@ impl RendererBackend for VulkanRenderer {
             core: self.context.core.clone(),
             raw,
             _native: native.clone(),
+            #[cfg(feature = "extended-rendering")]
+            pass: None,
+            #[cfg(feature = "extended-rendering")]
+            _colors: Default::default(),
         };
         let image = self.generic.own_image(native, size, None);
         Ok(Output {
@@ -743,6 +809,8 @@ impl RendererBackend for VulkanRenderer {
                 image,
                 #[cfg(feature = "extended-rendering")]
                 previous: None,
+                #[cfg(feature = "extended-rendering")]
+                colors: None,
                 #[cfg(feature = "extended-rendering")]
                 blit: None,
                 framebuffer: Some(framebuffer),
@@ -793,6 +861,11 @@ pub struct Output {
 }
 #[cfg(feature = "extended-rendering")]
 impl Output {
+    /// Snapshot all private images in fragment location order.
+    pub(crate) fn images(&self) -> crate::gpu::blit::Images<Image> {
+        crate::gpu::blit::ColorSet::snapshots(self.state.colors.as_ref(), &self.state.image)
+    }
+
     /// Add a validated source to the same lifetime as the framebuffer.
     pub(crate) fn blit_from(&mut self, blit: crate::gpu::blit::Blit<Image>) -> std::result::Result<(), FrameError> {
         use crate::gpu::native::NativeResources;
@@ -823,6 +896,9 @@ impl Output {
 struct OutputState {
     /// Exact native pixels, retained independently of any public image or driver facade.
     image: Rc<Image>,
+    /// All locations for a sparse pass, including the first image.
+    #[cfg(feature = "extended-rendering")]
+    colors: Option<crate::gpu::blit::ColorSet<Image>>,
     /// Earlier accepted image retained through successful or uncertain copy.
     #[cfg(feature = "extended-rendering")]
     previous: Option<Rc<Image>>,
@@ -835,6 +911,11 @@ struct OutputState {
     retired: Sender<generic::Retirement>,
 }
 impl OutputState {
+    /// Sparse framebuffers own their compatible native render pass.
+    #[cfg(feature = "extended-rendering")]
+    fn color_pass(&self) -> Result<vk::RenderPass> {
+        self.framebuffer.as_ref().and_then(|fb| fb.pass).ok_or_else(|| "missing color pass".into())
+    }
     /// The private aggregate owns this handle until final retirement notification.
     fn framebuffer(&self) -> vk::Framebuffer {
         self.framebuffer.as_ref().expect("live framebuffer").raw
@@ -857,12 +938,22 @@ pub(in crate::gpu::backends::vulkan) struct FramebufferAllocation {
     raw: vk::Framebuffer,
     /// Raw attachment survives framebuffer destruction and contains no producer endpoint.
     _native: Rc<generic::Image>,
+    /// Sparse render passes share the precise lifetime of this framebuffer.
+    #[cfg(feature = "extended-rendering")]
+    pass: Option<vk::RenderPass>,
+    /// Retain view allocations without creating a cycle with the retirement sender.
+    #[cfg(feature = "extended-rendering")]
+    _colors: crate::gpu::blit::Images<generic::Image>,
 }
 impl Drop for FramebufferAllocation {
     fn drop(&mut self) {
         // SAFETY: Completion or final idle/loss ended every use; this Core owns the handle.
         unsafe {
             self.core.device.destroy_framebuffer(self.raw, None);
+            #[cfg(feature = "extended-rendering")]
+            if let Some(pass) = self.pass {
+                self.core.device.destroy_render_pass(pass, None);
+            }
         }
     }
 }
@@ -1018,6 +1109,7 @@ impl VulkanContext {
     /// Pipeline compatibility is independent of swapchain extent and descriptor generations.
     fn signature(&self) -> generic::Signature {
         generic::Signature {
+            mask: 1,
             color: self.swapchain_format,
             depth: Some(self.depth_format),
         }

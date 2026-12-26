@@ -866,7 +866,18 @@ fn native_slots_reuse_variants_reject_other_devices_and_release_without_submissi
         let repeated = executor.prepare(&snapshot, wgpu::TextureFormat::Rgba8Unorm, false).unwrap();
         assert!(Rc::ptr_eq(&first.first_pipeline(), &repeated.first_pipeline()));
         assert!(!Rc::ptr_eq(&first.first_pipeline(), &second.first_pipeline()));
-        assert!(other.admit(&first, (wgpu::TextureFormat::Rgba8Unorm, false)).is_err());
+        assert!(
+            other
+                .admit(
+                    &first,
+                    crate::gpu::backends::wgpu::generic::Signature {
+                        format: wgpu::TextureFormat::Rgba8Unorm,
+                        depth: false,
+                        mask: 1
+                    }
+                )
+                .is_err()
+        );
         drop((snapshot, owner));
         gpu.tables();
         assert!(source.upgrade().is_none(), "native siblings must not retain their parent version");
@@ -1085,6 +1096,7 @@ fn gl_adapter_preserves_flat_primitive_order() {
     assert_float_layouts(&native, &queue);
     let mut executor =
         crate::gpu::backends::wgpu::generic::Executor::new(Core::with_flags(native.clone(), queue.clone(), adapter.get_downlevel_capabilities().flags));
+    assert_eq!(<Backend as crate::gpu::native::NativeResources>::color_targets(&executor.core), 1);
     let mut gpu = Fixture::new(executor.core.clone()).unwrap();
     gpu.set_stream_limit(executor.core.max_streams());
     let group = gpu

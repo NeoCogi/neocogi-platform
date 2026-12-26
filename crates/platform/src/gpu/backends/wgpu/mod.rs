@@ -65,6 +65,9 @@ pub struct Core {
     /// The chosen HAL determines which vertex supplies a flat varying.
     #[cfg(feature = "extended-rendering")]
     first_provoking: bool,
+    /// Distinct color write masks require independent blend support.
+    #[cfg(feature = "extended-rendering")]
+    independent_blend: bool,
     /// CPU-authored depth needs a legal upload and both sampling modes.
     #[cfg(feature = "extended-rendering")]
     depth_copies: bool,
@@ -134,6 +137,8 @@ impl Core {
         Rc::new(Self {
             #[cfg(feature = "extended-rendering")]
             first_provoking: first_provoking(device.adapter_info().backend),
+            #[cfg(feature = "extended-rendering")]
+            independent_blend: _flags.contains(wgpu::DownlevelFlags::INDEPENDENT_BLEND),
             #[cfg(feature = "extended-rendering")]
             depth_copies: _flags.contains(wgpu::DownlevelFlags::DEPTH_TEXTURE_AND_BUFFER_COPIES | wgpu::DownlevelFlags::COMPARISON_SAMPLERS),
             #[cfg(feature = "extended-rendering")]
@@ -224,6 +229,9 @@ impl Drop for Image {
 pub struct Output {
     /// Exact native pixels, retained independently of any public image or driver facade.
     image: Rc<Image>,
+    /// An explicit non-default selection includes all occupied images.
+    #[cfg(feature = "extended-rendering")]
+    colors: Option<Box<crate::gpu::blit::ColorSet<Image>>>,
     /// Immutable image to copy into the unpublished output before the pass.
     #[cfg(feature = "extended-rendering")]
     previous: Option<Rc<Image>>,
@@ -233,6 +241,11 @@ pub struct Output {
 }
 #[cfg(feature = "extended-rendering")]
 impl Output {
+    /// Snapshot private candidates in fragment location order.
+    pub(crate) fn images(&self) -> crate::gpu::blit::Images<Image> {
+        crate::gpu::blit::ColorSet::snapshots(self.colors.as_deref(), &self.image)
+    }
+
     /// Retain the exact submitted source until the queue owns it.
     pub(crate) fn blit_from(&mut self, blit: crate::gpu::blit::Blit<Image>) -> Result<(), FrameError> {
         if !Rc::ptr_eq(&blit.source.core, &self.image.core) || Rc::ptr_eq(&blit.source, &self.image) {
@@ -248,6 +261,20 @@ impl Output {
         }
         self.previous = Some(previous);
         Ok(())
+    }
+}
+impl Output {
+    /// The signature must agree during both pipeline preparation and replay.
+    fn signature(&self) -> generic::Signature {
+        #[cfg(feature = "extended-rendering")]
+        let mask = self.colors.as_ref().map_or(1, |c| c.mask());
+        #[cfg(not(feature = "extended-rendering"))]
+        let mask = 1;
+        generic::Signature {
+            format: wgpu::TextureFormat::Rgba8Unorm,
+            depth: false,
+            mask,
+        }
     }
 }
 /// Exclusively acquired window or consumed unpublished image.
@@ -558,6 +585,22 @@ impl WgpuRenderer {
     pub(crate) fn core_ref(&self) -> &Rc<Core> {
         &self.core
     }
+    /// Prepare a complete sparse color set. The device created the first
+    /// output through the ordinary color path.
+    #[cfg(feature = "extended-rendering")]
+    pub(crate) fn attach_colors(&mut self, output: &mut Output, init: crate::gpu::blit::Colors<crate::gpu::blit::ColorInit<Image>>) -> Result<(), String> {
+        let set = crate::gpu::blit::ColorSet::new(output.image.clone(), init, || {
+            self.generic.image(output.image.size, wgpu::TextureFormat::Rgba8Unorm, None, None, true)
+        })?;
+        output.colors = Some(Box::new(set));
+        Ok(())
+    }
+
+    /// Pipeline cache keys include every active and missing location.
+    #[cfg(feature = "extended-rendering")]
+    pub(crate) fn prepare_output_block(&mut self, block: &crate::gpu::record::Block<Backend>, output: &Output) -> Result<PreparedBlock, String> {
+        self.generic.prepare_for(block, output.signature())
+    }
     /// Realizes resources before target acquisition using its concrete attachment signature.
     pub fn prepare_block(&mut self, block: &crate::gpu::record::Block<Backend>, offscreen: bool) -> Result<PreparedBlock, String> {
         let format = if offscreen {
@@ -652,24 +695,43 @@ impl WgpuRenderer {
             .device
             .create_command_encoder(&wgpu::CommandEncoderDescriptor { label: Some("neocogi.encoder") });
         let mut attachments = Vec::new();
-        let load = match &target {
+        // Keep source copies and destination views aligned by location.
+        // The render pass and every pipeline must have identical holes.
+        let mut colors: [Option<wgpu::RenderPassColorAttachment<'_>>; 4] = Default::default();
+        #[cfg(feature = "extended-rendering")]
+        let mut span = 1;
+        #[cfg(not(feature = "extended-rendering"))]
+        let span = 1;
+        match &target {
+            #[cfg(feature = "extended-rendering")]
+            FrameTarget::Texture(Output { colors: Some(set), .. }) => {
+                for (slot, (image, init)) in set.images.iter().zip(&set.init).enumerate() {
+                    let (Some(image), Some(init)) = (image, init) else { continue };
+                    attachments.push(image.clone());
+                    if let Some(source) = &init.previous {
+                        encoder.copy_texture_to_texture(source._texture.as_image_copy(), image._texture.as_image_copy(), source._texture.size());
+                        attachments.push(source.clone());
+                    }
+                    colors[slot] = Some(color_attachment(&image.view, init.clear, init.previous.is_some()));
+                    span = slot + 1;
+                }
+            }
             FrameTarget::Texture(output) => {
                 attachments.push(output.image.clone());
                 #[cfg(feature = "extended-rendering")]
-                if let Some(source) = &output.previous {
+                let load = if let Some(source) = &output.previous {
                     encoder.copy_texture_to_texture(source._texture.as_image_copy(), output.image._texture.as_image_copy(), source._texture.size());
                     attachments.push(source.clone());
                     true
                 } else {
                     false
-                }
+                };
                 #[cfg(not(feature = "extended-rendering"))]
-                {
-                    false
-                }
+                let load = false;
+                colors[0] = Some(color_attachment(&view, self.clear_color, load));
             }
-            FrameTarget::Window(_) => false,
-        };
+            FrameTarget::Window(_) => colors[0] = Some(color_attachment(&view, self.clear_color, false)),
+        }
         #[cfg(feature = "extended-rendering")]
         let blit = match &target {
             FrameTarget::Texture(output) => output.blit.as_ref(),
@@ -684,9 +746,8 @@ impl WgpuRenderer {
         }
         self.record_commands(
             &mut encoder,
-            &view,
+            &colors[..span],
             has_depth,
-            load,
             #[cfg(feature = "extended-rendering")]
             blit,
         )?;
@@ -721,9 +782,8 @@ impl WgpuRenderer {
     fn record_commands(
         &mut self,
         encoder: &mut wgpu::CommandEncoder,
-        view: &wgpu::TextureView,
+        colors: &[Option<wgpu::RenderPassColorAttachment<'_>>],
         has_depth: bool,
-        load: bool,
         #[cfg(feature = "extended-rendering")] blit: Option<&crate::gpu::blit::Blit<Image>>,
     ) -> Result<(), FrameError> {
         // One pass preserves depth between draws and ordered views. Client regional clears
@@ -731,24 +791,7 @@ impl WgpuRenderer {
         {
             let mut pass = encoder.begin_render_pass(&wgpu::RenderPassDescriptor {
                 label: Some("neocogi.ui.render_pass"),
-                color_attachments: &[Some(wgpu::RenderPassColorAttachment {
-                    view,
-                    depth_slice: None,
-                    resolve_target: None,
-                    ops: wgpu::Operations {
-                        load: if load {
-                            wgpu::LoadOp::Load
-                        } else {
-                            wgpu::LoadOp::Clear(wgpu::Color {
-                                r: self.clear_color[0] as f64,
-                                g: self.clear_color[1] as f64,
-                                b: self.clear_color[2] as f64,
-                                a: self.clear_color[3] as f64,
-                            })
-                        },
-                        store: wgpu::StoreOp::Store,
-                    },
-                })],
+                color_attachments: colors,
                 depth_stencil_attachment: if has_depth {
                     Some(wgpu::RenderPassDepthStencilAttachment {
                         view: &self.presentation.depth()?.view,
@@ -793,6 +836,25 @@ impl WgpuRenderer {
     }
 }
 
+/// Load only an image initialized by a preceding full copy. Other colors
+/// receive the exact normalized clear, including transparent DontCare.
+fn color_attachment(view: &wgpu::TextureView, clear: [f32; 4], load: bool) -> wgpu::RenderPassColorAttachment<'_> {
+    let [r, g, b, a] = clear.map(f64::from);
+    wgpu::RenderPassColorAttachment {
+        view,
+        depth_slice: None,
+        resolve_target: None,
+        ops: wgpu::Operations {
+            load: if load {
+                wgpu::LoadOp::Load
+            } else {
+                wgpu::LoadOp::Clear(wgpu::Color { r, g, b, a })
+            },
+            store: wgpu::StoreOp::Store,
+        },
+    }
+}
+
 /// Exclusively acquired target; only finish submits and permits presentation.
 #[must_use = "call finish to submit the WGPU frame and observe errors"]
 pub struct WgpuFrame<'a> {
@@ -826,8 +888,12 @@ impl WgpuFrame<'_> {
             return;
         }
         let signature = match self.target.as_ref().expect("live target") {
-            FrameTarget::Window(_) => (self.backend.presentation.config().format, true),
-            FrameTarget::Texture(_) => (wgpu::TextureFormat::Rgba8Unorm, false),
+            FrameTarget::Window(_) => generic::Signature {
+                format: self.backend.presentation.config().format,
+                depth: true,
+                mask: 1,
+            },
+            FrameTarget::Texture(output) => output.signature(),
         };
         match self.backend.generic.admit(block, signature) {
             Ok(()) => self.backend.commands.push(block.clone()),
@@ -880,6 +946,8 @@ impl RendererBackend for WgpuRenderer {
                 image,
                 #[cfg(feature = "extended-rendering")]
                 previous: None,
+                #[cfg(feature = "extended-rendering")]
+                colors: None,
                 #[cfg(feature = "extended-rendering")]
                 blit: None,
             })

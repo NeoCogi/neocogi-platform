@@ -114,7 +114,10 @@ impl<B: NativeResources, D: Driver<B>> Device<B, D> {
     ) -> Result<(GpuPassInfo, ComArc<IRenderStreamAbi>), RenderError> {
         self.render.require_idle()?;
         self.collect();
-        let source = stored(&self.resources, self.resources.surfaces.get(src)?)?.ok_or(NC_E_NOT_FOUND)?;
+        if region.dst != GpuAttachmentPoint::Color(0) {
+            return Err(NC_E_INVALID_ARG.into());
+        }
+        let source = stored(&self.resources, self.resources.surfaces.get(src)?, region.src)?.ok_or(NC_E_NOT_FOUND)?;
         let extent = B::image_size(&source);
         let size = self.synchronize()?;
         let init = ColorInit::blit(source, extent, None, size, region)?;

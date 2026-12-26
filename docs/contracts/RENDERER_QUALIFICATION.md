@@ -57,7 +57,8 @@ The reference is native ES 3.0. Each row identifies a minimum distinguishing tes
 | Cropped window capture retained past the next present, red/blue corners, midtone and alpha | Native RGBA, read and pack state restored | Native BGRA linear and sRGB, forced render-only rebuild | Native BGRA, verified RGBA result | Pending |
 | Explicit window pass, depth clear, format inspection and receipt exhaustion | Native pixels and swap count | Native, format change and pre-submit retry | Native | Pending |
 | Offscreen RGBA8 blits, both flips, scaling, partial writes and disjoint copies through aliased surfaces | Native pixels | Native pixels | Emulated, verified pixels | Pending |
-| Sparse color targets, mixed numeric attachments and stencil state | Pending | Pending | Pending | Pending |
+| All 15 RGBA8 target masks, per-slot loads, sparse shader outputs, regional clears and atomic rejection | Native pixels | Native pixels | Vulkan pixels, GL adapter limited to one slot | Pending |
+| Mixed numeric attachments and stencil state | Pending | Pending | Pending | Pending |
 | Packed depth/stencil round trip and BGRA capture before one present | Pending | Pending | Pending | Pending |
 | Per-occurrence queries and ordered synchronization | Pending | Pending | Pending | Pending |
 | Separate feedback targets and canonical clip position under varying pressure | Pending | Pending | Unsupported | Pending |

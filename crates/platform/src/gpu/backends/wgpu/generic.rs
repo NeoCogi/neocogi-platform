@@ -131,15 +131,40 @@ pub struct Preparation<'a> {
     /// Exclusive existing driver; native construction never borrows a foreign capability.
     executor: &'a mut Executor,
 }
+/// Physical pass compatibility, including holes in the fragment interface.
+#[derive(Clone, Copy, Eq, PartialEq, Hash)]
+pub(super) struct Signature {
+    /// Actual window or offscreen color encoding.
+    pub(super) format: wgpu::TextureFormat,
+    /// Presence of the host depth attachment.
+    pub(super) depth: bool,
+    /// Bit i selects location i. No other location has a native view.
+    pub(super) mask: u8,
+}
+impl Signature {
+    /// A target with no corresponding output must have an empty write mask.
+    /// Retain its format for render-pass compatibility, even for a clear.
+    fn targets(self, outputs: u8, writes: wgpu::ColorWrites, blend: Option<wgpu::BlendState>) -> Vec<Option<wgpu::ColorTargetState>> {
+        (0..u8::BITS - self.mask.leading_zeros())
+            .map(|i| {
+                let active = outputs & (1 << i) != 0;
+                (self.mask & (1 << i) != 0).then_some(wgpu::ColorTargetState {
+                    format: self.format,
+                    blend: if active { blend } else { None },
+                    write_mask: if active { writes } else { wgpu::ColorWrites::empty() },
+                })
+            })
+            .collect()
+    }
+}
+
 /// Source-owned variants share immutable shader, vertex, depth and
 /// raster state. Only target compatibility and the resolved texture
 /// layout can change across draws with the same logical pipeline.
 #[derive(Clone, Copy, Eq, PartialEq)]
 pub struct PipelineKey {
-    /// Physical color encoding of the destination.
-    format: wgpu::TextureFormat,
-    /// Presence of the host depth attachment.
-    depth: bool,
+    /// Layout against which replay is legal.
+    signature: Signature,
     /// One bit per paired binding requiring nonfiltering access. A
     /// texture revision or a change to another filterable format does
     /// not require a different physical layout.
@@ -153,7 +178,7 @@ impl PipelineKey {
         1u32 << (slot + if stage == GpuShaderStage::Vertex { 0 } else { 16 })
     }
     /// Resolve actual image formats before probing the pipeline cache.
-    fn new(format: wgpu::TextureFormat, depth: bool, _draw: &Draw) -> Self {
+    fn new(signature: Signature, _draw: &Draw) -> Self {
         #[cfg(feature = "extended-rendering")]
         let nonfiltering = _draw.textures.iter().fold(0, |mask, pair| {
             if pair.texture.desc().format.info().expect("admitted format").filterable {
@@ -163,8 +188,7 @@ impl PipelineKey {
             }
         });
         Self {
-            format,
-            depth,
+            signature,
             #[cfg(feature = "extended-rendering")]
             nonfiltering,
         }
@@ -195,6 +219,20 @@ fn view_dimension(dimension: GpuTextureDimension) -> wgpu::TextureViewDimension 
 }
 
 impl NativeResources for Backend {
+    #[cfg(feature = "extended-rendering")]
+    fn color_targets(core: &Self::Core) -> u32 {
+        let limits = core.device.limits();
+        // Equal RGBA8 attachments incur no inter-attachment padding.
+        let cost = wgpu::TextureFormat::Rgba8Unorm.target_pixel_byte_cost().expect("renderable color format");
+        // wgpu-hal 30 GLES attaches by location but compacts the list
+        // before applying clear values and color masks. Do not advertise
+        // locations whose contents could be silently redirected.
+        if core.independent_blend && core.device.adapter_info().backend != wgpu::Backend::Gl {
+            limits.max_color_attachments.min(limits.max_color_attachment_bytes_per_sample / cost)
+        } else {
+            1
+        }
+    }
     #[cfg(feature = "extended-rendering")]
     fn render_extent(core: &Self::Core) -> [u32; 2] {
         [core.device.limits().max_texture_dimension_2d; 2]
@@ -493,7 +531,7 @@ pub(in crate::gpu::backends::wgpu) struct Executor {
     /// The existing driver is the sole receiver and drains after safe completion.
     retired_rx: Receiver<Retirement>,
     /// Small host clear variants have no application resource/source keys.
-    clears: HashMap<(wgpu::TextureFormat, bool, bool), Rc<ClearPipeline>>,
+    clears: HashMap<(Signature, bool), Rc<ClearPipeline>>,
     /// Actual native owners follow their real queue completion signals.
     submitted: Vec<Submitted>,
     /// Unpublished storage is retained before its first queued initialization use.
@@ -532,7 +570,7 @@ struct PreparedData {
     /// Exact physical device and target signature are checked before replay.
     core: Rc<Core>,
     /// Host color format and depth presence required by this prepared data.
-    signature: (wgpu::TextureFormat, bool),
+    signature: Signature,
     /// Only native draw/clear operations, in exact painter order.
     commands: Vec<PreparedCommand>,
     /// Original recording capacity remains charged through native completion.
@@ -648,8 +686,12 @@ impl Executor {
     }
     /// Authenticate the core before any native operation, including a clear-only block.
     pub(in crate::gpu::backends::wgpu) fn prepare(&mut self, block: &Block, format: wgpu::TextureFormat, depth: bool) -> Result<PreparedBlock, String> {
+        self.prepare_for(block, Signature { format, depth, mask: 1 })
+    }
+    /// Use the destination signature for all pipelines, including regional clears.
+    pub(super) fn prepare_for(&mut self, block: &Block, signature: Signature) -> Result<PreparedBlock, String> {
         block.admit_on(&self.core).map_err(|e| e.to_string())?;
-        self.preflight(block.retain_capacity(), |executor| executor.prepare_inner(block, format, depth))
+        self.preflight(block.retain_capacity(), |executor| executor.prepare_inner(block, signature))
     }
     /// A fresh copy destination follows the normal native upload path.
     #[cfg(feature = "extended-rendering")]
@@ -764,24 +806,24 @@ impl Executor {
     }
 
     /// Converts only authenticated immutable CPU snapshots, without entering a native pass.
-    fn prepare_inner(&mut self, block: &Block, format: wgpu::TextureFormat, depth: bool) -> Result<PreparedBlock, String> {
+    fn prepare_inner(&mut self, block: &Block, signature: Signature) -> Result<PreparedBlock, String> {
         let mut commands = Vec::new();
         commands.try_reserve_exact(block.commands().len()).map_err(|error| error.to_string())?;
         for command in block.commands() {
             commands.push(match command {
-                Command::Draw(draw) => PreparedCommand::Draw(self.draw(draw, format, depth)?),
-                Command::ClearColor { rgba, clip, .. } => self.clear(format, depth, false, rgba.to_le_bytes().map(|byte| f32::from(byte) / 255.), 0., *clip)?,
+                Command::Draw(draw) => PreparedCommand::Draw(self.draw(draw, signature)?),
+                Command::ClearColor { rgba, clip, .. } => self.clear(signature, false, rgba.to_le_bytes().map(|byte| f32::from(byte) / 255.), 0., *clip)?,
                 Command::ClearDepth { depth: value, clip, .. } => {
-                    if !depth {
+                    if !signature.depth {
                         return Err("depth commands require a host depth attachment".into());
                     }
-                    self.clear(format, depth, true, [0.; 4], *value, *clip)?
+                    self.clear(signature, true, [0.; 4], *value, *clip)?
                 }
             });
         }
         Ok(PreparedBlock(Rc::new(PreparedData {
             core: self.core.clone(),
-            signature: (format, depth),
+            signature,
             commands,
             _capacity: block.retain_capacity(),
         })))
@@ -965,9 +1007,9 @@ impl Executor {
     }
 
     /// Captures every binding owner before constructing borrowed bind-group descriptors.
-    fn draw(&mut self, draw: &Draw, format: wgpu::TextureFormat, depth: bool) -> Result<PreparedDraw, String> {
+    fn draw(&mut self, draw: &Draw, signature: Signature) -> Result<PreparedDraw, String> {
         let mut preparation = Preparation { executor: self };
-        let pipeline = draw.pipeline.native(PipelineKey::new(format, depth, draw), &mut preparation)?;
+        let pipeline = draw.pipeline.native(PipelineKey::new(signature, draw), &mut preparation)?;
         let textures: Vec<_> = draw
             .textures
             .iter()
@@ -1063,7 +1105,7 @@ impl Executor {
 
     /// Creates an exact reflected layout and complete fixed-state variant for the host target.
     fn pipeline(&mut self, source: &PipelineVersion, key: PipelineKey) -> Result<Rc<Pipeline>, String> {
-        let PipelineKey { format, depth, .. } = key;
+        let depth = key.signature.depth;
         if !depth && (source.info().depth.write || source.info().depth.compare != GpuCompare::Always) {
             return Err("graphics pipeline requires a host depth attachment".into());
         }
@@ -1224,11 +1266,11 @@ impl Executor {
                 module: &fragment,
                 entry_point: None,
                 compilation_options: Default::default(),
-                targets: &[Some(wgpu::ColorTargetState {
-                    format,
+                targets: &key.signature.targets(
+                    state.blend.color_outputs,
+                    wgpu::ColorWrites::from_bits_truncate(u32::from(state.blend.color_write)),
                     blend,
-                    write_mask: wgpu::ColorWrites::from_bits_truncate(u32::from(state.blend.color_write)),
-                })],
+                ),
             }),
             multiview_mask: None,
             cache: None,
@@ -1256,16 +1298,8 @@ impl Executor {
     }
 
     /// Creates an initialized host-only regional clear independent of any drawing pipeline state.
-    fn clear(
-        &mut self,
-        format: wgpu::TextureFormat,
-        depth: bool,
-        depth_only: bool,
-        color: [f32; 4],
-        value: f32,
-        clip: Rect,
-    ) -> Result<PreparedCommand, String> {
-        let key = (format, depth, depth_only);
+    fn clear(&mut self, signature: Signature, depth_only: bool, color: [f32; 4], value: f32, clip: Rect) -> Result<PreparedCommand, String> {
+        let key = (signature, depth_only);
         let pipeline = if let Some(pipeline) = self.clears.get(&key) {
             pipeline.clone()
         } else {
@@ -1302,7 +1336,7 @@ impl Executor {
                         buffers: &[],
                     },
                     primitive: Default::default(),
-                    depth_stencil: depth.then_some(wgpu::DepthStencilState {
+                    depth_stencil: signature.depth.then_some(wgpu::DepthStencilState {
                         format: super::DEPTH_FORMAT,
                         depth_write_enabled: Some(depth_only),
                         depth_compare: Some(wgpu::CompareFunction::Always),
@@ -1314,11 +1348,7 @@ impl Executor {
                         module: &module,
                         entry_point: Some("fs"),
                         compilation_options: Default::default(),
-                        targets: &[Some(wgpu::ColorTargetState {
-                            format,
-                            blend: None,
-                            write_mask: if depth_only { wgpu::ColorWrites::empty() } else { wgpu::ColorWrites::ALL },
-                        })],
+                        targets: &signature.targets(u8::from(!depth_only), wgpu::ColorWrites::ALL, None),
                     }),
                     multiview_mask: None,
                     cache: None,
@@ -1410,7 +1440,7 @@ impl Executor {
     }
 
     /// Reject foreign-device or incompatible target blocks before attachment recording/submission.
-    pub(in crate::gpu::backends::wgpu) fn admit(&self, block: &PreparedBlock, signature: (wgpu::TextureFormat, bool)) -> Result<(), String> {
+    pub(in crate::gpu::backends::wgpu) fn admit(&self, block: &PreparedBlock, signature: Signature) -> Result<(), String> {
         self.core.check()?;
         if Rc::ptr_eq(&self.core, &block.0.core) && block.0.signature == signature {
             Ok(())

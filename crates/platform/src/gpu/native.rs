@@ -34,6 +34,12 @@ pub trait NativeResources: Sized + 'static {
     fn supports_blit(_core: &Self::Core) -> bool {
         true
     }
+    /// Maximum number of slots with independent preservation for
+    /// unbound fragment outputs. GLES 3 guarantees four draw buffers.
+    #[cfg(feature = "extended-rendering")]
+    fn color_targets(_core: &Self::Core) -> u32 {
+        4
+    }
     /// Bounds of the single-sample RGBA8 framebuffer and its viewport
     /// before the global texture side limit is applied.
     #[cfg(feature = "extended-rendering")]

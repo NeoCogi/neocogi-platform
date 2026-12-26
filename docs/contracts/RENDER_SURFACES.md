@@ -118,6 +118,7 @@ quotas and native allocations are checked by the operations that consume them.
 | --- | --- | --- | --- |
 | `RenderSurfaceDesc::Framebuffer` | `host.surface_size(surface)` observes physical pixels | `device.render_window(info, stream)` | Window depth attachment |
 | `RenderSurfaceDesc::Image(Size)` | Bounded nonnegative physical pixels | `host.render_image(surface, info, stream)` | Color only. Depth permissions reject at group creation |
+| `IRenderTargets::create_target` | Fixed extent shared by [selected attachments](GPU_RENDERING.md#explicit-offscreen-targets) | `targets.submit_result(surface, pass, stream)` | Up to four color locations. Depth permissions reject at group creation |
 
 The device owns framebuffer acquisition, the initial whole-frame clear and
 presentation. View commands join its normal order. Regional clears affect
@@ -202,7 +203,7 @@ application role. Disabled operations return `RENDER_E_PERMISSION`.
 
 | Field | Operation permitted |
 | --- | --- |
-| `color_slots` | Bit mask of accessible attachment indices. Both current target kinds expose only bit zero. |
+| `color_slots` | Bit mask of accessible attachment indices. Windows and convenience images expose bit zero. Explicit targets expose the selected color locations. |
 | `read_stencil`, `write_stencil`, `clear_stencil` | Independent stencil permissions, invalid without a stencil aspect |
 | `allow_queries`, `allow_feedback`, `allow_transfers` | Independent delegation for optional operations, subject to device support and group quotas |
 | `clear_color` | Explicit regional color clears |
@@ -215,7 +216,8 @@ application role. Disabled operations return `RENDER_E_PERMISSION`.
 | `initialize_depth` | Insert a depth-one clear at the start of each recorded view, within its root rectangle |
 
 A color clear requires `clear_color` and bit zero of `color_slots`. A pipeline
-with a nonzero color mask requires `write_color` and the same bit. An empty
+with enabled color writes requires `write_color` and every declared color
+location in `color_slots`. A group cannot request missing slots. An empty
 slot mask is valid and denies both. The ordinary default selects slot zero.
 `RenderGroupPermissions::none()` selects no slots. Both defaults disable
 stencil, queries, feedback and explicit transfers.

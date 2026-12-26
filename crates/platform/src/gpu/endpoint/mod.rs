@@ -26,7 +26,10 @@ mod prepared;
 mod transfer;
 use prepared::{ValidatedBlocks, Submission};
 #[cfg(feature = "extended-rendering")]
-use crate::gpu::{blit::ColorInit, readback::WindowCapture};
+use crate::gpu::{
+    blit::{ColorInit, Colors, Images},
+    readback::WindowCapture,
+};
 mod resources;
 mod surface;
 #[cfg(feature = "extended-rendering")]
@@ -87,8 +90,12 @@ pub(crate) trait Driver<B: NativeResources>: Sized + 'static {
         &mut self,
         frame: FrameInfo,
         blocks: ValidatedBlocks<'_, B>,
-        #[cfg(feature = "extended-rendering")] init: Option<ColorInit<B::Image>>,
+        #[cfg(feature = "extended-rendering")] init: Option<Colors<ColorInit<B::Image>>>,
     ) -> Result<Self::Prepared, RenderError>;
+    /// Snapshot the private destinations. Only the caller accepting the
+    /// entire pass after execution can make their contents visible.
+    #[cfg(feature = "extended-rendering")]
+    fn prepared_colors(prepared: &Self::Prepared) -> Images<B::Image>;
     /// Consume a fully prepared list without borrowing the stream or resource table.
     fn execute(
         &mut self,

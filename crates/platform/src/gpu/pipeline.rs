@@ -82,21 +82,23 @@ pub(crate) fn create<B: crate::gpu::native::NativeResources>(
     if fragment.artifact.writes_depth && !domain.target.has_depth() {
         return Err(NC_E_INVALID_ARG);
     }
-    // Current host targets expose only a single RGBA8 or BGRA8
-    // attachment. Keep typed and sparse outputs available for shader
-    // compilation without admitting incompatible native pipelines.
+    // All current targets store normalized colors. Validate the exact
+    // shader routing even when every component write is masked off.
     #[cfg(feature = "extended-rendering")]
     if fragment
         .artifact
         .outputs
         .iter()
-        .any(|v| v.location != 0 || v.shape.kind != ShaderScalar::Float32 || v.shape.components != 4)
+        .any(|v| v.location >= 4 || v.shape.kind != ShaderScalar::Float32 || v.shape.components != 4)
     {
         return Err(RENDER_E_UNSUPPORTED);
     }
     // Output routing describes shader locations independently of the
     // component mask. A depth-only shader routes no colors.
-    if cfg!(feature = "extended-rendering") && info.blend.color_outputs != u8::from(!fragment.artifact.outputs.is_empty()) {
+    #[cfg(feature = "extended-rendering")]
+    if info.blend.color_outputs != fragment.artifact.outputs.iter().fold(0u8, |mask, v| mask | (1 << v.location))
+        || info.blend.color_outputs & !domain.target.color_mask() != 0
+    {
         return Err(NC_E_INVALID_ARG);
     }
     // A compact pipeline consumes the entire standalone interface. It
@@ -311,7 +313,7 @@ fn checked_blend(mut state: GpuBlendState) -> Result<GpuBlendState, NcStatus> {
     if (state.color_outputs | state.color_write) & !15 != 0 || (state.color_outputs == 0 && state.color_write != 0) {
         return Err(NC_E_INVALID_ARG);
     }
-    if state.color_outputs > 1 || (!cfg!(feature = "extended-rendering") && state.color_outputs != 1) {
+    if !cfg!(feature = "extended-rendering") && state.color_outputs != 1 {
         return Err(RENDER_E_UNSUPPORTED);
     }
     for component in &mut state.constant {
@@ -444,8 +446,8 @@ fn blend_routes_and_constant_values_are_validated_before_allocation() {
         );
     }
     assert_eq!(
-        checked_blend(GpuBlendState { color_outputs: 5, ..Default::default() }),
-        Err(RENDER_E_UNSUPPORTED)
+        checked_blend(GpuBlendState { color_outputs: 5, ..Default::default() }).is_ok(),
+        cfg!(feature = "extended-rendering")
     );
     assert_eq!(checked_blend(GpuBlendState::no_color()).is_ok(), cfg!(feature = "extended-rendering"));
     for lane in 0..4 {

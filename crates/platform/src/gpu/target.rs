@@ -77,13 +77,20 @@ impl<B: NativeResources> SurfaceTarget<B> {
         self.kind == RenderSurfaceKind::Framebuffer
     }
 
+    /// Active output locations, independent of the current group permissions.
+    pub(crate) fn color_mask(&self) -> u8 {
+        #[cfg(feature = "extended-rendering")]
+        if let Some(selected) = &self.selection {
+            return selected.mask();
+        }
+        1
+    }
+
     /// Rejects contradictory creation settings with `NC_E_INVALID_ARG` before group allocation.
     /// An initial depth clear requires clear permission; every depth operation requires an attachment.
     /// These checks grant no operations: immutable permission fields still gate recording/pipelines.
     pub(crate) fn validate(&self, permissions: RenderGroupPermissions) -> Result<(), NcStatus> {
-        // Both current target classes have only color slot zero. Future MRT
-        // targets must validate against their actual attachment mask here.
-        if permissions.color_slots & !1 != 0 || permissions.read_stencil || permissions.write_stencil || permissions.clear_stencil {
+        if permissions.color_slots & !self.color_mask() != 0 || permissions.read_stencil || permissions.write_stencil || permissions.clear_stencil {
             return Err(NC_E_INVALID_ARG);
         }
         if permissions.initialize_depth && !permissions.clear_depth {

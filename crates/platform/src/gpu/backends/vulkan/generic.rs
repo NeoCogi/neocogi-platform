@@ -179,6 +179,7 @@ pub(super) fn device_features(_instance: &ash::Instance, _physical: vk::Physical
     let supported = unsafe { _instance.get_physical_device_features(_physical) };
     #[cfg(feature = "extended-rendering")]
     let features = features
+        .independent_blend(supported.independent_blend == vk::TRUE)
         .wide_lines(supported.wide_lines == vk::TRUE)
         .large_points(supported.large_points == vk::TRUE)
         .texture_compression_etc2(supported.texture_compression_etc2 == vk::TRUE);
@@ -336,6 +337,14 @@ impl NativeResources for Backend {
     #[cfg(feature = "extended-rendering")]
     fn binding_limits(core: &Self::Core) -> crate::render::shader::BindingLimits {
         descriptor_limits(&core.limits)
+    }
+    #[cfg(feature = "extended-rendering")]
+    fn color_targets(core: &Self::Core) -> u32 {
+        if core.independent_blend {
+            core.limits.max_color_attachments.min(core.limits.max_fragment_output_attachments)
+        } else {
+            1
+        }
     }
     #[cfg(feature = "extended-rendering")]
     fn line_widths(core: &Self::Core) -> [f32; 2] {
@@ -497,6 +506,9 @@ pub struct Core {
     physical: vk::PhysicalDevice,
     /// Logical byte/resource budgets cannot replace Vulkan's per-device validity limits.
     limits: vk::PhysicalDeviceLimits,
+    /// Distinct write masks preserve active slots without a shader output.
+    #[cfg(feature = "extended-rendering")]
+    independent_blend: bool,
     /// Whether device creation enabled widths other than one.
     #[cfg(feature = "extended-rendering")]
     wide_lines: bool,
@@ -579,6 +591,8 @@ impl Core {
             device,
             physical,
             limits,
+            #[cfg(feature = "extended-rendering")]
+            independent_blend: _features.independent_blend == vk::TRUE,
             #[cfg(feature = "extended-rendering")]
             wide_lines: _features.wide_lines == vk::TRUE,
             #[cfg(feature = "extended-rendering")]
@@ -1000,10 +1014,27 @@ notifying!(Sampler, SamplerAllocation);
 /// Target compatibility is independent of swapchain geometry or descriptor-pool generations.
 #[derive(Clone, Copy, Eq, PartialEq, Hash)]
 pub struct Signature {
-    /// Host-selected single color attachment format.
+    /// Active output locations. Subpass references include interior holes.
+    pub(in crate::gpu::backends::vulkan) mask: u8,
+    /// Shared normalized color attachment format.
     pub(in crate::gpu::backends::vulkan) color: vk::Format,
     /// Optional host depth attachment; callers cannot add one.
     pub(in crate::gpu::backends::vulkan) depth: Option<vk::Format>,
+}
+impl Signature {
+    /// Every selected offscreen image currently has a normalized RGBA view.
+    #[cfg(feature = "extended-rendering")]
+    pub(super) fn colors(mask: u8) -> Self {
+        Self {
+            color: vk::Format::R8G8B8A8_UNORM,
+            depth: None,
+            mask,
+        }
+    }
+    /// Pipeline attachment state has the same span as the subpass references.
+    pub(super) fn slots(self) -> usize {
+        (u8::BITS - self.mask.leading_zeros()) as usize
+    }
 }
 /// Pipeline layouts/descriptors are owned independently of the presentation render pass.
 pub struct PipelineAllocation {
@@ -2049,7 +2080,19 @@ impl Executor {
                     .alpha_blend_op(alpha_op)
             }
         }];
-        let color = vk::PipelineColorBlendStateCreateInfo::default().attachments(&color);
+        #[cfg(feature = "extended-rendering")]
+        let colors: [_; 4] = std::array::from_fn(|i| {
+            if state.blend.color_outputs & signature.mask & (1 << i) == 0 {
+                color[0].color_write_mask(vk::ColorComponentFlags::empty())
+            } else {
+                color[0]
+            }
+        });
+        #[cfg(feature = "extended-rendering")]
+        let color = &colors[..signature.slots()];
+        #[cfg(not(feature = "extended-rendering"))]
+        let color = &color;
+        let color = vk::PipelineColorBlendStateCreateInfo::default().attachments(color);
         #[cfg(feature = "extended-rendering")]
         let color = color.blend_constants(state.blend.constant);
         let dynamic = vk::PipelineDynamicStateCreateInfo::default().dynamic_states(&[vk::DynamicState::VIEWPORT, vk::DynamicState::SCISSOR]);

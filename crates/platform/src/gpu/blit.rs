@@ -4,12 +4,65 @@ use super::abi::*;
 use neocogi_com_sdk::{NcStatus, NC_E_INVALID_ARG, NC_E_OUT_OF_RANGE};
 use std::rc::Rc;
 
+/// Colors are always indexed by fragment location. Only physical
+/// attachment arrays may compact the holes during native assembly.
+pub(crate) type Colors<T> = [Option<T>; 4];
+/// Private candidate images. Keep all four alive through the same receipt.
+pub(crate) type Images<I> = Colors<Rc<I>>;
+/// Bit i represents location i, regardless of input order.
+pub(crate) fn color_mask<T>(colors: &Colors<T>) -> u8 {
+    colors.iter().enumerate().fold(0, |mask, (i, value)| mask | (u8::from(value.is_some()) << i))
+}
+
 /// A pass may need the previous contents, a rectangular blit, or both.
 pub(crate) struct ColorInit<I> {
+    /// Full precision clear for a fresh or intentionally undefined image.
+    pub(crate) clear: [f32; 4],
     /// Full-size immutable image for Load and partial destination preservation.
     pub(crate) previous: Option<Rc<I>>,
     /// Copy after initialization and before any client draw.
     pub(crate) blit: Option<Blit<I>>,
+}
+
+/// One allocation per occupied location. The ordinary output allocation
+/// becomes the lowest occupied slot, even when slot zero is a hole.
+pub(crate) struct ColorSet<I> {
+    /// Images remain private until the entire pass succeeds.
+    pub(crate) images: Images<I>,
+    /// Same occupied slots as images. Loads pin the previous revisions.
+    pub(crate) init: Colors<ColorInit<I>>,
+}
+impl<I> ColorSet<I> {
+    /// Allocate the remaining destinations before any pass is begun.
+    pub(crate) fn new(first: Rc<I>, init: Colors<ColorInit<I>>, mut allocate: impl FnMut() -> Result<Rc<I>, String>) -> Result<Self, String> {
+        let mut first = Some(first);
+        let mut images: Images<I> = Default::default();
+        for (slot, op) in init.iter().enumerate() {
+            if let Some(op) = op {
+                if op.blit.is_some() {
+                    return Err("blits require one destination".into());
+                }
+                images[slot] = Some(match first.take() {
+                    Some(image) => image,
+                    None => allocate()?,
+                });
+            }
+        }
+        if first.is_some() {
+            return Err("empty color target".into());
+        }
+        Ok(Self { images, init })
+    }
+
+    /// Include inner holes and trim only trailing empty slots.
+    pub(crate) fn mask(&self) -> u8 {
+        color_mask(&self.images)
+    }
+
+    /// Private outputs are only exposed to the submitting device.
+    pub(crate) fn snapshots(set: Option<&Self>, single: &Rc<I>) -> Images<I> {
+        set.map_or_else(|| [Some(single.clone()), None, None, None], |set| set.images.clone())
+    }
 }
 
 /// One authenticated color image and checked transform.
@@ -36,8 +89,8 @@ impl<I> ColorInit<I> {
     /// constructed from the same host attachment. Disjoint self-blits read
     /// the old allocation while the driver writes a distinct destination.
     pub(crate) fn blit(source: Rc<I>, size: Size, previous: Option<Rc<I>>, dst: Size, region: GpuBlit) -> Result<Self, NcStatus> {
-        if region.src != GpuAttachmentPoint::Color(0)
-            || region.dst != GpuAttachmentPoint::Color(0)
+        if !matches!(region.src, GpuAttachmentPoint::Color(0..=3))
+            || !matches!(region.dst, GpuAttachmentPoint::Color(0..=3))
             || !matches!(region.filter, GpuFilter::Nearest | GpuFilter::Linear)
         {
             return Err(NC_E_INVALID_ARG);
@@ -56,6 +109,7 @@ impl<I> ColorInit<I> {
         }
         let full = b.width == dst.width && b.height == dst.height;
         Ok(ColorInit {
+            clear: [0.; 4],
             previous: if full { None } else { previous },
             blit: Some(Blit { source, region }),
         })
@@ -110,7 +164,7 @@ mod tests {
                 ..region
             },
             GpuBlit {
-                src: GpuAttachmentPoint::Color(1),
+                src: GpuAttachmentPoint::Color(4),
                 ..region
             },
             GpuBlit { filter: GpuFilter(255), ..region },

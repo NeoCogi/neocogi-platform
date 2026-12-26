@@ -199,6 +199,7 @@ impl NativeDevice {
         validate_target(target, profile)?;
         #[cfg(feature = "extended-rendering")]
         {
+            self.limits.max_color_targets = Backend::color_targets(core).min(4);
             [self.limits.max_render_width, self.limits.max_render_height] = Backend::render_extent(core).map(|n| n.min(self.limits.max_2d));
             [self.limits.min_line_width, self.limits.max_line_width] = Backend::line_widths(core);
             [self.limits.min_point_size, self.limits.max_point_size] = Backend::point_sizes(core);
@@ -295,7 +296,7 @@ impl Driver<Backend> for Renderer {
         &mut self,
         frame_info: FrameInfo,
         batch: ValidatedBlocks<'_, Backend>,
-        #[cfg(feature = "extended-rendering")] init: Option<ColorInit<<Backend as NativeResources>::Image>>,
+        #[cfg(feature = "extended-rendering")] init: Option<Colors<ColorInit<<Backend as NativeResources>::Image>>>,
     ) -> Result<Prepared, RenderError> {
         let dimensions = frame_info.dimensions();
         let size = Size {
@@ -314,13 +315,18 @@ impl Driver<Backend> for Renderer {
             None
         };
         #[cfg(feature = "extended-rendering")]
-        let target = if let Some(init) = init {
+        let target = if let Some(mut init) = init {
             let mut output = target.ok_or(NC_E_INVALID_ARG)?;
-            if let Some(previous) = init.previous {
-                output.load_from(previous)?;
-            }
-            if let Some(blit) = init.blit {
-                output.blit_from(blit)?;
+            if crate::gpu::blit::color_mask(&init) == 1 {
+                let first = init[0].take().ok_or(NC_E_INVALID_ARG)?;
+                if let Some(previous) = first.previous {
+                    output.load_from(previous)?;
+                }
+                if let Some(blit) = first.blit {
+                    output.blit_from(blit)?;
+                }
+            } else {
+                self.attach_colors(&mut output, init).map_err(FrameError::new)?;
             }
             Some(output)
         } else {
@@ -330,6 +336,11 @@ impl Driver<Backend> for Renderer {
         let mut blocks = Vec::new();
         blocks.try_reserve_exact(prepared.len()).map_err(|_| NC_E_OUT_OF_MEMORY)?;
         for block in prepared.iter() {
+            #[cfg(all(feature = "extended-rendering", any(feature = "vulkan", feature = "wgpu")))]
+            if let Some(output) = &target {
+                blocks.push(self.prepare_output_block(block, output).map_err(FrameError::new)?);
+                continue;
+            }
             blocks.push(self.prepare_block(block, offscreen).map_err(FrameError::new)?);
         }
         Ok(Prepared {
@@ -339,6 +350,10 @@ impl Driver<Backend> for Renderer {
             blocks,
             target,
         })
+    }
+    #[cfg(feature = "extended-rendering")]
+    fn prepared_colors(prepared: &Prepared) -> Images<<Backend as NativeResources>::Image> {
+        prepared.target.as_ref().map(Output::images).unwrap_or_default()
     }
     fn execute(
         &mut self,

@@ -202,6 +202,7 @@ impl Target {
     fn new(core: Rc<Core>, width: u32, height: u32) -> Self {
         let extent = vk::Extent2D { width, height };
         let signature = Signature {
+            mask: 1,
             color: vk::Format::R8G8B8A8_UNORM,
             depth: Some(vk::Format::D32_SFLOAT),
         };
@@ -1126,12 +1127,18 @@ fn private_output_uses_production_pass_upload_and_completion_paths() {
         #[cfg(feature = "extended-rendering")]
         previous: None,
         #[cfg(feature = "extended-rendering")]
+        colors: None,
+        #[cfg(feature = "extended-rendering")]
         blit: None,
         image: executor.own_image(native.clone(), size, None),
         framebuffer: Some(crate::gpu::backends::vulkan::FramebufferAllocation {
             core: core.clone(),
             raw: framebuffer,
             _native: native.clone(),
+            #[cfg(feature = "extended-rendering")]
+            pass: None,
+            #[cfg(feature = "extended-rendering")]
+            _colors: Default::default(),
         }),
         retired: executor.sender(),
     });
@@ -1157,6 +1164,7 @@ fn private_output_uses_production_pass_upload_and_completion_paths() {
             &gpu.block_snapshot(owner.as_com_ref()).unwrap(),
             output_session.render_pass,
             Signature {
+                mask: 1,
                 color: vk::Format::R8G8B8A8_UNORM,
                 depth: None,
             },
@@ -1264,6 +1272,7 @@ fn unsubmitted_variants_reuse_native_objects_and_reject_other_cores() {
     let target = Target::new(core.clone(), 8, 8);
     let output = crate::gpu::backends::vulkan::offscreen::Offscreen::new(&core).unwrap();
     let offscreen = Signature {
+        mask: 1,
         color: vk::Format::R8G8B8A8_UNORM,
         depth: None,
     };

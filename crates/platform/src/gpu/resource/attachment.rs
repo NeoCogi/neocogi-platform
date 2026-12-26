@@ -66,8 +66,21 @@ impl<B: NativeResources> Write<'_, B> {
 pub(crate) struct Target {
     /// Selected extent, occupied slots and physical attachment formats.
     pub(crate) info: GpuTargetInfo,
-    /// Current renderable subset is color zero, mip zero and layer zero.
-    pub(crate) color: Attachment,
+    /// Physical storages indexed by shader location, including holes.
+    pub(crate) colors: [Option<Attachment>; 4],
+}
+impl Target {
+    /// Validate a transfer selector before touching any version or queue.
+    pub(crate) fn color(&self, point: GpuAttachmentPoint) -> Result<&Attachment, NcStatus> {
+        let GpuAttachmentPoint::Color(slot) = point else {
+            return Err(NC_E_INVALID_ARG);
+        };
+        self.colors.get(slot as usize).and_then(Option::as_ref).ok_or(NC_E_INVALID_ARG)
+    }
+    /// Holes do not authorize drawing or creating groups for other slots.
+    pub(crate) fn mask(&self) -> u8 {
+        crate::gpu::blit::color_mask(&self.colors)
+    }
 }
 /// RGBA8 is renderable and blendable by every native image driver.
 pub(crate) fn renderable(format: GpuTextureFormat, dimension: GpuTextureDimension, samples: u32) -> bool {
@@ -188,14 +201,17 @@ impl<B: NativeResources> ResourceManager<B> {
             slots |= slot;
             size = Some(extent);
         }
-        if slots != 1 {
-            return Err(RENDER_E_UNSUPPORTED);
+        let mut info = color_info(size.ok_or(NC_E_INVALID_ARG)?);
+        info.colors = [ComOption::None; 4];
+        let mut colors: [Option<Attachment>; 4] = Default::default();
+        for (selection, id) in rows {
+            let GpuAttachmentPoint::Color(n) = selection.point else {
+                return Err(NC_E_INVALID_ARG);
+            };
+            info.colors[n as usize] = ComOption::Some(GpuTargetFormat::Texture(self.images.contents(&id)?.desc.texture.format));
+            colors[n as usize] = Some(id);
         }
-        let (_, color) = rows.pop().ok_or(NC_E_INVALID_ARG)?;
-        Ok(Target {
-            color,
-            info: color_info(size.ok_or(NC_E_INVALID_ARG)?),
-        })
+        Ok(Target { colors, info })
     }
 }
 
@@ -209,6 +225,24 @@ impl<B: NativeResources> Table<Attachment, Contents<B>> {
             .map(|(_, v)| v)
             .ok_or(RENDER_E_OWNER)
     }
+    /// Borrow the entire write set before issue. Selection rejected duplicate
+    /// storages and these D2 attachments have just one writable subresource.
+    /// The four distinct hole keys are null or unaligned, so none can
+    /// name a live Registration. They never enter the table.
+    pub(crate) fn writes(&mut self, target: &Target) -> Result<[Option<Write<'_, B>>; 4], NcStatus> {
+        const { assert!(std::mem::align_of::<Registration>() >= 4) };
+        let keys: [usize; 4] = std::array::from_fn(|i| target.colors[i].as_ref().map_or(i, |id| Rc::as_ptr(&id.0) as usize));
+        let mut writes: [Option<Write<'_, B>>; 4] = Default::default();
+        let entries = self.entries.get_disjoint_mut(keys.each_ref());
+        for (i, entry) in entries.into_iter().enumerate() {
+            if let Some(id) = &target.colors[i] {
+                let (_, contents) = entry.filter(|(m, _)| m.as_ptr() == Rc::as_ptr(&id.0)).ok_or(RENDER_E_OWNER)?;
+                writes[i] = Some(contents.write()?);
+            }
+        }
+        Ok(writes)
+    }
+
     /// Only the device can advance a head after resolving the exact same generation.
     pub(crate) fn contents_mut(&mut self, id: &Attachment) -> Result<&mut Contents<B>, NcStatus> {
         let ptr = Rc::as_ptr(&id.0);

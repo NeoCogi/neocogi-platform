@@ -133,6 +133,7 @@ impl CompletionFence {
                         core: core.clone(),
                         raw: gl.create_framebuffer()?,
                         _image: image.allocation.clone(),
+                        _colors: Default::default(),
                     },
                 )),
                 None => None,

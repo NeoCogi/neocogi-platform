@@ -323,6 +323,8 @@ impl Core {
             ("glGetFloatv", std::ptr::null()),
             #[cfg(feature = "extended-rendering")]
             ("glSamplerParameterf", std::ptr::null()),
+            ("glDrawBuffers", std::ptr::null()),
+            ("glFramebufferTexture2D", std::ptr::null()),
             ("glTexStorage2D", std::ptr::null()),
             ("glTexSubImage2D", std::ptr::null()),
             #[cfg(feature = "extended-rendering")]
@@ -349,7 +351,8 @@ impl Core {
             ("glBindBuffer", std::ptr::null()),
             #[cfg(any(feature = "extended-rendering", test, feature = "test-support"))]
             ("glPixelStorei", std::ptr::null()),
-            #[cfg(feature = "extended-rendering")]
+            ("glGenFramebuffers", std::ptr::null()),
+            ("glDeleteFramebuffers", std::ptr::null()),
             ("glCheckFramebufferStatus", std::ptr::null()),
             #[cfg(feature = "extended-rendering")]
             ("glGetFramebufferAttachmentParameteriv", std::ptr::null()),

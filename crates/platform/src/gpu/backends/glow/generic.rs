@@ -1235,6 +1235,11 @@ impl Executor {
                     PreparedCommand::Color(rgba, _) => {
                         let [r, g, b, a] = rgba.to_le_bytes().map(|byte| f32::from(byte) / 255.0);
                         gl.color_mask(true, true, true, true);
+                        // Regional clear_color always addresses location zero.
+                        #[cfg(feature = "extended-rendering")]
+                        if offscreen {
+                            gl.draw_buffers(&[glow::COLOR_ATTACHMENT0]);
+                        }
                         gl.clear_color(r, g, b, a);
                         gl.clear(glow::COLOR_BUFFER_BIT);
                     }
@@ -1266,6 +1271,12 @@ impl Executor {
         // SAFETY: Prepared resources belong to this context; every byte range and layout is checked
         // by immutable draw admission. CPU snapshots cannot be changed during this replay.
         unsafe {
+            // An attachment without a corresponding shader output must
+            // retain its prior contents. GLES leaves such writes undefined.
+            #[cfg(feature = "extended-rendering")]
+            if offscreen {
+                gl.draw_buffers(&super::draw_buffers(info.blend.color_outputs));
+            }
             gl.viewport(view.x as i32, y as i32, view.width as i32, view.height as i32);
             gl.depth_range_f32(info.depth.near, info.depth.far);
             #[cfg(feature = "extended-rendering")]

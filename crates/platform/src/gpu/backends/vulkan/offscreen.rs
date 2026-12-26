@@ -42,6 +42,7 @@ impl Offscreen {
             pass::create(
                 device,
                 generic::Signature {
+                    mask: 1,
                     color: vk::Format::R8G8B8A8_UNORM,
                     depth: None,
                 },
@@ -56,12 +57,13 @@ impl Offscreen {
             pass::with_color_load(
                 device,
                 generic::Signature {
+                    mask: 1,
                     color: vk::Format::R8G8B8A8_UNORM,
                     depth: None,
                 },
                 vk::ImageLayout::SHADER_READ_ONLY_OPTIMAL,
                 None,
-                true,
+                1,
             )?,
             // SAFETY: construction has not published or submitted this pass.
             |pass| unsafe { device.destroy_render_pass(pass, None) },
@@ -120,9 +122,24 @@ impl Offscreen {
             return Err("offscreen Vulkan submission is unavailable after an unfinished frame".into());
         }
         let signature = generic::Signature {
+            mask: 1,
             color: vk::Format::R8G8B8A8_UNORM,
             depth: None,
         };
+        #[cfg(feature = "extended-rendering")]
+        let signature = output.colors.as_ref().map_or(signature, |colors| generic::Signature::colors(colors.mask()));
+        #[cfg(not(feature = "extended-rendering"))]
+        let clears = [clear];
+        #[cfg(feature = "extended-rendering")]
+        let mut clears = [clear; 4];
+        #[cfg(feature = "extended-rendering")]
+        if let Some(colors) = &output.colors {
+            // Clear values are indexed by dense framebuffer attachment, not
+            // by fragment location. Load slots still occupy one entry each.
+            for (value, init) in clears.iter_mut().zip(colors.init.iter().flatten()) {
+                value.color = vk::ClearColorValue { float32: init.clear };
+            }
+        }
         for block in blocks {
             executor.admit(block, signature)?;
         }
@@ -150,8 +167,24 @@ impl Offscreen {
                 .map_err(|e| format!("begin offscreen commands: {e:?}"))?;
             let pass = self.render_pass;
             #[cfg(feature = "extended-rendering")]
-            let pass = if output.previous.is_some() || output.blit.is_some() {
-                initialize(device, self.command_buffer, output, extent);
+            let pass = if let Some(colors) = &output.colors {
+                for (image, init) in colors.images.iter().zip(&colors.init) {
+                    if let (Some(image), Some(init)) = (image, init)
+                        && init.previous.is_some()
+                    {
+                        initialize(device, self.command_buffer, image, init.previous.as_deref(), None, extent);
+                    }
+                }
+                output.color_pass()?
+            } else if output.previous.is_some() || output.blit.is_some() {
+                initialize(
+                    device,
+                    self.command_buffer,
+                    &output.image,
+                    output.previous.as_deref(),
+                    output.blit.as_ref(),
+                    extent,
+                );
                 self.load_pass
             } else {
                 pass
@@ -165,7 +198,7 @@ impl Offscreen {
                         offset: vk::Offset2D { x: 0, y: 0 },
                         extent,
                     })
-                    .clear_values(&[clear]),
+                    .clear_values(&clears[..signature.mask.count_ones() as usize]),
                 vk::SubpassContents::INLINE,
             );
         }
@@ -249,7 +282,14 @@ impl Drop for Offscreen {
 /// The destination is unpublished. All inputs are in shader-read layout
 /// and retained by the submitted OutputState. Bounds were checked at issue.
 #[cfg(feature = "extended-rendering")]
-unsafe fn initialize(device: &ash::Device, command: vk::CommandBuffer, output: &OutputState, size: vk::Extent2D) {
+unsafe fn initialize(
+    device: &ash::Device,
+    command: vk::CommandBuffer,
+    image: &Image,
+    previous: Option<&Image>,
+    blit: Option<&crate::gpu::blit::Blit<Image>>,
+    size: vk::Extent2D,
+) {
     use vk::{PipelineStageFlags as Stage, AccessFlags as Access, ImageLayout as Layout};
     let range = vk::ImageSubresourceRange::default()
         .aspect_mask(vk::ImageAspectFlags::COLOR)
@@ -273,9 +313,9 @@ unsafe fn initialize(device: &ash::Device, command: vk::CommandBuffer, output: &
         depth: 1,
     });
     let stages = Stage::VERTEX_SHADER | Stage::FRAGMENT_SHADER | Stage::COLOR_ATTACHMENT_OUTPUT;
-    let dst = output.image.native.raw;
-    let previous = output.previous.as_ref().map(|p| p.native.raw);
-    let source = output.blit.as_ref().map(|b| b.source.native.raw);
+    let dst = image.native.raw;
+    let previous = previous.map(|p| p.native.raw);
+    let source = blit.map(|b| b.source.native.raw);
     // A disjoint self-copy may need the very same image for preservation
     // and scaling. Transition that shared source exactly once each way.
     let sources = [previous, source.filter(|&s| Some(s) != previous)];
@@ -294,7 +334,7 @@ unsafe fn initialize(device: &ash::Device, command: vk::CommandBuffer, output: &
         if let Some(old) = previous {
             device.cmd_copy_image(command, old, from, dst, to, &[copy]);
         }
-        if let Some(blit) = &output.blit {
+        if let Some(blit) = blit {
             let d = blit.region.dst_rect;
             let partial = d.width as u32 != size.width || d.height as u32 != size.height;
             if partial {

@@ -72,9 +72,13 @@ impl<B: NativeResources> Driver<B> for Cpu<B> {
         &mut self,
         _: FrameInfo,
         _: ValidatedBlocks<'_, B>,
-        #[cfg(feature = "extended-rendering")] _: Option<ColorInit<B::Image>>,
+        #[cfg(feature = "extended-rendering")] _: Option<Colors<ColorInit<B::Image>>>,
     ) -> Result<(), RenderError> {
         Err(RENDER_E_BACKEND.into())
+    }
+    #[cfg(feature = "extended-rendering")]
+    fn prepared_colors(_: &()) -> Images<B::Image> {
+        Default::default()
     }
     fn execute(
         &mut self,

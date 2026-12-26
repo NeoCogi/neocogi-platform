@@ -99,11 +99,22 @@ fn target_selection_rejects_overlaps_dimensions_and_wrong_aspects() {
         point: GpuAttachmentPoint::Color(1),
         ..first
     };
+    let source = TargetDesc {
+        attachments: vec![(second, b.clone()), (first, a.clone())],
+    }
+    .source()
+    .unwrap();
+    let target = device.targets().create_target(source.as_com_ref()).into_result().unwrap();
+    let info = device.targets().target_info(target.as_com_ref()).into_result().unwrap();
+    assert_eq!(info.colors[0], info.colors[1]);
+    assert!(matches!(
+        info.colors[0],
+        ComOption::Some(GpuTargetFormat::Texture(GpuTextureFormat::Rgba8Unorm))
+    ));
     for (attachments, error) in [
         (vec![(first, a.clone()), (first, b.clone())], NC_E_INVALID_ARG),
         (vec![(first, a.clone()), (second, a.clone())], NC_E_INVALID_ARG),
         (vec![(first, a.clone()), (second, c)], NC_E_INVALID_ARG),
-        (vec![(first, a.clone()), (second, b)], RENDER_E_UNSUPPORTED),
         (vec![(GpuAttachmentInfo { mip: 1, ..first }, a.clone())], NC_E_OUT_OF_RANGE),
         (vec![(GpuAttachmentInfo { layer: 1, ..first }, a.clone())], NC_E_OUT_OF_RANGE),
         (
@@ -137,10 +148,10 @@ fn target_selection_rejects_overlaps_dimensions_and_wrong_aspects() {
 fn one_color_pass_checks_its_complete_envelope() {
     let info = attachment::color_info(SIZE);
     let valid = GpuPassInfo::color(SIZE, 77, 1, [-1., 0.25, 2., 0.]);
-    let ColorPass { frame, load, store, .. } = color_pass(valid, info, false).unwrap();
+    let ColorPass { frame, init, stores, .. } = color_pass(valid, info, Images::<()>::default()).unwrap();
     assert_eq!(frame.clear(), [-1., 0.25, 2., 0.]);
-    assert_eq!(load, GpuLoad::Clear);
-    assert_eq!(store, GpuStore::Store);
+    assert!(init[0].as_ref().unwrap().previous.is_none());
+    assert_eq!(stores[0], GpuStore::Store);
     let ComOption::Some(color) = valid.colors[0] else { unreachable!() };
     let mut missing = valid;
     missing.colors[0] = ComOption::None;
@@ -185,13 +196,14 @@ fn one_color_pass_checks_its_complete_envelope() {
             ..color
         }),
     ] {
-        assert_eq!(color_pass(pass, info, false).err(), Some(NC_E_INVALID_ARG));
+        assert_eq!(color_pass(pass, info, Images::<()>::default()).err(), Some(NC_E_INVALID_ARG));
     }
     let dont_care = with(GpuColorOps { load: GpuLoad::DontCare, ..color });
-    assert_eq!(color_pass(dont_care, info, false).unwrap().frame.clear(), [0.; 4]);
+    assert_eq!(color_pass(dont_care, info, Images::<()>::default()).unwrap().frame.clear(), [0.; 4]);
     let load = with(GpuColorOps { load: GpuLoad::Load, ..color });
-    assert_eq!(color_pass(load, info, false).err(), Some(RENDER_E_STATE));
-    assert_eq!(color_pass(load, info, true).unwrap().load, GpuLoad::Load);
+    assert_eq!(color_pass(load, info, Images::<()>::default()).err(), Some(RENDER_E_STATE));
+    let loaded = color_pass(load, info, [Some(Rc::new(())), None, None, None]).unwrap();
+    assert!(loaded.init[0].as_ref().unwrap().previous.is_some());
 }
 
 /// Windows have no stored depth or color history across submissions.

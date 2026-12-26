@@ -737,9 +737,10 @@ in compact builds and 2048 bytes with `extended-rendering`. Compact builds expos
 blocks per stage. Extended builds expose up to 16 pairs and 12 blocks
 per stage. Query `textures_per_stage` and `uniform_blocks_per_stage`
 on the actual device before choosing slots. Each block can bind up to
-16 KiB at a 256-byte aligned offset. The current target has one color slot
-and user images have one sample. Linear buffers and textures each have a
-64 MiB ceiling.
+16 KiB at a 256-byte aligned offset. Windows and convenience images have
+one color slot. Extended offscreen targets support up to four. User
+images have one sample. Linear buffers and textures each have a 64 MiB
+ceiling.
 
 A query returns `GpuSupport::Native` for direct execution, `Emulated` for
 an exact alternative path or `Unsupported` for a known unavailable operation.
@@ -773,15 +774,61 @@ level and layer, `Device` update and `RENDER_ATTACHMENT | SAMPLED`.
 Check `limits().max_render_width` and `max_render_height` as well as
 the byte limit. The framebuffer and viewport can be smaller than a
 sampled texture. Vulkan also checks the exact format and output usage.
-An attachment without `SAMPLED` is private to the host. The current
-explicit target accepts one such color at location zero. Additional
-color locations, nonzero levels, transfer flags and multisampling are
-unavailable. The device rejects an invalid aspect, duplicate slot,
+An attachment without `SAMPLED` is private to the host. Select one or
+more distinct colors below `GpuLimits.max_color_targets`. GLES 3 exposes
+four. Vulkan and wgpu limit this count to one without independent write
+masks. wgpu also checks the per-sample color byte limit. The native
+wgpu GL adapter exposes one location because its current driver layer
+renumbers sparse clears and write masks. Standalone GLES preserves
+the original indices. Nonzero levels,
+transfer flags and multisampling are unavailable.
+The device rejects an invalid aspect, duplicate slot,
 duplicate writable subresource or different extent. It reads the
 source length once and authenticates each handle before requesting
 the next row. The source can drop immediately. Releasing the attachment
 handle relinquishes export access while the target retains the storage.
 Recreate the target to change its dimensions.
+
+A target can leave gaps, including at slot zero. Each location keeps
+its index in the shader, target, group permissions and pass, regardless
+of the order in which the host supplied the attachments. For example,
+to write a base color at 0 and a normal at 2, use the following setup
+on a device with at least three slots.
+
+```rust
+let normal = targets.create_attachment(desc).into_result()?;
+let at = |slot| GpuAttachmentInfo {
+    point: GpuAttachmentPoint::Color(slot), mip: 0, layer: 0,
+};
+let source = TargetDesc {
+    attachments: vec![(at(2), normal.clone()), (at(0), color.clone())],
+}.source()?;
+let pair = targets.create_target(source.as_com_ref()).into_result()?;
+let mut pass = GpuPassInfo::color(size, 1, block_count, [0.0, 0.0, 0.0, 1.0]);
+pass.colors[2] = ComOption::Some(GpuColorOps {
+    load: GpuLoad::Clear,
+    clear: GpuClearColor::Float([0.5, 0.5, 1.0, 1.0]),
+    store: GpuStore::Store,
+});
+```
+
+Use `color_slots = 0b0101` with `write_color` on the group and
+`blend.color_outputs = 0b0101` on the pipeline for this fragment entry.
+
+```lisp
+(struct Colors (base vec4 (location 0)) (normal vec4 (location 2)))
+(fragment fs () (returns Colors)
+    (return (Colors (vec4 1.0) (vec4 0.5 0.5 1.0 1.0))))
+```
+
+An ordinary pipeline can write a subset of the selected locations.
+A slot without a corresponding output keeps its initialized contents.
+A regional `clear_color` affects only location zero. Every occupied
+location requires its own pass operations even when no draws use it.
+The device validates every load before calling the stream. It reserves
+every destination before execution and accepts all stores and discards
+together after successful submission. A busy attachment or a driver
+failure preserves all previous revisions.
 
 Release the targets borrow before creating a group or recording views.
 After closing the frame, submit the sealed stream. A clear-only pass
@@ -905,8 +952,9 @@ let work = device.blit_window_result(src.as_com_ref(), region).into_result()?;
 check_outcome(&work, "present offscreen image")?;
 ```
 
-The operation accepts a stored `Color(0)` image and the same rectangle,
-flip and filter settings as an offscreen blit. Its destination rectangle
+The operation accepts a stored color at any selected source location
+and the same rectangle, flip and filter settings as an offscreen blit.
+The window destination must be `Color(0)`. Its destination rectangle
 must fit the current drawable. The device initializes the full window
 to transparent black, draws inside the destination rectangle and
 presents once. RGB-only windows have opaque alpha. The destination
@@ -919,9 +967,11 @@ receipt. The compact profile reports `RENDER_E_UNSUPPORTED`.
 ### Blit between offscreen surfaces
 
 Check `GpuFeature::Blit` and submit a `GpuBlit` through `IRenderTargets`.
-Both surfaces must belong to this device. The current path accepts
-`Color(0)` on single-sample RGBA8 explicit targets and convenience image
-surfaces. It rejects the window at either endpoint. Like host readback,
+Both surfaces must belong to this device. Select any occupied RGBA8
+color location on each explicit target, or `Color(0)` on a convenience
+image surface. Two distinct slots of one target can be the endpoints.
+Only the destination storage advances. The operation rejects the
+window at either endpoint. Like host readback,
 a blit uses the authority of the surface even if the attachment is private.
 
 ```rust
@@ -1505,9 +1555,13 @@ The extended compiler preserves sparse color locations 0–3 and the signed,
 unsigned or floating component types of each output. For example, writing a
 float color and a picking ID at locations 0 and 2 preserves the hole at 1.
 Window and image pipelines still provide one four-channel normalized target.
-Their only supported color result is `vec4<f32>` at location zero.
-Incompatible outputs return `RENDER_E_UNSUPPORTED` before native preparation,
-even with writes disabled.
+These accept one `vec4<f32>` at location zero. Explicit RGBA8 targets
+accept one `vec4<f32>` at each declared, occupied location. Integer
+outputs and other widths return `RENDER_E_UNSUPPORTED` before native
+preparation, even with writes disabled. A missing attachment or a
+mask that differs from the reflected outputs is `NC_E_INVALID_ARG`.
+A group lacking write permission for any written slot returns
+`RENDER_E_PERMISSION`.
 An extended fragment entry may also return an `f32` depth, or return depth
 alone or `void`. Set `GpuPipelineInfo.blend` to `GpuBlendState::no_color()` whenever the
 entry has no color result. The pipeline rejects any enabled channel in

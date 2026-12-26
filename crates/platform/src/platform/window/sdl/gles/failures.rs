@@ -129,6 +129,8 @@ fn import_binds_default_and_failed_swap_is_terminal() {
             "glGetFloatv",
             #[cfg(feature = "extended-rendering")]
             "glSamplerParameterf",
+            "glDrawBuffers",
+            "glFramebufferTexture2D",
             "glTexStorage2D",
             "glTexSubImage2D",
             #[cfg(feature = "extended-rendering")]
@@ -155,7 +157,8 @@ fn import_binds_default_and_failed_swap_is_terminal() {
             "glBindBuffer",
             #[cfg(any(feature = "extended-rendering", test, feature = "test-support"))]
             "glPixelStorei",
-            #[cfg(feature = "extended-rendering")]
+            "glGenFramebuffers",
+            "glDeleteFramebuffers",
             "glCheckFramebufferStatus",
             #[cfg(feature = "extended-rendering")]
             "glGetFramebufferAttachmentParameteriv",

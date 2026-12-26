@@ -525,13 +525,24 @@ fn sparse_fragment_colors_require_matching_target_attachments() {
                     neocogi_com_sdk::NcCopyFromBufferOffset::new(0, entry),
                 )
                 .unwrap();
-            let description = crate::gpu::source::PipelineDesc::default().source().unwrap();
-            assert!(matches!(
+            let mut check = |desc: crate::gpu::source::PipelineDesc| {
+                let source = desc.source().unwrap();
                 device
-                    .create_pipeline(resources.as_com_ref(), description.as_com_ref(), vertex.as_com_ref(), fragment.as_com_ref())
-                    .into_result(),
-                Err(RENDER_E_UNSUPPORTED)
-            ));
+                    .create_pipeline(resources.as_com_ref(), source.as_com_ref(), vertex.as_com_ref(), fragment.as_com_ref())
+                    .into_result()
+                    .err()
+            };
+            let desc = crate::gpu::source::PipelineDesc::default();
+            if entry == b"slot" {
+                // Location one is legal, but the default mask names zero.
+                assert_eq!(check(desc), Some(NC_E_INVALID_ARG));
+                let mut missing = crate::gpu::source::PipelineDesc::default();
+                missing.state.blend.color_outputs = 2;
+                missing.state.blend.color_write = 0;
+                assert_eq!(check(missing), Some(NC_E_INVALID_ARG));
+            } else {
+                assert_eq!(check(desc), Some(RENDER_E_UNSUPPORTED));
+            }
         }
     }
 }

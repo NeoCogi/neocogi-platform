@@ -34,7 +34,7 @@ pub(super) fn limits(max_2d: u32) -> GpuLimits {
         max_texel_offset: if cfg!(feature = "extended-rendering") { TextureOp::MAX_OFFSET } else { 0 },
         max_render_width: if cfg!(feature = "extended-rendering") { max_2d } else { 0 },
         max_render_height: if cfg!(feature = "extended-rendering") { max_2d } else { 0 },
-        max_color_targets: 1,
+        max_color_targets: if cfg!(feature = "extended-rendering") { 4 } else { 1 },
         max_samples: 1,
         max_buffer_bytes: crate::gpu::resource::MAX_BUFFER_BYTES as u64,
         max_texture_bytes: MAX_IMAGE_BYTES as u64,
