@@ -249,6 +249,9 @@ pub const OUTPUT_FRAGMENT: &str = "(module
 /// A white line requires the correct column-major inverse, geometric
 /// direction, float modulus, tie-breaking, bit layout and component order.
 pub const MATH_FRAGMENT: &str = r#"(module
+    (fn increment ((i i32 (inout))) (returns f32)
+        (set i (+ i 1))
+        (return -1.25))
     (fragment fs ((p vec4 (builtin position))) (returns vec4 (location 0))
         (let one (step 0.0 (. p x)))
         (let a (mat2 (vec2 one 0.0) (vec2 2.0 one)))
@@ -269,6 +272,16 @@ pub const MATH_FRAGMENT: &str = r#"(module
         (let s (all (== (unpackSnorm2x16 2147450880u) (vec2 -1.0 1.0))))
         (let u (all (== (unpackUnorm2x16 4294901760u) (vec2 0.0 1.0))))
         (let r (all (== (roundEven (vec4 -2.5 -1.5 0.5 1.5)) (vec4 -2.0 -2.0 0.0 2.0))))
+        (var count 0)
+        (let parts (modf (vec2 (increment count) (* one 2.5))))
+        (let frac (all (== (. parts fraction) (vec2 -0.25 0.5))))
+        (let whole (all (== (. parts whole) (vec2 -1.0 2.0))))
+        (let split (&& (== count 1) (&& frac whole)))
+        (let bounds (clamp (min (vec2 -1.0 2.0) one) 0.0 one))
+        (let picked (mix bounds (vec2 2.0) (bvec2 true false)))
+        (let weights (all (== (mix bounds picked 0.5) (vec2 1.0))))
+        (let scalar (== (dot (normalize -2.0) (reflect one one)) 1.0))
+        (let math (&& weights scalar))
         (let rem (== (mod -3.5 (* 2.0 one)) 0.5))
         (let direction (== (faceforward one 2.0 3.0) -1.0))
         (let zero (== (floatBitsToUint (uintBitsToFloat 2147483648u)) 2147483648u))
@@ -276,5 +289,5 @@ pub const MATH_FRAGMENT: &str = r#"(module
         (return (vec4
             (select 0.0 1.0 (&& (&& ia ib) (&& ic mm)))
             (select 0.0 1.0 (&& (&& sn un) (&& s u)))
-            (select 0.0 1.0 (&& (&& r rem) direction))
+            (select 0.0 1.0 (&& (&& r rem) (&& (&& split direction) math)))
             (select 0.0 1.0 (&& (&& zero inf) (&& halfs halves)))))))"#;

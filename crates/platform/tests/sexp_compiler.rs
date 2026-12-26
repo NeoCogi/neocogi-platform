@@ -1719,6 +1719,27 @@ fn extended_math_signatures_and_native_validation() {
                     .unwrap_or_else(|e| panic!("{e:?}\n{text}"));
             }
         };
+        for overload in [
+            "(atan 0.5 0.25)",
+            "(atan (vec3 0.5) (vec3 0.25))",
+            "(min (vec3 1.0) 0.5)",
+            "(max (ivec2 -1) 0)",
+            "(clamp (uvec4 2u) 0u 1u)",
+            "(dot 1.0 2.0)",
+            "(distance -1.0 1.0)",
+            "(normalize -3.0)",
+            "(reflect -1.0 1.0)",
+            "(mix (vec2 1.0) (vec2 0.0) 0.5)",
+            "(mix 1.0 0.0 true)",
+            "(mix (vec3 1.0) (vec3 0.0) (bvec3 true))",
+        ] {
+            let s = source(overload);
+            if cfg!(feature = "extended-rendering") {
+                check(&s);
+            } else {
+                reject(&s);
+            }
+        }
         for &op in Math::ALL {
             let name = op.name();
             assert_eq!(Math::parse(name), Some(op));
@@ -1755,6 +1776,13 @@ fn extended_math_signatures_and_native_validation() {
             check(neocogi_platform_contracts::render::shader::testing::MATH_FRAGMENT);
         }
         for invalid in [
+            "min 2.0 (vec3 1.0)",
+            "clamp (vec2 0.5) 0.0 (vec2 1.0)",
+            "max (uvec2 0u) 1",
+            "mix (vec2 1.0) (vec2 0.0) true",
+            "mix (ivec2 0) (ivec2 1) (bvec2 false)",
+            "mix (vec2 1.0) (vec2 0.0) (bvec3 true)",
+            "dot 0.0 (vec2 1.0)",
             "inverse (mat2x3 (vec3 1.0) (vec3 1.0))",
             "determinant (vec2 1.0)",
             "matrixCompMult (vec2 1.0) (vec2 1.0)",
@@ -1769,6 +1797,39 @@ fn extended_math_signatures_and_native_validation() {
             "packSnorm2x16 (vec3 0.0)",
         ] {
             reject(&source(&format!("({invalid})")));
+        }
+    }
+}
+
+/// Each width has a distinct private record. The operation is legal even
+/// after the last public declaration slot has been consumed.
+#[test]
+fn modf_results_retain_width_and_use_no_public_declaration() {
+    let stage = GpuShaderStage::Fragment;
+    for target in targets() {
+        let compiler = Compiler::new(target).unwrap();
+        let reject = |s: &str| assert!(compiler.compile(stage, s, "fs", MAX_SHADER_ARTIFACT_BYTES).is_err(), "{s}");
+        let program = |arg: &str, pad: &str| {
+            format!(
+                "(module {pad} (fragment fs () (returns vec4 (location 0))
+            (let pair (modf {arg})) (let sum (+ (. pair fraction) (. pair whole))) (return (vec4 1.0))))"
+            )
+        };
+        for arg in ["", "1", "true", "1.0 2.0", "(ivec2 2)", "(mat2 (vec2 1.0) (vec2 0.0))"] {
+            reject(&program(arg, ""));
+        }
+        for arg in ["1.25", "(vec2 2.25)", "(vec3 -3.5)", "(vec4 4.125)"] {
+            let s = program(arg, "");
+            if !cfg!(feature = "extended-rendering") {
+                reject(&s);
+                continue;
+            }
+            validate(&compile_report(target, stage, "fs", &s));
+            reject(&s.replace(". pair whole", ". pair invalid"));
+        }
+        if cfg!(feature = "extended-rendering") {
+            let pad = (0..255).map(|i| format!("(struct S{i} (x f32))")).collect::<String>();
+            validate(&compile_report(target, stage, "fs", &program("(vec4 1.25)", &pad)));
         }
     }
 }

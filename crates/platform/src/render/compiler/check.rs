@@ -186,6 +186,39 @@ impl Module {
             _ => false,
         }
     }
+    /// Declare nominal result types after all source structures and
+    /// helper outputs. The selector retains only widths that are used.
+    #[cfg(feature = "extended-rendering")]
+    fn modf_structures(&mut self, root: &Node<'_>) {
+        fn uses_modf(node: &Node<'_>) -> bool {
+            match &node.value {
+                Value::Atom(name) => name == "modf",
+                Value::List(children) => children.iter().any(uses_modf),
+            }
+        }
+        if !uses_modf(root) {
+            return;
+        }
+        self.modf_base = Some(self.structures.len());
+        for width in 1..=4 {
+            let ty = if width == 1 {
+                Ty::Scalar(Scalar::Float)
+            } else {
+                Ty::Vector(Scalar::Float, width)
+            };
+            let fields = ["fraction", "whole"]
+                .into_iter()
+                .map(|name| Field {
+                    name: name.to_owned(),
+                    ty: ty.clone(),
+                    binding: None,
+                    offset: root.offset,
+                })
+                .collect();
+            self.structures.push(Structure { name: format!("$modf{width}"), fields });
+        }
+    }
+
     /// Parses declarations and validates all functions, including inactive entries/helpers.
     pub(super) fn validate(root: &Node<'_>) -> Result<Checked, CheckError> {
         let mut module = Self::default();
@@ -345,6 +378,8 @@ impl Module {
         }
         #[cfg(feature = "extended-rendering")]
         module.output_structures()?;
+        #[cfg(feature = "extended-rendering")]
+        module.modf_structures(root);
         let mut arena = arena::Builder::all(&module)?;
         let mut metadata = Vec::new();
         arena::reserve(&mut metadata, bodies.len())?;
@@ -1387,11 +1422,24 @@ impl<'a, 'b> Checker<'a, 'b> {
             return self.construct(node, ty, &args, &inputs);
         }
         if let Some(intrinsic) = op.and_then(builtin) {
+            // The two-argument GLSL overload and atan2 share one wire operation.
+            #[cfg(feature = "extended-rendering")]
+            let intrinsic = if intrinsic == Builtin::Atan && args.len() == 2 {
+                Builtin::Atan2
+            } else {
+                intrinsic
+            };
             let span = self.arguments(&args)?;
             let rows = &self.arena.rows;
-            let ty = ast::builtin_type(rows, intrinsic.into(), rows.arguments(span), cfg!(feature = "extended-rendering"))
-                .map(operation_type)
-                .ok_or_else(|| node.error(format!("invalid arguments to '{}'", op.unwrap())))?;
+            let ty = match intrinsic {
+                #[cfg(feature = "extended-rendering")]
+                Builtin::Modf => ast::modf_ordinal(rows, rows.arguments(span)).map(|ordinal| {
+                    let base = self.module.modf_base.expect("reserved modf result records");
+                    Ty::Struct(base + (ordinal - ast::MODF_BASE) as usize)
+                }),
+                _ => ast::builtin_type(rows, intrinsic.into(), rows.arguments(span), cfg!(feature = "extended-rendering")).map(operation_type),
+            }
+            .ok_or_else(|| node.error(format!("invalid arguments to '{}'", op.unwrap())))?;
             if matches!(intrinsic, Builtin::Sample | Builtin::SampleLevel | Builtin::Load | Builtin::Dimensions)
                 && !matches!(
                     args.first().map(|a| self.arena.rows.expression(a.id).kind),
@@ -1507,6 +1555,8 @@ fn builtin(value: &str) -> Option<Builtin> {
         "dimensions" => Dimensions,
         "all" => All,
         "any" => Any,
+        #[cfg(feature = "extended-rendering")]
+        "modf" => Modf,
         #[cfg(feature = "extended-rendering")]
         name => Math(ast::Math::parse(name)?),
         #[cfg(not(feature = "extended-rendering"))]

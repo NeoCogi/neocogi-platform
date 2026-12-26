@@ -143,6 +143,9 @@ pub(crate) struct Function {
 pub(crate) struct Module {
     /// Declaration-ordered, nonrecursive value structures.
     pub structures: Vec<Structure>,
+    /// First of four private `modf` records when the source needs them.
+    #[cfg(feature = "extended-rendering")]
+    pub modf_base: Option<usize>,
     /// Read-only stage/slot bindings, independent of selected output.
     pub resources: Vec<Resource>,
     /// All validated helpers and entries, including inactive declarations.

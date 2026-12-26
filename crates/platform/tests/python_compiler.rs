@@ -529,3 +529,21 @@ def fs() -> location[vec4, 0]:
         }
     }
 }
+
+/// Python attribute lookup projects the shared private result type.
+#[test]
+fn modf_result_fields_are_available_in_both_frontends() {
+    let stage = GpuShaderStage::Fragment;
+    let py = "@fragment\ndef fs() -> location[vec4, 0]:\n    p = modf(vec2(-1.25, 2.5))\n    return vec4(p.fraction, p.whole)\n";
+    let sexp = "(module (fragment fs () (returns vec4 (location 0))
+        (let p (modf (vec2 -1.25 2.5))) (return (vec4 (. p fraction) (. p whole)))))";
+    for target in targets() {
+        if cfg!(feature = "extended-rendering") {
+            let shader = compile(target, stage, py, "fs");
+            validate(&shader);
+            assert_eq!(shader.code, compile(target, stage, sexp, "fs").code);
+        } else {
+            assert!(Compiler::new(target).unwrap().compile(stage, py, "fs", MAX_SHADER_ARTIFACT_BYTES).is_err());
+        }
+    }
+}

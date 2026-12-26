@@ -175,6 +175,15 @@ where
         self.immutable(t, &id, value);
         id
     }
+    /// WGSL's predeclared modf result has no spellable type. Inference
+    /// keeps the call single-evaluation before projecting both fields.
+    #[cfg(all(feature = "extended-rendering", any(feature = "wgpu", feature = "test-support", test)))]
+    pub(in crate::gpu::backends) fn inferred(&mut self, value: String) -> String {
+        let id = format!("nc_t{}", self.temp);
+        self.temp += 1;
+        self.line(format!("let {id} = {value};"));
+        id
+    }
     /// Declare a typed immutable value using the target's local declaration syntax.
     fn immutable(&mut self, ty: &Ty, name: &str, value: &str) {
         let declaration = self.decl(ty, name);

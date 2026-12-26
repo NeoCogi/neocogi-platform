@@ -188,6 +188,9 @@ macro_rules! builtins {
             /// A checked extended arithmetic operation.
             #[cfg(feature = "extended-rendering")]
             Math(neocogi_platform_contracts::render::shader::ast::Math),
+            /// The only arithmetic intrinsic with an aggregate result.
+            #[cfg(feature = "extended-rendering")]
+            Modf,
         }
         impl From<Builtin> for ProgramBuiltin {
             fn from(op: Builtin) -> Self {
@@ -195,6 +198,8 @@ macro_rules! builtins {
                     $(Builtin::$op => Self::$op,)*
                     #[cfg(feature = "extended-rendering")]
                     Builtin::Math(math) => math.tag(),
+                    #[cfg(feature = "extended-rendering")]
+                    Builtin::Modf => Self::Modf,
                 }
             }
         }
@@ -203,6 +208,8 @@ macro_rules! builtins {
             pub(crate) fn from_tag(tag: ProgramBuiltin) -> Self {
                 match tag {
                     $(ProgramBuiltin::$op => Self::$op,)*
+                    #[cfg(feature = "extended-rendering")]
+                    ProgramBuiltin::Modf => Self::Modf,
                     #[cfg(feature = "extended-rendering")]
                     _ => Self::Math(neocogi_platform_contracts::render::shader::ast::Math::from_tag(tag).expect("checked arithmetic")),
                     #[cfg(not(feature = "extended-rendering"))]

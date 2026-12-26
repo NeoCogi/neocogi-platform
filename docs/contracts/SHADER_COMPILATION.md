@@ -307,8 +307,10 @@ overlap. A single destination swizzle must have distinct lanes.
 
 In extended V2, let `base = 256 - original_function_count`. Source
 structures occupy the low ordinals. The return structure of a writable
-helper uses `base + original_function_ordinal`. This keeps the fixed
-256-entry writer table and charges each source declaration once.
+helper uses `base + original_function_ordinal`. This charges each
+source declaration once within the first 256 ordinals. Extended writers
+also reserve four entries at ordinals 256–259 for the private `modf`
+result types. Compact writers keep their 256-entry table.
 A retained helper must own its result type. An expanded helper can leave
 its private result in the selected program after the call has disappeared.
 These structures cannot be nested, serve as parameters or uniforms,
@@ -386,6 +388,32 @@ boundary in WGSL so out-of-domain literals follow runtime shader rules.
 | `inverse`, `determinant` | Square matrices of sizes 2–4. Return a matrix and a scalar respectively. WGSL inverse uses the transposed cofactor matrix divided by the determinant. Singular input has no portable inverse. |
 | `floatBitsToInt`, `floatBitsToUint`, `intBitsToFloat`, `uintBitsToFloat` | Reinterpret 32-bit components, preserving lane count. |
 | `packSnorm2x16`, `packUnorm2x16`, `packHalf2x16` and corresponding `unpack` operations | Pack a `vec2` into `u32` with X in the low 16 bits. Unpack in the same order. |
+
+The extended profile also accepts `atan(y,x)` as the two-argument
+form of `atan`, with the same operation as `atan2(y,x)`. For `min` and
+`max` the second operand can be a matching scalar. For `clamp` both
+bounds must match the input shape or both must be matching scalars.
+For matching floating inputs `mix` accepts a scalar weight, a matching
+floating weight, or one boolean per component for selection. False
+selects the first input. `normalize`, `dot`, `distance` and `reflect`
+accept scalar floating directions as well as vectors.
+
+`modf` evaluates a float scalar or vector once. Its private structure has
+two fields of that same type. `whole` truncates toward zero and `fraction`
+retains the signed fractional part. In either frontend bind the result to
+a local to reuse both fields. The following returns `(-0.25, 0.5, -1, 2)`.
+
+```lisp
+(let parts (modf (vec2 -1.25 2.5)))
+(return (vec4 (. parts fraction) (. parts whole)))
+```
+
+The Python-like equivalent is `parts = modf(vec2(-1.25, 2.5))` followed
+by `return vec4(parts.fraction, parts.whole)`. The receiving writer
+checks the ordinal against the input width, verifies both member types
+and rejects bindings on the private record. GLSL evaluates its native
+`out` argument before constructing the record. WGSL stores the inferred
+result once and SPIR-V uses `ModfStruct`.
 
 For example, `(mod (vec2 -3.5 3.5) 2.0)` returns `(vec2 0.5 1.5)`.
 Use `(index (inverse basis) 1)` to read the second column.

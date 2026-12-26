@@ -11,6 +11,14 @@ pub const PROGRAM_REVISION: u32 = 2;
 /// Source validation admits 256 structures, functions and resources combined.
 const DECLARATIONS: u32 = 256;
 
+/// One private `modf` result per floating-point width, outside all source
+/// and generated helper ordinals. These can never be declared by name.
+pub const MODF_BASE: u32 = DECLARATIONS;
+/// Size of the nominal structure index used by writers in this profile.
+pub const fn structure_limit(extended: bool) -> usize {
+    if extended { (MODF_BASE + 4) as usize } else { DECLARATIONS as usize }
+}
+
 /// Extended V2 reserves the top nominal structure ordinals for helper
 /// result types in source function order. Every such structure replaces
 /// the declaration slot of its helper in this namespace.
@@ -195,7 +203,7 @@ pub use control::{ControlFlow, FunctionEffects, UniformControl, requires_uniform
 mod expression;
 mod scope;
 mod shape;
-pub use expression::{math::Math, binary_type, builtin_type, valid_constructor};
+pub use expression::{math::Math, binary_type, builtin_type, modf_ordinal, valid_constructor};
 mod layout;
 
 /// Immutable, validated program borrowed for one emission. Both the direct

@@ -105,6 +105,16 @@ fn zero(t: &ProgramTables, id: ExprId) -> bool {
     matches!(t.expression(id).kind,ProgramExprKind::Literal(ProgramLiteral::Float(bits)) if f32::from_bits(bits)==0.)
 }
 
+/// Resolve the aggregate result of `modf`. The private structure's
+/// exact field layout is independently checked during type admission.
+pub fn modf_ordinal(t: &ProgramTables, ids: &[ExprId]) -> Option<u32> {
+    let &[id] = ids else { return None };
+    let input = t.result(id);
+    (input.component() == Some(S::Float)).then_some(MODF_BASE + u32::from(input.width()?) - 1)
+}
+
+/// Resolve scalar, vector and matrix operations. See [`modf_ordinal`]
+/// for the private aggregate operation.
 /// Check exact arity before accessing arguments. Caller also checks texture
 /// provenance, uniform control and the selected stage.
 /// The operands are existing expression IDs in this table, in evaluation
@@ -116,10 +126,11 @@ pub fn builtin_type(t: &ProgramTables, op: I, ids: &[ExprId], extended: bool) ->
     let numeric = width.is_some() && a.component() != Some(S::Bool);
     let vector = matches!(a, T::Vector { scalar: S::Float, .. });
     let same = |n| ids.len() == n && ids.iter().all(|id| t.result(*id) == a);
+    let bounds = |n| ids.len() == n && a.component().is_some_and(|s| ids[1..].iter().all(|&id| t.result(id) == T::Scalar(s)));
     let valid = match op {
         I::Abs => same(1) && numeric && a.component() != Some(S::Uint),
-        I::Min | I::Max => same(2) && numeric,
-        I::Clamp => same(3) && numeric,
+        I::Min | I::Max => (same(2) || (extended && bounds(2))) && numeric,
+        I::Clamp => (same(3) || (extended && bounds(3))) && numeric,
         I::Floor
         | I::Ceil
         | I::Fract
@@ -142,10 +153,17 @@ pub fn builtin_type(t: &ProgramTables, op: I, ids: &[ExprId], extended: bool) ->
         | I::Fwidth
         | I::Length => same(1) && float,
         I::Atan2 | I::Pow => same(2) && float,
-        I::Normalize => same(1) && vector,
-        I::Dot | I::Distance | I::Reflect => same(2) && vector,
+        I::Normalize => same(1) && (vector || (extended && float)),
+        I::Dot | I::Distance | I::Reflect => same(2) && (vector || (extended && float)),
         I::Cross => same(2) && a == lanes(S::Float, 3),
-        I::Mix => same(3) && float,
+        I::Mix => {
+            (same(3)
+                || (extended
+                    && ids.len() == 3
+                    && t.result(ids[1]) == a
+                    && (t.result(ids[2]) == T::Scalar(S::Float) || t.result(ids[2]) == lanes(S::Bool, width?))))
+                && float
+        }
         I::Select => {
             ids.len() == 3 && t.result(ids[1]) == a && width.is_some() && (t.result(ids[2]) == T::Scalar(S::Bool) || t.result(ids[2]) == lanes(S::Bool, width?))
         }
@@ -199,7 +217,7 @@ fn runtime(t: &ProgramTables, e: ProgramExpression, ty: T, extended: bool) -> bo
             | I::Reflect => marker == Some(0),
             I::Clamp => marker == Some(1),
             I::Mix => marker.is_none_or(|index| index == 0),
-            _ if extended && math::Math::from_tag(op).is_some() => marker == Some(0),
+            _ if extended && (op == I::Modf || math::Math::from_tag(op).is_some()) => marker == Some(0),
             _ => marker.is_none(),
         };
     }
@@ -283,6 +301,9 @@ pub(super) fn validate(t: &ProgramTables, e: ProgramExpression, extended: bool) 
         Call { function, args } => {
             let f = t.functions[function.index as usize];
             f.result_type == e.type_id && call_arguments(t, &f, args)
+        }
+        Builtin { op: I::Modf, args } if extended => {
+            matches!(ty, T::Struct { symbol_ordinal, .. } if modf_ordinal(t, t.arguments(args)) == Some(symbol_ordinal))
         }
         Builtin { op, args } => builtin_type(t, op, t.arguments(args), extended) == Some(ty),
     };

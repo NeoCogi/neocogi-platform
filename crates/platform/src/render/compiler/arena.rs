@@ -164,7 +164,11 @@ impl<'a> Builder<'a> {
         };
         let symbol_ordinal = count(i)?;
         #[cfg(feature = "extended-rendering")]
-        let symbol_ordinal = if let Some(owner) = self.source.functions.iter().position(|f| f.outputs.structure == Some(i)) {
+        let symbol_ordinal = if let Some(first) = self.source.modf_base
+            && i >= first
+        {
+            neocogi_platform_contracts::render::shader::ast::MODF_BASE + count(i - first)?
+        } else if let Some(owner) = self.source.functions.iter().position(|f| f.outputs.structure == Some(i)) {
             let base =
                 neocogi_platform_contracts::render::shader::ast::output_structure_base(count(self.source.functions.len())?).ok_or(CompileError::Limit)?;
             base + count(owner)?

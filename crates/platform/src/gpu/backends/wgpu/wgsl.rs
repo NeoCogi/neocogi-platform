@@ -246,12 +246,40 @@ impl Dialect for Writer<'_, Wgsl> {
                 _ => unreachable!(),
             }
         }
+        #[cfg(feature = "extended-rendering")]
+        {
+            if op == Mix && self.m.result(args[2]).scalar() == Some(Scalar::Bool) {
+                return format!("select({}, {}, {})", a[0], a[1], a[2]);
+            }
+            if ty.lanes() > 1 && matches!(op, Min | Max | Clamp | Mix) {
+                // WGSL comparisons require equal widths. The scalar bounds
+                // of clamp are admitted as a pair by the signature checker.
+                for (value, id) in a.iter_mut().zip(args).skip(1) {
+                    if self.m.result(*id).lanes() == 1 {
+                        *value = format!("{}({value})", self.ty(ty));
+                    }
+                }
+            }
+            if self.m.result(args[0]).lanes() == 1 {
+                match op {
+                    Dot => return format!("({} * {})", a[0], a[1]),
+                    Normalize => return format!("sign({})", a[0]),
+                    Reflect => return format!("reflect(vec2<f32>({}, 0.0), vec2<f32>({}, 0.0)).x", a[0], a[1]),
+                    _ => {}
+                }
+            }
+        }
         if op == Select {
             return format!("select({}, {}, {})", a[0], a[1], a[2]);
         }
         let name = match op {
             #[cfg(feature = "extended-rendering")]
             Math(op) => return self.math(op, args, ty, a),
+            #[cfg(feature = "extended-rendering")]
+            Modf => {
+                let value = self.inferred(format!("modf({})", a[0]));
+                return format!("{}({value}.fract, {value}.whole)", self.ty(ty));
+            }
             Abs => "abs",
             Min => "min",
             Max => "max",

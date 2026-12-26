@@ -1163,6 +1163,21 @@ impl Writer<'_> {
             b.op(Op::Label, &[merge]);
             return self.value(b, Op::Phi, t, &[read, after, empty, before]);
         }
+        #[cfg(feature = "extended-rendering")]
+        let op = if op == Mix && self.m.result(args[2]).scalar() == Some(Scalar::Bool) {
+            // Boolean mix chooses components without touching unselected bits.
+            Select
+        } else {
+            op
+        };
+        #[cfg(feature = "extended-rendering")]
+        if t.lanes() > 1 && matches!(op, Min | Max | Clamp | Mix) {
+            for (value, id) in values.iter_mut().zip(args).skip(1) {
+                if self.m.result(*id).lanes() == 1 {
+                    *value = self.splat(b, *value, t);
+                }
+            }
+        }
         if op == Select {
             let mut cond = values[2];
             if self.m.result(args[2]).lanes() == 1 && t.lanes() > 1 {
@@ -1178,6 +1193,8 @@ impl Writer<'_> {
             Dpdx => Some(Op::DPdx),
             Dpdy => Some(Op::DPdy),
             Fwidth => Some(Op::Fwidth),
+            #[cfg(feature = "extended-rendering")]
+            Dot if self.m.result(args[0]).lanes() == 1 => Some(Op::FMul),
             Dot => Some(Op::Dot),
             All => Some(Op::All),
             Any => Some(Op::Any),
@@ -1210,6 +1227,8 @@ impl Writer<'_> {
                 Scalar::Sint => Glsl::SClamp,
                 _ => Glsl::UClamp,
             },
+            #[cfg(feature = "extended-rendering")]
+            Modf => Glsl::ModfStruct,
             Floor => Glsl::Floor,
             Ceil => Glsl::Ceil,
             Fract => Glsl::Fract,
@@ -1230,6 +1249,8 @@ impl Writer<'_> {
             Log2 => Glsl::Log2,
             Pow => Glsl::Pow,
             Cross => Glsl::Cross,
+            #[cfg(feature = "extended-rendering")]
+            Normalize if t.lanes() == 1 => Glsl::FSign,
             Normalize => Glsl::Normalize,
             Length => Glsl::Length,
             Distance => Glsl::Distance,

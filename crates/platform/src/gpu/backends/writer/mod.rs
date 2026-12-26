@@ -43,6 +43,9 @@ impl Field {
 #[cfg(feature = "extended-rendering")]
 const MAX_BINDINGS: usize = crate::render::shader::BindingLimits::profile(true).total() as usize;
 
+/// Profile-dependent index includes reserved arithmetic result records.
+const STRUCTURES: usize = neocogi_platform_contracts::render::shader::ast::structure_limit(cfg!(feature = "extended-rendering"));
+
 /// Index support shared by text and binary emission.
 pub(super) struct Context<'a> {
     /// Validated source, owned by the caller until emission completes.
@@ -59,7 +62,7 @@ pub(super) struct Context<'a> {
     /// One native cache key per type. Ordering never depends on the row ID.
     keys: Vec<Ty>,
     /// Original structure ordinal to retained declaration.
-    structures: [Option<TypeId>; 256],
+    structures: [Option<TypeId>; STRUCTURES],
 }
 impl<'a> Context<'a> {
     /// Retain no module, frontend or mutable compile session.
@@ -67,7 +70,7 @@ impl<'a> Context<'a> {
         let rows = view.tables();
         let mut keys = Vec::new();
         keys.try_reserve_exact(rows.types.len()).map_err(|_| CompileError::Allocation)?;
-        let mut structures = [None; 256];
+        let mut structures = [None; STRUCTURES];
         for (i, ty) in rows.types.iter().enumerate() {
             let id = TypeId { index: i as u32 };
             if let ProgramType::Struct { symbol_ordinal, .. } = ty.kind {

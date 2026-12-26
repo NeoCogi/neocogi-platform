@@ -80,7 +80,7 @@ pub(super) fn validate(t: &ProgramTables, h: &ProgramHeader, extended: bool) -> 
                 )
             }
             T::Struct { fields: members, symbol_ordinal } => {
-                require(symbol_ordinal < DECLARATIONS && previous.is_none_or(|old| old < symbol_ordinal))?;
+                require((symbol_ordinal as usize) < structure_limit(extended) && previous.is_none_or(|old| old < symbol_ordinal))?;
                 previous = Some(symbol_ordinal);
                 structures = symbol_ordinal + 1;
                 require(members.first as usize == fields && (1..=64).contains(&members.count))?;
@@ -206,8 +206,8 @@ pub(super) fn validate(t: &ProgramTables, h: &ProgramHeader, extended: bool) -> 
 }
 
 /// The type and function spans have already been checked. The top
-/// ordinals belong exclusively to flat result records, one per original
-/// helper. Expansion can remove an owner while retaining its record.
+/// source ordinals belong to helper results. An owner may have been
+/// expanded away. Four further slots identify the private `modf` types.
 fn output_records(t: &ProgramTables, h: &ProgramHeader, resources: u32) -> Result<()> {
     let base = output_structure_base(h.original_function_count).ok_or(NC_E_INVALID_ARG)?;
     let mut ordinary = 0;
@@ -232,7 +232,16 @@ fn output_records(t: &ProgramTables, h: &ProgramHeader, resources: u32) -> Resul
             T::Array { element_type, .. } => require(!generated(element_type))?,
             T::Struct { fields, symbol_ordinal } => {
                 let result = symbol_ordinal >= base;
-                if result {
+                if symbol_ordinal >= MODF_BASE {
+                    // The bounds check in the first pass guarantees width
+                    // 1 through 4. This namespace has no function owner.
+                    let width = (symbol_ordinal - MODF_BASE + 1) as u8;
+                    require(fields.count == 2)?;
+                    for member in t.members(fields) {
+                        let ty = t.kind(member.type_id);
+                        require(ty.component() == Some(S::Float) && ty.width() == Some(width))?;
+                    }
+                } else if result {
                     let owner = symbol_ordinal - base;
                     require(fields.count <= 17 && owner != t.functions[h.entry.index as usize].symbol_ordinal)?;
                     require(owners[owner as usize].is_none_or(|id| id.index as usize == i))?;

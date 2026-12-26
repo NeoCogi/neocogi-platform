@@ -345,6 +345,7 @@ fn every_variant_crosses_the_generated_method_buffers() {
         ProgramBuiltin::Dimensions,
         ProgramBuiltin::All,
         ProgramBuiltin::Any,
+        ProgramBuiltin::Modf,
     ]
     .into_iter()
     .chain(Math::ALL.iter().map(|op| op.tag()))

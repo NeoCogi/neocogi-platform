@@ -195,6 +195,8 @@ enum ProgramBuiltin: u8 {
     UnpackUnorm2x16,
     /// Decode binary16 halves in low-to-high order.
     UnpackHalf2x16,
+    /// Fraction and whole parts as a private two-field result record.
+    Modf,
 }
 
 /// Operation of one typed expression. Children precede their sole parent.

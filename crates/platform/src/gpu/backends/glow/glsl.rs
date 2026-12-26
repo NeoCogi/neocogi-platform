@@ -242,6 +242,14 @@ impl Dialect for Writer<'_, Glsl> {
         let name = match op {
             #[cfg(feature = "extended-rendering")]
             Math(op) => op.name(),
+            #[cfg(feature = "extended-rendering")]
+            Modf => {
+                // Finish the native out write before reading the whole part.
+                let input = self.m.result(args[0]);
+                let whole = self.temporary(input, None);
+                let fraction = self.snapshot(input, &format!("modf({}, {whole})", a[0]));
+                return format!("{}({fraction}, {whole})", self.ty(ty));
+            }
             Abs => "abs",
             Min => "min",
             Max => "max",

@@ -80,21 +80,21 @@ fn existing_application_contracts() {
         assembly::MODULE_ID,
         &assembly::ABI_FINGERPRINT,
         "0efe651a59b154dfad40391db3c2d8f5",
-        "1e7b403c668d31b466e4a0fc2af35d19c7431de427c5d818a31acb734269aa31",
+        "332676f8995df8d469a27abb31e1a5469bdaaab2dab76513d8d620f528e22e56",
     );
     check(
         backend::MODULE_ID,
         &backend::ABI_FINGERPRINT,
         "d0fab4e068775ab2934ebebe00a95c95",
-        "5772df7e6e14668a8ec24f938a0c0334626da95d8d507ad085b3303d328bd5f4",
+        "b47add58c6a67fa12d2c69f412a4a0bd4bb351c1d3fd310a95090d7d032e79df",
     );
     interface::<backend::IRenderBackendAbi>(
         "272c7b90f2b5596290e3a36e52f659fc",
-        "bad7c94cbd8bbf82d40f79326bfd305e54ca6aa2b397198f0231cf4c23ab339d",
+        "94b598bf11e8cc775f26eed5c0a4125493b1134cdfd4f1e5d1c7a46741dcd6bf",
     );
     interface::<backend::IRenderDeviceResultAbi>(
         "1dfcd69778a3532e8d1f804c1b78294a",
-        "f0262458173b774becbff9b25fab7a7b169462477749440e3cc09773bf19a1fd",
+        "9f5443effe24cf3e5e7fcc8eba10a1a5b657379c773e13135ced8b2d0aa0add3",
     );
     interface::<abi::IRenderDeviceAbi>(
         "89699fd561565ab1a18acba74ee13999",
@@ -114,6 +114,6 @@ fn existing_application_contracts() {
     );
     interface::<assembly::IWindowAttachmentFactoryAbi>(
         "76053a13815f54e5b25612b8ea9a7564",
-        "1b03855113a6c67451367adf969321f3b5bb5bbf10f4d9554f366228fe1ff754",
+        "6bcaaaca403c36dc0dfc8e9d31029ed53bc1c0b93226133e86e11dc828f9ed03",
     );
 }

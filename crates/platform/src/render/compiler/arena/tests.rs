@@ -644,3 +644,41 @@ fn extended_math_rechecks_the_wire_contract() {
         assert_eq!(ProgramView::new(header, &t).err(), Some(NC_E_INVALID_ARG));
     }
 }
+
+/// Private modf records occupy their own domain, independent of helper
+/// and source declarations. Mutating a same-shaped ordinary result into
+/// an intrinsic result must fail before writer dispatch.
+#[cfg(feature = "extended-rendering")]
+#[test]
+fn modf_result_requires_the_exact_private_type() {
+    let source = "(module
+        (struct Pair (fraction vec2) (whole vec2))
+        (fragment fs () (returns vec4 (location 0))
+            (let a (modf (vec2 -1.5 1.5)))
+            (let b (Pair (. a fraction) (. a whole)))
+            (return (vec4 (. b fraction) (. b whole)))))";
+    let checked = Module::validate(&syntax::parse(source).unwrap()).unwrap();
+    let selected = select::freeze(&optimize::run(&checked.rows).unwrap(), 0, GpuShaderStage::Fragment, "fs").unwrap();
+    let (header, mut t) = ProgramTables::read(&ComArc::<IShaderProgramV2Abi>::new(selected)).unwrap();
+    ProgramView::new(header, &t).unwrap();
+    assert_eq!(ProgramView::for_writer(header, &t, false).err(), Some(NC_E_INVALID_ARG));
+    let i = t
+        .expressions
+        .iter()
+        .position(|e| matches!(e.kind, ProgramExprKind::Builtin { op: ProgramBuiltin::Modf, .. }))
+        .unwrap();
+    let j = t.expressions[i].type_id.index as usize;
+    let ProgramType::Struct { fields, symbol_ordinal } = t.types[j].kind else {
+        unreachable!()
+    };
+    assert_eq!(symbol_ordinal, 257);
+    for ordinal in [1, 255, 256, 258, 260] {
+        t.types[j].kind = ProgramType::Struct { fields, symbol_ordinal: ordinal };
+        assert_eq!(ProgramView::new(header, &t).err(), Some(NC_E_INVALID_ARG));
+    }
+    t.types[j].kind = ProgramType::Struct { fields, symbol_ordinal };
+    t.fields[fields.first as usize].binding = t.functions[0].result_binding;
+    assert_eq!(ProgramView::new(header, &t).err(), Some(NC_E_INVALID_ARG));
+    t.fields[fields.first as usize].binding = None.into();
+    ProgramView::new(header, &t).unwrap();
+}
