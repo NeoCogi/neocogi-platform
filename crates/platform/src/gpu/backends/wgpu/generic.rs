@@ -26,6 +26,44 @@ fn sampled_format(format: GpuTextureFormat) -> Option<wgpu::TextureFormat> {
         GpuTextureFormat::Rgba8Unorm => wgpu::TextureFormat::Rgba8Unorm,
         GpuTextureFormat::Rgba8Srgb => wgpu::TextureFormat::Rgba8UnormSrgb,
         #[cfg(feature = "extended-rendering")]
+        GpuTextureFormat::R8Sint => wgpu::TextureFormat::R8Sint,
+        #[cfg(feature = "extended-rendering")]
+        GpuTextureFormat::R8Uint => wgpu::TextureFormat::R8Uint,
+        #[cfg(feature = "extended-rendering")]
+        GpuTextureFormat::R16Sint => wgpu::TextureFormat::R16Sint,
+        #[cfg(feature = "extended-rendering")]
+        GpuTextureFormat::R16Uint => wgpu::TextureFormat::R16Uint,
+        #[cfg(feature = "extended-rendering")]
+        GpuTextureFormat::R32Sint => wgpu::TextureFormat::R32Sint,
+        #[cfg(feature = "extended-rendering")]
+        GpuTextureFormat::R32Uint => wgpu::TextureFormat::R32Uint,
+        #[cfg(feature = "extended-rendering")]
+        GpuTextureFormat::Rg8Sint => wgpu::TextureFormat::Rg8Sint,
+        #[cfg(feature = "extended-rendering")]
+        GpuTextureFormat::Rg8Uint => wgpu::TextureFormat::Rg8Uint,
+        #[cfg(feature = "extended-rendering")]
+        GpuTextureFormat::Rg16Sint => wgpu::TextureFormat::Rg16Sint,
+        #[cfg(feature = "extended-rendering")]
+        GpuTextureFormat::Rg16Uint => wgpu::TextureFormat::Rg16Uint,
+        #[cfg(feature = "extended-rendering")]
+        GpuTextureFormat::Rg32Sint => wgpu::TextureFormat::Rg32Sint,
+        #[cfg(feature = "extended-rendering")]
+        GpuTextureFormat::Rg32Uint => wgpu::TextureFormat::Rg32Uint,
+        #[cfg(feature = "extended-rendering")]
+        GpuTextureFormat::Rgba8Sint => wgpu::TextureFormat::Rgba8Sint,
+        #[cfg(feature = "extended-rendering")]
+        GpuTextureFormat::Rgba8Uint => wgpu::TextureFormat::Rgba8Uint,
+        #[cfg(feature = "extended-rendering")]
+        GpuTextureFormat::Rgba16Sint => wgpu::TextureFormat::Rgba16Sint,
+        #[cfg(feature = "extended-rendering")]
+        GpuTextureFormat::Rgba16Uint => wgpu::TextureFormat::Rgba16Uint,
+        #[cfg(feature = "extended-rendering")]
+        GpuTextureFormat::Rgba32Sint => wgpu::TextureFormat::Rgba32Sint,
+        #[cfg(feature = "extended-rendering")]
+        GpuTextureFormat::Rgba32Uint => wgpu::TextureFormat::Rgba32Uint,
+        #[cfg(feature = "extended-rendering")]
+        GpuTextureFormat::Rgb10A2Uint => wgpu::TextureFormat::Rgb10a2Uint,
+        #[cfg(feature = "extended-rendering")]
         GpuTextureFormat::R8Unorm => wgpu::TextureFormat::R8Unorm,
         #[cfg(feature = "extended-rendering")]
         GpuTextureFormat::Rg8Unorm => wgpu::TextureFormat::Rg8Unorm,
@@ -935,14 +973,22 @@ impl Executor {
                             min_binding_size: NonZeroU64::new(u64::from(byte_len)),
                         },
                     });
-                } else if matches!(binding.kind, GpuBindingKind::SampledTexture(_)) && texture_group(binding.stage) == group as u32 {
+                } else if let GpuBindingKind::SampledTexture(_sampled) = binding.kind
+                    && texture_group(binding.stage) == group as u32
+                {
                     let filterable = key.filterable(binding.stage, binding.slot);
                     entries.push(wgpu::BindGroupLayoutEntry {
                         binding: binding.slot * 2,
                         visibility,
                         count: None,
                         ty: wgpu::BindingType::Texture {
-                            sample_type: wgpu::TextureSampleType::Float { filterable },
+                            sample_type: match _sampled.sample {
+                                #[cfg(feature = "extended-rendering")]
+                                GpuSampleType::Sint => wgpu::TextureSampleType::Sint,
+                                #[cfg(feature = "extended-rendering")]
+                                GpuSampleType::Uint => wgpu::TextureSampleType::Uint,
+                                _ => wgpu::TextureSampleType::Float { filterable },
+                            },
                             view_dimension: wgpu::TextureViewDimension::D2,
                             multisampled: false,
                         },

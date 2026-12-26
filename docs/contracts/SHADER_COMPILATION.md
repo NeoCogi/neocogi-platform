@@ -99,6 +99,7 @@ the native entry.
 | `(struct NAME (FIELD TYPE [ATTRS...])...)` | Ordered value structure; referenced types are declared first. |
 | `(uniform NAME TYPE STAGE SLOT)` | Named uniform block, or an ordinary value in the extended profile. The resulting block must fit 16 KiB. |
 | `(texture NAME STAGE SLOT [COUNT])` | Read-only float 2D texture with a paired sampler. Extended rendering accepts an optional count of consecutive pairs. |
+| `(texture_i32 NAME STAGE SLOT [COUNT])`, `(texture_u32 NAME STAGE SLOT [COUNT])` | Extended signed and unsigned 2D textures. The suffix denotes the shader component type for all integer storage widths. |
 | `(fn NAME (PARAMS...) (returns TYPE) BODY...)` | Helper with forward calls and no recursion. Extended builds permit calls to `void` helpers. |
 | `(vertex NAME (PARAMS...) (returns TYPE [ATTRS...]) BODY...)` | Vertex entry requiring exactly one position builtin. |
 | `(fragment NAME (PARAMS...) (returns TYPE [ATTRS...]) BODY...)` | Compact fragment entries return one vec4 at location zero. Extended builds allow sparse color outputs, depth, both, or an unbound `void`. |
@@ -692,6 +693,36 @@ pairs and four blocks. Extended rendering has 16 pairs and 12 blocks.
 Check the device's [binding limits](GPU_RENDERING.md) at import.
 Stage-crossing resource use rejects.
 
+### Integer textures
+
+Use `texture_i32` for signed integer texels and `texture_u32` for unsigned
+integer texels. A read returns `ivec4` or `uvec4`, including when the
+underlying component is 8 or 16 bits. Size queries return `uvec2`
+for either class. Each declared array and helper parameter has one
+fixed sample type. Here a helper reads an unsigned image from a pair.
+
+```lisp
+(module
+  (texture_u32 ids fragment 1 2)
+  (fn read_id ((t texture_u32) (p ivec2)) (returns u32)
+    (return (. (load t p) x)))
+  (fragment fs () (returns vec4 (location 0))
+    (let id (read_id (index ids 1) (ivec2 0)))
+    (return (vec4 (select 0.0 1.0 (== id 17u))))))
+```
+
+The Python declaration is `ids: texture_u32[fragment, 1, 2]`.
+`load`, `load-offset` and `dimensions` work on all three targets.
+GLSL ES and SPIR-V also support the sampling operations with a nearest
+sampler. WGSL has no integer overload for these sampler operations.
+The WGSL writer and report reader reject a selected integer declaration
+with `uses_sample`, including a call made through a helper. An unused entry
+containing that operation leaves a load-only entry usable.
+
+Swizzle and zero guards operate directly on integer components. For
+instance an out-of-bounds unsigned load produces four zeroes even if
+the view forces an alpha of one. This keeps IDs above 16,777,216 exact.
+
 ### Arrays of paired textures
 
 With `extended-rendering`, `(texture images fragment 13 3)` reserves
@@ -714,7 +745,8 @@ integer constant within the array. Reading an entire multi-element
 declaration as a scalar image, using a dynamic index or attempting to
 store a sampler in a value array fails before native compilation.
 
-An extended helper can take an immutable `texture` parameter. Supply a
+An extended helper can take an immutable `texture`, `texture_i32` or
+`texture_u32` parameter. Supply a
 single declaration, a constant array element or a texture parameter of
 the calling helper. The same function can read different slots at different
 call sites.

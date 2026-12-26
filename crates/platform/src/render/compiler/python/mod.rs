@@ -311,7 +311,7 @@ impl<'a> Parser<'a> {
         let token = self.next();
         let kind = match token.kind {
             Kind::Word("uniform") => "uniform",
-            Kind::Word("texture") => "texture",
+            Kind::Word(word) if super::check::texture_type(word).is_some() => word,
             _ => {
                 return Err(Diagnostic {
                     offset: token.offset,
@@ -328,7 +328,7 @@ impl<'a> Parser<'a> {
         values.push(self.attribute_argument()?);
         self.expect(Kind::Symbol(","), "expected ',' before resource slot")?;
         values.push(self.attribute_argument()?);
-        if cfg!(feature = "extended-rendering") && kind == "texture" && self.take(Kind::Symbol(",")) {
+        if cfg!(feature = "extended-rendering") && kind != "uniform" && self.take(Kind::Symbol(",")) {
             values.push(self.attribute_argument()?);
         }
         self.expect(Kind::Symbol("]"), "expected ']' after resource annotation")?;

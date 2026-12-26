@@ -14,7 +14,7 @@ impl Outputs {
     pub(super) fn parameter<'b, 's>(&mut self, kind: &str, slot: usize, p: &'b [Node<'s>]) -> Result<&'b [Node<'s>], Diagnostic> {
         let Some([mode]) = p.get(2).and_then(|a| a.list().ok()) else { return Ok(p) };
         let Ok(mode @ ("out" | "inout")) = mode.atom() else { return Ok(p) };
-        if slot >= 16 || kind != "fn" || p.len() != 3 || p[1].atom().ok() == Some("texture") {
+        if slot >= 16 || kind != "fn" || p.len() != 3 || p[1].atom().ok().and_then(texture_type).is_some() {
             return Err(p[2].error("out and inout are only valid on unbound helper value parameters"));
         }
         self.writable |= 1 << slot;

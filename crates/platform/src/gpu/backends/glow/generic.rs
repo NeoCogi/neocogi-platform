@@ -27,7 +27,7 @@ fn unpack_slice(data: &[u8], _element: u32) -> Result<&[u8], String> {
     {
         let alignment = match _element {
             glow::BYTE | glow::UNSIGNED_BYTE => 1,
-            glow::HALF_FLOAT => 2,
+            glow::SHORT | glow::UNSIGNED_SHORT | glow::HALF_FLOAT => 2,
             _ => 4,
         };
         if !data.as_ptr().addr().is_multiple_of(alignment) || !data.len().is_multiple_of(alignment) {
@@ -43,6 +43,44 @@ fn sampled_format(format: GpuTextureFormat) -> Option<(u32, u32, u32)> {
     Some(match format {
         GpuTextureFormat::Rgba8Unorm => (glow::RGBA8, glow::RGBA, glow::UNSIGNED_BYTE),
         GpuTextureFormat::Rgba8Srgb => (glow::SRGB8_ALPHA8, glow::RGBA, glow::UNSIGNED_BYTE),
+        #[cfg(feature = "extended-rendering")]
+        GpuTextureFormat::R8Sint => (glow::R8I, glow::RED_INTEGER, glow::BYTE),
+        #[cfg(feature = "extended-rendering")]
+        GpuTextureFormat::R8Uint => (glow::R8UI, glow::RED_INTEGER, glow::UNSIGNED_BYTE),
+        #[cfg(feature = "extended-rendering")]
+        GpuTextureFormat::R16Sint => (glow::R16I, glow::RED_INTEGER, glow::SHORT),
+        #[cfg(feature = "extended-rendering")]
+        GpuTextureFormat::R16Uint => (glow::R16UI, glow::RED_INTEGER, glow::UNSIGNED_SHORT),
+        #[cfg(feature = "extended-rendering")]
+        GpuTextureFormat::R32Sint => (glow::R32I, glow::RED_INTEGER, glow::INT),
+        #[cfg(feature = "extended-rendering")]
+        GpuTextureFormat::R32Uint => (glow::R32UI, glow::RED_INTEGER, glow::UNSIGNED_INT),
+        #[cfg(feature = "extended-rendering")]
+        GpuTextureFormat::Rg8Sint => (glow::RG8I, glow::RG_INTEGER, glow::BYTE),
+        #[cfg(feature = "extended-rendering")]
+        GpuTextureFormat::Rg8Uint => (glow::RG8UI, glow::RG_INTEGER, glow::UNSIGNED_BYTE),
+        #[cfg(feature = "extended-rendering")]
+        GpuTextureFormat::Rg16Sint => (glow::RG16I, glow::RG_INTEGER, glow::SHORT),
+        #[cfg(feature = "extended-rendering")]
+        GpuTextureFormat::Rg16Uint => (glow::RG16UI, glow::RG_INTEGER, glow::UNSIGNED_SHORT),
+        #[cfg(feature = "extended-rendering")]
+        GpuTextureFormat::Rg32Sint => (glow::RG32I, glow::RG_INTEGER, glow::INT),
+        #[cfg(feature = "extended-rendering")]
+        GpuTextureFormat::Rg32Uint => (glow::RG32UI, glow::RG_INTEGER, glow::UNSIGNED_INT),
+        #[cfg(feature = "extended-rendering")]
+        GpuTextureFormat::Rgba8Sint => (glow::RGBA8I, glow::RGBA_INTEGER, glow::BYTE),
+        #[cfg(feature = "extended-rendering")]
+        GpuTextureFormat::Rgba8Uint => (glow::RGBA8UI, glow::RGBA_INTEGER, glow::UNSIGNED_BYTE),
+        #[cfg(feature = "extended-rendering")]
+        GpuTextureFormat::Rgba16Sint => (glow::RGBA16I, glow::RGBA_INTEGER, glow::SHORT),
+        #[cfg(feature = "extended-rendering")]
+        GpuTextureFormat::Rgba16Uint => (glow::RGBA16UI, glow::RGBA_INTEGER, glow::UNSIGNED_SHORT),
+        #[cfg(feature = "extended-rendering")]
+        GpuTextureFormat::Rgba32Sint => (glow::RGBA32I, glow::RGBA_INTEGER, glow::INT),
+        #[cfg(feature = "extended-rendering")]
+        GpuTextureFormat::Rgba32Uint => (glow::RGBA32UI, glow::RGBA_INTEGER, glow::UNSIGNED_INT),
+        #[cfg(feature = "extended-rendering")]
+        GpuTextureFormat::Rgb10A2Uint => (glow::RGB10_A2UI, glow::RGBA_INTEGER, glow::UNSIGNED_INT_2_10_10_10_REV),
         #[cfg(feature = "extended-rendering")]
         GpuTextureFormat::R8Unorm => (glow::R8, glow::RED, glow::UNSIGNED_BYTE),
         #[cfg(feature = "extended-rendering")]

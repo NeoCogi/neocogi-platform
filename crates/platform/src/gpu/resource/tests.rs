@@ -664,7 +664,10 @@ fn malformed_shapes_and_overflowing_uploads_reject_before_state_changes() {
     for desc in [
         GpuTextureDesc::sampled_2d(Size { width: 0, height: 1 }, GpuTextureFormat::Rgba8Unorm, GpuBufferUpdate::Static),
         GpuTextureDesc::sampled_2d(Size { width: 1, height: 1 }, GpuTextureFormat(255), GpuBufferUpdate::Static),
-        GpuTextureDesc::sampled_2d(Size { width: 1, height: 1 }, GpuTextureFormat::R32Uint, GpuBufferUpdate::Static),
+        GpuTextureDesc {
+            mip_count: 2,
+            ..GpuTextureDesc::sampled_2d(Size { width: 1, height: 1 }, GpuTextureFormat::R32Uint, GpuBufferUpdate::Static)
+        },
         GpuTextureDesc::sampled_2d(Size { width: 1, height: 1 }, GpuTextureFormat::Stencil8, GpuBufferUpdate::Static),
     ] {
         assert!(

@@ -2598,3 +2598,58 @@ fn check_selection_charge(format: GpuTextureFormat, reservation: u64) {
     device.cancel_view(view.as_com_mut()).into_result().unwrap();
     assert_eq!(device.live_bytes(factory.as_com_ref()).unwrap(), used);
 }
+
+/// Bind once, then change only the pipeline. A previously valid integer
+/// binding cannot satisfy the other signedness, even with zero instances.
+#[cfg(feature = "extended-rendering")]
+#[test]
+fn integer_texture_bindings_follow_pipeline_switches() {
+    let mut device = Fixture::new(crate::gpu::testing::Core::new()).unwrap();
+    let (_controller, factory) = resource_group(&mut device, Default::default());
+    let stage = GpuShaderStage::Fragment;
+    let mut pipeline = |word: &str, sample| {
+        make_pipeline(
+            &mut device,
+            &factory,
+            &format!(
+                "(module ({word} image fragment 0)
+          (vertex vs ((i u32 (builtin vertex_index))) (returns vec4 (builtin position)) (return (vec4 (f32 i) 0.0 0.5 1.0)))
+          (fragment fs () (returns vec4 (location 0)) (return (vec4 (load image (ivec2 0))))))"
+            ),
+            vec![],
+            vec![],
+            vec![GpuShaderBinding {
+                stage,
+                slot: 0,
+                kind: GpuBindingKind::SampledTexture(GpuSampledType {
+                    dimension: GpuTextureDimension::D2,
+                    sample,
+                }),
+            }],
+        )
+    };
+    let signed = pipeline("texture_i32", GpuSampleType::Sint);
+    let unsigned = pipeline("texture_u32", GpuSampleType::Uint);
+    let sampler = device.create_sampler(factory.as_com_ref(), Default::default()).into_result().unwrap();
+    for (format, first, second) in [(GpuTextureFormat::R8Sint, &signed, &unsigned), (GpuTextureFormat::R8Uint, &unsigned, &signed)] {
+        let desc = GpuTextureDesc::sampled_2d(Size { width: 1, height: 1 }, format, GpuBufferUpdate::Dynamic);
+        let texture = device
+            .create_texture(factory.as_com_ref(), desc, neocogi_com_sdk::ComOption::None)
+            .into_result()
+            .unwrap();
+        for instances in [0, 1] {
+            let mut frame = device.begin_frame().into_result().unwrap();
+            let mut view = device.begin_view(frame.as_com_mut(), root(), factory.as_com_ref()).into_result().unwrap();
+            device
+                .bind_texture(view.as_com_mut(), stage, 0, texture.as_com_ref(), Default::default(), sampler.as_com_ref())
+                .into_result()
+                .unwrap();
+            device.bind_pipeline(view.as_com_mut(), first.as_com_ref()).into_result().unwrap();
+            device.draw(view.as_com_mut(), 3, instances, 0).into_result().unwrap();
+            device.bind_pipeline(view.as_com_mut(), second.as_com_ref()).into_result().unwrap();
+            assert_eq!(device.draw(view.as_com_mut(), 3, instances, 0).into_result(), Err(NC_E_INVALID_ARG));
+            assert_eq!(device.view_state(frame.as_com_mut()).into_result(), Ok(RenderViewState::Rejected));
+            device.abort_frame(frame.as_com_mut()).into_result().unwrap();
+        }
+    }
+}

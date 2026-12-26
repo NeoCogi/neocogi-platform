@@ -160,15 +160,19 @@ impl Dialect for Writer<'_, Glsl> {
                 let name = crate::gpu::resource::metadata::gl_name(self.m.view.header().stage, row);
                 self.line(format!("uniform highp uvec4 {name};"));
             }
-            self.line("float nc_channel(vec4 v, uint c) { return c < 4u ? v[c & 3u] : float(c - 4u); }");
-            self.line("vec4 nc_channels(vec4 v, uint p) { return vec4(nc_channel(v, p & 7u), nc_channel(v, (p >> 3u) & 7u), nc_channel(v, (p >> 6u) & 7u), nc_channel(v, p >> 9u)); }");
+            self.channel_functions();
         }
         for &r in self.m.bindings() {
             let name = self.resource_name(r);
             let ty = self.m.ty(r.type_id);
-            if matches!(ty, Ty::Texture(..)) {
+            if let Ty::Texture(sampled, _) = ty {
+                let prefix = match super::writer::sample_scalar(*sampled) {
+                    Scalar::Sint => "i",
+                    Scalar::Uint => "u",
+                    _ => "",
+                };
                 let precision = if cfg!(feature = "extended-rendering") { "highp " } else { "" };
-                self.line(format!("uniform {precision}sampler2D {name};"));
+                self.line(format!("uniform {precision}{prefix}sampler2D {name};"));
             } else {
                 self.line(format!("layout(std140) uniform {} {{ {} {name}; }};", block_name(&r), self.ty(ty)));
             }

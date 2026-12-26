@@ -110,9 +110,17 @@ impl TextureOp {
     /// instructions even when the tables came from another compiler.
     pub(super) fn result(self, t: &ProgramTables, ids: &[ExprId], extended: bool) -> Option<T> {
         let (&first, args) = ids.split_first()?;
-        if !matches!(t.result(first), T::Texture { .. }) {
+        use crate::render::abi::GpuSampleType;
+        let T::Texture { sampled, .. } = t.result(first) else { return None };
+        if !sampled.valid_shader_type(extended) {
             return None;
         }
+        let scalar = match sampled.sample {
+            GpuSampleType::Float => S::Float,
+            GpuSampleType::Sint => S::Sint,
+            GpuSampleType::Uint => S::Uint,
+            _ => return None,
+        };
         let (op, args) = if let Some(op) = self.without_offset() {
             let (&offset, rest) = args.split_last()?;
             if !extended || !Self::valid_offset(t, offset, 2) {
@@ -136,6 +144,6 @@ impl TextureOp {
             }
             _ => false,
         };
-        valid.then_some(if self == Self::Dimensions { lanes(S::Uint, 2) } else { lanes(S::Float, 4) })
+        valid.then_some(if self == Self::Dimensions { lanes(S::Uint, 2) } else { lanes(scalar, 4) })
     }
 }

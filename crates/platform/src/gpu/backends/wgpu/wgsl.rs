@@ -46,6 +46,16 @@ pub(crate) fn emit(
 fn encode(view: ProgramView<'_>, limit: usize, _layout: crate::render::compiler::variant::Layout) -> Result<String, CompileError> {
     #[cfg(feature = "extended-rendering")]
     {
+        // WGSL supports integer loads and size queries. It has no
+        // sampler overload for a signed or unsigned color texture.
+        for id in 0..view.tables().resources.len() {
+            if let Some(info) = view.sampled_texture(id as u32)
+                && info.uses_sample
+                && info.sampled.sample != crate::render::abi::GpuSampleType::Float
+            {
+                return Err(CompileError::Invalid("WGSL integer textures require load or dimensions".into()));
+            }
+        }
         if view.writes_builtin(ProgramBuiltinIo::PointSize) {
             return Err(CompileError::Invalid("WGSL vertex shaders cannot output point_size".into()));
         }
@@ -142,17 +152,17 @@ impl Dialect for Writer<'_, Wgsl> {
         }
         #[cfg(feature = "extended-rendering")]
         if self.m.has_textures() {
-            self.line("fn nc_channel(v: vec4<f32>, c: u32) -> f32 { return select(v[c & 3u], f32(c & 1u), c >= 4u); }");
-            self.line("fn nc_channels(v: vec4<f32>, p: u32) -> vec4<f32> { return vec4<f32>(nc_channel(v, p & 7u), nc_channel(v, (p >> 3u) & 7u), nc_channel(v, (p >> 6u) & 7u), nc_channel(v, p >> 9u)); }");
+            self.channel_functions();
         }
         for &r in self.m.bindings() {
             let i = r.symbol_ordinal;
             let name = self.resource_name(r);
             let ty = self.m.ty(r.type_id);
             let group = if r.stage == GpuShaderStage::Vertex { 0 } else { 2 };
-            if matches!(ty, Ty::Texture(..)) {
+            if let Ty::Texture(sampled, _) = ty {
+                let scalar = self.scalar(super::writer::sample_scalar(*sampled));
                 self.line(format!(
-                    "@group({group}) @binding({}) var {name}: texture_2d<f32>;\n@group({group}) @binding({}) var nc_sampler{i}: sampler;",
+                    "@group({group}) @binding({}) var {name}: texture_2d<{scalar}>;\n@group({group}) @binding({}) var nc_sampler{i}: sampler;",
                     r.slot * 2,
                     r.slot * 2 + 1
                 ));

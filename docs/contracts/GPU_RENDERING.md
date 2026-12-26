@@ -175,6 +175,8 @@ on devices with the required native support.
 | Binary16 | `R16Float`, `Rg16Float`, `Rgb16Float`, `Rgba16Float` |
 | Binary32, nearest only | `R32Float`, `Rg32Float`, `Rgb32Float`, `Rgba32Float` |
 | Packed 32-bit | `Rgb10A2Unorm`, `R11G11B10Float`, `Rgb9E5Float` |
+| Signed integer, nearest only | `R`, `Rg`, `Rgb` or `Rgba` followed by `8Sint`, `16Sint` or `32Sint` |
+| Unsigned integer, nearest only | The same channel counts with `8Uint`, `16Uint` or `32Uint`, plus `Rgb10A2Uint` |
 
 The multi-byte paths require a little-endian host. The device records
 usable formats when it opens. Vulkan checks optimal tiling, sampled image
@@ -190,10 +192,10 @@ and `texture_support` for an exact descriptor, including width, height
 and level count. Creation applies the same restrictions before any
 data provider callback.
 
-The five unpacked RGB formats report `Emulated`. The physical format
+The eleven unpacked RGB formats report `Emulated`. The physical format
 is the corresponding RGBA format, probed at device creation. Only native
 initialization and refresh expand the data. Every texel keeps its three
-encoded components and gains an alpha of one. This also applies to
+encoded components and gains an alpha of one in the same scalar type. This also applies to
 zero-initialized texels. The sRGB conversion still occurs once in the
 sampler. The original three-channel bytes and pitches remain visible to
 the application.
@@ -1065,7 +1067,8 @@ The renderer checks the required report header against the expected stage and
 backend target before requesting that artifact. See
 [shader compilation](SHADER_COMPILATION.md) for the complete boundary. No public native binary bypasses the
 profile. Vertex and fragment stages support read-only uniform blocks and paired
-non-comparison sampled 2D float textures/samplers. Storage, atomics, compute,
+non-comparison sampled 2D float textures/samplers. Extended rendering also
+supports signed and unsigned integer pairs. Storage, atomics, compute,
 and workgroup state are rejected, including
 unused declarations. Extended rendering supports statically indexed arrays
 of paired textures through individual bindings, reported as
@@ -1223,10 +1226,15 @@ GpuShaderBinding {
 ```
 
 `GpuSampledType::FLOAT_2D` pairs `GpuTextureDimension::D2` with
-`GpuSampleType::Float`. This is the current shader profile. The ABI also
-distinguishes signed, unsigned, raw depth and shadow inputs. Encoding a
-type does not guarantee driver support. Check the actual format and usage
-on the device. Shader import rejects unsupported types.
+`GpuSampleType::Float`. For a signed integer image such as `Rg16Sint`
+use `GpuSampledType { dimension: GpuTextureDimension::D2, sample: GpuSampleType::Sint }`.
+Unsigned storage uses `GpuSampleType::Uint`. The shader declaration,
+pipeline signature and resolved binding must agree on both fields.
+Integer binding layouts use the corresponding native integer sample
+type with a nonfiltering sampler. WGSL supports integer loads and
+dimensions. The writer rejects [integer sampling operations](SHADER_COMPILATION.md#integer-textures)
+on that target before native pipeline creation. The ABI also distinguishes
+raw depth and shadow inputs. Check the format and usage on the device.
 
 The encoder validates the view and sampler before changing a binding.
 It records the type implied by the immutable descriptors alongside weak

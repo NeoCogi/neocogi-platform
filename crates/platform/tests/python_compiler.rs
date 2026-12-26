@@ -312,6 +312,18 @@ def fs() -> location[vec4, 0]:
             assert_eq!(a.textures, b.textures);
             assert_eq!(a.textures[0].slots(), 13..16);
             validate(&a);
+            for (name, value) in [("texture_i32", "ivec4"), ("texture_u32", "uvec4")] {
+                let python = python.replace("texture", name).replace("vec4", value);
+                let sexp = sexp.replace("texture", name).replace("vec4", value);
+                let p = compile(target, fragment, &python, "fs");
+                let s = compile(target, fragment, &sexp, "fs");
+                assert_eq!(p.code, s.code);
+                assert_eq!(p.textures, s.textures);
+                assert_eq!(p.textures[0].slots(), 13..16);
+                validate(&p);
+                invalid(&python.replace(&format!("img: {name}"), "img: texture"));
+                invalid(&python.replace("fetch(images[1 + 1])", "fetch(images)"));
+            }
         } else {
             invalid(&python.replace("13, 3", "1, 3"));
         }

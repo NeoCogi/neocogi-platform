@@ -531,7 +531,12 @@ fn resource_capabilities_are_detached_and_bound_to_the_active_profile() {
         for dimension in [D::D2, D::D3, D::Cube, D::D2Array] {
             for samples in [1, 2, 4, u32::MAX] {
                 let row = report.format(format, dimension, samples).into_result().unwrap();
-                let yes = (matches!(format, F::Rgba8Unorm | F::Rgba8Srgb)
+                let info = format.info().unwrap();
+                let integer = cfg!(feature = "extended-rendering")
+                    && matches!(info.class, GpuTextureClass::Uint | GpuTextureClass::Sint)
+                    && (cfg!(target_endian = "little") || (info.bytes == info.components && format != F::Rgb10A2Uint));
+                let yes = ((integer && info.components != 3)
+                    || matches!(format, F::Rgba8Unorm | F::Rgba8Srgb)
                     || cfg!(feature = "extended-rendering") && matches!(format, F::R8Unorm | F::Rg8Unorm | F::R8Snorm | F::Rg8Snorm | F::Rgba8Snorm)
                     || cfg!(all(feature = "extended-rendering", target_endian = "little"))
                         && matches!(
@@ -551,7 +556,8 @@ fn resource_capabilities_are_detached_and_bound_to_the_active_profile() {
                 let expanded = cfg!(feature = "extended-rendering")
                     && samples == 1
                     && dimension == D::D2
-                    && (matches!(format, F::Rgb8Unorm | F::Rgb8Srgb | F::Rgb8Snorm)
+                    && ((integer && info.components == 3)
+                        || matches!(format, F::Rgb8Unorm | F::Rgb8Srgb | F::Rgb8Snorm)
                         || cfg!(target_endian = "little") && matches!(format, F::Rgb16Float | F::Rgb32Float));
                 assert_eq!(
                     row.sampled,

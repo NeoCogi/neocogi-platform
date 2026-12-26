@@ -591,11 +591,48 @@ where
         }
     }
 
+    /// Emit one swizzle overload per used scalar family. Integer inputs,
+    /// including values above 2^24, never pass through floating point.
+    #[cfg(feature = "extended-rendering")]
+    pub(in crate::gpu::backends) fn channel_functions(&mut self) {
+        for (scalar, suffix) in [(Scalar::Float, ""), (Scalar::Sint, "_i"), (Scalar::Uint, "_u")] {
+            if !self
+                .m
+                .bindings()
+                .iter()
+                .any(|r| matches!(self.m.ty(r.type_id), Ty::Texture(sampled,_) if super::sample_scalar(*sampled)==scalar))
+            {
+                continue;
+            }
+            let v = self.ty(&Ty::Vector(scalar, 4));
+            let s = self.scalar(scalar);
+            let args = format!(
+                "nc_channel{suffix}(v, p & 7u), nc_channel{suffix}(v, (p >> 3u) & 7u), nc_channel{suffix}(v, (p >> 6u) & 7u), nc_channel{suffix}(v, p >> 9u)"
+            );
+            if Self::GLSL {
+                self.line(format!("{s} nc_channel{suffix}({v} v, uint c) {{ return c < 4u ? v[c & 3u] : {s}(c - 4u); }}"));
+                self.line(format!("{v} nc_channels{suffix}({v} v, uint p) {{ return {v}({args}); }}"));
+            } else {
+                self.line(format!(
+                    "fn nc_channel{suffix}(v: {v}, c: u32) -> {s} {{ return select(v[c & 3u], {s}(c & 1u), c >= 4u); }}"
+                ));
+                self.line(format!("fn nc_channels{suffix}(v: {v}, p: u32) -> {v} {{ return {v}({args}); }}"));
+            }
+        }
+    }
+
     /// Sampling and successful fetches apply the same channel mapping.
     /// Only the valid branch passes its native read to this helper.
-    fn channels(&self, _slot: u32, read: String) -> String {
+    fn channels(&self, _slot: u32, _ty: &Ty, read: String) -> String {
         #[cfg(feature = "extended-rendering")]
-        return format!("nc_channels({read}, {})", self.texture_word(_slot, true));
+        {
+            let suffix = match _ty.scalar() {
+                Some(Scalar::Sint) => "_i",
+                Some(Scalar::Uint) => "_u",
+                _ => "",
+            };
+            format!("nc_channels{suffix}({read}, {})", self.texture_word(_slot, true))
+        }
         #[cfg(not(feature = "extended-rendering"))]
         read
     }
@@ -664,7 +701,7 @@ where
         let (op, a, offset) = if let Some(base) = op.without_offset() {
             let (offset, args) = a.split_last().expect("checked offset");
             if base != Load {
-                return self.channels(binding.slot, Self::sample_offset(base, args, i, offset));
+                return self.channels(binding.slot, ty, Self::sample_offset(base, args, i, offset));
             }
             (base, args, Some(offset.as_str()))
         } else {
@@ -686,7 +723,7 @@ where
                 (false, SampleGrad) => format!("textureSampleGrad({image}, nc_sampler{i}, {}, {}, {})", a[1], a[2], a[3]),
                 _ => unreachable!("checked filtered sample"),
             };
-            return self.channels(binding.slot, read);
+            return self.channels(binding.slot, ty, read);
         }
         let coordinate = (op == Load).then(|| self.snapshot(self.m.result(args[1]), &a[1]));
         #[cfg(feature = "extended-rendering")]
@@ -737,7 +774,7 @@ where
             };
             #[cfg(not(feature = "extended-rendering"))]
             let (all, load) = unshifted();
-            let read = self.channels(binding.slot, load);
+            let read = self.channels(binding.slot, ty, load);
             self.line(format!("if ({all}) {{ {result} = {read}; }}"));
         } else {
             self.line(format!("{result} = {size};"));

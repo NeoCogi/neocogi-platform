@@ -116,9 +116,9 @@ pub(super) fn validate(t: &ProgramTables, h: &ProgramHeader, extended: bool) -> 
             }
             T::Void => (1, 0, false, (5, 0, 0)),
             T::Texture { sampled, count } => {
-                require(sampled == crate::render::abi::GpuSampledType::FLOAT_2D)?;
+                require(sampled.valid_shader_type(extended))?;
                 require(count != 0 && count <= if extended { 16 } else { 1 })?;
-                (1, 0, false, (6, count, 0))
+                (1, 0, false, (6, count, (u32::from(sampled.dimension.0) << 8) | u32::from(sampled.sample.0)))
             }
         };
         bound(size <= 65536)?;

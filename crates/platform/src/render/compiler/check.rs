@@ -20,6 +20,21 @@ use neocogi_platform_contracts::render::shader::{
     IoLocation, IoShape, ShaderScalar, ShaderQualifier,
 };
 
+/// A declaration and its opaque helper argument use the same spelling.
+/// Both frontends resolve the complete sample type here.
+pub(super) fn texture_type(word: &str) -> Option<GpuSampledType> {
+    use crate::render::abi::GpuSampleType;
+    let sample = match word {
+        "texture" => GpuSampleType::Float,
+        #[cfg(feature = "extended-rendering")]
+        "texture_i32" => GpuSampleType::Sint,
+        #[cfg(feature = "extended-rendering")]
+        "texture_u32" => GpuSampleType::Uint,
+        _ => return None,
+    };
+    Some(GpuSampledType { sample, ..GpuSampledType::FLOAT_2D })
+}
+
 /// Reject nonportable or colliding source names before backend-specific escaping.
 fn name(node: &Node<'_>) -> Result<String, Diagnostic> {
     let value = node.atom()?;
@@ -258,7 +273,7 @@ impl Module {
                 "struct" => {
                     // Otherwise (var copied true) would resolve the type
                     // ahead of the boolean initializer.
-                    if matches!(id.as_str(), "true" | "false") || (cfg!(feature = "extended-rendering") && id == "texture") {
+                    if matches!(id.as_str(), "true" | "false") || (cfg!(feature = "extended-rendering") && texture_type(&id).is_some()) {
                         return Err(values[1].error("reserved value name").into());
                     }
                     if values.len() < 3 || values.len() > 66 {
@@ -290,7 +305,7 @@ impl Module {
                         return Err(node.error("structure exceeds 64 KiB value limit").into());
                     }
                 }
-                "uniform" | "texture" => {
+                _ if kind == "uniform" || texture_type(kind).is_some() => {
                     module.check_value_name(&values[1])?;
                     let uniform = kind == "uniform";
                     let count = if cfg!(feature = "extended-rendering") && !uniform && values.len() == 5 {
@@ -302,7 +317,7 @@ impl Module {
                     let ty = if uniform {
                         module.ty(&values[2])?
                     } else {
-                        Ty::Texture(GpuSampledType::FLOAT_2D, count)
+                        Ty::Texture(texture_type(kind).unwrap(), count)
                     };
                     let stage = parse_stage(&values[if uniform { 3 } else { 2 }])?;
                     let slot = values[if uniform { 4 } else { 3 }].number()?;
@@ -356,7 +371,9 @@ impl Module {
                         }
                         #[cfg(feature = "extended-rendering")]
                         let p = outputs.parameter(kind, params.len(), p)?;
-                        let field = if cfg!(feature = "extended-rendering") && p[1].atom().ok() == Some("texture") {
+                        let field = if cfg!(feature = "extended-rendering")
+                            && let Some(sampled) = p[1].atom().ok().and_then(texture_type)
+                        {
                             // A helper takes one statically resolved element. The length
                             // on a resource occurrence belongs to its declaration.
                             if kind != "fn" || p.len() != 2 {
@@ -364,7 +381,7 @@ impl Module {
                             }
                             Field {
                                 name: name(&p[0])?,
-                                ty: Ty::Texture(GpuSampledType::FLOAT_2D, 1),
+                                ty: Ty::Texture(sampled, 1),
                                 binding: None,
                                 offset: parameter.offset,
                             }

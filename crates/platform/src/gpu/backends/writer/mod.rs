@@ -6,6 +6,18 @@ use neocogi_platform_contracts::render::shader::{
     ir::*,
 };
 
+/// Scalar of a previously validated native image type. Compact
+/// programs admit only float, with the same untyped sampler object.
+pub(super) fn sample_scalar(_sampled: crate::render::abi::GpuSampledType) -> Scalar {
+    #[cfg(feature = "extended-rendering")]
+    match _sampled.sample {
+        crate::render::abi::GpuSampleType::Sint => return Scalar::Sint,
+        crate::render::abi::GpuSampleType::Uint => return Scalar::Uint,
+        _ => {}
+    }
+    Scalar::Float
+}
+
 /// Entry parameter, result or IO structure member during native lowering.
 #[derive(Clone)]
 pub(super) struct Field {

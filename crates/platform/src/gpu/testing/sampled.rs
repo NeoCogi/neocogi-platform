@@ -79,6 +79,12 @@ fn record_fragment(
     sampling: GpuSamplerDesc,
     expression: &str,
 ) -> ComBox<IRenderViewBlockAbi> {
+    let desc = gpu.texture_info(texture).into_result().unwrap();
+    let (word, sample) = match desc.format.info().unwrap().class {
+        GpuTextureClass::Uint => ("texture_u32", GpuSampleType::Uint),
+        GpuTextureClass::Sint => ("texture_i32", GpuSampleType::Sint),
+        _ => ("texture", GpuSampleType::Float),
+    };
     let second = if selections.len() == 2 { "(texture other fragment 1)" } else { "" };
     let source = r#"(module
   (texture image fragment 0) OTHER
@@ -89,6 +95,7 @@ fn record_fragment(
     (return (V (vec4 (index p i) 0.0 1.0) (+ (* (index p i) (vec2 0.5 (- 0.5))) (vec2 0.5)))))
   (fragment fs ((v V)) (returns vec4 (location 0)) (return REPLACEMENT)))"#
         .replace("OTHER", second)
+        .replace("(texture ", &format!("({word} "))
         .replace("REPLACEMENT", expression);
     let code = Bytes::source(source.into_bytes());
     let vs = gpu
@@ -112,7 +119,7 @@ fn record_fragment(
             .map(|slot| GpuShaderBinding {
                 stage: GpuShaderStage::Fragment,
                 slot,
-                kind: GpuBindingKind::SampledTexture(GpuSampledType::FLOAT_2D),
+                kind: GpuBindingKind::SampledTexture(GpuSampledType { sample, dimension: desc.dimension }),
             })
             .collect(),
         ..Default::default()
@@ -169,6 +176,9 @@ enum Read {
     /// position for the single and dual channel formats.
     #[cfg(feature = "extended-rendering")]
     Color(GpuTextureFormat, Option<ComBox<IGpuTextureAbi>>),
+    /// Read a signed or unsigned texture without conversion to float.
+    #[cfg(feature = "extended-rendering")]
+    Integer(GpuTextureFormat),
     /// Three distinguishable NPOT levels including one pitched patch.
     #[cfg(feature = "extended-rendering")]
     Mip(GpuMipmapFilter, &'static str),
@@ -280,6 +290,57 @@ pub fn load_cases() -> Vec<LoadCase> {
             name,
             operation: Read::Color(format, None),
             expected,
+        });
+    }
+    #[cfg(feature = "extended-rendering")]
+    for (format, name) in [
+        #[cfg(target_endian = "little")]
+        (GpuTextureFormat::Rgb10A2Uint, "Rgb10A2Uint"),
+        (GpuTextureFormat::R8Sint, "R8Sint"),
+        (GpuTextureFormat::R8Uint, "R8Uint"),
+        #[cfg(target_endian = "little")]
+        (GpuTextureFormat::R16Sint, "R16Sint"),
+        #[cfg(target_endian = "little")]
+        (GpuTextureFormat::R16Uint, "R16Uint"),
+        #[cfg(target_endian = "little")]
+        (GpuTextureFormat::R32Sint, "R32Sint"),
+        #[cfg(target_endian = "little")]
+        (GpuTextureFormat::R32Uint, "R32Uint"),
+        (GpuTextureFormat::Rg8Sint, "Rg8Sint"),
+        (GpuTextureFormat::Rg8Uint, "Rg8Uint"),
+        #[cfg(target_endian = "little")]
+        (GpuTextureFormat::Rg16Sint, "Rg16Sint"),
+        #[cfg(target_endian = "little")]
+        (GpuTextureFormat::Rg16Uint, "Rg16Uint"),
+        #[cfg(target_endian = "little")]
+        (GpuTextureFormat::Rg32Sint, "Rg32Sint"),
+        #[cfg(target_endian = "little")]
+        (GpuTextureFormat::Rg32Uint, "Rg32Uint"),
+        (GpuTextureFormat::Rgb8Sint, "Rgb8Sint"),
+        (GpuTextureFormat::Rgb8Uint, "Rgb8Uint"),
+        #[cfg(target_endian = "little")]
+        (GpuTextureFormat::Rgb16Sint, "Rgb16Sint"),
+        #[cfg(target_endian = "little")]
+        (GpuTextureFormat::Rgb16Uint, "Rgb16Uint"),
+        #[cfg(target_endian = "little")]
+        (GpuTextureFormat::Rgb32Sint, "Rgb32Sint"),
+        #[cfg(target_endian = "little")]
+        (GpuTextureFormat::Rgb32Uint, "Rgb32Uint"),
+        (GpuTextureFormat::Rgba8Sint, "Rgba8Sint"),
+        (GpuTextureFormat::Rgba8Uint, "Rgba8Uint"),
+        #[cfg(target_endian = "little")]
+        (GpuTextureFormat::Rgba16Sint, "Rgba16Sint"),
+        #[cfg(target_endian = "little")]
+        (GpuTextureFormat::Rgba16Uint, "Rgba16Uint"),
+        #[cfg(target_endian = "little")]
+        (GpuTextureFormat::Rgba32Sint, "Rgba32Sint"),
+        #[cfg(target_endian = "little")]
+        (GpuTextureFormat::Rgba32Uint, "Rgba32Uint"),
+    ] {
+        cases.push(LoadCase {
+            name,
+            operation: Read::Integer(format),
+            expected: [255; 4],
         });
     }
     for (min_filter, mag_filter) in [(GpuFilter::Nearest, GpuFilter::Linear), (GpuFilter::Linear, GpuFilter::Nearest)] {
@@ -483,6 +544,61 @@ pub fn load_cases() -> Vec<LoadCase> {
     }
     cases
 }
+/// Compare in the integer domain, including values that would be
+/// rounded through binary32. Inspect missing lanes and the native
+/// alpha of expanded RGB through a reversed view.
+#[cfg(feature = "extended-rendering")]
+fn integer_block(gpu: &mut IRenderDeviceWrapper, resources: &ComArc<IRenderResourcesAbi>, root: Rect, format: GpuTextureFormat) -> ComBox<IRenderViewBlockAbi> {
+    let info = format.info().unwrap();
+    let desc = GpuTextureDesc::sampled_2d(Size { width: 1, height: 1 }, format, GpuBufferUpdate::Static);
+    let support = gpu
+        .capabilities()
+        .into_result()
+        .unwrap()
+        .format(format, desc.dimension, 1)
+        .into_result()
+        .unwrap();
+    assert_eq!(support.linear_filter, GpuSupport::Unsupported);
+    assert_eq!(support.sampled, if info.components == 3 { GpuSupport::Emulated } else { GpuSupport::Native });
+    let n = usize::from(info.components);
+    let mut data = vec![0; info.bytes as usize];
+    let signed = info.class == GpuTextureClass::Sint;
+    let mut components = [if info.bytes / info.components == 4 { 16777217 } else { 79 }, 17, 49, 3];
+    let (ty, suffix) = if signed {
+        components[0] = -components[0];
+        encode_pixels(PixelSlice::I32(&components[..n]), format, &mut data).unwrap();
+        ("ivec4", "")
+    } else {
+        encode_pixels(PixelSlice::U32(&components.map(|x| x as u32)[..n]), format, &mut data).unwrap();
+        ("uvec4", "u")
+    };
+    components[n..].copy_from_slice(&[0, 0, 0, 1][n..]);
+    let [r, g, b, a] = components;
+    let expected = format!("({ty} {a}{suffix} {b}{suffix} {g}{suffix} {r}{suffix})");
+    let texture = gpu
+        .create_texture(resources.as_com_ref(), desc, Some(Bytes::source(data).as_com_ref()).into())
+        .into_result()
+        .unwrap();
+    let mut test = format!("(== (load-offset image (ivec2 -1 0) (ivec2 1 0)) {expected})");
+    if !cfg!(feature = "wgpu") {
+        test = format!("(select (bvec4 false) {test} (== (sample-level image (vec2 0.5) 0.0) {expected}))");
+    }
+    use GpuSwizzle as C;
+    let view = GpuTextureView {
+        swizzle: [C::A, C::B, C::G, C::R],
+        ..desc.view()
+    };
+    record_fragment(
+        gpu,
+        resources,
+        root,
+        texture.as_com_ref(),
+        &[view],
+        Default::default(),
+        &format!("(select (vec4 0.0) (vec4 1.0) {test})"),
+    )
+}
+
 /// A fetch alone retains the pair. Filter probes always use a real sampler.
 /// A busy color upload can be retried with the same draw number after
 /// retirement. Failed attempts must leave the expected pixel unchanged.
@@ -494,6 +610,8 @@ pub fn load_block(
 ) -> Result<ComBox<IRenderViewBlockAbi>, neocogi_com_sdk::NcStatus> {
     let root = Rect { x: 0, y: 0, width: 8, height: 8 };
     Ok(match case.operation {
+        #[cfg(feature = "extended-rendering")]
+        Read::Integer(format) => integer_block(gpu, resources, root, format),
         #[cfg(feature = "extended-rendering")]
         Read::Color(format, ref mut retained) => {
             let info = format.info().unwrap();

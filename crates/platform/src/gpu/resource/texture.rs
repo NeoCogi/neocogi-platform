@@ -22,6 +22,12 @@ pub(crate) struct TextureObject<B: NativeResources> {
 fn expanded(format: GpuTextureFormat) -> Option<(GpuTextureFormat, &'static [u8])> {
     use GpuTextureFormat as F;
     Some(match format {
+        F::Rgb8Sint => (F::Rgba8Sint, &[1]),
+        F::Rgb8Uint => (F::Rgba8Uint, &[1]),
+        F::Rgb16Sint => (F::Rgba16Sint, &[1, 0]),
+        F::Rgb16Uint => (F::Rgba16Uint, &[1, 0]),
+        F::Rgb32Sint => (F::Rgba32Sint, &[1, 0, 0, 0]),
+        F::Rgb32Uint => (F::Rgba32Uint, &[1, 0, 0, 0]),
         F::Rgb8Unorm => (F::Rgba8Unorm, &[255]),
         F::Rgb8Srgb => (F::Rgba8Srgb, &[255]),
         F::Rgb8Snorm => (F::Rgba8Snorm, &[127]),
@@ -122,11 +128,34 @@ pub(crate) fn sampled_format(format: GpuTextureFormat, dimension: GpuTextureDime
         || cfg!(feature = "extended-rendering")
             && (matches!(
                 format,
-                GpuTextureFormat::R8Unorm | GpuTextureFormat::Rg8Unorm | GpuTextureFormat::R8Snorm | GpuTextureFormat::Rg8Snorm | GpuTextureFormat::Rgba8Snorm
+                GpuTextureFormat::R8Sint
+                    | GpuTextureFormat::R8Uint
+                    | GpuTextureFormat::Rg8Sint
+                    | GpuTextureFormat::Rg8Uint
+                    | GpuTextureFormat::Rgba8Sint
+                    | GpuTextureFormat::Rgba8Uint
+                    | GpuTextureFormat::R8Unorm
+                    | GpuTextureFormat::Rg8Unorm
+                    | GpuTextureFormat::R8Snorm
+                    | GpuTextureFormat::Rg8Snorm
+                    | GpuTextureFormat::Rgba8Snorm
             ) || cfg!(target_endian = "little")
                 && matches!(
                     format,
-                    GpuTextureFormat::R16Float
+                    GpuTextureFormat::R16Sint
+                        | GpuTextureFormat::R16Uint
+                        | GpuTextureFormat::R32Sint
+                        | GpuTextureFormat::R32Uint
+                        | GpuTextureFormat::Rg16Sint
+                        | GpuTextureFormat::Rg16Uint
+                        | GpuTextureFormat::Rg32Sint
+                        | GpuTextureFormat::Rg32Uint
+                        | GpuTextureFormat::Rgba16Sint
+                        | GpuTextureFormat::Rgba16Uint
+                        | GpuTextureFormat::Rgba32Sint
+                        | GpuTextureFormat::Rgba32Uint
+                        | GpuTextureFormat::Rgb10A2Uint
+                        | GpuTextureFormat::R16Float
                         | GpuTextureFormat::Rg16Float
                         | GpuTextureFormat::Rgba16Float
                         | GpuTextureFormat::R32Float

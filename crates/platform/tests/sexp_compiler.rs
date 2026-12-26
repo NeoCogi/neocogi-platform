@@ -2143,3 +2143,81 @@ fn depth_range_is_uniform_in_both_stages() {
         }
     }
 }
+
+/// Integer and float resources may have equal lengths. Each declaration
+/// still needs a distinct image type, native read and swizzle operation.
+/// WGSL supports integer fetches independently of sampler operations.
+#[test]
+fn integer_textures_preserve_signedness_and_reject_unsupported_samples() {
+    use neocogi_platform_contracts::render::abi::GpuSampleType;
+    let src = "(module
+        (texture_i32 a fragment 0)
+        (texture_u32 b fragment 1)
+        (texture c fragment 2)
+        (texture_i32 d fragment 3)
+        (fn signed_load ((s texture_i32)) (returns ivec4)
+           (return (load-offset s (ivec2 -1 0) 0 (ivec2 1 0))))
+        (fragment fs () (returns vec4 (location 0))
+           (let x (+ (signed_load a) (signed_load d)))
+           (let y (load b (uvec2 1u) 0u))
+           (let z (load c (ivec2 0)))
+           (return (+ z (+ (vec4 x) (vec4 y))))))";
+    let stage = GpuShaderStage::Fragment;
+    for target in targets() {
+        let compiler = Compiler::new(target).unwrap();
+        let reject = |s: &str| assert!(compiler.compile(stage, s, "fs", MAX_SHADER_ARTIFACT_BYTES).is_err(), "{s}");
+        for (kind, ty, sample) in [("texture_i32", "ivec4", GpuSampleType::Sint), ("texture_u32", "uvec4", GpuSampleType::Uint)] {
+            let simple = format!("(module ({kind} img fragment 0) (fragment fs () (returns {ty} (location 0)) (return (load img (ivec2 0)))))");
+            if !cfg!(feature = "extended-rendering") {
+                reject(&simple);
+                reject(&simple.replace(ty, "vec4"));
+                continue;
+            }
+            let shader = compile_report(target, stage, "fs", &simple);
+            assert_eq!(shader.textures[0].info.sampled.sample, sample);
+            validate(&shader);
+            reject(&simple.replace(ty, "vec4"));
+            let split = simple.replace(
+                "(fragment fs",
+                &format!(
+                    "(fn tap ((t {kind})) (returns {ty}) (return (sample-level t (vec2 0.0) 0.0)))
+                 (fragment other () (returns {ty} (location 0)) (return (tap img)))
+                 (fragment fs"
+                ),
+            );
+            validate(&compile_report(target, stage, "fs", &split));
+            if target == ShaderTarget::Wgsl {
+                assert!(compiler.compile(stage, &split, "other", MAX_SHADER_ARTIFACT_BYTES).is_err());
+            } else {
+                validate(&compile_report(target, stage, "other", &split));
+            }
+            for operation in [
+                "sample img (vec2 0.5)",
+                "sample-level img (vec2 0.5) 0.0",
+                "sample-grad-offset img (vec2 0.0) (vec2 0.0) (vec2 0.0) (ivec2 1)",
+            ] {
+                let source = simple.replace("load img (ivec2 0)", operation);
+                if target == ShaderTarget::Wgsl {
+                    reject(&source);
+                } else {
+                    let s = compile_report(target, stage, "fs", &source);
+                    assert!(s.textures[0].info.uses_sample);
+                    validate(&s);
+                }
+            }
+        }
+        if !cfg!(feature = "extended-rendering") {
+            continue;
+        }
+        let shader = compile_report(target, stage, "fs", src);
+        assert_eq!(
+            shader.textures.iter().map(|t| t.info.sampled.sample).collect::<Vec<_>>(),
+            [GpuSampleType::Sint, GpuSampleType::Uint, GpuSampleType::Float, GpuSampleType::Sint]
+        );
+        validate(&shader);
+        reject(&src.replace("(signed_load a)", "(signed_load b)"));
+        reject(&src.replace("s texture_i32", "s texture_i32 (out)"));
+        reject(&src.replace("texture_i32 a", "texture a"));
+        reject(&src.replace("texture_i32 a", "texture_bad a"));
+    }
+}

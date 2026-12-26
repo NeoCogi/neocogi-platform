@@ -251,7 +251,8 @@ fn reflection<const EXTENDED: bool>(
         let item = list.get(index).into_result()?;
         let info = item.info().into_result()?;
         if info.stage != stage
-            || info.sampled != crate::render::abi::GpuSampledType::FLOAT_2D
+            || !info.sampled.valid_shader_type(EXTENDED)
+            || (EXTENDED && target == ShaderTarget::Wgsl && info.uses_sample && info.sampled.sample != crate::render::abi::GpuSampleType::Float)
             || !(info.uses_sample || info.uses_load || info.uses_dimensions)
             || (!EXTENDED && info.count != 1)
         {

@@ -250,6 +250,16 @@ fn texture_array_admission_checks_declarations_and_every_element() {
     );
     use crate::render::abi::{GpuSampledType, GpuSampleType, GpuTextureDimension};
     for sampled in [
+        // Both integer classes are legal declarations. Here changing
+        // only the declaration invalidates the float read result.
+        GpuSampledType {
+            sample: GpuSampleType::Sint,
+            ..GpuSampledType::FLOAT_2D
+        },
+        GpuSampledType {
+            sample: GpuSampleType::Uint,
+            ..GpuSampledType::FLOAT_2D
+        },
         GpuSampledType {
             dimension: GpuTextureDimension::D3,
             ..GpuSampledType::FLOAT_2D

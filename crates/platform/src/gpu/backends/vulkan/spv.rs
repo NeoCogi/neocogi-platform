@@ -28,7 +28,16 @@ enum NativeResource {
     /// Descriptor points to a block wrapper containing the source uniform structure.
     Uniform { variable: u32 },
     /// Independently decorated image and sampler descriptors form one admitted source texture.
-    Texture { image: u32, sampler: u32 },
+    Texture {
+        /// Decorated descriptor variable for the physical image.
+        image: u32,
+        /// Independent sampler variable for this pair.
+        sampler: u32,
+        /// OpTypeImage matching the loaded resource.
+        image_type: u32,
+        /// OpTypeSampledImage matching the scalar and dimension.
+        sampled_type: u32,
+    },
 }
 /// Bounds facts compose across nested paths without forming an invalid pointer.
 #[derive(Clone, Copy)]
@@ -131,12 +140,12 @@ struct Writer<'a> {
     /// Private nine-vector block. Zero means the selected stage needs none.
     #[cfg(feature = "extended-rendering")]
     metadata: u32,
-    /// Native sampled 2D floating-point image type ID.
-    image: u32,
+    /// Additional native image and combined sampler types. A module
+    /// may mix several classes at the same declaration length.
+    #[cfg(feature = "extended-rendering")]
+    images: Vec<(crate::render::abi::GpuSampledType, u32, u32)>,
     /// Native ordinary sampler type ID.
     sampler: u32,
-    /// Native combined image/sampler value type ID.
-    sampled_image: u32,
     /// Imported GLSL.std.450 instruction set ID.
     ext: u32,
     /// Maximum selected binary bytes, excluding the already charged entry name.
@@ -205,9 +214,9 @@ fn encode(view: ProgramView<'_>, limit: usize, _layout: crate::render::compiler:
         stage: view.header().stage,
         #[cfg(feature = "extended-rendering")]
         metadata: 0,
-        image: 0,
+        #[cfg(feature = "extended-rendering")]
+        images: Vec::new(),
         sampler: 0,
-        sampled_image: 0,
         ext: 0,
         limit,
     };
@@ -347,32 +356,57 @@ impl Writer<'_> {
         instruction(&mut b.variables, Op::Variable, &[p, id, Storage::Function as u32]);
         id
     }
+    /// A paired descriptor uses the same component type for loads,
+    /// implicit samples and explicit level operations. Keep the default
+    /// 2D float declaration first, preserving compact module ordering.
+    fn image_type(&mut self, scalar: Scalar) -> u32 {
+        let component = self.ty(&Ty::Scalar(scalar));
+        let image = self.id();
+        instruction(
+            &mut self.declarations,
+            Op::TypeImage,
+            &[image, component, spirv::Dim::Dim2D as u32, 0, 0, 0, 1, spirv::ImageFormat::Unknown as u32],
+        );
+        image
+    }
+    /// A combined type is unique for each image type.
+    fn sampled_image_type(&mut self, image: u32) -> u32 {
+        let combined = self.id();
+        instruction(&mut self.declarations, Op::TypeSampledImage, &[combined, image]);
+        combined
+    }
+
     /// Assembles Vulkan resources and a selected entry, preserving SPIR-V logical section order.
     fn module(&mut self, index: usize) -> Result<Vec<u32>, CompileError> {
         self.ext = self.id();
         let mut imports = vec![self.ext];
         imports.extend(string("GLSL.std.450"));
-        let float = self.ty(&Ty::Scalar(Scalar::Float));
-        self.image = self.id();
-        instruction(
-            &mut self.declarations,
-            Op::TypeImage,
-            &[self.image, float, spirv::Dim::Dim2D as u32, 0, 0, 0, 1, spirv::ImageFormat::Unknown as u32],
-        );
+        let float_image = self.image_type(super::writer::sample_scalar(crate::render::abi::GpuSampledType::FLOAT_2D));
         self.sampler = self.id();
         instruction(&mut self.declarations, Op::TypeSampler, &[self.sampler]);
-        self.sampled_image = self.id();
-        instruction(&mut self.declarations, Op::TypeSampledImage, &[self.sampled_image, self.image]);
+        let float_sampled = self.sampled_image_type(float_image);
         for r in self.m.bindings() {
             let group = if r.stage == GpuShaderStage::Vertex { 0 } else { 2 };
-            let pair = if matches!(self.m.rows.kind(r.type_id), ProgramType::Texture { .. }) {
-                let image = self.global(self.image, Storage::UniformConstant);
+            let pair = if let ProgramType::Texture { sampled: _sampled, .. } = self.m.rows.kind(r.type_id) {
+                let (image_type, sampled_type) = (float_image, float_sampled);
+                #[cfg(feature = "extended-rendering")]
+                let (image_type, sampled_type) = if _sampled == crate::render::abi::GpuSampledType::FLOAT_2D {
+                    (image_type, sampled_type)
+                } else if let Some(&(_, image, combined)) = self.images.iter().find(|e| e.0 == _sampled) {
+                    (image, combined)
+                } else {
+                    let image = self.image_type(super::writer::sample_scalar(_sampled));
+                    let combined = self.sampled_image_type(image);
+                    self.images.push((_sampled, image, combined));
+                    (image, combined)
+                };
+                let image = self.global(image_type, Storage::UniformConstant);
                 let sampler = self.global(self.sampler, Storage::UniformConstant);
                 self.decorate(image, Dec::DescriptorSet, &[group]);
                 self.decorate(image, Dec::Binding, &[r.slot * 2]);
                 self.decorate(sampler, Dec::DescriptorSet, &[group]);
                 self.decorate(sampler, Dec::Binding, &[r.slot * 2 + 1]);
-                NativeResource::Texture { image, sampler }
+                NativeResource::Texture { image, sampler, image_type, sampled_type }
             } else {
                 let ty = self.ty(self.m.ty(r.type_id));
                 let wrapper = self.id();
@@ -864,7 +898,7 @@ impl Writer<'_> {
             ),
             E::Local(_) => unreachable!("locals use the shared access path"),
             E::Resource(i) => match self.resources[self.m.binding_index(i)] {
-                NativeResource::Texture { image, .. } => self.raw_value(b, Op::Load, self.image, &[image]),
+                NativeResource::Texture { image, image_type, .. } => self.raw_value(b, Op::Load, image_type, &[image]),
                 NativeResource::Uniform { .. } => unreachable!("uniforms use the shared access path"),
             },
             E::Field { base, member } => {
@@ -1160,28 +1194,29 @@ impl Writer<'_> {
     /// Select only legal native lanes, including on the unchosen side
     /// of OpSelect when a selector requests a constant zero or one.
     #[cfg(feature = "extended-rendering")]
-    fn channels(&mut self, b: &mut Body, index: usize, read: u32) -> u32 {
+    fn channels(&mut self, b: &mut Body, index: usize, read: u32, t: &Ty) -> u32 {
         let word = self.texture_word(b, index, true);
         let uint = Ty::Scalar(Scalar::Uint);
-        let float = Ty::Scalar(Scalar::Float);
+        let scalar = t.scalar().expect("color vector");
+        let component = Ty::Scalar(scalar);
         let boolean = Ty::Scalar(Scalar::Bool);
         let three = self.constant(&uint, 3);
         let seven = self.constant(&uint, 7);
         let five = self.constant(&uint, 5);
-        let zero = self.zero(&float);
-        let one = self.constant(&float, 1f32.to_bits());
+        let zero = self.zero(&component);
+        let one = self.constant(&component, if scalar == Scalar::Float { 1f32.to_bits() } else { 1 });
         let lanes: [u32; 4] = std::array::from_fn(|i| {
             let shift = self.constant(&uint, 3 * i as u32);
             let bits = self.value(b, Op::ShiftRightLogical, &uint, &[word, shift]);
             let code = self.value(b, Op::BitwiseAnd, &uint, &[bits, seven]);
             let lane = self.value(b, Op::BitwiseAnd, &uint, &[code, three]);
-            let v = self.value(b, Op::VectorExtractDynamic, &float, &[read, lane]);
+            let v = self.value(b, Op::VectorExtractDynamic, &component, &[read, lane]);
             let constant = self.value(b, Op::UGreaterThan, &boolean, &[code, three]);
             let high = self.value(b, Op::IEqual, &boolean, &[code, five]);
-            let literal = self.value(b, Op::Select, &float, &[high, one, zero]);
-            self.value(b, Op::Select, &float, &[constant, literal, v])
+            let literal = self.value(b, Op::Select, &component, &[high, one, zero]);
+            self.value(b, Op::Select, &component, &[constant, literal, v])
         });
-        self.value(b, Op::CompositeConstruct, &Ty::Vector(Scalar::Float, 4), &lanes)
+        self.value(b, Op::CompositeConstruct, t, &lanes)
     }
 
     /// Finish a guarded image operation. Invalid input produces a typed
@@ -1256,11 +1291,11 @@ impl Writer<'_> {
             };
             let image = values[0];
             if !matches!(op, Load | Dimensions) {
-                let NativeResource::Texture { sampler, .. } = self.resources[i] else {
+                let NativeResource::Texture { sampler, sampled_type, .. } = self.resources[i] else {
                     unreachable!("validated texture operation")
                 };
                 let sampler = self.raw_value(b, Op::Load, self.sampler, &[sampler]);
-                let sampled = self.raw_value(b, Op::SampledImage, self.sampled_image, &[image, sampler]);
+                let sampled = self.raw_value(b, Op::SampledImage, sampled_type, &[image, sampler]);
                 use spirv::ImageOperands as Flags;
                 let mut operands = [sampled, values[1], 0, 0, 0, 0];
                 let (instruction, count) = match op {
@@ -1301,7 +1336,7 @@ impl Writer<'_> {
                 let count = if operands[2] == 0 { 2 } else { count };
                 let read = self.value(b, instruction, t, &operands[..count]);
                 #[cfg(feature = "extended-rendering")]
-                let read = self.channels(b, i, read);
+                let read = self.channels(b, i, read, t);
                 return read;
             }
             #[cfg(not(feature = "extended-rendering"))]
@@ -1355,7 +1390,7 @@ impl Writer<'_> {
                 };
                 let read = self.value(b, Op::ImageFetch, t, &[image, coordinate, spirv::ImageOperands::LOD.bits(), level]);
                 #[cfg(feature = "extended-rendering")]
-                let read = self.channels(b, i, read);
+                let read = self.channels(b, i, read, t);
                 self.end_image_guard(b, t, before, merge, read, empty)
             };
             #[cfg(feature = "extended-rendering")]

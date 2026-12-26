@@ -143,6 +143,13 @@ impl GpuSampledType {
         sample: GpuSampleType::Float,
     };
 
+    /// Only sampled classes that the selected program profile can
+    /// express may cross either the writer or reflection boundary.
+    pub(crate) fn valid_shader_type(self, extended: bool) -> bool {
+        self.dimension == GpuTextureDimension::D2
+            && (self.sample == GpuSampleType::Float || extended && matches!(self.sample, GpuSampleType::Sint | GpuSampleType::Uint))
+    }
+
     /// Compare complete raw tags so even an unknown value has stable
     /// equality, ordering and hashing when used as a type interning key.
     fn key(self) -> (u8, u8) {
