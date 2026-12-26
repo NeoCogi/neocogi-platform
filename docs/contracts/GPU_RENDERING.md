@@ -174,6 +174,7 @@ on devices with the required native support.
 | Eight-bit signed normalized | `R8Snorm`, `Rg8Snorm`, `Rgb8Snorm`, `Rgba8Snorm` |
 | Binary16 | `R16Float`, `Rg16Float`, `Rgb16Float`, `Rgba16Float` |
 | Binary32, nearest only | `R32Float`, `Rg32Float`, `Rgb32Float`, `Rgba32Float` |
+| Packed 16-bit | `Rgb565Unorm`, `Rgba4Unorm`, `Rgb5A1Unorm` |
 | Packed 32-bit | `Rgb10A2Unorm`, `R11G11B10Float`, `Rgb9E5Float` |
 | Signed integer, nearest only | `R`, `Rg`, `Rgb` or `Rgba` followed by `8Sint`, `16Sint` or `32Sint` |
 | Unsigned integer, nearest only | The same channel counts with `8Uint`, `16Uint` or `32Uint`, plus `Rgb10A2Uint` |
@@ -191,6 +192,13 @@ Query `format` for the operation family
 and `texture_support` for an exact descriptor, including width, height
 and level count. Creation applies the same restrictions before any
 data provider callback.
+
+The three packed 16-bit layouts use the stored little-endian word
+directly. Red occupies the most significant bits and the last component
+occupies the least significant bits. GLES uses the matching packed upload
+types. Vulkan checks each corresponding `PACK16` format. The wgpu
+backend reports `Unsupported` for these layouts because its texture
+formats do not include those encodings.
 
 The eleven unpacked RGB formats report `Emulated`. The physical format
 is the corresponding RGBA format, probed at device creation. Only native

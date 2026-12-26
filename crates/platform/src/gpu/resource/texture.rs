@@ -116,55 +116,21 @@ pub(crate) fn texture_bytes(desc: GpuTextureDesc, supplied: bool) -> Result<usiz
     Ok(bytes as usize)
 }
 
-/// Admission shared by creation and the detached report. Restrict
-/// this to encodings realized by every active native driver.
+/// All uncompressed color encodings now have a checked upload layout.
+/// A specific device must also pass the native encoding probe. Multibyte
+/// and packed components require a little-endian host.
 pub(crate) fn sampled_format(format: GpuTextureFormat, dimension: GpuTextureDimension, samples: u32) -> bool {
     if dimension != GpuTextureDimension::D2 || samples != 1 {
         return false;
     }
-    #[cfg(feature = "extended-rendering")]
-    let format = physical_format(format);
-    matches!(format, GpuTextureFormat::Rgba8Unorm | GpuTextureFormat::Rgba8Srgb)
-        || cfg!(feature = "extended-rendering")
-            && (matches!(
-                format,
-                GpuTextureFormat::R8Sint
-                    | GpuTextureFormat::R8Uint
-                    | GpuTextureFormat::Rg8Sint
-                    | GpuTextureFormat::Rg8Uint
-                    | GpuTextureFormat::Rgba8Sint
-                    | GpuTextureFormat::Rgba8Uint
-                    | GpuTextureFormat::R8Unorm
-                    | GpuTextureFormat::Rg8Unorm
-                    | GpuTextureFormat::R8Snorm
-                    | GpuTextureFormat::Rg8Snorm
-                    | GpuTextureFormat::Rgba8Snorm
-            ) || cfg!(target_endian = "little")
-                && matches!(
-                    format,
-                    GpuTextureFormat::R16Sint
-                        | GpuTextureFormat::R16Uint
-                        | GpuTextureFormat::R32Sint
-                        | GpuTextureFormat::R32Uint
-                        | GpuTextureFormat::Rg16Sint
-                        | GpuTextureFormat::Rg16Uint
-                        | GpuTextureFormat::Rg32Sint
-                        | GpuTextureFormat::Rg32Uint
-                        | GpuTextureFormat::Rgba16Sint
-                        | GpuTextureFormat::Rgba16Uint
-                        | GpuTextureFormat::Rgba32Sint
-                        | GpuTextureFormat::Rgba32Uint
-                        | GpuTextureFormat::Rgb10A2Uint
-                        | GpuTextureFormat::R16Float
-                        | GpuTextureFormat::Rg16Float
-                        | GpuTextureFormat::Rgba16Float
-                        | GpuTextureFormat::R32Float
-                        | GpuTextureFormat::Rg32Float
-                        | GpuTextureFormat::Rgba32Float
-                        | GpuTextureFormat::Rgb10A2Unorm
-                        | GpuTextureFormat::R11G11B10Float
-                        | GpuTextureFormat::Rgb9E5Float
-                ))
+    if !cfg!(feature = "extended-rendering") {
+        return matches!(format, GpuTextureFormat::Rgba8Unorm | GpuTextureFormat::Rgba8Srgb);
+    }
+    let Ok(info) = format.info() else { return false };
+    let byte_channels = info.bytes == info.components && !matches!(format, GpuTextureFormat::Rgb10A2Unorm | GpuTextureFormat::Rgb10A2Uint);
+    matches!(info.class, GpuTextureClass::Float | GpuTextureClass::Sint | GpuTextureClass::Uint)
+        && !info.compressed()
+        && (cfg!(target_endian = "little") || byte_channels)
 }
 /// Classify the admitted storage and sampler once, before replacing a
 /// binding. Neither descriptor changes across uploads. This is independent

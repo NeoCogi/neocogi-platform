@@ -173,9 +173,10 @@ enum Read {
     /// Implicit or explicit LOD with an independently clamped sampler.
     Filter(GpuSamplerDesc, &'static str),
     /// Nontrivial transfer encoding and a non-four-byte-aligned mip
-    /// position for the single and dual channel formats.
+    /// position for the single and dual channel formats. The last
+    /// value is the quantized red expected on draws zero and two.
     #[cfg(feature = "extended-rendering")]
-    Color(GpuTextureFormat, Option<ComBox<IGpuTextureAbi>>),
+    Color(GpuTextureFormat, Option<ComBox<IGpuTextureAbi>>, u8),
     /// Read a signed or unsigned texture without conversion to float.
     #[cfg(feature = "extended-rendering")]
     Integer(GpuTextureFormat),
@@ -219,7 +220,7 @@ impl LoadCase {
 }
 /// Signed and unsigned boundaries plus explicit minification and
 /// magnification with the same non-mipmapped checkerboard.
-pub fn load_cases() -> Vec<LoadCase> {
+pub fn load_cases(_gpu: &mut IRenderDeviceWrapper) -> Vec<LoadCase> {
     let mut cases = [
         ("signed origin", "(ivec2 0)", false),
         ("expanded origin", "(origin (mat2 (vec2 0.0) (vec2 1.0)))", false),
@@ -280,15 +281,42 @@ pub fn load_cases() -> Vec<LoadCase> {
         #[cfg(target_endian = "little")]
         (GpuTextureFormat::Rgba32Float, "Rgba32Float", [128, 64, 191, 255]),
         #[cfg(target_endian = "little")]
+        (GpuTextureFormat::Rgb565Unorm, "Rgb565Unorm", [132, 65, 189, 255]),
+        #[cfg(target_endian = "little")]
+        (GpuTextureFormat::Rgba4Unorm, "Rgba4Unorm", [136, 68, 187, 255]),
+        #[cfg(target_endian = "little")]
+        (GpuTextureFormat::Rgb5A1Unorm, "Rgb5A1Unorm", [132, 66, 189, 255]),
+        #[cfg(target_endian = "little")]
         (GpuTextureFormat::Rgb10A2Unorm, "Rgb10A2Unorm", [128, 64, 191, 255]),
         #[cfg(target_endian = "little")]
         (GpuTextureFormat::R11G11B10Float, "R11G11B10Float", [128, 64, 191, 255]),
         #[cfg(target_endian = "little")]
         (GpuTextureFormat::Rgb9E5Float, "Rgb9E5Float", [128, 64, 191, 255]),
     ] {
+        // ES requires these formats, Vulkan must probe each encoding
+        // and wgpu exposes no matching packed 16-bit color storage.
+        if matches!(
+            format,
+            GpuTextureFormat::Rgb565Unorm | GpuTextureFormat::Rgba4Unorm | GpuTextureFormat::Rgb5A1Unorm
+        ) {
+            let caps = _gpu.capabilities().into_result().unwrap();
+            let row = caps.format(format, GpuTextureDimension::D2, 1).into_result().unwrap();
+            let desc = GpuTextureDesc::sampled_2d(Size { width: 1, height: 1 }, format, GpuBufferUpdate::Dynamic);
+            assert_eq!(caps.texture_support(desc, 1).into_result(), Ok(row.sampled));
+            assert_eq!(row.linear_filter, row.sampled);
+            if cfg!(feature = "wgpu") {
+                assert_eq!(row.sampled, GpuSupport::Unsupported);
+            }
+            if cfg!(any(feature = "glow", feature = "webgl")) {
+                assert_eq!(row.sampled, GpuSupport::Native, "missing ES format {format:?}");
+            }
+            if row.sampled == GpuSupport::Unsupported {
+                continue;
+            }
+        }
         cases.push(LoadCase {
             name,
-            operation: Read::Color(format, None),
+            operation: Read::Color(format, None, expected[0]),
             expected,
         });
     }
@@ -613,7 +641,7 @@ pub fn load_block(
         #[cfg(feature = "extended-rendering")]
         Read::Integer(format) => integer_block(gpu, resources, root, format),
         #[cfg(feature = "extended-rendering")]
-        Read::Color(format, ref mut retained) => {
+        Read::Color(format, ref mut retained, red_half) => {
             let info = format.info().unwrap();
             let desc = GpuTextureDesc {
                 mip_count: 2,
@@ -665,7 +693,7 @@ pub fn load_block(
                 source.as_com_ref(),
             )
             .into_result()?;
-            case.expected[0] = if _draw == 1 { 255 } else { 128 };
+            case.expected[0] = if _draw == 1 { 255 } else { red_half };
             record_fragment(
                 gpu,
                 resources,

@@ -1100,7 +1100,7 @@ fn gl_adapter_preserves_flat_primitive_order() {
     let pixels = render_pixels(&mut executor, &native, &queue, prepared, wgpu::Color::GREEN);
     sampled::assert_primitive_pixels(&pixels, false);
     // Fetch-only WGSL must also work through wgpu's GLSL translation.
-    for mut case in sampled::load_cases() {
+    for mut case in sampled::load_cases(&mut gpu) {
         for draw in 0..case.draws() {
             let owner = sampled::load_block(&mut gpu, &resources, &mut case, draw).unwrap();
             let snapshot = gpu.block_snapshot(owner.as_com_ref()).unwrap();

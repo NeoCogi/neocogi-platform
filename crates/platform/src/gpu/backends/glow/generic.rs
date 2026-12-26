@@ -27,7 +27,12 @@ fn unpack_slice(data: &[u8], _element: u32) -> Result<&[u8], String> {
     {
         let alignment = match _element {
             glow::BYTE | glow::UNSIGNED_BYTE => 1,
-            glow::SHORT | glow::UNSIGNED_SHORT | glow::HALF_FLOAT => 2,
+            glow::SHORT
+            | glow::UNSIGNED_SHORT
+            | glow::HALF_FLOAT
+            | glow::UNSIGNED_SHORT_5_6_5
+            | glow::UNSIGNED_SHORT_4_4_4_4
+            | glow::UNSIGNED_SHORT_5_5_5_1 => 2,
             _ => 4,
         };
         if !data.as_ptr().addr().is_multiple_of(alignment) || !data.len().is_multiple_of(alignment) {
@@ -103,6 +108,12 @@ fn sampled_format(format: GpuTextureFormat) -> Option<(u32, u32, u32)> {
         GpuTextureFormat::Rg32Float => (glow::RG32F, glow::RG, glow::FLOAT),
         #[cfg(feature = "extended-rendering")]
         GpuTextureFormat::Rgba32Float => (glow::RGBA32F, glow::RGBA, glow::FLOAT),
+        #[cfg(feature = "extended-rendering")]
+        GpuTextureFormat::Rgb565Unorm => (glow::RGB565, glow::RGB, glow::UNSIGNED_SHORT_5_6_5),
+        #[cfg(feature = "extended-rendering")]
+        GpuTextureFormat::Rgba4Unorm => (glow::RGBA4, glow::RGBA, glow::UNSIGNED_SHORT_4_4_4_4),
+        #[cfg(feature = "extended-rendering")]
+        GpuTextureFormat::Rgb5A1Unorm => (glow::RGB5_A1, glow::RGBA, glow::UNSIGNED_SHORT_5_5_5_1),
         #[cfg(feature = "extended-rendering")]
         GpuTextureFormat::Rgb10A2Unorm => (glow::RGB10_A2, glow::RGBA, glow::UNSIGNED_INT_2_10_10_10_REV),
         #[cfg(feature = "extended-rendering")]

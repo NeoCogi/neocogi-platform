@@ -547,6 +547,9 @@ fn resource_capabilities_are_detached_and_bound_to_the_active_profile() {
                                 | F::R32Float
                                 | F::Rg32Float
                                 | F::Rgba32Float
+                                | F::Rgb565Unorm
+                                | F::Rgba4Unorm
+                                | F::Rgb5A1Unorm
                                 | F::Rgb10A2Unorm
                                 | F::R11G11B10Float
                                 | F::Rgb9E5Float

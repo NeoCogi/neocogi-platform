@@ -217,7 +217,7 @@ fn independent_texture_frames_preserve_pixels_and_native_surface_configuration()
         crate::gpu::testing::optimization::assert_pixels(&case, &pixels(&renderer, &image));
     }
     // Generated WGSL guards textureLoad explicitly, independent of native robustness.
-    for mut case in sampled::load_cases() {
+    for mut case in sampled::load_cases(&mut gpu) {
         for draw in 0..case.draws() {
             let owner = sampled::load_block(&mut gpu, &resources, &mut case, draw).unwrap();
             let prepared = renderer.prepare_block(&gpu.block_snapshot(owner.as_com_ref()).unwrap(), true).unwrap();

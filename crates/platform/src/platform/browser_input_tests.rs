@@ -783,7 +783,7 @@ async fn canonical_browser_derivatives() {
         crate::gpu::testing::optimization::assert_pixels(&case, &pixels);
     }
     // Real ES300 image reads exercise the same guarded compiler artifacts as native GL.
-    for mut case in sampled::load_cases() {
+    for mut case in sampled::load_cases(&mut gpu) {
         for draw in 0..case.draws() {
             // WebGL fences become observable in a later browser task.
             // Keep both Dynamic slots protected until maintenance retires them.

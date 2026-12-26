@@ -85,6 +85,12 @@ fn sampled_format(format: GpuTextureFormat) -> Option<vk::Format> {
         #[cfg(feature = "extended-rendering")]
         GpuTextureFormat::Rgba32Float => vk::Format::R32G32B32A32_SFLOAT,
         #[cfg(feature = "extended-rendering")]
+        GpuTextureFormat::Rgb565Unorm => vk::Format::R5G6B5_UNORM_PACK16,
+        #[cfg(feature = "extended-rendering")]
+        GpuTextureFormat::Rgba4Unorm => vk::Format::R4G4B4A4_UNORM_PACK16,
+        #[cfg(feature = "extended-rendering")]
+        GpuTextureFormat::Rgb5A1Unorm => vk::Format::R5G5B5A1_UNORM_PACK16,
+        #[cfg(feature = "extended-rendering")]
         GpuTextureFormat::Rgb10A2Unorm => vk::Format::A2B10G10R10_UNORM_PACK32,
         #[cfg(feature = "extended-rendering")]
         GpuTextureFormat::R11G11B10Float => vk::Format::B10G11R11_UFLOAT_PACK32,

@@ -1143,7 +1143,7 @@ fn exact_texel_reads_keep_coordinate_bounds_on_both_targets() {
             sampled::assert_point_pixels(&pixels, !offscreen);
         }
     }
-    for mut case in sampled::load_cases() {
+    for mut case in sampled::load_cases(&mut gpu) {
         for draw in 0..case.draws() {
             let owner = sampled::load_block(&mut gpu, &resources, &mut case, draw).unwrap();
             let snapshot = gpu.block_snapshot(owner.as_com_ref()).unwrap();
