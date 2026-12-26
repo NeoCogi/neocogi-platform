@@ -15,6 +15,77 @@ pub(crate) struct TextureObject<B: NativeResources> {
     _owner: ResourceCharge,
 }
 
+/// Three-component arrays use four native lanes on every backend.
+/// The suffix is the exact encoded value of one, including for sRGB
+/// (where alpha is linear). Packed color already has a native layout.
+#[cfg(feature = "extended-rendering")]
+fn expanded(format: GpuTextureFormat) -> Option<(GpuTextureFormat, &'static [u8])> {
+    use GpuTextureFormat as F;
+    Some(match format {
+        F::Rgb8Unorm => (F::Rgba8Unorm, &[255]),
+        F::Rgb8Srgb => (F::Rgba8Srgb, &[255]),
+        F::Rgb8Snorm => (F::Rgba8Snorm, &[127]),
+        F::Rgb16Float => (F::Rgba16Float, &[0, 60]),
+        F::Rgb32Float => (F::Rgba32Float, &[0, 0, 128, 63]),
+        _ => return None,
+    })
+}
+
+/// The device probes the physical encoding used by the upload path.
+#[cfg(feature = "extended-rendering")]
+pub(crate) fn physical_format(format: GpuTextureFormat) -> GpuTextureFormat {
+    expanded(format).map_or(format, |(physical, _)| physical)
+}
+
+/// Report expansion even when the device also supports an RGB format
+/// directly. The group pays for the selected implementation.
+pub(crate) fn sampled_support(_format: GpuTextureFormat) -> GpuSupport {
+    #[cfg(feature = "extended-rendering")]
+    if expanded(_format).is_some() {
+        return GpuSupport::Emulated;
+    }
+    GpuSupport::Native
+}
+
+/// A direct upload reuses the ordinary backing reservation. For RGB,
+/// cover the canonical payload and the complete expanded upload in one
+/// receipt, pinned through physical retirement. Each has its own limit.
+pub(super) fn slot_bytes(_format: GpuTextureFormat, len: usize) -> Result<usize, NcStatus> {
+    #[cfg(feature = "extended-rendering")]
+    if expanded(_format).is_some() {
+        // The canonical length is a whole number of RGB texels, each
+        // containing three equally sized components.
+        let physical = len.checked_add(len / 3).filter(|&n| n <= MAX_IMAGE_BYTES).ok_or(NC_E_OUT_OF_RANGE)?;
+        return len.checked_add(physical).ok_or(NC_E_OUT_OF_RANGE);
+    }
+    Ok(len)
+}
+
+impl<B: NativeResources> TextureVersion<B> {
+    /// Produce the descriptor and bytes together, so native pitches and
+    /// mip boundaries always use the same representation. Called only for
+    /// initial realization and idle refresh. Never mutates the CPU source.
+    pub(crate) fn upload_pixels(&self) -> Result<(GpuTextureDesc, std::borrow::Cow<'_, [u8]>), String> {
+        use std::borrow::Cow;
+        let pixels = self.pixels().ok_or("imported image has no upload bytes")?;
+        #[cfg(feature = "extended-rendering")]
+        if let Some((format, alpha)) = expanded(self.desc.format) {
+            let desc = GpuTextureDesc { format, ..self.desc };
+            let width = 3 * alpha.len();
+            let size = desc.texture_bytes(MAX_IMAGE_BYTES as u64).map_err(|e| e.to_string())? as usize;
+            let mut bytes = Vec::new();
+            bytes.try_reserve_exact(size).map_err(|e| e.to_string())?;
+            for rgb in pixels.chunks_exact(width) {
+                bytes.extend_from_slice(rgb);
+                bytes.extend_from_slice(alpha);
+            }
+            debug_assert_eq!(bytes.len(), size);
+            return Ok((desc, Cow::Owned(bytes)));
+        }
+        Ok((self.desc, Cow::Borrowed(pixels)))
+    }
+}
+
 /// Validate format, usage and the entire payload before the first callback.
 pub(crate) fn texture_bytes(desc: GpuTextureDesc, supplied: bool) -> Result<usize, NcStatus> {
     if !desc.usage.valid()
@@ -32,6 +103,7 @@ pub(crate) fn texture_bytes(desc: GpuTextureDesc, supplied: bool) -> Result<usiz
     {
         return Err(RENDER_E_UNSUPPORTED);
     }
+    slot_bytes(desc.format, bytes as usize)?;
     buffer::check_initial(desc.update, supplied)?;
     // The complete chain fits MAX_IMAGE_BYTES, which also bounds
     // every admitted color dimension below i32::MAX.
@@ -44,6 +116,8 @@ pub(crate) fn sampled_format(format: GpuTextureFormat, dimension: GpuTextureDime
     if dimension != GpuTextureDimension::D2 || samples != 1 {
         return false;
     }
+    #[cfg(feature = "extended-rendering")]
+    let format = physical_format(format);
     matches!(format, GpuTextureFormat::Rgba8Unorm | GpuTextureFormat::Rgba8Srgb)
         || cfg!(feature = "extended-rendering")
             && (matches!(
@@ -110,11 +184,12 @@ impl<B: NativeResources> TextureObject<B> {
     ) -> Result<Self, NcStatus> {
         domain.ensure_open()?;
         let owner = domain.account.resource()?;
+        let reservation = slot_bytes(desc.format, len)?;
         let storage = VersionedStorage::new(
             desc.update,
-            len,
+            reservation,
             || {
-                let (bytes, charge) = buffer::initial_bytes(domain, len, desc.update, source)?;
+                let (bytes, charge) = buffer::initial_bytes(domain, len, reservation, desc.update, source)?;
                 Ok(TextureVersion {
                     core: domain.target.core.clone(),
                     key,
@@ -336,7 +411,7 @@ impl<B: NativeResources> ResourceManager<B> {
         if source.pixels().and_then(|data| data.get(bytes.clone())).is_none() {
             return Err(RENDER_E_UNSUPPORTED);
         }
-        let charge = Rc::new(texture.domain.account.bytes(len)?);
+        let charge = Rc::new(texture.domain.account.bytes(slot_bytes(selected.format, len)?)?);
         let source = source.clone();
         let current = Rc::new(TextureVersion {
             core: source.core.clone(),

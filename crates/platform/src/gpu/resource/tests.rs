@@ -1935,3 +1935,112 @@ fn sampled_types_and_filters_follow_logical_storage() {
         }
     }
 }
+
+/// Three physical lanes would lose alpha or squeeze the next mip.
+/// Preserve raw bytes and account for all canonical and native slots
+/// before reading any data. An old snapshot pins its complete receipt.
+#[cfg(feature = "extended-rendering")]
+#[test]
+fn rgb_expansion_uses_exact_slots_and_preserves_canonical_mips() {
+    let mut device = new_device(ComArc::new(
+        neocogi_platform::render::compiler::CompilerObject::new(neocogi_platform::render::shader::ShaderTarget::Wgsl).unwrap(),
+    ));
+    let data = [13, 27, 49, 201, 55, 88, 255, 0, 128];
+    for (update, slots) in [(GpuBufferUpdate::Static, 1), (GpuBufferUpdate::Dynamic, 1), (GpuBufferUpdate::Streamed, 3)] {
+        let desc = GpuTextureDesc {
+            mip_count: 2,
+            ..GpuTextureDesc::sampled_2d(Size { width: 2, height: 1 }, GpuTextureFormat::Rgb8Srgb, update)
+        };
+        let total = slots * (9 + 12);
+        for enough in [false, true] {
+            let (_controller, factory) = resource_group(
+                &mut device,
+                RenderGroupLimits {
+                    live_bytes: total - u64::from(!enough),
+                    ..Default::default()
+                },
+            );
+            let group = device.domain(factory.as_com_ref()).unwrap();
+            let (input, reads, _) = source(data.to_vec(), ReadMode::Exact);
+            let key = ContentKey { storage: 1, revision: 0 };
+            let object = TextureObject::create(&group, key, desc, data.len(), Some(input.as_com_ref()));
+            if !enough {
+                assert!(matches!(object, Err(NC_E_OUT_OF_RANGE)));
+                assert_eq!(reads.get(), 0);
+                assert_eq!(group.account.live_bytes(), 0);
+                continue;
+            }
+            let texture = object.unwrap();
+            assert_eq!(reads.get(), 1);
+            assert_eq!(group.account.live_bytes(), total);
+            let old = texture.texture().unwrap().clone();
+            drop(texture);
+            assert_eq!(group.account.live_bytes(), 21);
+            let (physical, pixels) = old.upload_pixels().unwrap();
+            assert_eq!(physical.format, GpuTextureFormat::Rgba8Srgb);
+            assert_eq!(pixels.as_ref(), [13, 27, 49, 255, 201, 55, 88, 255, 255, 0, 128, 255]);
+            assert_eq!(old.pixels().unwrap(), data);
+            drop(pixels);
+            drop(old);
+            assert_eq!(group.account.live_bytes(), 0);
+        }
+    }
+    // Canonical RGB8 fits at 4097 x 4096, the native backing exceeds 64 MiB.
+    for (width, ok) in [(4096, true), (4097, false)] {
+        let desc = GpuTextureDesc::sampled_2d(Size { width, height: 4096 }, GpuTextureFormat::Rgb8Unorm, GpuBufferUpdate::Static);
+        assert!(desc.texture_bytes(MAX_IMAGE_BYTES as u64).is_ok());
+        assert_eq!(texture_bytes(desc, true).is_ok(), ok);
+        if !ok {
+            let (controller, factory) = resource_group(&mut device, Default::default());
+            let (input, reads, _) = source(Vec::new(), ReadMode::CloseOnHeader(Cell::new(Some(controller))));
+            let result = device.create_texture(factory.as_com_ref(), desc, Some(input.as_com_ref()).into());
+            assert_eq!(result.into_result().err(), Some(NC_E_OUT_OF_RANGE));
+            assert_eq!(reads.get(), 0);
+            // The header would have closed this group.
+            device.domain(factory.as_com_ref()).unwrap().ensure_open().unwrap();
+        }
+    }
+}
+
+/// A pinned dynamic RGB image needs a second complete backing, in
+/// addition to the three-byte patch. At one byte short no revision
+/// may change and the failed patch charge must be released.
+#[cfg(feature = "extended-rendering")]
+#[test]
+fn expanded_spare_counts_native_bytes_before_replacement() {
+    let mut device = new_device(ComArc::new(
+        neocogi_platform::render::compiler::CompilerObject::new(neocogi_platform::render::shader::ShaderTarget::Wgsl).unwrap(),
+    ));
+    let desc = GpuTextureDesc::sampled_2d(Size { width: 1, height: 1 }, GpuTextureFormat::Rgb8Unorm, GpuBufferUpdate::Dynamic);
+    for live_bytes in [16, 17] {
+        let (_controller, factory) = resource_group(&mut device, RenderGroupLimits { live_bytes, ..Default::default() });
+        let group = device.domain(factory.as_com_ref()).unwrap();
+        let key = ContentKey { storage: 1, revision: 0 };
+        let mut texture = TextureObject::create(&group, key, desc, 3, None).unwrap();
+        let old = texture.texture().unwrap().clone();
+        let (data, _, _) = source(vec![1, 2, 3], ReadMode::Exact);
+        let region = GpuTextureRegion {
+            mip: 0,
+            x: 0,
+            y: 0,
+            z: 0,
+            width: 1,
+            height: 1,
+            depth: 1,
+        };
+        let layout = GpuImageLayout::tightly_packed(3, 1).unwrap();
+        let upload = TextureUpload::read(&group, desc, region, layout, data.as_com_ref(), || {}).unwrap();
+        let result = texture.upload(upload);
+        let head = texture.texture().unwrap();
+        if live_bytes == 16 {
+            assert_eq!(result, Err(NC_E_OUT_OF_RANGE));
+            assert!(Rc::ptr_eq(head, &old));
+            assert_eq!(group.account.live_bytes(), 7);
+        } else {
+            result.unwrap();
+            assert_eq!(head.upload_pixels().unwrap().1.as_ref(), [1, 2, 3, 255]);
+            assert_eq!(group.account.live_bytes(), 14);
+        }
+        assert_eq!(old.upload_pixels().unwrap().1.as_ref(), [0, 0, 0, 255]);
+    }
+}

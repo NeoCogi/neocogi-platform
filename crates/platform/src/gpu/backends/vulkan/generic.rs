@@ -205,10 +205,11 @@ impl NativeResources for Backend {
         if let Some(image) = source.imported_image() {
             return Ok(image.clone());
         }
+        let (desc, bytes) = source.upload_pixels()?;
         preparation.executor.create_buffer_image(
-            source.desc(),
-            sampled_format(source.desc().format).ok_or("unsupported sampled texture encoding")?,
-            source.pixels().ok_or("missing texture pixels")?,
+            desc,
+            sampled_format(desc.format).ok_or("unsupported sampled texture encoding")?,
+            &bytes,
             Some(source.receipt()),
         )
     }
@@ -1405,16 +1406,9 @@ impl Executor {
             return Err("Vulkan graphics executor is unavailable".into());
         }
         let upload = native.upload.as_ref().ok_or("immutable texture has no writable upload storage")?;
-        let pixels = source.pixels().ok_or("imported image cannot be updated")?;
-        upload.overwrite(pixels.len(), Some(pixels))?;
-        self.upload_image_storage(
-            native.native.clone(),
-            upload.clone(),
-            source.desc(),
-            true,
-            Some(source.receipt()),
-            Some(native.clone()),
-        )
+        let (desc, pixels) = source.upload_pixels()?;
+        upload.overwrite(pixels.len(), Some(&pixels))?;
+        self.upload_image_storage(native.native.clone(), upload.clone(), desc, true, Some(source.receipt()), Some(native.clone()))
     }
 
     /// Only actual native backings clone a producer; source versions and Core own none.

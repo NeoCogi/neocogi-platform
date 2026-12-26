@@ -2534,10 +2534,17 @@ fn texture_view_validation_at_bind() {
 }
 
 /// No intervening resource call should be needed to collect a dropped
-/// registration before a selected backing can reserve its four bytes.
+/// registration before a selected backing can reserve its bytes.
 #[cfg(feature = "extended-rendering")]
 #[test]
 fn mip_selection_reclaims_dropped_registrations_on_draw() {
+    check_selection_charge(GpuTextureFormat::Rgba8Unorm, 4);
+    check_selection_charge(GpuTextureFormat::Rgb8Unorm, 7);
+}
+
+/// Test one direct or expanded view with exactly one texel.
+#[cfg(feature = "extended-rendering")]
+fn check_selection_charge(format: GpuTextureFormat, reservation: u64) {
     let mut device = Fixture::new(crate::gpu::testing::Core::new()).unwrap();
     let limits = RenderGroupLimits {
         live_bytes: 1 << 20,
@@ -2561,7 +2568,7 @@ fn mip_selection_reclaims_dropped_registrations_on_draw() {
     );
     let desc = GpuTextureDesc {
         mip_count: 2,
-        ..GpuTextureDesc::sampled_2d(Size { width: 2, height: 2 }, GpuTextureFormat::Rgba8Unorm, GpuBufferUpdate::Dynamic)
+        ..GpuTextureDesc::sampled_2d(Size { width: 2, height: 2 }, format, GpuBufferUpdate::Dynamic)
     };
     let texture = device
         .create_texture(factory.as_com_ref(), desc, neocogi_com_sdk::ComOption::None)
@@ -2587,7 +2594,7 @@ fn mip_selection_reclaims_dropped_registrations_on_draw() {
     assert_eq!(device.live_bytes(factory.as_com_ref()).unwrap(), limits.live_bytes);
     drop(temporary);
     device.draw(view.as_com_mut(), 3, 1, 0).into_result().unwrap();
-    assert_eq!(device.live_bytes(factory.as_com_ref()).unwrap(), used + 4 + metadata::BYTES as u64);
+    assert_eq!(device.live_bytes(factory.as_com_ref()).unwrap(), used + reservation + metadata::BYTES as u64);
     device.cancel_view(view.as_com_mut()).into_result().unwrap();
     assert_eq!(device.live_bytes(factory.as_com_ref()).unwrap(), used);
 }

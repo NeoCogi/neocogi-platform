@@ -181,6 +181,7 @@ impl NativeResources for Backend {
     }
     /// Pixel replacement writes existing image storage; earlier captures forbid entry.
     fn update_image(source: &TextureVersion, native: &Rc<Image>, preparation: &mut Preparation<'_>) -> Result<(), String> {
+        let (desc, bytes) = source.upload_pixels()?;
         let executor = &mut preparation.executor;
         executor.core.current()?;
         executor.uploads.try_reserve(1).map_err(|error| error.to_string())?;
@@ -188,9 +189,8 @@ impl NativeResources for Backend {
             _image: native.clone(),
             _receipt: Some(source.receipt()),
         });
-        let bytes = source.pixels().ok_or("immutable imported image cannot be updated")?;
-        let levels = source.desc().levels().map_err(|e| e.to_string())?;
-        let (_, channels, element) = sampled_format(source.desc().format).ok_or("unsupported sampled texture encoding")?;
+        let levels = desc.levels().map_err(|e| e.to_string())?;
+        let (_, channels, element) = sampled_format(desc.format).ok_or("unsupported sampled texture encoding")?;
         // SAFETY: The full initialized level matches this existing image,
         // unpack addressing is reset before the CPU slice reaches GL, and concrete
         // completion/capture ownership ended before slot reuse.
@@ -199,7 +199,7 @@ impl NativeResources for Backend {
             executor.gl.bind_texture(glow::TEXTURE_2D, Some(native.raw));
             for (mip, level) in levels.enumerate() {
                 let [width, height, _] = level.extent;
-                let data = level.bytes(bytes).map_err(|e| e.to_string())?;
+                let data = level.bytes(&bytes).map_err(|e| e.to_string())?;
                 executor.gl.tex_sub_image_2d(
                     glow::TEXTURE_2D,
                     mip as i32,
@@ -231,15 +231,9 @@ impl NativeResources for Backend {
             });
             return Ok(image.clone());
         }
-        let desc = source.desc();
+        let (desc, bytes) = source.upload_pixels()?;
         let format = sampled_format(desc.format).ok_or("unsupported sampled texture encoding")?;
-        executor.create_texture(
-            desc,
-            format,
-            Some(source.pixels().ok_or("missing pixel contents")?),
-            Some(source.receipt()),
-            true,
-        )
+        executor.create_texture(desc, format, Some(&bytes), Some(source.receipt()), true)
     }
 }
 

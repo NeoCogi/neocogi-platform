@@ -548,7 +548,21 @@ fn resource_capabilities_are_detached_and_bound_to_the_active_profile() {
                         ))
                     && dimension == D::D2
                     && samples == 1;
-                assert_eq!(row.sampled, if yes { GpuSupport::Native } else { GpuSupport::Unsupported });
+                let expanded = cfg!(feature = "extended-rendering")
+                    && samples == 1
+                    && dimension == D::D2
+                    && (matches!(format, F::Rgb8Unorm | F::Rgb8Srgb | F::Rgb8Snorm)
+                        || cfg!(target_endian = "little") && matches!(format, F::Rgb16Float | F::Rgb32Float));
+                assert_eq!(
+                    row.sampled,
+                    if yes {
+                        GpuSupport::Native
+                    } else if expanded {
+                        GpuSupport::Emulated
+                    } else {
+                        GpuSupport::Unsupported
+                    }
+                );
                 assert_eq!(
                     row.linear_filter,
                     if format.info().unwrap().filterable {
@@ -872,6 +886,7 @@ fn sampled_format_probes_constrain_creation_and_detached_reports() {
     device.local().unwrap().sampled_formats = capabilities::SampledFormats::new(|format| match format {
         GpuTextureFormat::R8Unorm => Some([8, 4, 2]),
         GpuTextureFormat::Rg8Unorm => Some([4, 4, 0]),
+        GpuTextureFormat::Rgba8Unorm => Some([8, 4, 2]),
         _ => None,
     });
     let report = device.encoder().capabilities().into_result().unwrap();
@@ -881,8 +896,23 @@ fn sampled_format_probes_constrain_creation_and_detached_reports() {
         mip_count: 2,
         ..GpuTextureDesc::sampled_2d(Size { width: 8, height: 4 }, GpuTextureFormat::R8Unorm, GpuBufferUpdate::Dynamic)
     };
+    // RGB8 uses the RGBA8 probe even with no native RGB8 support.
+    let rgb = GpuTextureDesc {
+        format: GpuTextureFormat::Rgb8Unorm,
+        ..base
+    };
+    assert_eq!(report.texture_support(rgb, 1).into_result(), Ok(GpuSupport::Emulated));
+    device.create_texture(resources.as_com_ref(), rgb, ComOption::None).into_result().unwrap();
     for (desc, available) in [
         (base, true),
+        (GpuTextureDesc { width: 9, ..rgb }, false),
+        (
+            GpuTextureDesc {
+                format: GpuTextureFormat::Rgb8Srgb,
+                ..base
+            },
+            false,
+        ),
         (GpuTextureDesc { width: 9, ..base }, false),
         (GpuTextureDesc { height: 5, ..base }, false),
         (GpuTextureDesc { mip_count: 3, ..base }, false),

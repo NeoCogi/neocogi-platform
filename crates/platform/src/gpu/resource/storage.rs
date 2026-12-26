@@ -19,6 +19,11 @@ pub(super) trait Version: Sized {
     fn native_idle(&self) -> bool;
     /// Immutable CPU source for preserving an earlier revision.
     fn contents(&self) -> Result<&[u8], NcStatus>;
+    /// A spare must reserve the same backing capacity as the initial
+    /// version, including any format conversion at native upload.
+    fn slot_bytes(&self) -> Result<usize, NcStatus> {
+        Ok(self.contents()?.len())
+    }
     /// Obtain all authoring bytes under exclusive ownership.
     fn writable(&mut self) -> Result<&mut [u8], NcStatus>;
     /// Build an independently charged zeroed candidate with identical metadata.
@@ -152,7 +157,7 @@ impl<T: Version> VersionedStorage<T> {
         let slot = match free {
             Some(i) => i,
             None if !streamed && self.slots.len() == 1 => {
-                let charge = Rc::new(account.bytes(self.capture().contents()?.len())?);
+                let charge = Rc::new(account.bytes(self.capture().slot_bytes()?)?);
                 let spare = self.capture().spare(charge)?;
                 self.slots.push(Rc::new(spare));
                 1

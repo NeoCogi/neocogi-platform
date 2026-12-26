@@ -96,6 +96,9 @@ impl<B: NativeResources> Version for BufferVersion<B> {
     }
 }
 impl<B: NativeResources> Version for TextureVersion<B> {
+    fn slot_bytes(&self) -> Result<usize, NcStatus> {
+        texture::slot_bytes(self.desc.format, self.contents()?.len())
+    }
     fn key(&self) -> ContentKey {
         self.key
     }
@@ -131,15 +134,17 @@ impl<B: NativeResources> Version for TextureVersion<B> {
     }
 }
 
-/// Reserve the logical bytes before invoking any provider. A mutable allocation
+/// Reserve the full slot before invoking any provider. Only the logical
+/// bytes are read, even for expanded native images. A mutable allocation
 /// may start from a complete payload or entirely initialized zeroes.
 pub(super) fn initial_bytes<B: NativeResources>(
     domain: &ResourceGroup<B>,
     len: usize,
+    reservation: usize,
     update: GpuBufferUpdate,
     source: Option<ComRef<'_, IGpuDataSourceAbi>>,
 ) -> Result<(VersionBytes, Rc<ByteCharge>), NcStatus> {
-    let charge = Rc::new(domain.account.bytes(len)?);
+    let charge = Rc::new(domain.account.bytes(reservation)?);
     let mut data = UploadBytes::new(len)?;
     if let Some(source) = source {
         let actual = source.byte_count().into_result()?;
@@ -209,7 +214,7 @@ impl<B: NativeResources> BufferObject<B> {
             desc.update,
             len,
             || {
-                let (bytes, charge) = initial_bytes(domain, len, desc.update, source)?;
+                let (bytes, charge) = initial_bytes(domain, len, len, desc.update, source)?;
                 Ok(BufferVersion::linear(domain, key, LinearRole::Buffer(desc.usage), desc.update, bytes, charge))
             },
             &domain.account,

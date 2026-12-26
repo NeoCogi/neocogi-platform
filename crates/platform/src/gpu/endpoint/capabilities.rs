@@ -79,7 +79,7 @@ impl SampledFormats {
                 if !crate::gpu::resource::sampled_format(format, GpuTextureDimension::D2, 1) {
                     return None;
                 }
-                _query(format).filter(|limits| !limits.contains(&0))
+                _query(crate::gpu::resource::physical_format(format)).filter(|limits| !limits.contains(&0))
             })),
         }
     }
@@ -213,7 +213,7 @@ impl IGpuCapabilities for Capabilities {
                     && bytes as u64 <= self.limits.max_texture_bytes
                     && desc.width.max(desc.height) <= self.limits.max_2d =>
             {
-                ComResult::Ok(GpuSupport::Native)
+                ComResult::Ok(crate::gpu::resource::sampled_support(desc.format))
             }
             Ok(_) | Err(RENDER_E_UNSUPPORTED) => ComResult::Ok(GpuSupport::Unsupported),
             Err(e) => ComResult::Err(e),
@@ -229,7 +229,7 @@ impl IGpuCapabilities for Capabilities {
         }
         let no = GpuSupport::Unsupported;
         let sampled = if crate::gpu::resource::sampled_format(format, dimension, samples) && self.sampled_formats.bounds(format).is_some() {
-            GpuSupport::Native
+            crate::gpu::resource::sampled_support(format)
         } else {
             no
         };

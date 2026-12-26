@@ -245,6 +245,13 @@ pub fn load_cases() -> Vec<LoadCase> {
     }
     #[cfg(feature = "extended-rendering")]
     for (format, name, expected) in [
+        (GpuTextureFormat::Rgb8Unorm, "Rgb8Unorm", [128, 64, 191, 255]),
+        (GpuTextureFormat::Rgb8Srgb, "Rgb8Srgb", [128, 64, 191, 255]),
+        (GpuTextureFormat::Rgb8Snorm, "Rgb8Snorm", [128, 64, 191, 255]),
+        #[cfg(target_endian = "little")]
+        (GpuTextureFormat::Rgb16Float, "Rgb16Float", [128, 64, 191, 255]),
+        #[cfg(target_endian = "little")]
+        (GpuTextureFormat::Rgb32Float, "Rgb32Float", [128, 64, 191, 255]),
         (GpuTextureFormat::R8Unorm, "R8Unorm", [128, 0, 0, 255]),
         (GpuTextureFormat::Rg8Unorm, "Rg8Unorm", [128, 64, 0, 255]),
         (GpuTextureFormat::R8Snorm, "R8Snorm", [128, 0, 0, 255]),
@@ -495,20 +502,32 @@ pub fn load_block(
                 ..GpuTextureDesc::sampled_2d(Size { width: 3, height: 3 }, format, GpuBufferUpdate::Dynamic)
             };
             let capabilities = gpu.capabilities().into_result().unwrap();
-            assert_eq!(capabilities.texture_support(desc, 1).into_result(), Ok(GpuSupport::Native), "{format:?}");
+            let expected = if matches!(
+                format,
+                GpuTextureFormat::Rgb8Unorm
+                    | GpuTextureFormat::Rgb8Srgb
+                    | GpuTextureFormat::Rgb8Snorm
+                    | GpuTextureFormat::Rgb16Float
+                    | GpuTextureFormat::Rgb32Float
+            ) {
+                GpuSupport::Emulated
+            } else {
+                GpuSupport::Native
+            };
+            assert_eq!(capabilities.texture_support(desc, 1).into_result(), Ok(expected), "{format:?}");
             let support = capabilities.format(format, GpuTextureDimension::D2, 1).into_result().unwrap();
-            assert_eq!(support.sampled, GpuSupport::Native);
-            assert_eq!(
-                support.linear_filter,
-                if info.filterable { GpuSupport::Native } else { GpuSupport::Unsupported }
-            );
+            assert_eq!(support.sampled, expected);
+            assert_eq!(support.linear_filter, if info.filterable { expected } else { GpuSupport::Unsupported });
             let texture = retained.get_or_insert_with(|| {
                 gpu.create_texture(resources.as_com_ref(), desc, neocogi_com_sdk::ComOption::None)
                     .into_result()
                     .unwrap()
             });
             let mut pixel = vec![0; info.bytes as usize];
-            let signed = matches!(format, GpuTextureFormat::R8Snorm | GpuTextureFormat::Rg8Snorm | GpuTextureFormat::Rgba8Snorm);
+            let signed = matches!(
+                format,
+                GpuTextureFormat::R8Snorm | GpuTextureFormat::Rg8Snorm | GpuTextureFormat::Rgb8Snorm | GpuTextureFormat::Rgba8Snorm
+            );
             let red = if _draw == 1 { 1.0 } else { 0.5 };
             let values = [if signed { -red } else { red }, 0.25, 0.75, 1.0];
             encode_pixels(PixelSlice::F32(&values[..info.components as usize]), format, &mut pixel).unwrap();

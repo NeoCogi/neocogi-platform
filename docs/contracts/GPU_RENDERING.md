@@ -170,10 +170,10 @@ on devices with the required native support.
 
 | Encoded components | Texture formats |
 | --- | --- |
-| Eight-bit unsigned normalized | `R8Unorm`, `Rg8Unorm` |
-| Eight-bit signed normalized | `R8Snorm`, `Rg8Snorm`, `Rgba8Snorm` |
-| Binary16 | `R16Float`, `Rg16Float`, `Rgba16Float` |
-| Binary32, nearest only | `R32Float`, `Rg32Float`, `Rgba32Float` |
+| Eight-bit unsigned normalized | `R8Unorm`, `Rg8Unorm`, `Rgb8Unorm`, `Rgb8Srgb` |
+| Eight-bit signed normalized | `R8Snorm`, `Rg8Snorm`, `Rgb8Snorm`, `Rgba8Snorm` |
+| Binary16 | `R16Float`, `Rg16Float`, `Rgb16Float`, `Rgba16Float` |
+| Binary32, nearest only | `R32Float`, `Rg32Float`, `Rgb32Float`, `Rgba32Float` |
 | Packed 32-bit | `Rgb10A2Unorm`, `R11G11B10Float`, `Rgb9E5Float` |
 
 The multi-byte paths require a little-endian host. The device records
@@ -183,11 +183,30 @@ also require linear sampling. Binary32 rejects linear minification,
 magnification and mip filtering at `bind_texture`, even on a device
 that can filter these formats. wgpu uses
 guarantees for the enabled features and actual texture usage. GLES
-uses the core color formats with byte-aligned unpacking. All paths keep
-the original storage encoding. Query `format` for the operation family
+uses the core color formats with byte-aligned unpacking.
+
+Query `format` for the operation family
 and `texture_support` for an exact descriptor, including width, height
 and level count. Creation applies the same restrictions before any
 data provider callback.
+
+The five unpacked RGB formats report `Emulated`. The physical format
+is the corresponding RGBA format, probed at device creation. Only native
+initialization and refresh expand the data. Every texel keeps its three
+encoded components and gains an alpha of one. This also applies to
+zero-initialized texels. The sRGB conversion still occurs once in the
+sampler. The original three-channel bytes and pitches remain visible to
+the application.
+
+The canonical and native payloads must each fit the 64 MiB limit. Reserve
+both sizes together for each expanded slot, including dynamic spares,
+the three streamed slots and independently uploaded mip selections.
+For example, a 2×1 RGB8 texture with two levels has three texels.
+Its provider supplies nine bytes. Its backing reserves 21 bytes,
+including the twelve-byte native upload. A streamed texture of that
+shape reserves 63 bytes before the provider is called. Each reservation
+survives through final native retirement.
+
 Compact textures have one level. Extended textures can allocate any
 positive number of levels up to the complete chain. Omitted initial
 data for writable storage zeroes the entire allocation.

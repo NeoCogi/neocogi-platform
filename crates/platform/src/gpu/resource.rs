@@ -12,7 +12,9 @@ mod mapping;
 pub(crate) mod metadata;
 mod texture;
 pub(crate) use texture::{TextureObject, TextureUpload, texture_bytes};
-pub(crate) use texture::{sampled_format, sampled_type};
+pub(crate) use texture::{sampled_format, sampled_support, sampled_type};
+#[cfg(feature = "extended-rendering")]
+pub(crate) use texture::physical_format;
 mod storage;
 pub(crate) use storage::ContentKey;
 use storage::VersionedStorage;

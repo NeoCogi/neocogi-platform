@@ -200,16 +200,14 @@ impl NativeResources for Backend {
     }
     /// Retains the original texture and receipt through the executor's next submission.
     fn update_image(source: &TextureVersion, native: &Rc<Image>, preparation: &mut Preparation<'_>) -> Result<(), String> {
+        let (desc, bytes) = source.upload_pixels()?;
         let executor = &mut preparation.executor;
         executor.uploads.try_reserve(1).map_err(|error| error.to_string())?;
         executor.uploads.push(Upload::Image {
             _resource: native.clone(),
             _receipt: Some(source.receipt()),
         });
-        let bytes = source.pixels().ok_or("immutable imported image cannot be updated")?;
-        executor
-            .core
-            .scoped(|| write_levels(&executor.core.queue, &native._texture, source.desc(), bytes))
+        executor.core.scoped(|| write_levels(&executor.core.queue, &native._texture, desc, &bytes))
     }
     fn sampler(source: &SamplerVersion, preparation: &mut Preparation<'_>) -> Result<Rc<Sampler>, String> {
         let core = preparation.executor.core.clone();
@@ -229,10 +227,11 @@ impl NativeResources for Backend {
             });
             return Ok(image.clone());
         }
+        let (desc, bytes) = source.upload_pixels()?;
         executor.create_image(
-            source.desc(),
-            sampled_format(source.desc().format).ok_or("unsupported sampled texture encoding")?,
-            source.pixels(),
+            desc,
+            sampled_format(desc.format).ok_or("unsupported sampled texture encoding")?,
+            Some(&bytes),
             Some(source.receipt()),
             false,
         )
