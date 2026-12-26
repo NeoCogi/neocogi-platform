@@ -1205,11 +1205,11 @@ impl<'a, 'b> Checker<'a, 'b> {
         self.checked(node).map(|(expr, _)| expr)
     }
 
-    /// Resolve a case label or sampler index in its lexical scope. Only
+    /// Fold a pure scalar or vector expression in lexical scope. Only
     /// the folded integer survives. Drop temporary expression and operand
     /// rows together so the frozen generation has no unused occurrences.
     #[cfg(feature = "extended-rendering")]
-    fn integer_constant(&mut self, node: &Node<'_>, message: &str) -> Result<Literal, CheckError> {
+    fn constant_facts(&mut self, node: &Node<'_>, message: &str) -> Result<(Ty, Facts), CheckError> {
         let expressions = self.arena.rows.expressions.len();
         let operands = self.arena.rows.operands.len();
         let (index, facts) = self.checked(node)?;
@@ -1237,10 +1237,39 @@ impl<'a, 'b> Checker<'a, 'b> {
 
         self.arena.rows.expressions.truncate(expressions);
         self.arena.rows.operands.truncate(operands);
-        match (index.ty, facts[0]) {
+        Ok((index.ty, facts))
+    }
+
+    /// Resolve a case label or sampler index in its lexical scope.
+    #[cfg(feature = "extended-rendering")]
+    fn integer_constant(&mut self, node: &Node<'_>, message: &str) -> Result<Literal, CheckError> {
+        let (ty, facts) = self.constant_facts(node, message)?;
+        match (ty, facts[0]) {
             (Ty::Scalar(Scalar::Sint), Some(n @ Literal::Sint(_))) | (Ty::Scalar(Scalar::Uint), Some(n @ Literal::Uint(_))) => Ok(n),
             _ => Err(node.error(message).into()),
         }
+    }
+
+    /// Preserve the offset as a constructor with signed literal children.
+    /// The shared operation checker verifies spatial rank and each component's
+    /// range independently, including for programs received over COM.
+    #[cfg(feature = "extended-rendering")]
+    fn texel_offset(&mut self, node: &Node<'_>) -> Result<(Operand, Facts), CheckError> {
+        const MESSAGE: &str = "texture offset must be a constant signed integer vector";
+        let (ty, facts) = self.constant_facts(node, MESSAGE)?;
+        let Ty::Vector(Scalar::Sint, width @ (2 | 3)) = ty else {
+            return Err(node.error(MESSAGE).into());
+        };
+        let mut components = Vec::new();
+        arena::reserve(&mut components, usize::from(width))?;
+        for &value in &facts[..usize::from(width)] {
+            let Some(literal @ Literal::Sint(_)) = value else {
+                return Err(node.error(MESSAGE).into());
+            };
+            components.push(self.emit(Ty::Scalar(Scalar::Sint), ProgramExprKind::Literal(literal.into()), None)?);
+        }
+        let span = self.arguments(&components)?;
+        Ok((self.emit(ty, ProgramExprKind::Construct(span), None)?, facts))
     }
 
     /// Keep temporary lane facts only while checking an operation and its
@@ -1413,7 +1442,16 @@ impl<'a, 'b> Checker<'a, 'b> {
         let mut inputs = [UNKNOWN; 4];
         let mut args = Vec::new();
         arena::reserve(&mut args, v.len() - 1)?;
+        #[cfg(feature = "extended-rendering")]
+        let offset = matches!(op.and_then(builtin),Some(Builtin::Texture(op)) if op.without_offset().is_some());
         for (i, arg) in v[1..].iter().enumerate() {
+            #[cfg(feature = "extended-rendering")]
+            let (expr, facts) = if offset && i + 2 == v.len() {
+                self.texel_offset(arg)?
+            } else {
+                self.checked(arg)?
+            };
+            #[cfg(not(feature = "extended-rendering"))]
             let (expr, facts) = self.checked(arg)?;
             if let Some(input) = inputs.get_mut(i) {
                 *input = facts;
@@ -1627,6 +1665,16 @@ fn builtin(value: &str) -> Option<Builtin> {
         #[cfg(feature = "extended-rendering")]
         "sample-grad" | "sample_grad" => Texture(ast::TextureOp::SampleGrad),
         "load" => Texture(ast::TextureOp::Load),
+        #[cfg(feature = "extended-rendering")]
+        "sample-offset" | "sample_offset" => Texture(ast::TextureOp::SampleOffset),
+        #[cfg(feature = "extended-rendering")]
+        "sample-bias-offset" | "sample_bias_offset" => Texture(ast::TextureOp::SampleBiasOffset),
+        #[cfg(feature = "extended-rendering")]
+        "sample-level-offset" | "sample_level_offset" => Texture(ast::TextureOp::SampleLevelOffset),
+        #[cfg(feature = "extended-rendering")]
+        "sample-grad-offset" | "sample_grad_offset" => Texture(ast::TextureOp::SampleGradOffset),
+        #[cfg(feature = "extended-rendering")]
+        "load-offset" | "load_offset" => Texture(ast::TextureOp::LoadOffset),
         "dimensions" => Texture(ast::TextureOp::Dimensions),
         "all" => All,
         "any" => Any,

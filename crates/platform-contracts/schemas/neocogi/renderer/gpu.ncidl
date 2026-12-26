@@ -1198,6 +1198,10 @@ struct GpuLimits {
     max_point_size: f32,
     /// Symmetric clamp on an implicit texture LOD bias. Zero when unsupported.
     max_lod_bias: f32,
+    /// Inclusive minimum constant spatial texel offset.
+    min_texel_offset: i32,
+    /// Inclusive maximum constant spatial texel offset.
+    max_texel_offset: i32,
     /// Simultaneous color attachment slots.
     max_color_targets: u32,
     /// Maximum samples on a user-created image.

@@ -642,6 +642,31 @@ The image swizzle applies only to successful color reads. Exact queries
 ignore filtering LOD clamps. A disabled mip filter limits exact reads to
 the first selected level. Count queries reject.
 
+Extended shaders may append a constant `ivec2` offset to a 2D read.
+Use `sample-offset`, `sample-bias-offset`, `sample-level-offset`,
+`sample-grad-offset` or `load-offset`. The offset is always last,
+after the optional level for a load. Python uses underscores. Both
+frontends fold pure integer expressions into signed literal components.
+Imported V2 programs must provide the resulting vector constructor.
+`GpuLimits.min_texel_offset` and `max_texel_offset` report the inclusive
+range from −8 through 7 on each axis, or both zero in compact builds
+where offset operations are unavailable.
+
+```lisp
+(let shift (ivec2 (+ 1 1) 0))
+(let color (sample-grad-offset image uv dx dy shift))
+(return (load-offset image (ivec2 -2 0) 0 shift))
+```
+
+Filtered reads measure the offset in texels of the selected mip and
+apply the sampler's address modes. A load uses integer addressing. In
+this example the first coordinate becomes zero and reads the first
+texel. The writer checks `-shift <= coordinate < extent - shift`
+component by component before adding. Unsigned coordinates with the
+high bit set fail immediately. This keeps large inputs from wrapping
+into range and preserves zero on failure even with a constant-one
+channel in the texture view.
+
 A load or size query alone retains
 the declared image and sampler pair in reflection and the pipeline.
 The draw must bind both objects even if the native shader only reads

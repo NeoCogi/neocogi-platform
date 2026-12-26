@@ -201,6 +201,16 @@ enum ProgramBuiltin: u8 {
     SampleBias,
     /// Sample with two explicit spatial gradients.
     SampleGrad,
+    /// Implicit sample with a constant spatial texel offset.
+    SampleOffset,
+    /// Biased implicit sample with a constant spatial texel offset.
+    SampleBiasOffset,
+    /// Explicit LOD sample with a constant spatial texel offset.
+    SampleLevelOffset,
+    /// Explicit gradient sample with a constant spatial texel offset.
+    SampleGradOffset,
+    /// Integer texel read with a constant spatial texel offset.
+    LoadOffset,
 }
 
 /// Operation of one typed expression. Children precede their sole parent.

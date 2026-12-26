@@ -348,6 +348,11 @@ fn every_variant_crosses_the_generated_method_buffers() {
         ProgramBuiltin::Modf,
         ProgramBuiltin::SampleBias,
         ProgramBuiltin::SampleGrad,
+        ProgramBuiltin::SampleOffset,
+        ProgramBuiltin::SampleBiasOffset,
+        ProgramBuiltin::SampleLevelOffset,
+        ProgramBuiltin::SampleGradOffset,
+        ProgramBuiltin::LoadOffset,
     ]
     .into_iter()
     .chain(Math::ALL.iter().map(|op| op.tag()))

@@ -1193,9 +1193,60 @@ impl Writer<'_> {
         self.value(b, Op::Phi, t, &[read, after, empty, before])
     }
 
+    /// The wire validator requires an explicit constructor of signed
+    /// literals. A normal runtime CompositeConstruct is not a ConstOffset.
+    #[cfg(feature = "extended-rendering")]
+    fn image_offset(&mut self, id: ExprId) -> u32 {
+        let E::Construct(args) = self.m.rows.expression(id).kind else {
+            unreachable!("validated offset")
+        };
+        let ty = self.ty(self.m.result(id));
+        let dst = self.id();
+        let mut operands = vec![ty, dst];
+        for &id in self.m.rows.arguments(args) {
+            let E::Literal(ProgramLiteral::Sint(x)) = self.m.rows.expression(id).kind else {
+                unreachable!("validated offset lane")
+            };
+            operands.push(self.constant(&Ty::Scalar(Scalar::Sint), x as u32));
+        }
+        instruction(&mut self.declarations, Op::ConstantComposite, &operands);
+        dst
+    }
+
+    /// Compare against [-offset, size - offset) before adding. Native
+    /// extents and constant offsets fit comfortably within signed i32.
+    /// Reject unsigned high bits that could alias negative coordinates.
+    #[cfg(feature = "extended-rendering")]
+    fn offset_bounds(&mut self, b: &mut Body, coord: u32, unsigned: bool, dimensions: u32, offset: u32) -> (u32, u32) {
+        let signed = Ty::Vector(Scalar::Sint, 2);
+        let bits = Ty::Vector(Scalar::Bool, 2);
+        let p = if unsigned { self.value(b, Op::Bitcast, &signed, &[coord]) } else { coord };
+        let size = self.value(b, Op::Bitcast, &signed, &[dimensions]);
+        let lo = self.value(b, Op::SNegate, &signed, &[offset]);
+        let hi = self.value(b, Op::ISub, &signed, &[size, offset]);
+        let left = self.value(b, Op::SGreaterThanEqual, &bits, &[p, lo]);
+        let right = self.value(b, Op::SLessThan, &bits, &[p, hi]);
+        let mut valid = self.value(b, Op::LogicalAnd, &bits, &[left, right]);
+        if unsigned {
+            let zero = self.zero(&signed);
+            let positive = self.value(b, Op::SGreaterThanEqual, &bits, &[p, zero]);
+            valid = self.value(b, Op::LogicalAnd, &bits, &[valid, positive]);
+        }
+        (p, valid)
+    }
+
     /// Emits portable intrinsics or their explicit image guards.
     fn intrinsic(&mut self, b: &mut Body, op: Builtin, t: &Ty, args: &[ExprId]) -> u32 {
         use Builtin::*;
+        #[cfg(feature = "extended-rendering")]
+        let (op, args, offset) = if let Texture(image) = op
+            && let Some(base) = image.without_offset()
+        {
+            let (&constant, rest) = args.split_last().expect("checked offset");
+            (Texture(base), rest, Some(self.image_offset(constant)))
+        } else {
+            (op, args, None)
+        };
         let mut values = args.iter().map(|&e| self.expr(b, e)).collect::<Vec<_>>();
         if let Texture(op) = op {
             use TextureOp::*;
@@ -1211,28 +1262,44 @@ impl Writer<'_> {
                 let sampler = self.raw_value(b, Op::Load, self.sampler, &[sampler]);
                 let sampled = self.raw_value(b, Op::SampledImage, self.sampled_image, &[image, sampler]);
                 use spirv::ImageOperands as Flags;
-                let read = match op {
-                    Sample => self.value(b, Op::ImageSampleImplicitLod, t, &[sampled, values[1]]),
-                    SampleLevel => self.value(b, Op::ImageSampleExplicitLod, t, &[sampled, values[1], Flags::LOD.bits(), values[2]]),
+                let mut operands = [sampled, values[1], 0, 0, 0, 0];
+                let (instruction, count) = match op {
+                    Sample => (Op::ImageSampleImplicitLod, 3),
+                    SampleLevel => {
+                        operands[2] = Flags::LOD.bits();
+                        operands[3] = values[2];
+                        (Op::ImageSampleExplicitLod, 4)
+                    }
                     #[cfg(feature = "extended-rendering")]
                     SampleBias => {
-                        // The portable profile guarantees the same interval on
-                        // devices with different native maxSamplerLodBias.
+                        // Device-independent symmetric bias limit.
                         let float = Ty::Scalar(Scalar::Float);
                         let lo = self.constant(&float, (-2.0f32).to_bits());
                         let hi = self.constant(&float, 2.0f32.to_bits());
-                        let bias = self.value(b, Op::ExtInst, &float, &[self.ext, Glsl::FClamp as u32, values[2], lo, hi]);
-                        self.value(b, Op::ImageSampleImplicitLod, t, &[sampled, values[1], Flags::BIAS.bits(), bias])
+                        operands[2] = Flags::BIAS.bits();
+                        operands[3] = self.value(b, Op::ExtInst, &float, &[self.ext, Glsl::FClamp as u32, values[2], lo, hi]);
+                        (Op::ImageSampleImplicitLod, 4)
                     }
                     #[cfg(feature = "extended-rendering")]
-                    SampleGrad => self.value(
-                        b,
-                        Op::ImageSampleExplicitLod,
-                        t,
-                        &[sampled, values[1], Flags::GRAD.bits(), values[2], values[3]],
-                    ),
+                    SampleGrad => {
+                        operands[2] = Flags::GRAD.bits();
+                        operands[3..5].copy_from_slice(&values[2..4]);
+                        (Op::ImageSampleExplicitLod, 5)
+                    }
                     _ => unreachable!("checked filtered sample"),
                 };
+                // SPIR-V orders operands by ascending mask bit. Omit
+                // the mask entirely for an ordinary implicit sample.
+                #[cfg(feature = "extended-rendering")]
+                let count = if let Some(offset) = offset {
+                    operands[2] |= Flags::CONST_OFFSET.bits();
+                    operands[count] = offset;
+                    count + 1
+                } else {
+                    count
+                };
+                let count = if operands[2] == 0 { 2 } else { count };
+                let read = self.value(b, instruction, t, &operands[..count]);
                 #[cfg(feature = "extended-rendering")]
                 let read = self.channels(b, i, read);
                 return read;
@@ -1261,17 +1328,32 @@ impl Writer<'_> {
             let result = if op == Dimensions {
                 dimensions
             } else {
-                let coord = if *self.m.result(args[1]) == Ty::Vector(Scalar::Uint, 2) {
-                    values[1]
-                } else {
-                    self.value(b, Op::Bitcast, &Ty::Vector(Scalar::Uint, 2), &[values[1]])
+                let unsigned = *self.m.result(args[1]) == Ty::Vector(Scalar::Uint, 2);
+                #[cfg(not(feature = "extended-rendering"))]
+                let offset: Option<u32> = None;
+                let (coordinate, compare) = match offset {
+                    #[cfg(feature = "extended-rendering")]
+                    Some(shift) => self.offset_bounds(b, values[1], unsigned, dimensions, shift),
+                    _ => {
+                        let coord = if unsigned {
+                            values[1]
+                        } else {
+                            self.value(b, Op::Bitcast, &Ty::Vector(Scalar::Uint, 2), &[values[1]])
+                        };
+                        (values[1], self.value(b, Op::ULessThan, &Ty::Vector(Scalar::Bool, 2), &[coord, dimensions]))
+                    }
                 };
-                let compare = self.value(b, Op::ULessThan, &Ty::Vector(Scalar::Bool, 2), &[coord, dimensions]);
                 let valid = self.value(b, Op::All, &Ty::Scalar(Scalar::Bool), &[compare]);
                 let empty = self.zero(t);
                 let before = b.label;
                 let merge = self.begin_guard(b, valid);
-                let read = self.value(b, Op::ImageFetch, t, &[image, values[1], spirv::ImageOperands::LOD.bits(), level]);
+                #[cfg(feature = "extended-rendering")]
+                let coordinate = if let Some(shift) = offset {
+                    self.value(b, Op::IAdd, &Ty::Vector(Scalar::Sint, 2), &[coordinate, shift])
+                } else {
+                    coordinate
+                };
+                let read = self.value(b, Op::ImageFetch, t, &[image, coordinate, spirv::ImageOperands::LOD.bits(), level]);
                 #[cfg(feature = "extended-rendering")]
                 let read = self.channels(b, i, read);
                 self.end_image_guard(b, t, before, merge, read, empty)

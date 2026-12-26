@@ -600,6 +600,55 @@ where
         read
     }
 
+    /// Native filtered offsets are compile-time constants. GLSL places
+    /// the optional bias after the offset. WGSL places the offset last.
+    #[cfg(feature = "extended-rendering")]
+    fn sample_offset(op: TextureOp, a: &[String], i: u32, offset: &str) -> String {
+        use TextureOp::*;
+        let (image, uv) = (&a[0], &a[1]);
+        match (Self::GLSL, op) {
+            (true, Sample) => format!("textureOffset({image}, {uv}, {offset})"),
+            (true, SampleLevel) => format!("textureLodOffset({image}, {uv}, {}, {offset})", a[2]),
+            (true, SampleBias) => format!("textureOffset({image}, {uv}, {offset}, clamp({}, -2.0, 2.0))", a[2]),
+            (true, SampleGrad) => format!("textureGradOffset({image}, {uv}, {}, {}, {offset})", a[2], a[3]),
+            (false, Sample) => format!("textureSample({image}, nc_sampler{i}, {uv}, {offset})"),
+            (false, SampleLevel) => format!("textureSampleLevel({image}, nc_sampler{i}, {uv}, {}, {offset})", a[2]),
+            (false, SampleBias) => format!("textureSampleBias({image}, nc_sampler{i}, {uv}, clamp({}, -2.0, 2.0), {offset})", a[2]),
+            (false, SampleGrad) => format!("textureSampleGrad({image}, nc_sampler{i}, {uv}, {}, {}, {offset})", a[2], a[3]),
+            _ => unreachable!("checked offset sample"),
+        }
+    }
+
+    /// Shift the small bounds instead of adding to a potentially extreme
+    /// coordinate. An unsigned coordinate with its sign bit set cannot be
+    /// valid, even if a signed conversion would make it a small negative.
+    #[cfg(feature = "extended-rendering")]
+    fn offset_fetch(image: &str, coordinate: &str, unsigned: bool, size: &str, level: &str, offset: &str) -> (String, String) {
+        if Self::GLSL {
+            let first = if unsigned {
+                format!("all(lessThan({coordinate}, uvec2(2147483648u))) && ")
+            } else {
+                String::new()
+            };
+            let p = format!("ivec2({coordinate})");
+            (
+                format!("{first}all(greaterThanEqual({p}, -{offset})) && all(lessThan({p}, ivec2({size}) - {offset}))"),
+                format!("texelFetch({image}, {p} + {offset}, {level})"),
+            )
+        } else {
+            let first = if unsigned {
+                format!("all({coordinate} < vec2<u32>(2147483648u)) && ")
+            } else {
+                String::new()
+            };
+            let p = format!("vec2<i32>({coordinate})");
+            (
+                format!("{first}all({p} >= -{offset}) && all({p} < vec2<i32>({size}) - {offset})"),
+                format!("textureLoad({image}, {p} + {offset}, {level})"),
+            )
+        }
+    }
+
     /// Lower paired 2D reads in source order. The optional integer level
     /// is checked before any native query. Coordinate and level arguments
     /// are each evaluated once even when the result is a typed zero.
@@ -611,6 +660,16 @@ where
         let binding = self.m.binding(id);
         let i = binding.symbol_ordinal;
         let image = &a[0];
+        #[cfg(feature = "extended-rendering")]
+        let (op, a, offset) = if let Some(base) = op.without_offset() {
+            let (offset, args) = a.split_last().expect("checked offset");
+            if base != Load {
+                return self.channels(binding.slot, Self::sample_offset(base, args, i, offset));
+            }
+            (base, args, Some(offset.as_str()))
+        } else {
+            (op, a, None)
+        };
         if !matches!(op, Load | Dimensions) {
             let read = match (Self::GLSL, op) {
                 (true, Sample) => format!("texture({image}, {})", a[1]),
@@ -658,17 +717,26 @@ where
             self.line(format!("if ({cast}({value}) < {count}) {{"));
         }
         if let Some(coordinate) = coordinate {
-            let (all, load) = if Self::GLSL {
-                (
-                    format!("all(lessThan(uvec2({coordinate}), {size}))"),
-                    format!("texelFetch({image}, ivec2({coordinate}), {level})"),
-                )
-            } else {
-                (
-                    format!("all(vec2<u32>({coordinate}) < {size})"),
-                    format!("textureLoad({image}, vec2<i32>({coordinate}), {level})"),
-                )
+            let unshifted = || {
+                if Self::GLSL {
+                    (
+                        format!("all(lessThan(uvec2({coordinate}), {size}))"),
+                        format!("texelFetch({image}, ivec2({coordinate}), {level})"),
+                    )
+                } else {
+                    (
+                        format!("all(vec2<u32>({coordinate}) < {size})"),
+                        format!("textureLoad({image}, vec2<i32>({coordinate}), {level})"),
+                    )
+                }
             };
+            #[cfg(feature = "extended-rendering")]
+            let (all, load) = match offset {
+                Some(offset) => Self::offset_fetch(image, &coordinate, self.m.result(args[1]).scalar() == Some(Scalar::Uint), &size, &level, offset),
+                None => unshifted(),
+            };
+            #[cfg(not(feature = "extended-rendering"))]
+            let (all, load) = unshifted();
             let read = self.channels(binding.slot, load);
             self.line(format!("if ({all}) {{ {result} = {read}; }}"));
         } else {

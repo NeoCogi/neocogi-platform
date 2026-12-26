@@ -303,6 +303,45 @@ fn opaque_formals_leave_only_concrete_references_in_program_tables() {
     assert_eq!(ids, [(1, 0), (0, 2), (0, 0)]);
 }
 
+/// Foreign program rows must retain the literal offset representation
+/// even if the source compiler's lexical constant proof was skipped.
+#[cfg(feature = "extended-rendering")]
+#[test]
+fn texture_offset_cannot_be_replaced_by_a_dynamic_or_out_of_bounds_lane() {
+    let source = "(module (texture image fragment 0)
+        (fragment fs ((uv vec2 (location 0))) (returns vec4 (location 0))
+          (let n (i32 (. uv x))) (let o (ivec2 -8 7))
+          (return (sample-offset image uv (+ o (ivec2 0))))))";
+    let module = Module::validate(&syntax::parse(source).unwrap()).unwrap();
+    let selected = select::freeze(&optimize::run(&module.rows).unwrap(), 0, GpuShaderStage::Fragment, "fs").unwrap();
+    let program: ComArc<IShaderProgramV2Abi> = ComArc::new(selected);
+    let (header, mut t) = ProgramTables::read(&program).unwrap();
+    ProgramView::new(header, &t).unwrap();
+    assert!(ProgramView::for_writer(header, &t, false).is_err());
+    let args = t
+        .expressions
+        .iter()
+        .find_map(|e| match e.kind {
+            ProgramExprKind::Builtin { op: ProgramBuiltin::SampleOffset, args } => Some(args),
+            _ => None,
+        })
+        .unwrap();
+    let ProgramExprKind::Construct(span) = t.expression(t.arguments(args)[2]).kind else {
+        panic!()
+    };
+    for (lane, n) in [(0, -9), (1, 8)] {
+        let index = t.arguments(span)[lane].index as usize;
+        let saved = t.expressions[index];
+        t.expressions[index].kind = ProgramExprKind::Literal(ProgramLiteral::Sint(n));
+        assert!(ProgramView::new(header, &t).is_err());
+        t.expressions[index].kind = ProgramExprKind::Local(LocalId { index: 1 });
+        assert_eq!(t.locals[1].type_id, t.expressions[index].type_id);
+        assert!(ProgramView::new(header, &t).is_err());
+        t.expressions[index] = saved;
+    }
+    ProgramView::new(header, &t).unwrap();
+}
+
 /// A separately supplied V2 table cannot enable implicit LOD in a
 /// divergent branch, fabricate gradient types or bypass profile checks.
 #[cfg(feature = "extended-rendering")]

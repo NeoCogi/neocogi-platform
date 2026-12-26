@@ -74,7 +74,7 @@ fn visit(t: &ProgramTables, live: &[State], stack: &mut Vec<ExprId>, effects: &m
                     && let Some(op) = TextureOp::from_tag(op)
                 {
                     let mask = match op {
-                        TextureOp::Load => &mut effects.images.loads,
+                        TextureOp::Load | TextureOp::LoadOffset => &mut effects.images.loads,
                         TextureOp::Dimensions => &mut effects.images.dimensions,
                         _ => &mut effects.images.samples,
                     };

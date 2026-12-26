@@ -6,6 +6,7 @@ use neocogi_com_sdk::NC_E_OUT_OF_RANGE;
 /// These are ceilings of the current portable layout and compiler. A backend
 /// with more hardware slots cannot expose them until the writer can address them.
 pub(super) fn limits(max_2d: u32) -> GpuLimits {
+    use neocogi_platform_contracts::render::shader::ast::TextureOp;
     let bindings = crate::render::shader::BindingLimits::profile(cfg!(feature = "extended-rendering"));
     GpuLimits {
         attributes: 16,
@@ -24,6 +25,8 @@ pub(super) fn limits(max_2d: u32) -> GpuLimits {
         min_point_size: 1.0,
         max_point_size: 1.0,
         max_lod_bias: if cfg!(feature = "extended-rendering") { 2.0 } else { 0.0 },
+        min_texel_offset: if cfg!(feature = "extended-rendering") { TextureOp::MIN_OFFSET } else { 0 },
+        max_texel_offset: if cfg!(feature = "extended-rendering") { TextureOp::MAX_OFFSET } else { 0 },
         max_color_targets: 1,
         max_samples: 1,
         max_buffer_bytes: crate::gpu::resource::MAX_BUFFER_BYTES as u64,

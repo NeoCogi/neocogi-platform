@@ -658,6 +658,56 @@ fn texture_bias_and_gradients_use_the_selected_stage() {
     }
 }
 
+/// The same signed spatial offset occupies the final argument in both
+/// languages. It remains constant even when the level is per fragment.
+#[test]
+fn constant_texture_offsets_are_checked_and_folded_before_selection() {
+    for target in targets() {
+        let compiler = Compiler::new(target).unwrap();
+        let stage = GpuShaderStage::Fragment;
+        for (py, sx, fetch) in [
+            ("sample_offset(img, uv, O)", "(sample-offset img uv O)", false),
+            ("sample_bias_offset(img, uv, uv.x, O)", "(sample-bias-offset img uv (. uv x) O)", false),
+            ("sample_level_offset(img, uv, uv.y, O)", "(sample-level-offset img uv (. uv y) O)", false),
+            ("sample_grad_offset(img, uv, uv, uv, O)", "(sample-grad-offset img uv uv uv O)", false),
+            ("load_offset(img, ivec2(uv), O)", "(load-offset img (ivec2 uv) O)", true),
+            (
+                "load_offset(img, uvec2(uv), i32(uv.x), O)",
+                "(load-offset img (uvec2 uv) (i32 (. uv x)) O)",
+                true,
+            ),
+        ] {
+            let python = format!("img: texture[fragment, 0]\n@fragment\ndef fs(uv: location[vec2, 0]) -> location[vec4, 0]:\n    return {py}\n");
+            let sexp = format!("(module (texture img fragment 0) (fragment fs ((uv vec2 (location 0))) (returns vec4 (location 0)) (return {sx})))");
+            for (py_arg, sx_arg, valid) in [
+                ("ivec2(-4 * 2, 3 + 4)", "(ivec2 -8 7)", true),
+                ("ivec2(-9, 0)", "(ivec2 -9 0)", false),
+                ("ivec2(0, 8)", "(ivec2 0 8)", false),
+                ("ivec2(uv)", "(ivec2 uv)", false),
+                ("uvec2(0u)", "(uvec2 0u)", false),
+                ("ivec3(0)", "(ivec3 0)", false),
+                ("1", "1", false),
+            ] {
+                let a = python.replace('O', py_arg);
+                let b = sexp.replace('O', sx_arg);
+                if cfg!(feature = "extended-rendering") && valid {
+                    let actual = compile(target, stage, &a, "fs");
+                    let expected = compile(target, stage, &b, "fs");
+                    assert_eq!(actual.code, expected.code);
+                    assert_eq!(actual.textures, expected.textures);
+                    let info = actual.textures[0].info;
+                    assert_eq!((info.uses_load, info.uses_sample), (fetch, !fetch));
+                    validate(&actual);
+                } else {
+                    for source in [a, b] {
+                        assert!(compiler.compile(stage, &source, "fs", MAX_SHADER_ARTIFACT_BYTES).is_err(), "{source}");
+                    }
+                }
+            }
+        }
+    }
+}
+
 /// The explicit LOD survives source resolution and V2 projection.
 /// Compact writers still require the literal zero in both syntaxes.
 #[test]

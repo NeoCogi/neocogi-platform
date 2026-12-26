@@ -214,6 +214,21 @@ pub fn load_cases() -> Vec<LoadCase> {
         expected: if outside { [0; 4] } else { [191, 63, 127, 255] },
     })
     .collect::<Vec<_>>();
+    #[cfg(feature = "extended-rendering")]
+    for (name, expression) in [
+        ("implicit offset", "(sample-offset image (vec2 0.25) (ivec2 1 0))"),
+        ("level offset", "(sample-level-offset image (vec2 0.25) 0.0 (ivec2 0 1))"),
+        ("gradient offset", "(sample-grad-offset image (vec2 0.75) (vec2 0.0) (vec2 0.0) (ivec2 -1 0))"),
+        ("bias offset", "(sample-bias-offset image (vec2 0.25) -1.0 (ivec2 1 0))"),
+        ("negative origin", "(load-offset image (ivec2 -6 0) (ivec2 7 0))"),
+        ("unsigned beyond end", "(load-offset image (uvec2 9u 0u) 0 (ivec2 -8 0))"),
+    ] {
+        cases.push(LoadCase {
+            name,
+            operation: Read::Filter(Default::default(), expression),
+            expected: [255; 4],
+        });
+    }
     for (min_filter, mag_filter) in [(GpuFilter::Nearest, GpuFilter::Linear), (GpuFilter::Linear, GpuFilter::Nearest)] {
         let plain = GpuSamplerDesc {
             min_filter,
@@ -307,6 +322,48 @@ pub fn load_cases() -> Vec<LoadCase> {
             GpuMipmapFilter::Nearest,
             "(load image (ivec2 0) (i32 (+ 1.0 (. (. v uv) x))))",
             [255, 0, 0, 255],
+        ),
+        (
+            "offset level one",
+            GpuMipmapFilter::Nearest,
+            "(load-offset image (ivec2 -1) 1 (ivec2 1))",
+            [255, 0, 0, 255],
+        ),
+        (
+            "offset start outside",
+            GpuMipmapFilter::Nearest,
+            "(load-offset image (ivec2 0) (ivec2 -1 0))",
+            [0; 4],
+        ),
+        (
+            "offset end outside",
+            GpuMipmapFilter::Nearest,
+            "(load-offset image (ivec2 1 0) 0u (ivec2 1 0))",
+            [0; 4],
+        ),
+        (
+            "offset negative level",
+            GpuMipmapFilter::Nearest,
+            "(load-offset image (ivec2 -1) -1 (ivec2 1))",
+            [0; 4],
+        ),
+        (
+            "offset signed overflow",
+            GpuMipmapFilter::Nearest,
+            "(load-offset image (ivec2 2147483647) (ivec2 7))",
+            [0; 4],
+        ),
+        (
+            "offset signed underflow",
+            GpuMipmapFilter::Nearest,
+            "(load-offset image (ivec2 -2147483648) (ivec2 -8))",
+            [0; 4],
+        ),
+        (
+            "offset unsigned overflow",
+            GpuMipmapFilter::Nearest,
+            "(load-offset image (uvec2 4294967295u) (ivec2 1))",
+            [0; 4],
         ),
         ("unsigned level", GpuMipmapFilter::Nearest, "(load image (uvec2 0u) 0u)", [0, 0, 255, 255]),
         ("unavailable mip", GpuMipmapFilter::None, "(load image (ivec2 0) 1)", [0; 4]),

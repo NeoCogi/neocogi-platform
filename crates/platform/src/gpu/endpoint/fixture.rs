@@ -407,6 +407,8 @@ fn initial_capabilities_distinguish_unsupported_operations_from_invalid_tags() {
     let limits = report.limits().into_result().unwrap();
     assert_eq!((limits.attributes, limits.streams, limits.max_stride), (16, 16, crate::gpu::vertex::MAX_STRIDE));
     assert_eq!(limits.total_bindings, 2 * (limits.textures_per_stage + limits.uniform_blocks_per_stage));
+    let sampling = (limits.max_lod_bias, limits.min_texel_offset, limits.max_texel_offset);
+    assert_eq!(sampling, if cfg!(feature = "extended-rendering") { (2.0, -8, 7) } else { (0.0, 0, 0) });
     for i in 0..=GpuFeature::BufferMapping.0 {
         let expected = if cfg!(feature = "extended-rendering") && i == GpuFeature::Divisor.0 {
             if crate::gpu::vertex::DIRECT_INSTANCE {
