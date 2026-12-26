@@ -128,6 +128,9 @@ struct Writer<'a> {
     function_ids: Vec<u32>,
     /// Selected execution stage determines legal native IO decorations.
     stage: GpuShaderStage,
+    /// Private nine-vector block. Zero means the selected stage needs none.
+    #[cfg(feature = "extended-rendering")]
+    metadata: u32,
     /// Native sampled 2D floating-point image type ID.
     image: u32,
     /// Native ordinary sampler type ID.
@@ -200,6 +203,8 @@ fn encode(view: ProgramView<'_>, limit: usize, _layout: crate::render::compiler:
         resources: Vec::new(),
         function_ids: Vec::new(),
         stage: view.header().stage,
+        #[cfg(feature = "extended-rendering")]
+        metadata: 0,
         image: 0,
         sampler: 0,
         sampled_image: 0,
@@ -380,6 +385,25 @@ impl Writer<'_> {
                 NativeResource::Uniform { variable }
             };
             self.resources.push(pair);
+        }
+        #[cfg(feature = "extended-rendering")]
+        if self.m.has_textures() {
+            let block = self.id();
+            let uint = self.ty(&Ty::Vector(Scalar::Uint, 4));
+            let float = self.ty(&Ty::Vector(Scalar::Float, 4));
+            instruction(
+                &mut self.declarations,
+                Op::TypeStruct,
+                &[block, uint, uint, uint, uint, uint, uint, uint, uint, float],
+            );
+            self.decorate(block, Dec::Block, &[]);
+            for row in 0..9 {
+                self.member(block, row, Dec::Offset, &[16 * row]);
+            }
+            self.metadata = self.global(block, Storage::Uniform);
+            let group = if self.stage == GpuShaderStage::Vertex { 1 } else { 3 };
+            self.decorate(self.metadata, Dec::DescriptorSet, &[group]);
+            self.decorate(self.metadata, Dec::Binding, &[crate::gpu::resource::metadata::SLOT]);
         }
         // Keep the ID interval reserved for inactive helpers, even though
         // their bodies have been pruned. IDs remain keyed by source ordinal.
@@ -1119,6 +1143,56 @@ impl Writer<'_> {
         };
         self.value(b, opcode, result, &[a, c])
     }
+    /// Index into one of the two four-vector tables. The slot is a
+    /// validated constant even when the level operand is dynamic.
+    #[cfg(feature = "extended-rendering")]
+    fn texture_word(&mut self, b: &mut Body, index: usize, swizzle: bool) -> u32 {
+        let uint = Ty::Scalar(Scalar::Uint);
+        let slot = self.m.bindings()[index].slot;
+        let row = self.constant(&uint, slot / 4 + 4 * u32::from(swizzle));
+        let lane = self.constant(&uint, slot % 4);
+        let scalar = self.ty(&uint);
+        let pointer = self.pointer(Storage::Uniform, scalar);
+        let address = self.raw_value(b, Op::AccessChain, pointer, &[self.metadata, row, lane]);
+        self.value(b, Op::Load, &uint, &[address])
+    }
+
+    /// Select only legal native lanes, including on the unchosen side
+    /// of OpSelect when a selector requests a constant zero or one.
+    #[cfg(feature = "extended-rendering")]
+    fn channels(&mut self, b: &mut Body, index: usize, read: u32) -> u32 {
+        let word = self.texture_word(b, index, true);
+        let uint = Ty::Scalar(Scalar::Uint);
+        let float = Ty::Scalar(Scalar::Float);
+        let boolean = Ty::Scalar(Scalar::Bool);
+        let three = self.constant(&uint, 3);
+        let seven = self.constant(&uint, 7);
+        let five = self.constant(&uint, 5);
+        let zero = self.zero(&float);
+        let one = self.constant(&float, 1f32.to_bits());
+        let lanes: [u32; 4] = std::array::from_fn(|i| {
+            let shift = self.constant(&uint, 3 * i as u32);
+            let bits = self.value(b, Op::ShiftRightLogical, &uint, &[word, shift]);
+            let code = self.value(b, Op::BitwiseAnd, &uint, &[bits, seven]);
+            let lane = self.value(b, Op::BitwiseAnd, &uint, &[code, three]);
+            let v = self.value(b, Op::VectorExtractDynamic, &float, &[read, lane]);
+            let constant = self.value(b, Op::UGreaterThan, &boolean, &[code, three]);
+            let high = self.value(b, Op::IEqual, &boolean, &[code, five]);
+            let literal = self.value(b, Op::Select, &float, &[high, one, zero]);
+            self.value(b, Op::Select, &float, &[constant, literal, v])
+        });
+        self.value(b, Op::CompositeConstruct, &Ty::Vector(Scalar::Float, 4), &lanes)
+    }
+
+    /// Finish a guarded image operation. Invalid input produces a typed
+    /// zero directly, bypassing both the native operation and swizzle.
+    fn end_image_guard(&mut self, b: &mut Body, t: &Ty, before: u32, merge: u32, read: u32, empty: u32) -> u32 {
+        let after = b.label;
+        b.op(Op::Branch, &[merge]);
+        b.op(Op::Label, &[merge]);
+        self.value(b, Op::Phi, t, &[read, after, empty, before])
+    }
+
     /// Emits portable intrinsics or their explicit image guards.
     fn intrinsic(&mut self, b: &mut Body, op: Builtin, t: &Ty, args: &[ExprId]) -> u32 {
         use Builtin::*;
@@ -1135,7 +1209,7 @@ impl Writer<'_> {
                 };
                 let sampler = self.raw_value(b, Op::Load, self.sampler, &[sampler]);
                 let sampled = self.raw_value(b, Op::SampledImage, self.sampled_image, &[image, sampler]);
-                return if op == Sample {
+                let read = if op == Sample {
                     self.value(b, Op::ImageSampleImplicitLod, t, &[sampled, values[1]])
                 } else {
                     self.value(
@@ -1145,27 +1219,55 @@ impl Writer<'_> {
                         &[sampled, values[1], spirv::ImageOperands::LOD.bits(), values[2]],
                     )
                 };
+                #[cfg(feature = "extended-rendering")]
+                let read = self.channels(b, i, read);
+                return read;
             }
-            let zero = self.constant(&Ty::Scalar(Scalar::Sint), 0);
-            let dimensions = self.value(b, Op::ImageQuerySizeLod, &Ty::Vector(Scalar::Uint, 2), &[image, zero]);
-            if op == Dimensions {
-                return dimensions;
-            }
-            let coord = if *self.m.result(args[1]) == Ty::Vector(Scalar::Uint, 2) {
-                values[1]
-            } else {
-                self.value(b, Op::Bitcast, &Ty::Vector(Scalar::Uint, 2), &[values[1]])
+            #[cfg(not(feature = "extended-rendering"))]
+            let level = self.constant(&Ty::Scalar(Scalar::Sint), 0);
+            // A signed negative level is out of range under unsigned
+            // comparison. Its bits are never used in a native query.
+            #[cfg(feature = "extended-rendering")]
+            let (level, guard) = {
+                let pos = if op == Load { 2 } else { 1 };
+                if let Some(&lod) = values.get(pos) {
+                    let u = if self.m.result(args[pos]) == &Ty::Scalar(Scalar::Uint) {
+                        lod
+                    } else {
+                        self.value(b, Op::Bitcast, &Ty::Scalar(Scalar::Uint), &[lod])
+                    };
+                    let count = self.texture_word(b, i, false);
+                    let valid = self.value(b, Op::ULessThan, &Ty::Scalar(Scalar::Bool), &[u, count]);
+                    (lod, Some((b.label, self.begin_guard(b, valid))))
+                } else {
+                    (self.constant(&Ty::Scalar(Scalar::Sint), 0), None)
+                }
             };
-            let compare = self.value(b, Op::ULessThan, &Ty::Vector(Scalar::Bool, 2), &[coord, dimensions]);
-            let guard = self.value(b, Op::All, &Ty::Scalar(Scalar::Bool), &[compare]);
-            let empty = self.zero(t);
-            let before = b.label;
-            let merge = self.begin_guard(b, guard);
-            let read = self.value(b, Op::ImageFetch, t, &[image, values[1], spirv::ImageOperands::LOD.bits(), zero]);
-            let after = b.label;
-            b.op(Op::Branch, &[merge]);
-            b.op(Op::Label, &[merge]);
-            return self.value(b, Op::Phi, t, &[read, after, empty, before]);
+            let dimensions = self.value(b, Op::ImageQuerySizeLod, &Ty::Vector(Scalar::Uint, 2), &[image, level]);
+            let result = if op == Dimensions {
+                dimensions
+            } else {
+                let coord = if *self.m.result(args[1]) == Ty::Vector(Scalar::Uint, 2) {
+                    values[1]
+                } else {
+                    self.value(b, Op::Bitcast, &Ty::Vector(Scalar::Uint, 2), &[values[1]])
+                };
+                let compare = self.value(b, Op::ULessThan, &Ty::Vector(Scalar::Bool, 2), &[coord, dimensions]);
+                let valid = self.value(b, Op::All, &Ty::Scalar(Scalar::Bool), &[compare]);
+                let empty = self.zero(t);
+                let before = b.label;
+                let merge = self.begin_guard(b, valid);
+                let read = self.value(b, Op::ImageFetch, t, &[image, values[1], spirv::ImageOperands::LOD.bits(), level]);
+                #[cfg(feature = "extended-rendering")]
+                let read = self.channels(b, i, read);
+                self.end_image_guard(b, t, before, merge, read, empty)
+            };
+            #[cfg(feature = "extended-rendering")]
+            if let Some((before, merge)) = guard {
+                let empty = self.zero(t);
+                return self.end_image_guard(b, t, before, merge, result, empty);
+            }
+            return result;
         }
         #[cfg(feature = "extended-rendering")]
         let op = if op == Mix && self.m.result(args[2]).scalar() == Some(Scalar::Bool) {

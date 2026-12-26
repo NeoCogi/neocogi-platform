@@ -293,6 +293,10 @@ pub struct Pipeline {
     layouts: Vec<GpuVertexBufferLayout>,
     /// Private target-coordinate adaptation location, not shader-compiler target policy.
     target_height: Option<glow::UniformLocation>,
+    /// Linked default uniforms for each active stage. A compiler may
+    /// remove entire rows of unused slots, including all level guards.
+    #[cfg(feature = "extended-rendering")]
+    metadata: Vec<(GpuShaderStage, [Option<glow::UniformLocation>; 8])>,
 }
 impl Deref for Pipeline {
     type Target = ProgramAllocation;
@@ -385,6 +389,9 @@ struct PreparedDraw {
     textures: Vec<(u32, Rc<Image>, Rc<Sampler>, BackingCharge)>,
     /// Persistent uniform backing, logical offset and private std140 binding extent.
     uniforms: Vec<(u32, Rc<Buffer>, u64, i32)>,
+    /// Values ordered exactly as the linked pipeline's stage locations.
+    #[cfg(feature = "extended-rendering")]
+    metadata: Vec<crate::gpu::resource::metadata::StageMetadata>,
     /// Already checked direct primitive range.
     range: DrawRange,
     /// Flattened host-bounded viewport mapping.
@@ -623,6 +630,12 @@ impl Executor {
             uniforms.push((block_unit(binding.stage, binding.slot), buffer, offset, len));
         }
         Ok(PreparedDraw {
+            #[cfg(feature = "extended-rendering")]
+            metadata: pipeline
+                .metadata
+                .iter()
+                .map(|(stage, _)| crate::gpu::resource::metadata::StageMetadata::capture(*stage, &draw.textures))
+                .collect(),
             pipeline,
             vertices,
             index,
@@ -885,6 +898,18 @@ impl Executor {
             constants,
             layouts,
             target_height,
+            #[cfg(feature = "extended-rendering")]
+            metadata: source
+                .metadata_stages()
+                .map(|stage| {
+                    let rows = std::array::from_fn(|row| {
+                        let name = crate::gpu::resource::metadata::gl_name(stage, row as u32);
+                        // SAFETY: raw is linked and owned by this current context.
+                        unsafe { self.gl.get_uniform_location(raw, &name) }
+                    });
+                    (stage, rows)
+                })
+                .collect(),
         });
         unsafe {
             self.gl.use_program(Some(raw));
@@ -1042,6 +1067,15 @@ impl Executor {
             gl.front_face(if ccw { glow::CCW } else { glow::CW });
             gl.use_program(Some(draw.pipeline.raw));
             gl.uniform_1_f32(draw.pipeline.target_height.as_ref(), physical.height as f32);
+            #[cfg(feature = "extended-rendering")]
+            for ((_, locations), state) in draw.pipeline.metadata.iter().zip(&draw.metadata) {
+                let rows = state.levels.as_chunks::<4>().0.iter().chain(state.swizzle.as_chunks::<4>().0);
+                for (location, v) in locations.iter().zip(rows) {
+                    if location.is_some() {
+                        gl.uniform_4_u32(location.as_ref(), v[0], v[1], v[2], v[3]);
+                    }
+                }
+            }
             for location in 0..16 {
                 gl.disable_vertex_attrib_array(location);
                 gl.vertex_attrib_divisor(location, 0);

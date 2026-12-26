@@ -279,8 +279,12 @@ encoder.bind_texture(view.as_com_mut(), GpuShaderStage::Fragment, 0,
 ```
 
 Here shader level zero is the 2×1 image. Binding checks the interval
-against the texture and rejects invalid swizzle tags. Only the identity
-swizzle is currently supported. The binding keeps weak references to
+against the texture and rejects invalid swizzle tags. Compact builds
+accept the identity mapping. Extended builds take four selectors in
+output RGBA order. Each selects R, G, B, A, Zero or One. For example,
+`[GpuSwizzle::B, GpuSwizzle::G, GpuSwizzle::R, GpuSwizzle::One]`
+swaps red and blue and forces opaque alpha on a successful read.
+The binding keeps weak references to
 the resources. A nonempty draw captures the current texture revision.
 A complete selection uses that revision directly. A subrange shares
 its CPU bytes and charges the group for the selected levels of a
@@ -1020,14 +1024,19 @@ line topology. Compact pipelines keep their full declared interfaces.
 Dynamic array and uniform-buffer accesses remain within valid storage. Each direct
 writer emits guards returning zero for out-of-range reads and skipping out-of-range
 local writes. The same checks appear in generated WGSL, ES300, and SPIR-V. Exact
-texel reads and dimension queries use mip zero. Each operation can be
-the only use of its image. Reflection retains a complete pair even if
-no filtering operation uses the sampler. The three native backends
-return zero for out-of-range integer coordinates, including negative
-values and the maximum unsigned value. The extended profile accepts a
-float expression as the explicit sampling LOD. Dynamic or nonzero levels
-for exact fetches, size and count queries remain unavailable. Native robustness
-extensions are not required by these explicit checks. Fragment-coordinate
+texel reads and dimension queries default to relative level zero.
+Each operation can be the only use of its image. Reflection retains a
+complete pair even if no filtering operation uses the sampler.
+
+The extended profile accepts a floating-point sampling LOD and an
+optional integer level on exact reads and size queries. With
+`GpuMipmapFilter::None` only relative level zero is available. Nearest
+and linear mip selection expose the complete selected interval for
+integer operations, independent of the filtering LOD clamps.
+An invalid level returns zero before querying dimensions. An invalid
+coordinate then returns zero before fetching a texel. Neither failure
+applies the swizzle, even if it contains `One`. Level count queries
+remain unavailable. Fragment-coordinate
 adaptation recognizes complete builtin identifier tokens and preserves ordinary
 identifiers containing the same text.
 
@@ -1068,7 +1077,26 @@ respectively. Compact GL uses 0–3 and 4–7 for each class. GL checks
 the stage and combined limits of the selected context.
 
 Extended Vulkan and wgpu reserve one private uniform descriptor per
-stage for metadata at binding 12. A device with 12 uniform buffers
+stage for metadata at binding 12. Each stage with active textures adds
+a private 144-byte block in its uniform group. The draw captures an
+immutable buffer at offset zero. Identical consecutive stage contents
+in one recorder share a single charge until the last use retires.
+The private slot is absent from public reflection and bindings.
+
+| Byte offset | Contents |
+| --- | --- |
+| 0 | Four unsigned four-vectors of available level counts |
+| 64 | Four unsigned four-vectors of channel selectors |
+| 128 | Near, far, far minus near, zero as four floats |
+
+Slot `s` uses vector `s / 4`, lane `s % 4` in both tables. Unused words
+are zero. Map R, G, B, A, Zero and One to 0 through 5, storing successive
+selectors in three bits each from the least significant bit. The default
+depth vector is `[0, 1, 1, 0]`. GL stores these texture tables in ordinary
+stage-specific uniforms. It caches locations at link time, skips inactive
+rows and reserves uniform vector capacity before exposing the slot limits.
+
+A device with 12 uniform buffers
 per stage can grant 11 public blocks. Vulkan accounts for both
 descriptor sets of each class and the total stage resource budget.
 wgpu uses the limits granted at device creation. Its GL adapter in

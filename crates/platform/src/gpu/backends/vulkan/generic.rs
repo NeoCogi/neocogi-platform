@@ -1572,7 +1572,7 @@ impl Executor {
         let mut groups = Vec::new();
         for group in 0..4 {
             let mut bindings = Vec::new();
-            for binding in source.bindings() {
+            for binding in source.native_bindings() {
                 let stage = if binding.stage == GpuShaderStage::Vertex {
                     vk::ShaderStageFlags::VERTEX
                 } else {

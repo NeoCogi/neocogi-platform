@@ -232,6 +232,12 @@ fn image_sources() -> impl Iterator<Item = String> {
         "(sample-level image (uv (mat2 (vec2 0.5) (vec2 0.0))) 0.0)",
         "(load image (coord (mat2 (vec2 0.0) (vec2 0.0))))",
         "(vec4 (f32 (index (dimensions image) 0)))",
+        #[cfg(feature = "extended-rendering")]
+        "(load image (coord (mat2 (vec2 0.0) (vec2 0.0))) -1)",
+        #[cfg(feature = "extended-rendering")]
+        "(vec4 (vec2 (dimensions image 4294967295u)) (vec2 (dimensions image -1)))",
+        #[cfg(feature = "extended-rendering")]
+        "(+ (sample image (vec2 0.5)) (load image (ivec2 0) (. (dimensions image 1) y)))",
         "(+ (sample image (vec2 0.5)) (load image (coord (mat2 (vec2 0.0) (vec2 0.0)))))",
         "(+ (sample image (vec2 0.5)) (vec4 (f32 (index (dimensions image) 0))))",
     ]

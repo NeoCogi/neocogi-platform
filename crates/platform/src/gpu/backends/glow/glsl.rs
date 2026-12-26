@@ -57,6 +57,7 @@ pub(crate) fn emit(
     Ok(crate::render::compiler::Emission { code, names })
 }
 impl Dialect for Writer<'_, Glsl> {
+    const GLSL: bool = true;
     const MUTABLE: &'static str = "";
     const IMMUTABLE: &'static str = "";
     const LOOP: &'static str = "while (true) {";
@@ -153,11 +154,21 @@ impl Dialect for Writer<'_, Glsl> {
             }
             self.line("};");
         }
+        #[cfg(feature = "extended-rendering")]
+        if self.m.has_textures() {
+            for row in 0..8 {
+                let name = crate::gpu::resource::metadata::gl_name(self.m.view.header().stage, row);
+                self.line(format!("uniform highp uvec4 {name};"));
+            }
+            self.line("float nc_channel(vec4 v, uint c) { return c < 4u ? v[c & 3u] : float(c - 4u); }");
+            self.line("vec4 nc_channels(vec4 v, uint p) { return vec4(nc_channel(v, p & 7u), nc_channel(v, (p >> 3u) & 7u), nc_channel(v, (p >> 6u) & 7u), nc_channel(v, p >> 9u)); }");
+        }
         for &r in self.m.bindings() {
             let name = self.resource_name(r);
             let ty = self.m.ty(r.type_id);
             if matches!(ty, Ty::Texture(_)) {
-                self.line(format!("uniform sampler2D {name};"));
+                let precision = if cfg!(feature = "extended-rendering") { "highp " } else { "" };
+                self.line(format!("uniform {precision}sampler2D {name};"));
             } else {
                 self.line(format!("layout(std140) uniform {} {{ {} {name}; }};", block_name(&r), self.ty(ty)));
             }
@@ -200,27 +211,7 @@ impl Dialect for Writer<'_, Glsl> {
     fn intrinsic(&mut self, op: Builtin, args: &[ExprId], ty: &Ty, mut a: Vec<String>) -> String {
         use Builtin::*;
         if matches!(op, Sample | SampleLevel | Load | Dimensions) {
-            let image = a.remove(0);
-            match op {
-                Sample => {
-                    return format!("texture({image}, {})", a[0]);
-                }
-                SampleLevel => {
-                    return format!("textureLod({image}, {}, {})", a[0], a[1]);
-                }
-                Dimensions => {
-                    return format!("uvec2(textureSize({image}, 0))");
-                }
-                Load => {
-                    let coordinate = self.snapshot(self.m.result(args[1]), &a[0]);
-                    let result = self.temporary(ty, None);
-                    let all = format!("all(lessThan(uvec2({coordinate}), uvec2(textureSize({image}, 0))))");
-                    let load = format!("texelFetch({image}, ivec2({coordinate}), 0)");
-                    self.line(format!("if ({all}) {{ {result} = {load}; }}"));
-                    return result;
-                }
-                _ => unreachable!(),
-            }
+            return self.texture(op, args, ty, &a);
         }
         if op == Select {
             // GLSL ternaries cover float, integer, and boolean selections. Materialize

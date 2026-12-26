@@ -490,6 +490,13 @@ mod spv {
             .find(|instruction| instruction.op == Op::FunctionCall as u32)
             .unwrap()
             .args[2];
+        // Private stage metadata uses its own read-only AccessChain.
+        // Keep checking the first address into writable storage, even
+        // when an invalid store target must suppress every such address.
+        let metadata = code
+            .iter()
+            .find(|i| i.op == Op::Decorate as u32 && i.args[1..] == [spirv::Decoration::Binding as u32, 12])
+            .map(|i| i.args[0]);
         let code = function(source);
         let position = |op: Op| code.iter().position(|instruction| instruction.op == op as u32);
         let rhs_op = match value {
@@ -504,7 +511,15 @@ mod spv {
             rhs = position(Op::CompositeConstruct).unwrap();
         }
         let guard = position(Op::BranchConditional);
-        let pointer = position(Op::AccessChain);
+        let pointer = code.iter().position(|i| i.op == Op::AccessChain as u32 && Some(i.args[2]) != metadata);
+        if cfg!(feature = "extended-rendering") && matches!(value, StoreValue::Sample) {
+            // The store must consume the mapped color, constructed after
+            // the sample and metadata read, before preparing its target.
+            let mapping = code.iter().position(|i| i.op == Op::AccessChain as u32 && Some(i.args[2]) == metadata).unwrap();
+            let color = position(Op::CompositeConstruct).unwrap();
+            assert!(rhs < mapping && mapping < color);
+            rhs = color;
+        }
         assert_eq!(guard.is_some(), target.guarded());
         if !target.writes() {
             assert!(pointer.is_none() && guard.is_none());

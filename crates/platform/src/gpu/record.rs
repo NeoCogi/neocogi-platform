@@ -514,6 +514,9 @@ pub(crate) struct Recorder<B: crate::gpu::native::NativeResources> {
     /// Most recent lowered procedural sequence, released with the view.
     #[cfg(feature = "extended-rendering")]
     ramp: Option<Ramp<B>>,
+    /// Last captured private block per stage, scoped to this recording.
+    #[cfg(feature = "extended-rendering")]
+    metadata: [Weak<BufferVersion<B>>; 2],
     /// Fixed sixteen slots, indexed by physical pipeline slot.
     instances: Vec<Option<BoundInstance>>,
     /// One weak sampled binding per available stage slot.
@@ -547,6 +550,8 @@ impl<B: crate::gpu::native::NativeResources> Recorder<B> {
             pipeline: None,
             #[cfg(feature = "extended-rendering")]
             ramp: None,
+            #[cfg(feature = "extended-rendering")]
+            metadata: Default::default(),
             instances: Vec::new(),
             textures: Vec::new(),
             uniforms: Vec::new(),
@@ -646,7 +651,7 @@ impl<B: crate::gpu::native::NativeResources> Recorder<B> {
         // Admission bounds both stream and binding counts at sixteen. All terms
         // below are small fixed-size records holding handles or scalar fields.
         let (mut uniform_count, mut texture_count) = (0, 0);
-        for binding in &pipeline.bindings {
+        for binding in pipeline.native_bindings() {
             match binding.kind {
                 GpuBindingKind::Uniform(_) => uniform_count += 1,
                 GpuBindingKind::SampledTexture => texture_count += 1,
@@ -736,6 +741,8 @@ impl<B: crate::gpu::native::NativeResources> Recorder<B> {
                     textures.push(SampledBinding {
                         stage: bound.stage,
                         slot: bound.slot,
+                        #[cfg(feature = "extended-rendering")]
+                        swizzle: metadata::pack(bound.selection.swizzle),
                         texture,
                         sampler,
                     });
@@ -748,6 +755,12 @@ impl<B: crate::gpu::native::NativeResources> Recorder<B> {
         self.commands.try_reserve_exact(1).map_err(|_| NC_E_OUT_OF_MEMORY)?;
         let viewport = self.stack.target(state.viewport)?;
         let clip = self.stack.target(state.clip)?;
+        #[cfg(feature = "extended-rendering")]
+        for binding in pipeline.metadata_bindings() {
+            let stage = binding.stage;
+            let data = metadata::StageMetadata::capture(stage, &textures);
+            uniforms.push(data.bind(resources, &self.domain, stage, &mut self.metadata[stage.0 as usize])?);
+        }
         #[cfg(feature = "extended-rendering")]
         resources.prepare_vertices(
             &self.domain,
@@ -828,6 +841,7 @@ impl<B: crate::gpu::native::NativeResources> Recorder<B> {
             same_domain(&self.domain, &texture.domain)?;
             let desc = texture.texture()?.desc();
             selection.validate(desc)?;
+            #[cfg(not(feature = "extended-rendering"))]
             if selection.swizzle != GpuTextureView::IDENTITY {
                 return Err(RENDER_E_UNSUPPORTED);
             }

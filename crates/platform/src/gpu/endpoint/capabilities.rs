@@ -70,7 +70,7 @@ impl IGpuCapabilities for Capabilities {
         if cfg!(feature = "extended-rendering")
             && matches!(
                 feature,
-                GpuFeature::BufferMapping | GpuFeature::BufferCopy | GpuFeature::PrimitiveRestart | GpuFeature::SamplerArray
+                GpuFeature::BufferMapping | GpuFeature::BufferCopy | GpuFeature::PrimitiveRestart | GpuFeature::SamplerArray | GpuFeature::TextureSwizzle
             )
         {
             return ComResult::Ok(GpuSupport::Emulated);

@@ -156,6 +156,10 @@ impl Core {
         let get = |name| unsafe { gl.get_parameter_i32(name).max(0) as u32 };
         let textures = profile
             .textures
+            // Count one vector per native sampler conservatively. Leave
+            // eight texture state vectors, depth range and target height.
+            .min(get(glow::MAX_VERTEX_UNIFORM_VECTORS).saturating_sub(10))
+            .min(get(glow::MAX_FRAGMENT_UNIFORM_VECTORS).saturating_sub(10))
             .min(get(glow::MAX_VERTEX_TEXTURE_IMAGE_UNITS))
             .min(get(glow::MAX_TEXTURE_IMAGE_UNITS))
             .min(get(glow::MAX_COMBINED_TEXTURE_IMAGE_UNITS).saturating_sub(profile.textures));
@@ -269,6 +273,8 @@ impl Core {
             ("glGetFloatv", std::ptr::null()),
             #[cfg(feature = "extended-rendering")]
             ("glSamplerParameterf", std::ptr::null()),
+            #[cfg(feature = "extended-rendering")]
+            ("glUniform4ui", std::ptr::null()),
         ];
         for (name, p) in &mut required {
             *p = resolve(&context, name)?;

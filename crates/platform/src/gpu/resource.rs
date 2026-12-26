@@ -8,6 +8,8 @@ mod fetch;
 mod link;
 #[cfg(feature = "extended-rendering")]
 mod mapping;
+#[cfg(feature = "extended-rendering")]
+pub(crate) mod metadata;
 mod texture;
 pub(crate) use texture::{TextureObject, TextureUpload, texture_bytes};
 pub(crate) use texture::sampled_format;
@@ -1031,6 +1033,13 @@ impl<B: crate::gpu::native::NativeResources> PipelineVersion<B> {
     /// Reads the admitted bindings without granting mutation authority.
     pub fn bindings(&self) -> &[GpuShaderBinding] {
         &self.bindings
+    }
+    /// Public slots followed by any private, stage-local uniform blocks.
+    pub(crate) fn native_bindings(&self) -> impl Iterator<Item = GpuShaderBinding> {
+        let public = self.bindings().iter().copied();
+        #[cfg(feature = "extended-rendering")]
+        let public = public.chain(self.metadata_bindings());
+        public
     }
     /// Reads the admitted vertex without granting mutation authority.
     pub fn vertex(&self) -> &Rc<ShaderVersion<B>> {

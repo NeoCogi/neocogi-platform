@@ -1011,6 +1011,21 @@ fn sampled_and_uniform_versions_are_captured_per_draw() {
     device.draw_geometry(view.as_com_mut(), geometry.as_com_ref(), 0, 1).into_result().unwrap();
     device.draw_geometry(view.as_com_mut(), geometry.as_com_ref(), 0, 1).into_result().unwrap();
     crate::gpu::testing::write_pixels(&mut device, texture.as_com_mut(), Rect { x: 0, y: 0, width: 1, height: 1 }, &[0; 4]).unwrap();
+    #[cfg(feature = "extended-rendering")]
+    device
+        .bind_texture(
+            view.as_com_mut(),
+            GpuShaderStage::Fragment,
+            0,
+            texture.as_com_ref(),
+            GpuTextureView {
+                swizzle: [GpuSwizzle::One; 4],
+                ..Default::default()
+            },
+            sampler.as_com_ref(),
+        )
+        .into_result()
+        .unwrap();
     let b = floats(&[0.5; 4]);
     crate::gpu::testing::write_buffer(&mut device, uniform.as_com_mut(), 256, &b).unwrap();
     device.draw_geometry(view.as_com_mut(), geometry.as_com_ref(), 0, 1).into_result().unwrap();
@@ -1023,6 +1038,26 @@ fn sampled_and_uniform_versions_are_captured_per_draw() {
     let [Command::Draw(first), Command::Draw(repeat), Command::Draw(last)] = &block.commands()[1..] else {
         panic!("expected three sampled draws after depth initialization")
     };
+    #[cfg(feature = "extended-rendering")]
+    {
+        let blocks = [first, repeat, last].map(|draw| {
+            assert_eq!(draw.uniforms.len(), 2);
+            let private = &draw.uniforms[1];
+            assert_eq!((private.stage, private.slot), (GpuShaderStage::Fragment, 12));
+            assert_eq!((private.data.offset(), private.data.byte_len()), (0, 144));
+            &private.data
+        });
+        assert!(Rc::ptr_eq(&blocks[0].buffer, &blocks[1].buffer));
+        assert!(!Rc::ptr_eq(&blocks[0].buffer, &blocks[2].buffer));
+        for (block, code) in blocks.into_iter().zip([0o3210u32, 0o3210, 0o5555]) {
+            let mut expected = [0u8; 144];
+            expected[..4].copy_from_slice(&1u32.to_ne_bytes());
+            expected[64..68].copy_from_slice(&code.to_ne_bytes());
+            expected[132..136].copy_from_slice(&1f32.to_ne_bytes());
+            expected[136..140].copy_from_slice(&1f32.to_ne_bytes());
+            assert_eq!(block.bytes(), expected);
+        }
+    }
     let ranges = [first, repeat, last].map(|draw| &draw.uniforms[0].data);
     assert!(Rc::ptr_eq(&ranges[0].buffer, &ranges[1].buffer));
     assert!(!Rc::ptr_eq(&ranges[0].buffer, &ranges[2].buffer));
@@ -1068,7 +1103,8 @@ fn pending_draw_capacity_tracks_the_selected_binding_kinds() {
         let draw = size_of::<Draw<Backend>>()
             + size_of::<VertexBinding<Backend>>()
             + usize::from(uniform) * size_of::<UniformBinding<Backend>>()
-            + usize::from(sampled) * size_of::<SampledBinding<Backend>>();
+            + usize::from(sampled) * size_of::<SampledBinding<Backend>>()
+            + usize::from(sampled && cfg!(feature = "extended-rendering")) * size_of::<UniformBinding<Backend>>();
         let exact = baseline + draw as u64;
         for short in [false, true] {
             let (_controller, factory) = resource_group(
@@ -2445,6 +2481,7 @@ fn texture_view_validation_at_bind() {
         (GpuTextureView::level(1), NC_E_OUT_OF_RANGE),
         (GpuTextureView::level(u32::MAX), NC_E_OUT_OF_RANGE),
         (GpuTextureView { swizzle: [GpuSwizzle(6); 4], ..default }, NC_E_INVALID_TAG),
+        #[cfg(not(feature = "extended-rendering"))]
         (GpuTextureView { swizzle: [GpuSwizzle::One; 4], ..default }, RENDER_E_UNSUPPORTED),
     ] {
         if error != RENDER_E_UNSUPPORTED {
@@ -2527,7 +2564,7 @@ fn mip_selection_reclaims_dropped_registrations_on_draw() {
     assert_eq!(device.live_bytes(factory.as_com_ref()).unwrap(), limits.live_bytes);
     drop(temporary);
     device.draw(view.as_com_mut(), 3, 1, 0).into_result().unwrap();
-    assert_eq!(device.live_bytes(factory.as_com_ref()).unwrap(), used + 4);
+    assert_eq!(device.live_bytes(factory.as_com_ref()).unwrap(), used + 4 + metadata::BYTES as u64);
     device.cancel_view(view.as_com_mut()).into_result().unwrap();
     assert_eq!(device.live_bytes(factory.as_com_ref()).unwrap(), used);
 }

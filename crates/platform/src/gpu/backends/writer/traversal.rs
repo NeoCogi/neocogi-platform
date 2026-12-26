@@ -10,6 +10,8 @@ use std::fmt::Write;
 /// A dialect owns the target-specific declarations and expressions.
 /// Operands passed as strings have already been lowered in evaluation order.
 pub(in crate::gpu::backends) trait Dialect {
+    /// Select native image syntax at monomorphization time.
+    const GLSL: bool;
     /// Mutable declaration prefix, including any separating space.
     const MUTABLE: &'static str;
     /// Immutable declaration prefix, including any separating space.
@@ -572,5 +574,105 @@ where
     /// Evaluate each argument once in source order before native conversion.
     fn operands(&mut self, args: &[ExprId], runtime: Option<u8>) -> Vec<String> {
         args.iter().enumerate().map(|(i, &arg)| self.operand(arg, i, runtime)).collect()
+    }
+}
+
+impl<D> Writer<'_, D>
+where
+    Self: Dialect,
+{
+    /// One word per slot in each four-vector table. Bindings and
+    /// selectors are constant even when the queried level is dynamic.
+    #[cfg(feature = "extended-rendering")]
+    fn texture_word(&self, slot: u32, swizzle: bool) -> String {
+        let row = slot / 4;
+        let column = slot % 4;
+        if Self::GLSL {
+            let name = crate::gpu::resource::metadata::gl_name(self.m.view.header().stage, row + 4 * u32::from(swizzle));
+            format!("{name}[{column}]")
+        } else {
+            let field = if swizzle { "swizzle" } else { "levels" };
+            format!("nc_meta.{field}[{row}][{column}]")
+        }
+    }
+
+    /// Sampling and successful fetches apply the same channel mapping.
+    /// Only the valid branch passes its native read to this helper.
+    fn channels(&self, _slot: u32, read: String) -> String {
+        #[cfg(feature = "extended-rendering")]
+        return format!("nc_channels({read}, {})", self.texture_word(_slot, true));
+        #[cfg(not(feature = "extended-rendering"))]
+        read
+    }
+
+    /// Lower paired 2D reads in source order. The optional integer level
+    /// is checked before any native query. Coordinate and level arguments
+    /// are each evaluated once even when the result is a typed zero.
+    pub(in crate::gpu::backends) fn texture(&mut self, op: Builtin, args: &[ExprId], ty: &Ty, a: &[String]) -> String {
+        use Builtin::*;
+        let E::Resource(id) = self.m.rows.expression(args[0]).kind else {
+            unreachable!()
+        };
+        let binding = self.m.binding(id);
+        let i = binding.symbol_ordinal;
+        let image = &a[0];
+        if matches!(op, Sample | SampleLevel) {
+            let read = match (Self::GLSL, op) {
+                (true, Sample) => format!("texture({image}, {})", a[1]),
+                (true, _) => format!("textureLod({image}, {}, {})", a[1], a[2]),
+                (false, Sample) => format!("textureSample({image}, nc_sampler{i}, {})", a[1]),
+                (false, _) => format!("textureSampleLevel({image}, nc_sampler{i}, {}, {})", a[1], a[2]),
+            };
+            return self.channels(binding.slot, read);
+        }
+        let coordinate = (op == Load).then(|| self.snapshot(self.m.result(args[1]), &a[1]));
+        #[cfg(feature = "extended-rendering")]
+        let lod = {
+            let index = if op == Load { 2 } else { 1 };
+            a.get(index).map(|v| self.temporary(self.m.result(args[index]), Some(v)))
+        };
+        #[cfg(not(feature = "extended-rendering"))]
+        let lod: Option<String> = None;
+        let level = match lod.as_ref() {
+            Some(value) if Self::GLSL => format!("int({value})"),
+            Some(value) => format!("i32({value})"),
+            None => String::from("0"),
+        };
+        let size = if Self::GLSL {
+            format!("uvec2(textureSize({image}, {level}))")
+        } else {
+            format!("textureDimensions({image}, {level})")
+        };
+        if op == Dimensions && lod.is_none() {
+            return size;
+        }
+        let result = self.temporary(ty, None);
+        #[cfg(feature = "extended-rendering")]
+        if let Some(value) = &lod {
+            let count = self.texture_word(binding.slot, false);
+            let cast = if Self::GLSL { "uint" } else { "u32" };
+            self.line(format!("if ({cast}({value}) < {count}) {{"));
+        }
+        if let Some(coordinate) = coordinate {
+            let (all, load) = if Self::GLSL {
+                (
+                    format!("all(lessThan(uvec2({coordinate}), {size}))"),
+                    format!("texelFetch({image}, ivec2({coordinate}), {level})"),
+                )
+            } else {
+                (
+                    format!("all(vec2<u32>({coordinate}) < {size})"),
+                    format!("textureLoad({image}, vec2<i32>({coordinate}), {level})"),
+                )
+            };
+            let read = self.channels(binding.slot, load);
+            self.line(format!("if ({all}) {{ {result} = {read}; }}"));
+        } else {
+            self.line(format!("{result} = {size};"));
+        }
+        if lod.is_some() {
+            self.line("}");
+        }
+        result
     }
 }

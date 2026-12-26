@@ -809,7 +809,7 @@ impl Executor {
         }
         let groups = std::array::from_fn(|group| {
             let mut entries = Vec::new();
-            for binding in source.bindings() {
+            for binding in source.native_bindings() {
                 let visibility = if binding.stage == GpuShaderStage::Vertex {
                     wgpu::ShaderStages::VERTEX
                 } else {

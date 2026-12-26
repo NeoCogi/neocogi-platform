@@ -168,6 +168,10 @@ enum Read {
     /// Three distinguishable NPOT levels including one pitched patch.
     #[cfg(feature = "extended-rendering")]
     Mip(GpuMipmapFilter, &'static str),
+    /// Swizzled read of the two-level tail. The test must distinguish
+    /// a zero returned by the guard from a swizzled zero texel.
+    #[cfg(feature = "extended-rendering")]
+    Selected(GpuMipmapFilter, &'static str),
     /// Read two distinct subranges of one texture in the same shader.
     #[cfg(feature = "extended-rendering")]
     Pair,
@@ -296,6 +300,45 @@ pub fn load_cases() -> Vec<LoadCase> {
         operation: Read::Pair,
         expected: [0, 128, 128, 255],
     });
+    #[cfg(feature = "extended-rendering")]
+    for (name, filter, expression, expected) in [
+        (
+            "signed dynamic level",
+            GpuMipmapFilter::Nearest,
+            "(load image (ivec2 0) (i32 (+ 1.0 (. (. v uv) x))))",
+            [255, 0, 0, 255],
+        ),
+        ("unsigned level", GpuMipmapFilter::Nearest, "(load image (uvec2 0u) 0u)", [0, 0, 255, 255]),
+        ("unavailable mip", GpuMipmapFilter::None, "(load image (ivec2 0) 1)", [0; 4]),
+        ("negative level", GpuMipmapFilter::Nearest, "(load image (ivec2 0) -1)", [0; 4]),
+        ("unsigned maximum", GpuMipmapFilter::Nearest, "(load image (ivec2 0) 4294967295u)", [0; 4]),
+        ("outside selected level", GpuMipmapFilter::Nearest, "(load image (ivec2 1 0) 1)", [0; 4]),
+        (
+            "selected sizes",
+            GpuMipmapFilter::Nearest,
+            "(vec4 (vec2 (dimensions image 0)) (vec2 (dimensions image 1u)))",
+            [255; 4],
+        ),
+        (
+            "unavailable size",
+            GpuMipmapFilter::None,
+            "(vec4 (vec2 (dimensions image 1)) (vec2 (dimensions image -1)))",
+            [0; 4],
+        ),
+        ("swizzled sample", GpuMipmapFilter::None, "(sample image (vec2 0.5))", [0, 0, 255, 255]),
+        (
+            "swizzled explicit",
+            GpuMipmapFilter::Nearest,
+            "(sample-level image (vec2 0.5) 1.0)",
+            [255, 0, 0, 255],
+        ),
+    ] {
+        cases.push(LoadCase {
+            name,
+            operation: Read::Selected(filter, expression),
+            expected,
+        });
+    }
     cases
 }
 /// A fetch alone retains the pair. Filter probes always use a real sampler.
@@ -311,7 +354,7 @@ pub fn load_block(gpu: &mut IRenderDeviceWrapper, resources: &ComArc<IRenderReso
             &format!("(load image {coordinate})"),
         ),
         #[cfg(feature = "extended-rendering")]
-        Read::Mip(..) | Read::Pair => {
+        Read::Mip(..) | Read::Pair | Read::Selected(..) => {
             let desc = GpuTextureDesc {
                 mip_count: 3,
                 ..GpuTextureDesc::sampled_2d(Size { width: 5, height: 3 }, GpuTextureFormat::Rgba8Unorm, GpuBufferUpdate::Dynamic)
@@ -348,7 +391,22 @@ pub fn load_block(gpu: &mut IRenderDeviceWrapper, resources: &ComArc<IRenderReso
             )
             .into_result()
             .unwrap();
-            if let Read::Mip(mipmap_filter, lod) = case.operation {
+            if let Read::Selected(mipmap_filter, expression) = case.operation {
+                let view = GpuTextureView {
+                    base_mip: 1,
+                    mip_count: 2,
+                    swizzle: [GpuSwizzle::B, GpuSwizzle::Zero, GpuSwizzle::G, GpuSwizzle::One],
+                };
+                record_fragment(
+                    gpu,
+                    resources,
+                    root,
+                    texture.as_com_ref(),
+                    &[view],
+                    GpuSamplerDesc { mipmap_filter, ..Default::default() },
+                    expression,
+                )
+            } else if let Read::Mip(mipmap_filter, lod) = case.operation {
                 record_fragment(
                     gpu,
                     resources,

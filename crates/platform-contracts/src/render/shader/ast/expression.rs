@@ -175,8 +175,13 @@ pub fn builtin_type(t: &ProgramTables, op: I, ids: &[ExprId], extended: bool) ->
                 && t.result(ids[1]) == lanes(S::Float, 2)
                 && if extended { t.result(ids[2]) == T::Scalar(S::Float) } else { zero(t, ids[2]) }
         }
-        I::Load => ids.len() == 2 && matches!(a, T::Texture { .. }) && matches!(t.result(ids[1]), T::Vector { scalar: S::Sint | S::Uint, lanes: 2 }),
-        I::Dimensions => ids.len() == 1 && matches!(a, T::Texture { .. }),
+        I::Load | I::Dimensions => {
+            let load = op == I::Load;
+            let required = 1 + usize::from(load);
+            matches!(a, T::Texture { .. })
+                && (ids.len() == required || (extended && ids.len() == required + 1 && matches!(t.result(ids[required]), T::Scalar(S::Sint | S::Uint))))
+                && (!load || matches!(t.result(ids[1]), T::Vector { scalar: S::Sint | S::Uint, lanes: 2 }))
+        }
         _ if extended => {
             let op = math::Math::from_tag(op)?;
             let mut types = [T::Void; 3];

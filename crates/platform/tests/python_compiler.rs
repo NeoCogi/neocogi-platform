@@ -653,3 +653,37 @@ def fs(uv: location[vec2, 0]) -> location[vec4, 0]:
         );
     }
 }
+
+/// Explicit integer levels are an extended-only overload in both
+/// frontends. The V2 schema uses the existing Load and Dimensions tags.
+#[test]
+fn explicit_fetch_levels_match_across_frontends() {
+    let python = r#"img: texture[fragment, 0]
+@fragment
+def fs() -> location[vec4, 0]:
+    return load(img, ivec2(0), dimensions(img, 1).y)
+"#;
+    let sexp = "(module (texture img fragment 0)
+        (fragment fs () (returns vec4 (location 0)) (return (load img (ivec2 0) (. (dimensions img 1) y)))))";
+    for target in targets() {
+        let compiler = Compiler::new(target).unwrap();
+        let fragment = GpuShaderStage::Fragment;
+        if cfg!(feature = "extended-rendering") {
+            let a = compile(target, fragment, python, "fs");
+            let b = compile(target, fragment, sexp, "fs");
+            assert_eq!(a.code, b.code);
+            assert!(a.textures[0].info.uses_load && a.textures[0].info.uses_dimensions);
+            assert!(a.uniforms.is_empty());
+            validate(&a);
+        } else {
+            for source in [
+                python,
+                sexp,
+                &python.replace("dimensions(img, 1).y", "0"),
+                &python.replace("dimensions(img, 1).y", "1"),
+            ] {
+                assert!(compiler.compile(fragment, source, "fs", MAX_SHADER_ARTIFACT_BYTES).is_err());
+            }
+        }
+    }
+}

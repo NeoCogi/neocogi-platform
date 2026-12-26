@@ -128,6 +128,8 @@ fn import_binds_default_and_failed_swap_is_terminal() {
             "glGetFloatv",
             #[cfg(feature = "extended-rendering")]
             "glSamplerParameterf",
+            #[cfg(feature = "extended-rendering")]
+            "glUniform4ui",
         ] {
             hooks.fault.set(Fault::Missing(symbol));
             assert!(matches!(acquire(), Err(OpenError::Rejected(error)) if error.message.contains(symbol)));

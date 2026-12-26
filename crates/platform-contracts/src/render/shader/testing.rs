@@ -75,13 +75,13 @@ pub fn cases() -> Vec<Case> {
             GpuShaderStage::Fragment,
         ),
         (
-            "nonzero load level",
-            "(texture t fragment 0) (fragment outside () (returns vec4 (location 0)) (return (+ (sample t (vec2 0.5)) (load t (ivec2 0) 1))))",
+            "floating load level",
+            "(texture t fragment 0) (fragment outside () (returns vec4 (location 0)) (return (+ (sample t (vec2 0.5)) (load t (ivec2 0) 1.0))))",
             GpuShaderStage::Fragment,
         ),
         (
-            "dynamic load level",
-            "(texture t fragment 0) (fragment outside ((p vec4 (builtin position))) (returns vec4 (location 0)) (return (load t (ivec2 0) (i32 (. p x)))))",
+            "vector load level",
+            "(texture t fragment 0) (fragment outside ((p vec4 (builtin position))) (returns vec4 (location 0)) (return (load t (ivec2 0) (ivec2 (. p x)))))",
             GpuShaderStage::Fragment,
         ),
         (
@@ -90,8 +90,8 @@ pub fn cases() -> Vec<Case> {
             GpuShaderStage::Fragment,
         ),
         (
-            "nonzero dimensions level",
-            "(texture t fragment 0) (fn unused () (returns uvec2) (return (dimensions t 1)))",
+            "extra dimensions level",
+            "(texture t fragment 0) (fn unused () (returns uvec2) (return (dimensions t 1 1)))",
             GpuShaderStage::Fragment,
         ),
         (

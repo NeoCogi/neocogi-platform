@@ -112,6 +112,11 @@ impl<'a> Context<'a> {
             first_binding,
         })
     }
+    /// Selected stages with sampled resources need the private texture state.
+    #[cfg(feature = "extended-rendering")]
+    pub fn has_textures(&self) -> bool {
+        self.bindings().iter().any(|r| matches!(self.ty(r.type_id), Ty::Texture(_)))
+    }
     /// Bindings in stable declaration order, then increasing element index.
     pub fn bindings(&self) -> &[ProgramResource] {
         #[cfg(feature = "extended-rendering")]

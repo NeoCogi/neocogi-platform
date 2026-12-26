@@ -61,6 +61,7 @@ fn encode(view: ProgramView<'_>, limit: usize, _layout: crate::render::compiler:
     Writer::emit(&super::writer::Context::new(view)?, limit, wgsl)
 }
 impl Dialect for Writer<'_, Wgsl> {
+    const GLSL: bool = false;
     const MUTABLE: &'static str = "var ";
     const IMMUTABLE: &'static str = "let ";
     const LOOP: &'static str = "loop {";
@@ -131,6 +132,15 @@ impl Dialect for Writer<'_, Wgsl> {
                 self.line(format!("{}{declaration},", Self::attribute(&binding)));
             }
             self.line("}");
+        }
+        #[cfg(feature = "extended-rendering")]
+        if self.m.has_textures() {
+            let group = if self.m.view.header().stage == GpuShaderStage::Vertex { 1 } else { 3 };
+            let slot = crate::gpu::resource::metadata::SLOT;
+            self.line("struct NcMetadata { levels: array<vec4<u32>,4>, swizzle: array<vec4<u32>,4>, depth: vec4<f32>, }");
+            self.line(format!("@group({group}) @binding({slot}) var<uniform> nc_meta: NcMetadata;"));
+            self.line("fn nc_channel(v: vec4<f32>, c: u32) -> f32 { return select(v[c & 3u], f32(c & 1u), c >= 4u); }");
+            self.line("fn nc_channels(v: vec4<f32>, p: u32) -> vec4<f32> { return vec4<f32>(nc_channel(v, p & 7u), nc_channel(v, (p >> 3u) & 7u), nc_channel(v, (p >> 6u) & 7u), nc_channel(v, p >> 9u)); }");
         }
         for &r in self.m.bindings() {
             let i = r.symbol_ordinal;
@@ -226,35 +236,13 @@ impl Dialect for Writer<'_, Wgsl> {
             None
         }
     }
-    fn intrinsic(&mut self, op: Builtin, args: &[ExprId], ty: &Ty, mut a: Vec<String>) -> String {
+    fn intrinsic(&mut self, op: Builtin, args: &[ExprId], ty: &Ty, a: Vec<String>) -> String {
         use Builtin::*;
         if matches!(op, Sample | SampleLevel | Load | Dimensions) {
-            let ProgramExprKind::Resource(id) = self.m.rows.expression(args[0]).kind else {
-                unreachable!()
-            };
-            let i = self.m.binding(id).symbol_ordinal;
-            let image = a.remove(0);
-            match op {
-                Sample => {
-                    return format!("textureSample({image}, nc_sampler{i}, {})", a[0]);
-                }
-                SampleLevel => {
-                    return format!("textureSampleLevel({image}, nc_sampler{i}, {}, {})", a[0], a[1]);
-                }
-                Dimensions => {
-                    return format!("textureDimensions({image}, 0)");
-                }
-                Load => {
-                    let coordinate = self.snapshot(self.m.result(args[1]), &a[0]);
-                    let result = self.temporary(ty, None);
-                    let all = format!("all(vec2<u32>({coordinate}) < textureDimensions({image}, 0))");
-                    let load = format!("textureLoad({image}, vec2<i32>({coordinate}), 0)");
-                    self.line(format!("if ({all}) {{ {result} = {load}; }}"));
-                    return result;
-                }
-                _ => unreachable!(),
-            }
+            return self.texture(op, args, ty, &a);
         }
+        #[cfg(feature = "extended-rendering")]
+        let mut a = a;
         #[cfg(feature = "extended-rendering")]
         {
             if op == Mix && self.m.result(args[2]).scalar() == Some(Scalar::Bool) {

@@ -591,8 +591,25 @@ paired sampler. With `extended-rendering` the last operand is an arbitrary
 `f32` expression, including a varying such as `(+ (. uv x) 1.0)`.
 Python uses `sample_level(image, uv, uv.x + 1.0)`. Explicit levels need
 no implicit derivatives. Compact shaders require literal `0.0`.
-`(load IMAGE INTEGER_VEC2)` and `(dimensions IMAGE)` operate at mip zero.
-Other exact fetch levels and count queries reject. A load or size query alone retains
+`(load IMAGE INTEGER_VEC2)` and `(dimensions IMAGE)` operate at relative
+level zero. Extended shaders may append an `i32` or `u32` level to either
+operation, including an expression computed per fragment.
+
+```lisp
+(let level (i32 (. uv x)))
+(let size (dimensions image level))
+(return (load image (ivec2 0) level))
+```
+
+The Python forms are `dimensions(image, level)` and `load(image, ivec2(0), level)`.
+All writers check the level against the [selected interval and sampler](GPU_RENDERING.md#selecting-a-mip-interval)
+before looking up the size, then check the coordinates before fetching.
+Invalid levels and coordinates return the zero value of the result type.
+The image swizzle applies only to successful color reads. Exact queries
+ignore filtering LOD clamps. A disabled mip filter limits exact reads to
+the first selected level. Count queries reject.
+
+A load or size query alone retains
 the declared image and sampler pair in reflection and the pipeline.
 The draw must bind both objects even if the native shader only reads
 the image. `ShaderSampledTextureInfo` reports the union of `uses_sample`,
