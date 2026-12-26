@@ -313,6 +313,15 @@ impl<B: NativeResources, D: Driver<B>> IRenderDevice for Device<B, D> {
     fn synchronize_size(&mut self) -> ComResult<Size, NcStatus> {
         self.synchronize().map_err(|e| e.status).into()
     }
+    fn blit_window_result(&mut self, src: ComRef<'_, IRenderSurfaceAbi>, blit: GpuBlit) -> ComResult<ComBox<IGpuSubmissionAbi>, NcStatus> {
+        #[cfg(feature = "extended-rendering")]
+        return self.submit_window(completion::Window::Blit(src, blit), neocogi_com_sdk::ComOption::None).into();
+        #[cfg(not(feature = "extended-rendering"))]
+        {
+            let _ = (src, blit);
+            ComResult::Err(RENDER_E_UNSUPPORTED)
+        }
+    }
     fn submit_window_result(
         &mut self,
         pass: GpuPassInfo,
@@ -320,7 +329,7 @@ impl<B: NativeResources, D: Driver<B>> IRenderDevice for Device<B, D> {
         capture: neocogi_com_sdk::ComOption<Rect>,
     ) -> ComResult<ComBox<IGpuSubmissionAbi>, NcStatus> {
         #[cfg(feature = "extended-rendering")]
-        return self.submit_window(pass, stream, capture).into();
+        return self.submit_window(completion::Window::Draw(pass, stream), capture).into();
         #[cfg(not(feature = "extended-rendering"))]
         {
             let _ = (pass, stream, capture);

@@ -100,6 +100,7 @@ pub(crate) fn window_info(size: Size, color: GpuTargetFormat, depth: GpuTargetFo
     let mut info = color_info(size);
     info.colors[0] = ComOption::Some(color);
     info.presentation = ComOption::Some(color);
+    info.window_blit = GpuSupport::Emulated;
     info.samples = samples;
     info.depth = ComOption::Some(depth);
     info

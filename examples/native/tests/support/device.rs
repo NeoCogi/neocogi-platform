@@ -71,6 +71,7 @@ impl<T: Observe> IRenderDevice for Observed<T> {
         })
     }
     forward! {
+        blit_window_result(src:ComRef<'_,IRenderSurfaceAbi>,blit:GpuBlit)->ComBox<IGpuSubmissionAbi>;
         submit_window_result(pass:GpuPassInfo,stream:ComRef<'_,IRenderStreamAbi>,capture:ComOption<Rect>)->ComBox<IGpuSubmissionAbi>;
         create_image_result(size: Size, pixels: InitialGpuData<'_>) -> ComBox<ITextureCreationResultAbi>;
     }

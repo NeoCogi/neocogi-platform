@@ -887,11 +887,34 @@ presentation. Both the graphics fence and the capture receipt retain
 the staging allocation. A rejected presentation therefore cannot free
 an outstanding transfer, even on a clear-only frame. Rebuilding a
 swapchain selects the usages again. A render-only swapchain still
-supports normal frames. Window blits remain unavailable independently
-of capture.
+supports normal frames and window blits.
 
 The compact interface returns `RENDER_E_UNSUPPORTED` for explicit passes.
 Both profiles support the ordinary `render_window` helper.
+
+### Present a stored image
+
+Use `IRenderDevice::blit_window_result` to present a selected rectangle
+from an offscreen surface. Query `window_blit` on the framebuffer.
+The extended renderer reports `Emulated` because it draws a textured
+triangle. It needs only a renderable window, including on a surface
+without transfer support. `window_capture` is independent.
+
+```rust
+let work = device.blit_window_result(src.as_com_ref(), region).into_result()?;
+check_outcome(&work, "present offscreen image")?;
+```
+
+The operation accepts a stored `Color(0)` image and the same rectangle,
+flip and filter settings as an offscreen blit. Its destination rectangle
+must fit the current drawable. The device initializes the full window
+to transparent black, draws inside the destination rectangle and
+presents once. RGB-only windows have opaque alpha. The destination
+format performs any sRGB conversion. A private host resource group
+retains the pipeline and clamp samplers. Each submission snapshots
+its source and rectangle transform. No group gains access to the
+original image. The transfer can be polled through its completion
+receipt. The compact profile reports `RENDER_E_UNSUPPORTED`.
 
 ### Blit between offscreen surfaces
 

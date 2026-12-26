@@ -1322,6 +1322,8 @@ interface IRenderDevice: IRenderHost {
     /// Submit an explicitly initialized window pass and present once. Check target_info before requesting capture.
     fn submit_window_result(&mut self, pass: GpuPassInfo, stream: &IRenderStream, capture: ComOption<Rect>)
         -> ComResult<ComBox<IGpuSubmission>, Status>;
+    /// Clear uncovered window pixels, blit from a stored offscreen color, then present once.
+    fn blit_window_result(&mut self, src: &IRenderSurface, blit: GpuBlit) -> ComResult<ComBox<IGpuSubmission>, Status>;
     /// Submit one complete stream to the current drawable and present on success.
     fn render_window_result(&mut self, info: RenderInfo, stream: &IRenderStream)
         -> ComResult<ComArc<IRenderOutcome>, Status>;

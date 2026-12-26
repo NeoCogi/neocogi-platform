@@ -235,6 +235,9 @@ pub struct GLRenderer {
     /// Fail after reserving the PBO and before any drawing or swap.
     #[cfg(all(test, feature = "extended-rendering", feature = "glow"))]
     pub(crate) reject_capture: bool,
+    /// Test admission ordering before the private blit group takes any charges.
+    #[cfg(all(test, feature = "extended-rendering", feature = "glow"))]
+    pub(crate) reject_retirement: bool,
     /// Exclusive current target; only this native implementation constructs it.
     target: DrawTarget,
     /// Prepared/completed work plus the one retirement receiver belong to this existing driver.
@@ -263,6 +266,8 @@ impl GLRenderer {
             fail_begin: false,
             #[cfg(all(test, feature = "extended-rendering", feature = "glow"))]
             reject_capture: false,
+            #[cfg(all(test, feature = "extended-rendering", feature = "glow"))]
+            reject_retirement: false,
             target: DrawTarget::Window,
             generic,
         }
@@ -634,6 +639,10 @@ impl RendererBackend for GLRenderer {
         Ok(GlFrame { backend: Some(self), error: None })
     }
     fn maintain(&mut self) -> Result<(), FrameError> {
+        #[cfg(all(test, feature = "extended-rendering", feature = "glow"))]
+        if std::mem::take(&mut self.reject_retirement) {
+            return Err(FrameError::new("injected retirement failure"));
+        }
         self.generic.maintain().map_err(FrameError::new)
     }
     fn create_texture(&mut self, size: Size, pixels: Option<&[u8]>) -> Result<Rc<Image>, TextureError> {

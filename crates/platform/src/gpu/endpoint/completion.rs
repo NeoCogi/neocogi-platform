@@ -4,6 +4,14 @@ use super::*;
 use crate::gpu::native::Fence;
 use neocogi_com_sdk::INcStringAbi;
 
+/// A window operation consumes exactly one receipt and acquires at most once.
+pub(super) enum Window<'a> {
+    /// Host pass and its caller-provided block stream.
+    Draw(GpuPassInfo, ComRef<'a, IRenderStreamAbi>),
+    /// Independent transfer whose only block is constructed by this device.
+    Blit(ComRef<'a, IRenderSurfaceAbi>, GpuBlit),
+}
+
 /// Bounds both unobserved GPU work and retained user results on one device.
 const MAX_SUBMISSIONS: usize = 64;
 
@@ -241,16 +249,20 @@ impl<B: NativeResources, D: Driver<B>> Device<B, D> {
     /// Reserve a receipt before the first stream callback or acquisition.
     /// The ordinary window path handles late resize, revocation and cleanup.
     /// Its cleanup may retire work but never consumes the reserved slot.
-    pub(super) fn submit_window(
-        &mut self,
-        pass: GpuPassInfo,
-        stream: ComRef<'_, IRenderStreamAbi>,
-        capture: neocogi_com_sdk::ComOption<Rect>,
-    ) -> Result<ComBox<IGpuSubmissionAbi>, NcStatus> {
+    pub(super) fn submit_window(&mut self, request: Window<'_>, capture: neocogi_com_sdk::ComOption<Rect>) -> Result<ComBox<IGpuSubmissionAbi>, NcStatus> {
         let Some(reservation) = self.work.reserve(&self.success)? else {
             return rejected(RENDER_E_BUSY.into());
         };
         let result = (|| {
+            let internal;
+            let (pass, stream) = match request {
+                Window::Draw(pass, stream) => (pass, stream),
+                Window::Blit(src, blit) => {
+                    let (pass, blocks) = self.prepare_window_blit(src, blit)?;
+                    internal = blocks;
+                    (pass, internal.as_com_ref())
+                }
+            };
             let (info, frame) = targets::window_pass(pass)?;
             let (fence, result) = match capture {
                 neocogi_com_sdk::ComOption::None => {

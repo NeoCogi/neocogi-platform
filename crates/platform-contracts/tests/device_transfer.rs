@@ -29,6 +29,9 @@ impl IRenderDevice for Device {
     fn synchronize_size(&mut self) -> ComResult<Size, NcStatus> {
         ComResult::Ok(Size { width: 12, height: 8 })
     }
+    fn blit_window_result(&mut self, _src: ComRef<'_, IRenderSurfaceAbi>, _blit: GpuBlit) -> ComResult<ComBox<IGpuSubmissionAbi>, NcStatus> {
+        ComResult::Err(NC_E_INVALID_ARG)
+    }
     fn submit_window_result(
         &mut self,
         _pass: GpuPassInfo,

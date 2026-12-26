@@ -504,6 +504,16 @@ impl NativeDevice {
 /// Simulate the last failure of native staging before entering a frame.
 #[cfg(all(test, feature = "extended-rendering", feature = "glow"))]
 impl NativeDevice {
+    /// Fail maintenance once so tests can observe its order relative to imports.
+    pub(crate) fn reject_next_retirement(&mut self) {
+        self.driver.reject_retirement = true;
+    }
+
+    /// A rejected first blit must leave the private account unallocated.
+    pub(crate) fn has_window_blit_resources(&self) -> bool {
+        self.resources.window_blit.is_some()
+    }
+
     /// Exercise cleanup of already allocated staging without issuing work.
     pub(crate) fn reject_next_capture(&mut self) {
         self.driver.reject_capture = true;

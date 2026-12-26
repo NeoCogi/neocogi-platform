@@ -1103,6 +1103,18 @@ fn offscreen_blits_preserve_prior_pixels_and_flip_either_axis() {
         filter: GpuFilter::Nearest,
     };
     check(&mut device, &src, &dst, blit, NC_E_NOT_FOUND);
+    let present = |device: &mut ComBox<IRenderDeviceAbi>, source: &ComArc<IRenderSurfaceAbi>, request: GpuBlit, expected: NcStatus| {
+        let work = device.blit_window_result(source.as_com_ref(), request).into_result().unwrap();
+        check_window_blit(&work, expected);
+        let mut completion = device.query_mut::<IRenderCompletionAbi>().unwrap();
+        if expected == NC_OK {
+            assert_eq!(completion.wait(work.as_com_ref(), 5_000_000_000).into_result(), Ok(GpuCompletion::Complete));
+        } else {
+            assert_eq!(completion.poll(work.as_com_ref()).into_result(), Err(RENDER_E_OWNER));
+        }
+    };
+    present(&mut device, &src, blit, NC_E_NOT_FOUND);
+    present(&mut device, &window, blit, RENDER_E_UNSUPPORTED);
     let colors = [[255, 0, 0, 255], [0, 255, 0, 255], [0, 0, 255, 255], [255, 255, 255, 255]];
     let blocks = stream(
         colors
@@ -1136,6 +1148,94 @@ fn offscreen_blits_preserve_prior_pixels_and_flip_either_axis() {
         )
         .unwrap();
     assert_eq!(pixels(&mut device, &src, two), colors);
+    let info = device
+        .query_mut::<IRenderTargetsAbi>()
+        .unwrap()
+        .target_info(window.as_com_ref())
+        .into_result()
+        .unwrap();
+    assert_eq!(info.window_blit, GpuSupport::Emulated);
+    #[cfg(feature = "glow")]
+    let before = crate::platform::window::sdl::gles::SWAPS.get();
+    present(
+        &mut device,
+        &src,
+        GpuBlit {
+            dst_rect: Rect { x: SIZE.width - 1, ..large },
+            ..blit
+        },
+        NC_E_OUT_OF_RANGE,
+    );
+    present(&mut device, &src, GpuBlit { src: GpuAttachmentPoint::Depth, ..blit }, NC_E_INVALID_ARG);
+    #[cfg(feature = "glow")]
+    {
+        // Native charges can survive completion of the public receipt. A
+        // maintenance error must occur before even creating the private group.
+        native.probe.local(&mut device).unwrap().reject_next_retirement();
+        present(&mut device, &src, blit, RENDER_E_BACKEND);
+        assert!(!native.probe.local(&mut device).unwrap().has_window_blit_resources());
+        assert_eq!(crate::platform::window::sdl::gles::SWAPS.get(), before);
+    }
+    present(&mut device, &src, blit, NC_OK);
+    #[cfg(feature = "glow")]
+    assert_eq!(crate::platform::window::sdl::gles::SWAPS.get(), before + 1);
+    if info.window_capture != GpuSupport::Unsupported {
+        let capture = |device: &mut ComBox<IRenderDeviceAbi>, request: GpuBlit| {
+            let crop = Rect { x: 0, y: 0, width: 6, height: 6 };
+            let receipt = native
+                .probe
+                .local(device)
+                .unwrap()
+                .capture_window_blit(src.as_com_ref(), request, crop)
+                .unwrap();
+            check_window_blit(&receipt, NC_OK);
+            let mut completion = device.query_mut::<IRenderCompletionAbi>().unwrap();
+            assert_eq!(completion.wait(receipt.as_com_ref(), 5_000_000_000).into_result(), Ok(GpuCompletion::Complete));
+            let mut bytes = NcOutputBuffer::new();
+            completion.readback(receipt.as_com_ref(), bytes.output(0, 144)).into_result().unwrap();
+            bytes.as_slice().as_chunks::<4>().0.to_vec()
+        };
+        let neocogi_com_sdk::ComOption::Some(format) = info.presentation else {
+            unreachable!()
+        };
+        let alpha = if matches!(format, GpuTargetFormat::Texture(GpuTextureFormat::Rgb8Unorm | GpuTextureFormat::Rgb8Srgb)) {
+            255
+        } else {
+            0
+        };
+        for (flip_x, flip_y) in [(false, false), (true, false), (false, true), (true, true)] {
+            let pixels = capture(&mut device, GpuBlit { flip_x, flip_y, ..blit });
+            for y in 0..6 {
+                for x in 0..6 {
+                    let expected = if (1..5).contains(&x) && (1..5).contains(&y) {
+                        let row = ((y - 1) / 2) ^ usize::from(flip_y);
+                        let col = ((x - 1) / 2) ^ usize::from(flip_x);
+                        colors[row * 2 + col]
+                    } else {
+                        [0, 0, 0, alpha]
+                    };
+                    assert_eq!(pixels[y * 6 + x], expected, "x={x} y={y}, flips {flip_x} {flip_y}");
+                }
+            }
+        }
+        let pixels = capture(
+            &mut device,
+            GpuBlit {
+                filter: GpuFilter::Linear,
+                dst_rect: Rect { x: 2, y: 1, width: 1, height: 1 },
+                ..blit
+            },
+        );
+        let midtone = if matches!(
+            format,
+            GpuTargetFormat::Bgra8Srgb | GpuTargetFormat::Texture(GpuTextureFormat::Rgba8Srgb | GpuTextureFormat::Rgb8Srgb)
+        ) {
+            188
+        } else {
+            128
+        };
+        assert!(pixels[8][..3].iter().all(|v| v.abs_diff(midtone) <= 1), "{:?}", pixels[8]);
+    }
     check(&mut device, &window, &dst, blit, RENDER_E_UNSUPPORTED);
     check(&mut device, &src, &window, blit, RENDER_E_UNSUPPORTED);
     #[cfg(feature = "glow")]
@@ -1215,6 +1315,8 @@ fn offscreen_blits_preserve_prior_pixels_and_flip_either_axis() {
         },
         NC_OK,
     );
+    // A private attachment can be presented without exporting an image.
+    present(&mut device, &dst, blit, NC_OK);
     let actual = pixels(&mut device, &dst, size);
     assert!(actual[40][..3].iter().all(|&v| (127..=128).contains(&v)));
     expected[40] = [actual[40][0], actual[40][1], actual[40][2], 255];
@@ -1236,6 +1338,16 @@ fn offscreen_blits_preserve_prior_pixels_and_flip_either_axis() {
     assert_eq!(pixels(&mut device, &src, two), colors);
 }
 
+/// Include the owned shader or driver diagnostic if a valid blit fails.
+#[cfg(feature = "extended-rendering")]
+fn check_window_blit(work: &crate::render::abi::IGpuSubmissionWrapper, expected: NcStatus) {
+    use crate::render::abi::*;
+    if expected == neocogi_com_sdk::NC_OK {
+        check_outcome(work, "blit to window").unwrap();
+    }
+    assert_eq!(work.status().into_result(), Ok(expected.code()));
+}
+
 /// A completion receipt must follow one accepted presentation. Invalid
 /// passes fail before a swap, including a capture the device cannot perform.
 #[test]
@@ -1250,6 +1362,22 @@ fn explicit_window_pass_validates_before_presenting_once() {
     #[cfg(not(feature = "extended-rendering"))]
     {
         let empty = stream(vec![]);
+        let window = device.create_surface(RenderSurfaceDesc::Framebuffer).into_result().unwrap();
+        let rect = Rect { x: 0, y: 0, width: 1, height: 1 };
+        let point = GpuAttachmentPoint::Color(0);
+        let blit = GpuBlit {
+            src: point,
+            dst: point,
+            src_rect: rect,
+            dst_rect: rect,
+            flip_x: false,
+            flip_y: false,
+            filter: GpuFilter::Nearest,
+        };
+        assert_eq!(
+            device.blit_window_result(window.as_com_ref(), blit).into_result().err(),
+            Some(RENDER_E_UNSUPPORTED)
+        );
         assert_eq!(
             device.submit_window_result(pass, empty.as_com_ref(), ComOption::None).into_result().err(),
             Some(RENDER_E_UNSUPPORTED)
@@ -1555,7 +1683,38 @@ fn vulkan_capture_tracks_the_selected_generation_and_clear_only_ownership() {
         )
         .unwrap();
     assert_eq!(acquires(), 3);
+    // A sampled draw can still present when no transfer bit is available.
+    assert_eq!(info(&mut device).window_blit, GpuSupport::Emulated);
+    let size = Size { width: 1, height: 1 };
+    let image = device.create_surface(RenderSurfaceDesc::Image(size)).into_result().unwrap();
+    device
+        .render_image(
+            image.as_com_ref(),
+            RenderInfo {
+                size,
+                invocation: 5,
+                clear: 0xff0000ff,
+                block_count: 0,
+            },
+            empty.as_com_ref(),
+        )
+        .unwrap();
+    let point = GpuAttachmentPoint::Color(0);
+    let blit = GpuBlit {
+        src: point,
+        dst: point,
+        src_rect: Rect { x: 0, y: 0, ..region },
+        dst_rect: region,
+        flip_x: false,
+        flip_y: false,
+        filter: GpuFilter::Nearest,
+    };
+    let presented = device.blit_window_result(image.as_com_ref(), blit).into_result().unwrap();
+    check_window_blit(&presented, NC_OK);
+    drop(image);
+    assert_eq!(acquires(), 4);
     let mut queue = device.query_mut::<IRenderCompletionAbi>().unwrap();
+    assert_eq!(queue.wait(presented.as_com_ref(), 5_000_000_000).into_result(), Ok(GpuCompletion::Complete));
     assert_eq!(queue.poll(rejected.as_com_ref()).into_result(), Err(RENDER_E_OWNER));
     assert_eq!(queue.wait(work.as_com_ref(), 5_000_000_000).into_result(), Ok(GpuCompletion::Complete));
     let mut out = NcOutputBuffer::new();

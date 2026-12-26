@@ -3,6 +3,7 @@
 use super::*;
 use crate::gpu::resource::attachment;
 use neocogi_com_sdk::ComOption;
+mod present;
 
 /// Validated commands and attachment operations for a single color slot.
 struct ColorPass {
