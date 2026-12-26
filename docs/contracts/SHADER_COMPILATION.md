@@ -367,6 +367,38 @@ structure identity, scalar families, lane counts, arity and required literals
 before a writer runs. The source checker separately evaluates constant
 arithmetic for diagnostics. The receiving writer independently validates
 the table structure, scopes, effects and declared result of each operation.
+### Extended arithmetic
+
+Both source languages use [GLSL ES 3.00 built-in names](https://registry.khronos.org/OpenGL/specs/es/3.0/GLSL_ES_Specification_3.00.pdf#page=87).
+The shared `shader::ast::Math` table maps each name to one V2 operation.
+All rows are available in both stages without derivative restrictions.
+Each argument is evaluated once. The first operand crosses a runtime
+boundary in WGSL so out-of-domain literals follow runtime shader rules.
+
+| Operations | Operand and result rules |
+|---|---|
+| `radians`, `degrees`, `sinh`, `cosh`, `tanh`, `asinh`, `acosh`, `atanh`, `roundEven`, `sign` | Preserve a floating scalar or vector. `sign` also preserves signed integers. Halfway values round to even. |
+| `mod(x,y)` | Compute `x - y * floor(x/y)`. Floating `y` may match `x` or be scalar. Integer `%` remains a remainder. |
+| `step(edge,x)`, `smoothstep(lo,hi,x)` | Floating edges match `x` or are all scalar. Return the shape of `x`. |
+| `isnan`, `isinf` | One boolean per floating component. WGSL compares the magnitude bits with the infinity encoding. |
+| `faceforward(N,I,Nref)`, `refract(I,N,eta)` | Directions are matching floating scalars or vectors. `eta` is scalar. Return the direction type. |
+| `matrixCompMult`, `outerProduct`, `transpose` | Componentwise multiplication requires identical matrix shapes. The outer product of vectors with R and C lanes gives C columns of R rows. Transpose exchanges dimensions. |
+| `inverse`, `determinant` | Square matrices of sizes 2–4. Return a matrix and a scalar respectively. WGSL inverse uses the transposed cofactor matrix divided by the determinant. Singular input has no portable inverse. |
+| `floatBitsToInt`, `floatBitsToUint`, `intBitsToFloat`, `uintBitsToFloat` | Reinterpret 32-bit components, preserving lane count. |
+| `packSnorm2x16`, `packUnorm2x16`, `packHalf2x16` and corresponding `unpack` operations | Pack a `vec2` into `u32` with X in the low 16 bits. Unpack in the same order. |
+
+For example, `(mod (vec2 -3.5 3.5) 2.0)` returns `(vec2 0.5 1.5)`.
+Use `(index (inverse basis) 1)` to read the second column.
+WGSL half packing uses 32-bit operations with round-to-nearest-even,
+including subnormals and overflow, so a device lacking `SHADER_F16_IN_F32`
+can still run it. The native `half_conversion_rounds_all_binary16_intervals`
+test compares decoding and encoding against the half crate and checks
+both sides of every finite midpoint. NaN payloads are excluded.
+The compiler does not promise identical NaN payloads or rounding in
+implementation-dependent cases.
+
+### Uniform control
+
 Selection is eager in every writer. Derivatives and implicit `sample` operations
 require uniform fragment control. The compact `ControlFlow` checker requires
 unconditional execution, including through calls. The extended checker also

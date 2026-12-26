@@ -1170,6 +1170,10 @@ impl Writer<'_> {
             }
             return self.value(b, Op::Select, t, &[cond, values[1], values[0]]);
         }
+        #[cfg(feature = "extended-rendering")]
+        if let Math(math) = op {
+            return self.math_instruction(b, math, t, args, values);
+        }
         let native = match op {
             Dpdx => Some(Op::DPdx),
             Dpdy => Some(Op::DPdy),
@@ -1234,6 +1238,75 @@ impl Writer<'_> {
             _ => unreachable!(),
         };
         let mut operands = vec![self.ext, ext as u32];
+        operands.append(&mut values);
+        self.value(b, Op::ExtInst, t, &operands)
+    }
+    /// Emit a checked extended operation. Evaluate operands once in source
+    /// order before expanding scalar edges and matrix column products.
+    #[cfg(feature = "extended-rendering")]
+    fn math_instruction(
+        &mut self,
+        b: &mut Body,
+        op: neocogi_platform_contracts::render::shader::ast::Math,
+        t: &Ty,
+        args: &[ExprId],
+        mut values: Vec<u32>,
+    ) -> u32 {
+        use neocogi_platform_contracts::render::shader::ast::Math::*;
+        let first = self.m.result(args[0]);
+        if matches!(op, Step | Smoothstep) && first.lanes() != t.lanes() {
+            for edge in &mut values[..args.len() - 1] {
+                *edge = self.splat(b, *edge, t);
+            }
+        }
+        let instruction = match op {
+            Mod => {
+                if self.m.result(args[1]).lanes() != t.lanes() {
+                    values[1] = self.splat(b, values[1], t);
+                }
+                return self.value(b, Op::FMod, t, &values);
+            }
+            MatrixCompMult => {
+                let Ty::Matrix(columns, rows) = *t else { unreachable!() };
+                let column = Ty::Vector(Scalar::Float, rows);
+                let mut products = Vec::with_capacity(columns.into());
+                for i in 0..u32::from(columns) {
+                    let x = self.value(b, Op::CompositeExtract, &column, &[values[0], i]);
+                    let y = self.value(b, Op::CompositeExtract, &column, &[values[1], i]);
+                    products.push(self.value(b, Op::FMul, &column, &[x, y]));
+                }
+                return self.value(b, Op::CompositeConstruct, t, &products);
+            }
+            IsNan => return self.value(b, Op::IsNan, t, &values),
+            IsInf => return self.value(b, Op::IsInf, t, &values),
+            OuterProduct => return self.value(b, Op::OuterProduct, t, &values),
+            Transpose => return self.value(b, Op::Transpose, t, &values),
+            FloatBitsToInt | FloatBitsToUint | IntBitsToFloat | UintBitsToFloat => return self.value(b, Op::Bitcast, t, &values),
+            Sign if first.scalar() == Some(Scalar::Sint) => Glsl::SSign,
+            Sign => Glsl::FSign,
+            Smoothstep => Glsl::SmoothStep,
+            Inverse => Glsl::MatrixInverse,
+            Radians => Glsl::Radians,
+            Degrees => Glsl::Degrees,
+            Sinh => Glsl::Sinh,
+            Cosh => Glsl::Cosh,
+            Tanh => Glsl::Tanh,
+            Asinh => Glsl::Asinh,
+            Acosh => Glsl::Acosh,
+            Atanh => Glsl::Atanh,
+            RoundEven => Glsl::RoundEven,
+            Step => Glsl::Step,
+            FaceForward => Glsl::FaceForward,
+            Refract => Glsl::Refract,
+            Determinant => Glsl::Determinant,
+            PackSnorm2x16 => Glsl::PackSnorm2x16,
+            PackUnorm2x16 => Glsl::PackUnorm2x16,
+            PackHalf2x16 => Glsl::PackHalf2x16,
+            UnpackSnorm2x16 => Glsl::UnpackSnorm2x16,
+            UnpackUnorm2x16 => Glsl::UnpackUnorm2x16,
+            UnpackHalf2x16 => Glsl::UnpackHalf2x16,
+        };
+        let mut operands = vec![self.ext, instruction as u32];
         operands.append(&mut values);
         self.value(b, Op::ExtInst, t, &operands)
     }

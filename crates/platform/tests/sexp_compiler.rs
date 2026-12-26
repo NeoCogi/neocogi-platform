@@ -721,6 +721,7 @@ fn generated_wgsl_passes_native_module_validation() {
         if stage == GpuShaderStage::Fragment {
             programs.push((neocogi_platform_contracts::render::shader::testing::STRUCTURED_FRAGMENT.into(), stage, entry));
             programs.push((neocogi_platform_contracts::render::shader::testing::OUTPUT_FRAGMENT.into(), stage, entry));
+            programs.push((neocogi_platform_contracts::render::shader::testing::MATH_FRAGMENT.into(), stage, entry));
             programs.push((VOID_CALL.into(), stage, entry));
             programs.push((DISCARD.into(), stage, entry));
             for name in ["fs", "whole", "empty"] {
@@ -1689,6 +1690,85 @@ fn writable_parameters_require_assignment_on_every_surviving_exit() {
         ] {
             let err = compiler.compile(stage, &helper(body), "fs", MAX_SHADER_ARTIFACT_BYTES).unwrap_err();
             assert!(err.to_string().contains("out parameter"), "{err}\n{body}");
+        }
+    }
+}
+
+/// Exercise each signature through V2, including overloads where an edge
+/// or the divisor is scalar. Extra arguments must never be ignored.
+#[test]
+fn extended_math_signatures_and_native_validation() {
+    use neocogi_platform_contracts::render::shader::ast::Math;
+    use Math::*;
+    let stage = GpuShaderStage::Fragment;
+    let source = |expr: &str| format!("(module (fragment fs () (returns vec4 (location 0)) (let result {expr}) (return (vec4 1.0))))");
+    let matrix = "(mat2x3 (vec3 1.0) (vec3 2.0))";
+    let square = "(mat2 (vec2 1.0 0.0) (vec2 0.0 1.0))";
+    for target in targets() {
+        let compiler = Compiler::new(target).unwrap();
+        let reject = |s: &str| assert!(compiler.compile(stage, s, "fs", MAX_SHADER_ARTIFACT_BYTES).is_err(), "{s}");
+        let check = |s: &str| {
+            let shader = compile_report(target, stage, "fs", s);
+            validate(&shader);
+            #[cfg(feature = "wgpu")]
+            if let Some(text) = shader.code.wgsl() {
+                use wgpu::naga::{front::wgsl, valid};
+                let module = wgsl::parse_str(text).unwrap_or_else(|e| panic!("{}\n{text}", e.emit_to_string(text)));
+                valid::Validator::new(valid::ValidationFlags::all(), valid::Capabilities::empty())
+                    .validate(&module)
+                    .unwrap_or_else(|e| panic!("{e:?}\n{text}"));
+            }
+        };
+        for &op in Math::ALL {
+            let name = op.name();
+            assert_eq!(Math::parse(name), Some(op));
+            assert_eq!(Math::from_tag(op.tag()), Some(op));
+            let args: &[&str] = match op {
+                MatrixCompMult => &[&format!("{matrix} {matrix}")],
+                Transpose => &[matrix],
+                Inverse | Determinant => &[square],
+                OuterProduct => &["(vec2 1.0) (vec3 2.0)"],
+                IntBitsToFloat => &["-1", "(ivec4 0)"],
+                UintBitsToFloat => &["1u", "(uvec3 1u)"],
+                PackSnorm2x16 | PackUnorm2x16 | PackHalf2x16 => &["(vec2 0.5)"],
+                UnpackSnorm2x16 | UnpackUnorm2x16 | UnpackHalf2x16 => &["65535u"],
+                FaceForward => &["1.0 1.0 1.0", "(vec2 1.0) (vec2 1.0) (vec2 1.0)"],
+                Refract => &["1.0 1.0 1.0", "(vec2 1.0) (vec2 1.0) 0.5"],
+                Sign => &["-2", "(ivec2 -1)", "(vec4 0.0)", "1.0"],
+                Mod => &["1.5 2.0", "(vec3 -1.0) 2.0", "(vec2 1.0) (vec2 2.0)"],
+                Step => &["0.5 1.0", "0.5 (vec3 1.0)", "(vec2 0.5) (vec2 1.0)"],
+                Smoothstep => &["0.0 1.0 0.5", "0.0 1.0 (vec3 0.5)", "(vec2 0.0) (vec2 1.0) (vec2 0.5)"],
+                _ => &["1.0", "(vec4 0.5)"],
+            };
+            for actual in args {
+                let valid = source(&format!("({name} {actual})"));
+                if cfg!(feature = "extended-rendering") {
+                    check(&valid);
+                } else {
+                    reject(&valid);
+                }
+                reject(&source(&format!("({name} {actual} true)")));
+            }
+            reject(&source(&format!("({name} true)")));
+        }
+        if cfg!(feature = "extended-rendering") {
+            check(neocogi_platform_contracts::render::shader::testing::MATH_FRAGMENT);
+        }
+        for invalid in [
+            "inverse (mat2x3 (vec3 1.0) (vec3 1.0))",
+            "determinant (vec2 1.0)",
+            "matrixCompMult (vec2 1.0) (vec2 1.0)",
+            "outerProduct 1.0 (vec3 1.0)",
+            "smoothstep 0.0 (vec2 1.0) (vec2 0.5)",
+            "step (vec3 1.0) 1.0",
+            "mod 1.0 (vec2 2.0)",
+            "sign 1u",
+            "floatBitsToUint 1",
+            "uintBitsToFloat 1",
+            "refract (vec2 1.0) (vec2 1.0) (vec2 0.5)",
+            "packSnorm2x16 (vec3 0.0)",
+        ] {
+            reject(&source(&format!("({invalid})")));
         }
     }
 }

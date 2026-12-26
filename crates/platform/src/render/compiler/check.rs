@@ -1389,7 +1389,7 @@ impl<'a, 'b> Checker<'a, 'b> {
         if let Some(intrinsic) = op.and_then(builtin) {
             let span = self.arguments(&args)?;
             let rows = &self.arena.rows;
-            let ty = ast::builtin_type(rows, intrinsic.into(), rows.arguments(span))
+            let ty = ast::builtin_type(rows, intrinsic.into(), rows.arguments(span), cfg!(feature = "extended-rendering"))
                 .map(operation_type)
                 .ok_or_else(|| node.error(format!("invalid arguments to '{}'", op.unwrap())))?;
             if matches!(intrinsic, Builtin::Sample | Builtin::SampleLevel | Builtin::Load | Builtin::Dimensions)
@@ -1507,6 +1507,9 @@ fn builtin(value: &str) -> Option<Builtin> {
         "dimensions" => Dimensions,
         "all" => All,
         "any" => Any,
+        #[cfg(feature = "extended-rendering")]
+        name => Math(ast::Math::parse(name)?),
+        #[cfg(not(feature = "extended-rendering"))]
         _ => return None,
     })
 }

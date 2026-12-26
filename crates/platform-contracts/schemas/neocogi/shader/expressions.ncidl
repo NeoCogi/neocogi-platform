@@ -131,6 +131,70 @@ enum ProgramBuiltin: u8 {
     All,
     /// Boolean-vector disjunction producing scalar bool.
     Any,
+    /// Angle in degrees converted to radians.
+    Radians,
+    /// Angle in radians converted to degrees.
+    Degrees,
+    /// Hyperbolic sine.
+    Sinh,
+    /// Hyperbolic cosine.
+    Cosh,
+    /// Hyperbolic tangent.
+    Tanh,
+    /// Inverse hyperbolic sine.
+    Asinh,
+    /// Inverse hyperbolic cosine.
+    Acosh,
+    /// Inverse hyperbolic tangent.
+    Atanh,
+    /// Sign of a signed integer or floating-point value.
+    Sign,
+    /// Nearest integer with even ties.
+    RoundEven,
+    /// Floating-point modulus using the floor of the quotient.
+    Mod,
+    /// Threshold comparison producing zero or one.
+    Step,
+    /// Cubic interpolation between two edges.
+    Smoothstep,
+    /// Componentwise floating-point NaN test.
+    IsNan,
+    /// Componentwise floating-point infinity test.
+    IsInf,
+    /// Orient a normal according to the incident and reference directions.
+    FaceForward,
+    /// Refracted direction with a scalar index ratio.
+    Refract,
+    /// Componentwise product of same-shaped matrices.
+    MatrixCompMult,
+    /// Column vector times row vector.
+    OuterProduct,
+    /// Exchange matrix rows and columns.
+    Transpose,
+    /// Scalar determinant of a square matrix.
+    Determinant,
+    /// Multiplicative inverse of a square matrix.
+    Inverse,
+    /// Reinterpret floating-point bits as signed integers.
+    FloatBitsToInt,
+    /// Reinterpret floating-point bits as unsigned integers.
+    FloatBitsToUint,
+    /// Reinterpret signed integer bits as floating-point values.
+    IntBitsToFloat,
+    /// Reinterpret unsigned integer bits as floating-point values.
+    UintBitsToFloat,
+    /// Pack two signed normalized components, X in the low half.
+    PackSnorm2x16,
+    /// Pack two unsigned normalized components, X in the low half.
+    PackUnorm2x16,
+    /// Pack two binary16 components, X in the low half.
+    PackHalf2x16,
+    /// Decode signed normalized halves in low-to-high order.
+    UnpackSnorm2x16,
+    /// Decode unsigned normalized halves in low-to-high order.
+    UnpackUnorm2x16,
+    /// Decode binary16 halves in low-to-high order.
+    UnpackHalf2x16,
 }
 
 /// Operation of one typed expression. Children precede their sole parent.

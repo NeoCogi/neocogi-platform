@@ -5,6 +5,8 @@ use ProgramScalar as S;
 use ProgramBinary as B;
 use ProgramBuiltin as I;
 
+pub(super) mod math;
+
 impl ProgramType {
     /// Scalar component family, including floating-point matrix elements.
     pub fn component(self) -> Option<S> {
@@ -107,7 +109,7 @@ fn zero(t: &ProgramTables, id: ExprId) -> bool {
 /// provenance, uniform control and the selected stage.
 /// The operands are existing expression IDs in this table, in evaluation
 /// order. A literal constraint uses the expression row as well as its type.
-pub fn builtin_type(t: &ProgramTables, op: I, ids: &[ExprId]) -> Option<T> {
+pub fn builtin_type(t: &ProgramTables, op: I, ids: &[ExprId], extended: bool) -> Option<T> {
     let a = t.result(*ids.first()?);
     let width = a.width();
     let float = width.is_some() && a.component() == Some(S::Float);
@@ -152,6 +154,15 @@ pub fn builtin_type(t: &ProgramTables, op: I, ids: &[ExprId]) -> Option<T> {
         I::SampleLevel => ids.len() == 3 && matches!(a, T::Texture { .. }) && t.result(ids[1]) == lanes(S::Float, 2) && zero(t, ids[2]),
         I::Load => ids.len() == 2 && matches!(a, T::Texture { .. }) && matches!(t.result(ids[1]), T::Vector { scalar: S::Sint | S::Uint, lanes: 2 }),
         I::Dimensions => ids.len() == 1 && matches!(a, T::Texture { .. }),
+        _ if extended => {
+            let op = math::Math::from_tag(op)?;
+            let mut types = [T::Void; 3];
+            let args = types.get_mut(..ids.len())?;
+            for (ty, id) in args.iter_mut().zip(ids) {
+                *ty = t.result(*id);
+            }
+            return op.result(args);
+        }
         _ => false,
     };
     valid.then_some(match op {
@@ -165,7 +176,7 @@ pub fn builtin_type(t: &ProgramTables, op: I, ids: &[ExprId]) -> Option<T> {
 
 /// A marker is allowed only on an operand the corresponding arithmetic
 /// operation can require at runtime. Constant facts stay with the frontend.
-fn runtime(t: &ProgramTables, e: ProgramExpression, ty: T) -> bool {
+fn runtime(t: &ProgramTables, e: ProgramExpression, ty: T, extended: bool) -> bool {
     let marker = Option::<u8>::from(e.runtime_operand);
     if let ProgramExprKind::Builtin { op, .. } = e.kind {
         return match op {
@@ -188,6 +199,7 @@ fn runtime(t: &ProgramTables, e: ProgramExpression, ty: T) -> bool {
             | I::Reflect => marker == Some(0),
             I::Clamp => marker == Some(1),
             I::Mix => marker.is_none_or(|index| index == 0),
+            _ if extended && math::Math::from_tag(op).is_some() => marker == Some(0),
             _ => marker.is_none(),
         };
     }
@@ -217,7 +229,7 @@ pub(super) fn call_arguments(t: &ProgramTables, f: &ProgramFunction, args: Opera
 
 /// Check one bottom-up row after structural and type admission. Never follow
 /// a member, lane or intrinsic argument before validating its relative index.
-pub(super) fn validate(t: &ProgramTables, e: ProgramExpression) -> Result<()> {
+pub(super) fn validate(t: &ProgramTables, e: ProgramExpression, extended: bool) -> Result<()> {
     use ProgramExprKind::*;
     use ProgramLiteral as L;
     let ty = t.kind(e.type_id);
@@ -272,7 +284,7 @@ pub(super) fn validate(t: &ProgramTables, e: ProgramExpression) -> Result<()> {
             let f = t.functions[function.index as usize];
             f.result_type == e.type_id && call_arguments(t, &f, args)
         }
-        Builtin { op, args } => builtin_type(t, op, t.arguments(args)) == Some(ty),
+        Builtin { op, args } => builtin_type(t, op, t.arguments(args), extended) == Some(ty),
     };
-    require(valid && ty != T::Void && runtime(t, e, ty))
+    require(valid && ty != T::Void && runtime(t, e, ty, extended))
 }

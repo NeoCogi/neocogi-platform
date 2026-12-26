@@ -7,7 +7,7 @@ use neocogi_com_sdk::{
 use neocogi_platform_contracts::render::{
     shader::{
         ir::*,
-        ast::{ProgramTables, ProgramView, PROGRAM_REVISION},
+        ast::{Math, ProgramTables, ProgramView, PROGRAM_REVISION},
     },
     backend::abi::{DrawableRequest, NativeHandlePair, ViewRequirement},
 };
@@ -345,7 +345,10 @@ fn every_variant_crosses_the_generated_method_buffers() {
         ProgramBuiltin::Dimensions,
         ProgramBuiltin::All,
         ProgramBuiltin::Any,
-    ] {
+    ]
+    .into_iter()
+    .chain(Math::ALL.iter().map(|op| op.tag()))
+    {
         kinds.push(Builtin { op, args });
     }
     rows.expressions = kinds

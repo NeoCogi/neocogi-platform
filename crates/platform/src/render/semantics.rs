@@ -177,9 +177,42 @@ pub(crate) enum Binary {
     /// Arithmetic signed or logical unsigned right shift with a masked count.
     ShiftRight,
 }
-/// Portable intrinsics; exhaustive writer matches prevent accidental unsupported emission.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub(crate) enum Builtin {
+/// Derive conversions from the closed set of compact operations. The
+/// extended arithmetic table owns its own wire mapping and signatures.
+macro_rules! builtins {
+    ($( $(#[$doc:meta])* $op:ident, )*) => {
+        /// Checked operations shared by the compiler and native writers.
+        #[derive(Clone, Copy, Debug, PartialEq, Eq)]
+        pub(crate) enum Builtin {
+            $($(#[$doc])* $op,)*
+            /// A checked extended arithmetic operation.
+            #[cfg(feature = "extended-rendering")]
+            Math(neocogi_platform_contracts::render::shader::ast::Math),
+        }
+        impl From<Builtin> for ProgramBuiltin {
+            fn from(op: Builtin) -> Self {
+                match op {
+                    $(Builtin::$op => Self::$op,)*
+                    #[cfg(feature = "extended-rendering")]
+                    Builtin::Math(math) => math.tag(),
+                }
+            }
+        }
+        impl Builtin {
+            /// Only used for a program already checked against this profile.
+            pub(crate) fn from_tag(tag: ProgramBuiltin) -> Self {
+                match tag {
+                    $(ProgramBuiltin::$op => Self::$op,)*
+                    #[cfg(feature = "extended-rendering")]
+                    _ => Self::Math(neocogi_platform_contracts::render::shader::ast::Math::from_tag(tag).expect("checked arithmetic")),
+                    #[cfg(not(feature = "extended-rendering"))]
+                    _ => unreachable!("checked operation"),
+                }
+            }
+        }
+    }
+}
+builtins! {
     /// Absolute value for signed or floating-point values.
     Abs,
     /// Componentwise numeric minimum.
@@ -302,50 +335,6 @@ tags!(
     Xor,
     ShiftLeft,
     ShiftRight
-);
-tags!(
-    Builtin,
-    ProgramBuiltin,
-    Abs,
-    Min,
-    Max,
-    Clamp,
-    Floor,
-    Ceil,
-    Fract,
-    Round,
-    Trunc,
-    Sqrt,
-    InverseSqrt,
-    Sin,
-    Cos,
-    Tan,
-    Asin,
-    Acos,
-    Atan,
-    Atan2,
-    Exp,
-    Exp2,
-    Log,
-    Log2,
-    Pow,
-    Dot,
-    Cross,
-    Normalize,
-    Length,
-    Distance,
-    Reflect,
-    Mix,
-    Select,
-    Dpdx,
-    Dpdy,
-    Fwidth,
-    Sample,
-    SampleLevel,
-    Load,
-    Dimensions,
-    All,
-    Any
 );
 
 /// Portable row type back to a semantic type key for arithmetic and native type caches.

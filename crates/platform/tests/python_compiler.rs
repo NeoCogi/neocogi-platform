@@ -503,3 +503,29 @@ def fs() -> location[vec4, 0]:
         }
     }
 }
+
+/// Extended math uses identical spellings and operation keys in both syntaxes.
+#[test]
+fn extended_math_matrix_and_bit_operations_share_lowering() {
+    let stage = GpuShaderStage::Fragment;
+    let source = r#"
+@fragment
+def fs() -> location[vec4, 0]:
+    m = outerProduct(vec2(1.0), vec3(2.0))
+    v = transpose(m)[0]
+    return vec4(roundEven(v), uintBitsToFloat(floatBitsToUint(1.0)))
+"#;
+    let sexp = "(module (fragment fs () (returns vec4 (location 0))
+        (let m (outerProduct (vec2 1.0) (vec3 2.0)))
+        (let v (index (transpose m) 0))
+        (return (vec4 (roundEven v) (uintBitsToFloat (floatBitsToUint 1.0))))))";
+    for target in targets() {
+        if cfg!(feature = "extended-rendering") {
+            let shader = compile(target, stage, source, "fs");
+            validate(&shader);
+            assert_eq!(shader.code, compile(target, stage, sexp, "fs").code);
+        } else {
+            assert!(Compiler::new(target).unwrap().compile(stage, source, "fs", MAX_SHADER_ARTIFACT_BYTES).is_err());
+        }
+    }
+}

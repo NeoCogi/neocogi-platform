@@ -1076,3 +1076,93 @@ fn gl_adapter_preserves_flat_primitive_order() {
     native.poll(wgpu::PollType::wait_indefinitely()).unwrap();
     executor.collect().unwrap();
 }
+
+/// Run the exact generated helpers for every binary16 encoding. Compute is
+/// used solely as a test harness to read the two functions without color
+/// conversion. Check the midpoint and its nearest binary32 neighbors too.
+#[cfg(feature = "extended-rendering")]
+#[test]
+#[ignore = "requires a native wgpu adapter with compute support"]
+fn half_conversion_rounds_all_binary16_intervals() {
+    use half::f16;
+    let (native, queue) = device();
+    let source = concat!(
+        include_str!("pack_half.wgsl"),
+        include_str!("unpack_half.wgsl"),
+        r#"
+@group(0) @binding(0) var<storage, read_write> records: array<vec4<u32>>;
+@compute @workgroup_size(64) fn check(@builtin(global_invocation_id) id: vec3<u32>) {
+    let h = id.x;
+    let v = nc_unpack_half(h);
+    let a = h & 0x7fffu;
+    if (a >= 0x7c00u) {
+        records[h] = vec4<u32>(bitcast<u32>(v), nc_pack_half(v), 0u, 0u);
+        return;
+    }
+    let next = select(nc_unpack_half(h + 1u), select(65536.0, -65536.0, h >= 32768u), a == 0x7bffu);
+    let mid = bitcast<u32>((v + next) * 0.5);
+    let neighbors = nc_pack_halves(bitcast<vec2<f32>>(vec2<u32>(mid - 1u, mid + 1u)));
+    records[h] = vec4<u32>(bitcast<u32>(v), nc_pack_half(v), nc_pack_half(bitcast<f32>(mid)), neighbors);
+}
+"#
+    );
+    let module = native.create_shader_module(wgpu::ShaderModuleDescriptor {
+        label: None,
+        source: wgpu::ShaderSource::Wgsl(source.into()),
+    });
+    let pipeline = native.create_compute_pipeline(&wgpu::ComputePipelineDescriptor {
+        label: None,
+        layout: None,
+        module: &module,
+        entry_point: Some("check"),
+        compilation_options: Default::default(),
+        cache: None,
+    });
+    let size = 65536 * 16;
+    let buffer = |usage| {
+        native.create_buffer(&wgpu::BufferDescriptor {
+            label: None,
+            size,
+            usage,
+            mapped_at_creation: false,
+        })
+    };
+    let output = buffer(wgpu::BufferUsages::STORAGE | wgpu::BufferUsages::COPY_SRC);
+    let read = buffer(wgpu::BufferUsages::MAP_READ | wgpu::BufferUsages::COPY_DST);
+    let bindings = native.create_bind_group(&wgpu::BindGroupDescriptor {
+        label: None,
+        layout: &pipeline.get_bind_group_layout(0),
+        entries: &[wgpu::BindGroupEntry {
+            binding: 0,
+            resource: output.as_entire_binding(),
+        }],
+    });
+    let mut encoder = native.create_command_encoder(&Default::default());
+    {
+        let mut pass = encoder.begin_compute_pass(&Default::default());
+        pass.set_pipeline(&pipeline);
+        pass.set_bind_group(0, &bindings, &[]);
+        pass.dispatch_workgroups(1024, 1, 1);
+    }
+    encoder.copy_buffer_to_buffer(&output, 0, &read, 0, size);
+    queue.submit(Some(encoder.finish()));
+    let slice = read.slice(..);
+    slice.map_async(wgpu::MapMode::Read, |r| r.unwrap());
+    native.poll(wgpu::PollType::wait_indefinitely()).unwrap();
+    let bytes = slice.get_mapped_range().unwrap();
+    for (h, row) in (0..=u16::MAX).zip(bytes.as_chunks::<16>().0) {
+        let value = f16::from_bits(h);
+        // NaN payload preservation is outside the portable contract.
+        if value.is_nan() {
+            continue;
+        }
+        let word = |i: usize| u32::from_le_bytes(row[i * 4..][..4].try_into().unwrap());
+        assert_eq!(word(0), value.to_f32().to_bits(), "unpack {h:#06x}");
+        let code = u32::from(h);
+        assert_eq!(word(1), code, "round trip {h:#06x}");
+        if value.is_finite() {
+            assert_eq!(word(2), code + (code & 1), "tie {h:#06x}");
+            assert_eq!(word(3), code | ((code + 1) << 16), "neighbors {h:#06x}");
+        }
+    }
+}

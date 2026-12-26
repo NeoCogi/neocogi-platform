@@ -10,6 +10,9 @@ use std::collections::BTreeSet;
 #[cfg(feature = "extended-rendering")]
 #[path = "interstage.rs"]
 mod interstage;
+#[cfg(feature = "extended-rendering")]
+#[path = "math.rs"]
+mod math;
 /// Native helpers must be ordered by semantic type, independently of
 /// the order of first use or the allocation order of checked rows.
 #[derive(Default)]
@@ -21,6 +24,12 @@ struct Wgsl {
     shift_helpers: BTreeSet<(Binary, Ty)>,
     /// Typed WGSL identities required after expansion of selected functions.
     runtime_helpers: BTreeSet<Ty>,
+    /// Emit each binary16 helper once, only for programs which use it.
+    #[cfg(feature = "extended-rendering")]
+    pack_half: bool,
+    /// Unpack works independently of pack on downlevel adapters.
+    #[cfg(feature = "extended-rendering")]
+    unpack_half: bool,
 }
 
 /// Lower a borrowed program with an exact upper bound on code bytes.
@@ -135,6 +144,14 @@ impl Dialect for Writer<'_, Wgsl> {
         if self.wrapped() {
             self.entry_wrapper(_entry);
         }
+        #[cfg(feature = "extended-rendering")]
+        if self.dialect.pack_half {
+            self.line(include_str!("pack_half.wgsl"));
+        }
+        #[cfg(feature = "extended-rendering")]
+        if self.dialect.unpack_half {
+            self.line(include_str!("unpack_half.wgsl"));
+        }
         for value in std::mem::take(&mut self.dialect.runtime_helpers) {
             let ty = self.ty(&value);
             let name = self.runtime_name(&value);
@@ -233,6 +250,8 @@ impl Dialect for Writer<'_, Wgsl> {
             return format!("select({}, {}, {})", a[0], a[1], a[2]);
         }
         let name = match op {
+            #[cfg(feature = "extended-rendering")]
+            Math(op) => return self.math(op, args, ty, a),
             Abs => "abs",
             Min => "min",
             Max => "max",

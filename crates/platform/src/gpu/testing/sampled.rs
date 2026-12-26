@@ -513,6 +513,15 @@ pub(crate) fn primitive_block(gpu: &mut IRenderDeviceWrapper, resources: &ComArc
             NcCopyFromBufferOffset::new(0, b"fs"),
         )
         .unwrap();
+    let math = Bytes::source(crate::render::shader::testing::MATH_FRAGMENT.as_bytes().to_vec());
+    let math_fs = gpu
+        .create_shader(
+            resources.as_com_ref(),
+            GpuShaderStage::Fragment,
+            math.as_com_ref(),
+            NcCopyFromBufferOffset::new(0, b"fs"),
+        )
+        .unwrap();
     let outputs = Bytes::source(crate::render::shader::testing::OUTPUT_FRAGMENT.as_bytes().to_vec());
     let output_fs = gpu
         .create_shader(
@@ -576,6 +585,8 @@ pub(crate) fn primitive_block(gpu: &mut IRenderDeviceWrapper, resources: &ComArc
             // The vertex shader has flat and smooth outputs. The constant
             // fragment shader needs none of them, even on directed lines.
             (&flat_vs, &fs)
+        } else if topology == T::LineStrip {
+            (&vs, &math_fs)
         } else if topology == T::LineLoop {
             (&vs, &output_fs)
         } else {

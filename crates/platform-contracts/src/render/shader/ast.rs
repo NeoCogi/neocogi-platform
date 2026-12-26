@@ -195,7 +195,7 @@ pub use control::{ControlFlow, FunctionEffects, UniformControl, requires_uniform
 mod expression;
 mod scope;
 mod shape;
-pub use expression::{binary_type, builtin_type, valid_constructor};
+pub use expression::{math::Math, binary_type, builtin_type, valid_constructor};
 mod layout;
 
 /// Immutable, validated program borrowed for one emission. Both the direct
@@ -239,7 +239,7 @@ impl<'a> ProgramView<'a> {
         shape::validate(tables, &header, extended)?;
         layout::validate(tables, &header, extended)?;
         for &expression in &tables.expressions {
-            expression::validate(tables, expression)?;
+            expression::validate(tables, expression, extended)?;
         }
         let images = scope::validate(tables)?;
         let mut compact = ControlFlow::default();

@@ -531,11 +531,11 @@ fn output_arguments_are_snapshots_and_ordered_stores() {
     let source = "(module
         (fn pair ((a f32 (out)) (b f32 (inout))) (returns f32)
             (set a b) (set b (+ b 1.0)) (return 2.0))
-        (fn step ((i i32 (inout))) (returns i32)
+        (fn advance ((i i32 (inout))) (returns i32)
             (let old i) (set i (+ i 1)) (return old))
         (fragment fs () (returns vec4 (location 0))
             (var z (array f32 2)) (var i i32 0)
-            (let r (pair (index z i) (index z (step i))))
+            (let r (pair (index z i) (index z (advance i))))
             (return (vec4 r))))";
     let checked = Module::validate(&syntax::parse(source).unwrap()).unwrap();
     let selected = select::freeze(&optimize::run(&checked.rows).unwrap(), 2, GpuShaderStage::Fragment, "fs").unwrap();
@@ -619,4 +619,28 @@ fn output_arguments_use_only_their_owners_reserved_structure() {
     assert_eq!(ProgramView::new(header, &t).err(), Some(NC_E_INVALID_ARG));
     t.fields[fields.first as usize].binding = None.into();
     ProgramView::new(header, &t).unwrap();
+}
+
+/// Admission must reject an unsupported tag, incorrect result or missing
+/// runtime marker even when every other transferred row is well-formed.
+#[cfg(feature = "extended-rendering")]
+#[test]
+fn extended_math_rechecks_the_wire_contract() {
+    let source = "(module (fragment fs () (returns vec4 (location 0)) (return (sinh (vec4 1.0)))))";
+    let checked = Module::validate(&syntax::parse(source).unwrap()).unwrap();
+    let selected = select::freeze(&optimize::run(&checked.rows).unwrap(), 0, GpuShaderStage::Fragment, "fs").unwrap();
+    let (header, mut t) = ProgramTables::read(&ComArc::<IShaderProgramV2Abi>::new(selected)).unwrap();
+    ProgramView::new(header, &t).unwrap();
+    assert_eq!(ProgramView::for_writer(header, &t, false).err(), Some(NC_E_INVALID_ARG));
+    let i = t.expressions.iter().position(|e| matches!(e.kind, ProgramExprKind::Builtin { .. })).unwrap();
+    let ProgramExprKind::Builtin { args, .. } = t.expressions[i].kind else {
+        unreachable!()
+    };
+    for op in [ProgramBuiltin::IsNan, ProgramBuiltin::Step, ProgramBuiltin::Transpose, ProgramBuiltin::Sinh] {
+        t.expressions[i].kind = ProgramExprKind::Builtin { op, args };
+        if op == ProgramBuiltin::Sinh {
+            t.expressions[i].runtime_operand = None.into();
+        }
+        assert_eq!(ProgramView::new(header, &t).err(), Some(NC_E_INVALID_ARG));
+    }
 }

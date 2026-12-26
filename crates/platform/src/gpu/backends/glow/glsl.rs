@@ -240,6 +240,8 @@ impl Dialect for Writer<'_, Glsl> {
             return format!("{}({})", self.ty(ty), lanes.join(", "));
         }
         let name = match op {
+            #[cfg(feature = "extended-rendering")]
+            Math(op) => op.name(),
             Abs => "abs",
             Min => "min",
             Max => "max",

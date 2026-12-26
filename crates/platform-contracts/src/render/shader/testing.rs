@@ -245,3 +245,36 @@ pub const OUTPUT_FRAGMENT: &str = "(module
         (if (|| (!= (index a 0) 2.0) (!= (index a 1) 7.0)) (then (return (vec4 0.0))))
         (if (|| (!= (. v x) 2.0) (!= (. v y) 1.0)) (then (return (vec4 0.0))))
         (return (vec4 1.0))))";
+
+/// A white line requires the correct column-major inverse, geometric
+/// direction, float modulus, tie-breaking, bit layout and component order.
+pub const MATH_FRAGMENT: &str = r#"(module
+    (fragment fs ((p vec4 (builtin position))) (returns vec4 (location 0))
+        (let one (step 0.0 (. p x)))
+        (let a (mat2 (vec2 one 0.0) (vec2 2.0 one)))
+        (let b (mat3 (vec3 one 0.0 0.0) (vec3 2.0 one 0.0) (vec3 0.0 3.0 one)))
+        (let c (mat4 (vec4 one 0.0 0.0 0.0) (vec4 2.0 one 0.0 0.0)
+                     (vec4 0.0 3.0 one 0.0) (vec4 0.0 0.0 4.0 one)))
+        (let prod (outerProduct (vec2 2.0 one) (vec3 one 2.0 3.0)))
+        (let m (transpose (matrixCompMult prod prod)))
+        (let mm (all (== (index m 0) (vec3 4.0 16.0 36.0))))
+        (let ia (== (. (index (inverse a) 1) x) -2.0))
+        (let ib (== (. (index (inverse b) 2) x) 6.0))
+        (let ic (== (. (index (inverse c) 3) x) -24.0))
+        (let bits (packHalf2x16 (vec2 one -2.0)))
+        (let halfs (== bits 3221240832u))
+        (let halves (all (== (unpackHalf2x16 bits) (vec2 1.0 -2.0))))
+        (let sn (== (packSnorm2x16 (vec2 -1.0 one)) 2147450881u))
+        (let un (== (packUnorm2x16 (vec2 one 0.0)) 65535u))
+        (let s (all (== (unpackSnorm2x16 2147450880u) (vec2 -1.0 1.0))))
+        (let u (all (== (unpackUnorm2x16 4294901760u) (vec2 0.0 1.0))))
+        (let r (all (== (roundEven (vec4 -2.5 -1.5 0.5 1.5)) (vec4 -2.0 -2.0 0.0 2.0))))
+        (let rem (== (mod -3.5 (* 2.0 one)) 0.5))
+        (let direction (== (faceforward one 2.0 3.0) -1.0))
+        (let zero (== (floatBitsToUint (uintBitsToFloat 2147483648u)) 2147483648u))
+        (let inf (all (isinf (unpackHalf2x16 4227890176u))))
+        (return (vec4
+            (select 0.0 1.0 (&& (&& ia ib) (&& ic mm)))
+            (select 0.0 1.0 (&& (&& sn un) (&& s u)))
+            (select 0.0 1.0 (&& (&& r rem) direction))
+            (select 0.0 1.0 (&& (&& zero inf) (&& halfs halves)))))))"#;
