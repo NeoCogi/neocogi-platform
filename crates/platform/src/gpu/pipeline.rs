@@ -61,6 +61,12 @@ pub(crate) fn create<B: crate::gpu::native::NativeResources>(
     if vertex.artifact.stage != GpuShaderStage::Vertex || fragment.artifact.stage != GpuShaderStage::Fragment {
         return Err(NC_E_INVALID_ARG);
     }
+    // Native pipeline validation requires an attachment for FragDepth
+    // even if the fixed-function depth test and stores are disabled.
+    #[cfg(feature = "extended-rendering")]
+    if fragment.artifact.writes_depth && !domain.target.has_depth() {
+        return Err(NC_E_INVALID_ARG);
+    }
     // A fragment entry with no color result can still update depth.
     // Reject enabled writes instead of exposing an undefined native color.
     if cfg!(feature = "extended-rendering") && fragment.artifact.outputs.is_empty() && info.color_write != 0 {

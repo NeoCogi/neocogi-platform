@@ -42,6 +42,8 @@ enum ProgramBuiltinIo: u8 {
     InstanceIndex,
     /// Fragment input bool with the renderer's canonical winding.
     FrontFacing,
+    /// Fragment output f32 replacing interpolated window depth.
+    FragDepth,
 }
 
 /// Binding of an entry parameter, result or interface member.

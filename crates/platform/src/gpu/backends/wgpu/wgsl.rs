@@ -331,6 +331,8 @@ impl Writer<'_, Wgsl> {
                     BuiltinIo::VertexIndex => "vertex_index",
                     BuiltinIo::InstanceIndex => "instance_index",
                     BuiltinIo::FrontFacing => "front_facing",
+                    #[cfg(feature = "extended-rendering")]
+                    BuiltinIo::FragDepth => "frag_depth",
                 }
             ),
             Some(Binding::Location(value)) => {

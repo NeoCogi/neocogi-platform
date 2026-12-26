@@ -57,6 +57,8 @@ struct ShaderHeader {
     front_facing: bool,
     /// A reachable statement can discard the current fragment.
     uses_discard: bool,
+    /// The fragment result provides a replacement depth on every surviving exit.
+    writes_depth: bool,
     /// Program and writer revision that produced the artifact.
     revision: u32,
     /// Decoded table bytes retained for specialization, zero for a standalone-only report.

@@ -16,6 +16,8 @@ pub(super) struct Reflection {
     pub front_facing: bool,
     /// Includes discard statements reached indirectly through helper calls.
     pub uses_discard: bool,
+    /// The fragment shader supplies its own depth on surviving paths.
+    pub writes_depth: bool,
     /// User entry outputs excluding builtins.
     pub outputs: Vec<IoLocation>,
     /// Slot and byte count. Only the selected GLSL writer adds a name.
@@ -59,6 +61,7 @@ impl Reflection {
         let f = view.function(view.header().entry).expect("validated entry");
         let mut result = Self {
             uses_discard: view.uses_discard(),
+            writes_depth: cfg!(feature = "extended-rendering") && view.writes_builtin(ProgramBuiltinIo::FragDepth),
             ..Self::default()
         };
         let mut wrapper = false;
@@ -84,26 +87,33 @@ impl Reflection {
         }
         #[cfg(not(feature = "extended-rendering"))]
         debug_assert!(!wrapper);
-        for (id, r) in t.resources.iter().enumerate() {
-            if matches!(t.kind(r.type_id), ProgramType::Texture { .. }) {
-                result.textures.try_reserve(1).map_err(|_| CompileError::Allocation)?;
-                result.textures.push(SampledTexture {
-                    info: view.sampled_texture(id as u32).ok_or_else(|| CompileError::Invalid("unused image".into()))?,
-                    gl_name: None,
-                });
-            } else {
-                result.uniforms.try_reserve(1).map_err(|_| CompileError::Allocation)?;
-                result.uniforms.push(Uniform {
-                    slot: r.slot,
-                    byte_len: r.byte_len,
-                    gl_block: None,
-                });
+        // Slot IDs are unique within each class. Visiting the small,
+        // checked domain directly preserves public order for both lists
+        // without sorting either set of owned descriptors afterwards.
+        let limits = crate::render::shader::BindingLimits::profile(cfg!(feature = "extended-rendering"));
+        for slot in 0..limits.textures.max(limits.uniforms) {
+            for (id, r) in t.resources.iter().enumerate() {
+                if r.slot != slot {
+                    continue;
+                }
+                if matches!(t.kind(r.type_id), ProgramType::Texture { .. }) {
+                    result.textures.try_reserve(1).map_err(|_| CompileError::Allocation)?;
+                    result.textures.push(SampledTexture {
+                        info: view.sampled_texture(id as u32).ok_or_else(|| CompileError::Invalid("unused image".into()))?,
+                        gl_name: None,
+                    });
+                } else {
+                    result.uniforms.try_reserve(1).map_err(|_| CompileError::Allocation)?;
+                    result.uniforms.push(Uniform {
+                        slot: r.slot,
+                        byte_len: r.byte_len,
+                        gl_block: None,
+                    });
+                }
             }
         }
         result.inputs.sort_unstable_by_key(|v| v.location);
         result.outputs.sort_unstable_by_key(|v| v.location);
-        result.uniforms.sort_unstable_by_key(|v| v.slot);
-        result.textures.sort_unstable_by_key(|v| v.info.slot);
         Ok(result)
     }
 }
@@ -196,6 +206,7 @@ impl Reflection {
             fragment_position: self.fragment_position,
             front_facing: self.front_facing,
             uses_discard: self.uses_discard,
+            writes_depth: self.writes_depth,
             entry: entry.into(),
             code: emitted.code,
             inputs: self.inputs,

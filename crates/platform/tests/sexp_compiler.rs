@@ -1920,3 +1920,56 @@ fn packed_uniform_field_and_byte_limits_include_unused_fields() {
         }
     }
 }
+
+/// Returning the typed result writes fragment depth on every surviving
+/// path. Position and facing remain input-only built-ins in this stage.
+#[test]
+fn fragment_depth_is_a_typed_output_separate_from_color_locations() {
+    let depth = "(module (fragment fs () (returns f32 (builtin frag_depth)) (return 0.25)))";
+    let colors = "(module
+        (struct Out (z f32 (builtin frag_depth)) (color vec4 (location 0)))
+        (fragment fs ((p vec4 (builtin position))) (returns Out)
+            (if (< (. p x) 0.5) (then (discard)))
+            (return (Out 0.75 (vec4 1.0)))))";
+    let stage = GpuShaderStage::Fragment;
+    for target in targets() {
+        let compiler = Compiler::new(target).unwrap();
+        let reject = |s: &str| assert!(compiler.compile(stage, s, "fs", MAX_SHADER_ARTIFACT_BYTES).is_err(), "{s}");
+        for (source, count) in [(depth, 0), (colors, 1)] {
+            if !cfg!(feature = "extended-rendering") {
+                reject(source);
+                continue;
+            }
+            let shader = compile_report(target, stage, "fs", source);
+            assert!(shader.writes_depth);
+            assert_eq!(shader.outputs.len(), count);
+            assert_eq!(shader.uses_discard, count != 0);
+            assert_eq!(shader.code, compile(target, stage, source, "fs").code);
+            validate(&shader);
+            #[cfg(feature = "wgpu")]
+            if let Some(text) = shader.code.wgsl() {
+                use wgpu::naga::{front::wgsl, valid};
+                let module = wgsl::parse_str(text).unwrap_or_else(|e| panic!("{}\n{text}", e.emit_to_string(text)));
+                valid::Validator::new(valid::ValidationFlags::all(), valid::Capabilities::empty())
+                    .validate(&module)
+                    .unwrap_or_else(|e| panic!("{e:?}\n{text}"));
+            }
+        }
+        assert!(!compile_report(target, stage, "fs", TRIANGLE).writes_depth);
+        for bad in [
+            depth.replace("f32", "i32").replace("0.25", "1"),
+            depth.replace("(return 0.25)", "(if true (then (return 0.25)))"),
+            colors
+                .replace("(color vec4 (location 0))", "(color f32 (builtin frag_depth))")
+                .replace("(vec4 1.0)", "1.0"),
+            depth.replace("fs ()", "fs ((input f32 (builtin frag_depth)))"),
+            depth.replace(
+                "(fragment fs",
+                "(vertex bad ((p f32 (builtin frag_depth))) (returns vec4 (builtin position)) (return (vec4 p))) (fragment fs",
+            ),
+            depth.replace("(fragment fs", "(vertex bad () (returns f32 (builtin frag_depth)) (return 0.25)) (fragment fs"),
+        ] {
+            reject(&bad);
+        }
+    }
+}

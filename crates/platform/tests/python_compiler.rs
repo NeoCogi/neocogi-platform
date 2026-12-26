@@ -586,3 +586,19 @@ def fs() -> location[vec4, 0]:
         }
     }
 }
+
+/// The output annotation follows the shared builtin type and stage rules.
+#[test]
+fn fragment_depth_annotation_selects_a_depth_only_entry() {
+    let source = "@fragment\ndef fs() -> builtin[f32, frag_depth]:\n    return 0.5\n";
+    for target in targets() {
+        let stage = GpuShaderStage::Fragment;
+        if cfg!(feature = "extended-rendering") {
+            let shader = compile(target, stage, source, "fs");
+            validate(&shader);
+            assert!(shader.writes_depth && shader.outputs.is_empty());
+        } else {
+            assert!(Compiler::new(target).unwrap().compile(stage, source, "fs", MAX_SHADER_ARTIFACT_BYTES).is_err());
+        }
+    }
+}

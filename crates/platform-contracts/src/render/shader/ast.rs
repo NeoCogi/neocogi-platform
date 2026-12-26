@@ -268,6 +268,17 @@ impl<'a> ProgramView<'a> {
     pub fn uses_discard(self) -> bool {
         self.discard
     }
+    /// Determine whether the selected result writes a built-in directly
+    /// or through one of the fields of its flat interface structure.
+    pub fn writes_builtin(self, builtin: ProgramBuiltinIo) -> bool {
+        let entry = self.tables.functions[self.header.entry.index as usize];
+        let matches = |binding| Option::<ProgramBinding>::from(binding) == Some(ProgramBinding::Builtin(builtin));
+        if let ProgramType::Struct { fields, .. } = self.tables.kind(entry.result_type) {
+            self.tables.members(fields).iter().any(|field| matches(field.binding))
+        } else {
+            matches(entry.result_binding)
+        }
+    }
     /// Return reflection for an image declaration. No matching operation
     /// means the requested declaration does not belong to a reachable image.
     pub fn sampled_texture(&self, id: u32) -> Option<crate::render::abi::ShaderSampledTextureInfo> {

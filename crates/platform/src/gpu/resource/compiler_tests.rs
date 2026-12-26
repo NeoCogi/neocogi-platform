@@ -191,6 +191,8 @@ enum Fault {
     FragmentFlag(bool),
     /// A vertex shader cannot acquire a fragment termination effect.
     Discard(bool),
+    /// Reject a depth replacement flag on vertex imports, including late changes.
+    Depth(bool),
     /// Change revision after the importer has already copied the code.
     ChangedRevision,
     /// Claim more decoded rows than a V2 program can contain.
@@ -347,6 +349,7 @@ impl IShaderCompilation for ReportProxy {
                 Fault::FragmentFlag(false) => header.fragment_position = true,
                 Fault::FragmentFlag(true) if repeat => header.front_facing = true,
                 Fault::Discard(late) if !late || repeat => header.uses_discard = true,
+                Fault::Depth(late) if !late || repeat => header.writes_depth = true,
                 Fault::HugeProgram => header.program_bytes = u32::MAX,
                 Fault::ChangedProgram if repeat => header.program_bytes += 1,
                 #[cfg(feature = "extended-rendering")]
@@ -457,6 +460,8 @@ fn transfer_failures_reentry_and_release_close_are_atomic() {
         (Fault::FragmentFlag(true), NC_E_INVALID_ARG),
         (Fault::Discard(false), NC_E_INVALID_ARG),
         (Fault::Discard(true), NC_E_INVALID_ARG),
+        (Fault::Depth(false), NC_E_INVALID_ARG),
+        (Fault::Depth(true), NC_E_INVALID_ARG),
         (Fault::ChangedRevision, NC_E_INVALID_ARG),
         (Fault::HeaderError, RENDER_E_BUSY),
         (Fault::HeaderTag, neocogi_com_sdk::NC_E_INVALID_TAG),

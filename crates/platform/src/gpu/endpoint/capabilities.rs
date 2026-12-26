@@ -65,7 +65,12 @@ impl IGpuCapabilities for Capabilities {
     }
 
     fn feature(&self, feature: GpuFeature) -> ComResult<GpuSupport, NcStatus> {
-        if cfg!(feature = "extended-rendering") && matches!(feature, GpuFeature::BufferMapping | GpuFeature::BufferCopy | GpuFeature::PrimitiveRestart) {
+        if cfg!(feature = "extended-rendering")
+            && matches!(
+                feature,
+                GpuFeature::BufferMapping | GpuFeature::BufferCopy | GpuFeature::PrimitiveRestart | GpuFeature::SamplerArray
+            )
+        {
             return ComResult::Ok(GpuSupport::Emulated);
         }
         if cfg!(feature = "extended-rendering") && feature == GpuFeature::Divisor {
@@ -75,7 +80,7 @@ impl IGpuCapabilities for Capabilities {
                 GpuSupport::Emulated
             });
         }
-        if cfg!(feature = "extended-rendering") && feature == GpuFeature::Fence {
+        if cfg!(feature = "extended-rendering") && matches!(feature, GpuFeature::Fence | GpuFeature::Discard | GpuFeature::FragmentDepth) {
             return ComResult::Ok(GpuSupport::Native);
         }
         // Keep malformed integer tags distinct from recognized but unavailable requests.

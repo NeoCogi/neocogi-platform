@@ -30,6 +30,7 @@ impl Retained {
                 fragment_position: shader.fragment_position,
                 front_facing: shader.front_facing,
                 uses_discard: shader.uses_discard,
+                writes_depth: shader.writes_depth,
             },
         })
     }

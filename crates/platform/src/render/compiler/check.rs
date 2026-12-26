@@ -551,6 +551,8 @@ impl Module {
                         "vertex_index" => BuiltinIo::VertexIndex,
                         "instance_index" => BuiltinIo::InstanceIndex,
                         "front_facing" => BuiltinIo::FrontFacing,
+                        #[cfg(feature = "extended-rendering")]
+                        "frag_depth" => BuiltinIo::FragDepth,
                         _ => return Err(a[1].error("unsupported builtin")),
                     });
                 }
@@ -588,6 +590,8 @@ impl Module {
                     BuiltinIo::Position => Ty::Vector(Scalar::Float, 4),
                     BuiltinIo::VertexIndex | BuiltinIo::InstanceIndex => Ty::Scalar(Scalar::Uint),
                     BuiltinIo::FrontFacing => Ty::Scalar(Scalar::Bool),
+                    #[cfg(feature = "extended-rendering")]
+                    BuiltinIo::FragDepth => Ty::Scalar(Scalar::Float),
                 };
                 if ty != expected {
                     return Err(node.error("builtin has an invalid type"));
@@ -635,7 +639,7 @@ impl Module {
     fn io(&self, fields: &[Field], stage: GpuShaderStage, input: bool) -> Result<bool, Diagnostic> {
         let mut locations = 0u64;
         let mut color = false;
-        let mut builtins = [false; 4];
+        let mut builtins = [false; 8];
         let mut position = false;
         let mut pending: Vec<_> = fields.iter().collect();
         while let Some(field) = pending.pop() {
@@ -667,6 +671,8 @@ impl Module {
                         }
                         BuiltinIo::VertexIndex | BuiltinIo::InstanceIndex => stage == GpuShaderStage::Vertex && input,
                         BuiltinIo::FrontFacing => stage == GpuShaderStage::Fragment && input,
+                        #[cfg(feature = "extended-rendering")]
+                        BuiltinIo::FragDepth => stage == GpuShaderStage::Fragment && !input,
                     };
                     if !valid {
                         return Err(error("builtin has an invalid stage or direction"));
@@ -691,6 +697,10 @@ impl Module {
             || if stage == GpuShaderStage::Vertex {
                 position
             } else {
+                #[cfg(feature = "extended-rendering")]
+                if locations == 0 && builtins[BuiltinIo::FragDepth as usize] {
+                    return Ok(true);
+                }
                 locations == 1 && color && !position
             })
     }
@@ -704,7 +714,7 @@ impl Module {
         if !self.io(std::slice::from_ref(&f.result), stage, false)? {
             return Err(Diagnostic {
                 offset: f.offset,
-                message: "vertex requires position; fragment requires exactly one vec4 color at location zero".into(),
+                message: "missing vertex position or invalid fragment result for this profile".into(),
             });
         }
         Ok(())

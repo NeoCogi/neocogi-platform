@@ -193,7 +193,8 @@ pub(super) fn validate(t: &ProgramTables, h: &ProgramHeader, extended: bool) -> 
                 require(input.locations <= u64::from(u16::MAX))?;
                 require(output.builtins & (1 << Io::Position.raw()) != 0)?;
             } else {
-                require(output.locations == 1 && output.color)?;
+                let depth_only = extended && output.locations == 0 && output.builtins & (1 << Io::FragDepth.raw()) != 0;
+                require(depth_only || (output.locations == 1 && output.color))?;
             }
         } else {
             require(Option::<ProgramBinding>::from(f.result_binding).is_none())?;
@@ -332,6 +333,7 @@ impl Interface {
                     ),
                     Io::VertexIndex | Io::InstanceIndex => (T::Scalar(S::Uint), direction.is_none_or(|pair| pair == (GpuShaderStage::Vertex, true))),
                     Io::FrontFacing => (T::Scalar(S::Bool), direction.is_none_or(|pair| pair == (GpuShaderStage::Fragment, true))),
+                    Io::FragDepth if self.aggregates => (T::Scalar(S::Float), direction.is_none_or(|pair| pair == (GpuShaderStage::Fragment, false))),
                     _ => return Err(NC_E_INVALID_ARG),
                 };
                 require(expected == ty && allowed && self.builtins & (1 << b.raw()) == 0)?;

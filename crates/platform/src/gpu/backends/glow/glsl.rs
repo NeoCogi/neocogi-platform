@@ -376,6 +376,8 @@ impl Writer<'_, Glsl> {
                 BuiltinIo::VertexIndex => "uint(gl_VertexID)".into(),
                 BuiltinIo::InstanceIndex => "uint(gl_InstanceID)".into(),
                 BuiltinIo::FrontFacing => "gl_FrontFacing".into(),
+                #[cfg(feature = "extended-rendering")]
+                BuiltinIo::FragDepth => "gl_FragDepth".into(),
             },
             Binding::Location(value) => {
                 let n = value.location;

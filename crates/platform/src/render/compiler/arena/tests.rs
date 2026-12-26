@@ -682,3 +682,24 @@ fn modf_result_requires_the_exact_private_type() {
     t.fields[fields.first as usize].binding = None.into();
     ProgramView::new(header, &t).unwrap();
 }
+
+/// An imported scalar depth is only legal on a fragment result. Reject
+/// wrong directions and compact profiles before writer dispatch.
+#[cfg(feature = "extended-rendering")]
+#[test]
+fn fragment_depth_is_recomputed_from_selected_bindings() {
+    let source = "(module (fragment fs ((x f32 (location 0))) (returns f32 (builtin frag_depth)) (return x)))";
+    let checked = Module::validate(&syntax::parse(source).unwrap()).unwrap();
+    let selected = select::freeze(&optimize::run(&checked.rows).unwrap(), 0, GpuShaderStage::Fragment, "fs").unwrap();
+    let (header, mut t) = ProgramTables::read(&ComArc::<IShaderProgramV2Abi>::new(selected)).unwrap();
+    let view = ProgramView::new(header, &t).unwrap();
+    assert!(view.writes_builtin(ProgramBuiltinIo::FragDepth));
+    assert!(!view.writes_builtin(ProgramBuiltinIo::Position));
+    assert_eq!(ProgramView::for_writer(header, &t, false).err(), Some(NC_E_INVALID_ARG));
+    let input = t.locals[0].binding;
+    t.locals[0].binding = t.functions[0].result_binding;
+    assert_eq!(ProgramView::new(header, &t).err(), Some(NC_E_INVALID_ARG));
+    t.locals[0].binding = input;
+    t.functions[0].result_binding = input;
+    assert_eq!(ProgramView::new(header, &t).err(), Some(NC_E_INVALID_ARG));
+}

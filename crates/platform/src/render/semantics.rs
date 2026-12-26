@@ -110,6 +110,9 @@ pub(crate) enum BuiltinIo {
     InstanceIndex,
     /// Fragment input bool with the renderer's canonical winding.
     FrontFacing,
+    /// Fragment output replacing interpolated depth.
+    #[cfg(feature = "extended-rendering")]
+    FragDepth,
 }
 /// Literal bits avoid host Debug formatting and retain exact scalar type.
 #[derive(Clone, Copy, Debug)]
@@ -319,7 +322,10 @@ macro_rules! tags {
     }
 }
 tags!(Scalar, ProgramScalar, Float, Sint, Uint, Bool);
+#[cfg(not(feature = "extended-rendering"))]
 tags!(BuiltinIo, ProgramBuiltinIo, Position, VertexIndex, InstanceIndex, FrontFacing);
+#[cfg(feature = "extended-rendering")]
+tags!(BuiltinIo, ProgramBuiltinIo, Position, VertexIndex, InstanceIndex, FrontFacing, FragDepth);
 tags!(Unary, ProgramUnary, Negate, Not, Complement);
 tags!(
     Binary,

@@ -101,10 +101,10 @@ the native entry.
 | `(texture NAME STAGE SLOT [COUNT])` | Read-only float 2D texture with a paired sampler. Extended rendering accepts an optional count of consecutive pairs. |
 | `(fn NAME (PARAMS...) (returns TYPE) BODY...)` | Helper with forward calls and no recursion. Extended builds permit calls to `void` helpers. |
 | `(vertex NAME (PARAMS...) (returns TYPE [ATTRS...]) BODY...)` | Vertex entry requiring exactly one position builtin. |
-| `(fragment NAME (PARAMS...) (returns TYPE [ATTRS...]) BODY...)` | Fragment entry returning one vec4 at location zero or an unbound `void` in extended builds. |
+| `(fragment NAME (PARAMS...) (returns TYPE [ATTRS...]) BODY...)` | Fragment entry with one vec4 at location zero. Extended builds also allow depth, color with depth, or an unbound `void`. |
 
 STAGE is `vertex` or `fragment`. Parameters use `(NAME TYPE [ATTRS...])`. Interface attributes are `(location N)`,
-`(builtin position|vertex_index|instance_index|front_facing)`, and
+`(builtin position|vertex_index|instance_index|front_facing|frag_depth)`, and
 `(interpolate perspective|flat [center|centroid])`. Builtin stage/direction/types
 are checked, including inactive entries. Integer varyings are flat. Linear
 interpolation and sample-frequency qualifiers reject because ES 3.00 cannot
@@ -114,6 +114,26 @@ Vertex attributes use locations 0–15. Extended vertex outputs and fragment
 inputs use logical IDs 0–63. Compact stages keep direct varyings 0–15.
 An output-free fragment has no output locations. Its pipeline must disable
 color writes. It still runs per fragment and can affect fixed-function depth.
+An extended fragment can return `f32` with `(builtin frag_depth)`, or
+include one such field in its result alongside color.
+
+```lisp
+(struct Output (color vec4 (location 0)) (depth f32 (builtin frag_depth)))
+(fragment fs ((p vec4 (builtin position))) (returns Output)
+    (if (< (. p x) 0.5) (then (discard)))
+    (return (Output (vec4 1.0) 0.25)))
+```
+
+Every surviving path must return the entire typed value. The wrapper
+writes depth on every such exit. A depth-only result uses no color
+location and requires a zero channel mask. `ShaderHeader.writes_depth`
+and `Shader.writes_depth` distinguish that entry from a void fragment.
+The V2 reader checks the stage, direction, type and uniqueness. The
+writers use `gl_FragDepth`, WGSL `@builtin(frag_depth)` and SPIR-V
+`FragDepth` with `DepthReplacing`. Use `builtin[f32, frag_depth]` for
+the Python-like result annotation. Pipeline creation requires a depth
+attachment for either result shape, even with depth writes disabled.
+
 Entry structures use directly bound members. Nested IO structures and
 IO attributes on helper signatures reject.
 

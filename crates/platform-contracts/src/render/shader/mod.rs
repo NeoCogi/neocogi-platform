@@ -178,6 +178,8 @@ pub struct Shader {
     pub front_facing: bool,
     /// At least one reachable statement can terminate the fragment.
     pub uses_discard: bool,
+    /// The fragment shader supplies its own depth on surviving paths.
+    pub writes_depth: bool,
     /// Selected source entry used for report identity and emitted by SPIR-V.
     /// WGSL uses a generated symbol and supplies one entry for the selected stage.
     pub entry: String,

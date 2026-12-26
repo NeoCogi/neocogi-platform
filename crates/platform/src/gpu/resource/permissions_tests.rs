@@ -411,3 +411,65 @@ fn additional_group_rights_and_resource_limits_are_bounded_at_creation() {
         }
     }
 }
+
+/// A shader result needs a depth attachment even when fixed-function depth
+/// writes and comparisons are disabled. The color mask is independent.
+#[cfg(feature = "extended-rendering")]
+#[test]
+fn fragment_depth_requires_an_attachment_even_with_depth_writes_disabled() {
+    let mut device = device();
+    let source = crate::gpu::source::Bytes::source(
+        br#"(module
+          (vertex vs () (returns vec4 (builtin position)) (return (vec4 0.0)))
+          (struct Out (c vec4 (location 0)) (z f32 (builtin frag_depth)))
+          (fragment both () (returns Out) (return (Out (vec4 1.0) 0.25)))
+          (fragment depth () (returns f32 (builtin frag_depth)) (return 0.25)))"#
+            .to_vec(),
+    );
+    for kind in [RenderSurfaceKind::Image, RenderSurfaceKind::Framebuffer] {
+        let target = surface(&mut device, kind).unwrap();
+        let (_owner, resources) = group(
+            &mut device,
+            target,
+            RenderGroupPermissions {
+                color_slots: 1,
+                write_color: true,
+                ..RenderGroupPermissions::none()
+            },
+        );
+        let mut shader = |stage, name: &[u8]| {
+            device
+                .create_shader(
+                    resources.as_com_ref(),
+                    stage,
+                    source.as_com_ref(),
+                    neocogi_com_sdk::NcCopyFromBufferOffset::new(0, name),
+                )
+                .unwrap()
+        };
+        let vertex = shader(GpuShaderStage::Vertex, b"vs");
+        let both = shader(GpuShaderStage::Fragment, b"both");
+        let depth = shader(GpuShaderStage::Fragment, b"depth");
+        for (fragment, color_write) in [(&both, 15), (&depth, 0)] {
+            let description = crate::gpu::source::PipelineDesc {
+                state: GpuPipelineInfo {
+                    color_write,
+                    depth_compare: GpuCompare::Always,
+                    depth_write: false,
+                    ..Default::default()
+                },
+                ..Default::default()
+            }
+            .source()
+            .unwrap();
+            let result = device
+                .create_pipeline(resources.as_com_ref(), description.as_com_ref(), vertex.as_com_ref(), fragment.as_com_ref())
+                .into_result();
+            if kind == RenderSurfaceKind::Image {
+                assert!(matches!(result, Err(NC_E_INVALID_ARG)));
+            } else {
+                result.unwrap();
+            }
+        }
+    }
+}

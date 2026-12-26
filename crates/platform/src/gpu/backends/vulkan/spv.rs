@@ -412,6 +412,10 @@ impl Writer<'_> {
         instruction(&mut output, Op::EntryPoint, &entry);
         if self.stage == GpuShaderStage::Fragment {
             instruction(&mut output, Op::ExecutionMode, &[wrapper, spirv::ExecutionMode::OriginUpperLeft as u32]);
+            #[cfg(feature = "extended-rendering")]
+            if self.m.view.writes_builtin(ProgramBuiltinIo::FragDepth) {
+                instruction(&mut output, Op::ExecutionMode, &[wrapper, spirv::ExecutionMode::DepthReplacing as u32]);
+            }
         }
         output.extend_from_slice(&self.annotations);
         output.extend_from_slice(&self.declarations);
@@ -1379,6 +1383,8 @@ impl Writer<'_> {
                     BuiltinIo::VertexIndex => Io::VertexIndex,
                     BuiltinIo::InstanceIndex => Io::InstanceIndex,
                     BuiltinIo::FrontFacing => Io::FrontFacing,
+                    #[cfg(feature = "extended-rendering")]
+                    BuiltinIo::FragDepth => Io::FragDepth,
                 } as u32],
             ),
         };

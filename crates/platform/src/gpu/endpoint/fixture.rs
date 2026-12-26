@@ -414,10 +414,10 @@ fn initial_capabilities_distinguish_unsupported_operations_from_invalid_tags() {
                 GpuSupport::Emulated
             }
         } else if cfg!(feature = "extended-rendering")
-            && (i == GpuFeature::BufferMapping.0 || i == GpuFeature::BufferCopy.0 || i == GpuFeature::PrimitiveRestart.0)
+            && (i == GpuFeature::BufferMapping.0 || i == GpuFeature::BufferCopy.0 || i == GpuFeature::PrimitiveRestart.0 || i == GpuFeature::SamplerArray.0)
         {
             GpuSupport::Emulated
-        } else if cfg!(feature = "extended-rendering") && i == GpuFeature::Fence.0 {
+        } else if cfg!(feature = "extended-rendering") && (i == GpuFeature::Fence.0 || i == GpuFeature::Discard.0 || i == GpuFeature::FragmentDepth.0) {
             GpuSupport::Native
         } else {
             GpuSupport::Unsupported
