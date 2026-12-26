@@ -870,6 +870,11 @@ or `SampledTexture`. Only uniform bindings carry a byte length, which must match
 the shader's positive reflected block size exactly. Texture bindings have no
 dummy size. Pipeline admission compares the complete typed binding against
 reflection and rejects missing, duplicate or mismatched bindings before publication.
+A [texture array](SHADER_COMPILATION.md#arrays-of-paired-textures) contributes
+one `GpuShaderBinding` and one `bind_texture` call per paired slot. Even if
+GL removes an inactive member, the public layout and the draw still
+require that member. Import checks the end of the interval against the
+actual device limit. Each element may use its own texture and sampler.
 
 Uniform bytes use explicit column-major layouts whose member offsets, matrix
 column strides and array strides agree with std140. Differing layouts reject.

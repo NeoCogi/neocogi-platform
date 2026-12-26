@@ -79,11 +79,11 @@ impl Reflection {
         }
         #[cfg(not(feature = "extended-rendering"))]
         debug_assert!(!wrapper);
-        for r in &t.resources {
-            if t.kind(r.type_id) == ProgramType::Texture {
+        for (id, r) in t.resources.iter().enumerate() {
+            if matches!(t.kind(r.type_id), ProgramType::Texture { .. }) {
                 result.textures.try_reserve(1).map_err(|_| CompileError::Allocation)?;
                 result.textures.push(SampledTexture {
-                    info: view.sampled_texture(r.slot).ok_or_else(|| CompileError::Invalid("unused image".into()))?,
+                    info: view.sampled_texture(id as u32).ok_or_else(|| CompileError::Invalid("unused image".into()))?,
                     gl_name: None,
                 });
             } else {
@@ -104,6 +104,21 @@ impl Reflection {
 }
 
 impl Reflection {
+    /// One native name for each block and for every pair of a live
+    /// declaration, even if the target linker may drop inactive members.
+    pub(super) fn name_count(&self, target: ShaderTarget) -> usize {
+        if target == ShaderTarget::GlslEs300 {
+            self.uniforms.len()
+                + if cfg!(feature = "extended-rendering") {
+                    self.textures.iter().map(|r| r.info.count as usize).sum::<usize>()
+                } else {
+                    self.textures.len()
+                }
+        } else {
+            0
+        }
+    }
+
     /// Validate the whole emission against portable metadata before
     /// publishing any native name or returning any code to the caller.
     pub(super) fn finish(
@@ -124,11 +139,7 @@ impl Reflection {
         if emitted.code.byte_len() > available {
             return Err(CompileError::Limit);
         }
-        let expected = if target == ShaderTarget::GlslEs300 {
-            self.uniforms.len() + self.textures.len()
-        } else {
-            0
-        };
+        let expected = self.name_count(target);
         if emitted.names.len() != expected {
             return Err(invalid());
         }
@@ -148,8 +159,25 @@ impl Reflection {
                 return Err(invalid());
             }
             let field = match name.kind {
-                ShaderBindingKind::Uniform => self.uniforms.iter_mut().find(|r| r.slot == name.slot).map(|r| &mut r.gl_block),
-                ShaderBindingKind::SampledTexture => self.textures.iter_mut().find(|r| r.info.slot == name.slot).map(|r| &mut r.gl_name),
+                ShaderBindingKind::Uniform => {
+                    let block = self.uniforms.iter_mut().find(|r| r.slot == name.slot).ok_or_else(invalid)?;
+                    if bytes != Uniform::glsl_name(stage, name.slot).as_bytes() {
+                        return Err(invalid());
+                    }
+                    Some(&mut block.gl_block)
+                }
+                ShaderBindingKind::SampledTexture => {
+                    let texture = self.textures.iter_mut().find(|r| r.slots().contains(&name.slot)).ok_or_else(invalid)?;
+                    // The spelling also protects singletons from aliasing
+                    // another stage's independently emitted array member.
+                    if bytes != SampledTexture::glsl_name(stage, name.slot).as_bytes() {
+                        return Err(invalid());
+                    }
+                    if name.slot != texture.info.slot {
+                        continue;
+                    }
+                    Some(&mut texture.gl_name)
+                }
                 _ => None,
             }
             .ok_or_else(invalid)?;
@@ -179,13 +207,19 @@ fn publication_requires_bijective_native_bindings_and_exact_code_budget() {
     use super::{Emission, ShaderCode};
     use ShaderBindingKind as K;
     let stage = GpuShaderStage::Fragment;
-    let name = |kind, letter| {
+    let name = |kind, spelling: &str| {
         let mut bytes = [0; 64];
-        bytes[0] = letter;
-        ShaderBindingName { stage, kind, slot: 1, length: 1, bytes }
+        bytes[..spelling.len()].copy_from_slice(spelling.as_bytes());
+        ShaderBindingName {
+            stage,
+            kind,
+            slot: 1,
+            length: spelling.len() as u8,
+            bytes,
+        }
     };
-    let block = name(K::Uniform, b'U');
-    let texture = name(K::SampledTexture, b'T');
+    let block = name(K::Uniform, "nc_fs_ubo_1");
+    let texture = name(K::SampledTexture, "nc_fs_tex_1");
     let finish = |target, limit, names| {
         Reflection {
             uniforms: vec![Uniform { slot: 1, byte_len: 16, gl_block: None }],
@@ -193,6 +227,7 @@ fn publication_requires_bijective_native_bindings_and_exact_code_budget() {
                 info: crate::render::abi::ShaderSampledTextureInfo {
                     stage,
                     slot: 1,
+                    count: 1,
                     uses_sample: true,
                     uses_load: false,
                     uses_dimensions: false,
@@ -207,18 +242,18 @@ fn publication_requires_bijective_native_bindings_and_exact_code_budget() {
             target,
             limit,
             Emission {
-                code: ShaderCode::GlslEs300("ab".into()),
+                code: ShaderCode::GlslEs300(" ".repeat(32)),
                 names,
             },
         )
     };
     let gl = ShaderTarget::GlslEs300;
-    let valid = finish(gl, 2, vec![texture, block]).unwrap();
-    assert_eq!(valid.uniforms[0].gl_block.as_deref(), Some("U"));
-    assert_eq!(valid.textures[0].gl_name.as_deref(), Some("T"));
-    assert!(matches!(finish(gl, 1, vec![block, texture]), Err(CompileError::Limit)));
-    assert!(matches!(finish(ShaderTarget::Wgsl, 2, vec![]), Err(CompileError::Invalid(_))));
-    assert!(matches!(finish(gl, 2, vec![block]), Err(CompileError::Invalid(_))));
+    let valid = finish(gl, 32, vec![texture, block]).unwrap();
+    assert_eq!(valid.uniforms[0].gl_block.as_deref(), Some("nc_fs_ubo_1"));
+    assert_eq!(valid.textures[0].gl_name.as_deref(), Some("nc_fs_tex_1"));
+    assert!(matches!(finish(gl, 31, vec![block, texture]), Err(CompileError::Limit)));
+    assert!(matches!(finish(ShaderTarget::Wgsl, 32, vec![]), Err(CompileError::Invalid(_))));
+    assert!(matches!(finish(gl, 32, vec![block]), Err(CompileError::Invalid(_))));
     for words in [vec![0x07230203; 4], vec![0; 5]] {
         let invalid = Emission {
             code: ShaderCode::SpirV(words),
@@ -232,13 +267,15 @@ fn publication_requires_bijective_native_bindings_and_exact_code_budget() {
     let mut oversized = texture;
     oversized.bytes[..3].copy_from_slice(b"abc");
     oversized.length = 3;
-    assert!(matches!(finish(gl, 2, vec![block, oversized]), Err(CompileError::Invalid(_))));
+    assert!(matches!(finish(gl, 32, vec![block, oversized]), Err(CompileError::Invalid(_))));
     let mut padding = texture;
     padding.bytes[63] = 1;
     for wrong in [
-        name(K::Uniform, b'X'),
-        name(K::SampledTexture, b'U'),
-        name(K::SampledTexture, b'0'),
+        name(K::Uniform, "nc_vs_ubo_1"),
+        name(K::SampledTexture, "nc_fs_ubo_1"),
+        name(K::SampledTexture, "nc_vs_tex_14"),
+        name(K::SampledTexture, "nc_fs_tex_13"),
+        name(K::SampledTexture, "0"),
         padding,
         ShaderBindingName { stage: GpuShaderStage::Vertex, ..texture },
         ShaderBindingName { kind: K::from_raw(255), ..texture },
@@ -246,7 +283,7 @@ fn publication_requires_bijective_native_bindings_and_exact_code_budget() {
         ShaderBindingName { length: 0, ..texture },
         ShaderBindingName { length: 65, ..texture },
     ] {
-        assert!(matches!(finish(gl, 2, vec![block, wrong]), Err(CompileError::Invalid(_))));
+        assert!(matches!(finish(gl, 32, vec![block, wrong]), Err(CompileError::Invalid(_))));
     }
 }
 
@@ -295,4 +332,65 @@ fn fragment_reads(view: ProgramView<'_>, f: &ProgramFunction) -> Result<u64, Com
         }
     }
     Ok(mask)
+}
+
+/// A writer can return names in any order. Each expanded array member
+/// must nevertheless have the unique name derived from its stage and slot.
+#[cfg(all(test, feature = "extended-rendering"))]
+#[test]
+fn array_names_cover_every_slot_and_reject_permuted_spellings() {
+    use super::{Emission, ShaderCode};
+    let stage = GpuShaderStage::Fragment;
+    let row = |slot, number| {
+        let spelling = SampledTexture::glsl_name(stage, number);
+        let mut bytes = [0; 64];
+        bytes[..spelling.len()].copy_from_slice(spelling.as_bytes());
+        ShaderBindingName {
+            stage,
+            kind: ShaderBindingKind::SampledTexture,
+            slot,
+            length: spelling.len() as u8,
+            bytes,
+        }
+    };
+    let finish = |names| {
+        Reflection {
+            textures: vec![SampledTexture {
+                info: crate::render::abi::ShaderSampledTextureInfo {
+                    stage,
+                    slot: 13,
+                    count: 3,
+                    uses_sample: true,
+                    uses_load: false,
+                    uses_dimensions: false,
+                },
+                gl_name: None,
+            }],
+            ..Default::default()
+        }
+        .finish(
+            stage,
+            "fs",
+            ShaderTarget::GlslEs300,
+            64,
+            Emission {
+                code: ShaderCode::GlslEs300(" ".repeat(64)),
+                names,
+            },
+        )
+    };
+    let a = row(13, 13);
+    let b = row(14, 14);
+    let c = row(15, 15);
+    let good = finish(vec![b, c, a]).unwrap();
+    assert_eq!(good.textures[0].gl_name.as_deref(), Some("nc_fs_tex_13"));
+    for bad in [
+        vec![a, c],
+        vec![a, c, c],
+        vec![a, row(14, 15), row(15, 14)],
+        vec![a, b, row(16, 16)],
+        vec![a, b, row(15, 16)],
+    ] {
+        assert!(matches!(finish(bad), Err(CompileError::Invalid(_))));
+    }
 }

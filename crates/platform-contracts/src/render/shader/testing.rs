@@ -160,3 +160,24 @@ pub fn binding_source(textures: u32, uniforms: u32) -> String {
     source.push(')');
     source
 }
+
+/// A single array reaches the end of the granted texture range. Only
+/// its first and last members are live. A subsequent uniform and image
+/// test the writer's mapping from declarations to expanded bindings.
+pub fn array_source(first: u32) -> String {
+    format!(
+        r#"(module
+        (texture omitted vertex 0)
+        (texture images fragment {first} 3)
+        (struct Tint (value vec4))
+        (uniform tint Tint fragment 0)
+        (texture final_image fragment 0)
+        (vertex vs ((i u32 (builtin vertex_index))) (returns vec4 (builtin position))
+            (let p ((array vec2 3) (vec2 -1.0 -1.0) (vec2 3.0 -1.0) (vec2 -1.0 3.0)))
+            (return (vec4 (index p i) 0.5 1.0)))
+        (fn last () (returns vec4) (return (sample-level (index images (+ 1 1)) (vec2 0.5) 0.0)))
+        (fragment fs () (returns vec4 (location 0))
+            (let a (load (index images 0u) (ivec2 0)))
+            (return (+ (+ a (last)) (+ (. tint value) (load final_image (ivec2 0)))))))"#
+    )
+}

@@ -115,11 +115,13 @@ pub(crate) fn create<B: crate::gpu::native::NativeResources>(
             });
         }
         for texture in &shader.textures {
-            expected.push(GpuShaderBinding {
-                stage: shader.stage,
-                slot: texture.info.slot,
-                kind: GpuBindingKind::SampledTexture,
-            });
+            for slot in texture.slots() {
+                expected.push(GpuShaderBinding {
+                    stage: shader.stage,
+                    slot,
+                    kind: GpuBindingKind::SampledTexture,
+                });
+            }
         }
     }
     if bindings.len() != expected.len() {

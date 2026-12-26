@@ -27,7 +27,7 @@ struct Uniform {
 fn earlier(t: &ProgramTables, id: TypeId, limit: usize) -> Result<ProgramTypeInfo> {
     require((id.index as usize) < limit)?;
     let ty = t.types[id.index as usize];
-    require(!matches!(ty.kind, T::Void | T::Texture))?;
+    require(!matches!(ty.kind, T::Void | T::Texture { .. }))?;
     Ok(ty)
 }
 
@@ -115,7 +115,10 @@ pub(super) fn validate(t: &ProgramTables, h: &ProgramHeader, extended: bool) -> 
                 (align, size, uniform && size.is_multiple_of(16), (4, symbol_ordinal, 0))
             }
             T::Void => (1, 0, false, (5, 0, 0)),
-            T::Texture => (1, 0, false, (6, 0, 0)),
+            T::Texture { count } => {
+                require(count != 0 && count <= if extended { 16 } else { 1 })?;
+                (1, 0, false, (6, count, 0))
+            }
         };
         bound(size <= 65536)?;
         require(ty.alignment == align && ty.byte_len == size)?;
@@ -133,10 +136,15 @@ pub(super) fn validate(t: &ProgramTables, h: &ProgramHeader, extended: bool) -> 
         previous = Some(r.symbol_ordinal);
         let ty = t.types.get(r.type_id.index as usize).ok_or(NC_E_INVALID_ARG)?;
         require(ty.byte_len == r.byte_len && r.byte_len <= 16384)?;
-        let texture = ty.kind == T::Texture;
-        require(texture || eligible[r.type_id.index as usize].root)?;
-        require(r.slot < if texture { limits.textures } else { limits.uniforms })?;
-        let mask = 1u16 << r.slot;
+        let (texture, mask) = if let T::Texture { count } = ty.kind {
+            (
+                true,
+                crate::render::shader::BindingLimits::mask(r.slot, count, limits.textures).ok_or(NC_E_INVALID_ARG)?,
+            )
+        } else {
+            require(eligible[r.type_id.index as usize].root && r.slot < limits.uniforms)?;
+            (false, 1u16 << r.slot)
+        };
         let occupied = &mut slots[usize::from(texture)];
         require(*occupied & mask == 0)?;
         *occupied |= mask;
@@ -145,11 +153,11 @@ pub(super) fn validate(t: &ProgramTables, h: &ProgramHeader, extended: bool) -> 
     let resources = previous.map_or(0, |last| last + 1);
     require(h.original_function_count + structures + resources <= DECLARATIONS)?;
     for local in &t.locals {
-        require(!matches!(t.kind(local.type_id), T::Void | T::Texture))?;
+        require(!matches!(t.kind(local.type_id), T::Void | T::Texture { .. }))?;
     }
     for (i, f) in t.functions.iter().enumerate() {
         let entry = i == h.entry.index as usize;
-        require(t.kind(f.result_type) != T::Texture)?;
+        require(!matches!(t.kind(f.result_type), T::Texture { .. }))?;
         let mut input = Interface {
             aggregates: extended,
             ..Default::default()

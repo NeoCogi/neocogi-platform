@@ -865,10 +865,20 @@ impl Executor {
                     }
                 }
                 for texture in &shader.textures {
-                    let location = self
-                        .gl
-                        .get_uniform_location(raw, texture.gl_name.as_deref().ok_or("GL sampler lacks its native name")?);
-                    self.gl.uniform_1_i32(location.as_ref(), texture_unit(shader.stage, texture.info.slot) as i32);
+                    for slot in texture.slots() {
+                        let member;
+                        let name = if slot == texture.info.slot {
+                            texture.gl_name.as_deref().ok_or("GL sampler lacks its native name")?
+                        } else {
+                            member = crate::render::shader::SampledTexture::glsl_name(shader.stage, slot);
+                            &member
+                        };
+                        // Native linkers may remove any subset. Bind each
+                        // surviving uniform at its own original slot.
+                        if let Some(location) = self.gl.get_uniform_location(raw, name) {
+                            self.gl.uniform_1_i32(Some(&location), texture_unit(shader.stage, slot) as i32);
+                        }
+                    }
                 }
             }
             self.gl.use_program(None);

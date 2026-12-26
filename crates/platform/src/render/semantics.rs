@@ -30,8 +30,9 @@ pub(crate) enum Ty {
     Struct(usize),
     /// Absence of a helper result; never a storable value.
     Void,
-    /// Opaque paired texture resource; never a storable value or function result.
-    Texture,
+    /// Number of contiguous pairs in the source declaration. A constant
+    /// element reference preserves its declaration type until native emission.
+    Texture(u32),
 }
 impl Ty {
     /// Component family, excluding composites and void.
@@ -357,7 +358,7 @@ pub(crate) fn semantic(t: &ProgramTables, id: TypeId) -> Ty {
         T::Array { element_type, count, .. } => Ty::Array(Box::new(semantic(t, element_type)), count),
         T::Struct { symbol_ordinal, .. } => Ty::Struct(symbol_ordinal as usize),
         T::Void => Ty::Void,
-        T::Texture => Ty::Texture,
+        T::Texture { count } => Ty::Texture(count),
     }
 }
 

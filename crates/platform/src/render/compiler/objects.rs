@@ -56,13 +56,27 @@ struct Selected {
 pub struct CompilerObject {
     /// Retain a single profiled CPU writer, independent of device lifetime.
     writer: ComArc<IShaderWriterV2Abi>,
-    /// The expected output encoding cannot be overridden by a request.
+    /// Test builds can bind foreign mock encodings and extra CPU writers.
+    #[cfg(any(test, feature = "test-support"))]
     target: ShaderTarget,
 }
 impl CompilerObject {
+    /// Multiple CPU encodings can coexist in a test executable.
+    #[cfg(any(test, feature = "test-support"))]
+    fn expected_target(&self) -> ShaderTarget {
+        self.target
+    }
+
     /// Reject a different encoding or program revision before accepting work.
     pub(crate) fn bind(target: ShaderTarget, writer: ComArc<IShaderWriterV2Abi>) -> Result<Self, NcStatus> {
-        let compiler = Self { writer, target };
+        let compiler = Self {
+            writer,
+            #[cfg(any(test, feature = "test-support"))]
+            target,
+        };
+        if target != compiler.expected_target() {
+            return Err(NC_E_INVALID_ARG);
+        }
         compiler.check_profile()?;
         Ok(compiler)
     }
@@ -71,7 +85,7 @@ impl CompilerObject {
     /// Reject that change before passing another program to the writer.
     fn check_profile(&self) -> Result<(), NcStatus> {
         let profile = self.writer.writer_profile().into_result()?;
-        if profile.target != self.target || profile.revision != PROGRAM_REVISION {
+        if profile.target != self.expected_target() || profile.revision != PROGRAM_REVISION {
             return Err(NC_E_INVALID_ARG);
         }
         Ok(())
@@ -108,6 +122,7 @@ impl CompilerObject {
     /// importer. A writer cannot change its encoding or increase the quota.
     fn emit(&self, selected: &Selected, reflection: Reflection, entry: &str, request: Request<'_>, limit: usize) -> Result<Shader, Failure> {
         self.check_profile()?;
+        let target = self.expected_target();
         let stage = selected.stage;
         let available = selected.available.min(limit);
         let report = self
@@ -135,14 +150,10 @@ impl CompilerObject {
         if status != NC_OK {
             return Err(NC_E_INVALID_ARG.into());
         }
-        if report.target().into_result()? != self.target {
+        if report.target().into_result()? != target {
             return Err(NC_E_INVALID_ARG.into());
         }
-        let expected = if self.target == ShaderTarget::GlslEs300 {
-            reflection.uniforms.len() + reflection.textures.len()
-        } else {
-            0
-        };
+        let expected = reflection.name_count(target);
         let mut buffer = NcOutputBuffer::new();
         report.names(buffer.output(0, expected)).into_result()?;
         if buffer.len() != expected {
@@ -153,12 +164,12 @@ impl CompilerObject {
         if len > available as u64 {
             return Err(CompileError::Limit.into());
         }
-        let code = ShaderCode::copy_export(&code, self.target, len as usize)?;
-        if report.target().into_result()? != self.target || report.status().into_result()? != NC_OK.code() {
+        let code = ShaderCode::copy_export(&code, target, len as usize)?;
+        if report.target().into_result()? != target || report.status().into_result()? != NC_OK.code() {
             return Err(NC_E_INVALID_ARG.into());
         }
         drop(report);
-        Ok(reflection.finish(stage, entry, self.target, available, Emission { code, names: buffer.into_vec() })?)
+        Ok(reflection.finish(stage, entry, target, available, Emission { code, names: buffer.into_vec() })?)
     }
 }
 

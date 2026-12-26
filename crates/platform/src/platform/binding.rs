@@ -20,26 +20,23 @@ use crate::render::{
 /// The test-only WGSL writer never changes this profile.
 pub(super) fn profile() -> BackendProfile {
     #[cfg(feature = "glow")]
-    let selected = (DrawableRequest::Gles3 { depth_bits: 24 }, ShaderTarget::GlslEs300);
+    let drawable = DrawableRequest::Gles3 { depth_bits: 24 };
     #[cfg(feature = "webgl")]
-    let selected = (DrawableRequest::WebGl2, ShaderTarget::GlslEs300);
+    let drawable = DrawableRequest::WebGl2;
     #[cfg(feature = "vulkan")]
-    let selected = (DrawableRequest::VulkanWindow, ShaderTarget::SpirV);
+    let drawable = DrawableRequest::VulkanWindow;
     #[cfg(feature = "wgpu")]
-    let selected = (
-        DrawableRequest::NativeWindow {
-            view_requirement: if cfg!(target_os = "macos") {
-                ViewRequirement::Metal
-            } else {
-                ViewRequirement::Ordinary
-            },
+    let drawable = DrawableRequest::NativeWindow {
+        view_requirement: if cfg!(target_os = "macos") {
+            ViewRequirement::Metal
+        } else {
+            ViewRequirement::Ordinary
         },
-        ShaderTarget::Wgsl,
-    );
+    };
     BackendProfile {
-        drawable: selected.0,
+        drawable,
         writer: ShaderWriterProfile {
-            target: selected.1,
+            target: crate::assembly::shader_target(),
             revision: PROGRAM_REVISION,
         },
     }

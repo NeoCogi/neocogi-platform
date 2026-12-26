@@ -223,3 +223,43 @@ fn array_interning_preserves_element_identity() {
     assert_eq!(b.rows.types.len(), n);
     assert_eq!(b.rows.types[id.index as usize].byte_len, 65536);
 }
+
+/// Program tables carry an array declaration and constant references.
+/// The writer must reject out-of-range elements even when their resource
+/// IDs, expression result types and all bulk transfer lengths are valid.
+#[cfg(feature = "extended-rendering")]
+#[test]
+fn texture_array_admission_checks_declarations_and_every_element() {
+    let source = crate::render::shader::testing::array_source(13);
+    let parsed = syntax::parse(&source).unwrap();
+    let checked = Module::validate(&parsed).unwrap();
+    let selected = select::freeze(&optimize::run(&checked.rows).unwrap(), 2, GpuShaderStage::Fragment, "fs").unwrap();
+    let program: ComArc<IShaderProgramV2Abi> = ComArc::new(selected);
+    let (header, mut t) = ProgramTables::read(&program).unwrap();
+    drop(program);
+    assert_eq!(header.resource_count, 3);
+    assert!(ProgramView::new(header, &t).is_ok());
+    assert!(ProgramView::for_writer(header, &t, false).is_err());
+    let kind = t.resources[0].type_id.index as usize;
+    assert_eq!(t.types[kind].kind, ProgramType::Texture { count: 3 });
+    for count in [0, 2, 4, 17, u32::MAX] {
+        t.types[kind].kind = ProgramType::Texture { count };
+        assert!(ProgramView::new(header, &t).is_err());
+    }
+    t.types[kind].kind = ProgramType::Texture { count: 3 };
+    t.resources[2].slot = 14;
+    assert!(ProgramView::new(header, &t).is_err());
+    t.resources[2].slot = 0;
+    for (index, element) in [(0, 3), (1, 1), (2, 1), (0, u32::MAX)] {
+        let i = t
+            .expressions
+            .iter()
+            .position(|e| matches!(e.kind,ProgramExprKind::Resource(r) if r.index == index))
+            .unwrap();
+        let original = t.expressions[i].kind;
+        t.expressions[i].kind = ProgramExprKind::Resource(ResourceId { index, element });
+        assert!(ProgramView::new(header, &t).is_err());
+        t.expressions[i].kind = original;
+    }
+    assert!(ProgramView::new(header, &t).is_ok());
+}

@@ -272,7 +272,7 @@ fn every_variant_crosses_the_generated_method_buffers() {
         Literal(ProgramLiteral::Uint(u32::MAX)),
         Literal(ProgramLiteral::Bool(true)),
         Local(local),
-        Resource(ResourceId { index: 1 }),
+        Resource(ResourceId { index: 1, element: 0 }),
         Field { base, member: MemberIndex { index: 2 } },
         Swizzle { base, lanes: [2, 1, 3, 0], count: 3 },
         Index { base, index: child, count: 7 },
@@ -390,7 +390,7 @@ fn every_variant_crosses_the_generated_method_buffers() {
             symbol_ordinal: 12,
         },
         ProgramType::Void,
-        ProgramType::Texture,
+        ProgramType::Texture { count: 1 },
     ]
     .map(|kind| ProgramTypeInfo { kind, alignment: 4, byte_len: 4 })
     .into();
@@ -833,7 +833,7 @@ fn member_indices_are_relative_and_layout_is_checked() {
         runtime_operand: None.into(),
     };
     t.expressions = vec![
-        expr(4, Resource(ResourceId { index: 0 })),
+        expr(4, Resource(ResourceId { index: 0, element: 0 })),
         expr(
             3,
             Field {
@@ -858,7 +858,7 @@ fn member_indices_are_relative_and_layout_is_checked() {
     let checked = view(&t).unwrap();
     use neocogi_platform_contracts::render::shader::access::{Root, Step, steps};
     let (root, path) = steps(checked, ExprId { index: 3 }).unwrap().unwrap();
-    assert_eq!(root, Root::Uniform(ResourceId { index: 0 }));
+    assert_eq!(root, Root::Uniform(ResourceId { index: 0, element: 0 }));
     assert!(matches!(
         path.as_slice(),
         [

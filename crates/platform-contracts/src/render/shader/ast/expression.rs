@@ -92,7 +92,7 @@ fn construct(t: &ProgramTables, ty: T, ids: &[ExprId]) -> bool {
         T::Struct { fields, .. } => {
             ids.len() == fields.count as usize && ids.iter().zip(t.members(fields)).all(|(id, f)| t.expression(*id).type_id == f.type_id)
         }
-        T::Void | T::Texture => false,
+        T::Void | T::Texture { .. } => false,
     }
 }
 
@@ -144,10 +144,10 @@ fn builtin(t: &ProgramTables, op: I, ids: &[ExprId]) -> Option<T> {
             ids.len() == 3 && t.result(ids[1]) == a && width.is_some() && (t.result(ids[2]) == T::Scalar(S::Bool) || t.result(ids[2]) == lanes(S::Bool, width?))
         }
         I::All | I::Any => same(1) && matches!(a, T::Vector { scalar: S::Bool, .. }),
-        I::Sample => ids.len() == 2 && a == T::Texture && t.result(ids[1]) == lanes(S::Float, 2),
-        I::SampleLevel => ids.len() == 3 && a == T::Texture && t.result(ids[1]) == lanes(S::Float, 2) && zero(t, ids[2]),
-        I::Load => ids.len() == 2 && a == T::Texture && matches!(t.result(ids[1]), T::Vector { scalar: S::Sint | S::Uint, lanes: 2 }),
-        I::Dimensions => ids.len() == 1 && a == T::Texture,
+        I::Sample => ids.len() == 2 && matches!(a, T::Texture { .. }) && t.result(ids[1]) == lanes(S::Float, 2),
+        I::SampleLevel => ids.len() == 3 && matches!(a, T::Texture { .. }) && t.result(ids[1]) == lanes(S::Float, 2) && zero(t, ids[2]),
+        I::Load => ids.len() == 2 && matches!(a, T::Texture { .. }) && matches!(t.result(ids[1]), T::Vector { scalar: S::Sint | S::Uint, lanes: 2 }),
+        I::Dimensions => ids.len() == 1 && matches!(a, T::Texture { .. }),
         _ => false,
     };
     valid.then_some(match op {
@@ -215,7 +215,14 @@ pub(super) fn validate(t: &ProgramTables, e: ProgramExpression) -> Result<()> {
             L::Bool(_) => ty == T::Scalar(S::Bool),
         },
         Local(id) => t.locals[id.index as usize].type_id == e.type_id,
-        Resource(id) => t.resources[id.index as usize].type_id == e.type_id,
+        Resource(id) => {
+            t.resources[id.index as usize].type_id == e.type_id
+                && id.element
+                    < match ty {
+                        T::Texture { count } => count,
+                        _ => 1,
+                    }
+        }
         Field { base, member } => match t.result(base) {
             T::Struct { fields, .. } => t.members(fields).get(member.index as usize).is_some_and(|field| field.type_id == e.type_id),
             _ => false,

@@ -98,7 +98,7 @@ the native entry.
 | --- | --- |
 | `(struct NAME (FIELD TYPE [ATTRS...])...)` | Ordered value structure; referenced types are declared first. |
 | `(uniform NAME TYPE STAGE SLOT)` | Named structure with portable WGSL/std140 layout, at most 16 KiB. |
-| `(texture NAME STAGE SLOT)` | Read-only float 2D texture and its implicit ordinary paired sampler. |
+| `(texture NAME STAGE SLOT [COUNT])` | Read-only float 2D texture with a paired sampler. Extended rendering accepts an optional count of consecutive pairs. |
 | `(fn NAME (PARAMS...) (returns TYPE) BODY...)` | Value-returning helper, with forward function calls and no recursion. |
 | `(vertex NAME (PARAMS...) (returns TYPE [ATTRS...]) BODY...)` | Vertex entry requiring exactly one position builtin. |
 | `(fragment NAME (PARAMS...) (returns TYPE [ATTRS...]) BODY...)` | Fragment entry requiring exactly one vec4 color at location zero. |
@@ -262,6 +262,45 @@ pairs and four blocks. Extended rendering has 16 pairs and 12 blocks.
 Check the device's [binding limits](GPU_RENDERING.md) at import.
 Stage-crossing resource use rejects.
 
+### Arrays of paired textures
+
+With `extended-rendering`, `(texture images fragment 13 3)` reserves
+pairs 13, 14 and 15. A count of one is equivalent to a single declaration.
+Both source validation and table import check the entire nonempty interval
+before shifting a slot mask. A declaration starting at 14 with count three
+fails even if the entry never uses it. So does any overlap in the same
+stage and binding class.
+
+```lisp
+(module
+  (texture images fragment 13 3)
+  (fragment fs () (returns vec4 (location 0))
+    (return (load (index images (+ 1 1)) (ivec2 0)))))
+```
+
+The Python-like equivalent uses `images: texture[fragment, 13, 3]` and
+`load(images[1 + 1], ivec2(0))`. An index must resolve to a nonnegative
+integer constant within the array. Reading an entire multi-element
+declaration as a scalar image, using a dynamic index or attempting to
+store a sampler in a value array fails before native compilation.
+
+The V2 table has one `ProgramResource` per declaration. Its opaque
+`ProgramType::Texture { count }` records the span. A `ResourceId` holds
+the declaration index and a validated constant element. Blocks require
+element zero. Selection remaps declaration indices and preserves element
+numbers. The element expression is resolved during checking, so no
+dynamic descriptor indexing reaches a writer. Use flags describe the
+union over the complete selected declaration.
+
+Each writer expands a reachable declaration once, before resolving
+native references. Its first row index plus the element gives the real
+binding row even for a block after a large texture array. The example
+above reflects one `ShaderSampledTextureInfo` with `slot = 13` and
+`count = 3`. All three pairs remain required by the pipeline. The GL
+writer must return `nc_fs_tex_13`, `nc_fs_tex_14` and `nc_fs_tex_15`
+exactly once each. `glsl_name()` exports the first. The renderer
+queries each location independently and skips inactive uniforms.
+
 Admission checks the complete module, including unused structures/resources,
 helpers, and other entries, before output selection. Parsing is bounded to 96
 levels and 100,000 nodes; a module has at most 256 declarations, a structure 64
@@ -315,7 +354,8 @@ helper; `@vertex` and `@fragment` select entry stages. Parameters require types;
 omitted return annotations or `None` mean void. `builtin[T, NAME]` and
 `location[T, SLOT, MODE?, SAMPLING?]` apply the same IO rules as the S-expression
 attributes. Uniforms use `NAME: uniform[TYPE, STAGE, SLOT]`, and paired textures
-use `NAME: texture[STAGE, SLOT]`. Graphics annotations are absent from helper
+use `NAME: texture[STAGE, SLOT]` or, in extended builds, `NAME: texture[STAGE, SLOT, COUNT]`.
+Graphics annotations are absent from helper
 signatures. Record layout, resource bounds and stage restrictions are unchanged.
 
 Value types use the same portable names and `array[T, COUNT]`. Fixed array
@@ -548,7 +588,9 @@ interstage leaves and one stage's binding counts from the compiler
 profile. The admitted GLSL length bounds each GL-only native name.
 The checked aggregate covers at most eight names in compact builds
 and 28 in extended builds.
-No new small name limit excludes existing long generated identifiers.
+Both emission and import require the canonical name for every stage,
+class and slot. This keeps a singleton in one stage from aliasing an
+independently compiled array in the other stage.
 
 The device operation gate encloses the complete transaction. Input bytes are
 charged before counted-source callbacks. A provider reservation C is admitted
@@ -1027,7 +1069,11 @@ the checking metadata is released before rewriting,
 the source generation before selection and the rewritten rows before emission.
 
 [Platform assembly](../../crates/platform/src/platform/assembly.rs) selects
-a typed emitter at construction. The standalone Rust compiler remains
+a typed emitter at construction. The deployed COM compiler takes its expected
+encoding from the same fixed platform profile. Binding checks the requested
+encoding against that profile and rechecks the writer before every emission.
+Test builds can retain a different expected encoding for an additional CPU
+writer. The standalone Rust compiler remains
 `Send + Sync`. It borrows the checked program directly. Both paths can compile
 without opening a device. Renderer-specific code lives in
 [the backends](../../crates/platform/src/gpu/backends).
@@ -1038,7 +1084,10 @@ Exact fixtures remain the regression oracle.
 The frontend derives portable reflection from the checked program. Before
 publication it checks the writer's encoding, nonempty code and remaining
 quota. SPIR-V must have at least five words and its magic number. ES300 needs exactly one valid ASCII identifier per uniform or
-texture. Stage, binding kind and slot must agree with portable reflection.
+expanded texture slot. Stage, binding kind and slot must agree with
+portable reflection and determine the complete symbol. Block names use
+`nc_vs_ubo_N` and `nc_fs_ubo_N`, and paired sampler names use
+`nc_vs_tex_N` and `nc_fs_tex_N` with the decimal slot in place of `N`.
 Extra rows, duplicate names, repeated bindings, nonzero padding or missing
 names reject the entire artifact. Other formats must return no names.
 

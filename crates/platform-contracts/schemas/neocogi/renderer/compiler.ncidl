@@ -124,12 +124,14 @@ struct ShaderUniformInfo {
     byte_len: u32,
 }
 
-/// One active paired texture and sampler.
+/// One active declaration of one or more paired textures and samplers.
 struct ShaderSampledTextureInfo {
     /// Selected graphics stage.
     stage: GpuShaderStage,
     /// Stage-local paired slot, below sixteen in the extended profile.
     slot: u32,
+    /// Number of contiguous pairs starting at slot. Reflect the whole active declaration.
+    count: u32,
     /// Reachable code samples through this declaration's sampler.
     uses_sample: bool,
     /// Reachable code fetches an individual texel.
@@ -227,7 +229,7 @@ interface IShaderUniform {
 interface IShaderSampledTexture {
     /// Copied portable metadata.
     fn info(&self) -> ComResult<ShaderSampledTextureInfo, Status>;
-    /// Native identifier for GlslEs300 only; other targets return NOINTERFACE.
+    /// First paired slot name for GlslEs300. Other targets return NOINTERFACE.
     fn glsl_name(&self) -> ComResult<ComArc<INcString>, Status>;
 }
 

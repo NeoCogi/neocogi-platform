@@ -127,7 +127,7 @@ struct Selection<'a> {
     /// Dependency-ordered semantic type ID map.
     types: Vec<Option<TypeId>>,
     /// Selected resources keep their original relative order.
-    resources: [Option<ResourceId>; MODULE_RESOURCES],
+    resources: [Option<u32>; MODULE_RESOURCES],
     /// Call sites can only refer to already emitted functions.
     functions: [Option<FunctionId>; MAX_DECLARATIONS],
 }
@@ -203,9 +203,7 @@ impl Selection<'_> {
                     type_id: mapped(&self.types, r.type_id.index)?,
                     ..r
                 };
-                self.resources[i] = Some(ResourceId {
-                    index: push(&mut self.dst.resources, row)?,
-                });
+                self.resources[i] = Some(push(&mut self.dst.resources, row)?);
             }
         }
         Ok(())
@@ -237,7 +235,10 @@ impl Selection<'_> {
             let kind = match expr.kind {
                 Literal(_) => expr.kind,
                 Local(id) => Local(m.local(id)),
-                Resource(id) => Resource(mapped(&self.resources, id.index)?),
+                Resource(id) => Resource(ResourceId {
+                    index: mapped(&self.resources, id.index)?,
+                    element: id.element,
+                }),
                 Field { base, member } => Field { base: m.expr(base), member },
                 Swizzle { base, lanes, count } => Swizzle { base: m.expr(base), lanes, count },
                 Index { base, index, count } => Index {

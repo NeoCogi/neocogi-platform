@@ -122,7 +122,7 @@ struct Writer<'a> {
     functions: Vec<u32>,
     /// Native input/output variable IDs listed in the selected entry declaration.
     entry: Vec<u32>,
-    /// Explicit native uniform or image/sampler storage by module resource index.
+    /// Explicit native uniform or image/sampler storage by expanded binding index.
     resources: Vec<NativeResource>,
     /// Stable native function IDs permit forward signature resolution.
     function_ids: Vec<u32>,
@@ -233,7 +233,7 @@ impl Writer<'_> {
         }
         let (op, args) = match t {
             Ty::Void => (Op::TypeVoid, vec![]),
-            Ty::Texture => unreachable!("image types use native resource declarations"),
+            Ty::Texture(_) => unreachable!("image types use native resource declarations"),
             Ty::Scalar(Scalar::Bool) => (Op::TypeBool, vec![]),
             Ty::Scalar(Scalar::Float) => (Op::TypeFloat, vec![32]),
             Ty::Scalar(s) => (Op::TypeInt, vec![32, u32::from(*s == Scalar::Sint)]),
@@ -355,9 +355,9 @@ impl Writer<'_> {
         instruction(&mut self.declarations, Op::TypeSampler, &[self.sampler]);
         self.sampled_image = self.id();
         instruction(&mut self.declarations, Op::TypeSampledImage, &[self.sampled_image, self.image]);
-        for r in &self.m.rows.resources {
+        for r in self.m.bindings() {
             let group = if r.stage == GpuShaderStage::Vertex { 0 } else { 2 };
-            let pair = if self.m.rows.kind(r.type_id) == ProgramType::Texture {
+            let pair = if matches!(self.m.rows.kind(r.type_id), ProgramType::Texture { .. }) {
                 let image = self.global(self.image, Storage::UniformConstant);
                 let sampler = self.global(self.sampler, Storage::UniformConstant);
                 self.decorate(image, Dec::DescriptorSet, &[group]);
@@ -714,7 +714,7 @@ impl Writer<'_> {
             },
             access::Root::Uniform(id) => {
                 let i = id.index as usize;
-                let NativeResource::Uniform { variable } = self.resources[i] else {
+                let NativeResource::Uniform { variable } = self.resources[self.m.binding_index(id)] else {
                     unreachable!()
                 };
                 Access {
@@ -827,7 +827,7 @@ impl Writer<'_> {
                 },
             ),
             E::Local(_) => unreachable!("locals use the shared access path"),
-            E::Resource(i) => match self.resources[i.index as usize] {
+            E::Resource(i) => match self.resources[self.m.binding_index(i)] {
                 NativeResource::Texture { image, .. } => self.raw_value(b, Op::Load, self.image, &[image]),
                 NativeResource::Uniform { .. } => unreachable!("uniforms use the shared access path"),
             },
@@ -1111,7 +1111,7 @@ impl Writer<'_> {
         let mut values = args.iter().map(|&e| self.expr(b, e)).collect::<Vec<_>>();
         if matches!(op, Sample | SampleLevel | Load | Dimensions) {
             let i = match self.m.rows.expression(args[0]).kind {
-                E::Resource(i) => i.index as usize,
+                E::Resource(i) => self.m.binding_index(i),
                 _ => unreachable!(),
             };
             let image = values[0];

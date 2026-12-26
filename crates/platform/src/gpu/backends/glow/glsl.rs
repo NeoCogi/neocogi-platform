@@ -12,18 +12,13 @@ struct Glsl {
     layout: crate::render::compiler::variant::Layout,
 }
 
-/// Explicit stage prefixes keep both declarations active in one program.
-fn prefix(stage: GpuShaderStage) -> &'static str {
-    if stage == GpuShaderStage::Vertex { "vs" } else { "fs" }
-}
-
 /// Stage-distinct block names are part of the compiler's native reflection contract.
 pub(crate) fn block_name(r: &ProgramResource) -> String {
-    format!("nc_{}_ubo_{}", prefix(r.stage), r.slot)
+    crate::render::shader::Uniform::glsl_name(r.stage, r.slot)
 }
 /// Texture and implicit sampler become one native ES300 sampler.
 pub(crate) fn texture_name(r: &ProgramResource) -> String {
-    format!("nc_{}_tex_{}", prefix(r.stage), r.slot)
+    crate::render::shader::SampledTexture::glsl_name(r.stage, r.slot)
 }
 
 /// Lower a borrowed program with an exact upper bound on code bytes.
@@ -32,11 +27,19 @@ pub(crate) fn emit(
     limit: usize,
     _layout: crate::render::compiler::variant::Layout,
 ) -> Result<crate::render::compiler::Emission, CompileError> {
-    let code = neocogi_platform_contracts::render::shader::ShaderCode::GlslEs300(encode(view, limit, _layout)?);
+    let context = super::writer::Context::new(view)?;
+    let code = neocogi_platform_contracts::render::shader::ShaderCode::GlslEs300(Writer::emit(
+        &context,
+        limit,
+        Glsl {
+            #[cfg(feature = "extended-rendering")]
+            layout: _layout,
+        },
+    )?);
     let mut names = Vec::new();
-    names.try_reserve_exact(view.tables().resources.len()).map_err(|_| CompileError::Allocation)?;
-    for r in &view.tables().resources {
-        let (kind, name) = if view.tables().kind(r.type_id) == ProgramType::Texture {
+    names.try_reserve_exact(context.bindings().len()).map_err(|_| CompileError::Allocation)?;
+    for r in context.bindings() {
+        let (kind, name) = if matches!(view.tables().kind(r.type_id), ProgramType::Texture { .. }) {
             (ShaderBindingKind::SampledTexture, texture_name(r))
         } else {
             (ShaderBindingKind::Uniform, block_name(r))
@@ -52,17 +55,6 @@ pub(crate) fn emit(
         });
     }
     Ok(crate::render::compiler::Emission { code, names })
-}
-/// Encode only after the selected arena has passed structural and semantic checks.
-fn encode(view: ProgramView<'_>, limit: usize, _layout: crate::render::compiler::variant::Layout) -> Result<String, CompileError> {
-    Writer::emit(
-        &super::writer::Context::new(view)?,
-        limit,
-        Glsl {
-            #[cfg(feature = "extended-rendering")]
-            layout: _layout,
-        },
-    )
 }
 impl Dialect for Writer<'_, Glsl> {
     const MUTABLE: &'static str = "";
@@ -82,7 +74,7 @@ impl Dialect for Writer<'_, Glsl> {
         if ty.lanes() > 1 { format!("not({value})") } else { format!("(!{value})") }
     }
     fn resource_name(&self, r: ProgramResource) -> String {
-        if self.m.rows.kind(r.type_id) == ProgramType::Texture {
+        if matches!(self.m.rows.kind(r.type_id), ProgramType::Texture { .. }) {
             texture_name(&r)
         } else {
             format!("nc_u_{}_{}", r.stage.raw(), r.slot)
@@ -118,7 +110,7 @@ impl Dialect for Writer<'_, Glsl> {
             }
             Ty::Struct(i) => format!("nc_s{i}"),
             Ty::Void => "void".into(),
-            Ty::Texture => unreachable!("opaque image type cannot be emitted as a value"),
+            Ty::Texture(_) => unreachable!("opaque image type cannot be emitted as a value"),
         }
     }
     /// Variable/member declarations avoid invalid GLSL `T[N] name` syntax.
@@ -144,7 +136,7 @@ impl Dialect for Writer<'_, Glsl> {
                 self.m.members(*i).iter().map(|f| self.zero(self.m.ty(f.type_id))).collect::<Vec<_>>().join(",")
             ),
             Ty::Void => String::new(),
-            Ty::Texture => unreachable!("opaque image has no zero initializer"),
+            Ty::Texture(_) => unreachable!("opaque image has no zero initializer"),
         }
     }
     fn preamble(&mut self, entry: ProgramFunction) {
@@ -161,10 +153,10 @@ impl Dialect for Writer<'_, Glsl> {
             }
             self.line("};");
         }
-        for &r in &self.m.rows.resources {
+        for &r in self.m.bindings() {
             let name = self.resource_name(r);
             let ty = self.m.ty(r.type_id);
-            if *ty == Ty::Texture {
+            if matches!(ty, Ty::Texture(_)) {
                 self.line(format!("uniform sampler2D {name};"));
             } else {
                 self.line(format!("layout(std140) uniform {} {{ {} {name}; }};", block_name(&r), self.ty(ty)));

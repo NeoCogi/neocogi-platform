@@ -260,7 +260,7 @@ impl Rewrite<'_> {
         for (i, (before, mut value)) in lowered.into_iter().enumerate() {
             extend(out, before)?;
             let e = self.dst.expression(value);
-            if last.is_some_and(|l| i < l) && !matches!(e.kind, E::Literal(_)) && self.dst.kind(e.type_id) != ProgramType::Texture {
+            if last.is_some_and(|l| i < l) && !matches!(e.kind, E::Literal(_)) && !matches!(self.dst.kind(e.type_id), ProgramType::Texture { .. }) {
                 let local = self.temporary(e.type_id, false)?;
                 push(
                     out,
@@ -587,6 +587,6 @@ fn expanded_sample_keeps_opaque_resource_out_of_locals() {
     assert!(
         rows.declarations(entry.locals)
             .iter()
-            .all(|local| rows.kind(local.type_id) != ProgramType::Texture)
+            .all(|local| !matches!(rows.kind(local.type_id), ProgramType::Texture { .. }))
     );
 }

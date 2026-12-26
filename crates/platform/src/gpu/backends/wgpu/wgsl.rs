@@ -89,7 +89,7 @@ impl Dialect for Writer<'_, Wgsl> {
             }
             Ty::Struct(i) => format!("nc_s{i}"),
             Ty::Void => "void".into(),
-            Ty::Texture => unreachable!("opaque image type cannot be emitted as a value"),
+            Ty::Texture(_) => unreachable!("opaque image type cannot be emitted as a value"),
         }
     }
 
@@ -114,12 +114,12 @@ impl Dialect for Writer<'_, Wgsl> {
             }
             self.line("}");
         }
-        for &r in &self.m.rows.resources {
+        for &r in self.m.bindings() {
             let i = r.symbol_ordinal;
             let name = self.resource_name(r);
             let ty = self.m.ty(r.type_id);
             let group = if r.stage == GpuShaderStage::Vertex { 0 } else { 2 };
-            if *ty == Ty::Texture {
+            if matches!(ty, Ty::Texture(_)) {
                 self.line(format!(
                     "@group({group}) @binding({}) var {name}: texture_2d<f32>;\n@group({group}) @binding({}) var nc_sampler{i}: sampler;",
                     r.slot * 2,
@@ -206,7 +206,7 @@ impl Dialect for Writer<'_, Wgsl> {
             let ProgramExprKind::Resource(id) = self.m.rows.expression(args[0]).kind else {
                 unreachable!()
             };
-            let i = self.m.rows.resources[id.index as usize].symbol_ordinal;
+            let i = self.m.binding(id).symbol_ordinal;
             let image = a.remove(0);
             match op {
                 Sample => {

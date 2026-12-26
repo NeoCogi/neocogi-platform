@@ -340,6 +340,9 @@ impl<'a> Parser<'a> {
         values.push(self.attribute_argument()?);
         self.expect(Kind::Symbol(","), "expected ',' before resource slot")?;
         values.push(self.attribute_argument()?);
+        if cfg!(feature = "extended-rendering") && kind == "texture" && self.take(Kind::Symbol(",")) {
+            values.push(self.attribute_argument()?);
+        }
         self.expect(Kind::Symbol("]"), "expected ']' after resource annotation")?;
         self.expect(Kind::Newline, "expected a newline after resource annotation")?;
         form(values[0].offset, kind, values)

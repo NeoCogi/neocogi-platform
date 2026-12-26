@@ -286,3 +286,33 @@ def fs(p: builtin[vec4, position]) -> location[vec4, 0]:
         validate(&actual);
     }
 }
+
+/// The optional resource count uses the same paired declaration as
+/// S-expressions. Subscripts resolve to constants in both frontends.
+#[test]
+fn texture_arrays_share_reflection_and_artifacts() {
+    let python = r#"images: texture[fragment, 13, 3]
+@fragment
+def fs() -> location[vec4, 0]:
+    return load(images[1 + 1], ivec2(0))
+"#;
+    let sexp = "(module (texture images fragment 13 3) (fragment fs () (returns vec4 (location 0)) (return (load (index images (+ 1 1)) (ivec2 0)))))";
+    for target in targets() {
+        let compiler = Compiler::new(target).unwrap();
+        let fragment = GpuShaderStage::Fragment;
+        let invalid = |text: &str| assert!(compiler.compile(fragment, text, "fs", MAX_SHADER_ARTIFACT_BYTES).is_err());
+        if cfg!(feature = "extended-rendering") {
+            let a = compile(target, fragment, python, "fs");
+            let b = compile(target, fragment, sexp, "fs");
+            assert_eq!(a.code, b.code);
+            assert_eq!(a.textures, b.textures);
+            assert_eq!(a.textures[0].slots(), 13..16);
+            validate(&a);
+        } else {
+            invalid(&python.replace("13, 3", "1, 3"));
+        }
+        invalid(&python.replace("13, 3", "14, 3"));
+        invalid(&python.replace("1 + 1", "3"));
+        invalid(&python.replace("fs()", "fs(i: builtin[vec4, position])").replace("1 + 1", "i32(i.x)"));
+    }
+}

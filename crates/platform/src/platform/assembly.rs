@@ -2,6 +2,18 @@
 use crate::render::compiler::{Compiler, CompileError, Emit};
 use neocogi_platform_contracts::render::shader::ShaderTarget;
 
+/// One encoding for the build-selected platform. The owning platform
+/// module rejects illegal feature combinations before any activation.
+pub(crate) const fn shader_target() -> ShaderTarget {
+    if cfg!(feature = "vulkan") {
+        ShaderTarget::SpirV
+    } else if cfg!(feature = "wgpu") {
+        ShaderTarget::Wgsl
+    } else {
+        ShaderTarget::GlslEs300
+    }
+}
+
 /// Resolve a CPU writer before opening a window or activating a device.
 /// Unknown wire tags and disabled targets have distinct public errors.
 fn writer(target: ShaderTarget) -> Result<Emit, CompileError> {
@@ -38,6 +50,14 @@ pub(crate) fn provider(target: ShaderTarget) -> Result<crate::gpu::backends::wri
     Ok(crate::gpu::backends::writer::abi::Provider::new(target, emit))
 }
 impl CompilerObject {
+    /// A deployed compiler has the same fixed encoding as the selected
+    /// platform, even when using a separately provided writer. Resolve it
+    /// statically so a compact importer only needs its own encoding.
+    #[cfg(not(any(test, feature = "test-support")))]
+    pub(crate) fn expected_target(&self) -> ShaderTarget {
+        shader_target()
+    }
+
     /// Bind a compatible writer once, before any request or native initialization.
     pub fn new(target: ShaderTarget) -> Result<Self, NcStatus> {
         Self::bind(target, cpu_writer(target)?)

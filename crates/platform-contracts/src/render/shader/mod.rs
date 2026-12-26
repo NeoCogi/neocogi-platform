@@ -107,6 +107,15 @@ impl BindingLimits {
             Self { textures: 4, uniforms: 4 }
         }
     }
+    /// Occupancy of a nonempty interval within a single stage and class.
+    /// Check both ends before shifting. Build the low bits at double
+    /// width so the full sixteen-slot declaration is representable.
+    pub fn mask(slot: u32, count: u32, limit: u32) -> Option<u16> {
+        if count == 0 || slot.checked_add(count)? > limit.min(16) {
+            return None;
+        }
+        Some((((1u32 << count) - 1) << slot) as u16)
+    }
     /// Maximum expanded binding rows in a single selected entry.
     pub const fn total(self) -> u32 {
         self.textures + self.uniforms
@@ -124,6 +133,19 @@ pub struct Uniform {
     pub gl_block: Option<String>,
 }
 
+/// Both stages share a GL program. Their global uniform names must be
+/// disjoint even when the stages came from independent providers.
+fn glsl_prefix(stage: GpuShaderStage) -> &'static str {
+    if stage == GpuShaderStage::Vertex { "vs" } else { "fs" }
+}
+
+impl Uniform {
+    /// Stage-qualified block name for this logical slot.
+    pub fn glsl_name(stage: GpuShaderStage, slot: u32) -> String {
+        format!("nc_{}_ubo_{slot}", glsl_prefix(stage))
+    }
+}
+
 /// Combined texture/sampler binding in emitted GLSL.
 #[derive(Clone, Debug, PartialEq)]
 pub struct SampledTexture {
@@ -131,6 +153,18 @@ pub struct SampledTexture {
     pub info: abi::ShaderSampledTextureInfo,
     /// Native combined-sampler name only for GLSL; absent for other targets.
     pub gl_name: Option<String>,
+}
+
+impl SampledTexture {
+    /// Native uniform name for one expanded paired slot. Arrays require
+    /// deterministic names because the public getter exports the first one.
+    pub fn glsl_name(stage: GpuShaderStage, slot: u32) -> String {
+        format!("nc_{}_tex_{slot}", glsl_prefix(stage))
+    }
+    /// Contiguous range of shader-visible pairs after import validation.
+    pub fn slots(&self) -> std::ops::Range<u32> {
+        self.info.slot..self.info.slot + self.info.count
+    }
 }
 
 /// Validated CPU artifacts; immutable snapshots may outlive the public shader owner.

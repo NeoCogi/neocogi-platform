@@ -25,7 +25,10 @@ enum ProgramType: u8 {
     /// No return value, valid only for helpers.
     Void,
     /// Opaque texture paired with a sampler. Never a storable value.
-    Texture,
+    Texture {
+        /// Number of contiguous paired slots in this declaration. Zero is invalid.
+        count: u32,
+    },
 }
 
 /// Builtin interface values with stage-specific directions.

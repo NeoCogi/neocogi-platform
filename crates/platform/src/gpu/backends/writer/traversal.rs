@@ -351,7 +351,7 @@ where
                 )
             }
             access::Root::Uniform(i) => {
-                let r = self.m.rows.resources[i.index as usize];
+                let r = self.m.binding(i);
                 (
                     ReadPath {
                         value: self.resource_name(r),
@@ -422,7 +422,7 @@ where
                 Literal::Bool(v) => v.to_string(),
             },
             E::Local(i) => self.local(i),
-            E::Resource(i) => self.resource_name(self.m.rows.resources[i.index as usize]),
+            E::Resource(i) => self.resource_name(self.m.binding(i)),
             E::Field { base, member } => format!("({}).m{}", self.expr(base), member.index),
             E::Swizzle { base, lanes, count } => format!("({}).{}", self.expr(base), Self::swizzle(&lanes[..count as usize])),
             E::Index { base, index, count } => {

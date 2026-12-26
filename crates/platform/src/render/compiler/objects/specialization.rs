@@ -44,7 +44,11 @@ impl Retained {
         request.raster(target, self.selected.stage, &self.reflection)?;
         // Reuse the original binding. emit checks its profile again before
         // sharing the frozen program with the writer.
-        let compiler = CompilerObject { target, writer: self.writer.clone() };
+        let compiler = CompilerObject {
+            #[cfg(any(test, feature = "test-support"))]
+            target,
+            writer: self.writer.clone(),
+        };
         let mut reflection = self.reflection.clone();
         for u in &mut reflection.uniforms {
             u.gl_block = None;

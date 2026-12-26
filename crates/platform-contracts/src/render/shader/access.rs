@@ -72,7 +72,9 @@ pub fn path(t: &ProgramTables, mut id: ExprId) -> Option<Path> {
         let e = t.expressions.get(id.index as usize)?;
         let previous = match e.kind {
             Local(i) => return Some(Path { root: Root::Local(i), guarded }),
-            Resource(i) if t.types.get(e.type_id.index as usize)?.kind != ProgramType::Texture => return Some(Path { root: Root::Uniform(i), guarded }),
+            Resource(i) if !matches!(t.types.get(e.type_id.index as usize)?.kind, ProgramType::Texture { .. }) => {
+                return Some(Path { root: Root::Uniform(i), guarded });
+            }
             Field { base, .. } | Swizzle { base, count: 1, .. } => base,
             Index { base, index, count } => {
                 guarded |= constant_index(t, index).is_none_or(|value| value >= count);

@@ -39,12 +39,23 @@ impl Field {
     }
 }
 
+/// At most one declaration per stage-local slot after expansion.
+#[cfg(feature = "extended-rendering")]
+const MAX_BINDINGS: usize = crate::render::shader::BindingLimits::profile(true).total() as usize;
+
 /// Index support shared by text and binary emission.
 pub(super) struct Context<'a> {
     /// Validated source, owned by the caller until emission completes.
     pub view: ProgramView<'a>,
     /// Direct immutable access to the same validated rows.
     pub rows: &'a ProgramTables,
+    /// Expanded rows for the native binding tables. Scalar-only writers
+    /// can borrow the original rows directly.
+    #[cfg(feature = "extended-rendering")]
+    bindings: Vec<ProgramResource>,
+    /// Index of the first native row for each logical declaration.
+    #[cfg(feature = "extended-rendering")]
+    first_binding: [u8; MAX_BINDINGS],
     /// One native cache key per type. Ordering never depends on the row ID.
     keys: Vec<Ty>,
     /// Original structure ordinal to retained declaration.
@@ -64,7 +75,66 @@ impl<'a> Context<'a> {
             }
             keys.push(semantic(rows, id));
         }
-        Ok(Self { view, rows, keys, structures })
+        #[cfg(feature = "extended-rendering")]
+        let (bindings, first_binding) = {
+            let mut first = [0u8; MAX_BINDINGS];
+            let mut expanded = Vec::new();
+            expanded.try_reserve_exact(MAX_BINDINGS).map_err(|_| CompileError::Allocation)?;
+            for (i, &row) in rows.resources.iter().enumerate() {
+                first[i] = expanded.len() as u8;
+                let count = match rows.kind(row.type_id) {
+                    ProgramType::Texture { count } => count,
+                    _ => 1,
+                };
+                for element in 0..count {
+                    // Preserve element zero's symbol. Higher elements use
+                    // disjoint ranges above both stages' module ordinals.
+                    expanded.push(ProgramResource {
+                        slot: row.slot + element,
+                        symbol_ordinal: row.symbol_ordinal + element * (2 * MAX_BINDINGS as u32),
+                        ..row
+                    });
+                }
+            }
+            (expanded, first)
+        };
+        Ok(Self {
+            view,
+            rows,
+            keys,
+            structures,
+            #[cfg(feature = "extended-rendering")]
+            bindings,
+            #[cfg(feature = "extended-rendering")]
+            first_binding,
+        })
+    }
+    /// Bindings in stable declaration order, then increasing element index.
+    pub fn bindings(&self) -> &[ProgramResource] {
+        #[cfg(feature = "extended-rendering")]
+        {
+            &self.bindings
+        }
+        #[cfg(not(feature = "extended-rendering"))]
+        {
+            &self.rows.resources
+        }
+    }
+    /// Resolve one validated reference after expansion of all preceding arrays.
+    pub fn binding_index(&self, id: ResourceId) -> usize {
+        #[cfg(feature = "extended-rendering")]
+        {
+            usize::from(self.first_binding[id.index as usize]) + id.element as usize
+        }
+        #[cfg(not(feature = "extended-rendering"))]
+        {
+            id.index as usize
+        }
+    }
+    /// Native slot and symbol assigned to a single constant element.
+    #[cfg(any(test, feature = "test-support", feature = "wgpu", feature = "glow", feature = "webgl"))]
+    pub fn binding(&self, id: ResourceId) -> ProgramResource {
+        self.bindings()[self.binding_index(id)]
     }
     /// Native type key for a checked declaration or expression.
     pub fn ty(&self, id: TypeId) -> &Ty {

@@ -94,7 +94,7 @@ impl<'a> Builder<'a> {
                 let (alignment, byte_len) = self.source.layout(element);
                 let kind = match *element {
                     Ty::Void => T::Void,
-                    Ty::Texture => T::Texture,
+                    Ty::Texture(count) => T::Texture { count },
                     Ty::Scalar(s) => T::Scalar(s.into()),
                     Ty::Vector(s, lanes) => T::Vector { scalar: s.into(), lanes },
                     Ty::Matrix(columns, rows) => T::Matrix {

@@ -510,23 +510,37 @@ fn raster_variants_own_code_and_validate_the_entire_map() {
     }
 }
 
-/// A single retained item exercises the same generated collection as a real compiler.
+/// Retained items exercise the same generated collection as a real compiler.
 #[com_object(persist = false, interfaces(neocogi_platform::render::abi::IShaderSampledTextures))]
 struct ImageList {
     /// Deliberately inconsistent item for the duration of the import.
-    item: ComArc<IShaderSampledTextureAbi>,
+    items: Vec<ComArc<IShaderSampledTextureAbi>>,
 }
 impl IShaderSampledTextures for ImageList {
     fn len(&self) -> ComResult<u32, NcStatus> {
-        ComResult::Ok(1)
+        ComResult::Ok(self.items.len() as u32)
     }
     fn get(&self, index: u32) -> ComResult<ComArc<IShaderSampledTextureAbi>, NcStatus> {
-        if index == 0 {
-            ComResult::Ok(self.item.clone())
-        } else {
-            ComResult::Err(NC_E_INVALID_ARG)
-        }
+        self.items.get(index as usize).cloned().ok_or(NC_E_INVALID_ARG).into()
     }
+}
+
+/// Fault applied to the shared image declaration.
+#[derive(Clone, Copy)]
+enum ImageFault {
+    /// The reported declaration has no reachable operation.
+    Empty,
+    /// The second observation reports another use.
+    ChangedUse,
+    /// A required declaration has no members.
+    ZeroCount,
+    /// The interval wraps at the end of the slot domain.
+    Overflow,
+    /// The second observation changes the declared length.
+    ChangedCount,
+    /// A well-formed identifier owned by a different stage or slot.
+    #[cfg(feature = "extended-rendering")]
+    Alias(&'static str),
 }
 
 /// The same shared COM getter can report a change between two observations.
@@ -534,22 +548,34 @@ impl IShaderSampledTextures for ImageList {
 struct ImageProbe {
     /// Original owner provides the real stage, slot and GLSL name.
     inner: ComArc<IShaderSampledTextureAbi>,
-    /// True to return a declaration with no operations on the first call.
-    empty: bool,
+    /// Metadata field to contradict before publication.
+    fault: ImageFault,
     /// A shared getter needs to remember the first observation in this fixture.
     seen: std::cell::Cell<bool>,
 }
 impl IShaderSampledTexture for ImageProbe {
     fn info(&self) -> ComResult<ShaderSampledTextureInfo, NcStatus> {
         let mut info = self.inner.info().into_result().unwrap();
-        if self.empty {
-            info.uses_load = false;
-        } else if self.seen.replace(true) {
-            info.uses_dimensions = true;
+        let again = self.seen.replace(true);
+        match self.fault {
+            ImageFault::Empty => info.uses_load = false,
+            ImageFault::ChangedUse => info.uses_dimensions = again,
+            ImageFault::ZeroCount => info.count = 0,
+            ImageFault::Overflow => {
+                info.slot = 1;
+                info.count = u32::MAX;
+            }
+            ImageFault::ChangedCount => info.count += u32::from(again),
+            #[cfg(feature = "extended-rendering")]
+            ImageFault::Alias(_) => {}
         }
         ComResult::Ok(info)
     }
     fn glsl_name(&self) -> ComResult<ComArc<INcStringAbi>, NcStatus> {
+        #[cfg(feature = "extended-rendering")]
+        if let ImageFault::Alias(text) = self.fault {
+            return ComResult::Ok(neocogi_com_sdk::NcString::from_string(text.into()));
+        }
         self.inner.glsl_name()
     }
 }
@@ -562,16 +588,22 @@ fn image_operation_reflection_rejects_empty_and_changing_flags() {
         .into_iter()
         .filter(|&t| supported(t))
     {
-        for empty in [true, false] {
+        for fault in [
+            ImageFault::Empty,
+            ImageFault::ChangedUse,
+            ImageFault::ZeroCount,
+            ImageFault::Overflow,
+            ImageFault::ChangedCount,
+        ] {
             let inner = compile_source(target, source);
             let item = inner.sampled_textures().into_result().unwrap().get(0).into_result().unwrap();
             let report = ComArc::new(ReportProbe {
                 images: Some(ComArc::new(ImageList {
-                    item: ComArc::new(ImageProbe {
+                    items: vec![ComArc::new(ImageProbe {
                         inner: item,
-                        empty,
+                        fault,
                         seen: Default::default(),
-                    }),
+                    })],
                 })),
                 code: inner.code().into_result(),
                 inner,
@@ -581,5 +613,45 @@ fn image_operation_reflection_rejects_empty_and_changing_flags() {
                 Err(NC_E_INVALID_ARG)
             ));
         }
+    }
+}
+
+/// GL shares uniform names across stages. A legal identifier can still
+/// alias an array's first slot, a generated member, or the opposite stage.
+#[cfg(feature = "extended-rendering")]
+#[test]
+fn gl_import_rejects_a_singleton_aliasing_a_paired_array() {
+    let target = ShaderTarget::GlslEs300;
+    if !supported(target) {
+        return;
+    }
+    let source = "(module (texture singleton vertex 0) (texture images vertex 13 3)
+        (vertex vs () (returns vec4 (builtin position))
+          (return (+ (load singleton (ivec2 0)) (load (index images 2) (ivec2 0))))))";
+    for alias in ["nc_vs_tex_13", "nc_vs_tex_14", "nc_fs_tex_14"] {
+        let inner = compile_source(target, source);
+        let images = inner.sampled_textures().into_result().unwrap();
+        let singleton = images.get(0).into_result().unwrap();
+        let array = images.get(1).into_result().unwrap();
+        assert_eq!(singleton.info().into_result().unwrap().slot, 0);
+        assert_eq!(array.info().into_result().unwrap().count, 3);
+        let report = ComArc::new(ReportProbe {
+            code: inner.code().into_result(),
+            inner,
+            images: Some(ComArc::new(ImageList {
+                items: vec![
+                    ComArc::new(ImageProbe {
+                        inner: singleton,
+                        fault: ImageFault::Alias(alias),
+                        seen: Default::default(),
+                    }),
+                    array,
+                ],
+            })),
+        });
+        assert!(matches!(
+            PreparedShader::new(report, GpuShaderStage::Vertex, target, b"vs", 4194304),
+            Err(NC_E_INVALID_ARG)
+        ));
     }
 }

@@ -24,8 +24,10 @@ struct LocalId {
 
 /// Identity of one resource declaration.
 struct ResourceId {
-    /// Absolute zero-based table index within one program generation.
+    /// Absolute zero-based declaration index within one program generation.
     index: u32,
+    /// Constant zero-based member of a paired array. Zero for singleton bindings.
+    element: u32,
 }
 
 /// Identity of one function declaration.

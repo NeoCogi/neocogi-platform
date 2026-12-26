@@ -234,13 +234,19 @@ impl<'a> ProgramView<'a> {
         Ok(Self { header, name, tables, images })
     }
     /// Return reflection for an image declaration. No matching operation
-    /// means the requested slot does not belong to a reachable image.
-    pub fn sampled_texture(&self, slot: u32) -> Option<crate::render::abi::ShaderSampledTextureInfo> {
-        let bit = 1u16.checked_shl(slot)?;
+    /// means the requested declaration does not belong to a reachable image.
+    pub fn sampled_texture(&self, id: u32) -> Option<crate::render::abi::ShaderSampledTextureInfo> {
+        let row = self.tables.resources.get(id as usize)?;
+        let ProgramType::Texture { count } = self.tables.kind(row.type_id) else {
+            return None;
+        };
+        let slot = row.slot;
+        let bit = 1u16 << slot;
         let uses = self.images;
         ((uses.samples | uses.loads | uses.dimensions) & bit != 0).then_some(crate::render::abi::ShaderSampledTextureInfo {
             stage: self.header.stage,
             slot,
+            count,
             uses_sample: uses.samples & bit != 0,
             uses_load: uses.loads & bit != 0,
             uses_dimensions: uses.dimensions & bit != 0,

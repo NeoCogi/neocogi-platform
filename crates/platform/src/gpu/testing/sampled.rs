@@ -617,6 +617,7 @@ pub(crate) fn primitive_block(gpu: &mut IRenderDeviceWrapper, resources: &ComArc
     }
     fetch_points(gpu, resources, &mut view);
     all_bindings(gpu, resources, &mut view);
+    array_bindings(gpu, resources, &mut view);
     gpu.end_view(view.as_com_mut()).into_result().unwrap();
     let block = gpu.take_block(frame.as_com_mut()).into_result().unwrap();
     gpu.end_frame(frame.as_com_mut()).into_result().unwrap();
@@ -637,6 +638,7 @@ pub(crate) fn assert_primitive_pixels(pixels: &[u8], first_provoking: bool) {
             5 => [64, 255, 255, 255],
             6 => [128, 255, 255, 255],
             7 => [0, 255, 0, 255],
+            22 => [32, 64, 128, 255],
             23 => [64, 128, 64, 255],
             8..=15 if !first_provoking => [32, 255, 255, 255],
             40..=41 => [191, 255, 255, 255],
@@ -866,6 +868,81 @@ fn all_bindings(gpu: &mut IRenderDeviceWrapper, resources: &ComArc<IRenderResour
         .unwrap();
     gpu.bind_pipeline(view.as_com_mut(), pipeline.as_com_ref()).into_result().unwrap();
     gpu.push_clip(view.as_com_mut(), Rect { x: 7, y: 2, width: 1, height: 1 })
+        .into_result()
+        .unwrap();
+    gpu.draw(view.as_com_mut(), 3, 1, 0).into_result().unwrap();
+    gpu.pop(view.as_com_mut()).into_result().unwrap();
+}
+
+/// The first and last array elements, an independent texture and a block
+/// each supply a channel. The inactive middle image would saturate every
+/// channel if the native writer compacted the bindings incorrectly.
+#[cfg(all(test, feature = "extended-rendering"))]
+fn array_bindings(gpu: &mut IRenderDeviceWrapper, resources: &ComArc<IRenderResourcesAbi>, view: &mut ComBox<IRenderViewAbi>) {
+    let first = gpu.capabilities().into_result().unwrap().limits().into_result().unwrap().textures_per_stage - 3;
+    let source = crate::render::shader::testing::array_source(first);
+    let code = Bytes::source(source.into_bytes());
+    let stage = GpuShaderStage::Fragment;
+    let vs = gpu
+        .create_shader(
+            resources.as_com_ref(),
+            GpuShaderStage::Vertex,
+            code.as_com_ref(),
+            NcCopyFromBufferOffset::new(0, b"vs"),
+        )
+        .unwrap();
+    let fs = gpu
+        .create_shader(resources.as_com_ref(), stage, code.as_com_ref(), NcCopyFromBufferOffset::new(0, b"fs"))
+        .unwrap();
+    let sampler = gpu.create_sampler(resources.as_com_ref(), GpuSamplerDesc::default()).into_result().unwrap();
+    let mut bindings = vec![GpuShaderBinding {
+        stage,
+        slot: 0,
+        kind: GpuBindingKind::Uniform(16),
+    }];
+    let bytes = [0.0f32, 0., 0., 1.].into_iter().flat_map(f32::to_ne_bytes).collect::<Vec<_>>();
+    let _uniform = super::bind_uniform(gpu, resources.as_com_ref(), view, stage, 0, &bytes).unwrap();
+    let mut images = Vec::new();
+    for (slot, pixel) in [(first, [32, 0, 0, 0]), (first + 2, [0, 64, 0, 0]), (0, [0, 0, 128, 0]), (first + 1, [255; 4])] {
+        let image = gpu
+            .create_texture(
+                resources.as_com_ref(),
+                GpuTextureDesc::sampled_2d(Size { width: 1, height: 1 }, GpuTextureFormat::Rgba8Unorm, GpuBufferUpdate::Static),
+                neocogi_com_sdk::ComOption::Some(Bytes::source(pixel.to_vec()).as_com_ref()),
+            )
+            .into_result()
+            .unwrap();
+        gpu.bind_texture(view.as_com_mut(), stage, slot, image.as_com_ref(), sampler.as_com_ref())
+            .into_result()
+            .unwrap();
+        images.push(image);
+        bindings.push(GpuShaderBinding {
+            stage,
+            slot,
+            kind: GpuBindingKind::SampledTexture,
+        });
+    }
+    // Even though it has no active native uniform, the middle member is
+    // required in the layout. Duplicating another member also leaves a hole.
+    for mut invalid in [bindings[..4].to_vec(), bindings.clone()] {
+        if invalid.len() == 5 {
+            invalid[4] = invalid[1];
+        }
+        let desc = PipelineDesc { bindings: invalid, ..Default::default() }.source().unwrap();
+        assert_eq!(
+            gpu.create_pipeline(resources.as_com_ref(), desc.as_com_ref(), vs.as_com_ref(), fs.as_com_ref())
+                .into_result()
+                .err(),
+            Some(neocogi_com_sdk::NC_E_INVALID_ARG)
+        );
+    }
+    let desc = PipelineDesc { bindings, ..Default::default() }.source().unwrap();
+    let pipeline = gpu
+        .create_pipeline(resources.as_com_ref(), desc.as_com_ref(), vs.as_com_ref(), fs.as_com_ref())
+        .into_result()
+        .unwrap();
+    gpu.bind_pipeline(view.as_com_mut(), pipeline.as_com_ref()).into_result().unwrap();
+    gpu.push_clip(view.as_com_mut(), Rect { x: 6, y: 2, width: 1, height: 1 })
         .into_result()
         .unwrap();
     gpu.draw(view.as_com_mut(), 3, 1, 0).into_result().unwrap();

@@ -199,7 +199,6 @@ fn reflection<const EXTENDED: bool>(
         return Err(NC_E_OUT_OF_RANGE);
     }
     let mut uniforms = Vec::<Uniform>::new();
-    let mut names = 0usize;
     for index in 0..count {
         let item = list.get(index).into_result()?;
         let info = item.info().into_result()?;
@@ -207,7 +206,11 @@ fn reflection<const EXTENDED: bool>(
             return Err(NC_E_INVALID_ARG);
         }
         let gl_block = if target == ShaderTarget::GlslEs300 {
-            Some(native_name(&item.glsl_block_name().into_result()?, name_limit, limits.total(), &mut names)?)
+            Some(native_name(
+                &item.glsl_block_name().into_result()?,
+                name_limit,
+                Uniform::glsl_name(stage, info.slot),
+            )?)
         } else {
             None
         };
@@ -230,18 +233,29 @@ fn reflection<const EXTENDED: bool>(
         return Err(NC_E_OUT_OF_RANGE);
     }
     let mut textures = Vec::<SampledTexture>::new();
+    let mut pairs = 0u16;
     for index in 0..count {
         let item = list.get(index).into_result()?;
         let info = item.info().into_result()?;
-        if info.stage != stage
-            || info.slot >= limits.textures
-            || !(info.uses_sample || info.uses_load || info.uses_dimensions)
-            || textures.iter().any(|v| v.info.slot == info.slot)
-        {
+        if info.stage != stage || !(info.uses_sample || info.uses_load || info.uses_dimensions) || (!EXTENDED && info.count != 1) {
             return Err(NC_E_INVALID_ARG);
         }
+        let mask = BindingLimits::mask(info.slot, info.count, limits.textures).ok_or(NC_E_INVALID_ARG)?;
+        if pairs & mask != 0 {
+            return Err(NC_E_INVALID_ARG);
+        }
+        pairs |= mask;
         let gl_name = if target == ShaderTarget::GlslEs300 {
-            Some(native_name(&item.glsl_name().into_result()?, name_limit, limits.total(), &mut names)?)
+            // Only the first name crosses COM. The highest member's
+            // spelling is the longest implied name in this interval.
+            if EXTENDED && info.count > 1 && SampledTexture::glsl_name(stage, info.slot + info.count - 1).len() > name_limit {
+                return Err(NC_E_OUT_OF_RANGE);
+            }
+            Some(native_name(
+                &item.glsl_name().into_result()?,
+                name_limit,
+                SampledTexture::glsl_name(stage, info.slot),
+            )?)
         } else {
             None
         };
@@ -256,25 +270,18 @@ fn reflection<const EXTENDED: bool>(
     }
     Ok((inputs, outputs, uniforms, textures))
 }
-/// Native identifiers are bounded by admitted GLSL length, retaining long valid names.
-fn native_name(value: &ComArc<INcStringAbi>, limit: usize, count: u32, total: &mut usize) -> Result<String, NcStatus> {
+/// Exact stage, class and slot spellings make the namespace disjoint,
+/// including the generated names of inactive array elements. A foreign
+/// length cannot force an allocation larger than the expected name.
+fn native_name(value: &ComArc<INcStringAbi>, limit: usize, expected: String) -> Result<String, NcStatus> {
     let len = usize::try_from(value.byte_len()?).map_err(|_| NC_E_OUT_OF_RANGE)?;
     if len == 0 || len > limit {
         return Err(NC_E_OUT_OF_RANGE);
     }
-    *total = total
-        .checked_add(len)
-        .filter(|v| *v <= limit.saturating_mul(count as usize))
-        .ok_or(NC_E_OUT_OF_RANGE)?;
-    let name = string(value, len)?;
-    if !name
-        .bytes()
-        .enumerate()
-        .all(|(i, c)| c.is_ascii_alphabetic() || c == b'_' || (i > 0 && c.is_ascii_digit()))
-    {
+    if len != expected.len() || string(value, len)? != expected {
         return Err(NC_E_INVALID_ARG);
     }
-    Ok(name)
+    Ok(expected)
 }
 /// Checks the bounded collection and each location against its stage and direction.
 fn locations<const EXTENDED: bool>(list: ComArc<IShaderLocationsAbi>, stage: GpuShaderStage, direction: ShaderDirection) -> Result<Vec<IoLocation>, NcStatus> {

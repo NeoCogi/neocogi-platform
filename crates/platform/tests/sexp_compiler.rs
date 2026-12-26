@@ -716,6 +716,7 @@ fn generated_wgsl_passes_native_module_validation() {
     for (stage, entry) in [(GpuShaderStage::Vertex, "vs"), (GpuShaderStage::Fragment, "fs")] {
         programs.push((PACKED_IO.into(), stage, entry));
         programs.push((MATRIX_IO.into(), stage, entry));
+        programs.push((neocogi_platform_contracts::render::shader::testing::array_source(13), stage, entry));
         programs.push((neocogi_platform_contracts::render::shader::testing::binding_source(16, 12), stage, entry));
         if stage == GpuShaderStage::Fragment {
             for name in ["fs", "whole", "empty"] {
@@ -1050,5 +1051,61 @@ fn image_operation_flags_track_calls_without_leaking_to_other_slots_or_entries()
             .collect();
         assert_eq!(ops, [(1, false, true, false), (2, false, false, true), (3, true, true, true)]);
         validate(&result);
+    }
+}
+
+/// Validate complete binding spans before reachability and preserve
+/// inactive members of a live array through selected V2 serialization.
+#[test]
+fn paired_arrays_require_disjoint_ranges_and_constant_indices() {
+    use neocogi_platform_contracts::render::shader::testing::array_source;
+    let src = array_source(13);
+    for target in targets() {
+        let compiler = Compiler::new(target).unwrap();
+        let rejected = |text: &str| {
+            assert!(
+                compiler.compile(GpuShaderStage::Fragment, text, "fs", MAX_SHADER_ARTIFACT_BYTES).is_err(),
+                "{text}"
+            );
+        };
+        if !cfg!(feature = "extended-rendering") {
+            rejected(&array_source(1));
+            continue;
+        }
+        let shader = compile_report(target, GpuShaderStage::Fragment, "fs", &src);
+        assert_eq!(shader.textures.len(), 2);
+        let images = &shader.textures[1];
+        assert_eq!(images.slots(), 13..16);
+        assert!(images.info.uses_load && images.info.uses_sample && !images.info.uses_dimensions);
+        if target == ShaderTarget::GlslEs300 {
+            assert_eq!(images.gl_name.as_deref(), Some("nc_fs_tex_13"));
+            for i in 13..16 {
+                assert!(shader.code.glsl().unwrap().contains(&format!("nc_fs_tex_{i}")));
+            }
+        }
+        validate(&shader);
+        let full = src
+            .replace("images fragment 13 3", "images fragment 0 16")
+            .replace("(texture final_image fragment 0)", "")
+            .replace("load final_image", "load (index images 15)");
+        let shader = compile_report(target, GpuShaderStage::Fragment, "fs", &full);
+        assert_eq!(shader.textures[0].slots(), 0..16);
+        validate(&shader);
+        for fragment in ["14 3", "13 0", "13 4294967295", "4294967295 2", "0 3", "0 17"] {
+            rejected(&src.replace("13 3", fragment));
+        }
+        for element in [
+            "-1",
+            "3",
+            "4294967295u",
+            "1.0",
+            "(i32 (. (. tint value) x))",
+            "(. (ivec2 1 (i32 (. (. tint value) x))) x)",
+        ] {
+            rejected(&src.replace("(+ 1 1)", element));
+        }
+        rejected(&src.replace("(index images 0u)", "images"));
+        rejected(&src.replace("final_image fragment 0", "final_image fragment 14"));
+        rejected(&src.replace("omitted vertex 0", "omitted vertex 15 2"));
     }
 }
