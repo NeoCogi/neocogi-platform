@@ -40,7 +40,7 @@ pub(super) fn with_color_load(
         reference.attachment = attachments.len() as u32;
         attachments.push(
             vk::AttachmentDescription::default()
-                .format(signature.color)
+                .format(signature.colors[location])
                 .samples(vk::SampleCountFlags::TYPE_1)
                 .load_op(if load { vk::AttachmentLoadOp::LOAD } else { vk::AttachmentLoadOp::CLEAR })
                 .store_op(vk::AttachmentStoreOp::STORE)

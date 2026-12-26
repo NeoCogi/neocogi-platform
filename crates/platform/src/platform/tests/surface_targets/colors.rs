@@ -38,10 +38,7 @@ fn select(device: &mut ComBox<IRenderDeviceAbi>, colors: &[ComArc<IRenderAttachm
     let surface = targets.create_target(desc.as_com_ref()).into_result().unwrap();
     let info = targets.target_info(surface.as_com_ref()).into_result().unwrap();
     for (i, slot) in info.colors.iter().enumerate() {
-        assert_eq!(
-            matches!(slot, ComOption::Some(GpuTargetFormat::Texture(GpuTextureFormat::Rgba8Unorm))),
-            mask & (1 << i) != 0
-        );
+        assert_eq!(matches!(slot, ComOption::Some(GpuTargetFormat::Texture(_))), mask & (1 << i) != 0);
     }
     surface
 }
@@ -314,4 +311,265 @@ fn a_busy_last_color_or_discard_never_partially_advances_a_pass() {
     read(&mut device, &surface, 3, neocogi_com_sdk::NC_E_NOT_FOUND);
     submit(&mut device, &surface, pass(9, 8), vec![], RENDER_E_STATE);
     assert_eq!(read(&mut device, &surface, 0, NC_OK), [GREEN; 8]);
+}
+
+use crate::render::abi::{encode_pixels, PixelSlice, GpuTextureClass as Class, GpuTextureFormat as F};
+
+/// Request a nontrivially pitched rectangle and check both the data and all
+/// padding bytes. The copy should not expose native component padding.
+fn check_texels(device: &mut ComBox<IRenderDeviceAbi>, surface: &ComArc<IRenderSurfaceAbi>, slot: u32, expected: &[u8]) {
+    let row = expected.repeat(3);
+    let pitch = row.len() + 5;
+    let rect = Rect { x: 1, width: 3, ..FULL };
+    let layout = GpuImageLayout {
+        offset: 3,
+        row_bytes: pitch as u64,
+        slice_bytes: 2 * pitch as u64,
+    };
+    let work = device
+        .query_mut::<IRenderTargetsAbi>()
+        .unwrap()
+        .read_pixels_result(surface.as_com_ref(), GpuAttachmentPoint::Color(slot), rect, layout)
+        .into_result()
+        .unwrap();
+    wait(device, &work, NC_OK);
+    let mut expected = vec![0u8; 3];
+    expected.extend_from_slice(&row);
+    expected.extend_from_slice(&[0u8; 5]);
+    expected.extend_from_slice(&row);
+    let mut out = NcOutputBuffer::new();
+    device
+        .query_mut::<IRenderCompletionAbi>()
+        .unwrap()
+        .readback(work.as_com_ref(), out.output(0, expected.len()))
+        .into_result()
+        .unwrap();
+    assert_eq!(out.as_slice(), expected);
+}
+
+/// Exercise every declared color format, including unsupported combinations.
+#[test]
+#[ignore = "requires a native display and graphics adapter"]
+fn color_formats_preserve_clear_load_and_export_bytes() {
+    let _session = native_session();
+    let native = window();
+    let mut device = native.device;
+    let caps = device.capabilities().into_result().unwrap();
+    let mut count = 0;
+    for tag in 0..=F::Stencil8.0 {
+        let format = GpuTextureFormat(tag);
+        let info = format.info().unwrap();
+        if !info.color_renderable {
+            continue;
+        }
+        let support = caps.format(format, GpuTextureDimension::D2, 1).into_result().unwrap();
+        let mut desc = GpuAttachmentDesc::color(EXTENT);
+        desc.texture.format = format;
+        assert_eq!(caps.texture_support(desc.texture, 1).into_result(), Ok(support.attachment));
+        let result = device.query_mut::<IRenderTargetsAbi>().unwrap().create_attachment(desc).into_result();
+        if support.attachment == GpuSupport::Unsupported {
+            assert_eq!(result.err(), Some(RENDER_E_UNSUPPORTED));
+            continue;
+        }
+        eprintln!("renderable color {format:?}");
+        count += 1;
+        assert_eq!(support.blend == GpuSupport::Native, info.class == Class::Float);
+        let color = result.unwrap();
+        let source = TargetDesc::color(color.clone()).source().unwrap();
+        let surface = device
+            .query_mut::<IRenderTargetsAbi>()
+            .unwrap()
+            .create_target(source.as_com_ref())
+            .into_result()
+            .unwrap();
+        let group = device
+            .create_group(Default::default(), surface.as_com_ref(), color_permissions())
+            .into_result()
+            .unwrap();
+        let mut first = pass(1, 0);
+        let ComOption::Some(op) = &mut first.colors[0] else { unreachable!() };
+        let mut pixel = vec![0; info.bytes as usize];
+        let n = info.components as usize;
+        // A pass through f32 would change these 32-bit integers.
+        let wide = info.bytes == 4 * info.components;
+        let sint = if wide {
+            [-0x0100_0001, i32::MAX, i32::MIN, 0x1234_5678]
+        } else {
+            [-17, 6, -3, 1]
+        };
+        let uint = if wide {
+            [0x0100_0001, u32::MAX, 0x89ab_cdef, 0x1234_5678]
+        } else {
+            [71, 3, 62, 1]
+        };
+        let unorm = [1., 0., 1., 1.];
+        let (clear, lanes) = match info.class {
+            Class::Sint => (GpuClearColor::Sint(sint), PixelSlice::I32(&sint[..n])),
+            Class::Uint => (GpuClearColor::Uint(uint), PixelSlice::U32(&uint[..n])),
+            _ => (GpuClearColor::Float(unorm), PixelSlice::F32(&unorm[..n])),
+        };
+        op.clear = clear;
+        encode_pixels(lanes, format, &mut pixel).unwrap();
+        submit(&mut device, &surface, first, vec![], NC_OK);
+        check_texels(&mut device, &surface, 0, &pixel);
+        submit(&mut device, &surface, pass(1, 1), vec![], NC_OK);
+        check_texels(&mut device, &surface, 0, &pixel);
+        let (export, meta) = {
+            let mut targets = device.query_mut::<IRenderTargetsAbi>().unwrap();
+            let image = targets.completed_attachment(color.as_com_ref()).into_result().unwrap();
+            let meta = targets.image_info(image.as_com_ref()).into_result().unwrap();
+            (image, meta)
+        };
+        assert_eq!(meta.format, format);
+        let imported = device
+            .import_texture(group.resources().into_result().unwrap().as_com_ref(), export.as_com_ref())
+            .unwrap();
+        assert_eq!(device.texture_info(imported.as_com_ref()).into_result(), Ok(meta));
+    }
+    eprintln!("tested {count} renderable color formats");
+    assert!(count > 0);
+}
+
+const PICKING: &[u8] = br#"(module
+    (struct Out (color vec4 (location 0)) (id u32 (location 2)) (value i32 (location 3)))
+    (texture_u32 previous fragment 0)
+    (vertex vs ((i u32 (builtin vertex_index))) (returns vec4 (builtin position))
+        (let p ((array vec2 3) (vec2 (- 1.0) (- 1.0)) (vec2 3.0 (- 1.0)) (vec2 (- 1.0) 3.0)))
+        (return (vec4 (index p i) 0.5 1.0)))
+    (fragment pick () (returns Out)
+        (return (Out (vec4 0.0 1.0 0.0 0.0) 2864434397u -123)))
+    (fragment copy () (returns u32 (location 2))
+        (return (. (load previous (ivec2 0) 0) x))))"#;
+
+/// Draw with additive blending on the normalized color and integer outputs
+/// that must bypass blending. A second program samples the old immutable ID.
+fn picking_block(
+    host: &mut IRenderDeviceWrapper,
+    resources: &ComArc<IRenderResourcesAbi>,
+    previous: Option<&ComArc<ITextureAbi>>,
+) -> ComBox<IRenderViewBlockAbi> {
+    let source = Bytes::source(PICKING.to_vec());
+    let mut shader = |stage, entry: &[u8]| {
+        host.create_shader(resources.as_com_ref(), stage, source.as_com_ref(), NcCopyFromBufferOffset::new(0, entry))
+            .unwrap()
+    };
+    let vs = shader(GpuShaderStage::Vertex, b"vs");
+    let fs = shader(GpuShaderStage::Fragment, if previous.is_some() { b"copy" } else { b"pick" });
+    let mut desc = PipelineDesc::default();
+    if previous.is_some() {
+        desc.bindings.push(GpuShaderBinding {
+            stage: GpuShaderStage::Fragment,
+            slot: 0,
+            kind: GpuBindingKind::SampledTexture(GpuSampledType {
+                dimension: GpuTextureDimension::D2,
+                sample: GpuSampleType::Uint,
+            }),
+        });
+        desc.state.blend.color_outputs = 4;
+    } else {
+        let add = GpuBlendEquation::Add {
+            src: GpuBlendFactor::One,
+            dst: GpuBlendFactor::One,
+        };
+        desc.state.blend = GpuBlendState {
+            color_outputs: 13,
+            ..GpuBlendState::equations(add, add)
+        };
+    }
+    let desc = desc.source().unwrap();
+    let pipeline = host
+        .create_pipeline(resources.as_com_ref(), desc.as_com_ref(), vs.as_com_ref(), fs.as_com_ref())
+        .into_result()
+        .unwrap();
+    let input = previous.map(|image| {
+        let imported = host.import_texture(resources.as_com_ref(), image.as_com_ref()).unwrap();
+        let sampler = host.create_sampler(resources.as_com_ref(), Default::default()).into_result().unwrap();
+        (imported, sampler)
+    });
+    let mut frame = host.begin_frame().into_result().unwrap();
+    let mut view = host
+        .begin_view(frame.as_com_mut(), RenderViewRoot { local: FULL, target: FULL }, resources.as_com_ref())
+        .into_result()
+        .unwrap();
+    host.bind_pipeline(view.as_com_mut(), pipeline.as_com_ref()).into_result().unwrap();
+    // Bindings are weak until draw snapshots both live resources.
+    if let Some((image, sampler)) = &input {
+        host.bind_texture(
+            view.as_com_mut(),
+            GpuShaderStage::Fragment,
+            0,
+            image.as_com_ref(),
+            Default::default(),
+            sampler.as_com_ref(),
+        )
+        .into_result()
+        .unwrap();
+    }
+    host.draw(view.as_com_mut(), 3, 1, 0).into_result().unwrap();
+    host.end_view(view.as_com_mut()).into_result().unwrap();
+    let block = host.take_block(frame.as_com_mut()).into_result().unwrap();
+    host.end_frame(frame.as_com_mut()).into_result().unwrap();
+    block
+}
+
+#[test]
+#[ignore = "requires a native display and graphics adapter"]
+fn mixed_colors_blend_only_the_normalized_result_and_reuse_an_integer_snapshot() {
+    let _session = native_session();
+    let native = window();
+    let mut device = native.device;
+    let caps = device.capabilities().into_result().unwrap();
+    if limit(&mut device) < 4 || caps.feature(GpuFeature::MixedAttachmentBlend).into_result().unwrap() == GpuSupport::Unsupported {
+        return;
+    }
+    if [F::R32Uint, F::R16Sint]
+        .into_iter()
+        .any(|format| caps.format(format, GpuTextureDimension::D2, 1).into_result().unwrap().attachment == GpuSupport::Unsupported)
+    {
+        return;
+    }
+    let mut colors = attachments(&mut device);
+    for (index, format) in [(2, F::R32Uint), (3, F::R16Sint)] {
+        let mut desc = GpuAttachmentDesc::color(EXTENT);
+        desc.texture.format = format;
+        colors[index] = device.query_mut::<IRenderTargetsAbi>().unwrap().create_attachment(desc).into_result().unwrap();
+    }
+    let surface = select(&mut device, &colors, 13);
+    let group = device
+        .create_group(
+            Default::default(),
+            surface.as_com_ref(),
+            RenderGroupPermissions { color_slots: 13, ..color_permissions() },
+        )
+        .into_result()
+        .unwrap();
+    let resources = group.resources().into_result().unwrap();
+    // A floating shader may not write an integer target.
+    draw(&mut device, &resources, true, RENDER_E_UNSUPPORTED);
+    let block = picking_block(&mut device, &resources, None);
+    let mut first = pass(13, 0);
+    submit(&mut device, &surface, first, vec![], NC_E_INVALID_ARG);
+    let ComOption::Some(id) = &mut first.colors[2] else { unreachable!() };
+    id.clear = GpuClearColor::Uint([17; 4]);
+    let ComOption::Some(value) = &mut first.colors[3] else { unreachable!() };
+    value.clear = GpuClearColor::Sint([2; 4]);
+    submit(&mut device, &surface, first, vec![block], NC_OK);
+    check_texels(&mut device, &surface, 0, &[255, 255, 0, 255]);
+    check_texels(&mut device, &surface, 2, &[0xdd, 0xcc, 0xbb, 0xaa]);
+    check_texels(&mut device, &surface, 3, &(-123i16).to_le_bytes());
+    let snapshot = device
+        .query_mut::<IRenderTargetsAbi>()
+        .unwrap()
+        .completed_attachment(colors[2].as_com_ref())
+        .into_result()
+        .unwrap();
+    let copy = picking_block(&mut device, &resources, Some(&snapshot));
+    drop(snapshot);
+    submit(&mut device, &surface, first, vec![], NC_OK);
+    check_texels(&mut device, &surface, 2, &17u32.to_le_bytes());
+    let clear = clear_block(&mut device, &resources, Rect { width: 2, ..FULL }, u32::from_le_bytes(BLUE));
+    submit(&mut device, &surface, pass(13, 13), vec![copy, clear], NC_OK);
+    assert_eq!(read(&mut device, &surface, 0, NC_OK), [BLUE, BLUE, RED, RED, BLUE, BLUE, RED, RED]);
+    check_texels(&mut device, &surface, 2, &[0xdd, 0xcc, 0xbb, 0xaa]);
+    check_texels(&mut device, &surface, 3, &2i16.to_le_bytes());
 }

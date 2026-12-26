@@ -77,6 +77,24 @@ impl<B: NativeResources> SurfaceTarget<B> {
         self.kind == RenderSurfaceKind::Framebuffer
     }
 
+    /// Return the color encoding used for shader validation and host copies.
+    /// Windows and ordinary images expose one normalized four-channel output
+    /// contract regardless of native presentation encoding.
+    #[cfg(feature = "extended-rendering")]
+    pub(crate) fn color_format(&self, point: GpuAttachmentPoint) -> Result<GpuTextureFormat, NcStatus> {
+        let GpuAttachmentPoint::Color(i) = point else {
+            return Err(NC_E_INVALID_ARG);
+        };
+        match &self.selection {
+            Some(selection) => match selection.info.colors.get(i as usize) {
+                Some(neocogi_com_sdk::ComOption::Some(GpuTargetFormat::Texture(format))) => Ok(*format),
+                _ => Err(NC_E_INVALID_ARG),
+            },
+            None if i == 0 => Ok(GpuTextureFormat::Rgba8Unorm),
+            None => Err(NC_E_INVALID_ARG),
+        }
+    }
+
     /// Active output locations, independent of the current group permissions.
     pub(crate) fn color_mask(&self) -> u8 {
         #[cfg(feature = "extended-rendering")]

@@ -60,6 +60,9 @@ static ZERO_BYTES: [u8; 64 * 1024] = [0; 64 * 1024];
 pub struct ImageAllocation {
     /// Actual compatible physical context lifetime.
     core: Rc<Core>,
+    /// Keep the host's canonical format with the immutable native storage.
+    #[cfg(feature = "extended-rendering")]
+    format: crate::gpu::abi::GpuTextureFormat,
     /// Bind the same target during allocation, refresh and drawing.
     target: u32,
     /// Exactly one native image name.
@@ -390,19 +393,23 @@ impl GLRenderer {
     }
     /// Build the complete sparse framebuffer before issuing clears or draws.
     #[cfg(feature = "extended-rendering")]
-    pub(crate) fn attach_colors(&mut self, output: &mut Output, init: crate::gpu::blit::Colors<crate::gpu::blit::ColorInit<Image>>) -> Result<(), String> {
-        let state = Rc::get_mut(&mut output.state).ok_or("output is already in use")?;
-        let set = crate::gpu::blit::ColorSet::new(state.image.clone(), init, || {
-            self.generic.create_image(state.image.size, glow::RGBA8, None, None, false)
-        })?;
+    pub(crate) fn create_colors(&mut self, size: Size, init: crate::gpu::blit::Colors<crate::gpu::blit::ColorInit<Image>>) -> Result<Output, String> {
+        self.generic.maintain()?;
+        let (image, set) = crate::gpu::blit::ColorSet::new(init, |format| self.generic.color_image(size, format))?;
         let mut reads: crate::gpu::blit::Colors<FramebufferAllocation> = Default::default();
         for (i, color) in set.init.iter().enumerate() {
             if let Some(source) = color.as_ref().and_then(|c| c.previous.as_ref()) {
                 reads[i] = Some(Output::read_framebuffer(source).map_err(|e| e.to_string())?);
             }
         }
-        let allocation = state.allocation.as_mut().ok_or("missing output framebuffer")?;
-        allocation._colors = set.images.each_ref().map(|image| image.as_ref().map(|v| v.allocation.clone()));
+        let allocation = FramebufferAllocation {
+            core: self.core.clone(),
+            // SAFETY: allocation selected the owning context. The local guard
+            // releases the new name on every subsequent error.
+            raw: unsafe { self.gl.create_framebuffer()? },
+            _image: image.allocation.clone(),
+            _colors: set.images.each_ref().map(|image| image.as_ref().map(|v| v.allocation.clone())),
+        };
         let restore = bindings::Framebuffer::Draw.save(&self.core)?;
         // SAFETY: All images share this context and dimensions. Attachment
         // names are fixed by location and ownership precedes the first bind.
@@ -425,8 +432,16 @@ impl GLRenderer {
         if status != glow::FRAMEBUFFER_COMPLETE {
             return Err(format!("incomplete color framebuffer: 0x{status:04x}"));
         }
-        state.colors = Some(MultiColor { set, reads });
-        Ok(())
+        Ok(Output {
+            state: Rc::new(OutputState {
+                image,
+                colors: Some(MultiColor { set, reads }),
+                load: None,
+                blit: None,
+                allocation: Some(allocation),
+                retired: self.generic.sender(),
+            }),
+        })
     }
 
     /// Returns the full default framebuffer in the UI's top-left coordinates.
@@ -547,9 +562,12 @@ impl GLRenderer {
                             glow::NEAREST,
                         );
                     } else {
-                        let [r, g, b, a] = init.clear;
-                        self.gl.clear_color(r, g, b, a);
-                        self.gl.clear(glow::COLOR_BUFFER_BIT);
+                        use crate::gpu::abi::GpuClearColor as C;
+                        match init.clear {
+                            C::Float(v) => self.gl.clear_buffer_f32_slice(glow::COLOR, i as u32, &v),
+                            C::Sint(v) => self.gl.clear_buffer_i32_slice(glow::COLOR, i as u32, &v),
+                            C::Uint(v) => self.gl.clear_buffer_u32_slice(glow::COLOR, i as u32, &v),
+                        }
                     }
                 }
                 self.gl.draw_buffers(&draw_buffers(colors.set.mask()));

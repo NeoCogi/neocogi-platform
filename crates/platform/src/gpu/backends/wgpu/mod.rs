@@ -192,6 +192,9 @@ impl Core {
 }
 /// Sender-free owned retirement packet; no logical source, public COM image or driver back-edge.
 pub struct ImageAllocation {
+    /// Preserve the storage encoding when the host exports a rendered image.
+    #[cfg(feature = "extended-rendering")]
+    format: crate::gpu::abi::GpuTextureFormat,
     /// Actual compatible native device lifetime.
     core: Rc<Core>,
     /// Native allocation is retained alongside its read-only view.
@@ -267,14 +270,11 @@ impl Output {
     /// The signature must agree during both pipeline preparation and replay.
     fn signature(&self) -> generic::Signature {
         #[cfg(feature = "extended-rendering")]
-        let mask = self.colors.as_ref().map_or(1, |c| c.mask());
-        #[cfg(not(feature = "extended-rendering"))]
-        let mask = 1;
-        generic::Signature {
-            format: wgpu::TextureFormat::Rgba8Unorm,
-            depth: false,
-            mask,
+        if let Some(set) = &self.colors {
+            let colors = set.images.each_ref().map(|image| image.as_ref().map(|image| image._texture.format()));
+            return generic::Signature { colors, depth: false };
         }
+        generic::Signature::single(wgpu::TextureFormat::Rgba8Unorm, false)
     }
 }
 /// Exclusively acquired window or consumed unpublished image.
@@ -585,15 +585,16 @@ impl WgpuRenderer {
     pub(crate) fn core_ref(&self) -> &Rc<Core> {
         &self.core
     }
-    /// Prepare a complete sparse color set. The device created the first
-    /// output through the ordinary color path.
+    /// Prepare one native image in each selected format before submission.
     #[cfg(feature = "extended-rendering")]
-    pub(crate) fn attach_colors(&mut self, output: &mut Output, init: crate::gpu::blit::Colors<crate::gpu::blit::ColorInit<Image>>) -> Result<(), String> {
-        let set = crate::gpu::blit::ColorSet::new(output.image.clone(), init, || {
-            self.generic.image(output.image.size, wgpu::TextureFormat::Rgba8Unorm, None, None, true)
-        })?;
-        output.colors = Some(Box::new(set));
-        Ok(())
+    pub(crate) fn create_colors(&mut self, size: Size, init: crate::gpu::blit::Colors<crate::gpu::blit::ColorInit<Image>>) -> Result<Output, String> {
+        let (image, set) = crate::gpu::blit::ColorSet::new(init, |format| self.generic.color_image(size, format))?;
+        Ok(Output {
+            image,
+            colors: Some(Box::new(set)),
+            previous: None,
+            blit: None,
+        })
     }
 
     /// Pipeline cache keys include every active and missing location.
@@ -712,7 +713,14 @@ impl WgpuRenderer {
                         encoder.copy_texture_to_texture(source._texture.as_image_copy(), image._texture.as_image_copy(), source._texture.size());
                         attachments.push(source.clone());
                     }
-                    colors[slot] = Some(color_attachment(&image.view, init.clear, init.previous.is_some()));
+                    // f64 represents every 32-bit integer exactly.
+                    use crate::gpu::abi::GpuClearColor as C;
+                    let clear = match init.clear {
+                        C::Float(v) => v.map(f64::from),
+                        C::Sint(v) => v.map(f64::from),
+                        C::Uint(v) => v.map(f64::from),
+                    };
+                    colors[slot] = Some(color_attachment(&image.view, clear, init.previous.is_some()));
                     span = slot + 1;
                 }
             }
@@ -728,9 +736,9 @@ impl WgpuRenderer {
                 };
                 #[cfg(not(feature = "extended-rendering"))]
                 let load = false;
-                colors[0] = Some(color_attachment(&view, self.clear_color, load));
+                colors[0] = Some(color_attachment(&view, self.clear_color.map(f64::from), load));
             }
-            FrameTarget::Window(_) => colors[0] = Some(color_attachment(&view, self.clear_color, false)),
+            FrameTarget::Window(_) => colors[0] = Some(color_attachment(&view, self.clear_color.map(f64::from), false)),
         }
         #[cfg(feature = "extended-rendering")]
         let blit = match &target {
@@ -838,8 +846,8 @@ impl WgpuRenderer {
 
 /// Load only an image initialized by a preceding full copy. Other colors
 /// receive the exact normalized clear, including transparent DontCare.
-fn color_attachment(view: &wgpu::TextureView, clear: [f32; 4], load: bool) -> wgpu::RenderPassColorAttachment<'_> {
-    let [r, g, b, a] = clear.map(f64::from);
+fn color_attachment(view: &wgpu::TextureView, clear: [f64; 4], load: bool) -> wgpu::RenderPassColorAttachment<'_> {
+    let [r, g, b, a] = clear;
     wgpu::RenderPassColorAttachment {
         view,
         depth_slice: None,
@@ -888,11 +896,7 @@ impl WgpuFrame<'_> {
             return;
         }
         let signature = match self.target.as_ref().expect("live target") {
-            FrameTarget::Window(_) => generic::Signature {
-                format: self.backend.presentation.config().format,
-                depth: true,
-                mask: 1,
-            },
+            FrameTarget::Window(_) => generic::Signature::single(self.backend.presentation.config().format, true),
             FrameTarget::Texture(output) => output.signature(),
         };
         match self.backend.generic.admit(block, signature) {

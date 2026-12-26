@@ -18,6 +18,46 @@ struct ColorPass<I> {
     stores: [GpuStore; 4],
 }
 
+/// Validate all four clear lanes. Integer lanes consumed by the format
+/// must fit exactly. Reuse the canonical upload conversion for packed widths.
+fn clear_color(format: GpuTextureFormat, ops: GpuColorOps) -> Result<GpuClearColor, NcStatus> {
+    use GpuClearColor as Color;
+    let info = format.info()?;
+    let n = info.components as usize;
+    let clear = ops.load == GpuLoad::Clear;
+    let mut scratch = [0; 16];
+    let pixel = &mut scratch[..info.bytes as usize];
+    match info.class {
+        GpuTextureClass::Float => {
+            if !clear {
+                return Ok(Color::Float([0.; 4]));
+            }
+            let Color::Float(value) = ops.clear else { return Err(NC_E_INVALID_ARG) };
+            if !value.iter().all(|v| v.is_finite()) {
+                return Err(NC_E_INVALID_ARG);
+            }
+            Ok(Color::Float(value))
+        }
+        GpuTextureClass::Sint => {
+            if !clear {
+                return Ok(Color::Sint([0; 4]));
+            }
+            let Color::Sint(value) = ops.clear else { return Err(NC_E_INVALID_ARG) };
+            encode_pixels(PixelSlice::I32(&value[..n]), format, pixel)?;
+            Ok(Color::Sint(value))
+        }
+        GpuTextureClass::Uint => {
+            if !clear {
+                return Ok(Color::Uint([0; 4]));
+            }
+            let Color::Uint(value) = ops.clear else { return Err(NC_E_INVALID_ARG) };
+            encode_pixels(PixelSlice::U32(&value[..n]), format, pixel)?;
+            Ok(Color::Uint(value))
+        }
+        _ => Err(NC_E_INVALID_ARG),
+    }
+}
+
 /// Validate presence, initialization and typed values for every attachment.
 /// DontCare is initialized to zero to protect untouched pixels.
 fn color_pass<I>(pass: GpuPassInfo, info: GpuTargetInfo, mut previous: Images<I>) -> Result<ColorPass<I>, NcStatus> {
@@ -35,28 +75,27 @@ fn color_pass<I>(pass: GpuPassInfo, info: GpuTargetInfo, mut previous: Images<I>
     let mut stores = [GpuStore::Discard; 4];
     let mut frame = None;
     for (i, (format, ops)) in info.colors.into_iter().zip(pass.colors).enumerate() {
-        let color = match (format, ops) {
+        let (format, color) = match (format, ops) {
             (ComOption::None, ComOption::None) => continue,
-            (ComOption::Some(_), ComOption::Some(color)) => color,
+            (ComOption::Some(GpuTargetFormat::Texture(format)), ComOption::Some(color)) => (format, color),
             _ => return Err(NC_E_INVALID_ARG),
         };
         if !matches!(color.store, GpuStore::Store | GpuStore::Discard) {
             return Err(NC_E_INVALID_ARG);
         }
-        let (clear, previous) = match color.load {
-            GpuLoad::Clear => {
-                let GpuClearColor::Float(clear) = color.clear else {
-                    return Err(NC_E_INVALID_ARG);
-                };
-                (clear, None)
-            }
-            GpuLoad::Load => ([0.; 4], Some(previous[i].take().ok_or(RENDER_E_STATE)?)),
-            GpuLoad::DontCare => ([0.; 4], None),
+        let previous = match color.load {
+            GpuLoad::Clear | GpuLoad::DontCare => None,
+            GpuLoad::Load => Some(previous[i].take().ok_or(RENDER_E_STATE)?),
             _ => return Err(NC_E_INVALID_ARG),
         };
-        let checked = FrameInfo::try_new_float(Dimensioni::new(pass.size.width, pass.size.height), clear).map_err(|_| NC_E_INVALID_ARG)?;
+        let clear = clear_color(format, color)?;
+        let primary = match clear {
+            GpuClearColor::Float(v) => v,
+            _ => [0.; 4],
+        };
+        let checked = FrameInfo::try_new_float(Dimensioni::new(pass.size.width, pass.size.height), primary).map_err(|_| NC_E_INVALID_ARG)?;
         frame.get_or_insert(checked);
-        init[i] = Some(ColorInit { clear, previous, blit: None });
+        init[i] = Some(ColorInit { format, clear, previous, blit: None });
         stores[i] = color.store;
     }
     Ok(ColorPass {
@@ -131,7 +170,9 @@ fn execute_offscreen<B: NativeResources, D: Driver<B>>(
 impl<B: NativeResources, D: Driver<B>> IRenderTargets for Device<B, D> {
     fn create_attachment(&mut self, desc: GpuAttachmentDesc) -> ComResult<ComArc<IRenderAttachmentAbi>, NcStatus> {
         self.collect();
-        self.resources.attachment(self.identity.clone(), desc, &self.limits).into()
+        self.resources
+            .attachment(self.identity.clone(), desc, &self.limits, self.sampled_formats.color(desc.texture.format))
+            .into()
     }
     fn create_target(&mut self, source: ComRef<'_, IRenderTargetSourceAbi>) -> ComResult<ComArc<IRenderSurfaceAbi>, NcStatus> {
         ComResult::from_fn(|| {
@@ -142,6 +183,7 @@ impl<B: NativeResources, D: Driver<B>> IRenderTargets for Device<B, D> {
             if selected.mask() >> self.limits.max_color_targets != 0 {
                 return Err(RENDER_E_UNSUPPORTED);
             }
+            self.sampled_formats.validate_colors(&selected.info, &self.limits)?;
             let size = selected.info.size;
             let target = SurfaceTarget::explicit(self.driver.core_ref().clone(), selected);
             self.resources.register_surface(self.identity.clone(), target, Some(size))
@@ -179,7 +221,7 @@ impl<B: NativeResources, D: Driver<B>> IRenderTargets for Device<B, D> {
             let image = self.resources.texture(image)?;
             Ok(GpuTextureDesc::sampled_2d(
                 B::image_size(&image),
-                GpuTextureFormat::Rgba8Unorm,
+                B::image_format(&image),
                 GpuBufferUpdate::Device,
             ))
         })
@@ -199,6 +241,9 @@ impl<B: NativeResources, D: Driver<B>> IRenderTargets for Device<B, D> {
                 let size = destination.image_size.ok_or(RENDER_E_UNSUPPORTED)?;
                 let surface = destination.target.clone();
                 // A resized destination has no initialized pixels in its new extent.
+                if B::image_format(&source) != GpuTextureFormat::Rgba8Unorm || surface.color_format(blit.dst)? != GpuTextureFormat::Rgba8Unorm {
+                    return Err(RENDER_E_UNSUPPORTED.into());
+                }
                 let previous = match stored(&self.resources, destination, blit.dst) {
                     Err(RENDER_E_STATE) => None,
                     value => value?,
@@ -251,7 +296,7 @@ impl<B: NativeResources, D: Driver<B>> IRenderTargets for Device<B, D> {
                 self.render.require_idle()?;
                 let surface = self.resources.surfaces.get(src)?;
                 let image = stored(&self.resources, surface, point)?.ok_or(NC_E_NOT_FOUND)?;
-                let read = crate::gpu::readback::PixelRead::new(B::image_size(&image), rect, layout)?;
+                let read = crate::gpu::readback::PixelRead::color(B::image_size(&image), B::image_format(&image), rect, layout)?;
                 if read.len > MAX_IMAGE_BYTES.saturating_sub(retained) {
                     return Err(RENDER_E_BUSY.into());
                 }

@@ -118,6 +118,9 @@ impl<B: NativeResources, D: Driver<B>> Device<B, D> {
             return Err(NC_E_INVALID_ARG.into());
         }
         let source = stored(&self.resources, self.resources.surfaces.get(src)?, region.src)?.ok_or(NC_E_NOT_FOUND)?;
+        if B::image_format(&source).info()?.class != GpuTextureClass::Float {
+            return Err(RENDER_E_UNSUPPORTED.into());
+        }
         let extent = B::image_size(&source);
         let size = self.synchronize()?;
         let init = ColorInit::blit(source, extent, None, size, region)?;

@@ -139,6 +139,8 @@ fn sampled_format(format: GpuTextureFormat) -> Option<Encoding> {
         }));
     }
     let (internal, channels, element) = match format {
+        #[cfg(feature = "extended-rendering")]
+        GpuTextureFormat::Rgb8Unorm => (glow::RGB8, glow::RGB, glow::UNSIGNED_BYTE),
         GpuTextureFormat::Rgba8Unorm => (glow::RGBA8, glow::RGBA, glow::UNSIGNED_BYTE),
         GpuTextureFormat::Rgba8Srgb => (glow::SRGB8_ALPHA8, glow::RGBA, glow::UNSIGNED_BYTE),
         #[cfg(feature = "extended-rendering")]
@@ -327,6 +329,20 @@ impl NativeResources for Backend {
     }
     fn image_core(image: &Image) -> &Rc<Core> {
         &image.core
+    }
+    #[cfg(feature = "extended-rendering")]
+    fn image_format(image: &Image) -> GpuTextureFormat {
+        image.format
+    }
+    #[cfg(feature = "extended-rendering")]
+    fn color_limits(core: &Self::Core, format: GpuTextureFormat) -> Option<crate::gpu::native::ColorLimits> {
+        // RGBA/UNSIGNED_BYTE cannot preserve ten-bit normalized components.
+        // Require an exact readback path before advertising this storage.
+        if format == GpuTextureFormat::Rgb10A2Unorm {
+            return None;
+        }
+        sampled_format(format)?;
+        crate::gpu::native::ColorLimits::new(format, Self::render_extent(core))
     }
     fn image_size(image: &Image) -> Size {
         image.size
@@ -961,6 +977,13 @@ impl Executor {
             Ok(value)
         }
     }
+    /// Select immutable storage with no upload or temporary RGBA allocation.
+    #[cfg(feature = "extended-rendering")]
+    pub(super) fn color_image(&mut self, size: Size, format: GpuTextureFormat) -> Result<Rc<Image>, String> {
+        let desc = GpuTextureDesc::sampled_2d(size, format, GpuBufferUpdate::Device);
+        self.create_texture(desc, sampled_format(format).ok_or("unsupported GL color format")?, None, None, false)
+    }
+
     /// Unified allocation for sampled images, ordinary images and private unpublished output storage.
     /// False initialization is only used by single-use Output, whose complete host clear precedes publication.
     pub(in crate::gpu::backends::glow) fn create_image(
@@ -1026,6 +1049,8 @@ impl Executor {
                     core: self.core.clone(),
                     target,
                     raw: self.gl.create_texture()?,
+                    #[cfg(feature = "extended-rendering")]
+                    format: desc.format,
                     size,
                     _charge: charge,
                 }),

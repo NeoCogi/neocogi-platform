@@ -464,7 +464,7 @@ impl VulkanRenderer {
     pub(crate) fn prepare_output_block(&mut self, block: &crate::gpu::record::Block<Backend>, output: &Output) -> Result<PreparedBlock> {
         if let Some(colors) = &output.state.colors {
             let pass = output.state.color_pass()?;
-            return self.generic.prepare(block, pass, generic::Signature::colors(colors.mask()));
+            return self.generic.prepare(block, pass, generic::Signature::colors(colors));
         }
         self.prepare_block(block, true)
     }
@@ -472,14 +472,17 @@ impl VulkanRenderer {
     /// Realize a sparse pass and its dense framebuffer before recording.
     /// Allocation guards keep all failures private, including FBO rejection.
     #[cfg(feature = "extended-rendering")]
-    pub(crate) fn attach_colors(&mut self, output: &mut Output, init: crate::gpu::blit::Colors<crate::gpu::blit::ColorInit<Image>>) -> Result<()> {
-        use crate::gpu::native::NativeResources;
-        let state = Rc::get_mut(&mut output.state).ok_or("output is already in use")?;
-        let size = Backend::image_size(&state.image);
+    pub(crate) fn create_colors(&mut self, size: Size, init: crate::gpu::blit::Colors<crate::gpu::blit::ColorInit<Image>>) -> Result<Output> {
+        self.ensure_usable()?;
+        self.generic.collect()?;
         let core = &self.context.core;
-        let set = crate::gpu::blit::ColorSet::new(state.image.clone(), init, || {
-            let native = generic::Image::allocate(core, size, vk::Format::R8G8B8A8_UNORM, output_usage(), vk::ImageAspectFlags::COLOR)?;
-            Ok(self.generic.own_image(native, size, None))
+        if self.offscreen.is_none() {
+            self.offscreen = Some(offscreen::Offscreen::new(core)?);
+        }
+        let (image, set) = crate::gpu::blit::ColorSet::new(init, |format| {
+            let storage = generic::sampled_format(format).ok_or("unsupported Vulkan color format")?;
+            let native = generic::Image::allocate(core, size, storage, output_usage(), vk::ImageAspectFlags::COLOR)?;
+            Ok(self.generic.own_color(native, size, None, format))
         })?;
         let loads = set
             .init
@@ -488,13 +491,7 @@ impl VulkanRenderer {
             .fold(0u8, |mask, (i, op)| mask | (u8::from(op.as_ref().is_some_and(|c| c.previous.is_some())) << i));
         let device = &self.context.device;
         let pass = ResourceGuard::new(
-            pass::with_color_load(
-                device,
-                generic::Signature::colors(set.mask()),
-                vk::ImageLayout::SHADER_READ_ONLY_OPTIMAL,
-                None,
-                loads,
-            )?,
+            pass::with_color_load(device, generic::Signature::colors(&set), vk::ImageLayout::SHADER_READ_ONLY_OPTIMAL, None, loads)?,
             // SAFETY: an unpublished pass is not used by any submitted commands.
             |pass| unsafe { device.destroy_render_pass(pass, None) },
         );
@@ -508,15 +505,23 @@ impl VulkanRenderer {
         // SAFETY: the view array is in the exact order of the pass's
         // attachment descriptions. Raw allocations follow the framebuffer.
         let raw = unsafe { device.create_framebuffer(&info, None) }.map_err(|e| format!("color framebuffer: {e:?}"))?;
-        state.framebuffer = Some(FramebufferAllocation {
+        let framebuffer = Some(FramebufferAllocation {
             core: core.clone(),
             raw,
-            _native: state.image.native.clone(),
+            _native: image.native.clone(),
             pass: Some(pass.into_inner()),
             _colors: set.images.each_ref().map(|image| image.as_ref().map(|v| v.native.clone())),
         });
-        state.colors = Some(set);
-        Ok(())
+        Ok(Output {
+            state: Rc::new(OutputState {
+                image,
+                colors: Some(set),
+                previous: None,
+                blit: None,
+                framebuffer,
+                retired: self.generic.sender(),
+            }),
+        })
     }
 
     /// Compiles immutable resources before acquiring or clearing a presentation target.
@@ -529,11 +534,7 @@ impl VulkanRenderer {
             return self.generic.prepare(
                 block,
                 self.offscreen.as_ref().expect("initialized above").render_pass,
-                generic::Signature {
-                    mask: 1,
-                    color: vk::Format::R8G8B8A8_UNORM,
-                    depth: None,
-                },
+                generic::Signature::single(vk::Format::R8G8B8A8_UNORM, None),
             );
         }
         self.generic.prepare(block, self.context.render_pass, self.context.signature())
@@ -1108,11 +1109,7 @@ pub(in crate::gpu::backends::vulkan) struct VulkanContext {
 impl VulkanContext {
     /// Pipeline compatibility is independent of swapchain extent and descriptor generations.
     fn signature(&self) -> generic::Signature {
-        generic::Signature {
-            mask: 1,
-            color: self.swapchain_format,
-            depth: Some(self.depth_format),
-        }
+        generic::Signature::single(self.swapchain_format, Some(self.depth_format))
     }
 
     /// Creates the Vulkan instance/device state and the first set of swapchain-dependent resources.

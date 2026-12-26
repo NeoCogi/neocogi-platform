@@ -200,6 +200,7 @@ impl NativeDevice {
         #[cfg(feature = "extended-rendering")]
         {
             self.limits.max_color_targets = Backend::color_targets(core).min(4);
+            self.limits.max_color_attachment_bytes_per_sample = Backend::color_byte_limit(core);
             [self.limits.max_render_width, self.limits.max_render_height] = Backend::render_extent(core).map(|n| n.min(self.limits.max_2d));
             [self.limits.min_line_width, self.limits.max_line_width] = Backend::line_widths(core);
             [self.limits.min_point_size, self.limits.max_point_size] = Backend::point_sizes(core);
@@ -310,27 +311,27 @@ impl Driver<Backend> for Renderer {
             self.prepare_window(size)?;
         }
         let target = if offscreen {
-            Some(self.create_render_texture(size).map_err(|e| FrameError::new(e.to_string()))?)
+            #[cfg(feature = "extended-rendering")]
+            match init {
+                Some([Some(color), None, None, None]) if color.format == GpuTextureFormat::Rgba8Unorm => {
+                    let mut output = self.create_render_texture(size).map_err(|e| FrameError::new(e.to_string()))?;
+                    if let Some(previous) = color.previous {
+                        output.load_from(previous)?;
+                    }
+                    if let Some(blit) = color.blit {
+                        output.blit_from(blit)?;
+                    }
+                    Some(output)
+                }
+                Some(colors) => Some(self.create_colors(size, colors).map_err(FrameError::new)?),
+                None => Some(self.create_render_texture(size).map_err(|e| FrameError::new(e.to_string()))?),
+            }
+            #[cfg(not(feature = "extended-rendering"))]
+            {
+                Some(self.create_render_texture(size).map_err(|e| FrameError::new(e.to_string()))?)
+            }
         } else {
             None
-        };
-        #[cfg(feature = "extended-rendering")]
-        let target = if let Some(mut init) = init {
-            let mut output = target.ok_or(NC_E_INVALID_ARG)?;
-            if crate::gpu::blit::color_mask(&init) == 1 {
-                let first = init[0].take().ok_or(NC_E_INVALID_ARG)?;
-                if let Some(previous) = first.previous {
-                    output.load_from(previous)?;
-                }
-                if let Some(blit) = first.blit {
-                    output.blit_from(blit)?;
-                }
-            } else {
-                self.attach_colors(&mut output, init).map_err(FrameError::new)?;
-            }
-            Some(output)
-        } else {
-            target
         };
         // Resource compilation/upload finishes before any target acquire or attachment clear.
         let mut blocks = Vec::new();

@@ -777,10 +777,22 @@ sampled texture. Vulkan also checks the exact format and output usage.
 An attachment without `SAMPLED` is private to the host. Select one or
 more distinct colors below `GpuLimits.max_color_targets`. GLES 3 exposes
 four. Vulkan and wgpu limit this count to one without independent write
-masks. wgpu also checks the per-sample color byte limit. The native
+masks. Check `format(format, GpuTextureDimension::D2, 1).attachment`
+and `texture_support` for the exact request. The format query reports
+`color_alignment` and `color_bytes_per_sample`. Starting at zero, visit
+occupied slots in ascending order. Round up to the alignment before
+adding each cost. wgpu rejects a total above the device's
+`max_color_attachment_bytes_per_sample`. A limit of zero means the
+device imposes no additional byte check. The native
 wgpu GL adapter exposes one location because its current driver layer
-renumbers sparse clears and write masks. Standalone GLES preserves
-the original indices. Nonzero levels,
+renumbers sparse clears and write masks. This adapter also uses the
+texture upload format directly for pixel reads. It exposes only
+`Rgba8Unorm`, `Rgba8Srgb`, `Rgba32Uint` and `Rgba32Sint` as possible
+targets so the read format and type work on ES contexts.
+Standalone GLES preserves the original indices. The wgpu DX12 backend converts clear values to
+`f32`. Its 32-bit signed and unsigned integer textures remain available
+for sampling, but cannot serve as attachments because a clear would
+round IDs such as `0x01000001`. Nonzero levels,
 transfer flags and multisampling are unavailable.
 The device rejects an invalid aspect, duplicate slot,
 duplicate writable subresource or different extent. It reads the
@@ -823,12 +835,37 @@ Use `color_slots = 0b0101` with `write_color` on the group and
 
 An ordinary pipeline can write a subset of the selected locations.
 A slot without a corresponding output keeps its initialized contents.
-A regional `clear_color` affects only location zero. Every occupied
+A regional `clear_color` requires a normalized color at location zero
+and affects only that location. Every occupied
 location requires its own pass operations even when no draws use it.
 The device validates every load before calling the stream. It reserves
 every destination before execution and accepts all stores and discards
 together after successful submission. A busy attachment or a driver
 failure preserves all previous revisions.
+
+For picking, replace the normal above with an unsigned object ID.
+Use a `u32` output at location 2. Set the clear to the background ID.
+Read one pixel using a four-byte row or export the stored ID texture
+and use `texture_u32` with a nearest sampler in another pass.
+
+```rust
+let mut id = GpuAttachmentDesc::color(size);
+id.texture.format = GpuTextureFormat::R32Uint;
+let picking = targets.create_attachment(id).into_result()?;
+let source = TargetDesc {
+    attachments: vec![(at(0), color.clone()), (at(2), picking.clone())],
+}.source()?;
+let target = targets.create_target(source.as_com_ref()).into_result()?;
+pass.colors[2] = ComOption::Some(GpuColorOps {
+    load: GpuLoad::Clear,
+    clear: GpuClearColor::Uint([0; 4]),
+    store: GpuStore::Store,
+});
+```
+
+`GpuFeature::MixedAttachmentBlend` permits a common blend equation
+for the normalized outputs while integer outputs bypass blending.
+The global channel write mask still applies to every output.
 
 Release the targets borrow before creating a group or recording views.
 After closing the frame, submit the sealed stream. A clear-only pass
@@ -845,7 +882,11 @@ let image = targets.completed_attachment(color.as_com_ref()).into_result()?;
 let exported = targets.image_info(image.as_com_ref()).into_result()?;
 ```
 
-`Clear` clamps finite float components to the RGBA8 range. `DontCare`
+For `Clear` use `GpuClearColor::Float` with finite components for
+normalized formats. The renderer clamps values to the storage range.
+Use `Sint` or `Uint` for the corresponding integer formats. Each stored
+component must fit its bit width. A wrong class returns `NC_E_INVALID_ARG`.
+`DontCare`
 initializes uncovered pixels to transparent black. `Store` makes the
 new immutable image available in queue order. `Discard` invalidates
 the attachment without affecting earlier snapshots. `Load` preserves
@@ -952,7 +993,7 @@ let work = device.blit_window_result(src.as_com_ref(), region).into_result()?;
 check_outcome(&work, "present offscreen image")?;
 ```
 
-The operation accepts a stored color at any selected source location
+The operation accepts a stored normalized color at any selected source location
 and the same rectangle, flip and filter settings as an offscreen blit.
 The window destination must be `Color(0)`. Its destination rectangle
 must fit the current drawable. The device initializes the full window
@@ -1012,7 +1053,7 @@ No CPU pixel round trip is required.
 ### Read pixels from an offscreen surface
 
 The extended profile reports `GpuFeature::PixelReadback` for single-sample
-RGBA8 targets. A host can read a stored color attachment even when the
+color targets. A host can read a stored color attachment even when the
 attachment has no export rights. No texture handle or group permission
 is involved. The same call accepts a convenience image surface. The
 window framebuffer cannot be read through this operation.
@@ -1045,8 +1086,14 @@ A single larger footprint returns `NC_E_OUT_OF_RANGE`. When earlier
 receipts occupy the available capacity, release unused receipts and
 service completions before retrying `RENDER_E_BUSY`.
 
-GLES copies into a private pixel pack buffer and checks the mapping
-after the sync signals. Vulkan restores the source for shader reads and
+The returned bytes use the selected texture format, including packed
+components and sRGB encoding. GLES copies into a private pixel pack
+buffer and checks the mapping after the sync signals. It reads four
+8-bit components per normalized pixel or four 32-bit components per
+integer pixel, then packs the requested channels into the host layout.
+This staging allocation has a separate 64 MiB limit. Use smaller
+rectangles for large images. GLES excludes `Rgb10A2Unorm` from render
+targets because an 8-bit read cannot recover all ten bits. Vulkan restores the source for shader reads and
 invalidates noncoherent staging memory after the fence signals. wgpu
 waits for both the queue and the mapping callback. A failed mapping
 produces a stable failed completion and exposes no partial data.
@@ -1555,10 +1602,11 @@ The extended compiler preserves sparse color locations 0–3 and the signed,
 unsigned or floating component types of each output. For example, writing a
 float color and a picking ID at locations 0 and 2 preserves the hole at 1.
 Window and image pipelines still provide one four-channel normalized target.
-These accept one `vec4<f32>` at location zero. Explicit RGBA8 targets
-accept one `vec4<f32>` at each declared, occupied location. Integer
-outputs and other widths return `RENDER_E_UNSUPPORTED` before native
-preparation, even with writes disabled. A missing attachment or a
+These accept one `vec4<f32>` at location zero. Each explicit target
+requires the matching scalar family (`f32`, `i32` or `u32`) and at
+least as many lanes as it stores. Extra lanes are ignored. Mismatches
+return `RENDER_E_UNSUPPORTED` before native preparation, even with
+writes disabled. A missing attachment or a
 mask that differs from the reflected outputs is `NC_E_INVALID_ARG`.
 A group lacking write permission for any written slot returns
 `RENDER_E_PERMISSION`.

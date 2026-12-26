@@ -151,6 +151,12 @@ fn import_binds_default_and_failed_swap_is_terminal() {
             "glLineWidth",
             #[cfg(feature = "extended-rendering")]
             "glBlitFramebuffer",
+            #[cfg(feature = "extended-rendering")]
+            "glClearBufferfv",
+            #[cfg(feature = "extended-rendering")]
+            "glClearBufferiv",
+            #[cfg(feature = "extended-rendering")]
+            "glClearBufferuiv",
             #[cfg(any(feature = "extended-rendering", test, feature = "test-support"))]
             "glReadBuffer",
             #[cfg(any(feature = "extended-rendering", test, feature = "test-support"))]

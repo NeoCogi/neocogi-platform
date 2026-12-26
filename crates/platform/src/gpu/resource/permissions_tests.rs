@@ -540,6 +540,9 @@ fn sparse_fragment_colors_require_matching_target_attachments() {
                 missing.state.blend.color_outputs = 2;
                 missing.state.blend.color_write = 0;
                 assert_eq!(check(missing), Some(NC_E_INVALID_ARG));
+            } else if entry == b"both" {
+                // Integer outputs are legal, but this target has no slot two.
+                assert_eq!(check(desc), Some(NC_E_INVALID_ARG));
             } else {
                 assert_eq!(check(desc), Some(RENDER_E_UNSUPPORTED));
             }

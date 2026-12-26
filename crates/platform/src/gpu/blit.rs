@@ -16,8 +16,10 @@ pub(crate) fn color_mask<T>(colors: &Colors<T>) -> u8 {
 
 /// A pass may need the previous contents, a rectangular blit, or both.
 pub(crate) struct ColorInit<I> {
-    /// Full precision clear for a fresh or intentionally undefined image.
-    pub(crate) clear: [f32; 4],
+    /// Physical encoding of this destination and all its revisions.
+    pub(crate) format: GpuTextureFormat,
+    /// Class-checked initialization, including safe defaults for DontCare.
+    pub(crate) clear: GpuClearColor,
     /// Full-size immutable image for Load and partial destination preservation.
     pub(crate) previous: Option<Rc<I>>,
     /// Copy after initialization and before any client draw.
@@ -33,28 +35,24 @@ pub(crate) struct ColorSet<I> {
     pub(crate) init: Colors<ColorInit<I>>,
 }
 impl<I> ColorSet<I> {
-    /// Allocate the remaining destinations before any pass is begun.
-    pub(crate) fn new(first: Rc<I>, init: Colors<ColorInit<I>>, mut allocate: impl FnMut() -> Result<Rc<I>, String>) -> Result<Self, String> {
-        let mut first = Some(first);
+    /// Allocate all destinations in the selected physical formats. The
+    /// first occupied image provides the shape to the common frame path.
+    pub(crate) fn new(init: Colors<ColorInit<I>>, mut allocate: impl FnMut(GpuTextureFormat) -> Result<Rc<I>, String>) -> Result<(Rc<I>, Self), String> {
         let mut images: Images<I> = Default::default();
         for (slot, op) in init.iter().enumerate() {
             if let Some(op) = op {
                 if op.blit.is_some() {
                     return Err("blits require one destination".into());
                 }
-                images[slot] = Some(match first.take() {
-                    Some(image) => image,
-                    None => allocate()?,
-                });
+                images[slot] = Some(allocate(op.format)?);
             }
         }
-        if first.is_some() {
-            return Err("empty color target".into());
-        }
-        Ok(Self { images, init })
+        let first = images.iter().flatten().next().ok_or("empty color target")?.clone();
+        Ok((first, Self { images, init }))
     }
 
-    /// Include inner holes and trim only trailing empty slots.
+    /// Keep bit indices stable when the target has holes.
+    #[cfg(not(feature = "wgpu"))]
     pub(crate) fn mask(&self) -> u8 {
         color_mask(&self.images)
     }
@@ -109,7 +107,8 @@ impl<I> ColorInit<I> {
         }
         let full = b.width == dst.width && b.height == dst.height;
         Ok(ColorInit {
-            clear: [0.; 4],
+            format: GpuTextureFormat::Rgba8Unorm,
+            clear: GpuClearColor::Float([0.; 4]),
             previous: if full { None } else { previous },
             blit: Some(Blit { source, region }),
         })

@@ -5,6 +5,41 @@ use crate::gpu::{
 };
 use std::{cell::RefCell, rc::Rc};
 
+/// Physical limits for one renderable color image. These values are
+/// detached from the device so callers can retain capability snapshots.
+#[cfg(feature = "extended-rendering")]
+#[derive(Clone, Copy)]
+pub struct ColorLimits {
+    /// Maximum width and height for all output allocation usages together.
+    pub extent: [u32; 2],
+    /// Aggregate framebuffer cost. Zero means no additional byte budget.
+    pub bytes: u32,
+    /// Component alignment before this color is added to the framebuffer.
+    pub alignment: u32,
+    /// The attachment accepts fixed-function blending.
+    pub blend: bool,
+}
+#[cfg(feature = "extended-rendering")]
+impl ColorLimits {
+    /// The ES core color formats are either blendable normalized values
+    /// or integer values which bypass blending.
+    pub fn new(format: crate::gpu::abi::GpuTextureFormat, extent: [u32; 2]) -> Option<Self> {
+        use crate::gpu::abi::GpuTextureClass;
+        let info = format.info().ok()?;
+        // Canonical multi-byte components require a matching native byte
+        // layout. Retain the same restriction as texture authoring.
+        if !crate::gpu::resource::sampled_format(format, crate::gpu::abi::GpuTextureDimension::D2, 1) {
+            return None;
+        }
+        (info.color_renderable && !extent.contains(&0)).then_some(Self {
+            extent,
+            bytes: 0,
+            alignment: 1,
+            blend: info.class == GpuTextureClass::Float,
+        })
+    }
+}
+
 /// Statically selected native resource family. No backend type or Rust callback crosses COM.
 /// Implementors keep hardware lifetime in Core, completion/channel state in the existing driver,
 /// and retain only native owners plus opaque receipts in submitted work and retirement packets.
@@ -40,6 +75,17 @@ pub trait NativeResources: Sized + 'static {
     fn color_targets(_core: &Self::Core) -> u32 {
         4
     }
+    /// Aggregate color limits are additional to the number of locations.
+    #[cfg(feature = "extended-rendering")]
+    fn color_byte_limit(_core: &Self::Core) -> u32 {
+        0
+    }
+    /// Require native render, preservation, readback and sampling support.
+    #[cfg(feature = "extended-rendering")]
+    fn color_limits(core: &Self::Core, format: crate::gpu::abi::GpuTextureFormat) -> Option<ColorLimits> {
+        ColorLimits::new(format, Self::render_extent(core))
+    }
+
     /// Bounds of the single-sample RGBA8 framebuffer and its viewport
     /// before the global texture side limit is applied.
     #[cfg(feature = "extended-rendering")]
@@ -104,6 +150,13 @@ pub trait NativeResources: Sized + 'static {
     fn image_core(image: &Self::Image) -> &Rc<Self::Core>;
     /// Immutable dimensions of that same admitted native allocation.
     fn image_size(image: &Self::Image) -> Size;
+    /// The host must preserve the physical image's canonical byte layout
+    /// and sample type across exports and group imports.
+    #[cfg(feature = "extended-rendering")]
+    fn image_format(_image: &Self::Image) -> crate::gpu::abi::GpuTextureFormat {
+        crate::gpu::abi::GpuTextureFormat::Rgba8Unorm
+    }
+
     /// Creates/initializes a candidate, retaining actual unpublished owners for any issued uploads.
     fn buffer(source: &BufferVersion<Self>, preparation: &mut Self::Preparation<'_>) -> Result<Rc<Self::Buffer>, String>;
     /// Refreshes the same idle allocation after a published upload. No older

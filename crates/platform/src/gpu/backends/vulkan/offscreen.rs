@@ -41,11 +41,7 @@ impl Offscreen {
         let render_pass = ResourceGuard::new(
             pass::create(
                 device,
-                generic::Signature {
-                    mask: 1,
-                    color: vk::Format::R8G8B8A8_UNORM,
-                    depth: None,
-                },
+                generic::Signature::single(vk::Format::R8G8B8A8_UNORM, None),
                 vk::ImageLayout::SHADER_READ_ONLY_OPTIMAL,
                 None,
             )?,
@@ -56,11 +52,7 @@ impl Offscreen {
         let load_pass = ResourceGuard::new(
             pass::with_color_load(
                 device,
-                generic::Signature {
-                    mask: 1,
-                    color: vk::Format::R8G8B8A8_UNORM,
-                    depth: None,
-                },
+                generic::Signature::single(vk::Format::R8G8B8A8_UNORM, None),
                 vk::ImageLayout::SHADER_READ_ONLY_OPTIMAL,
                 None,
                 1,
@@ -121,13 +113,9 @@ impl Offscreen {
         if self.unusable() {
             return Err("offscreen Vulkan submission is unavailable after an unfinished frame".into());
         }
-        let signature = generic::Signature {
-            mask: 1,
-            color: vk::Format::R8G8B8A8_UNORM,
-            depth: None,
-        };
+        let signature = generic::Signature::single(vk::Format::R8G8B8A8_UNORM, None);
         #[cfg(feature = "extended-rendering")]
-        let signature = output.colors.as_ref().map_or(signature, |colors| generic::Signature::colors(colors.mask()));
+        let signature = output.colors.as_ref().map_or(signature, generic::Signature::colors);
         #[cfg(not(feature = "extended-rendering"))]
         let clears = [clear];
         #[cfg(feature = "extended-rendering")]
@@ -137,7 +125,12 @@ impl Offscreen {
             // Clear values are indexed by dense framebuffer attachment, not
             // by fragment location. Load slots still occupy one entry each.
             for (value, init) in clears.iter_mut().zip(colors.init.iter().flatten()) {
-                value.color = vk::ClearColorValue { float32: init.clear };
+                use crate::gpu::abi::GpuClearColor as C;
+                value.color = match init.clear {
+                    C::Float(float32) => vk::ClearColorValue { float32 },
+                    C::Sint(int32) => vk::ClearColorValue { int32 },
+                    C::Uint(uint32) => vk::ClearColorValue { uint32 },
+                };
             }
         }
         for block in blocks {

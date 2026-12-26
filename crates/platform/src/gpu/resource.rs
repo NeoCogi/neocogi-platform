@@ -566,8 +566,16 @@ impl<B: NativeResources> ResourceManager<B> {
             return Err(RENDER_E_PERMISSION);
         }
         let size = B::image_size(image.as_ref());
-        let desc = GpuTextureDesc::sampled_2d(size, GpuTextureFormat::Rgba8Unorm, GpuBufferUpdate::Device);
-        let len = rgba_bytes(size)?;
+        #[cfg(feature = "extended-rendering")]
+        let (desc, len) = {
+            let desc = GpuTextureDesc::sampled_2d(size, B::image_format(&image), GpuBufferUpdate::Device);
+            (desc, desc.texture_bytes(MAX_IMAGE_BYTES as u64)? as usize)
+        };
+        #[cfg(not(feature = "extended-rendering"))]
+        let (desc, len) = (
+            GpuTextureDesc::sampled_2d(size, GpuTextureFormat::Rgba8Unorm, GpuBufferUpdate::Device),
+            rgba_bytes(size)?,
+        );
 
         let owner = domain.account.resource()?;
         let current = Rc::new(TextureVersion::<B> {

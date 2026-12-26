@@ -243,3 +243,29 @@ fn window_pass_requires_a_complete_presentable_frame() {
     color.store = GpuStore::Discard;
     assert_eq!(window_pass(pass).err(), Some(NC_E_INVALID_ARG));
 }
+
+/// Integer clear lanes never wrap on narrow or packed storage. Values that
+/// a chosen load operation ignores cannot invalidate an otherwise legal pass.
+#[test]
+fn integer_clears_reject_wrong_classes_and_out_of_range_components() {
+    use GpuTextureFormat as F;
+    use GpuClearColor as C;
+    let ops = |clear| GpuColorOps {
+        load: GpuLoad::Clear,
+        store: GpuStore::Store,
+        clear,
+    };
+    for (format, value) in [
+        (F::R8Uint, C::Uint([256; 4])),
+        (F::R16Sint, C::Sint([-32769; 4])),
+        (F::Rgb10A2Uint, C::Uint([0, 0, 0, 4])),
+    ] {
+        assert_eq!(clear_color(format, ops(value)), Err(NC_E_OUT_OF_RANGE));
+    }
+    for (format, value) in [(F::R8Uint, C::Sint([1; 4])), (F::R16Sint, C::Float([1.; 4])), (F::R8Unorm, C::Uint([0; 4]))] {
+        assert_eq!(clear_color(format, ops(value)), Err(NC_E_INVALID_ARG));
+        assert!(clear_color(format, GpuColorOps { load: GpuLoad::DontCare, ..ops(value) }).is_ok());
+    }
+    let id = C::Uint([u32::MAX; 4]);
+    assert_eq!(clear_color(F::R32Uint, ops(id)), Ok(id));
+}

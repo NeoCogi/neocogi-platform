@@ -82,16 +82,21 @@ pub(crate) fn create<B: crate::gpu::native::NativeResources>(
     if fragment.artifact.writes_depth && !domain.target.has_depth() {
         return Err(NC_E_INVALID_ARG);
     }
-    // All current targets store normalized colors. Validate the exact
-    // shader routing even when every component write is masked off.
+    // Check the numeric family and every stored component, including when
+    // the global write mask is zero. Extra shader lanes are discarded.
     #[cfg(feature = "extended-rendering")]
-    if fragment
-        .artifact
-        .outputs
-        .iter()
-        .any(|v| v.location >= 4 || v.shape.kind != ShaderScalar::Float32 || v.shape.components != 4)
-    {
-        return Err(RENDER_E_UNSUPPORTED);
+    for output in &fragment.artifact.outputs {
+        let slot = GpuAttachmentPoint::Color(output.location);
+        let format = domain.target.color_format(slot)?.info()?;
+        let scalar = match format.class {
+            GpuTextureClass::Float => ShaderScalar::Float32,
+            GpuTextureClass::Uint => ShaderScalar::Uint32,
+            GpuTextureClass::Sint => ShaderScalar::Sint32,
+            _ => return Err(NC_E_INVALID_ARG),
+        };
+        if output.shape.kind != scalar || output.shape.components < format.components {
+            return Err(RENDER_E_UNSUPPORTED);
+        }
     }
     // Output routing describes shader locations independently of the
     // component mask. A depth-only shader routes no colors.

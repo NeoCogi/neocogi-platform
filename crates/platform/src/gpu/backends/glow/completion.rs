@@ -21,6 +21,56 @@ impl Drop for Readback {
         }
     }
 }
+impl PixelRead {
+    /// ES guarantees RGBA for normalized storage and RGBA_INTEGER for
+    /// integer storage, even if the actual image has only one channel.
+    fn gl_encoding(self) -> (u32, u32, usize) {
+        use crate::gpu::abi::GpuTextureClass;
+        match self.format.info().expect("checked color encoding").class {
+            GpuTextureClass::Sint => (glow::RGBA_INTEGER, glow::INT, 16),
+            GpuTextureClass::Uint => (glow::RGBA_INTEGER, glow::UNSIGNED_INT, 16),
+            _ => (glow::RGBA, glow::UNSIGNED_BYTE, 4),
+        }
+    }
+
+    /// PixelRead checked the expanded PBO against the staging budget.
+    fn gl_len(self) -> usize {
+        self.rect.width as usize * self.rect.height as usize * self.gl_encoding().2
+    }
+
+    /// Extract the requested components in little-endian host storage.
+    /// Additional GL lanes and application pitch padding never overlap.
+    fn pack_gl(self, src: &[u8], dst: &mut [u8]) -> Result<(), String> {
+        use crate::gpu::abi::{GpuTextureFormat as F, PixelSlice, encode_pixels};
+        if matches!(self.format, F::Rgba8Unorm | F::Rgba8Srgb) {
+            return self.pack(src, self.row, dst);
+        }
+        if src.len() != self.gl_len() || dst.len() != self.len {
+            return Err("invalid GL pixel staging".into());
+        }
+        let (_, element, stride) = self.gl_encoding();
+        let info = self.format.info().map_err(|_| "invalid color encoding")?;
+        let n = info.components as usize;
+        for (row, data) in src.chunks_exact(stride * self.rect.width as usize).enumerate() {
+            let out = self.active_row(dst, row);
+            for (raw, pixel) in data.chunks_exact(stride).zip(out.chunks_exact_mut(info.bytes as usize)) {
+                let converted = if element == glow::UNSIGNED_BYTE {
+                    encode_pixels(PixelSlice::U8(&raw[..n]), self.format, pixel)
+                } else {
+                    let words: [u32; 4] = std::array::from_fn(|i| u32::from_ne_bytes(raw[i * 4..i * 4 + 4].try_into().expect("complete word")));
+                    if element == glow::UNSIGNED_INT {
+                        encode_pixels(PixelSlice::U32(&words[..n]), self.format, pixel)
+                    } else {
+                        encode_pixels(PixelSlice::I32(&words.map(|v| v as i32)[..n]), self.format, pixel)
+                    }
+                };
+                converted.map_err(|_| "invalid GL pixel result")?;
+            }
+        }
+        Ok(())
+    }
+}
+
 impl Readback {
     /// GLES needs a read-only mapping. A corrupt unmap invalidates even bytes
     /// that were already copied, so the caller must reject the entire result.
@@ -32,12 +82,12 @@ impl Readback {
             let ptr = self
                 .core
                 .dispatch()
-                .map_buffer_range(glow::PIXEL_PACK_BUFFER, 0, self.read.packed_len() as i32, glow::MAP_READ_BIT);
+                .map_buffer_range(glow::PIXEL_PACK_BUFFER, 0, self.read.gl_len() as i32, glow::MAP_READ_BIT);
             if ptr.is_null() {
                 return Err("could not map pixel buffer".into());
             }
-            let src = std::slice::from_raw_parts(ptr, self.read.packed_len());
-            let result = self.read.pack(src, self.read.row, bytes);
+            let src = std::slice::from_raw_parts(ptr, self.read.gl_len());
+            let result = self.read.pack_gl(src, bytes);
             if (self.core.unmap_buffer)(glow::PIXEL_PACK_BUFFER) == 0 {
                 return Err("GL pixel buffer contents invalidated".into());
             }
@@ -47,10 +97,10 @@ impl Readback {
     /// Browser contexts expose a checked copy instead of mapped pointers.
     #[cfg(target_arch = "wasm32")]
     fn copy(&self, bytes: &mut [u8]) -> Result<(), String> {
-        let mut src = crate::gpu::resource::zeroed(self.read.packed_len()).map_err(|_| "pixel readback allocation failed")?;
+        let mut src = crate::gpu::resource::zeroed(self.read.gl_len()).map_err(|_| "pixel readback allocation failed")?;
         // SAFETY: the bound pack buffer contains exactly this many copied bytes.
         unsafe { self.core.dispatch().get_buffer_sub_data(glow::PIXEL_PACK_BUFFER, 0, &mut src) };
-        self.read.pack(&src, self.read.row, bytes)
+        self.read.pack_gl(&src, bytes)
     }
 }
 use crate::gpu::native::Fence;
@@ -109,7 +159,7 @@ impl CompletionFence {
                 read,
             };
             gl.bind_buffer(glow::PIXEL_PACK_BUFFER, Some(pixels.pack));
-            gl.buffer_data_size(glow::PIXEL_PACK_BUFFER, read.packed_len() as i32, glow::STREAM_READ);
+            gl.buffer_data_size(glow::PIXEL_PACK_BUFFER, read.gl_len() as i32, glow::STREAM_READ);
             restore();
             pixels
         };
@@ -158,15 +208,8 @@ impl CompletionFence {
                 for (name, value) in names.into_iter().zip([1, 0, 0, 0]) {
                     gl.pixel_store_i32(name, value);
                 }
-                gl.read_pixels(
-                    rect.x,
-                    rect.y,
-                    rect.width,
-                    rect.height,
-                    glow::RGBA,
-                    glow::UNSIGNED_BYTE,
-                    glow::PixelPackData::BufferOffset(0),
-                );
+                let (channels, element, _) = pixels.read.gl_encoding();
+                gl.read_pixels(rect.x, rect.y, rect.width, rect.height, channels, element, glow::PixelPackData::BufferOffset(0));
                 for (name, value) in names.into_iter().zip(saved) {
                     gl.pixel_store_i32(name, value);
                 }

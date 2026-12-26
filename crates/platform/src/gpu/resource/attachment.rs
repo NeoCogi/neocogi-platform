@@ -82,13 +82,9 @@ impl Target {
         crate::gpu::blit::color_mask(&self.colors)
     }
 }
-/// RGBA8 is renderable and blendable by every native image driver.
-pub(crate) fn renderable(format: GpuTextureFormat, dimension: GpuTextureDimension, samples: u32) -> bool {
-    format == GpuTextureFormat::Rgba8Unorm && dimension == GpuTextureDimension::D2 && samples == 1
-}
 /// Shared descriptor validation for host creation and capability queries.
 /// Only known writers can create an allocation with transfer destinations.
-pub(crate) fn validate(desc: GpuAttachmentDesc, limits: &GpuLimits) -> Result<(), NcStatus> {
+pub(crate) fn validate(desc: GpuAttachmentDesc, limits: &GpuLimits, color: Option<crate::gpu::native::ColorLimits>) -> Result<(), NcStatus> {
     let d = desc.texture;
     if desc.samples == 0 || !d.usage.valid() || d.update != GpuBufferUpdate::Device || !d.usage.contains(GpuTextureUsage::RENDER_ATTACHMENT) {
         return Err(NC_E_INVALID_ARG);
@@ -99,7 +95,9 @@ pub(crate) fn validate(desc: GpuAttachmentDesc, limits: &GpuLimits) -> Result<()
         || d.width > limits.max_2d
         || d.height > limits.max_2d
         || d.mip_count != 1
-        || !renderable(d.format, d.dimension, desc.samples)
+        || d.dimension != GpuTextureDimension::D2
+        || desc.samples != 1
+        || color.is_none_or(|c| d.width > c.extent[0] || d.height > c.extent[1])
         || d.usage.contains(GpuTextureUsage::COPY_SRC)
         || d.usage.contains(GpuTextureUsage::COPY_DST)
     {
@@ -143,8 +141,9 @@ impl<B: NativeResources> ResourceManager<B> {
         identity: DriverIdentity,
         desc: GpuAttachmentDesc,
         limits: &GpuLimits,
+        color: Option<crate::gpu::native::ColorLimits>,
     ) -> Result<ComArc<IRenderAttachmentAbi>, NcStatus> {
-        validate(desc, limits)?;
+        validate(desc, limits, color)?;
         let key = self.content_key()?;
         let lifetime = self.attachments.registration();
         let marker = Rc::downgrade(&lifetime);

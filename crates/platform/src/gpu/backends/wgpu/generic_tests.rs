@@ -870,11 +870,7 @@ fn native_slots_reuse_variants_reject_other_devices_and_release_without_submissi
             other
                 .admit(
                     &first,
-                    crate::gpu::backends::wgpu::generic::Signature {
-                        format: wgpu::TextureFormat::Rgba8Unorm,
-                        depth: false,
-                        mask: 1
-                    }
+                    crate::gpu::backends::wgpu::generic::Signature::single(wgpu::TextureFormat::Rgba8Unorm, false)
                 )
                 .is_err()
         );
@@ -1097,6 +1093,10 @@ fn gl_adapter_preserves_flat_primitive_order() {
     let mut executor =
         crate::gpu::backends::wgpu::generic::Executor::new(Core::with_flags(native.clone(), queue.clone(), adapter.get_downlevel_capabilities().flags));
     assert_eq!(<Backend as crate::gpu::native::NativeResources>::color_targets(&executor.core), 1);
+    let color = |format| <Backend as crate::gpu::native::NativeResources>::color_limits(&executor.core, format).is_some();
+    assert!(color(GpuTextureFormat::Rgba8Unorm));
+    assert!(!color(GpuTextureFormat::R8Uint));
+    assert!(!color(GpuTextureFormat::R32Uint));
     let mut gpu = Fixture::new(executor.core.clone()).unwrap();
     gpu.set_stream_limit(executor.core.max_streams());
     let group = gpu

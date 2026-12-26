@@ -1486,6 +1486,8 @@ struct GpuLimits {
     max_render_height: u32,
     /// Simultaneous color attachment slots.
     max_color_targets: u32,
+    /// Combined physical color bytes per pixel sample, zero when unrestricted.
+    max_color_attachment_bytes_per_sample: u32,
     /// Maximum samples on a user-created image.
     max_samples: u32,
     /// Maximum logical byte length of a linear resource.

@@ -158,6 +158,10 @@ impl<B: NativeResources> TestDevice<B> {
             sampled_formats: capabilities::SampledFormats::probe::<B>(&core),
             limits: GpuLimits {
                 #[cfg(feature = "extended-rendering")]
+                max_color_targets: B::color_targets(&core).min(4),
+                #[cfg(feature = "extended-rendering")]
+                max_color_attachment_bytes_per_sample: B::color_byte_limit(&core),
+                #[cfg(feature = "extended-rendering")]
                 max_render_width,
                 #[cfg(feature = "extended-rendering")]
                 max_render_height,
@@ -495,6 +499,7 @@ fn initial_capabilities_distinguish_unsupported_operations_from_invalid_tags() {
                 || (cfg!(any(feature = "glow", feature = "webgl")) && i == GpuFeature::Dither.0)
                 || (!cfg!(feature = "wgpu") && (i == GpuFeature::IntegerTextureSampling.0 || i == GpuFeature::RasterizerDiscard.0))
                 || i == GpuFeature::BlendConstant.0
+                || i == GpuFeature::MixedAttachmentBlend.0
                 || i == GpuFeature::Discard.0
                 || i == GpuFeature::FragmentDepth.0
                 || i == GpuFeature::DepthRange.0
@@ -671,10 +676,10 @@ fn resource_capabilities_are_detached_and_bound_to_the_active_profile() {
                         GpuSupport::Unsupported
                     }
                 );
-                for op in [row.attachment, row.blend] {
-                    let attachment = cfg!(feature = "extended-rendering") && format == F::Rgba8Unorm && dimension == D::D2 && samples == 1;
-                    assert_eq!(op, if attachment { GpuSupport::Native } else { GpuSupport::Unsupported });
-                }
+                let color = cfg!(feature = "extended-rendering") && info.color_renderable && dimension == D::D2 && samples == 1 && (yes || expanded);
+                let supported = |active| if active { GpuSupport::Native } else { GpuSupport::Unsupported };
+                assert_eq!(row.attachment, supported(color));
+                assert_eq!(row.blend, supported(color && !integer));
             }
         }
     }

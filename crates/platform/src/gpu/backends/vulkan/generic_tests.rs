@@ -201,14 +201,10 @@ impl Target {
     /// Constructs a tiny native color/depth/readback session with explicit transfer dependencies.
     fn new(core: Rc<Core>, width: u32, height: u32) -> Self {
         let extent = vk::Extent2D { width, height };
-        let signature = Signature {
-            mask: 1,
-            color: vk::Format::R8G8B8A8_UNORM,
-            depth: Some(vk::Format::D32_SFLOAT),
-        };
+        let signature = Signature::single(vk::Format::R8G8B8A8_UNORM, Some(vk::Format::D32_SFLOAT));
         let color = Image::new(
             &core,
-            signature.color,
+            signature.colors[0],
             vk::ImageUsageFlags::COLOR_ATTACHMENT | vk::ImageUsageFlags::TRANSFER_SRC,
             vk::ImageAspectFlags::COLOR,
             extent,
@@ -1163,11 +1159,7 @@ fn private_output_uses_production_pass_upload_and_completion_paths() {
         .prepare(
             &gpu.block_snapshot(owner.as_com_ref()).unwrap(),
             output_session.render_pass,
-            Signature {
-                mask: 1,
-                color: vk::Format::R8G8B8A8_UNORM,
-                depth: None,
-            },
+            Signature::single(vk::Format::R8G8B8A8_UNORM, None),
         )
         .unwrap();
     drop(owner);
@@ -1271,11 +1263,7 @@ fn unsubmitted_variants_reuse_native_objects_and_reject_other_cores() {
     let mut executor = Executor::new(core.clone()).unwrap();
     let target = Target::new(core.clone(), 8, 8);
     let output = crate::gpu::backends::vulkan::offscreen::Offscreen::new(&core).unwrap();
-    let offscreen = Signature {
-        mask: 1,
-        color: vk::Format::R8G8B8A8_UNORM,
-        depth: None,
-    };
+    let offscreen = Signature::single(vk::Format::R8G8B8A8_UNORM, None);
     let mut gpu = crate::gpu::testing::TestDevice::<crate::gpu::backends::vulkan::Backend>::new(core.clone()).unwrap();
     let domain = gpu
         .group(

@@ -11,10 +11,13 @@ pub(crate) struct WindowCapture<F> {
     pub(crate) fence: Option<F>,
 }
 
-/// A single, nonempty RGBA8 rectangle. Native scratch rows may have a
+/// A single, nonempty color rectangle. Native scratch rows may have a
 /// different pitch. Only active bytes are ever exposed to a caller.
 #[derive(Clone, Copy, Debug)]
 pub(crate) struct PixelRead {
+    /// GL driver transfers can have more channels or bytes than the host.
+    #[cfg(any(feature = "glow", feature = "webgl"))]
+    pub(crate) format: GpuTextureFormat,
     /// Top-left rectangle relative to the stored subresource.
     pub(crate) rect: Rect,
     /// Number of active bytes per row.
@@ -34,6 +37,11 @@ impl PixelRead {
     /// Reuse the texture footprint checks, including slice pitch and
     /// checked additions, before any backend allocates staging storage.
     pub(crate) fn new(size: Size, rect: Rect, layout: GpuImageLayout) -> Result<Self, NcStatus> {
+        Self::color(size, GpuTextureFormat::Rgba8Unorm, rect, layout)
+    }
+    /// The application receives exact canonical texels regardless of the
+    /// physical staging row alignment or GL transfer format.
+    pub(crate) fn color(size: Size, format: GpuTextureFormat, rect: Rect, layout: GpuImageLayout) -> Result<Self, NcStatus> {
         if rect.x < 0 || rect.y < 0 || rect.width <= 0 || rect.height <= 0 {
             return Err(NC_E_INVALID_ARG);
         }
@@ -46,11 +54,22 @@ impl PixelRead {
             height: rect.height as u32,
             depth: 1,
         };
-        let footprint = GpuAttachmentDesc::color(size).texture.footprint(region, layout)?;
+        let footprint = GpuTextureDesc::sampled_2d(size, format, GpuBufferUpdate::Device).footprint(region, layout)?;
+        #[cfg(any(feature = "glow", feature = "webgl"))]
+        {
+            // GLES reads four native 32-bit integers for an integer texel.
+            // Bound the PBO and the host result separately before allocation.
+            let bytes = if format.info()?.class == GpuTextureClass::Float { 4 } else { 16 };
+            if rect.width as u64 * rect.height as u64 * bytes > MAX_IMAGE_BYTES as u64 {
+                return Err(NC_E_OUT_OF_RANGE);
+            }
+        }
         if footprint.image_end > MAX_IMAGE_BYTES as u64 {
             return Err(NC_E_OUT_OF_RANGE);
         }
         Ok(Self {
+            #[cfg(any(feature = "glow", feature = "webgl"))]
+            format,
             rect,
             row: footprint.row_data as usize,
             offset: layout.offset as usize,
@@ -85,9 +104,17 @@ impl PixelRead {
     }
 
     /// Byte count for native copies into a tightly packed allocation.
-    #[cfg(any(test, not(feature = "wgpu")))]
+    #[cfg(any(test, feature = "vulkan"))]
     pub(crate) fn packed_len(self) -> usize {
         self.row * self.rect.height as usize
+    }
+
+    /// Address one active logical row during GL component conversion.
+    #[cfg(any(feature = "glow", feature = "webgl"))]
+    pub(crate) fn active_row(self, dst: &mut [u8], row: usize) -> &mut [u8] {
+        let i = if self.invert { self.rect.height as usize - 1 - row } else { row };
+        let start = self.offset + i * self.pitch;
+        &mut dst[start..start + self.row]
     }
 
     /// The device reserved and zeroed the result before submitting work.

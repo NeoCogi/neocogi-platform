@@ -22,8 +22,10 @@ use std::{
 };
 
 /// Exact native storage for a canonical color payload.
-fn sampled_format(format: GpuTextureFormat) -> Option<vk::Format> {
+pub(super) fn sampled_format(format: GpuTextureFormat) -> Option<vk::Format> {
     Some(match format {
+        #[cfg(feature = "extended-rendering")]
+        GpuTextureFormat::Rgb8Unorm => vk::Format::R8G8B8_UNORM,
         GpuTextureFormat::Rgba8Unorm => vk::Format::R8G8B8A8_UNORM,
         GpuTextureFormat::Rgba8Srgb => vk::Format::R8G8B8A8_SRGB,
         #[cfg(feature = "extended-rendering")]
@@ -264,28 +266,50 @@ impl NativeResources for Backend {
     }
     #[cfg(feature = "extended-rendering")]
     fn render_extent(core: &Self::Core) -> [u32; 2] {
-        // SAFETY: this immutable query uses the physical device and instance
-        // that own the live rendering context, with the output allocation flags.
+        Self::color_limits(core, GpuTextureFormat::Rgba8Unorm).map_or([0; 2], |color| color.extent)
+    }
+
+    #[cfg(feature = "extended-rendering")]
+    fn color_limits(core: &Self::Core, format: GpuTextureFormat) -> Option<crate::gpu::native::ColorLimits> {
+        let mut color = crate::gpu::native::ColorLimits::new(format, core.framebuffer_extent())?;
+        let native = sampled_format(format)?;
+        let mut required = vk::FormatFeatureFlags::COLOR_ATTACHMENT
+            | vk::FormatFeatureFlags::SAMPLED_IMAGE
+            | vk::FormatFeatureFlags::TRANSFER_SRC
+            | vk::FormatFeatureFlags::TRANSFER_DST;
+        if color.blend {
+            required |= vk::FormatFeatureFlags::COLOR_ATTACHMENT_BLEND | vk::FormatFeatureFlags::SAMPLED_IMAGE_FILTER_LINEAR;
+        }
+        // SAFETY: both queries target the live instance's selected physical
+        // device and use the exact flags required by the private destinations.
         let properties = unsafe {
+            let flags = core
+                .instance
+                .get_physical_device_format_properties(core.physical, native)
+                .optimal_tiling_features;
+            if !flags.contains(required) {
+                return None;
+            }
             core.instance.get_physical_device_image_format_properties(
                 core.physical,
-                vk::Format::R8G8B8A8_UNORM,
+                native,
                 vk::ImageType::TYPE_2D,
                 vk::ImageTiling::OPTIMAL,
                 super::output_usage(),
                 vk::ImageCreateFlags::empty(),
             )
         };
-        let Ok(properties) = properties else { return [0; 2] };
+        let properties = properties.ok()?;
         if properties.max_array_layers == 0
             || properties.max_mip_levels == 0
             || properties.max_extent.depth == 0
             || !properties.sample_counts.contains(vk::SampleCountFlags::TYPE_1)
         {
-            return [0; 2];
+            return None;
         }
-        let [w, h] = core.framebuffer_extent();
-        [w.min(properties.max_extent.width), h.min(properties.max_extent.height)]
+        let [w, h] = color.extent;
+        color.extent = [w.min(properties.max_extent.width), h.min(properties.max_extent.height)];
+        Some(color)
     }
 
     #[cfg(feature = "extended-rendering")]
@@ -402,6 +426,10 @@ impl NativeResources for Backend {
     }
     fn image_core(image: &Texture) -> &Rc<Core> {
         &image.native.core
+    }
+    #[cfg(feature = "extended-rendering")]
+    fn image_format(image: &Texture) -> GpuTextureFormat {
+        image.format
     }
     fn image_size(image: &Texture) -> Size {
         image.size
@@ -992,6 +1020,9 @@ impl Drop for Image {
 
 /// Sender-free image packet shares raw storage without retaining a source version or public image.
 pub struct TextureAllocation {
+    /// Canonical host encoding for snapshots and immutable group imports.
+    #[cfg(feature = "extended-rendering")]
+    format: GpuTextureFormat,
     /// Shared raw image owner contains neither a sender nor a logical source.
     pub(in crate::gpu::backends::vulkan) native: Rc<Image>,
     /// Immutable admitted extent of this exact native allocation.
@@ -1016,19 +1047,43 @@ notifying!(Sampler, SamplerAllocation);
 pub struct Signature {
     /// Active output locations. Subpass references include interior holes.
     pub(in crate::gpu::backends::vulkan) mask: u8,
-    /// Shared normalized color attachment format.
-    pub(in crate::gpu::backends::vulkan) color: vk::Format,
+    /// Physical encodings in fragment location order.
+    pub(super) colors: [vk::Format; 4],
+    /// Integer attachments always disable blending, even in a mixed pass.
+    #[cfg(feature = "extended-rendering")]
+    integers: u8,
     /// Optional host depth attachment; callers cannot add one.
     pub(in crate::gpu::backends::vulkan) depth: Option<vk::Format>,
 }
 impl Signature {
-    /// Every selected offscreen image currently has a normalized RGBA view.
-    #[cfg(feature = "extended-rendering")]
-    pub(super) fn colors(mask: u8) -> Self {
+    /// One normalized color for ordinary images and window rendering.
+    pub(super) fn single(color: vk::Format, depth: Option<vk::Format>) -> Self {
         Self {
-            color: vk::Format::R8G8B8A8_UNORM,
+            mask: 1,
+            colors: [color, vk::Format::UNDEFINED, vk::Format::UNDEFINED, vk::Format::UNDEFINED],
+            depth,
+            #[cfg(feature = "extended-rendering")]
+            integers: 0,
+        }
+    }
+    /// Native images and attachment references use exactly this format map.
+    #[cfg(feature = "extended-rendering")]
+    pub(super) fn colors(set: &crate::gpu::blit::ColorSet<Texture>) -> Self {
+        let mut integers = 0u8;
+        let colors = std::array::from_fn(|i| {
+            let Some(init) = &set.init[i] else {
+                return vk::Format::UNDEFINED;
+            };
+            if !matches!(init.clear, GpuClearColor::Float(_)) {
+                integers |= 1 << i;
+            }
+            sampled_format(init.format).expect("allocated output format")
+        });
+        Self {
+            mask: set.mask(),
+            colors,
             depth: None,
-            mask,
+            integers,
         }
     }
     /// Pipeline attachment state has the same span as the subpass references.
@@ -1628,8 +1683,14 @@ impl Executor {
     }
     /// Wrap actual same-core native pixels without retaining any public COM image or source version.
     pub(in crate::gpu::backends::vulkan) fn own_image(&self, native: Rc<Image>, size: Size, charge: Option<BackingCharge>) -> Rc<Texture> {
+        self.own_color(native, size, charge, GpuTextureFormat::Rgba8Unorm)
+    }
+    /// Host snapshots retain their logical encoding across native ownership changes.
+    pub(super) fn own_color(&self, native: Rc<Image>, size: Size, charge: Option<BackingCharge>, _format: GpuTextureFormat) -> Rc<Texture> {
         Rc::new(Texture {
             owner: Some(TextureAllocation {
+                #[cfg(feature = "extended-rendering")]
+                format: _format,
                 native,
                 size,
                 _charge: charge,
@@ -1668,6 +1729,8 @@ impl Executor {
         self.upload_image_storage(native.clone(), staging.clone(), desc, false, charge.clone(), None)?;
         Ok(Rc::new(Texture {
             owner: Some(TextureAllocation {
+                #[cfg(feature = "extended-rendering")]
+                format: desc.format,
                 native,
                 size,
                 _charge: charge,
@@ -2082,10 +2145,15 @@ impl Executor {
         }];
         #[cfg(feature = "extended-rendering")]
         let colors: [_; 4] = std::array::from_fn(|i| {
-            if state.blend.color_outputs & signature.mask & (1 << i) == 0 {
-                color[0].color_write_mask(vk::ColorComponentFlags::empty())
+            let color = if signature.integers & (1 << i) != 0 {
+                color[0].blend_enable(false)
             } else {
                 color[0]
+            };
+            if state.blend.color_outputs & signature.mask & (1 << i) == 0 {
+                color.color_write_mask(vk::ColorComponentFlags::empty())
+            } else {
+                color
             }
         });
         #[cfg(feature = "extended-rendering")]

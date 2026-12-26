@@ -919,6 +919,12 @@ impl<B: crate::gpu::native::NativeResources> Recorder<B> {
         if !self.domain.permissions.clear_color || self.domain.permissions.color_slots & 1 == 0 {
             return Err(RENDER_E_PERMISSION);
         }
+        // This regional operation carries normalized RGBA bytes. Integer
+        // targets use their own signed or unsigned pass initialization.
+        #[cfg(feature = "extended-rendering")]
+        if self.domain.target.color_format(GpuAttachmentPoint::Color(0))?.info()?.class != GpuTextureClass::Float {
+            return Err(RENDER_E_UNSUPPORTED);
+        }
         let charge = CommandCharge {
             _charge: self.domain.account.pending(std::mem::size_of::<Command<B>>())?,
         };

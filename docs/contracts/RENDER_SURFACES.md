@@ -118,7 +118,7 @@ quotas and native allocations are checked by the operations that consume them.
 | --- | --- | --- | --- |
 | `RenderSurfaceDesc::Framebuffer` | `host.surface_size(surface)` observes physical pixels | `device.render_window(info, stream)` | Window depth attachment |
 | `RenderSurfaceDesc::Image(Size)` | Bounded nonnegative physical pixels | `host.render_image(surface, info, stream)` | Color only. Depth permissions reject at group creation |
-| `IRenderTargets::create_target` | Fixed extent shared by [selected attachments](GPU_RENDERING.md#explicit-offscreen-targets) | `targets.submit_result(surface, pass, stream)` | Up to four color locations. Depth permissions reject at group creation |
+| `IRenderTargets::create_target` | Fixed extent shared by [selected attachments](GPU_RENDERING.md#explicit-offscreen-targets) | `targets.submit_result(surface, pass, stream)` | Up to four normalized or integer colors. Depth permissions reject at group creation |
 
 The device owns framebuffer acquisition, the initial whole-frame clear and
 presentation. View commands join its normal order. Regional clears affect

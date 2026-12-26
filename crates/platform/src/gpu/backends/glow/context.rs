@@ -345,6 +345,12 @@ impl Core {
             ("glLineWidth", std::ptr::null()),
             #[cfg(feature = "extended-rendering")]
             ("glBlitFramebuffer", std::ptr::null()),
+            #[cfg(feature = "extended-rendering")]
+            ("glClearBufferfv", std::ptr::null()),
+            #[cfg(feature = "extended-rendering")]
+            ("glClearBufferiv", std::ptr::null()),
+            #[cfg(feature = "extended-rendering")]
+            ("glClearBufferuiv", std::ptr::null()),
             #[cfg(any(feature = "extended-rendering", test, feature = "test-support"))]
             ("glReadBuffer", std::ptr::null()),
             #[cfg(any(feature = "extended-rendering", test, feature = "test-support"))]

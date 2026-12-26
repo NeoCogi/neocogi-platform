@@ -20,6 +20,44 @@ use std::{
     },
 };
 use super::{Core, Image, ImageAllocation};
+/// The DX12 backend of wgpu-hal 30 converts all four clear values to f32
+/// for ClearRenderTargetView. It cannot preserve a 32-bit integer ID.
+/// wgpu GL reads back using the texture's external upload pair. On ES
+/// contexts a reduced channel count or narrow integer read depends on
+/// implementation-specific support. Only admit portable RGBA reads.
+/// This restricts framebuffer attachment only. Texture loads remain exact.
+#[cfg(feature = "extended-rendering")]
+fn exact_color_io(backend: wgpu::Backend, format: wgpu::TextureFormat) -> bool {
+    use wgpu::TextureFormat as F;
+    match backend {
+        wgpu::Backend::Dx12 => !matches!(format, F::R32Uint | F::R32Sint | F::Rg32Uint | F::Rg32Sint | F::Rgba32Uint | F::Rgba32Sint),
+        wgpu::Backend::Gl => matches!(format, F::Rgba8Unorm | F::Rgba8UnormSrgb | F::Rgba32Uint | F::Rgba32Sint),
+        _ => true,
+    }
+}
+
+/// Check the backend restriction independently of the installed adapter.
+#[cfg(all(test, feature = "extended-rendering"))]
+#[test]
+fn integer_attachments_require_exact_clears() {
+    use wgpu::{Backend as B, TextureFormat as F};
+    for format in [F::R32Uint, F::R32Sint, F::Rg32Uint, F::Rg32Sint, F::Rgba32Uint, F::Rgba32Sint] {
+        assert!(!exact_color_io(B::Dx12, format));
+        for backend in [B::Vulkan, B::Metal] {
+            assert!(exact_color_io(backend, format));
+        }
+    }
+    for format in [F::Rgba8Unorm, F::Rgba8UnormSrgb, F::Rgba32Uint, F::Rgba32Sint] {
+        assert!(exact_color_io(B::Gl, format));
+    }
+    for format in [F::R8Uint, F::Rg32Uint, F::R32Sint, F::Rgba16Sint, F::Rgb10a2Uint] {
+        assert!(!exact_color_io(B::Gl, format));
+    }
+    for format in [F::Rgba8Unorm, F::R16Sint, F::Rg16Uint, F::Rgba16Sint, F::Rgb10a2Uint] {
+        assert!(exact_color_io(B::Dx12, format));
+    }
+}
+
 /// Exact native storage for a canonical color payload.
 fn sampled_format(format: GpuTextureFormat) -> Option<wgpu::TextureFormat> {
     Some(match format {
@@ -134,23 +172,36 @@ pub struct Preparation<'a> {
 /// Physical pass compatibility, including holes in the fragment interface.
 #[derive(Clone, Copy, Eq, PartialEq, Hash)]
 pub(super) struct Signature {
-    /// Actual window or offscreen color encoding.
-    pub(super) format: wgpu::TextureFormat,
+    /// Physical format at each output location, including inactive slots.
+    pub(super) colors: [Option<wgpu::TextureFormat>; 4],
     /// Presence of the host depth attachment.
     pub(super) depth: bool,
-    /// Bit i selects location i. No other location has a native view.
-    pub(super) mask: u8,
 }
 impl Signature {
+    /// A normal window or convenience image has one attachment.
+    pub(super) fn single(format: wgpu::TextureFormat, depth: bool) -> Self {
+        Self {
+            colors: [Some(format), None, None, None],
+            depth,
+        }
+    }
     /// A target with no corresponding output must have an empty write mask.
     /// Retain its format for render-pass compatibility, even for a clear.
     fn targets(self, outputs: u8, writes: wgpu::ColorWrites, blend: Option<wgpu::BlendState>) -> Vec<Option<wgpu::ColorTargetState>> {
-        (0..u8::BITS - self.mask.leading_zeros())
-            .map(|i| {
+        let span = self.colors.iter().rposition(Option::is_some).map_or(0, |i| i + 1);
+        self.colors[..span]
+            .iter()
+            .enumerate()
+            .map(|(i, &color)| {
+                let format = color?;
                 let active = outputs & (1 << i) != 0;
-                (self.mask & (1 << i) != 0).then_some(wgpu::ColorTargetState {
-                    format: self.format,
-                    blend: if active { blend } else { None },
+                let integer = matches!(
+                    format.sample_type(None, None),
+                    Some(wgpu::TextureSampleType::Uint | wgpu::TextureSampleType::Sint)
+                );
+                Some(wgpu::ColorTargetState {
+                    format,
+                    blend: if active && !integer { blend } else { None },
                     write_mask: if active { writes } else { wgpu::ColorWrites::empty() },
                 })
             })
@@ -222,16 +273,35 @@ impl NativeResources for Backend {
     #[cfg(feature = "extended-rendering")]
     fn color_targets(core: &Self::Core) -> u32 {
         let limits = core.device.limits();
-        // Equal RGBA8 attachments incur no inter-attachment padding.
-        let cost = wgpu::TextureFormat::Rgba8Unorm.target_pixel_byte_cost().expect("renderable color format");
         // wgpu-hal 30 GLES attaches by location but compacts the list
         // before applying clear values and color masks. Do not advertise
         // locations whose contents could be silently redirected.
         if core.independent_blend && core.device.adapter_info().backend != wgpu::Backend::Gl {
-            limits.max_color_attachments.min(limits.max_color_attachment_bytes_per_sample / cost)
+            limits.max_color_attachments
         } else {
             1
         }
+    }
+    #[cfg(feature = "extended-rendering")]
+    fn color_byte_limit(core: &Self::Core) -> u32 {
+        core.device.limits().max_color_attachment_bytes_per_sample
+    }
+    #[cfg(feature = "extended-rendering")]
+    fn color_limits(core: &Self::Core, format: GpuTextureFormat) -> Option<crate::gpu::native::ColorLimits> {
+        let mut limits = crate::gpu::native::ColorLimits::new(format, Self::render_extent(core))?;
+        let native = sampled_format(format)?;
+        if !exact_color_io(core.device.adapter_info().backend, native) {
+            return None;
+        }
+        let features = native.guaranteed_format_features(core.device.features());
+        let usage =
+            wgpu::TextureUsages::TEXTURE_BINDING | wgpu::TextureUsages::COPY_SRC | wgpu::TextureUsages::COPY_DST | wgpu::TextureUsages::RENDER_ATTACHMENT;
+        if !features.allowed_usages.contains(usage) || (limits.blend && !features.flags.contains(wgpu::TextureFormatFeatureFlags::BLENDABLE)) {
+            return None;
+        }
+        limits.bytes = native.target_pixel_byte_cost()?;
+        limits.alignment = native.target_component_alignment()?;
+        Some(limits)
     }
     #[cfg(feature = "extended-rendering")]
     fn render_extent(core: &Self::Core) -> [u32; 2] {
@@ -313,6 +383,10 @@ impl NativeResources for Backend {
     }
     fn image_core(image: &Image) -> &Rc<Core> {
         &image.core
+    }
+    #[cfg(feature = "extended-rendering")]
+    fn image_format(image: &Image) -> GpuTextureFormat {
+        image.format
     }
     fn image_size(image: &Image) -> Size {
         image.size
@@ -686,7 +760,7 @@ impl Executor {
     }
     /// Authenticate the core before any native operation, including a clear-only block.
     pub(in crate::gpu::backends::wgpu) fn prepare(&mut self, block: &Block, format: wgpu::TextureFormat, depth: bool) -> Result<PreparedBlock, String> {
-        self.prepare_for(block, Signature { format, depth, mask: 1 })
+        self.prepare_for(block, Signature::single(format, depth))
     }
     /// Use the destination signature for all pipelines, including regional clears.
     pub(super) fn prepare_for(&mut self, block: &Block, signature: Signature) -> Result<PreparedBlock, String> {
@@ -916,6 +990,14 @@ impl Executor {
             retired: self.retired_tx.clone(),
         }))
     }
+    /// Use the same validated format for the native view and later exports.
+    #[cfg(feature = "extended-rendering")]
+    pub(super) fn color_image(&mut self, size: Size, format: GpuTextureFormat) -> Result<Rc<Image>, String> {
+        let desc = GpuTextureDesc::sampled_2d(size, format, GpuBufferUpdate::Device);
+        let native = sampled_format(format).ok_or("unsupported wgpu color format")?;
+        self.preflight(Vec::new(), |executor| executor.create_image(desc, 0, native, None, None, true))
+    }
+
     /// Standalone ordinary/output construction owns initialization progress without a later frame.
     pub(in crate::gpu::backends::wgpu) fn image(
         &mut self,
@@ -990,6 +1072,8 @@ impl Executor {
                 allocation: Some(ImageAllocation {
                     core: core.clone(),
                     _texture: raw,
+                    #[cfg(feature = "extended-rendering")]
+                    format: desc.format,
                     view,
                     size,
                     _charge: charge,
