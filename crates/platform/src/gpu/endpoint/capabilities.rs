@@ -65,7 +65,7 @@ impl IGpuCapabilities for Capabilities {
         if cfg!(feature = "extended-rendering") && feature == GpuFeature::BufferMapping {
             return ComResult::Ok(GpuSupport::Emulated);
         }
-        if feature == GpuFeature::Fence {
+        if cfg!(feature = "extended-rendering") && feature == GpuFeature::Fence {
             return ComResult::Ok(GpuSupport::Native);
         }
         // Keep malformed integer tags distinct from recognized but unavailable requests.

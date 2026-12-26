@@ -48,7 +48,9 @@ use crate::gpu::{native_window::NativeWindow, attachment::OpenError};
 
 use crate::gpu::resource_guard::ResourceGuard;
 
+#[cfg(feature = "extended-rendering")]
 mod completion;
+#[cfg(feature = "extended-rendering")]
 pub(crate) use completion::CompletionFence;
 mod generic;
 mod offscreen;
@@ -321,6 +323,7 @@ impl VulkanRenderer {
     }
     /// New queue submissions require the full renderer lifecycle to remain usable.
     /// Previously issued proofs can still be observed after a presentation failure.
+    #[cfg(feature = "extended-rendering")]
     pub(crate) fn insert_fence(&self) -> Result<CompletionFence> {
         self.ensure_usable()?;
         CompletionFence::insert(self.core_ref().clone())

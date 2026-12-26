@@ -176,27 +176,27 @@ mod tests {
     use crate::gpu::{endpoint::fixture::TestDevice, testing};
     use neocogi_com_sdk::NC_OK;
 
-    /// Exercise inherited methods and all ownership checks across generated COM dispatch.
+    /// Exercise the optional projection and all ownership checks across generated COM dispatch.
     #[test]
     fn submission_is_device_local_and_repeatable() {
         let mut device = TestDevice::<testing::Backend>::new(testing::Core::new()).unwrap();
         let mut other = TestDevice::<testing::Backend>::new(testing::Core::new()).unwrap();
-        let handle = device.fence_result().into_result().unwrap();
+        let handle = device.completion().fence_result().into_result().unwrap();
         assert_eq!(handle.status().into_result(), Ok(NC_OK.code()));
         let work = handle.as_com_ref();
-        assert_eq!(other.poll(work).into_result(), Err(RENDER_E_OWNER));
-        assert_eq!(other.wait_gpu(work).into_result(), Err(RENDER_E_OWNER));
-        assert_eq!(other.completion_result(work).into_result().err(), Some(RENDER_E_OWNER));
-        device.wait_gpu(work).into_result().unwrap();
-        assert_eq!(device.wait(work, 0).into_result(), Ok(GpuCompletion::Pending));
-        assert_eq!(device.completion_result(work).into_result().err(), Some(RENDER_E_BUSY));
-        assert_eq!(device.poll(work).into_result(), Ok(GpuCompletion::Complete));
-        let result = device.completion_result(work).into_result().unwrap();
+        assert_eq!(other.completion().poll(work).into_result(), Err(RENDER_E_OWNER));
+        assert_eq!(other.completion().wait_gpu(work).into_result(), Err(RENDER_E_OWNER));
+        assert_eq!(other.completion().completion_result(work).into_result().err(), Some(RENDER_E_OWNER));
+        device.completion().wait_gpu(work).into_result().unwrap();
+        assert_eq!(device.completion().wait(work, 0).into_result(), Ok(GpuCompletion::Pending));
+        assert_eq!(device.completion().completion_result(work).into_result().err(), Some(RENDER_E_BUSY));
+        assert_eq!(device.completion().poll(work).into_result(), Ok(GpuCompletion::Complete));
+        let result = device.completion().completion_result(work).into_result().unwrap();
         assert_eq!(result.status().into_result(), Ok(NC_OK.code()));
         device.maintain_result().into_result().unwrap();
-        assert_eq!(device.poll(work).into_result(), Ok(GpuCompletion::Complete));
-        assert_eq!(identity(&device.completion_result(work).into_result().unwrap()), identity(&result));
-        device.wait_gpu(work).into_result().unwrap();
+        assert_eq!(device.completion().poll(work).into_result(), Ok(GpuCompletion::Complete));
+        assert_eq!(identity(&device.completion().completion_result(work).into_result().unwrap()), identity(&result));
+        device.completion().wait_gpu(work).into_result().unwrap();
         drop(device);
         assert_eq!(handle.status().into_result(), Ok(NC_OK.code()));
     }

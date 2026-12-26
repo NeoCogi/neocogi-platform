@@ -32,26 +32,11 @@ impl IRenderDevice for Device {
     fn render_window_result(&mut self, _info: RenderInfo, _stream: ComRef<'_, IRenderStreamAbi>) -> ComResult<ComArc<IRenderOutcomeAbi>, NcStatus> {
         ComResult::Err(NC_E_INVALID_ARG)
     }
-    fn create_texture_result(&mut self, _size: Size, _pixels: InitialGpuData<'_>) -> ComResult<ComBox<ITextureCreationResultAbi>, NcStatus> {
+    fn create_image_result(&mut self, _size: Size, _pixels: InitialGpuData<'_>) -> ComResult<ComBox<ITextureCreationResultAbi>, NcStatus> {
         ComResult::Err(NC_E_INVALID_ARG)
     }
 }
 impl IRenderHost for Device {
-    fn fence_result(&mut self) -> ComResult<ComBox<IGpuSubmissionAbi>, NcStatus> {
-        ComResult::Err(RENDER_E_UNSUPPORTED)
-    }
-    fn poll(&mut self, _: ComRef<'_, IGpuSubmissionAbi>) -> ComResult<GpuCompletion, NcStatus> {
-        ComResult::Err(RENDER_E_UNSUPPORTED)
-    }
-    fn wait(&mut self, _: ComRef<'_, IGpuSubmissionAbi>, _: u64) -> ComResult<GpuCompletion, NcStatus> {
-        ComResult::Err(RENDER_E_UNSUPPORTED)
-    }
-    fn wait_gpu(&mut self, _: ComRef<'_, IGpuSubmissionAbi>) -> ComResult<(), NcStatus> {
-        ComResult::Err(RENDER_E_UNSUPPORTED)
-    }
-    fn completion_result(&mut self, _: ComRef<'_, IGpuSubmissionAbi>) -> ComResult<ComArc<IRenderOutcomeAbi>, NcStatus> {
-        ComResult::Err(RENDER_E_UNSUPPORTED)
-    }
     fn maintain_result(&mut self) -> ComResult<ComArc<IRenderOutcomeAbi>, NcStatus> {
         ComResult::Err(NC_E_INVALID_ARG)
     }
@@ -93,7 +78,7 @@ impl IRenderHost for Device {
     fn prepare_texture_result(
         &mut self,
         _resources: ComRef<'_, IRenderResourcesAbi>,
-        _texture: ComRef<'_, IGpuBufferAbi>,
+        _texture: ComRef<'_, IGpuTextureAbi>,
     ) -> ComResult<ComArc<IRenderOutcomeAbi>, NcStatus> {
         ComResult::Err(NC_E_INVALID_ARG)
     }
@@ -105,18 +90,32 @@ impl IRenderEncoder for Device {
     fn capabilities(&self) -> ComResult<ComArc<IGpuCapabilitiesAbi>, NcStatus> {
         ComResult::Err(RENDER_E_UNSUPPORTED)
     }
-    fn create_static_buffer(
+    fn create_buffer(
         &mut self,
         _resources: ComRef<'_, IRenderResourcesAbi>,
         _desc: GpuBufferDesc,
-        _data: ComRef<'_, IGpuDataSourceAbi>,
+        _initial_data: ComOption<ComRef<'_, IGpuDataSourceAbi>>,
     ) -> ComResult<ComBox<IGpuBufferAbi>, NcStatus> {
         ComResult::Err(NC_E_INVALID_ARG)
     }
-    fn create_dynamic_buffer(&mut self, _resources: ComRef<'_, IRenderResourcesAbi>, _desc: GpuBufferDesc) -> ComResult<ComBox<IGpuBufferAbi>, NcStatus> {
+    fn create_texture(
+        &mut self,
+        _resources: ComRef<'_, IRenderResourcesAbi>,
+        _desc: GpuTextureDesc,
+        _initial_data: ComOption<ComRef<'_, IGpuDataSourceAbi>>,
+    ) -> ComResult<ComBox<IGpuTextureAbi>, NcStatus> {
         ComResult::Err(NC_E_INVALID_ARG)
     }
-    fn create_streamed_buffer(&mut self, _resources: ComRef<'_, IRenderResourcesAbi>, _desc: GpuBufferDesc) -> ComResult<ComBox<IGpuBufferAbi>, NcStatus> {
+    fn texture_info(&mut self, _texture: ComRef<'_, IGpuTextureAbi>) -> ComResult<GpuTextureDesc, NcStatus> {
+        ComResult::Err(NC_E_INVALID_ARG)
+    }
+    fn upload_texture(
+        &mut self,
+        _texture: ComMut<'_, IGpuTextureAbi>,
+        _region: GpuTextureRegion,
+        _layout: GpuImageLayout,
+        _data: ComRef<'_, IGpuDataSourceAbi>,
+    ) -> ComResult<(), NcStatus> {
         ComResult::Err(NC_E_INVALID_ARG)
     }
     fn create_sampler(&mut self, _resources: ComRef<'_, IRenderResourcesAbi>, _desc: GpuSamplerDesc) -> ComResult<ComBox<IGpuSamplerAbi>, NcStatus> {
@@ -140,13 +139,13 @@ impl IRenderEncoder for Device {
     ) -> ComResult<ComBox<IGpuPipelineAbi>, NcStatus> {
         ComResult::Err(NC_E_INVALID_ARG)
     }
-    fn buffer_info(&mut self, _buffer: ComRef<'_, IGpuBufferAbi>) -> ComResult<GpuBufferInfo, NcStatus> {
+    fn buffer_info(&mut self, _buffer: ComRef<'_, IGpuBufferAbi>) -> ComResult<GpuBufferDesc, NcStatus> {
         ComResult::Err(NC_E_INVALID_ARG)
     }
-    fn read(&mut self, _buffer: ComRef<'_, IGpuBufferAbi>, _output: NcOutputWriter<'_, u8>) -> ComResult<(), NcStatus> {
+    fn read_buffer(&mut self, _buffer: ComRef<'_, IGpuBufferAbi>, _output: NcOutputWriter<'_, u8>) -> ComResult<(), NcStatus> {
         ComResult::Err(NC_E_INVALID_ARG)
     }
-    fn upload(&mut self, _buffer: ComMut<'_, IGpuBufferAbi>, _data: NcCopyFromBufferOffset<'_, u8>) -> ComResult<(), NcStatus> {
+    fn upload_buffer(&mut self, _buffer: ComMut<'_, IGpuBufferAbi>, _data: NcCopyFromBufferOffset<'_, u8>) -> ComResult<(), NcStatus> {
         ComResult::Err(NC_E_INVALID_ARG)
     }
     fn begin_view(
@@ -201,7 +200,7 @@ impl IRenderEncoder for Device {
         _slot5: ComOption<ComRef<'_, IGpuBufferAbi>>,
         _slot6: ComOption<ComRef<'_, IGpuBufferAbi>>,
         _slot7: ComOption<ComRef<'_, IGpuBufferAbi>>,
-        _first_elements: [u32; 8],
+        _streams: [GpuVertexStreamInfo; 8],
         _ranges: NcCopyFromBufferOffset<'_, GpuDrawRange>,
     ) -> ComResult<ComBox<IGpuGeometryAbi>, NcStatus> {
         ComResult::Err(NC_E_INVALID_ARG)
@@ -217,7 +216,7 @@ impl IRenderEncoder for Device {
         _slot5: ComOption<ComRef<'_, IGpuBufferAbi>>,
         _slot6: ComOption<ComRef<'_, IGpuBufferAbi>>,
         _slot7: ComOption<ComRef<'_, IGpuBufferAbi>>,
-        _first_elements: [u32; 8],
+        _streams: [GpuVertexStreamInfo; 8],
         _ranges: NcCopyFromBufferOffset<'_, GpuDrawRange>,
         _usage: GpuBufferUpdate,
         _indices: NcCopyFromBufferOffset<'_, u16>,
@@ -235,7 +234,7 @@ impl IRenderEncoder for Device {
         _slot5: ComOption<ComRef<'_, IGpuBufferAbi>>,
         _slot6: ComOption<ComRef<'_, IGpuBufferAbi>>,
         _slot7: ComOption<ComRef<'_, IGpuBufferAbi>>,
-        _first_elements: [u32; 8],
+        _streams: [GpuVertexStreamInfo; 8],
         _ranges: NcCopyFromBufferOffset<'_, GpuDrawRange>,
         _usage: GpuBufferUpdate,
         _indices: NcCopyFromBufferOffset<'_, u32>,
@@ -253,7 +252,7 @@ impl IRenderEncoder for Device {
         _view: ComMut<'_, IRenderViewAbi>,
         _slot: u32,
         _buffer: ComRef<'_, IGpuBufferAbi>,
-        _first_element: u32,
+        _stream: GpuVertexStreamInfo,
     ) -> ComResult<(), NcStatus> {
         ComResult::Err(NC_E_INVALID_ARG)
     }
@@ -271,7 +270,7 @@ impl IRenderEncoder for Device {
         _view: ComMut<'_, IRenderViewAbi>,
         _stage: GpuShaderStage,
         _slot: u32,
-        _texture: ComRef<'_, IGpuBufferAbi>,
+        _texture: ComRef<'_, IGpuTextureAbi>,
         _sampler: ComRef<'_, IGpuSamplerAbi>,
     ) -> ComResult<(), NcStatus> {
         ComResult::Err(NC_E_INVALID_ARG)

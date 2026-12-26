@@ -36,11 +36,27 @@ fn snapshot(gpu: &mut Fixture, handle: &ComBox<IGpuGeometryAbi>) -> Rc<BufferVer
 fn distinct_streams_use_the_tightest_remaining_record_count() {
     let (mut gpu, _group, r) = setup(true);
     let a = gpu
-        .create_dynamic_buffer(r.as_com_ref(), GpuBufferDesc::Vertex { element_count: 5, stride: 252 })
+        .create_buffer(
+            r.as_com_ref(),
+            GpuBufferDesc {
+                byte_len: 1260,
+                usage: GpuBufferUsage::VERTEX,
+                update: GpuBufferUpdate::Dynamic,
+            },
+            neocogi_com_sdk::ComOption::None,
+        )
         .into_result()
         .unwrap();
     let b = gpu
-        .create_dynamic_buffer(r.as_com_ref(), GpuBufferDesc::Vertex { element_count: 8, stride: 8 })
+        .create_buffer(
+            r.as_com_ref(),
+            GpuBufferDesc {
+                byte_len: 64,
+                usage: GpuBufferUsage::VERTEX,
+                update: GpuBufferUpdate::Dynamic,
+            },
+            neocogi_com_sdk::ComOption::None,
+        )
         .into_result()
         .unwrap();
     let before = gpu.live_bytes(r.as_com_ref()).unwrap();
@@ -55,12 +71,20 @@ fn distinct_streams_use_the_tightest_remaining_record_count() {
             VertexStream {
                 slot: 0,
                 buffer: a.as_com_ref(),
-                first_element: first,
+                stream: GpuVertexStreamInfo {
+                    offset: u64::from(first) * 252,
+                    stride: 252,
+                    element_count: 5u32.saturating_sub(first).max(1),
+                },
             },
             VertexStream {
                 slot: 7,
                 buffer: b.as_com_ref(),
-                first_element: second,
+                stream: GpuVertexStreamInfo {
+                    offset: u64::from(second) * 8,
+                    stride: 8,
+                    element_count: 8u32.saturating_sub(second).max(1),
+                },
             },
         ];
         let desc = GeometryDesc::IndexedU16 {
@@ -87,23 +111,39 @@ fn distinct_streams_use_the_tightest_remaining_record_count() {
 fn direct_ranges_accept_the_exact_end_and_reject_one_past_it() {
     let (mut gpu, _group, r) = setup(true);
     let a = gpu
-        .create_dynamic_buffer(r.as_com_ref(), GpuBufferDesc::Vertex { element_count: 8, stride: 4 })
+        .create_buffer(
+            r.as_com_ref(),
+            GpuBufferDesc {
+                byte_len: 32,
+                usage: GpuBufferUsage::VERTEX,
+                update: GpuBufferUpdate::Dynamic,
+            },
+            neocogi_com_sdk::ComOption::None,
+        )
         .into_result()
         .unwrap();
     let b = gpu
-        .create_dynamic_buffer(r.as_com_ref(), GpuBufferDesc::Vertex { element_count: 5, stride: 8 })
+        .create_buffer(
+            r.as_com_ref(),
+            GpuBufferDesc {
+                byte_len: 40,
+                usage: GpuBufferUsage::VERTEX,
+                update: GpuBufferUpdate::Dynamic,
+            },
+            neocogi_com_sdk::ComOption::None,
+        )
         .into_result()
         .unwrap();
     let streams = [
         VertexStream {
             slot: 0,
             buffer: a.as_com_ref(),
-            first_element: 2,
+            stream: GpuVertexStreamInfo { offset: 8, stride: 4, element_count: 6 },
         },
         VertexStream {
             slot: 7,
             buffer: b.as_com_ref(),
-            first_element: 1,
+            stream: GpuVertexStreamInfo { offset: 8, stride: 8, element_count: 4 },
         },
     ];
     for (inputs, end) in [(&streams[..], 4), (&[][..], i32::MAX as u32)] {
@@ -120,19 +160,27 @@ fn direct_ranges_accept_the_exact_end_and_reject_one_past_it() {
 fn sparse_shared_streams_bound_all_indices_and_dynamic_writes_are_atomic() {
     let (mut gpu, _group, r) = setup(true);
     let mut v = gpu
-        .create_dynamic_buffer(r.as_com_ref(), GpuBufferDesc::Vertex { element_count: 8, stride: 4 })
+        .create_buffer(
+            r.as_com_ref(),
+            GpuBufferDesc {
+                byte_len: 32,
+                usage: GpuBufferUsage::VERTEX,
+                update: GpuBufferUpdate::Dynamic,
+            },
+            neocogi_com_sdk::ComOption::None,
+        )
         .into_result()
         .unwrap();
     let streams = [
         VertexStream {
             slot: 7,
             buffer: v.as_com_ref(),
-            first_element: 4,
+            stream: GpuVertexStreamInfo { offset: 16, stride: 4, element_count: 4 },
         },
         VertexStream {
             slot: 0,
             buffer: v.as_com_ref(),
-            first_element: 2,
+            stream: GpuVertexStreamInfo { offset: 8, stride: 4, element_count: 6 },
         },
     ];
     let ranges = [
@@ -373,10 +421,38 @@ fn invalid_creation_offsets_still_discard_an_abandoned_frame() {
         let update = GpuBufferUpdate::Static;
         let result = if wide {
             let indices = NcCopyFromBufferOffset::new(index_offset, &[0, 1, 2]);
-            gpu.create_indexed_geometry_u32(group, Empty, Empty, Empty, Empty, Empty, Empty, Empty, Empty, [0; 8], ranges, update, indices)
+            gpu.create_indexed_geometry_u32(
+                group,
+                Empty,
+                Empty,
+                Empty,
+                Empty,
+                Empty,
+                Empty,
+                Empty,
+                Empty,
+                [GpuVertexStreamInfo::EMPTY; 8],
+                ranges,
+                update,
+                indices,
+            )
         } else {
             let indices = NcCopyFromBufferOffset::new(index_offset, &[0, 1, 2]);
-            gpu.create_indexed_geometry_u16(group, Empty, Empty, Empty, Empty, Empty, Empty, Empty, Empty, [0; 8], ranges, update, indices)
+            gpu.create_indexed_geometry_u16(
+                group,
+                Empty,
+                Empty,
+                Empty,
+                Empty,
+                Empty,
+                Empty,
+                Empty,
+                Empty,
+                [GpuVertexStreamInfo::EMPTY; 8],
+                ranges,
+                update,
+                indices,
+            )
         };
         assert!(matches!(result, ComResult::Err(NC_E_INVALID_ARG)));
         assert_eq!(
@@ -395,16 +471,35 @@ fn constructor_checks_offsets_roles_authority_and_failed_registration() {
     let other = gpu.group(Default::default(), Default::default()).unwrap();
     let foreign = other.resources().into_result().unwrap();
     let v = gpu
-        .create_dynamic_buffer(r.as_com_ref(), GpuBufferDesc::Vertex { element_count: 3, stride: 4 })
+        .create_buffer(
+            r.as_com_ref(),
+            GpuBufferDesc {
+                byte_len: 12,
+                usage: GpuBufferUsage::VERTEX,
+                update: GpuBufferUpdate::Dynamic,
+            },
+            neocogi_com_sdk::ComOption::None,
+        )
         .into_result()
         .unwrap();
     let u = gpu
-        .create_dynamic_buffer(r.as_com_ref(), GpuBufferDesc::Uniform { byte_len: 12 })
+        .create_buffer(
+            r.as_com_ref(),
+            GpuBufferDesc {
+                byte_len: 12,
+                usage: GpuBufferUsage::UNIFORM,
+                update: GpuBufferUpdate::Dynamic,
+            },
+            neocogi_com_sdk::ComOption::None,
+        )
         .into_result()
         .unwrap();
     let account = gpu.domain(r.as_com_ref()).unwrap().account.clone();
     let prior = account.live_bytes();
-    let mut attempt = |resources, buffer, first, ranges, indices, update| {
+    let mut attempt = |resources, buffer, offset: u64, ranges, indices, update| {
+        let mut streams = [GpuVertexStreamInfo::EMPTY; 8];
+        streams[0] = GpuVertexStreamInfo { offset: 0, stride: 4, element_count: 3 };
+        streams[1].offset = offset;
         gpu.create_indexed_geometry_u16(
             resources,
             Stream(buffer),
@@ -415,7 +510,7 @@ fn constructor_checks_offsets_roles_authority_and_failed_registration() {
             Empty,
             Empty,
             Empty,
-            first,
+            streams,
             NcCopyFromBufferOffset::new(ranges, TRIANGLE),
             update,
             NcCopyFromBufferOffset::new(indices, &[0, 1, 2]),
@@ -424,9 +519,9 @@ fn constructor_checks_offsets_roles_authority_and_failed_registration() {
         .err()
     };
     let update = GpuBufferUpdate::Static;
-    assert_eq!(attempt(foreign.as_com_ref(), v.as_com_ref(), [0; 8], 0, 0, update), Some(RENDER_E_OWNER));
-    assert_eq!(attempt(r.as_com_ref(), u.as_com_ref(), [0; 8], 0, 0, update), Some(NC_E_INVALID_ARG));
-    for (first, range_offset, data_offset, mode) in [([0; 8], 1, 0, update), ([0; 8], 0, 1, update), ([0, 1, 0, 0, 0, 0, 0, 0], 0, 0, update)] {
+    assert_eq!(attempt(foreign.as_com_ref(), v.as_com_ref(), 0, 0, 0, update), Some(RENDER_E_OWNER));
+    assert_eq!(attempt(r.as_com_ref(), u.as_com_ref(), 0, 0, 0, update), Some(NC_E_INVALID_ARG));
+    for (first, range_offset, data_offset, mode) in [(0, 1, 0, update), (0, 0, 1, update), (1, 0, 0, update)] {
         assert_eq!(
             attempt(r.as_com_ref(), v.as_com_ref(), first, range_offset, data_offset, mode),
             Some(NC_E_INVALID_ARG)
@@ -434,18 +529,18 @@ fn constructor_checks_offsets_roles_authority_and_failed_registration() {
     }
     // A valid GPU-only policy would bypass validation of index elements.
     assert_eq!(
-        attempt(r.as_com_ref(), v.as_com_ref(), [0; 8], 0, 0, GpuBufferUpdate::Device),
+        attempt(r.as_com_ref(), v.as_com_ref(), 0, 0, 0, GpuBufferUpdate::Device),
         Some(NC_E_INVALID_ARG)
     );
     // An invalid enum discriminant is rejected by generated decoding before dispatch.
     assert_eq!(
-        attempt(r.as_com_ref(), v.as_com_ref(), [0; 8], 0, 0, GpuBufferUpdate(99)),
+        attempt(r.as_com_ref(), v.as_com_ref(), 0, 0, 0, GpuBufferUpdate(99)),
         Some(neocogi_com_sdk::NC_E_INVALID_TAG)
     );
     let stream = VertexStream {
         slot: 0,
         buffer: v.as_com_ref(),
-        first_element: 0,
+        stream: GpuVertexStreamInfo { offset: 0, stride: 4, element_count: 3 },
     };
     for slot in [0, 8, u32::MAX] {
         let streams = [stream, VertexStream { slot, ..stream }];
@@ -515,7 +610,15 @@ fn each_geometry_reservation_rolls_back_and_temporary_meshes_reuse_their_budget(
             assert!(device.tables().geometries.entries.is_empty());
             // Probe the resource count independently of the byte limit.
             let probe = device
-                .create_dynamic_buffer(r.as_com_ref(), GpuBufferDesc::Uniform { byte_len: 4 })
+                .create_buffer(
+                    r.as_com_ref(),
+                    GpuBufferDesc {
+                        byte_len: 4,
+                        usage: GpuBufferUsage::UNIFORM,
+                        update: GpuBufferUpdate::Dynamic,
+                    },
+                    neocogi_com_sdk::ComOption::None,
+                )
                 .into_result()
                 .unwrap();
             drop(probe);
@@ -568,7 +671,15 @@ fn dynamic_spares_reclaim_dropped_bytes_before_admission() {
             .unwrap();
         let r = group.resources().into_result().unwrap();
         let other = gpu
-            .create_dynamic_buffer(r.as_com_ref(), GpuBufferDesc::Uniform { byte_len: 6 })
+            .create_buffer(
+                r.as_com_ref(),
+                GpuBufferDesc {
+                    byte_len: 6,
+                    usage: GpuBufferUsage::UNIFORM,
+                    update: GpuBufferUpdate::Dynamic,
+                },
+                neocogi_com_sdk::ComOption::None,
+            )
             .into_result()
             .unwrap();
         if indices {
@@ -588,13 +699,23 @@ fn dynamic_spares_reclaim_dropped_bytes_before_admission() {
             assert_eq!(gpu.live_bytes(r.as_com_ref()).unwrap(), limit);
         } else {
             let mut buffer = gpu
-                .create_dynamic_buffer(r.as_com_ref(), GpuBufferDesc::Uniform { byte_len: 6 })
+                .create_buffer(
+                    r.as_com_ref(),
+                    GpuBufferDesc {
+                        byte_len: 6,
+                        usage: GpuBufferUsage::UNIFORM,
+                        update: GpuBufferUpdate::Dynamic,
+                    },
+                    neocogi_com_sdk::ComOption::None,
+                )
                 .into_result()
                 .unwrap();
             let captured = gpu.buffer_snapshot(r.as_com_ref(), buffer.as_com_ref()).unwrap();
             assert_eq!(gpu.live_bytes(r.as_com_ref()).unwrap(), limit);
             drop(other);
-            gpu.upload(buffer.as_com_mut(), NcCopyFromBufferOffset::new(2, &[9])).into_result().unwrap();
+            gpu.upload_buffer(buffer.as_com_mut(), NcCopyFromBufferOffset::new(2, &[9]))
+                .into_result()
+                .unwrap();
             assert_eq!(captured.bytes.as_slice(), &[0; 6]);
             assert_eq!(gpu.live_bytes(r.as_com_ref()).unwrap(), limit);
         }

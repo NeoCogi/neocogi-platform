@@ -12,7 +12,9 @@ struct Cpu<B: NativeResources> {
     core: Rc<B::Core>,
 }
 /// Deterministic stand-in for a device that needs one maintenance pass before signalling.
+#[cfg(feature = "extended-rendering")]
 struct CpuFence(bool);
+#[cfg(feature = "extended-rendering")]
 impl crate::gpu::native::Fence for CpuFence {
     fn wait(&mut self, timeout_ns: u64) -> Result<bool, String> {
         Ok(std::mem::replace(&mut self.0, true) || timeout_ns != 0)
@@ -23,7 +25,9 @@ impl crate::gpu::native::Fence for CpuFence {
 }
 impl<B: NativeResources> Driver<B> for Cpu<B> {
     type Prepared = ();
+    #[cfg(feature = "extended-rendering")]
     type Fence = CpuFence;
+    #[cfg(feature = "extended-rendering")]
     fn fence(&mut self) -> Result<CpuFence, String> {
         Ok(CpuFence(false))
     }
@@ -107,6 +111,7 @@ impl<B: NativeResources> TestDevice<B> {
         let extent = ComArc::new(TestExtent { identity: identity.clone() });
         let device = Device::<B, Cpu<B>> {
             limits: capabilities::limits(16_384),
+            #[cfg(feature = "extended-rendering")]
             work: completion::Queue::new(),
             alive: Rc::new(()),
             driver: Cpu { core },
@@ -133,6 +138,11 @@ impl<B: NativeResources> TestDevice<B> {
 
     /// Lend the real generated encoder, including to independently generated callers.
     pub fn encoder(&mut self) -> ComMut<'_, IRenderEncoderAbi> {
+        self.owner.query_mut().unwrap()
+    }
+    /// Observe work through the same optional projection as a native caller.
+    #[cfg(all(test, feature = "extended-rendering"))]
+    pub(crate) fn completion(&mut self) -> ComMut<'_, IRenderCompletionAbi> {
         self.owner.query_mut().unwrap()
     }
     /// The device alone lends the optional mapping projection.
@@ -225,7 +235,7 @@ impl<B: NativeResources> TestDevice<B> {
     }
     /// Exercise the production image import path with a preallocated native image.
     #[cfg(test)]
-    pub(crate) fn import_native(&mut self, resources: ComRef<'_, IRenderResourcesAbi>, image: Rc<B::Image>) -> Result<ComBox<IGpuBufferAbi>, NcStatus> {
+    pub(crate) fn import_native(&mut self, resources: ComRef<'_, IRenderResourcesAbi>, image: Rc<B::Image>) -> Result<ComBox<IGpuTextureAbi>, NcStatus> {
         let device = self.local()?;
         if !Rc::ptr_eq(&device.driver.core, B::image_core(&image)) {
             return Err(RENDER_E_OWNER);
@@ -244,10 +254,10 @@ impl<B: NativeResources> TestDevice<B> {
     pub fn texture_snapshot(
         &mut self,
         resources: ComRef<'_, IRenderResourcesAbi>,
-        handle: ComRef<'_, IGpuBufferAbi>,
+        handle: ComRef<'_, IGpuTextureAbi>,
     ) -> Result<Rc<TextureVersion<B>>, NcStatus> {
         let group = self.domain(resources)?;
-        let value = self.local()?.resources.buffer(handle)?;
+        let value = self.local()?.resources.gpu_textures.get(handle)?;
         same_domain(&group, &value.domain)?;
         value.texture().cloned()
     }
@@ -297,22 +307,35 @@ fn reduced_texture_limit_is_enforced_and_independent_of_device_lifetime() {
     let image = device.create_surface(RenderSurfaceDesc::Image(allowed)).into_result().unwrap();
     let owner = device.group(Default::default(), Default::default()).unwrap();
     let resources = owner.resources().into_result().unwrap();
-    let desc = |size| GpuBufferDesc::Texture {
-        size,
-        format: GpuTextureFormat::Rgba8Unorm,
-        mip_count: 1,
-    };
-    let _accepted = device.create_dynamic_buffer(resources.as_com_ref(), desc(allowed)).into_result().unwrap();
+    let desc = |size| GpuTextureDesc::sampled_2d(size, GpuTextureFormat::Rgba8Unorm, GpuBufferUpdate::Static);
+    let _accepted = device
+        .create_texture(
+            resources.as_com_ref(),
+            GpuTextureDesc {
+                update: GpuBufferUpdate::Dynamic,
+                ..desc(allowed)
+            },
+            neocogi_com_sdk::ComOption::None,
+        )
+        .into_result()
+        .unwrap();
     for size in [Size { width: 5, height: 1 }, Size { width: 1, height: 5 }] {
         assert!(matches!(
-            device.create_dynamic_buffer(resources.as_com_ref(), desc(size)),
+            device.create_texture(
+                resources.as_com_ref(),
+                GpuTextureDesc {
+                    update: GpuBufferUpdate::Dynamic,
+                    ..desc(size)
+                },
+                neocogi_com_sdk::ComOption::None
+            ),
             ComResult::Err(NC_E_OUT_OF_RANGE)
         ));
         assert!(matches!(
             device.create_surface(RenderSurfaceDesc::Image(size)),
             ComResult::Err(NC_E_OUT_OF_RANGE)
         ));
-        assert_eq!(device.create_texture(size, ComOption::None).unwrap_err().status, NC_E_OUT_OF_RANGE);
+        assert_eq!(device.create_image(size, ComOption::None).unwrap_err().status, NC_E_OUT_OF_RANGE);
         assert_eq!(device.resize(image.as_com_ref(), size), ComResult::Err(NC_E_OUT_OF_RANGE));
     }
     assert_eq!(
@@ -343,7 +366,7 @@ fn initial_capabilities_distinguish_unsupported_operations_from_invalid_tags() {
     for i in 0..=GpuFeature::BufferMapping.0 {
         let expected = if cfg!(feature = "extended-rendering") && i == GpuFeature::BufferMapping.0 {
             GpuSupport::Emulated
-        } else if i == GpuFeature::Fence.0 {
+        } else if cfg!(feature = "extended-rendering") && i == GpuFeature::Fence.0 {
             GpuSupport::Native
         } else {
             GpuSupport::Unsupported

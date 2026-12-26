@@ -35,9 +35,10 @@ fn uniform_extent(logical_bytes: u64) -> Result<i32, String> {
 /// binding changes. Refresh and initial upload use the same admission.
 fn buffer_layout(source: &BufferVersion) -> Result<(u32, u32, i32), String> {
     let target = match source.role() {
-        LinearRole::Vertex => glow::ARRAY_BUFFER,
         LinearRole::Index => glow::ELEMENT_ARRAY_BUFFER,
-        LinearRole::Uniform => glow::UNIFORM_BUFFER,
+        // Select the padded store for buffers with both vertex and uniform access.
+        LinearRole::Buffer(mask) if mask.contains(GpuBufferUsage::UNIFORM) => glow::UNIFORM_BUFFER,
+        LinearRole::Buffer(_) => glow::ARRAY_BUFFER,
     };
     let hint = match source.update() {
         GpuBufferUpdate::Static => glow::STATIC_DRAW,
@@ -122,7 +123,7 @@ impl NativeResources for Backend {
             .pixels()
             .map(|bytes| bytes.as_slice())
             .ok_or("immutable imported image cannot be updated")?;
-        let size = source.desc().size;
+        let size = source.desc().size();
         // SAFETY: The full initialized RGBA extent matches this existing image,
         // unpack addressing is reset before the CPU slice reaches GL, and concrete
         // completion/capture ownership ended before slot reuse.
@@ -166,7 +167,7 @@ impl NativeResources for Backend {
             glow::RGBA8
         };
         executor.create_image(
-            desc.size,
+            desc.size(),
             format,
             Some(source.pixels().ok_or("missing pixel contents")?.as_slice()),
             Some(source.receipt()),
@@ -601,14 +602,8 @@ impl Executor {
         let mut uniforms = Vec::new();
         uniforms.try_reserve_exact(draw.uniforms.len()).map_err(|error| error.to_string())?;
         for binding in &draw.uniforms {
-            // Public offsets are 256-byte aligned, also satisfying std140's sixteen-byte
-            // alignment; rounding the length therefore fits the rounded backing capacity.
-            uniforms.push((
-                unit(binding.stage, binding.slot),
-                binding.data.native(&mut preparation)?,
-                binding.data.offset(),
-                uniform_extent(binding.data.byte_len())?,
-            ));
+            let (buffer, offset, len) = Self::uniform(&binding.data, &mut preparation)?;
+            uniforms.push((unit(binding.stage, binding.slot), buffer, offset, len));
         }
         Ok(PreparedDraw {
             pipeline,
@@ -626,10 +621,36 @@ impl Executor {
         self.collect()?;
         source.native(&mut Preparation { executor: self }).map(|_| ())
     }
+    /// GL rounds a std140 range to sixteen bytes. A short block at the
+    /// allocation end can use the native zero tail. An interior block must
+    /// never expose adjacent data, even when it shares a vertex allocation.
+    fn uniform(data: &crate::gpu::command::UniformData<Backend>, preparation: &mut Preparation<'_>) -> Result<(Rc<Buffer>, u64, i32), String> {
+        let native = data.native(preparation)?;
+        let len = uniform_extent(data.byte_len())?;
+        let end = data.offset + data.len;
+        let source = &data.buffer;
+        if len as usize == data.len || end == source.bytes().as_slice().len() {
+            return Ok((native, data.offset(), len));
+        }
+        let private = source.native.uniform_copy(source.key, data.offset..end, || {
+            let charge = source.uniform_charge(len as usize).map_err(|e| format!("private uniform storage: {e}"))?;
+            preparation
+                .executor
+                .allocate_buffer(data.bytes(), glow::UNIFORM_BUFFER, glow::STATIC_DRAW, len, charge)
+        })?;
+        Ok((private, 0, len))
+    }
+
     /// Creates actual storage and installs initialization ownership before issuing any write.
     fn create_buffer(&mut self, source: &BufferVersion) -> Result<Rc<Buffer>, String> {
         let bytes = source.bytes().as_slice();
         let (target, hint, native_len) = buffer_layout(source)?;
+        self.allocate_buffer(bytes, target, hint, native_len, source.receipt())
+    }
+
+    /// Both shared buffers and private uniform ranges use the same upload
+    /// ownership. Allocate and initialize any padded tail exactly once.
+    fn allocate_buffer(&mut self, bytes: &[u8], target: u32, hint: u32, native_len: i32, charge: BackingCharge) -> Result<Rc<Buffer>, String> {
         let padding = native_len as usize - bytes.len();
         self.uploads.try_reserve(1).map_err(|error| error.to_string())?;
         // SAFETY: The checked owning preparation core is current.
@@ -638,7 +659,7 @@ impl Executor {
                 allocation: Some(BufferAllocation {
                     core: self.core.clone(),
                     raw: self.gl.create_buffer()?,
-                    _charge: source.receipt(),
+                    _charge: charge,
                 }),
                 retired: self.sender(),
             });

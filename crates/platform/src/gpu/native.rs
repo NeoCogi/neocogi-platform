@@ -55,31 +55,31 @@ pub trait NativeResources: Sized + 'static {
 }
 
 /// Resource-local native state. Only immutable payload versions may contain this memoization.
-enum State<T> {
+enum State<T, C> {
     /// No successful realization exists; a failed candidate leaves this state retryable.
     Unprepared,
     /// Published only after native creation, initialization admission and scoped validation succeed.
-    Ready(Rc<T>),
+    Ready(Rc<T>, C),
 }
 
 /// The one shared-mutation boundary in an otherwise immutable version.
 /// Fields and publication are private; external Rust readers cannot replace captured backings.
-pub(crate) struct NativeSlot<T> {
+pub(crate) struct NativeSlot<T, C = ()> {
     /// Short borrows inspect/publish a successful candidate, never span native construction.
-    state: RefCell<State<T>>,
+    state: RefCell<State<T, C>>,
 }
-impl<T> Default for NativeSlot<T> {
+impl<T, C> Default for NativeSlot<T, C> {
     fn default() -> Self {
         Self { state: RefCell::new(State::Unprepared) }
     }
 }
-impl<T> NativeSlot<T> {
+impl<T, C: Default> NativeSlot<T, C> {
     /// Last-owner physical proof is separate from the logical slot's Rc ownership.
     pub(crate) fn idle(&self) -> bool {
         match self.state.try_borrow() {
             Ok(state) => match &*state {
                 State::Unprepared => true,
-                State::Ready(value) => Rc::strong_count(value) == 1 && Rc::weak_count(value) == 0,
+                State::Ready(value, _) => Rc::strong_count(value) == 1 && Rc::weak_count(value) == 0,
             },
             Err(_) => false,
         }
@@ -91,19 +91,73 @@ impl<T> NativeSlot<T> {
         let state = self.state.try_borrow().map_err(|_| "native resource is busy")?;
         match &*state {
             State::Unprepared => Ok(()),
-            State::Ready(value) if Rc::strong_count(value) == 1 && Rc::weak_count(value) == 0 => update(value),
-            State::Ready(_) => Err("native resource still has prepared or submitted owners".into()),
+            State::Ready(value, _) if Rc::strong_count(value) == 1 && Rc::weak_count(value) == 0 => update(value),
+            State::Ready(..) => Err("native resource still has prepared or submitted owners".into()),
         }
     }
     /// Backend-owned constructors run outside the cell borrow under exclusive preparation.
     pub(crate) fn realize(&self, create: impl FnOnce() -> Result<Rc<T>, String>) -> Result<Rc<T>, String> {
         match &*self.state.try_borrow().map_err(|_| "native resource is busy")? {
-            State::Ready(value) => return Ok(value.clone()),
+            State::Ready(value, _) => return Ok(value.clone()),
             State::Unprepared => {}
         }
         let value = create()?;
-        *self.state.try_borrow_mut().map_err(|_| "native resource is busy")? = State::Ready(value.clone());
+        *self.state.try_borrow_mut().map_err(|_| "native resource is busy")? = State::Ready(value.clone(), C::default());
         Ok(value)
+    }
+}
+
+/// A GL block that needs extra padding within a larger logical allocation.
+/// Only the independent native buffer and its own receipt can outlive this slot.
+#[cfg(any(feature = "glow", feature = "webgl"))]
+pub(crate) struct UniformCopy<T> {
+    /// Storage and revision from which the range was initialized.
+    key: crate::gpu::resource::ContentKey,
+    /// Exact logical bytes excluding native padding.
+    range: std::ops::Range<usize>,
+    /// Separately charged, initialized storage.
+    native: Rc<T>,
+}
+
+#[cfg(any(feature = "glow", feature = "webgl"))]
+impl<T> NativeSlot<T, Vec<UniformCopy<T>>> {
+    /// No borrow spans a native driver call. The exclusive device serializes
+    /// preparation, and the slot caches at most sixteen distinct ranges.
+    pub(crate) fn uniform_copy(
+        &self,
+        key: crate::gpu::resource::ContentKey,
+        range: std::ops::Range<usize>,
+        create: impl FnOnce() -> Result<Rc<T>, String>,
+    ) -> Result<Rc<T>, String> {
+        const LIMIT: usize = 16;
+        {
+            let mut state = self.state.try_borrow_mut().map_err(|_| "native resource is busy")?;
+            let State::Ready(_, copies) = &mut *state else {
+                return Err("missing uniform backing".into());
+            };
+            if let Some(hit) = copies.iter().find(|entry| entry.key == key && entry.range == range) {
+                return Ok(hit.native.clone());
+            }
+            if copies.len() < LIMIT {
+                copies.try_reserve(1).map_err(|err| err.to_string())?;
+            }
+        }
+        let native = create()?;
+        let mut state = self.state.try_borrow_mut().map_err(|_| "native resource is busy")?;
+        let State::Ready(_, copies) = &mut *state else {
+            return Err("missing uniform backing".into());
+        };
+        if copies.len() == LIMIT {
+            copies.remove(0);
+        }
+        copies.push(UniformCopy { key, range, native: native.clone() });
+        Ok(native)
+    }
+    /// Prepared draws still retain their copies through native retirement.
+    pub(crate) fn clear_uniforms(&mut self) {
+        if let State::Ready(_, copies) = self.state.get_mut() {
+            copies.clear();
+        }
     }
 }
 
@@ -116,6 +170,7 @@ pub(crate) fn check_core<B: NativeResources>(core: &Rc<B::Core>, preparation: &m
 }
 
 /// The driver retains the native proof until signalled or safely torn down.
+#[cfg(feature = "extended-rendering")]
 pub(crate) trait Fence {
     /// Return true only for proven completion. Zero is a nonblocking observation.
     fn wait(&mut self, timeout_ns: u64) -> Result<bool, String>;

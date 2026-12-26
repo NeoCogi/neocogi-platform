@@ -57,46 +57,29 @@ pub fn write_buffer(
     offset: u64,
     bytes: &[u8],
 ) -> Result<(), neocogi_com_sdk::NcStatus> {
-    gpu.upload(buffer, neocogi_com_sdk::NcCopyFromBufferOffset::new(offset, bytes)).into_result()
+    gpu.upload_buffer(buffer, neocogi_com_sdk::NcCopyFromBufferOffset::new(offset, bytes))
+        .into_result()
 }
 
-/// Fixture-only rectangle composition above the flat row-major byte transfer API.
-/// A single upload publishes the completed image, including preserving dynamic pixels.
+/// Copy a tightly packed rectangle through the production texture upload path.
 pub fn write_pixels(
     gpu: &mut IRenderDeviceWrapper,
-    buffer: neocogi_com_sdk::ComMut<'_, IGpuBufferAbi>,
+    texture: neocogi_com_sdk::ComMut<'_, IGpuTextureAbi>,
     rect: Rect,
     bytes: &[u8],
 ) -> Result<(), neocogi_com_sdk::NcStatus> {
-    let info = gpu.buffer_info(buffer.as_com_ref()).into_result()?;
-    let GpuBufferDesc::Texture { size, .. } = info.desc else {
-        return Err(neocogi_com_sdk::NC_E_INVALID_ARG);
+    let region = GpuTextureRegion {
+        mip: 0,
+        x: rect.x as u32,
+        y: rect.y as u32,
+        z: 0,
+        width: rect.width as u32,
+        height: rect.height as u32,
+        depth: 1,
     };
-    if rect.x < 0
-        || rect.y < 0
-        || rect.width <= 0
-        || rect.height <= 0
-        || i64::from(rect.x) + i64::from(rect.width) > i64::from(size.width)
-        || i64::from(rect.y) + i64::from(rect.height) > i64::from(size.height)
-    {
-        return Err(neocogi_com_sdk::NC_E_OUT_OF_RANGE);
-    }
-    let row = rect.width as usize * 4;
-    if row * rect.height as usize != bytes.len() {
-        return Err(neocogi_com_sdk::NC_E_INVALID_ARG);
-    }
-    let mut pixels = neocogi_com_sdk::NcOutputBuffer::new();
-    let mut image = vec![0; info.desc.byte_len()?];
-    if info.update == GpuBufferUpdate::Dynamic {
-        gpu.read(buffer.as_com_ref(), pixels.output(0, image.len())).into_result()?;
-        image.copy_from_slice(pixels.as_slice());
-    }
-    let pitch = size.width as usize * 4;
-    for y in 0..rect.height as usize {
-        let first = (rect.y as usize + y) * pitch + rect.x as usize * 4;
-        image[first..first + row].copy_from_slice(&bytes[y * row..(y + 1) * row]);
-    }
-    gpu.upload(buffer, neocogi_com_sdk::NcCopyFromBufferOffset::new(0, &image)).into_result()
+    let layout = GpuImageLayout::tightly_packed(u64::from(region.width) * 4, region.height)?;
+    let source = neocogi_platform::render::source::Bytes::source(bytes.to_vec());
+    gpu.upload_texture(texture, region, layout, source.as_com_ref()).into_result()
 }
 
 /// Keeps the public uniform owner explicit until the consuming fixture draw captures it.
@@ -110,7 +93,15 @@ pub fn bind_uniform(
 ) -> Result<neocogi_com_sdk::ComBox<IGpuBufferAbi>, neocogi_com_sdk::NcStatus> {
     let source = neocogi_platform::render::source::Bytes::source(bytes.to_vec());
     let buffer = gpu
-        .create_static_buffer(resources, GpuBufferDesc::Uniform { byte_len: bytes.len() as u64 }, source.as_com_ref())
+        .create_buffer(
+            resources,
+            GpuBufferDesc {
+                byte_len: bytes.len() as u64,
+                usage: GpuBufferUsage::UNIFORM,
+                update: GpuBufferUpdate::Static,
+            },
+            neocogi_com_sdk::ComOption::Some(source.as_com_ref()),
+        )
         .into_result()?;
     gpu.bind_uniform_buffer(view.as_com_mut(), stage, slot, buffer.as_com_ref(), 0, bytes.len() as u64)
         .into_result()?;
@@ -286,7 +277,7 @@ impl NativeResources for Backend {
         preparation.core.allocate()?;
         Ok(Rc::new(Image {
             core: preparation.core.clone(),
-            size: source.desc().size,
+            size: source.desc().size(),
             origin: None,
             _receipt: Some(source.receipt()),
         }))

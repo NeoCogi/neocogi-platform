@@ -41,7 +41,15 @@ fn foreign_fixed_format_is_rejected_without_publishing_or_leaking_quota() {
     // Rejection restores the operation gate and all input/provider reservations.
     let bytes = crate::render::source::Bytes::source(vec![0; 4]);
     let buffer = gpu
-        .create_static_buffer(factory.as_com_ref(), GpuBufferDesc::Vertex { element_count: 1, stride: 4 }, bytes.as_com_ref())
+        .create_buffer(
+            factory.as_com_ref(),
+            GpuBufferDesc {
+                byte_len: 4,
+                usage: GpuBufferUsage::VERTEX,
+                update: GpuBufferUpdate::Static,
+            },
+            neocogi_com_sdk::ComOption::Some(bytes.as_com_ref()),
+        )
         .into_result()
         .unwrap();
     drop(buffer);

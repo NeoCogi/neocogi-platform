@@ -62,9 +62,9 @@ artifacts independently of public shader owners. Weak expiry is not a callback
 or proof of GPU completion. Retirement releases only storage whose actual owners
 and completion requirements are satisfied.
 
-Static buffer creation requires an exact `&IGpuDataSource`; mutable creation takes
-only its descriptor. Empty, short and long static sources reject. Ordinary
-immutable image creation through `IRenderDevice::create_texture` accepts `InitialGpuData<'_>`.
+Static buffer creation requires an exact `&IGpuDataSource`. Dynamic and
+streamed creation accept an optional source of the same exact length. Ordinary
+immutable image creation through `IRenderDevice::create_image` accepts `InitialGpuData<'_>`.
 Pass `InitialGpuData::None` to initialize zero pixels or
 `InitialGpuData::Some(source.as_com_ref())` to supply exactly the image bytes.
 The optional source is borrowed for this synchronous call. The caller retains
@@ -90,17 +90,31 @@ frame return does not guarantee a nonzero pending balance. Retention assertions
 must precede that observation, while refund assertions follow completion and
 maintenance.
 
-`IRenderEncoder` creates one exclusive `IGpuBuffer` for vertex, uniform
-or texture data. Pass the group's `IRenderResources` handle first. Static
-creation requires exact initial contents and forbids uploads. Dynamic and
-streamed creation take a descriptor and initialize storage to zero.
+Pass the group's `IRenderResources` first to both creation methods on
+`IRenderEncoder`. Each method returns an exclusive owner. `create_buffer`
+returns `IGpuBuffer` for a linear byte range. `create_texture` returns
+`IGpuTexture` for image data. Their corresponding `buffer_info` and
+`texture_info` methods return the creation descriptors. Use `create_image`
+on the device for an ordinary immutable `ITexture`.
 
-A Vertex buffer contains `element_count` complete records with a fixed byte
-`stride` (4 through 252, divisible by four). Supply the final record's padding
-too. The product is the logical byte capacity and must fit the 64 MiB limit.
-The pipeline defines the attributes and must agree with the stored stride.
-Typed vertex buffers require the record size to equal `size_of::<T>()`.
-Untyped transfers can still update any valid byte interval within the buffer.
+`GpuBufferDesc { byte_len, usage, update }` permits several simultaneous
+uses, such as `GpuBufferUsage::VERTEX | GpuBufferUsage::UNIFORM`. The driver
+allocates one storage version with both native binding flags. Empty and
+unknown masks are invalid. A copy destination or transform feedback
+destination requires `Device` updates. These GPU writers currently return
+`RENDER_E_UNSUPPORTED`. Index data belongs to geometry.
+
+The linear capacity must be positive and at most 64 MiB. At geometry
+creation and instance binding, `GpuVertexStreamInfo` supplies a byte offset,
+byte stride and record count. Require a four-byte aligned offset, a stride
+from 4 through 252 divisible by four, a positive count and a checked
+`offset + stride * element_count <= byte_len`. Include the final record's
+padding. Each binding can describe a different region and record size.
+The pipeline supplies attribute layout and must agree with that stream's
+stride. Unbound slots use `GpuVertexStreamInfo::EMPTY`.
+
+Static resources require exact initial contents. Dynamic and streamed
+resources accept an optional exact source and otherwise start at zero.
 
 The group controller holds the only strong reference to its open state.
 Closing or dropping it revokes admission even when clients retain resources.
@@ -136,19 +150,24 @@ allocation is reused. An exhausted counter rejects the write before mutation.
 Captured versions keep their exact bytes and charges. Native destination
 storage is realized lazily per slot and refreshed in place.
 
-`encoder.upload(buffer, data)` copies bytes synchronously at the slice argument's
-logical byte offset. `encoder.read(buffer, output)` fills exactly the requested output
-capacity from its logical byte offset. These are the existing COM input/output
-slice conventions, with no SDK intrinsic or returned pointer. Reads copy the
-published CPU-authored contents, including static initial bytes and zero-filled
-mutable storage; they do not initiate GPU readback. GPU-only imported images
-reject reads and uploads with Permission. Textures expose tightly packed row-major
-RGBA bytes, without native tiling or row padding. Higher layers compose rectangles
-using that layout.
+`encoder.upload_buffer(buffer, data)` copies linear bytes synchronously at
+the slice argument's byte offset. `encoder.read_buffer(buffer, output)` fills
+exactly the requested capacity at the output's byte offset. It reads the
+current CPU-authored contents. Imported images expose no linear interface.
+
+Use `GpuTextureDesc::sampled_2d` for one level of tightly packed RGBA8.
+`upload_texture(texture, region, layout, source)` accepts a nonempty
+rectangle in level zero with z = 0 and depth = 1. For width W and height H,
+check row_bytes ≥ 4 × W and slice_bytes ≥ H × row_bytes. The required byte
+extent is `offset + (H - 1) * row_bytes + 4 * W`. Extra bytes are allowed.
+Charge and read the complete bounded source once, recheck its length and
+the group after callbacks, then copy only active pixels. A dynamic upload
+preserves other pixels. A streamed upload zeroes them. Invalid pitches,
+short data, revoked authority and occupied slots leave the texture intact.
 
 Rust byte-oriented calls use
-`encoder.upload(buffer.as_com_mut(), NcCopyFromBufferOffset::new(byte_offset, &data))` and
-`encoder.read(buffer.as_com_ref(), output.output(byte_offset, byte_count))` with a reusable
+`encoder.upload_buffer(buffer.as_com_mut(), NcCopyFromBufferOffset::new(byte_offset, &data))` and
+`encoder.read_buffer(buffer.as_com_ref(), output.output(byte_offset, byte_count))` with a reusable
 `NcOutputBuffer<u8>`. The offset selects resource bytes; it is independent of
 indices in the supplied source/destination slice. The authoritative interface is
 [gpu.ncidl](../../crates/platform-contracts/schemas/neocogi/renderer/gpu.ncidl).
@@ -255,23 +274,30 @@ operation without an implementation has status `RENDER_E_UNSUPPORTED`
 
 ## GPU completion
 
-`IRenderHost::fence_result` inserts a point after all earlier graphics work
+Query `IRenderCompletion` on the exclusive device when `GpuFeature::Fence`
+is available. The extended provider exposes this projection. The compact
+provider reports `Unsupported` and returns `NC_E_NOINTERFACE` for the query.
+Both providers maintain frame completion and native resource retirement
+through `IRenderHost::maintain_result`.
+
+`IRenderCompletion::fence_result` inserts a point after all earlier graphics work
 on the device. The immediate `status()` reports whether the device accepted
 the fence. A rejected fence has no work to poll. An accepted fence can still
 fail asynchronously. Keep the exclusive submission handle and use the same
 device for all observations.
 
 ```rust
-let submission = device.fence_result().into_result()?;
+let mut queue = device.query_mut::<IRenderCompletionAbi>()?;
+let submission = queue.fence_result().into_result()?;
 let status = NcStatus::from_code(submission.status().into_result()?);
 if status != NC_OK {
     return Err(status);
 }
 let work = submission.as_com_ref();
-match device.poll(work).into_result()? {
+match queue.poll(work).into_result()? {
     GpuCompletion::Pending => { /* keep the handle and poll on a later tick */ }
     GpuCompletion::Complete | GpuCompletion::Failed => {
-        let outcome = device.completion_result(work).into_result()?;
+        let outcome = queue.completion_result(work).into_result()?;
         // Read the final status and diagnostic here.
     }
     _ => return Err(NC_E_INVALID_TAG),
@@ -311,7 +337,7 @@ open group. Rebuild clients and native plugins together for this ABI.
 The [Vulkan measurements](../benchmarks/geometry-2026-12-25.md) cover the
 dynamic viewer deployment and the cost of recording both glTF examples.
 
-Each stream starts at a **record number** in a vertex buffer. Geometry
+Each stream starts at a **byte offset** in a vertex buffer. Geometry
 shares the logical storage, so several meshes can use the same buffer.
 Keep the public buffer handle for further uploads. Dropping it invalidates
 weak bindings immediately while geometry still owns the storage. A mesh
@@ -332,7 +358,7 @@ each have a 64 MiB limit. The driver creates native buffers lazily.
 
 | Operation | Units and effect |
 |---|---|
-| `bind_instance_buffer(view, slot, buffer, first_element)` | Observe a vertex buffer weakly at a starting record. The next consuming draw checks the public handle again. |
+| `bind_instance_buffer(view, slot, buffer, stream)` | Observe a vertex buffer weakly with an explicit offset, stride and count. The next consuming draw checks the public handle again. |
 | `draw_geometry(view, geometry, range_index, instances)` | Select one range by zero-based ordinal and capture the current versions. |
 | `update_indices_u16(geometry, data)` or `update_indices_u32(geometry, data)` | Use the original width. The offset counts index elements. Validate only the supplied values. |
 | `draw(view, vertices, instances, first_vertex)` | Record a procedural draw with no declared streams. |
@@ -376,7 +402,7 @@ width, ranges or stream membership requires a new geometry.
 | Foreign or unregistered object, wrong group | `RENDER_E_OWNER` |
 | Closed group, expired required binding or dropped frame | `NC_E_DROPPED` |
 | Missing stream or pipeline, procedural draw with streams, index update on direct geometry | `RENDER_E_STATE` |
-| Duplicate or extra stream, wrong role, stride or width, restart marker, empty initial indices or range list, nonzero creation slice offset | `NC_E_INVALID_ARG` |
+| Duplicate or extra stream, missing vertex usage, wrong stride or width, restart marker, empty initial indices or range list, nonzero creation slice offset | `NC_E_INVALID_ARG` |
 | Unknown update tag rejected by the generated decoder before dispatch | `NC_E_INVALID_TAG` |
 | Invalid element, base, ordinal, extent, arithmetic or quota | `NC_E_OUT_OF_RANGE` |
 | Static indices or missing write permission | `RENDER_E_PERMISSION` |
@@ -386,7 +412,7 @@ width, ranges or stream membership requires a new geometry.
 
 The upper-layer `TypedGpuBufferFactory` takes `ComArc<IRenderResourcesAbi>`. It
 borrows an encoder for each allocation and returns `TypedGpuBuffer<T>`
-with checked element capacity, stride and texel constraints. Application
+with checked element capacity. Application
 vertex definitions and vertex factories belong above this layer. The unsafe
 `GpuElement` proof requires initialized unrestricted exact shader bytes, without
 padding or ownership. Typed Rust `upload(encoder, first, values)` and `read(encoder, first, output)`
@@ -406,7 +432,7 @@ declare those attributes at offsets 0 and 12 with stride 16.
 ```rust,no_run
 use neocogi_com_sdk::{ComArc, ComBox, ComMut, NcCopyFromBufferOffset, NcStatus};
 use neocogi_platform_contracts::render::{
-    abi::{GpuBufferUpdate, GpuDrawRange, IGpuGeometryAbi, IRenderEncoderAbi, IRenderResourcesAbi, IRenderViewAbi},
+    abi::{GpuBufferUpdate, GpuDrawRange, GpuVertexStreamInfo, IGpuGeometryAbi, IRenderEncoderAbi, IRenderResourcesAbi, IRenderViewAbi},
     geometry::{create_geometry, GeometryDesc, VertexStream},
     buffer::{GpuElement, TypedGpuBuffer, TypedGpuBufferDesc, TypedGpuBufferFactory},
 };
@@ -447,7 +473,7 @@ fn create_quad(
     let streams = [VertexStream {
         slot: 0,
         buffer: vertices.as_gpu_buffer(),
-        first_element: 0,
+        stream: GpuVertexStreamInfo { offset: 0, stride: 16, element_count: 4 },
     }];
     create_geometry(
         encoder,
@@ -486,8 +512,7 @@ fn draw_quad(
 ```
 
 Later `vertices.upload(encoder.as_com_mut(), first_element, &values)` and
-`vertices.read(encoder.as_com_mut(), first_element, &mut output)` count elements, including four-byte
-texture texels. Typed native authoring rejects big-endian hosts and zero-sized
+`vertices.read(encoder.as_com_mut(), first_element, &mut output)` count elements. Typed native authoring rejects big-endian hosts and zero-sized
 elements. Use `as_gpu_buffer()` to attach a vertex stream or bind an instance
 stream. A geometry keeps the shared vertex storage alive even if the typed
 wrapper is dropped. The unpublished
@@ -497,7 +522,7 @@ methods, byte/element offsets and the original registered identity.
 
 ## Uniform ranges and native preparation
 
-Uniforms are persistent Uniform-role buffers. A draw binds a checked nonempty
+Uniforms use persistent buffers with `UNIFORM` usage. A draw binds a checked nonempty
 range through `encoder.bind_uniform_buffer(view, stage, slot, buffer, offset, byte_len)`.
 Portable offsets are multiples of 256 bytes; the reflected block size must
 match the selected range, which is at most 16 KiB. Draws retain the selected slot,
@@ -515,8 +540,8 @@ allocation, driver compilation and upload remain fallible preparation work.
 Failure there rejects the frame and leaves the logical version retryable; it
 cannot silently roll version B back to A or rewrite previously captured A draws.
 
-Ordinary immutable `ITexture` images can be imported as static Texture-role
-`IGpuBuffer` resources. The trusted graphics host may import an authenticated ordinary image
+Ordinary immutable `ITexture` images can be imported as sample-only
+`IGpuTexture` resources. The trusted graphics host may import an authenticated ordinary image
 into a group created with `import_images` enabled. The resources handle
 alone does not expose imports. The imported resource exposes no conversion back to
 `ITexture`, native key or renderer capability, and cannot be uploaded to.
@@ -619,8 +644,13 @@ sixteen bytes for std140. For example, a reflected four-byte block still require
 `Uniform(4)` and a four-byte public range; a range at offset 256 ending at logical
 capacity 260 uses native capacity 272 and native range length 16. Private tail
 bytes start at zero and are never exposed by CPU reads or counted as public
-capacity. Persistent writes preserve both the native name and its private tail;
-rounding does not overwrite neighboring logical data. Signed native-size overflow
+capacity. Persistent writes preserve both the native name and its private tail.
+When padding overlaps other logical bytes, GL copies just the selected range
+to a separate charged allocation. A 20-byte block followed by vertex positions
+at offset 20 binds a zero-tailed 32-byte copy at offset zero. Each slot caches
+up to 16 such copies by content revision, offset and logical length. A write
+invalidates the slot's copies. Prepared draws retain their own references
+until retirement. Signed native-size overflow
 rejects before allocation. Each uniform input must match its reflected byte
 length. Vertex streams have explicit byte offsets, stride,
 step mode and formats. WebGL uses separate native targets for vertex data and private indices.

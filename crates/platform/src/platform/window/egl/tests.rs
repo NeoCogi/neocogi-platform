@@ -172,7 +172,7 @@ fn supplied_egl_selects_swaps_once_and_outlives_endpoint() {
     // and context until the last allocation is deleted on this thread.
     let mut endpoint = unsafe { super::super::tests::exercise(&root, &source) };
     assert_eq!(counts.swaps.get(), 1);
-    let texture = endpoint.create_texture(Size { width: 2, height: 2 }, InitialGpuData::None).unwrap();
+    let texture = endpoint.create_image(Size { width: 2, height: 2 }, InitialGpuData::None).unwrap();
     let size = endpoint.extent().into_result().unwrap().size().into_result().unwrap();
     assert_eq!(size, Size { width: 32, height: 24 });
     drop((endpoint, root));

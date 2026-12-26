@@ -463,7 +463,7 @@ fn buffer_publication_requires_live_storage() {
         .dyn_into::<web_sys::WebGl2RenderingContext>()
         .unwrap();
     let _window: ComArc<IPlatformWindowAbi> = ComArc::new(object);
-    let image = device.create_texture(size, InitialGpuData::None).unwrap();
+    let image = device.create_image(size, InitialGpuData::None).unwrap();
     let framebuffer = device.create_surface(RenderSurfaceDesc::Framebuffer).into_result().unwrap();
     let limits = RenderGroupLimits { resources: 1, ..Default::default() };
     let owner = device
@@ -486,27 +486,50 @@ fn buffer_publication_requires_live_storage() {
 
     let headers = Rc::new(Cell::new(0));
     let source: ComArc<IGpuDataSourceAbi> = ComArc::new(LosingBufferSource { context, headers: headers.clone() });
-    let desc = GpuBufferDesc::Vertex { element_count: 1, stride: 4 };
+    let desc = GpuBufferDesc {
+        byte_len: 4,
+        usage: GpuBufferUsage::VERTEX,
+        update: GpuBufferUpdate::Static,
+    };
     assert!(matches!(
-        device.create_static_buffer(resources.as_com_ref(), desc, source.as_com_ref()),
+        device.create_buffer(resources.as_com_ref(), desc, neocogi_com_sdk::ComOption::Some(source.as_com_ref())),
         ComResult::Err(RENDER_E_BACKEND)
     ));
     assert_eq!(headers.get(), 2, "the final header caused context loss");
     assert!(matches!(
-        device.create_static_buffer(resources.as_com_ref(), desc, source.as_com_ref()),
+        device.create_buffer(resources.as_com_ref(), desc, neocogi_com_sdk::ComOption::Some(source.as_com_ref())),
         ComResult::Err(RENDER_E_BACKEND)
     ));
     assert_eq!(headers.get(), 2, "known loss stops before calling the source");
     assert!(matches!(
-        device.create_dynamic_buffer(resources.as_com_ref(), desc),
+        device.create_buffer(
+            resources.as_com_ref(),
+            GpuBufferDesc { update: GpuBufferUpdate::Dynamic, ..desc },
+            neocogi_com_sdk::ComOption::None
+        ),
         ComResult::Err(RENDER_E_BACKEND)
     ));
     assert!(matches!(
-        device.create_streamed_buffer(resources.as_com_ref(), desc),
+        device.create_buffer(
+            resources.as_com_ref(),
+            GpuBufferDesc {
+                update: GpuBufferUpdate::Streamed,
+                ..desc
+            },
+            neocogi_com_sdk::ComOption::None
+        ),
         ComResult::Err(RENDER_E_BACKEND)
     ));
     assert!(matches!(
-        device.create_dynamic_buffer(resources.as_com_ref(), GpuBufferDesc::Vertex { element_count: 0, stride: 4 }),
+        device.create_buffer(
+            resources.as_com_ref(),
+            GpuBufferDesc {
+                byte_len: 0,
+                usage: GpuBufferUsage::VERTEX,
+                update: GpuBufferUpdate::Dynamic
+            },
+            neocogi_com_sdk::ComOption::None
+        ),
         ComResult::Err(neocogi_com_sdk::NC_E_OUT_OF_RANGE)
     ));
     let failure = device.import_texture(resources.as_com_ref(), image.as_com_ref()).err().unwrap();
@@ -538,18 +561,11 @@ async fn browser_texture_refresh(
     // SAFETY: this private test buffer belongs to the live context and is deleted after all cases.
     let unpack = unsafe { gl.create_buffer().unwrap() };
     for update in [GpuBufferUpdate::Dynamic, GpuBufferUpdate::Streamed] {
-        let desc = GpuBufferDesc::Texture {
-            size: Size { width: 2, height: 2 },
-            format: GpuTextureFormat::Rgba8Unorm,
-            mip_count: 1,
-        };
-        let mut buffer = if update == GpuBufferUpdate::Dynamic {
-            gpu.create_dynamic_buffer(resources.as_com_ref(), desc)
-        } else {
-            gpu.create_streamed_buffer(resources.as_com_ref(), desc)
-        }
-        .into_result()
-        .unwrap();
+        let desc = GpuTextureDesc::sampled_2d(Size { width: 2, height: 2 }, GpuTextureFormat::Rgba8Unorm, update);
+        let mut buffer = gpu
+            .create_texture(resources.as_com_ref(), desc, neocogi_com_sdk::ComOption::None)
+            .into_result()
+            .unwrap();
         let slots = if update == GpuBufferUpdate::Dynamic { 2 } else { 3 };
         let mut names = Vec::new();
         let mut retained_versions = Vec::new();
@@ -559,13 +575,13 @@ async fn browser_texture_refresh(
             // WebGL exposes completed fences only after a browser task boundary. Keep
             // the real in-flight exclusion and wait for ordinary maintenance to retire it.
             for attempt in 0..200 {
-                match gpu.upload(buffer.as_com_mut(), neocogi_com_sdk::NcCopyFromBufferOffset::new(0, &bytes)) {
-                    ComResult::Ok(()) => break,
-                    ComResult::Err(crate::render::abi::RENDER_E_BUSY) if attempt < 199 => {
+                match crate::gpu::testing::write_pixels(gpu, buffer.as_com_mut(), Rect { x: 0, y: 0, width: 2, height: 2 }, &bytes) {
+                    Ok(()) => break,
+                    Err(crate::render::abi::RENDER_E_BUSY) if attempt < 199 => {
                         wasm_bindgen_futures::JsFuture::from(next_test_task()).await.unwrap();
                         renderer.maintain().unwrap();
                     }
-                    ComResult::Err(error) => panic!("upload did not become writable: {error}"),
+                    Err(error) => panic!("upload did not become writable: {error}"),
                 }
             }
             // SAFETY: valid private application state; the small PBO makes an omitted reset reject
@@ -823,13 +839,10 @@ async fn canonical_browser_derivatives() {
         }
     }
     let mut image = gpu
-        .create_dynamic_buffer(
+        .create_texture(
             resources.as_com_ref(),
-            GpuBufferDesc::Texture {
-                size: Size { width: 1, height: 1 },
-                format: GpuTextureFormat::Rgba8Unorm,
-                mip_count: 1,
-            },
+            GpuTextureDesc::sampled_2d(Size { width: 1, height: 1 }, GpuTextureFormat::Rgba8Unorm, GpuBufferUpdate::Dynamic),
+            neocogi_com_sdk::ComOption::None,
         )
         .into_result()
         .unwrap();
@@ -841,8 +854,8 @@ async fn canonical_browser_derivatives() {
     assert_eq!(renderer.make_current(), Err(late), "the first diagnosis survives later health checks");
     assert!(renderer.prepare_texture(version).is_err(), "a Ready image cannot bypass terminal context loss");
     assert_eq!(
-        gpu.upload(image.as_com_mut(), neocogi_com_sdk::NcCopyFromBufferOffset::new(0, &[0; 4])),
-        ComResult::Err(neocogi_platform::render::abi::RENDER_E_BACKEND),
+        crate::gpu::testing::write_pixels(&mut gpu, image.as_com_mut(), Rect { x: 0, y: 0, width: 1, height: 1 }, &[0; 4]),
+        Err(neocogi_platform::render::abi::RENDER_E_BACKEND),
         "uploads must observe actual WebGL loss"
     );
 }

@@ -26,7 +26,15 @@ fn uploaded_resource_slots_keep_native_names_across_uploads() {
     use crate::render::geometry::{create_geometry, GeometryDesc};
     for indexed in [false, true] {
         let mut buffer = gpu
-            .create_dynamic_buffer(resources.as_com_ref(), GpuBufferDesc::Vertex { element_count: 4, stride: 4 })
+            .create_buffer(
+                resources.as_com_ref(),
+                GpuBufferDesc {
+                    byte_len: 16,
+                    usage: GpuBufferUsage::VERTEX,
+                    update: GpuBufferUpdate::Dynamic,
+                },
+                neocogi_com_sdk::ComOption::None,
+            )
             .into_result()
             .unwrap();
         let mut mesh = create_geometry(
@@ -69,21 +77,26 @@ fn uploaded_resource_slots_keep_native_names_across_uploads() {
     }
     executor.collect().unwrap();
     for usage in [GpuBufferUpdate::Dynamic, GpuBufferUpdate::Streamed] {
-        let mut create = |desc| {
-            if usage == GpuBufferUpdate::Dynamic {
-                gpu.create_dynamic_buffer(resources.as_com_ref(), desc)
-            } else {
-                gpu.create_streamed_buffer(resources.as_com_ref(), desc)
-            }
+        let mut buffer = gpu
+            .create_buffer(
+                resources.as_com_ref(),
+                GpuBufferDesc {
+                    byte_len: 260,
+                    usage: GpuBufferUsage::UNIFORM,
+                    update: usage,
+                },
+                neocogi_com_sdk::ComOption::None,
+            )
             .into_result()
-            .unwrap()
-        };
-        let mut buffer = create(GpuBufferDesc::Uniform { byte_len: 260 });
-        let mut image = create(GpuBufferDesc::Texture {
-            size: Size { width: 2, height: 2 },
-            format: GpuTextureFormat::Rgba8Unorm,
-            mip_count: 1,
-        });
+            .unwrap();
+        let mut image = gpu
+            .create_texture(
+                resources.as_com_ref(),
+                GpuTextureDesc::sampled_2d(Size { width: 2, height: 2 }, GpuTextureFormat::Rgba8Unorm, usage),
+                neocogi_com_sdk::ComOption::None,
+            )
+            .into_result()
+            .unwrap();
         let slots = if usage == GpuBufferUpdate::Dynamic { 1 } else { 3 };
         // Hold the first dynamic versions so only the lazy spare is available.
         // Native ownership of that spare must exclude writes until retirement.
@@ -139,7 +152,7 @@ fn uploaded_resource_slots_keep_native_names_across_uploads() {
                     Err(RENDER_E_BUSY)
                 );
                 assert_eq!(
-                    crate::gpu::testing::write_buffer(&mut gpu, image.as_com_mut(), 0, &[fill; 4]),
+                    crate::gpu::testing::write_pixels(&mut gpu, image.as_com_mut(), Rect { x: 0, y: 0, width: 1, height: 1 }, &[fill; 4]),
                     Err(RENDER_E_BUSY)
                 );
             }
@@ -152,7 +165,7 @@ fn uploaded_resource_slots_keep_native_names_across_uploads() {
                 retained_versions.clear();
             }
             crate::gpu::testing::write_buffer(&mut gpu, buffer.as_com_mut(), 0, &[fill; 4]).unwrap();
-            crate::gpu::testing::write_buffer(&mut gpu, image.as_com_mut(), 0, &[fill; 4]).unwrap();
+            crate::gpu::testing::write_pixels(&mut gpu, image.as_com_mut(), Rect { x: 0, y: 0, width: 1, height: 1 }, &[fill; 4]).unwrap();
         }
         drop((pinned, buffer, image));
         gpu.tables();
@@ -181,6 +194,7 @@ fn logical_uniform_spans_use_private_native_extents() {
     let domain = gpu.group(Default::default(), Default::default()).unwrap();
     let resources = domain.resources().into_result().unwrap();
     use crate::gpu::testing::uniforms;
+    verify_shared_uniform(&mut gpu, &mut renderer, &resources, &gl);
     uniforms::verify_separate_stages(&mut gpu, &resources, |gpu, owner| {
         uniforms::center_pixel(gpu, &mut renderer, owner.as_com_ref())
     });
@@ -223,4 +237,159 @@ fn native_uniform_extent_checks_rounding_and_signed_gl_capacity() {
     assert!(uniform_extent(u64::MAX).is_err());
     assert!(uniform_extent(i32::MAX as u64).is_err());
     assert_eq!(uniform_extent(i32::MAX as u64 - 15).unwrap(), i32::MAX - 15);
+}
+
+/// Use one streamed allocation as both a 20-byte uniform and the three
+/// positions immediately following it. Keep three draws for delayed replay.
+fn verify_shared_uniform(
+    gpu: &mut crate::gpu::testing::TestDevice<Backend>,
+    renderer: &mut super::super::GLRenderer,
+    resources: &neocogi_com_sdk::ComArc<IRenderResourcesAbi>,
+    gl: &glow::Context,
+) {
+    use crate::render::{
+        RendererBackend,
+        geometry::{create_geometry, GeometryDesc, VertexStream},
+        source::{Bytes, PipelineDesc},
+    };
+    use neocogi_com_sdk::{ComOption, NcCopyFromBufferOffset};
+    use crate::gpu::testing::uniforms::center_pixel;
+    let group = resources.as_com_ref();
+    let code = Bytes::source(
+        br#"(module
+        (struct Values (a f32) (b f32) (c f32) (d f32) (red f32))
+        (uniform values Values fragment 0)
+        (vertex vs ((p vec2 (location 0))) (returns vec4 (builtin position)) (return (vec4 p 0.5 1.0)))
+        (fragment fs () (returns vec4 (location 0)) (return (vec4 (. values red) 0.0 0.0 1.0))))"#
+            .to_vec(),
+    );
+    let vs = gpu
+        .create_shader(group, GpuShaderStage::Vertex, code.as_com_ref(), NcCopyFromBufferOffset::new(0, b"vs"))
+        .unwrap();
+    let fs = gpu
+        .create_shader(group, GpuShaderStage::Fragment, code.as_com_ref(), NcCopyFromBufferOffset::new(0, b"fs"))
+        .unwrap();
+    let desc = PipelineDesc {
+        vertex_buffers: vec![GpuVertexBufferLayout {
+            slot: 0,
+            stride: 8,
+            step: GpuStepMode::Vertex,
+        }],
+        attributes: vec![GpuVertexAttribute {
+            location: 0,
+            slot: 0,
+            offset: 0,
+            format: GpuVertexFormat::Float32x2,
+        }],
+        bindings: vec![GpuShaderBinding {
+            stage: GpuShaderStage::Fragment,
+            slot: 0,
+            kind: GpuBindingKind::Uniform(20),
+        }],
+        ..Default::default()
+    }
+    .source()
+    .unwrap();
+    let pipeline = gpu
+        .create_pipeline(group, desc.as_com_ref(), vs.as_com_ref(), fs.as_com_ref())
+        .into_result()
+        .unwrap();
+    let mut buffer = gpu
+        .create_buffer(
+            group,
+            GpuBufferDesc {
+                byte_len: 44,
+                usage: GpuBufferUsage::VERTEX | GpuBufferUsage::UNIFORM | GpuBufferUsage::COPY_SRC,
+                update: GpuBufferUpdate::Streamed,
+            },
+            ComOption::None,
+        )
+        .into_result()
+        .unwrap();
+    let mesh = create_geometry(
+        gpu.encoder(),
+        group,
+        GeometryDesc::Vertices {
+            streams: &[VertexStream {
+                slot: 0,
+                buffer: buffer.as_com_ref(),
+                stream: GpuVertexStreamInfo { offset: 20, stride: 8, element_count: 3 },
+            }],
+        },
+        &[GpuDrawRange { first: 0, count: 3 }],
+    )
+    .unwrap();
+    let mut replay = Vec::new();
+    let root = Rect { x: 0, y: 0, width: 8, height: 8 };
+    for round in 0..3 {
+        for i in 0..3 {
+            let red = 20 + round * 60 + i * 10;
+            let data: Vec<_> = [0., 0., 0., 0., f32::from(red) / 255., -1., -1., 3., -1., -1., 3.]
+                .into_iter()
+                .flat_map(f32::to_le_bytes)
+                .collect();
+            gpu.upload_buffer(buffer.as_com_mut(), NcCopyFromBufferOffset::new(0, &data))
+                .into_result()
+                .unwrap();
+            let mut frame = gpu.begin_frame().into_result().unwrap();
+            let mut view = gpu
+                .begin_view(frame.as_com_mut(), RenderViewRoot { local: root, target: root }, group)
+                .into_result()
+                .unwrap();
+            gpu.bind_pipeline(view.as_com_mut(), pipeline.as_com_ref()).into_result().unwrap();
+            gpu.bind_uniform_buffer(view.as_com_mut(), GpuShaderStage::Fragment, 0, buffer.as_com_ref(), 0, 20)
+                .into_result()
+                .unwrap();
+            gpu.draw_geometry(view.as_com_mut(), mesh.as_com_ref(), 0, 1).into_result().unwrap();
+            gpu.end_view(view.as_com_mut()).into_result().unwrap();
+            let owner = gpu.take_block(frame.as_com_mut()).into_result().unwrap();
+            gpu.end_frame(frame.as_com_mut()).into_result().unwrap();
+            let block = gpu.block_snapshot(owner.as_com_ref()).unwrap();
+            let Command::Draw(draw) = block.commands().last().unwrap() else {
+                panic!("missing logical draw")
+            };
+            assert!(Rc::ptr_eq(&draw.vertex_buffers[0].buffer, &draw.uniforms[0].data.buffer));
+            // Retire the invalidated copy from the previous rotation before
+            // measuring this revision's independent charge.
+            renderer.maintain().unwrap();
+            let before = gpu.live_bytes(group).unwrap();
+            let mut first = None;
+            for _ in 0..2 {
+                let prepared = renderer.prepare_block(&block, false).unwrap();
+                let PreparedCommand::Draw(draw) = prepared.data.commands.last().unwrap() else {
+                    panic!("missing GL draw")
+                };
+                let (_, copy, offset, len) = &draw.uniforms[0];
+                assert_eq!((*offset, *len), (0, 32));
+                assert_eq!(*first.get_or_insert(copy.raw), copy.raw);
+                let (_, shared, base) = &draw.vertices[0];
+                assert_eq!(*base, 20);
+                assert_ne!(copy.raw, shared.raw);
+                assert_eq!(gpu.live_bytes(group).unwrap(), before + 32, "round={round} draw={i}");
+                // SAFETY: both buffers are live in the current GL context.
+                // Check the native capacity before mapping and unmap before drawing.
+                unsafe {
+                    for (name, wanted) in [(copy.raw, 32usize), (shared.raw, 48)] {
+                        gl.bind_buffer(glow::UNIFORM_BUFFER, Some(name));
+                        assert_eq!(gl.get_buffer_parameter_i32(glow::UNIFORM_BUFFER, glow::BUFFER_SIZE), wanted as i32);
+                        let ptr = gl.map_buffer_range(glow::UNIFORM_BUFFER, 0, wanted as i32, glow::MAP_READ_BIT);
+                        assert!(!ptr.is_null());
+                        let bytes = std::slice::from_raw_parts(ptr, wanted);
+                        let active = if wanted == 32 { 20 } else { 44 };
+                        assert_eq!(&bytes[..active], &data[..active]);
+                        assert!(bytes[active..].iter().all(|v| *v == 0));
+                        gl.unmap_buffer(glow::UNIFORM_BUFFER);
+                    }
+                    gl.bind_buffer(glow::UNIFORM_BUFFER, None);
+                }
+            }
+            replay.push((owner, red));
+        }
+        for (owner, red) in replay.drain(..).rev() {
+            assert_eq!(center_pixel(gpu, renderer, owner.as_com_ref()), [red, 0, 0, 255]);
+        }
+        // SAFETY: Finish only this test's owning context before the next complete ring.
+        unsafe { gl.finish() };
+        renderer.maintain().unwrap();
+    }
 }

@@ -35,7 +35,7 @@ struct Compositor {
     /// The application keeps the group's exclusive controller.
     resources: ComArc<IRenderResourcesAbi>,
     /// Only a fully prepared atlas can replace the previous one.
-    atlas: Option<ComBox<IGpuBufferAbi>>,
+    atlas: Option<ComBox<IGpuTextureAbi>>,
 }
 impl ICompositor for Compositor {
     fn prepare(&mut self, mut host: ComMut<'_, IRenderHostAbi>, atlas: ComRef<'_, ITextureAbi>) -> ComResult<(), NcStatus> {
@@ -118,7 +118,7 @@ fn application_submits_layers_after_borrowed_widget_and_compositor_calls() {
         resources: resources.clone(),
         atlas: None,
     });
-    let atlas = device.create_texture(Size { width: 1, height: 1 }, InitialGpuData::None).unwrap();
+    let atlas = device.create_image(Size { width: 1, height: 1 }, InitialGpuData::None).unwrap();
     compositor.prepare(device.query_mut().unwrap(), atlas.as_com_ref()).into_result().unwrap();
     drop(atlas);
     // An ABI error in a nested paint returns to the frame owner. A fresh

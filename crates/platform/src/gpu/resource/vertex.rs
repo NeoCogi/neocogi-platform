@@ -10,7 +10,7 @@ pub(crate) struct VertexBuffer(Rc<Registration>);
 pub(crate) enum BufferEntry<B: NativeResources> {
     /// Shared logical storage, without a strong or weak reference to an upload slot.
     Vertex(VertexBuffer),
-    /// Uniform or texture storage owned directly by its registration.
+    /// Linear storage without vertex access owned directly by its registration.
     Other(BufferObject<B>),
 }
 
@@ -47,7 +47,7 @@ impl<B: NativeResources> ResourceManager<B> {
         let marker = Rc::downgrade(&lifetime);
         let handle: ComBox<IGpuBufferAbi> = ComBox::try_new(BufferHandle { identity, _lifetime: lifetime })?;
         self.buffers.reserve()?;
-        let entry = if value.info().desc.role() == GpuBufferRole::Vertex {
+        let entry = if value.info().usage.contains(GpuBufferUsage::VERTEX) {
             self.vertices.reserve()?;
             let vertex = self.vertices.registration();
             self.vertices.install(Rc::as_ptr(&vertex) as usize, Rc::downgrade(&vertex), value);

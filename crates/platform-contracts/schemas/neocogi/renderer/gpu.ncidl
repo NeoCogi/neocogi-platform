@@ -8,14 +8,16 @@ interface IRenderDriverBound {
 }
 
 // Generic graphics resources and bounded CPU recording. Native objects never cross this ABI.
-/// Immutable resource role; one public buffer owns either linear data or texture pixels.
-enum GpuBufferRole: u8 {
-    /// Vertex or instance attribute storage.
-    Vertex,
-    /// Shader uniform storage with explicitly declared portable packing.
-    Uniform,
-    /// Formatted two-dimensional sampled pixels.
-    Texture,
+/// Permitted linear buffer operations, combined with bitwise OR.
+struct GpuBufferUsage {
+    /// Vertex, uniform, copy source, copy destination or feedback.
+    bits: u32,
+}
+
+/// Permitted operations on one formatted image allocation.
+struct GpuTextureUsage {
+    /// Sample, copy source, copy destination or render attachment.
+    bits: u32,
 }
 
 /// Fixed creation/update policy, independent of native API memory flags.
@@ -207,47 +209,84 @@ enum RenderViewState: u8 {
     Expired,
 }
 
-/// Exact fixed shape; the variant determines the immutable binding role.
-enum GpuBufferDesc {
-    /// Fixed-size complete records for a vertex or instance stream.
-    Vertex {
-        /// Number of complete elements.
-        element_count: u32,
-        /// Bytes per record, including all padding.
-        stride: u32,
-    },
-    /// Explicit portable shader-uniform bytes.
-    Uniform {
-        /// Fixed positive byte capacity; at most 64 MiB in the baseline profile.
-        byte_len: u64,
-    },
-    /// Formatted sampled pixels; the baseline profile supports one mip level.
-    Texture {
-        /// Positive physical texel extent.
-        size: Size,
-        /// Four-byte RGBA texel interpretation.
-        format: GpuTextureFormat,
-        /// Baseline resources support exactly one mip level.
-        mip_count: u32,
-    },
-}
-
-/// Immutable allocation information, shared by untyped and upper-layer typed buffers.
-struct GpuBufferInfo {
-    /// Fixed resource shape; changing capacity requires a new buffer.
-    desc: GpuBufferDesc,
-    /// Static, preserving dynamic, or replacement streaming writes.
+/// Fixed linear allocation. Geometry supplies its own record interpretation.
+struct GpuBufferDesc {
+    /// Logical capacity independent of native alignment.
+    byte_len: u64,
+    /// All permitted binding and transfer operations.
+    usage: GpuBufferUsage,
+    /// Authority and preservation policy for writes.
     update: GpuBufferUpdate,
 }
 
-/// Sampled shape retained by internal texture captures and read-only metadata.
-struct GpuTextureInfo {
-    /// Positive physical texel extent.
-    size: Size,
-    /// Interpretation of four tightly packed channels.
-    format: GpuTextureFormat,
-    /// The baseline profile requires one mip.
+/// A checked span of complete vertex or instance records.
+struct GpuVertexStreamInfo {
+    /// Start within the linear allocation in bytes.
+    offset: u64,
+    /// Byte distance between records including padding.
+    stride: u32,
+    /// Number of complete records available from this offset.
+    element_count: u32,
+}
+
+/// Image topology independent of its texel interpretation.
+enum GpuTextureDimension: u8 {
+    /// One planar image per mip.
+    D2,
+    /// Volume, depth decreases across mips.
+    D3,
+    /// Six square faces.
+    Cube,
+    /// Fixed layer count across all mip levels.
+    D2Array,
+}
+
+/// Allocation metadata for one formatted GPU texture.
+struct GpuTextureDesc {
+    /// Image topology and meaning of the third coordinate.
+    dimension: GpuTextureDimension,
+    /// Level zero texels per row.
+    width: u32,
+    /// Level zero rows per image.
+    height: u32,
+    /// Initial volume depth, array layers or faces. One for D2.
+    depth_or_layers: u32,
+    /// Number of allocated levels, including level zero.
     mip_count: u32,
+    /// Logical texel representation.
+    format: GpuTextureFormat,
+    /// Permitted texture operations.
+    usage: GpuTextureUsage,
+    /// Authority and preservation policy for writes.
+    update: GpuBufferUpdate,
+}
+
+/// Rectangular volume expressed in texels at one level.
+struct GpuTextureRegion {
+    /// Selected mip level.
+    mip: u32,
+    /// First column.
+    x: u32,
+    /// First row.
+    y: u32,
+    /// First layer, slice or face.
+    z: u32,
+    /// Columns to copy.
+    width: u32,
+    /// Rows to copy.
+    height: u32,
+    /// Number of layers, slices or faces.
+    depth: u32,
+}
+
+/// Byte layout of an image transfer independent of native padding.
+struct GpuImageLayout {
+    /// Source or destination byte offset.
+    offset: u64,
+    /// Distance between rows, at least the active row size.
+    row_bytes: u64,
+    /// Distance between slices, at least row pitch times row count.
+    slice_bytes: u64,
 }
 
 /// Immutable filtering and addressing state.
@@ -424,9 +463,12 @@ interface IGpuGeometry: IRenderDriverBound {}
 /// Exclusive local buffer handle. The encoder performs all transfers.
 interface IGpuBuffer: IRenderDriverBound {}
 
+/// Formatted GPU storage with a separate registration and transfer API.
+interface IGpuTexture: IRenderDriverBound {}
+
 /// Application wrapper. The encoder accepts only the underlying registered buffer.
 interface ITypedGpuBuffer<T>: IRenderDriverBound {
-    /// Logical element capacity; textures count four-byte texels in row-major order.
+    /// Logical capacity in typed elements.
     fn element_count(&self) -> ComResult<u64, Status>;
     /// Explicit GPU byte stride; COM layout alone does not establish shader packing.
     fn element_stride(&self) -> ComResult<u64, Status>;
@@ -477,7 +519,7 @@ interface IShaderCreationResult: IRenderOutcome {
 /// Exclusive operation result retaining either an imported texture owner or an owned failure.
 interface ITextureImportResult: IRenderOutcome {
     /// Transfers the imported logical resource once; failure retains no partial public resource.
-    fn take_texture(&mut self) -> ComResult<ComBox<IGpuBuffer>, Status>;
+    fn take_texture(&mut self) -> ComResult<ComBox<IGpuTexture>, Status>;
 }
 
 /// Shareable identifier of one group. The controller alone keeps it open.
@@ -505,16 +547,18 @@ interface IRenderResourceGroup {
 interface IRenderEncoder: IRenderDriverBound {
     /// Immutable rendering support on this device. Does not retain or grant access to the driver.
     fn capabilities(&self) -> ComResult<ComArc<IGpuCapabilities>, Status>;
-    /// Creates immutable initialized storage. Supplied bytes must exactly match the shape.
-    fn create_static_buffer(&mut self, resources: &IRenderResources, desc: GpuBufferDesc, data: &IGpuDataSource)
-        -> ComResult<ComBox<IGpuBuffer>, Status>;
-    /// Creates fixed initialized capacity with no caller-supplied data; writes preserve other contents.
-    fn create_dynamic_buffer(&mut self, resources: &IRenderResources, desc: GpuBufferDesc)
-        -> ComResult<ComBox<IGpuBuffer>, Status>;
-    /// Creates bounded reusable capacity with no caller-supplied data; never allocates on a map miss.
-    fn create_streamed_buffer(&mut self, resources: &IRenderResources, desc: GpuBufferDesc)
-        -> ComResult<ComBox<IGpuBuffer>, Status>;
-    /// Create immutable portable filtering state.
+    /// Create a linear resource with checked byte capacity and usage.
+    fn create_buffer(&mut self, resources: &IRenderResources, desc: GpuBufferDesc,
+                     initial_data: ComOption<&IGpuDataSource>) -> ComResult<ComBox<IGpuBuffer>, Status>;
+    /// Create group-local formatted storage with optional initial contents.
+    fn create_texture(&mut self, resources: &IRenderResources, desc: GpuTextureDesc,
+                      initial_data: ComOption<&IGpuDataSource>) -> ComResult<ComBox<IGpuTexture>, Status>;
+    /// Query one local texture without exposing its native allocation.
+    fn texture_info(&mut self, texture: &IGpuTexture) -> ComResult<GpuTextureDesc, Status>;
+    /// Upload an explicitly pitched texel region.
+    fn upload_texture(&mut self, texture: &mut IGpuTexture, region: GpuTextureRegion, layout: GpuImageLayout,
+                      data: &IGpuDataSource) -> ComResult<(), Status>;
+    /// Create immutable filtering and addressing state.
     fn create_sampler(&mut self, resources: &IRenderResources, desc: GpuSamplerDesc)
         -> ComResult<ComBox<IGpuSampler>, Status>;
     /// Validate one graphics entry in portable UTF-8 shader source. S-expressions are
@@ -526,22 +570,22 @@ interface IRenderEncoder: IRenderDriverBound {
     fn create_pipeline(&mut self, resources: &IRenderResources, desc: &IGpuPipelineSource,
                        vertex: &IGpuShader, fragment: &IGpuShader) -> ComResult<ComBox<IGpuPipeline>, Status>;
     /// Read the fixed shape and update policy of a local buffer.
-    fn buffer_info(&mut self, buffer: &IGpuBuffer) -> ComResult<GpuBufferInfo, Status>;
-    /// Read CPU-authored bytes at the supplied offset. Imported images cannot be read.
-    fn read(&mut self, buffer: &IGpuBuffer, output: &mut [u8]) -> ComResult<(), Status>;
+    fn buffer_info(&mut self, buffer: &IGpuBuffer) -> ComResult<GpuBufferDesc, Status>;
+    /// Read CPU-authored linear bytes at the supplied offset.
+    fn read_buffer(&mut self, buffer: &IGpuBuffer, output: &mut [u8]) -> ComResult<(), Status>;
     /// Check the range even for an empty no-op. Copy at the supplied byte offset.
     /// A nonempty streamed write zeroes the rest. Dynamic writes preserve it.
-    fn upload(&mut self, buffer: &mut IGpuBuffer, data: &[u8]) -> ComResult<(), Status>;
+    fn upload_buffer(&mut self, buffer: &mut IGpuBuffer, data: &[u8]) -> ComResult<(), Status>;
 
     /// Create ready geometry with non-indexed ranges. Slots hold per-vertex streams.
-    /// All three constructors use record bases, zero for absent slots. Ranges
+    /// All three constructors use byte spans, zero for absent slots. Ranges
     /// are ordered and immutable. Creation slices must have zero offsets.
     fn create_geometry(&mut self, resources: &IRenderResources,
         slot0: ComOption<&IGpuBuffer>, slot1: ComOption<&IGpuBuffer>,
         slot2: ComOption<&IGpuBuffer>, slot3: ComOption<&IGpuBuffer>,
         slot4: ComOption<&IGpuBuffer>, slot5: ComOption<&IGpuBuffer>,
         slot6: ComOption<&IGpuBuffer>, slot7: ComOption<&IGpuBuffer>,
-        first_elements: [u32; 8], ranges: &[GpuDrawRange])
+        streams: [GpuVertexStreamInfo; 8], ranges: &[GpuDrawRange])
         -> ComResult<ComBox<IGpuGeometry>, Status>;
     /// Create ready geometry with private u16 indices. Ranges count index elements.
     fn create_indexed_geometry_u16(&mut self, resources: &IRenderResources,
@@ -549,7 +593,7 @@ interface IRenderEncoder: IRenderDriverBound {
         slot2: ComOption<&IGpuBuffer>, slot3: ComOption<&IGpuBuffer>,
         slot4: ComOption<&IGpuBuffer>, slot5: ComOption<&IGpuBuffer>,
         slot6: ComOption<&IGpuBuffer>, slot7: ComOption<&IGpuBuffer>,
-        first_elements: [u32; 8], ranges: &[GpuDrawRange],
+        streams: [GpuVertexStreamInfo; 8], ranges: &[GpuDrawRange],
         update: GpuBufferUpdate, indices: &[u16])
         -> ComResult<ComBox<IGpuGeometry>, Status>;
     /// Create ready geometry with private u32 indices. Ranges count index elements.
@@ -558,7 +602,7 @@ interface IRenderEncoder: IRenderDriverBound {
         slot2: ComOption<&IGpuBuffer>, slot3: ComOption<&IGpuBuffer>,
         slot4: ComOption<&IGpuBuffer>, slot5: ComOption<&IGpuBuffer>,
         slot6: ComOption<&IGpuBuffer>, slot7: ComOption<&IGpuBuffer>,
-        first_elements: [u32; 8], ranges: &[GpuDrawRange],
+        streams: [GpuVertexStreamInfo; 8], ranges: &[GpuDrawRange],
         update: GpuBufferUpdate, indices: &[u32])
         -> ComResult<ComBox<IGpuGeometry>, Status>;
     /// Replace whole 16-bit indices at the slice's element offset.
@@ -592,11 +636,11 @@ interface IRenderEncoder: IRenderDriverBound {
     fn reset(&mut self, view: &mut IRenderView) -> ComResult<(), Status>;
     /// Install a weakly observed pipeline binding.
     fn bind_pipeline(&mut self, view: &mut IRenderView, pipeline: &IGpuPipeline) -> ComResult<(), Status>;
-    /// Bind a per-instance stream starting at the given record.
+    /// Bind a per-instance stream with a byte offset, stride and complete record count.
     fn bind_instance_buffer(&mut self, view: &mut IRenderView, slot: u32, buffer: &IGpuBuffer,
-                            first_element: u32) -> ComResult<(), Status>;
+                            stream: GpuVertexStreamInfo) -> ComResult<(), Status>;
     /// Install a sampled texture/sampler pair in a stage slot.
-    fn bind_texture(&mut self, view: &mut IRenderView, stage: GpuShaderStage, slot: u32, texture: &IGpuBuffer, sampler: &IGpuSampler) -> ComResult<(), Status>;
+    fn bind_texture(&mut self, view: &mut IRenderView, stage: GpuShaderStage, slot: u32, texture: &IGpuTexture, sampler: &IGpuSampler) -> ComResult<(), Status>;
     /// Observe fixed uniform storage; draws capture its selected completed write and exact range.
     fn bind_uniform_buffer(&mut self, view: &mut IRenderView, stage: GpuShaderStage, slot: u32, buffer: &IGpuBuffer, offset: u64, byte_len: u64) -> ComResult<(), Status>;
     /// Procedural drawing with no vertex or instance streams.
@@ -615,8 +659,8 @@ interface IRenderEncoder: IRenderDriverBound {
     fn cancel_view(&mut self, view: &mut IRenderView) -> ComResult<(), Status>;
 }
 
-/// Trusted operations on the same exclusive device, including starting a CPU frame.
-interface IRenderHost: IRenderEncoder {
+/// Optional exclusive projection of the same device for ordering and observing queued work.
+interface IRenderCompletion: IRenderDriverBound {
     /// Insert an ordered completion point for all earlier work on this device.
     fn fence_result(&mut self) -> ComResult<ComBox<IGpuSubmission>, Status>;
     /// Observe without blocking. Accepted submissions remain pending until proven complete.
@@ -627,6 +671,10 @@ interface IRenderHost: IRenderEncoder {
     fn wait_gpu(&mut self, work: &IGpuSubmission) -> ComResult<(), Status>;
     /// Retain the immutable final outcome. Pending work returns RENDER_E_BUSY.
     fn completion_result(&mut self, work: &IGpuSubmission) -> ComResult<ComArc<IRenderOutcome>, Status>;
+}
+
+/// Trusted operations on the same exclusive device, including starting a CPU frame.
+interface IRenderHost: IRenderEncoder {
     /// Observe completed work and reclaim retired storage before quota-sensitive creation.
     /// No target is acquired, cleared or presented; incomplete work remains owned and charged.
     fn maintain_result(&mut self) -> ComResult<ComArc<IRenderOutcome>, Status>;
@@ -650,7 +698,7 @@ interface IRenderHost: IRenderEncoder {
         -> ComResult<ComBox<ITextureImportResult>, Status>;
     /// Complete fallible preparation of a permitted imported image before the caller publishes its resource revision.
     /// This never acquires a target or invokes a caller during native execution.
-    fn prepare_texture_result(&mut self, resources: &IRenderResources, texture: &IGpuBuffer)
+    fn prepare_texture_result(&mut self, resources: &IRenderResources, texture: &IGpuTexture)
         -> ComResult<ComArc<IRenderOutcome>, Status>;
     /// Start one CPU traversal with fresh attempted-work counters.
     fn begin_frame(&mut self) -> ComResult<ComBox<IRenderRecordingFrame>, Status>;
@@ -666,7 +714,7 @@ interface IRenderDevice: IRenderHost {
     fn render_window_result(&mut self, info: RenderInfo, stream: &IRenderStream)
         -> ComResult<ComArc<IRenderOutcome>, Status>;
     /// Create an immutable RGBA image. Absent data selects transparent black.
-    fn create_texture_result(&mut self, size: Size, pixels: ComOption<&IGpuDataSource>)
+    fn create_image_result(&mut self, size: Size, pixels: ComOption<&IGpuDataSource>)
         -> ComResult<ComBox<ITextureCreationResult>, Status>;
 }
 

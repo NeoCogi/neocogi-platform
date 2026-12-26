@@ -11,8 +11,8 @@ pub(crate) type VertexInputs<'a> = [Option<ComRef<'a, IGpuBufferAbi>>; 8];
 struct Stream {
     /// Keeps the device's storage entry alive after public release.
     buffer: VertexBuffer,
-    /// Validated starting record converted to bytes once.
-    offset: u64,
+    /// Complete, independently validated interval of records.
+    span: GpuVertexStreamInfo,
 }
 
 /// A ready mesh. Only the private index contents may change after construction.
@@ -40,7 +40,7 @@ impl<B: NativeResources> Geometry<B> {
         resources: &mut ResourceManager<B>,
         domain: Rc<ResourceGroup<B>>,
         buffers: VertexInputs<'_>,
-        first_elements: [u32; 8],
+        spans: [GpuVertexStreamInfo; 8],
         ranges: &[GpuDrawRange],
         data: Option<(GpuBufferUpdate, IndexData<'_>)>,
     ) -> Result<Self, NcStatus> {
@@ -55,9 +55,9 @@ impl<B: NativeResources> Geometry<B> {
         let mut streams = [const { None }; 8];
         let mut capacity: Option<u32> = None;
         for (slot, input) in buffers.into_iter().enumerate() {
-            let first = first_elements[slot];
+            let span = spans[slot];
             let Some(input) = input else {
-                if first != 0 {
+                if span.offset != 0 || span.stride != 0 || span.element_count != 0 {
                     return Err(NC_E_INVALID_ARG);
                 }
                 continue;
@@ -65,18 +65,12 @@ impl<B: NativeResources> Geometry<B> {
             let entry = resources.buffers.get(input)?;
             let object = resources.storage(entry)?;
             same_domain(&domain, &object.domain)?;
-            let (BufferEntry::Vertex(buffer), GpuBufferDesc::Vertex { element_count, stride }) = (entry, object.info().desc) else {
+            let BufferEntry::Vertex(buffer) = entry else {
                 return Err(NC_E_INVALID_ARG);
             };
-            if first >= element_count {
-                return Err(NC_E_OUT_OF_RANGE);
-            }
-            let available = element_count - first;
-            capacity = Some(capacity.map_or(available, |n| n.min(available)));
-            streams[slot] = Some(Stream {
-                buffer: buffer.clone(),
-                offset: u64::from(first) * u64::from(stride),
-            });
+            span.checked_end(object.info(), 252)?;
+            capacity = Some(capacity.map_or(span.element_count, |n| n.min(span.element_count)));
+            streams[slot] = Some(Stream { buffer: buffer.clone(), span });
         }
         let owner = domain.account.resource()?;
         let metadata = domain.account.bytes(range_bytes + std::mem::size_of_val(&streams))?;
@@ -150,13 +144,13 @@ impl<B: NativeResources> Geometry<B> {
     pub(crate) fn vertex(&self, resources: &ResourceManager<B>, slot: u32, expected: u32) -> Result<VertexBinding<B>, NcStatus> {
         let stream = self.streams[slot as usize].as_ref().ok_or(RENDER_E_STATE)?;
         let object = resources.vertices.storage(&stream.buffer)?;
-        if !matches!(object.info().desc, GpuBufferDesc::Vertex { stride, .. } if stride == expected) {
+        if stream.span.stride != expected {
             return Err(NC_E_INVALID_ARG);
         }
         Ok(VertexBinding {
             slot,
             buffer: object.linear()?.clone(),
-            offset: stream.offset,
+            offset: stream.span.offset,
         })
     }
 }

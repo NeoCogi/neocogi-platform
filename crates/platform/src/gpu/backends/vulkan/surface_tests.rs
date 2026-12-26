@@ -296,14 +296,18 @@ fn window_slots_retire_before_acquire_and_keep_uncertain_submit_owners() {
         probe.fail_submit = true;
         probe.fail_retirement = true;
     });
+    #[cfg(feature = "extended-rendering")]
     let mut issued = renderer.insert_fence().unwrap();
     let primary = submit(&mut renderer, &uncertain).err().unwrap();
     assert_eq!(primary.status(), RENDER_E_BACKEND);
     assert!(primary.to_string().contains("queue_submit") && primary.to_string().contains("ERROR_OUT_OF_DEVICE_MEMORY"));
     assert_eq!(renderer.context.presentation, PresentationState::Unavailable);
     assert_eq!(uncertain.owners(), 2, "uncertain work retains the exact prepared owner");
-    assert!(renderer.insert_fence().is_err());
-    assert!(crate::gpu::native::Fence::wait(&mut issued, 5_000_000_000).unwrap());
+    #[cfg(feature = "extended-rendering")]
+    {
+        assert!(renderer.insert_fence().is_err());
+        assert!(crate::gpu::native::Fence::wait(&mut issued, 5_000_000_000).unwrap());
+    }
     assert!(renderer.frame(info).is_err());
     WINDOW_PROBE.with_borrow_mut(|slot| {
         let probe = slot.as_mut().unwrap();
@@ -781,14 +785,10 @@ fn swapchain_rebuild_restores_the_previous_phase_or_disables_native_work() {
             let owner = sampled::block(&mut gpu, &resources, root, Size { width: 1, height: 1 }, &[255; 4]);
             let block = gpu.block_snapshot(owner.as_com_ref()).unwrap();
             let image = gpu
-                .create_static_buffer(
+                .create_texture(
                     resources.as_com_ref(),
-                    GpuBufferDesc::Texture {
-                        size: Size { width: 1, height: 1 },
-                        format: GpuTextureFormat::Rgba8Unorm,
-                        mip_count: 1,
-                    },
-                    Bytes::source(vec![255; 4]).as_com_ref(),
+                    GpuTextureDesc::sampled_2d(Size { width: 1, height: 1 }, GpuTextureFormat::Rgba8Unorm, GpuBufferUpdate::Static),
+                    neocogi_com_sdk::ComOption::Some(Bytes::source(vec![255; 4]).as_com_ref()),
                 )
                 .into_result()
                 .unwrap();

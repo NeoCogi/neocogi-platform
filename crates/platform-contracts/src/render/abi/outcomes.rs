@@ -220,7 +220,7 @@ pub fn shader_creation_result(result: Result<ComBox<IGpuShaderAbi>, RenderError>
 /// Exclusive carrier for a prepared logical texture import or an owned failure.
 struct TextureImport {
     /// Untaken imported resources retain their own normal quota/native ownership.
-    outcome: Outcome<ComBox<IGpuBufferAbi>>,
+    outcome: Outcome<ComBox<IGpuTextureAbi>>,
 }
 impl IRenderOutcome for TextureImport {
     /// Return only this operation's success/failure discriminator.
@@ -234,12 +234,12 @@ impl IRenderOutcome for TextureImport {
 }
 impl ITextureImportResult for TextureImport {
     /// Transfer the exclusive imported resource once.
-    fn take_texture(&mut self) -> ComResult<ComBox<IGpuBufferAbi>, NcStatus> {
+    fn take_texture(&mut self) -> ComResult<ComBox<IGpuTextureAbi>, NcStatus> {
         self.outcome.take().into()
     }
 }
 /// Packages a texture import without retaining a shared diagnostic slot.
-pub fn texture_import_result(result: Result<ComBox<IGpuBufferAbi>, RenderError>) -> ComBox<ITextureImportResultAbi> {
+pub fn texture_import_result(result: Result<ComBox<IGpuTextureAbi>, RenderError>) -> ComBox<ITextureImportResultAbi> {
     ComBox::new(TextureImport { outcome: Outcome::new(result) })
 }
 
@@ -453,9 +453,9 @@ impl crate::render::platform::PlatformWrapper {
 }
 impl IRenderDeviceWrapper {
     /// Uploads an ordinary immutable image, retaining any native failure in the returned error.
-    pub fn create_texture(&mut self, size: Size, pixels: InitialGpuData<'_>) -> Result<ComArc<ITextureAbi>, RenderError> {
+    pub fn create_image(&mut self, size: Size, pixels: InitialGpuData<'_>) -> Result<ComArc<ITextureAbi>, RenderError> {
         let mut report = self
-            .create_texture_result(size, pixels)
+            .create_image_result(size, pixels)
             .into_result()
             .map_err(|status| RenderError::from(status).context("create native texture"))?;
         check_outcome(&report, "create native texture")?;
@@ -503,7 +503,7 @@ impl IRenderHostWrapper {
         &mut self,
         resources: neocogi_com_sdk::ComRef<'_, IRenderResourcesAbi>,
         image: neocogi_com_sdk::ComRef<'_, ITextureAbi>,
-    ) -> Result<ComBox<IGpuBufferAbi>, RenderError> {
+    ) -> Result<ComBox<IGpuTextureAbi>, RenderError> {
         let mut report = self
             .import_texture_result(resources, image)
             .into_result()
@@ -518,7 +518,7 @@ impl IRenderHostWrapper {
     pub fn prepare_texture(
         &mut self,
         resources: neocogi_com_sdk::ComRef<'_, IRenderResourcesAbi>,
-        texture: neocogi_com_sdk::ComRef<'_, IGpuBufferAbi>,
+        texture: neocogi_com_sdk::ComRef<'_, IGpuTextureAbi>,
     ) -> Result<(), RenderError> {
         let report = self
             .prepare_texture_result(resources, texture)

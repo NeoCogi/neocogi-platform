@@ -46,21 +46,17 @@ fn uncertain_upload_status_retains_owners_until_idle_and_rejects_reuse() {
             .unwrap();
         let resources = controller.resources().into_result().unwrap();
         let image = gpu
-            .create_static_buffer(
+            .create_texture(
                 resources.as_com_ref(),
-                GpuBufferDesc::Texture {
-                    size: Size { width: 1, height: 1 },
-                    format: GpuTextureFormat::Rgba8Unorm,
-                    mip_count: 1,
-                },
-                Bytes::source(vec![255; 4]).as_com_ref(),
+                GpuTextureDesc::sampled_2d(Size { width: 1, height: 1 }, GpuTextureFormat::Rgba8Unorm, GpuBufferUpdate::Static),
+                neocogi_com_sdk::ComOption::Some(Bytes::source(vec![255; 4]).as_com_ref()),
             )
             .into_result()
             .unwrap();
         let source = gpu.texture_snapshot(resources.as_com_ref(), image.as_com_ref()).unwrap();
         executor.upload_failure = Some(failure);
         let error = match executor.upload_image(
-            source.desc().size,
+            source.desc().size(),
             vk::Format::R8G8B8A8_UNORM,
             Some(source.pixels().unwrap().as_slice()),
             Some(source.receipt()),
@@ -751,10 +747,14 @@ fn indexed_texture_case(operation: GpuBlendEquation, imported: bool) {
     }
     let source = Bytes::source(vertex_bytes);
     let vertices = gpu
-        .create_static_buffer(
+        .create_buffer(
             resources.as_com_ref(),
-            GpuBufferDesc::Vertex { element_count: 4, stride: 12 },
-            source.as_com_ref(),
+            GpuBufferDesc {
+                byte_len: 48,
+                usage: GpuBufferUsage::VERTEX,
+                update: GpuBufferUpdate::Static,
+            },
+            neocogi_com_sdk::ComOption::Some(source.as_com_ref()),
         )
         .into_result()
         .unwrap();
@@ -767,7 +767,7 @@ fn indexed_texture_case(operation: GpuBlendEquation, imported: bool) {
             streams: &[VertexStream {
                 slot: 3,
                 buffer: vertices.as_com_ref(),
-                first_element: 0,
+                stream: GpuVertexStreamInfo { offset: 0, stride: 12, element_count: 4 },
             }],
             indices: &[3, 0, 1, 2, 0, 2, 3],
             update: GpuBufferUpdate::Static,
@@ -776,13 +776,10 @@ fn indexed_texture_case(operation: GpuBlendEquation, imported: bool) {
     )
     .unwrap();
     let mut image = gpu
-        .create_streamed_buffer(
+        .create_texture(
             resources.as_com_ref(),
-            GpuBufferDesc::Texture {
-                size: Size { width: 2, height: 2 },
-                format: GpuTextureFormat::Rgba8Unorm,
-                mip_count: 1,
-            },
+            GpuTextureDesc::sampled_2d(Size { width: 2, height: 2 }, GpuTextureFormat::Rgba8Unorm, GpuBufferUpdate::Streamed),
+            neocogi_com_sdk::ComOption::None,
         )
         .into_result()
         .unwrap();
@@ -819,14 +816,10 @@ fn indexed_texture_case(operation: GpuBlendEquation, imported: bool) {
     gpu.pop(view.as_com_mut()).into_result().unwrap();
     let image_b = if imported {
         let pixel = gpu
-            .create_static_buffer(
+            .create_texture(
                 resources.as_com_ref(),
-                GpuBufferDesc::Texture {
-                    size: Size { width: 2, height: 2 },
-                    format: GpuTextureFormat::Rgba8Unorm,
-                    mip_count: 1,
-                },
-                Bytes::source(vec![255; 16]).as_com_ref(),
+                GpuTextureDesc::sampled_2d(Size { width: 2, height: 2 }, GpuTextureFormat::Rgba8Unorm, GpuBufferUpdate::Static),
+                neocogi_com_sdk::ComOption::Some(Bytes::source(vec![255; 16]).as_com_ref()),
             )
             .into_result()
             .unwrap();
@@ -1007,14 +1000,10 @@ fn logical_images_exceeding_native_dimensions_reject_before_native_allocation() 
     let resources = controller.resources().into_result().unwrap();
     let bytes = Bytes::source(vec![255; width as usize * 4]);
     let image = gpu
-        .create_static_buffer(
+        .create_texture(
             resources.as_com_ref(),
-            GpuBufferDesc::Texture {
-                size: Size { width: width as i32, height: 1 },
-                format: GpuTextureFormat::Rgba8Unorm,
-                mip_count: 1,
-            },
-            bytes.as_com_ref(),
+            GpuTextureDesc::sampled_2d(Size { width: width as i32, height: 1 }, GpuTextureFormat::Rgba8Unorm, GpuBufferUpdate::Static),
+            neocogi_com_sdk::ComOption::Some(bytes.as_com_ref()),
         )
         .into_result()
         .unwrap();
@@ -1030,14 +1019,10 @@ fn logical_images_exceeding_native_dimensions_reject_before_native_allocation() 
     assert_eq!(core.memory_count.get(), 0);
     assert!(!executor.unusable());
     let valid = gpu
-        .create_static_buffer(
+        .create_texture(
             resources.as_com_ref(),
-            GpuBufferDesc::Texture {
-                size: Size { width: 1, height: 1 },
-                format: GpuTextureFormat::Rgba8Unorm,
-                mip_count: 1,
-            },
-            Bytes::source(vec![255; 4]).as_com_ref(),
+            GpuTextureDesc::sampled_2d(Size { width: 1, height: 1 }, GpuTextureFormat::Rgba8Unorm, GpuBufferUpdate::Static),
+            neocogi_com_sdk::ComOption::Some(Bytes::source(vec![255; 4]).as_com_ref()),
         )
         .into_result()
         .unwrap();
@@ -1063,11 +1048,16 @@ fn import_native_image(
     gpu: &mut Fixture,
     resources: &ComArc<IRenderResourcesAbi>,
     executor: &mut Executor,
-    pixel: ComBox<IGpuBufferAbi>,
-) -> ComBox<IGpuBufferAbi> {
+    pixel: ComBox<IGpuTextureAbi>,
+) -> ComBox<IGpuTextureAbi> {
     let source = gpu.texture_snapshot(resources.as_com_ref(), pixel.as_com_ref()).unwrap();
     let native = executor
-        .create_image(source.desc().size, vk::Format::R8G8B8A8_UNORM, Some(source.pixels().unwrap().as_slice()), None)
+        .create_image(
+            source.desc().size(),
+            vk::Format::R8G8B8A8_UNORM,
+            Some(source.pixels().unwrap().as_slice()),
+            None,
+        )
         .unwrap();
     gpu.import_native(resources.as_com_ref(), native).unwrap()
 }
@@ -1305,7 +1295,15 @@ fn observed_device_loss_rejects_previously_realized_native_storage() {
         .unwrap();
     let resources = domain.resources().into_result().unwrap();
     let buffer = gpu
-        .create_dynamic_buffer(resources.as_com_ref(), GpuBufferDesc::Vertex { element_count: 4, stride: 4 })
+        .create_buffer(
+            resources.as_com_ref(),
+            GpuBufferDesc {
+                byte_len: 16,
+                usage: GpuBufferUsage::VERTEX,
+                update: GpuBufferUpdate::Dynamic,
+            },
+            neocogi_com_sdk::ComOption::None,
+        )
         .into_result()
         .unwrap();
     let source = gpu.buffer_snapshot(resources.as_com_ref(), buffer.as_com_ref()).unwrap();
@@ -1457,17 +1455,22 @@ fn uploaded_buffers_and_textures_reuse_their_own_native_allocations() {
     let domain = gpu.group(Default::default(), Default::default()).unwrap();
     let resources = domain.resources().into_result().unwrap();
     let mut buffer = gpu
-        .create_dynamic_buffer(resources.as_com_ref(), GpuBufferDesc::Uniform { byte_len: 32 })
+        .create_buffer(
+            resources.as_com_ref(),
+            GpuBufferDesc {
+                byte_len: 32,
+                usage: GpuBufferUsage::UNIFORM,
+                update: GpuBufferUpdate::Dynamic,
+            },
+            neocogi_com_sdk::ComOption::None,
+        )
         .into_result()
         .unwrap();
     let mut image = gpu
-        .create_dynamic_buffer(
+        .create_texture(
             resources.as_com_ref(),
-            GpuBufferDesc::Texture {
-                size: Size { width: 2, height: 2 },
-                format: GpuTextureFormat::Rgba8Unorm,
-                mip_count: 1,
-            },
+            GpuTextureDesc::sampled_2d(Size { width: 2, height: 2 }, GpuTextureFormat::Rgba8Unorm, GpuBufferUpdate::Dynamic),
+            neocogi_com_sdk::ComOption::None,
         )
         .into_result()
         .unwrap();
@@ -1512,12 +1515,12 @@ fn uploaded_buffers_and_textures_reuse_their_own_native_allocations() {
             Err(RENDER_E_BUSY)
         );
         assert_eq!(
-            crate::gpu::testing::write_buffer(&mut gpu, image.as_com_mut(), 0, &[fill; 4]),
+            crate::gpu::testing::write_pixels(&mut gpu, image.as_com_mut(), Rect { x: 0, y: 0, width: 1, height: 1 }, &[fill; 4]),
             Err(RENDER_E_BUSY)
         );
         drop((native, texture));
         crate::gpu::testing::write_buffer(&mut gpu, buffer.as_com_mut(), 0, &[fill; 4]).unwrap();
-        crate::gpu::testing::write_buffer(&mut gpu, image.as_com_mut(), 0, &[fill; 4]).unwrap();
+        crate::gpu::testing::write_pixels(&mut gpu, image.as_com_mut(), Rect { x: 0, y: 0, width: 1, height: 1 }, &[fill; 4]).unwrap();
     }
     drop((pinned, buffer, image));
     gpu.tables();
@@ -1538,13 +1541,10 @@ fn uncertain_texture_rewrites_exclude_uploads_and_other_compatible_executors() {
         let domain = gpu.group(Default::default(), Default::default()).unwrap();
         let resources = domain.resources().into_result().unwrap();
         let mut image = gpu
-            .create_dynamic_buffer(
+            .create_texture(
                 resources.as_com_ref(),
-                GpuBufferDesc::Texture {
-                    size: Size { width: 2, height: 2 },
-                    format: GpuTextureFormat::Rgba8Unorm,
-                    mip_count: 1,
-                },
+                GpuTextureDesc::sampled_2d(Size { width: 2, height: 2 }, GpuTextureFormat::Rgba8Unorm, GpuBufferUpdate::Dynamic),
+                neocogi_com_sdk::ComOption::None,
             )
             .into_result()
             .unwrap();
@@ -1583,11 +1583,14 @@ fn uncertain_texture_rewrites_exclude_uploads_and_other_compatible_executors() {
                 .is_err()
         );
         drop(changed);
-        assert_eq!(crate::gpu::testing::write_buffer(&mut gpu, image.as_com_mut(), 0, &[2; 16]), Err(RENDER_E_BUSY));
+        assert_eq!(
+            crate::gpu::testing::write_pixels(&mut gpu, image.as_com_mut(), Rect { x: 0, y: 0, width: 2, height: 2 }, &[2; 16]),
+            Err(RENDER_E_BUSY)
+        );
         // Failed-executor destruction waits for actual device idle before releasing
         // the exact published owner and its uncertain command/staging aggregate.
         drop(executor);
-        crate::gpu::testing::write_buffer(&mut gpu, image.as_com_mut(), 0, &[2; 16]).unwrap();
+        crate::gpu::testing::write_pixels(&mut gpu, image.as_com_mut(), Rect { x: 0, y: 0, width: 2, height: 2 }, &[2; 16]).unwrap();
         let changed = gpu.texture_snapshot(resources.as_com_ref(), image.as_com_ref()).unwrap();
         let native = changed
             .native(&mut Preparation {
@@ -1607,6 +1610,7 @@ fn uncertain_texture_rewrites_exclude_uploads_and_other_compatible_executors() {
 /// A driver error observed after submission cannot release queue objects early.
 #[test]
 #[ignore = "requires a native Vulkan graphics adapter"]
+#[cfg(feature = "extended-rendering")]
 fn uncertain_completion_submit_drains_before_destroying_objects() {
     use crate::gpu::{backends::vulkan::CompletionFence, native::Fence};
     let core = core();

@@ -205,8 +205,10 @@ fn linked_window_and_graphics_share_reservation_but_not_input() {
     assert!(side >= 2048);
     // Insert work through the linked COM entry point and keep an old receipt
     // alive while a second physical generation takes over the drawable.
-    use crate::render::abi::{GpuCompletion, GpuFeature, GpuSupport, RENDER_E_BUSY, RENDER_E_OWNER};
-    assert_eq!(report.feature(GpuFeature::Fence).into_result(), Ok(GpuSupport::Native));
+    use crate::render::abi::{GpuFeature, GpuSupport, IRenderCompletionAbi};
+    #[cfg(feature = "extended-rendering")]
+    use crate::render::abi::{GpuCompletion, RENDER_E_BUSY, RENDER_E_OWNER};
+    let fence_support = report.feature(GpuFeature::Fence).into_result().unwrap();
     use crate::render::abi::IRenderMappingAbi;
     let address = retained.as_raw().object;
     let support = report.feature(GpuFeature::BufferMapping).into_result().unwrap();
@@ -228,7 +230,15 @@ fn linked_window_and_graphics_share_reservation_but_not_input() {
             .unwrap();
         let resources = group.resources().into_result().unwrap();
         let mut buffer = retained
-            .create_dynamic_buffer(resources.as_com_ref(), GpuBufferDesc::Uniform { byte_len: 16 })
+            .create_buffer(
+                resources.as_com_ref(),
+                GpuBufferDesc {
+                    byte_len: 16,
+                    usage: GpuBufferUsage::UNIFORM,
+                    update: GpuBufferUpdate::Dynamic,
+                },
+                neocogi_com_sdk::ComOption::None,
+            )
             .into_result()
             .unwrap();
         for value in 1..=3 {
@@ -249,26 +259,35 @@ fn linked_window_and_graphics_share_reservation_but_not_input() {
             mapping.flush_map(token.as_com_mut(), 2, 3).into_result().unwrap();
             mapping.end_map(token.as_com_mut()).into_result().unwrap();
             let mut bytes = NcOutputBuffer::new();
-            retained.read(buffer.as_com_ref(), bytes.output(5, 5)).into_result().unwrap();
+            retained.read_buffer(buffer.as_com_ref(), bytes.output(5, 5)).into_result().unwrap();
             assert_eq!(bytes.as_slice(), &[0, value, value, value, 0]);
         }
     } else {
         assert_eq!(support, GpuSupport::Unsupported);
         assert!(matches!(retained.query_mut::<IRenderMappingAbi>(), Err(neocogi_com_sdk::NC_E_NOINTERFACE)));
     }
-    let fence = retained.fence_result().into_result().unwrap();
-    assert_eq!(fence.status().into_result(), Ok(neocogi_com_sdk::NC_OK.code()));
-    let work = fence.as_com_ref();
-    assert_eq!(retained.completion_result(work).into_result().err(), Some(RENDER_E_BUSY));
-    retained.wait_gpu(work).into_result().unwrap();
-    assert!(matches!(
-        retained.poll(work).into_result(),
-        Ok(GpuCompletion::Pending | GpuCompletion::Complete)
-    ));
-    assert_eq!(retained.wait(work, 5_000_000_000).into_result(), Ok(GpuCompletion::Complete));
-    let completed = retained.completion_result(work).into_result().unwrap();
-    check_outcome(&completed, "fence").unwrap();
-    drop(retained.fence_result().into_result().unwrap());
+    #[cfg(not(feature = "extended-rendering"))]
+    {
+        assert_eq!(fence_support, GpuSupport::Unsupported);
+        assert!(matches!(retained.query_mut::<IRenderCompletionAbi>(), Err(neocogi_com_sdk::NC_E_NOINTERFACE)));
+    }
+    #[cfg(feature = "extended-rendering")]
+    let fence = {
+        assert_eq!(fence_support, GpuSupport::Native);
+        let mut queue = retained.query_mut::<IRenderCompletionAbi>().unwrap();
+        assert_eq!(address, queue.as_raw().object);
+        let fence = queue.fence_result().into_result().unwrap();
+        assert_eq!(fence.status().into_result(), Ok(neocogi_com_sdk::NC_OK.code()));
+        let work = fence.as_com_ref();
+        assert_eq!(queue.completion_result(work).into_result().err(), Some(RENDER_E_BUSY));
+        queue.wait_gpu(work).into_result().unwrap();
+        assert!(matches!(queue.poll(work).into_result(), Ok(GpuCompletion::Pending | GpuCompletion::Complete)));
+        assert_eq!(queue.wait(work, 5_000_000_000).into_result(), Ok(GpuCompletion::Complete));
+        let completed = queue.completion_result(work).into_result().unwrap();
+        check_outcome(&completed, "fence").unwrap();
+        drop(queue.fence_result().into_result().unwrap());
+        fence
+    };
     retained.maintain_result().into_result().unwrap();
     drop((sink, window));
     assert!(!state.active.get());
@@ -277,8 +296,14 @@ fn linked_window_and_graphics_share_reservation_but_not_input() {
     drop(retained);
     // A capability export remains readable and does not reserve the drawable.
     assert_eq!(report.limits().into_result().unwrap().max_2d, side);
-    let mut endpoint = graphics().take_device().into_result().unwrap();
-    assert_eq!(endpoint.poll(work).into_result(), Err(RENDER_E_OWNER));
+    let endpoint = graphics().take_device().into_result().unwrap();
+    #[cfg(feature = "extended-rendering")]
+    let mut endpoint = endpoint;
+    #[cfg(feature = "extended-rendering")]
+    assert_eq!(
+        endpoint.query_mut::<IRenderCompletionAbi>().unwrap().poll(fence.as_com_ref()).into_result(),
+        Err(RENDER_E_OWNER)
+    );
     assert_ne!(identity(&first), identity(&endpoint.driver_identity().into_result().unwrap()));
     assert!(endpoint.query_ref::<IPlatformWindowAbi>().is_err());
     assert!(endpoint.query_ref::<IHostWindowAbi>().is_err());

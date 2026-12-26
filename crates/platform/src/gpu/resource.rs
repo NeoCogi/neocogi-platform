@@ -4,8 +4,11 @@
 mod buffer;
 #[cfg(feature = "extended-rendering")]
 mod mapping;
+mod texture;
+pub(crate) use texture::{TextureObject, TextureUpload};
 mod storage;
-use storage::{ContentKey, VersionedStorage};
+pub(crate) use storage::ContentKey;
+use storage::VersionedStorage;
 mod geometry;
 #[cfg(test)]
 pub(crate) use geometry::VALIDATED;
@@ -97,6 +100,7 @@ macro_rules! handle {
 }
 handle!(GroupHandle, IRenderResources, shared);
 handle!(BufferHandle, IGpuBuffer, exclusive);
+handle!(GpuTextureHandle, IGpuTexture, exclusive);
 #[cfg(feature = "extended-rendering")]
 handle!(MapHandle, IGpuMapping, exclusive);
 handle!(GeometryHandle, IGpuGeometry, exclusive);
@@ -290,6 +294,8 @@ pub(crate) struct ResourceManager<B: NativeResources> {
     pub(crate) geometries: Table<IGpuGeometryAbi, Geometry<B>>,
     /// Private identities survive while any mesh still references them.
     vertices: Table<VertexBuffer, BufferObject<B>>,
+    /// Formatted image storage is never a linear buffer registration.
+    pub(crate) gpu_textures: Table<IGpuTextureAbi, TextureObject<B>>,
     /// Native images have independent public ownership.
     pub(crate) textures: HashMap<usize, Weak<TextureRecord<B>>>,
     /// Immutable sampler registrations.
@@ -358,6 +364,7 @@ impl<B: NativeResources> ResourceManager<B> {
             last_storage: 0,
             groups: Table::default(),
             buffers: Table::default(),
+            gpu_textures: Table::default(),
             #[cfg(feature = "extended-rendering")]
             maps: Table::default(),
             vertices: Table::default(),
@@ -390,6 +397,7 @@ impl<B: NativeResources> ResourceManager<B> {
         #[cfg(feature = "extended-rendering")]
         self.collect_maps();
         self.collect_buffers();
+        self.gpu_textures.collect();
         self.samplers.collect();
         self.shaders.collect();
         self.pipelines.collect();
@@ -443,6 +451,7 @@ impl<B: NativeResources> ResourceManager<B> {
         Ok(value.current.clone())
     }
 
+    register!(register_gpu_texture, GpuTextureHandle, IGpuTextureAbi, gpu_textures, TextureObject);
     register!(register_geometry, GeometryHandle, IGpuGeometryAbi, geometries, Geometry);
     register!(register_sampler, SamplerHandle, IGpuSamplerAbi, samplers, SamplerObject);
     register!(register_shader, ShaderHandle, IGpuShaderAbi, shaders, ShaderObject);
@@ -453,17 +462,14 @@ impl<B: NativeResources> ResourceManager<B> {
         identity: DriverIdentity,
         domain: Rc<ResourceGroup<B>>,
         image: Rc<B::Image>,
-    ) -> Result<ComBox<IGpuBufferAbi>, NcStatus> {
+    ) -> Result<ComBox<IGpuTextureAbi>, NcStatus> {
         domain.ensure_open()?;
         if !domain.permissions.import_images {
             return Err(RENDER_E_PERMISSION);
         }
-        let desc = GpuTextureInfo {
-            size: B::image_size(image.as_ref()),
-            format: GpuTextureFormat::Rgba8Unorm,
-            mip_count: 1,
-        };
-        let len = texture_desc(desc)?;
+        let size = B::image_size(image.as_ref());
+        let desc = GpuTextureDesc::sampled_2d(size, GpuTextureFormat::Rgba8Unorm, GpuBufferUpdate::Device);
+        let len = rgba_bytes(size)?;
 
         let owner = domain.account.resource()?;
         let current = Rc::new(TextureVersion::<B> {
@@ -474,10 +480,9 @@ impl<B: NativeResources> ResourceManager<B> {
             contents: TextureContents::Imported { image },
             charge: Rc::new(domain.account.bytes(len)?),
             dirty: Cell::new(false),
-            update: GpuBufferUpdate::Static,
         });
 
-        self.register_buffer(identity, BufferObject::imported(domain, current, owner))
+        self.register_gpu_texture(identity, TextureObject::imported(domain, current, owner))
     }
 }
 /// Enforces exact device/domain admission without calling a supplied object.
@@ -493,37 +498,34 @@ pub(crate) fn zeroed(len: usize) -> Result<Vec<u8>, NcStatus> {
     Ok(bytes)
 }
 
-/// Copies exact bounded output prefixes; callbacks see no resource/registry/account guard.
+/// Copy exact bounded input into charged storage and recheck the source length.
+/// No resource table borrow survives a callback.
 pub(crate) fn read_bytes<B: NativeResources>(
-    domain: &ResourceGroup<B>,
+    domain: Option<&ResourceGroup<B>>,
     source: ComRef<'_, IGpuDataSourceAbi>,
-    len: usize,
-    mut write: impl FnMut(usize, &[u8]),
+    dest: &mut [u8],
 ) -> Result<(), NcStatus> {
     let mut output = NcOutputBuffer::new();
-    for offset in (0..len).step_by(SOURCE_CHUNK) {
-        let wanted = (len - offset).min(SOURCE_CHUNK);
+    for (i, chunk) in dest.chunks_mut(SOURCE_CHUNK).enumerate() {
+        let offset = i * SOURCE_CHUNK;
+        let wanted = chunk.len();
         source.read(output.output(offset as u64, wanted)).into_result()?;
-        domain.ensure_open()?;
+        if let Some(group) = domain {
+            group.ensure_open()?;
+        }
         if output.len() != wanted {
             return Err(NC_E_INVALID_ARG);
         }
-        write(offset, output.as_slice());
+        chunk.copy_from_slice(output.as_slice());
     }
     let actual = source.byte_count().into_result()?;
-    domain.ensure_open()?;
-    if actual != len as u64 {
+    if let Some(group) = domain {
+        group.ensure_open()?;
+    }
+    if actual != dest.len() as u64 {
         return Err(NC_E_INVALID_ARG);
     }
     Ok(())
-}
-
-/// Baseline sampled textures have one tightly packed RGBA8 mip, no target usage.
-fn texture_desc(desc: GpuTextureInfo) -> Result<usize, NcStatus> {
-    if desc.mip_count != 1 || !matches!(desc.format, GpuTextureFormat::Rgba8Unorm | GpuTextureFormat::Rgba8Srgb) {
-        return Err(NC_E_INVALID_ARG);
-    }
-    rgba_bytes(desc.size)
 }
 
 /// Checks all open enum values before they can reach a backend state mapping.
@@ -593,14 +595,12 @@ impl BackingCharge {
 }
 
 /// Native linear targets. Only geometry can construct the index variant.
-#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+#[derive(Clone, Copy, Debug)]
 pub enum LinearRole {
-    /// Vertex or instance data.
-    Vertex,
+    /// Any permitted combination of public operations.
+    Buffer(GpuBufferUsage),
     /// Private topology, interpreted by the draw's index format.
     Index,
-    /// Uniform data.
-    Uniform,
 }
 
 /// Immutable buffer version owns its native realization, with no native-to-version back-reference.
@@ -618,7 +618,11 @@ pub struct BufferVersion<B: NativeResources> {
     /// Initialized fixed contents, immutable while any draw or native owner retains this slot.
     pub(crate) bytes: VersionBytes,
     /// Native memoization is private and may only publish backend-validated candidates.
+    #[cfg(not(any(feature = "glow", feature = "webgl")))]
     pub(crate) native: NativeSlot<B::Buffer>,
+    /// GL retains private padded ranges on this same native slot.
+    #[cfg(any(feature = "glow", feature = "webgl"))]
+    pub(crate) native: NativeSlot<B::Buffer, Vec<crate::gpu::native::UniformCopy<B::Buffer>>>,
     /// Shared opaque bytes remain charged through native use and queued disposal.
     pub(crate) _charge: Rc<ByteCharge>,
 }
@@ -629,9 +633,7 @@ pub struct TextureVersion<B: NativeResources> {
     /// Driver compatibility/lifetime independent of logical domain admission.
     pub(crate) core: Rc<B::Core>,
     /// Complete admitted logical sampled-image shape.
-    pub(crate) desc: GpuTextureInfo,
-    /// Native image update policy matches the public texture-role buffer.
-    pub(crate) update: GpuBufferUpdate,
+    pub(crate) desc: GpuTextureDesc,
     /// Complete authored pixels changed after the previous concrete upload.
     dirty: Cell<bool>,
     /// Import keeps no public image COM capability, numeric key, or renderer facade.
@@ -821,6 +823,11 @@ impl<B: crate::gpu::native::NativeResources> BufferVersion<B> {
     pub fn role(&self) -> LinearRole {
         self.role
     }
+    /// A padded range owns its quota independently of this version.
+    #[cfg(any(feature = "glow", feature = "webgl"))]
+    pub(crate) fn uniform_charge(&self, size: usize) -> Result<BackingCharge, NcStatus> {
+        Ok(BackingCharge::bytes(Rc::new(self._charge.additional(size)?)))
+    }
     /// Reads the admitted bytes without granting mutation authority.
     pub fn bytes(&self) -> &VersionBytes {
         &self.bytes
@@ -830,10 +837,10 @@ impl<B: crate::gpu::native::NativeResources> BufferVersion<B> {
 impl<B: crate::gpu::native::NativeResources> TextureVersion<B> {
     /// Fixed image upload policy determines retained reusable staging capacity.
     pub fn update(&self) -> GpuBufferUpdate {
-        self.update
+        self.desc.update
     }
     /// Reads the admitted desc without granting mutation authority.
-    pub fn desc(&self) -> GpuTextureInfo {
+    pub fn desc(&self) -> GpuTextureDesc {
         self.desc
     }
 }

@@ -86,16 +86,34 @@ fn selection_rechecks_group_before_publication_or_transfer() {
     use Operation::*;
     let _session = native_session();
     let (mut device, probe, counts) = fixture();
-    let image = device.create_texture(Size { width: 1, height: 1 }, InitialGpuData::None).unwrap();
+    let image = device.create_image(Size { width: 1, height: 1 }, InitialGpuData::None).unwrap();
     let (_sibling, other) = group(&mut device);
-    let desc = GpuBufferDesc::Vertex { element_count: 1, stride: 4 };
-    let sibling = device.create_dynamic_buffer(other.as_com_ref(), desc).into_result().unwrap();
+    let desc = GpuBufferDesc {
+        byte_len: 4,
+        usage: GpuBufferUsage::VERTEX,
+        update: GpuBufferUpdate::Static,
+    };
+    let sibling = device
+        .create_buffer(
+            other.as_com_ref(),
+            GpuBufferDesc { update: GpuBufferUpdate::Dynamic, ..desc },
+            neocogi_com_sdk::ComOption::None,
+        )
+        .into_result()
+        .unwrap();
     for close in [false, true] {
         for op in [Geometry, Indices, Dynamic, Streamed, Static, Upload, Info, Read, Import, Prepare] {
             let (mut owner, resources) = group(&mut device);
-            let mut buffer = device.create_dynamic_buffer(resources.as_com_ref(), desc).into_result().unwrap();
+            let mut buffer = device
+                .create_buffer(
+                    resources.as_com_ref(),
+                    GpuBufferDesc { update: GpuBufferUpdate::Dynamic, ..desc },
+                    neocogi_com_sdk::ComOption::None,
+                )
+                .into_result()
+                .unwrap();
             device
-                .upload(buffer.as_com_mut(), NcCopyFromBufferOffset::new(0, &[4, 3, 2, 1]))
+                .upload_buffer(buffer.as_com_mut(), NcCopyFromBufferOffset::new(0, &[4, 3, 2, 1]))
                 .into_result()
                 .unwrap();
             let texture = device.import_texture(resources.as_com_ref(), image.as_com_ref()).unwrap();
@@ -122,17 +140,34 @@ fn selection_rechecks_group_before_publication_or_transfer() {
                     .update_indices_u16(mesh.as_com_mut(), NcCopyFromBufferOffset::new(0, &[1]))
                     .into_result()
                     .unwrap_err(),
-                Dynamic => device.create_dynamic_buffer(resources.as_com_ref(), desc).into_result().unwrap_err(),
-                Streamed => device.create_streamed_buffer(resources.as_com_ref(), desc).into_result().unwrap_err(),
+                Dynamic => device
+                    .create_buffer(
+                        resources.as_com_ref(),
+                        GpuBufferDesc { update: GpuBufferUpdate::Dynamic, ..desc },
+                        neocogi_com_sdk::ComOption::None,
+                    )
+                    .into_result()
+                    .unwrap_err(),
+                Streamed => device
+                    .create_buffer(
+                        resources.as_com_ref(),
+                        GpuBufferDesc {
+                            update: GpuBufferUpdate::Streamed,
+                            ..desc
+                        },
+                        neocogi_com_sdk::ComOption::None,
+                    )
+                    .into_result()
+                    .unwrap_err(),
                 Static => device
-                    .create_static_buffer(resources.as_com_ref(), desc, source.as_com_ref())
+                    .create_buffer(resources.as_com_ref(), desc, neocogi_com_sdk::ComOption::Some(source.as_com_ref()))
                     .into_result()
                     .unwrap_err(),
                 Upload => device
-                    .upload(buffer.as_com_mut(), NcCopyFromBufferOffset::new(0, &[9; 4]))
+                    .upload_buffer(buffer.as_com_mut(), NcCopyFromBufferOffset::new(0, &[9; 4]))
                     .into_result()
                     .unwrap_err(),
-                Read => device.read(buffer.as_com_ref(), output.output(0, 4)).into_result().unwrap_err(),
+                Read => device.read_buffer(buffer.as_com_ref(), output.output(0, 4)).into_result().unwrap_err(),
                 Info => device.buffer_info(buffer.as_com_ref()).into_result().unwrap_err(),
                 Import => device.import_texture(resources.as_com_ref(), image.as_com_ref()).unwrap_err().status,
                 Prepare => device.prepare_texture(resources.as_com_ref(), texture.as_com_ref()).unwrap_err().status,
@@ -156,7 +191,11 @@ fn selection_rechecks_group_before_publication_or_transfer() {
 fn resource_selection_releases_abandoned_frames_before_returning() {
     use Operation::*;
     let _session = native_session();
-    let desc = GpuBufferDesc::Vertex { element_count: 1, stride: 4 };
+    let desc = GpuBufferDesc {
+        byte_len: 4,
+        usage: GpuBufferUsage::VERTEX,
+        update: GpuBufferUpdate::Static,
+    };
     for op in [Geometry, Indices, Dynamic, Static, Upload] {
         for (fail, revoke, expected) in [
             (false, false, Ok(())),
@@ -168,7 +207,14 @@ fn resource_selection_releases_abandoned_frames_before_returning() {
             let (mut device, probe, counts) = fixture();
             let (owner, resources) = group(&mut device);
             let mut mesh = indexed_mesh(&mut device, &resources).unwrap();
-            let mut buffer = device.create_dynamic_buffer(resources.as_com_ref(), desc).into_result().unwrap();
+            let mut buffer = device
+                .create_buffer(
+                    resources.as_com_ref(),
+                    GpuBufferDesc { update: GpuBufferUpdate::Dynamic, ..desc },
+                    neocogi_com_sdk::ComOption::None,
+                )
+                .into_result()
+                .unwrap();
             let mut frame = device.begin_frame().into_result().unwrap();
             let mut view = device
                 .begin_view(frame.as_com_mut(), RenderViewRoot { local: ROOT, target: ROOT }, resources.as_com_ref())
@@ -188,12 +234,23 @@ fn resource_selection_releases_abandoned_frames_before_returning() {
             let status = match op {
                 Geometry => indexed_mesh(&mut device, &resources).map(drop),
                 Indices => device.update_indices_u16(mesh.as_com_mut(), NcCopyFromBufferOffset::new(0, &[1])).into_result(),
-                Dynamic => device.create_dynamic_buffer(resources.as_com_ref(), desc).into_result().map(drop),
-                Static => device
-                    .create_static_buffer(resources.as_com_ref(), desc, Bytes::source(vec![0; 4]).as_com_ref())
+                Dynamic => device
+                    .create_buffer(
+                        resources.as_com_ref(),
+                        GpuBufferDesc { update: GpuBufferUpdate::Dynamic, ..desc },
+                        neocogi_com_sdk::ComOption::None,
+                    )
                     .into_result()
                     .map(drop),
-                Upload => device.upload(buffer.as_com_mut(), NcCopyFromBufferOffset::new(0, &[9; 4])).into_result(),
+                Static => device
+                    .create_buffer(
+                        resources.as_com_ref(),
+                        desc,
+                        neocogi_com_sdk::ComOption::Some(Bytes::source(vec![0; 4]).as_com_ref()),
+                    )
+                    .into_result()
+                    .map(drop),
+                Upload => device.upload_buffer(buffer.as_com_mut(), NcCopyFromBufferOffset::new(0, &[9; 4])).into_result(),
                 _ => unreachable!(),
             };
             // A second device call could mask delayed cleanup.
@@ -264,7 +321,15 @@ fn selection_can_drop_an_instance_binding_shared_with_geometry() {
     let (mut device, _, counts) = fixture();
     let (_owner, resources) = group(&mut device);
     let vertices = device
-        .create_dynamic_buffer(resources.as_com_ref(), GpuBufferDesc::Vertex { element_count: 3, stride: 12 })
+        .create_buffer(
+            resources.as_com_ref(),
+            GpuBufferDesc {
+                byte_len: 36,
+                usage: GpuBufferUsage::VERTEX,
+                update: GpuBufferUpdate::Dynamic,
+            },
+            neocogi_com_sdk::ComOption::None,
+        )
         .into_result()
         .unwrap();
     let mesh = create_geometry(
@@ -274,7 +339,7 @@ fn selection_can_drop_an_instance_binding_shared_with_geometry() {
             streams: &[VertexStream {
                 slot: 0,
                 buffer: vertices.as_com_ref(),
-                first_element: 0,
+                stream: GpuVertexStreamInfo { offset: 0, stride: 12, element_count: 3 },
             }],
         },
         &[GpuDrawRange { first: 0, count: 3 }],
@@ -345,7 +410,12 @@ fn selection_can_drop_an_instance_binding_shared_with_geometry() {
         .unwrap();
     device.bind_pipeline(view.as_com_mut(), pipeline.as_com_ref()).into_result().unwrap();
     device
-        .bind_instance_buffer(view.as_com_mut(), 7, vertices.as_com_ref(), 0)
+        .bind_instance_buffer(
+            view.as_com_mut(),
+            7,
+            vertices.as_com_ref(),
+            GpuVertexStreamInfo { offset: 0, stride: 12, element_count: 3 },
+        )
         .into_result()
         .unwrap();
     device.draw_geometry(view.as_com_mut(), mesh.as_com_ref(), 0, 1).into_result().unwrap();

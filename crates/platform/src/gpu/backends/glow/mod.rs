@@ -30,7 +30,9 @@
 //! Current-thread execution of typed resource-owned GL/WebGL graphics objects.
 mod context;
 pub use context::Core;
+#[cfg(feature = "extended-rendering")]
 mod completion;
+#[cfg(feature = "extended-rendering")]
 pub(crate) use completion::CompletionFence;
 mod generic;
 pub use generic::{Backend, PreparedBlock};

@@ -31,26 +31,24 @@ fn block_fragment(
     expression: &str,
 ) -> ComBox<IRenderViewBlockAbi> {
     let texture = gpu
-        .create_static_buffer(
+        .create_texture(
             resources.as_com_ref(),
-            GpuBufferDesc::Texture {
-                size,
-                format: GpuTextureFormat::Rgba8Unorm,
-                mip_count: 1,
-            },
-            Bytes::source(pixels.map_or_else(|| vec![0; (size.width * size.height * 4) as usize], |pixels| pixels.to_vec())).as_com_ref(),
+            GpuTextureDesc::sampled_2d(size, GpuTextureFormat::Rgba8Unorm, GpuBufferUpdate::Static),
+            neocogi_com_sdk::ComOption::Some(
+                Bytes::source(pixels.map_or_else(|| vec![0; (size.width * size.height * 4) as usize], |pixels| pixels.to_vec())).as_com_ref(),
+            ),
         )
         .into_result()
         .unwrap();
     record_fragment(gpu, resources, root, texture.as_com_ref(), expression)
 }
 
-/// Sample an existing typed texture buffer through actual shader/pipeline and COM recording calls.
+/// Sample an existing texture through actual shader/pipeline and COM recording calls.
 pub fn buffer_block(
     gpu: &mut IRenderDeviceWrapper,
     resources: &ComArc<IRenderResourcesAbi>,
     root: Rect,
-    texture: ComRef<'_, IGpuBufferAbi>,
+    texture: ComRef<'_, IGpuTextureAbi>,
 ) -> ComBox<IRenderViewBlockAbi> {
     record_fragment(gpu, resources, root, texture, "(sample image (. v uv))")
 }
@@ -60,7 +58,7 @@ fn record_fragment(
     gpu: &mut IRenderDeviceWrapper,
     resources: &ComArc<IRenderResourcesAbi>,
     root: Rect,
-    texture: ComRef<'_, IGpuBufferAbi>,
+    texture: ComRef<'_, IGpuTextureAbi>,
     expression: &str,
 ) -> ComBox<IRenderViewBlockAbi> {
     let source = r#"(module
@@ -208,11 +206,22 @@ pub fn zero_storage_block(gpu: &mut IRenderDeviceWrapper, resources: &ComArc<IRe
         .into_result()
         .unwrap();
     let mut vertices = gpu
-        .create_streamed_buffer(resources.as_com_ref(), GpuBufferDesc::Vertex { element_count: 3, stride: 16 })
+        .create_buffer(
+            resources.as_com_ref(),
+            GpuBufferDesc {
+                byte_len: 48,
+                // A uniform-capable allocation must also work as a vertex stream.
+                usage: GpuBufferUsage::VERTEX | GpuBufferUsage::UNIFORM,
+                update: GpuBufferUpdate::Streamed,
+            },
+            neocogi_com_sdk::ComOption::None,
+        )
         .into_result()
         .unwrap();
     use neocogi_com_sdk::ComOption::{None as Empty, Some as Stream};
     let ranges = [GpuDrawRange { first: 0, count: 3 }];
+    let mut streams = [GpuVertexStreamInfo::EMPTY; 8];
+    streams[0] = GpuVertexStreamInfo { offset: 0, stride: 16, element_count: 3 };
     let direct = gpu
         .create_geometry(
             resources.as_com_ref(),
@@ -224,7 +233,7 @@ pub fn zero_storage_block(gpu: &mut IRenderDeviceWrapper, resources: &ComArc<IRe
             Empty,
             Empty,
             Empty,
-            [0; 8],
+            streams,
             NcCopyFromBufferOffset::new(0, &ranges),
         )
         .into_result()
@@ -243,7 +252,7 @@ pub fn zero_storage_block(gpu: &mut IRenderDeviceWrapper, resources: &ComArc<IRe
             Empty,
             Empty,
             Empty,
-            [0; 8],
+            streams,
             NcCopyFromBufferOffset::new(0, &middle),
             GpuBufferUpdate::Streamed,
             NcCopyFromBufferOffset::new(0, &[0; 9]),
@@ -280,10 +289,14 @@ pub fn zero_storage_block(gpu: &mut IRenderDeviceWrapper, resources: &ComArc<IRe
             .collect(),
     );
     let instances = gpu
-        .create_static_buffer(
+        .create_buffer(
             resources.as_com_ref(),
-            GpuBufferDesc::Vertex { element_count: 3, stride: 16 },
-            colors.as_com_ref(),
+            GpuBufferDesc {
+                byte_len: 48,
+                usage: GpuBufferUsage::VERTEX,
+                update: GpuBufferUpdate::Static,
+            },
+            neocogi_com_sdk::ComOption::Some(colors.as_com_ref()),
         )
         .into_result()
         .unwrap();
@@ -298,7 +311,7 @@ pub fn zero_storage_block(gpu: &mut IRenderDeviceWrapper, resources: &ComArc<IRe
             Empty,
             Empty,
             Empty,
-            [0; 8],
+            [GpuVertexStreamInfo::EMPTY; 8],
             NcCopyFromBufferOffset::new(0, &[GpuDrawRange { first: 3, count: 3 }]),
             GpuBufferUpdate::Static,
             NcCopyFromBufferOffset::new(0, &[0, 0, 0, 0, 1, 2]),
@@ -333,7 +346,14 @@ pub fn zero_storage_block(gpu: &mut IRenderDeviceWrapper, resources: &ComArc<IRe
     gpu.draw_geometry(view.as_com_mut(), indexed.as_com_ref(), 0, 1).into_result().unwrap();
     gpu.pop(view.as_com_mut()).into_result().unwrap();
     gpu.bind_pipeline(view.as_com_mut(), instanced.as_com_ref()).into_result().unwrap();
-    gpu.bind_instance_buffer(view.as_com_mut(), 7, instances.as_com_ref(), 1).into_result().unwrap();
+    gpu.bind_instance_buffer(
+        view.as_com_mut(),
+        7,
+        instances.as_com_ref(),
+        GpuVertexStreamInfo { offset: 16, stride: 16, element_count: 2 },
+    )
+    .into_result()
+    .unwrap();
     gpu.push_view(view.as_com_mut(), Rect { x: 6, y: 0, width: 2, height: 8 })
         .into_result()
         .unwrap();

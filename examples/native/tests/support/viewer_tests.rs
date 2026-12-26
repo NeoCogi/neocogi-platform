@@ -756,9 +756,10 @@ fn normals_preserve_rotation_mirroring_and_skin_interpolation() {
         let vertices = buffer(
             target.device.query_mut().unwrap(),
             &resources,
-            GpuBufferDesc::Vertex {
-                element_count: primitive.vertices.len().try_into().unwrap(),
-                stride: VERTEX_STRIDE,
+            GpuBufferDesc {
+                byte_len: vertices.len() as u64,
+                usage: GpuBufferUsage::VERTEX,
+                update: GpuBufferUpdate::Static,
             },
             vertices,
         )
@@ -770,7 +771,11 @@ fn normals_preserve_rotation_mirroring_and_skin_interpolation() {
                 streams: &[VertexStream {
                     slot: 0,
                     buffer: vertices.as_com_ref(),
-                    first_element: 0,
+                    stream: GpuVertexStreamInfo {
+                        offset: 0,
+                        stride: VERTEX_STRIDE,
+                        element_count: primitive.vertices.len().try_into().unwrap(),
+                    },
                 }],
             },
             &[GpuDrawRange { first: 0, count: 3 }],
@@ -782,7 +787,11 @@ fn normals_preserve_rotation_mirroring_and_skin_interpolation() {
         let skin = buffer(
             target.device.query_mut().unwrap(),
             &resources,
-            GpuBufferDesc::Uniform { byte_len: skin.len() as u64 },
+            GpuBufferDesc {
+                byte_len: skin.len() as u64,
+                usage: GpuBufferUsage::UNIFORM,
+                update: GpuBufferUpdate::Static,
+            },
             skin,
         )
         .unwrap();
@@ -794,7 +803,11 @@ fn normals_preserve_rotation_mirroring_and_skin_interpolation() {
         let frame = buffer(
             target.device.query_mut().unwrap(),
             &resources,
-            GpuBufferDesc::Uniform { byte_len: frame.len() as u64 },
+            GpuBufferDesc {
+                byte_len: frame.len() as u64,
+                usage: GpuBufferUsage::UNIFORM,
+                update: GpuBufferUpdate::Static,
+            },
             frame,
         )
         .unwrap();

@@ -88,7 +88,7 @@ impl NativeResources for Backend {
             return Ok(image.clone());
         }
         preparation.executor.create_buffer_image(
-            source.desc().size,
+            source.desc().size(),
             if source.desc().format == GpuTextureFormat::Rgba8Srgb {
                 vk::Format::R8G8B8A8_SRGB
             } else {
@@ -1124,9 +1124,23 @@ impl Executor {
     /// Host-visible initialization has no queued transfer, while its opaque receipt follows storage.
     fn buffer(&mut self, source: &BufferVersion) -> Result<Rc<Buffer>, String> {
         let usage = match source.role() {
-            LinearRole::Vertex => vk::BufferUsageFlags::VERTEX_BUFFER,
             LinearRole::Index => vk::BufferUsageFlags::INDEX_BUFFER,
-            LinearRole::Uniform => vk::BufferUsageFlags::UNIFORM_BUFFER,
+            LinearRole::Buffer(mask) => {
+                let mut flags = vk::BufferUsageFlags::empty();
+                if mask.contains(GpuBufferUsage::VERTEX) {
+                    flags |= vk::BufferUsageFlags::VERTEX_BUFFER;
+                }
+                if mask.contains(GpuBufferUsage::UNIFORM) {
+                    flags |= vk::BufferUsageFlags::UNIFORM_BUFFER;
+                }
+                if mask.contains(GpuBufferUsage::COPY_SRC) {
+                    flags |= vk::BufferUsageFlags::TRANSFER_SRC;
+                }
+                if mask.contains(GpuBufferUsage::COPY_DST) {
+                    flags |= vk::BufferUsageFlags::TRANSFER_DST;
+                }
+                flags
+            }
         };
         let allocation = self.buffer_allocation(source.bytes().len(), Some(source.bytes().as_slice()), usage)?;
         Ok(Rc::new(Buffer {
@@ -1243,7 +1257,7 @@ impl Executor {
         self.upload_image_storage(
             native.native.clone(),
             upload.clone(),
-            source.desc().size,
+            source.desc().size(),
             true,
             Some(source.receipt()),
             Some(native.clone()),

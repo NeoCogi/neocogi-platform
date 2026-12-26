@@ -95,7 +95,7 @@ impl NativeResources for Backend {
             .pixels()
             .map(|bytes| bytes.as_slice())
             .ok_or("immutable imported image cannot be updated")?;
-        let size = source.desc().size;
+        let size = source.desc().size();
         executor.core.scoped(|| {
             executor.core.queue.write_texture(
                 wgpu::TexelCopyTextureInfo {
@@ -138,7 +138,7 @@ impl NativeResources for Backend {
             return Ok(image.clone());
         }
         executor.create_image(
-            source.desc().size,
+            source.desc().size(),
             if source.desc().format == GpuTextureFormat::Rgba8Srgb {
                 wgpu::TextureFormat::Rgba8UnormSrgb
             } else {
@@ -538,9 +538,23 @@ impl Executor {
     /// Retains the actual unpublished native candidate before the first queued write.
     fn buffer(&mut self, source: &BufferVersion) -> Result<Rc<Buffer>, String> {
         let usage = match source.role() {
-            LinearRole::Vertex => wgpu::BufferUsages::VERTEX,
             LinearRole::Index => wgpu::BufferUsages::INDEX,
-            LinearRole::Uniform => wgpu::BufferUsages::UNIFORM,
+            LinearRole::Buffer(mask) => {
+                let mut flags = wgpu::BufferUsages::empty();
+                if mask.contains(GpuBufferUsage::VERTEX) {
+                    flags |= wgpu::BufferUsages::VERTEX;
+                }
+                if mask.contains(GpuBufferUsage::UNIFORM) {
+                    flags |= wgpu::BufferUsages::UNIFORM;
+                }
+                if mask.contains(GpuBufferUsage::COPY_SRC) {
+                    flags |= wgpu::BufferUsages::COPY_SRC;
+                }
+                if mask.contains(GpuBufferUsage::COPY_DST) {
+                    flags |= wgpu::BufferUsages::COPY_DST;
+                }
+                flags
+            }
         };
         self.storage(source.bytes().len(), Some(source.bytes().as_slice()), usage, source.receipt())
     }

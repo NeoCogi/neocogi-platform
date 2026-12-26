@@ -15,12 +15,12 @@ fn native_operation_errors_and_success_reports_outlive_their_device() {
     // Four million bytes fit the shared 64 MiB image cap, but the width exceeds
     // the tested native devices' maximum texture dimension. The backend supplies
     // the concrete reason, rather than a generic logical admission error.
-    let failure = device.create_texture(Size { width: 1_000_000, height: 1 }, InitialGpuData::None).unwrap_err();
+    let failure = device.create_image(Size { width: 1_000_000, height: 1 }, InitialGpuData::None).unwrap_err();
     assert_eq!(failure.status, RENDER_E_BACKEND);
     assert!(failure.message.contains("create native texture"));
     assert!(!failure.message.ends_with(&RENDER_E_BACKEND.to_string()));
     let text = failure.message.clone();
-    drop(device.create_texture(Size { width: 1, height: 1 }, InitialGpuData::None).unwrap());
+    drop(device.create_image(Size { width: 1, height: 1 }, InitialGpuData::None).unwrap());
     let empty: ComArc<IRenderStreamAbi> = ComArc::new(Empty);
     let other = device
         .render_window(

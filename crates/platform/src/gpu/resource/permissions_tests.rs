@@ -130,29 +130,38 @@ fn uploads_obey_permission_independently_of_creation_and_drawing() {
             },
         );
         let mut immutable = device
-            .create_static_buffer(
+            .create_buffer(
                 resources.as_com_ref(),
-                GpuBufferDesc::Vertex { element_count: 1, stride: 4 },
-                crate::gpu::source::Bytes::source(vec![1, 2, 3, 4]).as_com_ref(),
+                GpuBufferDesc {
+                    byte_len: 4,
+                    usage: GpuBufferUsage::VERTEX,
+                    update: GpuBufferUpdate::Static,
+                },
+                neocogi_com_sdk::ComOption::Some(crate::gpu::source::Bytes::source(vec![1, 2, 3, 4]).as_com_ref()),
             )
             .into_result()
             .unwrap();
         assert_eq!(
-            device.upload(immutable.as_com_mut(), neocogi_com_sdk::NcCopyFromBufferOffset::new(0, &[0; 4])),
+            device.upload_buffer(immutable.as_com_mut(), neocogi_com_sdk::NcCopyFromBufferOffset::new(0, &[0; 4])),
             neocogi_com_sdk::ComResult::Err(RENDER_E_PERMISSION)
         );
         let mut linear = device
-            .create_dynamic_buffer(resources.as_com_ref(), GpuBufferDesc::Vertex { element_count: 1, stride: 4 })
+            .create_buffer(
+                resources.as_com_ref(),
+                GpuBufferDesc {
+                    byte_len: 4,
+                    usage: GpuBufferUsage::VERTEX,
+                    update: GpuBufferUpdate::Dynamic,
+                },
+                neocogi_com_sdk::ComOption::None,
+            )
             .into_result()
             .unwrap();
         let mut texture = device
-            .create_dynamic_buffer(
+            .create_texture(
                 resources.as_com_ref(),
-                GpuBufferDesc::Texture {
-                    size: Size { width: 1, height: 1 },
-                    format: GpuTextureFormat::Rgba8Unorm,
-                    mip_count: 1,
-                },
+                GpuTextureDesc::sampled_2d(Size { width: 1, height: 1 }, GpuTextureFormat::Rgba8Unorm, GpuBufferUpdate::Dynamic),
+                neocogi_com_sdk::ComOption::None,
             )
             .into_result()
             .unwrap();
@@ -301,28 +310,33 @@ fn denied_upload_preserves_initialized_storage_and_logical_capacity() {
     let target = surface(&mut device, RenderSurfaceKind::Framebuffer).unwrap();
     let (_owner, resources) = group(&mut device, target, RenderGroupPermissions::none());
     let mut linear = device
-        .create_dynamic_buffer(resources.as_com_ref(), GpuBufferDesc::Vertex { element_count: 1, stride: 4 })
+        .create_buffer(
+            resources.as_com_ref(),
+            GpuBufferDesc {
+                byte_len: 4,
+                usage: GpuBufferUsage::VERTEX,
+                update: GpuBufferUpdate::Dynamic,
+            },
+            neocogi_com_sdk::ComOption::None,
+        )
         .into_result()
         .unwrap();
     let mut texture = device
-        .create_dynamic_buffer(
+        .create_texture(
             resources.as_com_ref(),
-            GpuBufferDesc::Texture {
-                size: Size { width: 1, height: 1 },
-                format: GpuTextureFormat::Rgba8Unorm,
-                mip_count: 1,
-            },
+            GpuTextureDesc::sampled_2d(Size { width: 1, height: 1 }, GpuTextureFormat::Rgba8Unorm, GpuBufferUpdate::Dynamic),
+            neocogi_com_sdk::ComOption::None,
         )
         .into_result()
         .unwrap();
     let before = device.live_bytes(resources.as_com_ref()).unwrap();
     assert_eq!(
-        device.upload(linear.as_com_mut(), neocogi_com_sdk::NcCopyFromBufferOffset::new(0, &[0; 4])),
+        device.upload_buffer(linear.as_com_mut(), neocogi_com_sdk::NcCopyFromBufferOffset::new(0, &[0; 4])),
         neocogi_com_sdk::ComResult::Err(RENDER_E_PERMISSION)
     );
     assert_eq!(
-        device.upload(texture.as_com_mut(), neocogi_com_sdk::NcCopyFromBufferOffset::new(0, &[0; 4])),
-        neocogi_com_sdk::ComResult::Err(RENDER_E_PERMISSION)
+        crate::gpu::testing::write_pixels(&mut device, texture.as_com_mut(), Rect { x: 0, y: 0, width: 1, height: 1 }, &[0; 4]),
+        Err(RENDER_E_PERMISSION)
     );
     assert_eq!(device.live_bytes(resources.as_com_ref()).unwrap(), before);
     assert_eq!(

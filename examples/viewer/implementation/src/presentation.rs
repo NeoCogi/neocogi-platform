@@ -117,7 +117,7 @@ struct GpuMaterial {
     /// Scene factors retained independently of the decoded source images.
     description: scene::Material,
     /// Exclusive owner of four tiles, including AO packed at metallic/roughness size when present.
-    texture: ComBox<IGpuBufferAbi>,
+    texture: ComBox<IGpuTextureAbi>,
     /// Explicit pixel rectangles, copied into this material's parameter record.
     tiles: [Tile; 4],
     /// One parameter version per selected material and frame, shared by its draws.
@@ -143,7 +143,7 @@ struct Graphics {
     /// One exclusive atlas per material used by a mesh, in dense slot order.
     materials: Vec<GpuMaterial>,
     /// RGBE radiance tiles and the linear BRDF lookup share a single sampled image.
-    environment: ComBox<IGpuBufferAbi>,
+    environment: ComBox<IGpuTextureAbi>,
     /// Nearest sampling is required before shader-side decode and bilinear interpolation.
     sampler: ComBox<IGpuSamplerAbi>,
     /// Camera and environment values retain independent bounded upload slots.
@@ -316,17 +316,31 @@ impl Graphics {
         for primitive in &scene.primitives {
             let mut vertices = Vec::with_capacity(primitive.vertices.len() * VERTEX_STRIDE as usize);
             primitive.vertices.iter().for_each(|v| scene::encode_vertex(v, &mut vertices));
-            let shape = GpuBufferDesc::Vertex {
-                element_count: primitive.vertices.len().try_into().map_err(|_| neocogi_com_sdk::NC_E_OUT_OF_RANGE)?,
-                stride: VERTEX_STRIDE,
+            let element_count = primitive.vertices.len().try_into().map_err(|_| neocogi_com_sdk::NC_E_OUT_OF_RANGE)?;
+            let shape = GpuBufferDesc {
+                byte_len: vertices.len() as u64,
+                usage: GpuBufferUsage::VERTEX,
+                update: GpuBufferUpdate::Static,
             };
             let vertices = buffer(encoder.as_com_mut(), resources, shape, vertices)?;
-            let streams = [VertexStream { slot: 0, buffer: vertices.as_com_ref(), first_element: 0 }];
+            let streams = [VertexStream {
+                slot: 0,
+                buffer: vertices.as_com_ref(),
+                stream: GpuVertexStreamInfo {
+                    offset: 0,
+                    stride: VERTEX_STRIDE,
+                    element_count,
+                },
+            }];
             let count = primitive.indices.len().try_into().map_err(|_| neocogi_com_sdk::NC_E_OUT_OF_RANGE)?;
             let geometry = create_geometry(
                 encoder.as_com_mut(),
                 resources.as_com_ref(),
-                GeometryDesc::IndexedU32 { streams: &streams, indices: &primitive.indices, update: GpuBufferUpdate::Static },
+                GeometryDesc::IndexedU32 {
+                    streams: &streams,
+                    indices: &primitive.indices,
+                    update: GpuBufferUpdate::Static,
+                },
                 &[GpuDrawRange { first: 0, count }],
             )?;
             meshes.push(Mesh {
@@ -528,10 +542,10 @@ fn buffer(
     bytes: Vec<u8>,
 ) -> Result<ComBox<IGpuBufferAbi>, NcStatus> {
     encoder
-        .create_static_buffer(
+        .create_buffer(
             resources.as_com_ref(),
             desc,
-            Bytes::source(bytes).as_com_ref(),
+            neocogi_com_sdk::ComOption::Some(Bytes::source(bytes).as_com_ref()),
         )
         .into_result()
 }
@@ -542,16 +556,12 @@ fn texture(
     resources: &ComArc<IRenderResourcesAbi>,
     size: Size,
     pixels: Vec<u8>,
-) -> Result<ComBox<IGpuBufferAbi>, NcStatus> {
+) -> Result<ComBox<IGpuTextureAbi>, NcStatus> {
     encoder
-        .create_static_buffer(
+        .create_texture(
             resources.as_com_ref(),
-            GpuBufferDesc::Texture {
-                size,
-                format: GpuTextureFormat::Rgba8Unorm,
-                mip_count: 1,
-            },
-            Bytes::source(pixels).as_com_ref(),
+            GpuTextureDesc::sampled_2d(size, GpuTextureFormat::Rgba8Unorm, GpuBufferUpdate::Static),
+            neocogi_com_sdk::ComOption::Some(Bytes::source(pixels).as_com_ref()),
         )
         .into_result()
 }

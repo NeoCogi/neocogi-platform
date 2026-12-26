@@ -71,7 +71,7 @@ impl<T: Observe> IRenderDevice for Observed<T> {
         })
     }
     forward! {
-        create_texture_result(size: Size, pixels: InitialGpuData<'_>) -> ComBox<ITextureCreationResultAbi>;
+        create_image_result(size: Size, pixels: InitialGpuData<'_>) -> ComBox<ITextureCreationResultAbi>;
     }
 }
 impl<T: Observe> IRenderDriverBound for Observed<T> {
@@ -82,11 +82,6 @@ impl<T: Observe> IRenderDriverBound for Observed<T> {
 }
 impl<T: Observe> IRenderHost for Observed<T> {
     forward! {
-        fence_result() -> ComBox<IGpuSubmissionAbi>;
-        poll(work: ComRef<'_, IGpuSubmissionAbi>) -> GpuCompletion;
-        wait(work: ComRef<'_, IGpuSubmissionAbi>, timeout_ns: u64) -> GpuCompletion;
-        wait_gpu(work: ComRef<'_, IGpuSubmissionAbi>) -> ();
-        completion_result(work: ComRef<'_, IGpuSubmissionAbi>) -> ComArc<IRenderOutcomeAbi>;
         maintain_result() -> ComArc<IRenderOutcomeAbi>;
         create_surface(desc: RenderSurfaceDesc) -> ComArc<IRenderSurfaceAbi>;
         surface_size(surface: ComRef<'_, IRenderSurfaceAbi>) -> Size;
@@ -95,7 +90,7 @@ impl<T: Observe> IRenderHost for Observed<T> {
         render_image_result(surface: ComRef<'_, IRenderSurfaceAbi>, info: RenderInfo, stream: ComRef<'_, IRenderStreamAbi>) -> ComArc<IRenderOutcomeAbi>;
         create_group(limits: RenderGroupLimits, surface: ComRef<'_, IRenderSurfaceAbi>, permissions: RenderGroupPermissions) -> ComBox<IRenderResourceGroupAbi>;
         import_texture_result(resources: ComRef<'_, IRenderResourcesAbi>, image: ComRef<'_, ITextureAbi>) -> ComBox<ITextureImportResultAbi>;
-        prepare_texture_result(resources: ComRef<'_, IRenderResourcesAbi>, texture: ComRef<'_, IGpuBufferAbi>) -> ComArc<IRenderOutcomeAbi>;
+        prepare_texture_result(resources: ComRef<'_, IRenderResourcesAbi>, texture: ComRef<'_, IGpuTextureAbi>) -> ComArc<IRenderOutcomeAbi>;
         begin_frame() -> ComBox<IRenderRecordingFrameAbi>;
     }
 }
@@ -110,7 +105,7 @@ impl IGpuCapabilities for ObservedCapabilities {
         self.inner.limits()
     }
     fn feature(&self, feature: GpuFeature) -> ComResult<GpuSupport, NcStatus> {
-        if feature == GpuFeature::BufferMapping {
+        if matches!(feature, GpuFeature::BufferMapping | GpuFeature::Fence) {
             return ComResult::Ok(GpuSupport::Unsupported);
         }
         self.inner.feature(feature)
@@ -127,16 +122,16 @@ impl<T: Observe> IRenderEncoder for Observed<T> {
             })
         })
     }
-    fn read(&mut self, buffer: ComRef<'_, IGpuBufferAbi>, output: NcOutputWriter<'_, u8>) -> ComResult<(), NcStatus> {
-        self.observer.enter("read");
-        ComResult::from_fn(|| self.inner.read(buffer, output.forward()?).into_result())
+    fn read_buffer(&mut self, buffer: ComRef<'_, IGpuBufferAbi>, output: NcOutputWriter<'_, u8>) -> ComResult<(), NcStatus> {
+        self.observer.enter("read_buffer");
+        ComResult::from_fn(|| self.inner.read_buffer(buffer, output.forward()?).into_result())
     }
-    fn upload(&mut self, buffer: ComMut<'_, IGpuBufferAbi>, data: NcCopyFromBufferOffset<'_, u8>) -> ComResult<(), NcStatus> {
-        self.observer.enter("upload");
+    fn upload_buffer(&mut self, buffer: ComMut<'_, IGpuBufferAbi>, data: NcCopyFromBufferOffset<'_, u8>) -> ComResult<(), NcStatus> {
+        self.observer.enter("upload_buffer");
         if let Err(error) = self.observer.upload(buffer.as_raw().object as usize) {
             return ComResult::Err(error);
         }
-        self.inner.upload(buffer, data)
+        self.inner.upload_buffer(buffer, data)
     }
     fn begin_view(
         &mut self,
@@ -149,13 +144,14 @@ impl<T: Observe> IRenderEncoder for Observed<T> {
         self.inner.begin_view(frame, root, resources)
     }
     forward! {
-        create_static_buffer(resources: ComRef<'_, IRenderResourcesAbi>, desc: GpuBufferDesc, data: ComRef<'_, IGpuDataSourceAbi>) -> ComBox<IGpuBufferAbi>;
-        create_dynamic_buffer(resources: ComRef<'_, IRenderResourcesAbi>, desc: GpuBufferDesc) -> ComBox<IGpuBufferAbi>;
-        create_streamed_buffer(resources: ComRef<'_, IRenderResourcesAbi>, desc: GpuBufferDesc) -> ComBox<IGpuBufferAbi>;
+        create_buffer(resources: ComRef<'_,IRenderResourcesAbi>, desc: GpuBufferDesc, initial_data:ComOption<ComRef<'_,IGpuDataSourceAbi>>)->ComBox<IGpuBufferAbi>;
+        create_texture(resources: ComRef<'_,IRenderResourcesAbi>, desc:GpuTextureDesc, initial_data:ComOption<ComRef<'_,IGpuDataSourceAbi>>)->ComBox<IGpuTextureAbi>;
+        texture_info(texture: ComRef<'_,IGpuTextureAbi>)->GpuTextureDesc;
+        upload_texture(texture: ComMut<'_,IGpuTextureAbi>,region:GpuTextureRegion,layout:GpuImageLayout,data:ComRef<'_,IGpuDataSourceAbi>)->();
         create_sampler(resources: ComRef<'_, IRenderResourcesAbi>, desc: GpuSamplerDesc) -> ComBox<IGpuSamplerAbi>;
         create_shader_result(resources: ComRef<'_, IRenderResourcesAbi>, stage: GpuShaderStage, code: ComRef<'_, IGpuDataSourceAbi>, entry: NcCopyFromBufferOffset<'_, u8>) -> ComBox<IShaderCreationResultAbi>;
         create_pipeline(resources: ComRef<'_, IRenderResourcesAbi>, desc: ComRef<'_, IGpuPipelineSourceAbi>, vertex: ComRef<'_, IGpuShaderAbi>, fragment: ComRef<'_, IGpuShaderAbi>) -> ComBox<IGpuPipelineAbi>;
-        buffer_info(buffer: ComRef<'_, IGpuBufferAbi>) -> GpuBufferInfo;
+        buffer_info(buffer: ComRef<'_, IGpuBufferAbi>) -> GpuBufferDesc;
         view_state(frame: ComMut<'_, IRenderRecordingFrameAbi>) -> RenderViewState;
         take_block(frame: ComMut<'_, IRenderRecordingFrameAbi>) -> ComBox<IRenderViewBlockAbi>;
         expire_view(frame: ComMut<'_, IRenderRecordingFrameAbi>) -> ();
@@ -177,7 +173,7 @@ impl<T: Observe> IRenderEncoder for Observed<T> {
             slot5: ComOption<ComRef<'_, IGpuBufferAbi>>,
             slot6: ComOption<ComRef<'_, IGpuBufferAbi>>,
             slot7: ComOption<ComRef<'_, IGpuBufferAbi>>,
-            first_elements: [u32; 8],
+            streams: [GpuVertexStreamInfo;8],
             ranges: NcCopyFromBufferOffset<'_, GpuDrawRange>,
         ) -> ComBox<IGpuGeometryAbi>;
         create_indexed_geometry_u16(
@@ -190,7 +186,7 @@ impl<T: Observe> IRenderEncoder for Observed<T> {
             slot5: ComOption<ComRef<'_, IGpuBufferAbi>>,
             slot6: ComOption<ComRef<'_, IGpuBufferAbi>>,
             slot7: ComOption<ComRef<'_, IGpuBufferAbi>>,
-            first_elements: [u32; 8],
+            streams: [GpuVertexStreamInfo;8],
             ranges: NcCopyFromBufferOffset<'_, GpuDrawRange>,
             update: GpuBufferUpdate,
             indices: NcCopyFromBufferOffset<'_, u16>,
@@ -205,7 +201,7 @@ impl<T: Observe> IRenderEncoder for Observed<T> {
             slot5: ComOption<ComRef<'_, IGpuBufferAbi>>,
             slot6: ComOption<ComRef<'_, IGpuBufferAbi>>,
             slot7: ComOption<ComRef<'_, IGpuBufferAbi>>,
-            first_elements: [u32; 8],
+            streams: [GpuVertexStreamInfo;8],
             ranges: NcCopyFromBufferOffset<'_, GpuDrawRange>,
             update: GpuBufferUpdate,
             indices: NcCopyFromBufferOffset<'_, u32>,
@@ -222,7 +218,7 @@ impl<T: Observe> IRenderEncoder for Observed<T> {
             view: ComMut<'_, IRenderViewAbi>,
             slot: u32,
             buffer: ComRef<'_, IGpuBufferAbi>,
-            first_element: u32,
+            stream:GpuVertexStreamInfo,
         ) -> ();
         draw_geometry(
             view: ComMut<'_, IRenderViewAbi>,
@@ -230,7 +226,7 @@ impl<T: Observe> IRenderEncoder for Observed<T> {
             range_index: u32,
             instances: u32,
         ) -> ();
-        bind_texture(view: ComMut<'_, IRenderViewAbi>, stage: GpuShaderStage, slot: u32, texture: ComRef<'_, IGpuBufferAbi>, sampler: ComRef<'_, IGpuSamplerAbi>) -> ();
+        bind_texture(view: ComMut<'_, IRenderViewAbi>, stage: GpuShaderStage, slot: u32, texture: ComRef<'_, IGpuTextureAbi>, sampler: ComRef<'_, IGpuSamplerAbi>) -> ();
         bind_uniform_buffer(view: ComMut<'_, IRenderViewAbi>, stage: GpuShaderStage, slot: u32, buffer: ComRef<'_, IGpuBufferAbi>, offset: u64, byte_len: u64) -> ();
         draw(view: ComMut<'_, IRenderViewAbi>, vertices: u32, instances: u32, first_vertex: u32) -> ();
         clear_color(view: ComMut<'_, IRenderViewAbi>, rgba: u32) -> ();

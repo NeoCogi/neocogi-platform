@@ -10,8 +10,8 @@ pub struct VertexStream<'a> {
     pub slot: u32,
     /// Vertex buffer from the same device and group as the geometry.
     pub buffer: ComRef<'a, IGpuBufferAbi>,
-    /// First complete record in this buffer, measured in elements.
-    pub first_element: u32,
+    /// Independently checked byte interval and record layout.
+    pub stream: GpuVertexStreamInfo,
 }
 
 /// Select the source of the geometry's vertex numbers. An empty stream list
@@ -55,19 +55,19 @@ pub fn create_geometry(
         GeometryDesc::Vertices { streams } | GeometryDesc::IndexedU16 { streams, .. } | GeometryDesc::IndexedU32 { streams, .. } => *streams,
     };
     let mut slots = [const { ComOption::None }; 8];
-    let mut first = [0u32; 8];
+    let mut spans = [GpuVertexStreamInfo::EMPTY; 8];
     for stream in streams {
         let i = stream.slot as usize;
         if i >= 8 || matches!(slots[i], ComOption::Some(_)) {
             return Err(NC_E_INVALID_ARG);
         }
         slots[i] = ComOption::Some(stream.buffer);
-        first[i] = stream.first_element;
+        spans[i] = stream.stream;
     }
     let [s0, s1, s2, s3, s4, s5, s6, s7] = slots;
     let ranges = NcCopyFromBufferOffset::new(0, ranges);
     match desc {
-        GeometryDesc::Vertices { .. } => encoder.create_geometry(resources, s0, s1, s2, s3, s4, s5, s6, s7, first, ranges),
+        GeometryDesc::Vertices { .. } => encoder.create_geometry(resources, s0, s1, s2, s3, s4, s5, s6, s7, spans, ranges),
         GeometryDesc::IndexedU16 { update, indices, .. } => encoder.create_indexed_geometry_u16(
             resources,
             s0,
@@ -78,7 +78,7 @@ pub fn create_geometry(
             s5,
             s6,
             s7,
-            first,
+            spans,
             ranges,
             update,
             NcCopyFromBufferOffset::new(0, indices),
@@ -93,7 +93,7 @@ pub fn create_geometry(
             s5,
             s6,
             s7,
-            first,
+            spans,
             ranges,
             update,
             NcCopyFromBufferOffset::new(0, indices),

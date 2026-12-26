@@ -3,15 +3,27 @@ use super::*;
 use neocogi_platform::render::{Color, FrameError, FrameInfo, RendererBackend, RendererFrame, prelude::Dimensioni};
 
 #[cfg(feature = "glow")]
-pub(crate) use neocogi_platform::gpu::backends::glow::{Backend, Core, GLRenderer as Renderer, CompletionFence, Output, PreparedBlock};
+pub(crate) use neocogi_platform::gpu::backends::glow::{Backend, Core, GLRenderer as Renderer, Output, PreparedBlock};
+#[cfg(feature = "glow")]
+#[cfg(feature = "extended-rendering")]
+pub(crate) use neocogi_platform::gpu::backends::glow::CompletionFence;
 #[cfg(feature = "vulkan")]
-pub(crate) use neocogi_platform::gpu::backends::vulkan::{Backend, VulkanRenderer as Renderer, CompletionFence, Output, PreparedBlock};
+pub(crate) use neocogi_platform::gpu::backends::vulkan::{Backend, VulkanRenderer as Renderer, Output, PreparedBlock};
+#[cfg(feature = "vulkan")]
+#[cfg(feature = "extended-rendering")]
+pub(crate) use neocogi_platform::gpu::backends::vulkan::CompletionFence;
 #[cfg(feature = "vulkan")]
 pub(crate) use neocogi_platform::gpu::backends::vulkan::SurfaceObserver as Drawable;
 #[cfg(feature = "wgpu")]
-pub(crate) use neocogi_platform::gpu::backends::wgpu::{Backend, WgpuRenderer as Renderer, CompletionFence, Output, PreparedBlock};
+pub(crate) use neocogi_platform::gpu::backends::wgpu::{Backend, WgpuRenderer as Renderer, Output, PreparedBlock};
+#[cfg(feature = "wgpu")]
+#[cfg(feature = "extended-rendering")]
+pub(crate) use neocogi_platform::gpu::backends::wgpu::CompletionFence;
 #[cfg(feature = "webgl")]
-pub(crate) use neocogi_platform::gpu::backends::glow::{Backend, Core, GLRenderer as Renderer, CompletionFence, Output, PreparedBlock};
+pub(crate) use neocogi_platform::gpu::backends::glow::{Backend, Core, GLRenderer as Renderer, Output, PreparedBlock};
+#[cfg(feature = "webgl")]
+#[cfg(feature = "extended-rendering")]
+pub(crate) use neocogi_platform::gpu::backends::glow::CompletionFence;
 
 use crate::gpu::attachment::OpenError;
 
@@ -107,6 +119,7 @@ impl NativeDevice {
         let extent = ComArc::try_new(Extent { identity: identity.clone(), drawable })?;
         let device = Self {
             limits: capabilities::limits(max_side),
+            #[cfg(feature = "extended-rendering")]
             work: completion::Queue::new(),
             #[cfg(any(test, feature = "test-support"))]
             alive: Rc::new(()),
@@ -154,6 +167,7 @@ impl NativeDevice {
         })?;
         let device = Self {
             limits: capabilities::limits(max_side),
+            #[cfg(feature = "extended-rendering")]
             work: completion::Queue::new(),
             #[cfg(any(test, feature = "test-support"))]
             alive: Rc::new(()),
@@ -194,7 +208,9 @@ pub(crate) struct Prepared {
 
 impl Driver<Backend> for Renderer {
     type Prepared = Prepared;
+    #[cfg(feature = "extended-rendering")]
     type Fence = CompletionFence;
+    #[cfg(feature = "extended-rendering")]
     fn fence(&mut self) -> Result<Self::Fence, String> {
         #[cfg(feature = "vulkan")]
         return self.insert_fence();

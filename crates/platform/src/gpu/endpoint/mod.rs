@@ -2,11 +2,7 @@
 //! The native driver is selected at compile time. Test fixtures can substitute
 //! a CPU driver while exercising the same generated interfaces and validator.
 use crate::{
-    render::{
-        abi::*,
-        backend::abi::*,
-        source::{read_initial, DriverIdentity},
-    },
+    render::{abi::*, backend::abi::*, source::DriverIdentity},
     gpu::{
         native::NativeResources,
         record::{Block, RenderState},
@@ -18,6 +14,7 @@ use neocogi_com_sdk::{com_object, ComBox, ComArc, ComInterface, ComRef, ComResul
 use std::rc::{Rc, Weak};
 
 mod capabilities;
+#[cfg(feature = "extended-rendering")]
 mod completion;
 mod encoder;
 pub(crate) mod execute;
@@ -45,8 +42,10 @@ pub(crate) trait Driver<B: NativeResources>: Sized + 'static {
     /// Prepared native resources own everything needed for issue.
     type Prepared;
     /// A point in the execution order of this exact device.
+    #[cfg(feature = "extended-rendering")]
     type Fence: crate::gpu::native::Fence;
     /// Record completion of all preceding work on this device.
+    #[cfg(feature = "extended-rendering")]
     fn fence(&mut self) -> Result<Self::Fence, String>;
     /// Borrow the real physical owner without caching a second core.
     fn core_ref(&self) -> &Rc<B::Core>;
@@ -77,7 +76,7 @@ pub(crate) trait Driver<B: NativeResources>: Sized + 'static {
     fn synchronize(&self, canvas: &web_sys::HtmlCanvasElement) -> Result<(), String>;
 }
 
-#[cfg_attr(feature = "extended-rendering",com_object(persist=false,interfaces(IRenderDevice,IRenderMapping),ownership=exclusive))]
+#[cfg_attr(feature = "extended-rendering",com_object(persist=false,interfaces(IRenderDevice,IRenderMapping,IRenderCompletion),ownership=exclusive))]
 #[cfg_attr(not(feature = "extended-rendering"),com_object(persist=false,interfaces(IRenderDevice),ownership=exclusive))]
 /// Own one renderer directly. Field order keeps the driver and extent alive
 /// until command payloads and resource tables have released their references.
@@ -89,6 +88,7 @@ pub(crate) struct Device<B: NativeResources, D: Driver<B>> {
     /// All mutable resource storage and handle registrations.
     resources: ResourceManager<B>,
     /// Submitted operations outlive their public handles and retire before the driver.
+    #[cfg(feature = "extended-rendering")]
     work: completion::Queue<D::Fence>,
     /// The concrete renderer, fixed for the lifetime of this object.
     driver: D,
@@ -172,6 +172,7 @@ impl<B: NativeResources, D: Driver<B>> Device<B, D> {
         self.collect();
         self.resources.blocks.retain(|_, v| v.strong_count() != 0);
         self.resources.textures.retain(|_, v| v.strong_count() != 0);
+        #[cfg(feature = "extended-rendering")]
         self.work.maintain();
         let cleanup = self.driver.retire().map_err(failure);
         self.render.discard_dropped_frame();
@@ -238,12 +239,24 @@ impl<B: NativeResources, D: Driver<B>> IRenderDevice for Device<B, D> {
         let result = self.submit(SubmissionTarget::Framebuffer, info, stream).map(|_| ());
         ComResult::Ok(self.complete(result, "render window"))
     }
-    fn create_texture_result(&mut self, size: Size, pixels: InitialGpuData<'_>) -> ComResult<ComBox<ITextureCreationResultAbi>, NcStatus> {
+    fn create_image_result(&mut self, size: Size, pixels: InitialGpuData<'_>) -> ComResult<ComBox<ITextureCreationResultAbi>, NcStatus> {
         self.render.discard_dropped_frame();
         let result = (|| -> Result<_, RenderError> {
             let len = rgba_bytes(size)?;
             self.check_texture_size(size)?;
-            let bytes = read_initial(pixels, len)?;
+            // Host images have no resource group. Use the same bounded reader as
+            // group resources without granting this path access to a group.
+            let bytes = match pixels {
+                InitialGpuData::None => None,
+                InitialGpuData::Some(source) => {
+                    if source.byte_count().into_result()? != len as u64 {
+                        return Err(NC_E_INVALID_ARG.into());
+                    }
+                    let mut bytes = crate::gpu::resource::zeroed(len)?;
+                    crate::gpu::resource::read_bytes::<B>(None, source, &mut bytes)?;
+                    Some(bytes)
+                }
+            };
             self.driver.upload_image(size, bytes.as_deref()).map_err(failure)
         })();
         let result = self
@@ -252,7 +265,8 @@ impl<B: NativeResources, D: Driver<B>> IRenderDevice for Device<B, D> {
         ComResult::Ok(texture_creation_result(result.map_err(|e| e.context("create native texture"))))
     }
 }
-impl<B: NativeResources, D: Driver<B>> IRenderHost for Device<B, D> {
+#[cfg(feature = "extended-rendering")]
+impl<B: NativeResources, D: Driver<B>> IRenderCompletion for Device<B, D> {
     fn fence_result(&mut self) -> ComResult<ComBox<IGpuSubmissionAbi>, NcStatus> {
         self.insert_fence().into()
     }
@@ -268,6 +282,8 @@ impl<B: NativeResources, D: Driver<B>> IRenderHost for Device<B, D> {
     fn completion_result(&mut self, work: ComRef<'_, IGpuSubmissionAbi>) -> ComResult<ComArc<IRenderOutcomeAbi>, NcStatus> {
         self.work.outcome(work, &self.success).into()
     }
+}
+impl<B: NativeResources, D: Driver<B>> IRenderHost for Device<B, D> {
     fn maintain_result(&mut self) -> ComResult<ComArc<IRenderOutcomeAbi>, NcStatus> {
         let result = self.cleanup(Ok(()));
         ComResult::Ok(self.complete(result, "maintain renderer"))
@@ -362,7 +378,7 @@ impl<B: NativeResources, D: Driver<B>> IRenderHost for Device<B, D> {
     fn prepare_texture_result(
         &mut self,
         resources: ComRef<'_, IRenderResourcesAbi>,
-        texture: ComRef<'_, IGpuBufferAbi>,
+        texture: ComRef<'_, IGpuTextureAbi>,
     ) -> ComResult<ComArc<IRenderOutcomeAbi>, NcStatus> {
         let result = (|| -> Result<_, RenderError> {
             self.render.discard_dropped_frame();
@@ -370,7 +386,7 @@ impl<B: NativeResources, D: Driver<B>> IRenderHost for Device<B, D> {
             if !group.permissions.import_images {
                 return Err(RENDER_E_PERMISSION.into());
             }
-            let buffer = self.resources.buffer(texture)?;
+            let buffer = self.resources.gpu_textures.get(texture)?;
             same_domain(&group, &buffer.domain)?;
             let version = buffer.texture()?.clone();
             self.select_resource_storage(&group)?;

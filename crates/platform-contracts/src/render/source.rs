@@ -76,34 +76,5 @@ fn copy<T: ComInlineValue>(data: &[T], mut output: NcOutputWriter<'_, T>) -> Res
     output.extend_from_slice(data.get(first..end).ok_or(NC_E_INVALID_ARG)?)
 }
 
-/// Copies supplied bytes synchronously. The source cannot be retained past this call.
-/// Callers validate the shape and reserve quotas before reading and recheck admission
-/// after the final source call, which may reenter the provider.
-pub fn read_initial(source: InitialGpuData<'_>, len: usize) -> Result<Option<Vec<u8>>, NcStatus> {
-    match source {
-        InitialGpuData::None => Ok(None),
-        InitialGpuData::Some(source) => {
-            if source.byte_count().into_result()? != len as u64 {
-                return Err(NC_E_INVALID_ARG);
-            }
-            let mut bytes = Vec::new();
-            bytes.try_reserve_exact(len).map_err(|_| neocogi_com_sdk::NC_E_OUT_OF_MEMORY)?;
-            let mut output = neocogi_com_sdk::NcOutputBuffer::new();
-            for offset in (0..len).step_by(64 * 1024) {
-                let wanted = (len - offset).min(64 * 1024);
-                source.read(output.output(offset as u64, wanted)).into_result()?;
-                if output.len() != wanted {
-                    return Err(NC_E_INVALID_ARG);
-                }
-                bytes.extend_from_slice(output.as_slice());
-            }
-            if source.byte_count().into_result()? != len as u64 {
-                return Err(NC_E_INVALID_ARG);
-            }
-            Ok(Some(bytes))
-        }
-    }
-}
-
 /// Retained compatibility metadata, independent of any native device/context lifetime.
 pub type DriverIdentity = ComArc<IRenderDriverIdentityAbi>;

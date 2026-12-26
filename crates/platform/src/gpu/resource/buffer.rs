@@ -89,6 +89,8 @@ impl<B: NativeResources> Version for BufferVersion<B> {
         })
     }
     fn changed(&mut self, key: ContentKey) {
+        #[cfg(any(feature = "glow", feature = "webgl"))]
+        self.native.clear_uniforms();
         self.key = key;
         *self.dirty.get_mut() = true;
     }
@@ -115,7 +117,6 @@ impl<B: NativeResources> Version for TextureVersion<B> {
             core: self.core.clone(),
             key: self.key,
             desc: self.desc,
-            update: self.update,
             dirty: Cell::new(false),
             native: NativeSlot::default(),
             charge,
@@ -128,12 +129,39 @@ impl<B: NativeResources> Version for TextureVersion<B> {
     }
 }
 
-/// Select the native family once per logical resource. A storage ring never changes type.
-enum Storage<B: NativeResources> {
-    /// Linear bytes for shader and vertex input.
-    Linear(VersionedStorage<BufferVersion<B>>),
-    /// Formatted pixels or a read-only native image.
-    Texture(VersionedStorage<TextureVersion<B>>),
+/// Reserve the logical bytes before invoking any provider. A mutable allocation
+/// may start from a complete payload or entirely initialized zeroes.
+pub(super) fn initial_bytes<B: NativeResources>(
+    domain: &ResourceGroup<B>,
+    len: usize,
+    update: GpuBufferUpdate,
+    source: Option<ComRef<'_, IGpuDataSourceAbi>>,
+) -> Result<(VersionBytes, Rc<ByteCharge>), NcStatus> {
+    let charge = Rc::new(domain.account.bytes(len)?);
+    let mut data = UploadBytes::new(len)?;
+    if let Some(source) = source {
+        let actual = source.byte_count().into_result()?;
+        domain.ensure_open()?;
+        if actual != len as u64 {
+            return Err(NC_E_INVALID_ARG);
+        }
+        read_bytes(Some(domain), source, data.bytes_mut())?;
+    }
+    let bytes = if update == GpuBufferUpdate::Static {
+        VersionBytes::Owned(data.bytes)
+    } else {
+        VersionBytes::Upload(data)
+    };
+    Ok((bytes, charge))
+}
+
+/// Validate the initialization policy before external callbacks.
+pub(crate) fn check_initial(update: GpuBufferUpdate, supplied: bool) -> Result<(), NcStatus> {
+    match (update, supplied) {
+        (GpuBufferUpdate::Static, true) | (GpuBufferUpdate::Dynamic | GpuBufferUpdate::Streamed, _) => Ok(()),
+        (GpuBufferUpdate::Device, false) => Err(RENDER_E_UNSUPPORTED),
+        _ => Err(NC_E_INVALID_ARG),
+    }
 }
 
 /// One persistent driver-created resource with bounded reusable physical backing.
@@ -141,12 +169,12 @@ pub(crate) struct BufferObject<B: NativeResources> {
     /// Public authority ends with this object, not with retained snapshots.
     pub(crate) domain: Rc<ResourceGroup<B>>,
     /// Immutable shape and creation/update policy.
-    info: GpuBufferInfo,
+    info: GpuBufferDesc,
     /// A weak transaction link blocks new uses until end, cancellation or drop.
     #[cfg(feature = "extended-rendering")]
     pub(super) mapping: Weak<mapping::Link>,
     /// Shared publication protocol for both resource families.
-    storage: Storage<B>,
+    storage: VersionedStorage<BufferVersion<B>>,
     /// Public resource admission is independent of each slot's retained byte receipt.
     _owner: ResourceCharge,
 }
@@ -157,93 +185,29 @@ impl<B: NativeResources> BufferObject<B> {
         domain: &Rc<ResourceGroup<B>>,
         key: ContentKey,
         desc: GpuBufferDesc,
-        update: GpuBufferUpdate,
         source: Option<ComRef<'_, IGpuDataSourceAbi>>,
     ) -> Result<Self, NcStatus> {
         domain.ensure_open()?;
-        let len = desc.byte_len()?;
-
+        let len = desc.checked_len()?;
+        check_initial(desc.update, source.is_some())?;
         let owner = domain.account.resource()?;
-        let initial = || -> Result<_, NcStatus> {
-            let charge = Rc::new(domain.account.bytes(len)?);
-            let mut data = UploadBytes::new(len)?;
-            if let Some(source) = source {
-                let actual = source.byte_count().into_result()?;
-                domain.ensure_open()?;
-                if actual != len as u64 {
-                    return Err(NC_E_INVALID_ARG);
-                }
-                read_bytes(domain, source, len, |offset, chunk| {
-                    data.bytes_mut()[offset..offset + chunk.len()].copy_from_slice(chunk)
-                })?;
-            }
-            let bytes = if update == GpuBufferUpdate::Static {
-                VersionBytes::Owned(data.bytes)
-            } else {
-                VersionBytes::Upload(data)
-            };
-            Ok((bytes, charge))
-        };
-        let storage = match desc.texture_info() {
-            Some(info) => Storage::Texture(VersionedStorage::new(
-                update,
-                len,
-                || {
-                    let (bytes, charge) = initial()?;
-                    Ok(TextureVersion {
-                        core: domain.target.core.clone(),
-                        key,
-                        desc: info,
-                        contents: TextureContents::Pixels(bytes),
-                        native: NativeSlot::default(),
-                        charge,
-                        dirty: Cell::new(false),
-                        update,
-                    })
-                },
-                &domain.account,
-            )?),
-            None => {
-                let role = match desc {
-                    GpuBufferDesc::Vertex { .. } => LinearRole::Vertex,
-                    GpuBufferDesc::Uniform { .. } => LinearRole::Uniform,
-                    _ => return Err(NC_E_INVALID_ARG),
-                };
-                Storage::Linear(VersionedStorage::new(
-                    update,
-                    len,
-                    || {
-                        let (bytes, charge) = initial()?;
-                        Ok(BufferVersion::linear(domain, key, role, update, bytes, charge))
-                    },
-                    &domain.account,
-                )?)
-            }
-        };
+        let storage = VersionedStorage::new(
+            desc.update,
+            len,
+            || {
+                let (bytes, charge) = initial_bytes(domain, len, desc.update, source)?;
+                Ok(BufferVersion::linear(domain, key, LinearRole::Buffer(desc.usage), desc.update, bytes, charge))
+            },
+            &domain.account,
+        )?;
         Ok(Self {
             domain: domain.clone(),
-            info: GpuBufferInfo { desc, update },
+            info: desc,
             storage,
             #[cfg(feature = "extended-rendering")]
             mapping: Weak::new(),
             _owner: owner,
         })
-    }
-    /// Imports an immutable actual image into the same public buffer registry.
-    pub(super) fn imported(domain: Rc<ResourceGroup<B>>, value: Rc<TextureVersion<B>>, owner: ResourceCharge) -> Self {
-        let desc = GpuBufferDesc::Texture {
-            size: value.desc.size,
-            format: value.desc.format,
-            mip_count: value.desc.mip_count,
-        };
-        Self {
-            domain,
-            info: GpuBufferInfo { desc, update: GpuBufferUpdate::Static },
-            storage: Storage::Texture(VersionedStorage::immutable(value)),
-            #[cfg(feature = "extended-rendering")]
-            mapping: Weak::new(),
-            _owner: owner,
-        }
     }
     /// Old captures stay valid. New uses must wait for an outstanding map.
     pub(super) fn ensure_unmapped(&self) -> Result<(), NcStatus> {
@@ -259,53 +223,35 @@ impl<B: NativeResources> BufferObject<B> {
     #[cfg(feature = "extended-rendering")]
     pub(super) fn commit_map(&mut self, info: GpuMapInfo, edited: bool, data: &[u8]) -> Result<(), NcStatus> {
         let range = self.range(info.offset, data.len())?;
-        let Storage::Linear(storage) = &mut self.storage else {
-            return Err(NC_E_INVALID_ARG);
-        };
-        storage.patch_with(&self.domain.account, edited, |bytes| {
+        self.storage.patch_with(&self.domain.account, edited, |bytes| {
             if info.invalidate == GpuInvalidate::Buffer {
                 bytes.fill(0);
             }
             bytes[range].copy_from_slice(data);
         })
     }
-    /// Captures only published linear storage; image roles reject.
+    /// Capture the current linear revision after verifying liveness and map state.
     pub(crate) fn linear(&self) -> Result<&Rc<BufferVersion<B>>, NcStatus> {
         self.domain.ensure_open()?;
         self.ensure_unmapped()?;
-        self.linear_slot()
+        Ok(self.storage.capture())
     }
     /// Tests can inspect the committed bytes after revocation without
     /// reopening the public read path or keeping the slot busy.
     #[cfg(all(test, feature = "glow", target_os = "linux"))]
     pub(crate) fn committed_bytes(&self) -> Vec<u8> {
-        self.linear_slot().unwrap().bytes().as_slice().to_vec()
-    }
-    /// Inspect the active slot. Callers must check the group before capture.
-    fn linear_slot(&self) -> Result<&Rc<BufferVersion<B>>, NcStatus> {
-        match &self.storage {
-            Storage::Linear(value) => Ok(value.capture()),
-            Storage::Texture(_) => Err(NC_E_INVALID_ARG),
-        }
-    }
-    /// Captures only published sampled pixels; linear roles reject.
-    pub(crate) fn texture(&self) -> Result<&Rc<TextureVersion<B>>, NcStatus> {
-        self.domain.ensure_open()?;
-        match &self.storage {
-            Storage::Texture(value) => Ok(value.capture()),
-            Storage::Linear(_) => Err(NC_E_INVALID_ARG),
-        }
+        self.storage.capture().bytes().as_slice().to_vec()
     }
     /// Checks the complete byte interval before mutation or output publication.
     fn range(&self, offset: u64, len: usize) -> Result<std::ops::Range<usize>, NcStatus> {
         let first = usize::try_from(offset).map_err(|_| NC_E_OUT_OF_RANGE)?;
-        let capacity = self.info.desc.byte_len()?;
+        let capacity = self.info.byte_len as usize;
         let end = first.checked_add(len).filter(|end| *end <= capacity).ok_or(NC_E_OUT_OF_RANGE)?;
         Ok(first..end)
     }
 
     /// Logical shape and write policy, validated at creation.
-    pub(crate) fn info(&self) -> GpuBufferInfo {
+    pub(crate) fn info(&self) -> GpuBufferDesc {
         self.info
     }
 
@@ -319,12 +265,9 @@ impl<B: NativeResources> BufferObject<B> {
             return Ok(());
         }
         let patch = |bytes: &mut [u8]| bytes[range].copy_from_slice(data);
-        match &mut self.storage {
-            Storage::Linear(storage) => storage.patch(&self.domain.account, patch)?,
-            Storage::Texture(storage) => storage.patch(&self.domain.account, patch)?,
-        }
+        self.storage.patch(&self.domain.account, patch)?;
         #[cfg(any(test, feature = "test-support"))]
-        if matches!(self.info.desc, GpuBufferDesc::Uniform { .. }) {
+        if self.info.usage.contains(GpuBufferUsage::UNIFORM) {
             crate::gpu::testing::uniform_uploaded(data.len());
         }
         Ok(())
@@ -332,10 +275,7 @@ impl<B: NativeResources> BufferObject<B> {
     /// Copy CPU bytes synchronously with all validation before the first output write.
     pub(crate) fn read_bytes(&self, mut output: NcOutputWriter<'_, u8>) -> Result<(), NcStatus> {
         let range = self.range(output.offset(), output.capacity())?;
-        let bytes = match &self.storage {
-            Storage::Linear(storage) => storage.capture().contents()?,
-            Storage::Texture(storage) => storage.capture().contents()?,
-        };
+        let bytes = self.storage.capture().contents()?;
         output.extend_from_slice(&bytes[range])
     }
 }

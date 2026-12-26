@@ -37,46 +37,104 @@ pub const RENDER_E_WINDOW_RETRY: NcStatus = NcStatus::from_code(-1007);
 /// A valid operation has no exact implementation on this device or build.
 pub const RENDER_E_UNSUPPORTED: NcStatus = NcStatus::from_code(-1008);
 
-impl GpuBufferDesc {
-    /// Derives binding authority from the shape, avoiding a contradictory role field.
-    pub fn role(self) -> GpuBufferRole {
-        match self {
-            Self::Vertex { .. } => GpuBufferRole::Vertex,
-            Self::Uniform { .. } => GpuBufferRole::Uniform,
-            Self::Texture { .. } => GpuBufferRole::Texture,
+/// Each distinct type retains its own legal mask across ABI calls.
+macro_rules! usage_mask {
+    ($ty:ident, $($name:ident = $bit:expr => $doc:literal),+) => {
+        impl $ty {
+            $(#[doc = $doc] pub const $name: Self = Self { bits: 1u32 << $bit };)+
+            /// All valid operation bits for this resource family.
+            pub const ALL_BITS:u32 = 0 $(|Self::$name.bits)+;
+            /// True if every requested permission was included.
+            pub const fn contains(self, mask:Self)->bool { self.bits & mask.bits == mask.bits }
+            /// Empty and unknown masks are invalid on every device.
+            pub const fn valid(self)->bool { self.bits != 0 && self.bits & !Self::ALL_BITS == 0 }
         }
-    }
+        impl std::ops::BitOr for $ty {
+            type Output = Self;
+            fn bitor(self, other:Self)->Self { Self { bits:self.bits | other.bits } }
+        }
+    };
+}
 
-    /// Returns the checked unpadded upload length; native storage may require alignment.
-    pub fn byte_len(self) -> Result<usize, NcStatus> {
-        let len = match self {
-            Self::Vertex { element_count, stride } => {
-                // Full records make capacity independent of which attributes a shader reads.
-                if stride == 0 || stride > 252 || !stride.is_multiple_of(4) {
-                    return Err(NC_E_INVALID_ARG);
-                }
-                usize::try_from(u64::from(element_count) * u64::from(stride)).map_err(|_| neocogi_com_sdk::NC_E_OUT_OF_RANGE)?
-            }
-            Self::Uniform { byte_len } => usize::try_from(byte_len).map_err(|_| neocogi_com_sdk::NC_E_OUT_OF_RANGE)?,
-            Self::Texture { size, format, mip_count } => {
-                if mip_count != 1 || !matches!(format, GpuTextureFormat::Rgba8Unorm | GpuTextureFormat::Rgba8Srgb) {
-                    return Err(NC_E_INVALID_ARG);
-                }
-                rgba_bytes(size)?
-            }
-        };
-        if len == 0 || len > MAX_IMAGE_BYTES {
+usage_mask!(GpuBufferUsage,
+    VERTEX=0 => "Vertex or instance stream input.",
+    UNIFORM=1 => "Reflected uniform block input.",
+    COPY_SRC=2 => "Source of a copy or readback.",
+    COPY_DST=3 => "Destination of a GPU copy.",
+    TRANSFORM_FEEDBACK=4 => "Destination of captured vertex outputs.");
+usage_mask!(GpuTextureUsage,
+    SAMPLED=0 => "Bind as a sampled texture.",
+    COPY_SRC=1 => "Source of a texture copy or readback.",
+    COPY_DST=2 => "Destination of a texture copy or mip generation.",
+    RENDER_ATTACHMENT=3 => "Host-owned attachment storage.");
+
+impl GpuBufferDesc {
+    /// Check logical capacity and GPU write permissions before reading caller data.
+    pub fn checked_len(self) -> Result<usize, NcStatus> {
+        let destination = self.usage.contains(GpuBufferUsage::COPY_DST) || self.usage.contains(GpuBufferUsage::TRANSFORM_FEEDBACK);
+        if !self.usage.valid() || destination != (self.update == GpuBufferUpdate::Device) {
+            return Err(NC_E_INVALID_ARG);
+        }
+        if self.byte_len == 0 || self.byte_len > MAX_IMAGE_BYTES as u64 {
             return Err(neocogi_com_sdk::NC_E_OUT_OF_RANGE);
         }
-        Ok(len)
+        Ok(self.byte_len as usize)
     }
+}
 
-    /// Extracts sampled-image metadata without interpreting linear buffers as pixels.
-    pub fn texture_info(self) -> Option<GpuTextureInfo> {
-        match self {
-            Self::Texture { size, format, mip_count } => Some(GpuTextureInfo { size, format, mip_count }),
-            Self::Vertex { .. } | Self::Uniform { .. } => None,
+impl GpuVertexStreamInfo {
+    /// The sole representation allowed for an unbound slot.
+    pub const EMPTY: Self = Self { offset: 0, stride: 0, element_count: 0 };
+
+    /// Validate a complete final record, independently of which attributes the shader consumes.
+    pub fn checked_end(self, buffer: GpuBufferDesc, max_stride: u32) -> Result<u64, NcStatus> {
+        if !buffer.usage.valid()
+            || !buffer.usage.contains(GpuBufferUsage::VERTEX)
+            || self.stride == 0
+            || self.element_count == 0
+            || !self.offset.is_multiple_of(4)
+            || !self.stride.is_multiple_of(4)
+        {
+            return Err(NC_E_INVALID_ARG);
         }
+        if self.stride > max_stride {
+            return Err(neocogi_com_sdk::NC_E_OUT_OF_RANGE);
+        }
+        self.offset
+            .checked_add(u64::from(self.stride) * u64::from(self.element_count))
+            .filter(|end| *end <= buffer.byte_len)
+            .ok_or(neocogi_com_sdk::NC_E_OUT_OF_RANGE)
+    }
+}
+
+impl GpuTextureDesc {
+    /// One level of 2D sampled pixels. The driver validates dimensions and format at creation.
+    pub fn sampled_2d(size: Size, format: GpuTextureFormat, update: GpuBufferUpdate) -> Self {
+        Self {
+            dimension: GpuTextureDimension::D2,
+            width: size.width.max(0) as u32,
+            height: size.height.max(0) as u32,
+            depth_or_layers: 1,
+            mip_count: 1,
+            format,
+            usage: GpuTextureUsage::SAMPLED,
+            update,
+        }
+    }
+    /// Convert an already admitted level-zero extent to the renderer's size type.
+    pub fn size(self) -> Size {
+        Size {
+            width: self.width as i32,
+            height: self.height as i32,
+        }
+    }
+}
+
+impl GpuImageLayout {
+    /// Adjacent rows and slices with no leading or trailing padding.
+    pub fn tightly_packed(row_bytes: u64, rows: u32) -> Result<Self, NcStatus> {
+        let slice_bytes = row_bytes.checked_mul(u64::from(rows)).ok_or(neocogi_com_sdk::NC_E_OUT_OF_RANGE)?;
+        Ok(Self { offset: 0, row_bytes, slice_bytes })
     }
 }
 

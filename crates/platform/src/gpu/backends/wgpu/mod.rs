@@ -41,7 +41,9 @@ use neocogi_platform::render::{abi::Size};
 use crate::gpu::resource::BackingCharge;
 use neocogi_platform::render::prelude::*;
 use crate::gpu::native_window::NativeWindow;
+#[cfg(feature = "extended-rendering")]
 mod completion;
+#[cfg(feature = "extended-rendering")]
 pub(crate) use completion::CompletionFence;
 mod generic;
 pub use generic::{Backend, PreparedBlock};

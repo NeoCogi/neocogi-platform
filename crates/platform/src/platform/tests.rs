@@ -190,7 +190,7 @@ fn native_order_ownership_reentry_and_final_release() {
     let driver = device.driver_identity().into_result().unwrap();
     assert_eq!(identity(&driver), identity(&extent.driver_identity().into_result().unwrap()));
     assert_eq!(identity(&driver), identity(&resources.driver_identity().into_result().unwrap()));
-    let initialized = device.create_texture(Size { width: 1, height: 1 }, InitialGpuData::None).unwrap();
+    let initialized = device.create_image(Size { width: 1, height: 1 }, InitialGpuData::None).unwrap();
     assert_eq!(initialized.size().into_result().unwrap(), Size { width: 1, height: 1 });
     assert_no_bootstrap(&initialized.query().unwrap());
     assert_eq!(identity(&driver), identity(&initialized.driver_identity().into_result().unwrap()));
@@ -198,14 +198,14 @@ fn native_order_ownership_reentry_and_final_release() {
     let root = Rect { x: 0, y: 0, width: 64, height: 64 };
     let block = graphics(&resources, &mut device, RenderViewRoot { local: root, target: root });
     let background = device
-        .create_texture(
+        .create_image(
             Size { width: 1, height: 1 },
             InitialGpuData::Some(neocogi_platform::render::source::Bytes::source([0, 255, 0, 255].to_vec()).as_com_ref()),
         )
         .map_err(|error| error.status)
         .unwrap();
     let spare = device
-        .create_texture(
+        .create_image(
             Size { width: 1, height: 1 },
             InitialGpuData::Some(neocogi_platform::render::source::Bytes::source([0; 4].to_vec()).as_com_ref()),
         )
@@ -239,7 +239,7 @@ fn native_order_ownership_reentry_and_final_release() {
     let foreign_controller = framebuffer_group(&mut other, Default::default(), Default::default());
     let foreign_resources = foreign_controller.resources().into_result().unwrap();
     let foreign_block = graphics(&foreign_resources, &mut other, RenderViewRoot { local: root, target: root });
-    let foreign_texture = other.create_texture(Size { width: 1, height: 1 }, InitialGpuData::None).unwrap();
+    let foreign_texture = other.create_image(Size { width: 1, height: 1 }, InitialGpuData::None).unwrap();
     let ui_domain = framebuffer_group(
         &mut device,
         RenderGroupLimits::default(),
@@ -434,7 +434,7 @@ fn ordinary_image_source_reentry_cannot_acquire_the_native_renderer() {
         calls: calls.clone(),
     });
     let image = device
-        .create_texture(Size { width: 1, height: 1 }, InitialGpuData::Some(source.as_com_ref()))
+        .create_image(Size { width: 1, height: 1 }, InitialGpuData::Some(source.as_com_ref()))
         .unwrap();
     assert!(calls.get() > 0);
     assert_eq!(image.size().into_result().unwrap(), Size { width: 1, height: 1 });

@@ -91,7 +91,7 @@ mod tests {
         // Mutable access ends the earlier borrow. Reborrow the original box after the upload.
         let underlying = wrapper.underlying_buffer().into_result().unwrap();
         assert_eq!(underlying.as_raw().object as usize, original);
-        gpu.read(underlying, bytes.output(16, 8)).into_result().unwrap();
+        gpu.read_buffer(underlying, bytes.output(16, 8)).into_result().unwrap();
         assert_eq!(bytes.as_slice(), &[3_f32.to_le_bytes(), 5_f32.to_le_bytes()].concat());
         // Geometry accepts the application's original registration. Keeping a
         // mesh alive must not freeze the wrapper's dynamic vertex slot.
@@ -102,7 +102,11 @@ mod tests {
                 streams: &[VertexStream {
                     slot: 0,
                     buffer: underlying,
-                    first_element: 1,
+                    stream: GpuVertexStreamInfo {
+                        offset: size_of::<Point>() as u64,
+                        stride: size_of::<Point>() as u32,
+                        element_count: 3,
+                    },
                 }],
                 indices: &[0, 1, 2],
                 update: GpuBufferUpdate::Static,

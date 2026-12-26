@@ -40,6 +40,13 @@ pub(super) struct VersionedStorage<T> {
 /// Two queued frames and one writer. A streamed resource pays for all three up front.
 pub(super) const STREAM_SLOTS: usize = 3;
 
+/// Charge the complete streamed ring before invoking a data provider. Each
+/// spare needs its own receipt so that pins can retire independently.
+#[inline(never)]
+fn reserve_spares(account: &Rc<Account>, len: usize) -> Result<[Rc<ByteCharge>; STREAM_SLOTS - 1], NcStatus> {
+    Ok([Rc::new(account.bytes(len)?), Rc::new(account.bytes(len)?)])
+}
+
 impl<T: Version> VersionedStorage<T> {
     /// Dynamic backing is charged lazily, streamed backing is charged at construction.
     pub(super) fn new(update: GpuBufferUpdate, len: usize, build: impl FnOnce() -> Result<T, NcStatus>, account: &Rc<Account>) -> Result<Self, NcStatus> {
@@ -51,16 +58,16 @@ impl<T: Version> VersionedStorage<T> {
         };
         let mut slots = Vec::new();
         slots.try_reserve_exact(capacity).map_err(|_| NC_E_OUT_OF_MEMORY)?;
-        // Reserve the entire streamed budget before callbacks or index validation.
-        let mut charges = [const { None }; STREAM_SLOTS - 1];
-        if update == GpuBufferUpdate::Streamed {
-            for charge in &mut charges {
-                *charge = Some(Rc::new(account.bytes(len)?));
-            }
-        }
+        let charges = if update == GpuBufferUpdate::Streamed {
+            Some(reserve_spares(account, len)?)
+        } else {
+            None
+        };
         slots.push(Rc::new(build()?));
-        for charge in charges.into_iter().flatten() {
-            slots.push(Rc::new(slots[0].spare(charge)?));
+        if let Some(charges) = charges {
+            for charge in charges {
+                slots.push(Rc::new(slots[0].spare(charge)?));
+            }
         }
         Ok(Self { update, slots, current: 0 })
     }
@@ -88,10 +95,22 @@ impl<T: Version> VersionedStorage<T> {
         };
         let mut key = self.capture().key();
         key.revision = key.revision.checked_add(1).ok_or(NC_E_OUT_OF_RANGE)?;
-        let free = (self.current..self.slots.len()).chain(0..self.current).find(|&i| {
+        // Start with the current slot so an idle dynamic buffer can be
+        // patched in place. Visit every other slot once, wrapping at the end.
+        let mut i = self.current;
+        let free = loop {
             let slot = &self.slots[i];
-            Rc::strong_count(slot) == 1 && Rc::weak_count(slot) == 0 && slot.native_idle()
-        });
+            if Rc::strong_count(slot) == 1 && Rc::weak_count(slot) == 0 && slot.native_idle() {
+                break Some(i);
+            }
+            i += 1;
+            if i == self.slots.len() {
+                i = 0;
+            }
+            if i == self.current {
+                break None;
+            }
+        };
         let slot = match free {
             Some(i) => i,
             None if !streamed && self.slots.len() == 1 => {

@@ -460,8 +460,8 @@ pub(crate) enum DrawRequest<'a> {
 struct BoundInstance {
     /// Exact public registration at the time of binding.
     object: Binding<IGpuBufferAbi>,
-    /// Base in records, independent of the shader's instance ID.
-    first_element: u32,
+    /// Byte offset, stride and count, independent of the shader's instance ID.
+    stream: GpuVertexStreamInfo,
 }
 
 /// One weakly observed texture/sampler pair.
@@ -471,7 +471,7 @@ struct BoundTexture {
     /// Stage-local sampled pair slot.
     slot: u32,
     /// Checked weak sampled texture construction proof.
-    texture: Binding<IGpuBufferAbi>,
+    texture: Binding<IGpuTextureAbi>,
     /// Checked weak sampler construction proof.
     sampler: Binding<IGpuSamplerAbi>,
 }
@@ -559,19 +559,16 @@ impl<B: crate::gpu::native::NativeResources> Recorder<B> {
         let bound = self.instances[layout.slot as usize].as_ref().ok_or(RENDER_E_STATE)?;
         let object = resources.resolve_buffer(&bound.object)?;
         same_domain(&self.domain, &object.domain)?;
-        let GpuBufferDesc::Vertex { element_count, stride } = object.info().desc else {
-            return Err(NC_E_INVALID_ARG);
-        };
-        if stride != layout.stride {
+        if bound.stream.stride != layout.stride {
             return Err(NC_E_INVALID_ARG);
         }
-        if bound.first_element >= element_count || needed > element_count - bound.first_element {
+        if needed > bound.stream.element_count {
             return Err(NC_E_OUT_OF_RANGE);
         }
         Ok(VertexBinding {
             slot: layout.slot,
             buffer: object.linear()?.clone(),
-            offset: u64::from(bound.first_element) * u64::from(stride),
+            offset: bound.stream.offset,
         })
     }
 
@@ -676,7 +673,7 @@ impl<B: crate::gpu::native::NativeResources> Recorder<B> {
                         .find(|bound| bound.stage == binding.stage && bound.slot == binding.slot)
                         .ok_or(RENDER_E_STATE)?;
                     let texture = {
-                        let texture = resources.resolve_buffer(&bound.texture)?;
+                        let texture = resources.gpu_textures.resolve(&bound.texture)?;
                         same_domain(&self.domain, &texture.domain)?;
                         texture.texture().cloned()
                     }?;
@@ -743,19 +740,14 @@ impl<B: crate::gpu::native::NativeResources> Recorder<B> {
         resources: &ResourceManager<B>,
         slot: u32,
         buffer: ComRef<'_, IGpuBufferAbi>,
-        first_element: u32,
+        stream: GpuVertexStreamInfo,
     ) -> Result<(), NcStatus> {
         let dst = self.instances.get_mut(slot as usize).ok_or(NC_E_INVALID_ARG)?;
         let object = resources.buffers.binding(buffer)?;
         let value = resources.resolve_buffer(&object)?;
         same_domain(&self.domain, &value.domain)?;
-        let GpuBufferDesc::Vertex { element_count, .. } = value.info().desc else {
-            return Err(NC_E_INVALID_ARG);
-        };
-        if first_element >= element_count {
-            return Err(NC_E_OUT_OF_RANGE);
-        }
-        *dst = Some(BoundInstance { object, first_element });
+        stream.checked_end(value.info(), 252)?;
+        *dst = Some(BoundInstance { object, stream });
         Ok(())
     }
     /// Sampling observes two distinct same-domain resources without retaining their public owners.
@@ -764,16 +756,18 @@ impl<B: crate::gpu::native::NativeResources> Recorder<B> {
         resources: &ResourceManager<B>,
         stage: GpuShaderStage,
         slot: u32,
-        texture: ComRef<'_, IGpuBufferAbi>,
+        texture: ComRef<'_, IGpuTextureAbi>,
         sampler: ComRef<'_, IGpuSamplerAbi>,
     ) -> Result<(), NcStatus> {
         stage_slot(stage, slot)?;
-        let texture = resources.buffers.binding(texture)?;
+        let texture = resources.gpu_textures.binding(texture)?;
         let sampler = resources.samplers.binding(sampler)?;
         {
-            let texture = resources.resolve_buffer(&texture)?;
+            let texture = resources.gpu_textures.resolve(&texture)?;
             same_domain(&self.domain, &texture.domain)?;
-            texture.texture()?;
+            if !texture.texture()?.desc().usage.contains(GpuTextureUsage::SAMPLED) {
+                return Err(RENDER_E_PERMISSION);
+            }
         }
         same_domain(&self.domain, &resources.samplers.resolve(&sampler)?.domain)?;
         let next = BoundTexture { stage, slot, texture, sampler };
@@ -803,7 +797,8 @@ impl<B: crate::gpu::native::NativeResources> Recorder<B> {
             let buffer = resources.resolve_buffer(&object)?;
             same_domain(&self.domain, &buffer.domain)?;
             let current = buffer.linear()?;
-            if current.role() != LinearRole::Uniform || offset.checked_add(byte_len).filter(|end| *end <= current.bytes.len() as u64).is_none() {
+            if !buffer.info().usage.contains(GpuBufferUsage::UNIFORM) || offset.checked_add(byte_len).filter(|end| *end <= current.bytes.len() as u64).is_none()
+            {
                 return Err(NC_E_INVALID_ARG);
             }
         }

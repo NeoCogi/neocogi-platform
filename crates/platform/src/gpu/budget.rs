@@ -139,6 +139,11 @@ pub(crate) struct ByteCharge {
     count: u64,
 }
 impl ByteCharge {
+    /// Charge an independent derived allocation to the original account.
+    #[cfg(any(feature = "glow", feature = "webgl"))]
+    pub(crate) fn additional(&self, size: usize) -> Result<Self, NcStatus> {
+        self.account.bytes(size)
+    }
     /// Release unused capacity without transferring ownership or allocating.
     pub(crate) fn shrink(&mut self, count: usize) -> Result<(), NcStatus> {
         let count = u64::try_from(count).map_err(|_| NC_E_OUT_OF_RANGE)?;
