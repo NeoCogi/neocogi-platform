@@ -1,5 +1,6 @@
 //! Exercise real sparse framebuffers through the host COM interfaces.
 use super::*;
+mod depth;
 mod exports;
 mod layers;
 use crate::gpu::source::TargetDesc;

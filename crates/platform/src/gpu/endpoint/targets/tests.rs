@@ -297,3 +297,95 @@ fn layered_exports_require_room_for_the_physical_upload() {
     assert_eq!(caps.texture_support(desc.texture, 1).into_result(), Ok(GpuSupport::Emulated));
     gpu.targets().create_attachment(desc).into_result().unwrap();
 }
+
+/// Depth renderability, aspect, extent and permissions must agree before preparation.
+#[test]
+fn depth_selection_and_pass_require_an_exact_match() {
+    let mut device = TestDevice::<testing::Backend>::new(testing::Core::new()).unwrap();
+    let mut desc = GpuAttachmentDesc::color(SIZE);
+    desc.texture.format = GpuTextureFormat::Depth16Unorm;
+    let d = desc.texture;
+    let caps = device.encoder().capabilities().into_result().unwrap();
+    for texture in [
+        GpuTextureDesc {
+            usage: d.usage | GpuTextureUsage::COPY_SRC,
+            ..d
+        },
+        GpuTextureDesc { mip_count: 2, ..d },
+        GpuTextureDesc {
+            dimension: GpuTextureDimension::D2Array,
+            depth_or_layers: 2,
+            ..d
+        },
+    ] {
+        assert_eq!(caps.texture_support(texture, 1).into_result(), Ok(GpuSupport::Unsupported));
+        assert_eq!(
+            device
+                .targets()
+                .create_attachment(GpuAttachmentDesc { texture, samples: 1 })
+                .into_result()
+                .err(),
+            Some(RENDER_E_UNSUPPORTED)
+        );
+    }
+    let a = device.targets().create_attachment(desc).into_result().unwrap();
+    let b = device.targets().create_attachment(desc).into_result().unwrap();
+    let c = device
+        .targets()
+        .create_attachment(GpuAttachmentDesc::color(Size { height: 1, ..SIZE }))
+        .into_result()
+        .unwrap();
+    let depth = GpuAttachmentInfo {
+        point: GpuAttachmentPoint::Depth,
+        mip: 0,
+        layer: 0,
+    };
+    let color = GpuAttachmentInfo {
+        point: GpuAttachmentPoint::Color(0),
+        ..depth
+    };
+    for attachments in [
+        vec![(color, a.clone())],
+        vec![(depth, a.clone()), (depth, b)],
+        vec![(depth, a.clone()), (color, c)],
+    ] {
+        let source = TargetDesc { attachments }.source().unwrap();
+        assert_eq!(device.targets().create_target(source.as_com_ref()).into_result().err(), Some(NC_E_INVALID_ARG));
+    }
+    let source = TargetDesc { attachments: vec![(depth, a)] }.source().unwrap();
+    let surface = device.targets().create_target(source.as_com_ref()).into_result().unwrap();
+    let resources = device.tables();
+    let target = &resources.surfaces.get(surface.as_com_ref()).unwrap().target;
+    assert!(target.has_depth());
+    assert_eq!(target.color_mask(), 0);
+    let permissions = RenderGroupPermissions {
+        read_depth: true,
+        write_depth: true,
+        ..RenderGroupPermissions::none()
+    };
+    assert_eq!(target.validate(permissions), Ok(()));
+    assert_eq!(target.validate(RenderGroupPermissions { color_slots: 1, ..permissions }), Err(NC_E_INVALID_ARG));
+    assert_eq!(
+        target.validate(RenderGroupPermissions { initialize_depth: true, ..permissions }),
+        Err(NC_E_INVALID_ARG)
+    );
+    let selection = target.selection.as_ref().unwrap();
+    let mut pass = GpuPassInfo::color(SIZE, 77, 0, [0.; 4]);
+    pass.colors.fill(ComOption::None);
+    let ops = GpuDepthOps {
+        load: GpuLoad::Clear,
+        store: GpuStore::Store,
+        clear: 0.5,
+    };
+    assert_eq!(depth_pass(resources, selection, &mut pass).err(), Some(NC_E_INVALID_ARG));
+    let check = |value| depth_pass(resources, selection, &mut GpuPassInfo { depth: ComOption::Some(value), ..pass });
+    for clear in [f32::INFINITY, f32::NAN, -0.1, 1.1] {
+        assert_eq!(check(GpuDepthOps { clear, ..ops }).err(), Some(NC_E_INVALID_ARG));
+    }
+    for clear in [0., 0.5, 1.] {
+        assert_eq!(check(GpuDepthOps { clear, ..ops }).unwrap().0.unwrap().clear, clear);
+    }
+    assert_eq!(check(GpuDepthOps { load: GpuLoad::Load, ..ops }).err(), Some(RENDER_E_STATE));
+    assert_eq!(check(GpuDepthOps { load: GpuLoad::DontCare, ..ops }).unwrap().0.unwrap().clear, 1.);
+    assert!(color_pass::<()>(pass, selection.info, Default::default()).is_ok());
+}

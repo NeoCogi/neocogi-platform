@@ -91,8 +91,12 @@ impl<B: NativeResources> SurfaceTarget<B> {
     }
 
     /// Reports an attachment capability, independent of a group's permission to use it.
-    /// Current framebuffer views inherit window depth; independent baseline images have color only.
+    /// Explicit targets have depth only when the host selected a depth plane.
     pub fn has_depth(&self) -> bool {
+        #[cfg(feature = "extended-rendering")]
+        if let Some(target) = &self.selection {
+            return target.depth.is_some();
+        }
         self.kind == RenderSurfaceKind::Framebuffer
     }
 
@@ -124,7 +128,7 @@ impl<B: NativeResources> SurfaceTarget<B> {
     }
 
     /// Rejects contradictory creation settings with `NC_E_INVALID_ARG` before group allocation.
-    /// An initial depth clear requires clear permission; every depth operation requires an attachment.
+    /// Only imported depth samples may be read without a local depth attachment.
     /// These checks grant no operations: immutable permission fields still gate recording/pipelines.
     pub(crate) fn validate(&self, permissions: RenderGroupPermissions) -> Result<(), NcStatus> {
         if permissions.color_slots & !self.color_mask() != 0 || permissions.read_stencil || permissions.write_stencil || permissions.clear_stencil {
@@ -133,7 +137,10 @@ impl<B: NativeResources> SurfaceTarget<B> {
         if permissions.initialize_depth && !permissions.clear_depth {
             return Err(NC_E_INVALID_ARG);
         }
-        if !self.has_depth() && (permissions.read_depth || permissions.write_depth || permissions.clear_depth || permissions.initialize_depth) {
+        let sample_depth = cfg!(feature = "extended-rendering") && permissions.import_images;
+        if !self.has_depth()
+            && ((permissions.read_depth && !sample_depth) || permissions.write_depth || permissions.clear_depth || permissions.initialize_depth)
+        {
             return Err(NC_E_INVALID_ARG);
         }
         Ok(())

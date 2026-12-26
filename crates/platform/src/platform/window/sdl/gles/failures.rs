@@ -116,6 +116,10 @@ fn import_binds_default_and_failed_swap_is_terminal() {
         }
         for symbol in [
             "glDepthRangef",
+            "glDepthMask",
+            "glDepthFunc",
+            "glClearDepthf",
+            "glClear",
             "glVertexAttribDivisor",
             "glVertexAttribPointer",
             "glVertexAttribIPointer",

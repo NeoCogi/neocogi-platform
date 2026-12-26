@@ -210,7 +210,7 @@ application role. Disabled operations return `RENDER_E_PERMISSION`.
 | `clear_depth` | Explicit regional depth clears |
 | `write_color` | Pipelines with a nonzero color write mask |
 | `write_depth` | Pipelines that write depth |
-| `read_depth` | Pipelines with a depth comparison other than `Always` |
+| `read_depth` | Depth comparisons other than `Always` and imports of stored depth images |
 | `write_resources` | Buffer, texture and geometry index updates. Initial creation remains allowed without it. |
 | `import_images` | The trusted host may import an authenticated immutable image into this group |
 | `initialize_depth` | Insert a depth-one clear at the start of each recorded view, within its root rectangle |
@@ -227,8 +227,11 @@ live results. `feedback_bytes` and `transfer_bytes` each fit within `live_bytes`
 The host can reserve ceilings for later use even on a device without those
 features. Quotas authorize no access and allocate no backing on their own.
 
-`initialize_depth` requires `clear_depth`. All four depth fields require a depth
-attachment. Inconsistent permissions return `NC_E_INVALID_ARG` at construction.
+`initialize_depth` requires `clear_depth`. Depth operations require a local
+depth attachment. An extended group with `import_images` can also request
+`read_depth` on a color-only target to sample a stored depth image.
+This still forbids testing against local depth. Inconsistent permissions
+return `NC_E_INVALID_ARG` at construction.
 Clear and draw-write permissions are independent: allowing a clear does not allow
 a pipeline to write that attachment, or conversely.
 
@@ -252,8 +255,8 @@ widget's depth values intact. Permissions allow operations; pipeline settings
 still determine which operations a particular draw uses.
 
 The Rust `Default` permission set supports framebuffer drawing, resource updates
-and initial regional depth clearing, with imports disabled. Image resource groups must
-choose color-only permissions explicitly. `none()` disables all optional operations.
+and initial regional depth clearing, with imports disabled. Image resource groups
+must disable local depth operations. `none()` disables all optional operations.
 
 ## Independent image lifetime
 

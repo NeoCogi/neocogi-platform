@@ -232,13 +232,13 @@ pub struct Output {
     image: Rc<Image>,
     /// An explicit non-default selection includes all occupied images.
     #[cfg(feature = "extended-rendering")]
-    colors: Option<Box<crate::gpu::blit::ColorSet<Image>>>,
+    colors: Option<Box<crate::gpu::blit::AttachmentSet<Image>>>,
 }
 #[cfg(feature = "extended-rendering")]
 impl Output {
     /// Snapshot private candidates in fragment location order.
-    pub(crate) fn images(&self) -> crate::gpu::blit::Images<Image> {
-        crate::gpu::blit::ColorSet::snapshots(self.colors.as_deref(), &self.image)
+    pub(crate) fn images(&self) -> crate::gpu::blit::PassImages<Image> {
+        crate::gpu::blit::AttachmentSet::snapshots(self.colors.as_deref(), &self.image)
     }
 }
 impl Output {
@@ -247,7 +247,8 @@ impl Output {
         #[cfg(feature = "extended-rendering")]
         if let Some(set) = &self.colors {
             let colors = set.images.each_ref().map(|image| image.as_ref().map(|image| image._texture.format()));
-            return generic::Signature { colors, depth: false };
+            let depth = set.depth.as_ref().map(|d| d.image._texture.format());
+            return generic::Signature { colors, depth };
         }
         generic::Signature::single(wgpu::TextureFormat::Rgba8Unorm, false)
     }
@@ -557,8 +558,8 @@ impl WgpuRenderer {
     }
     /// Prepare one native image in each selected format before submission.
     #[cfg(feature = "extended-rendering")]
-    pub(crate) fn create_colors(&mut self, size: Size, init: crate::gpu::blit::Colors<crate::gpu::blit::ColorInit<Image>>) -> Result<Output, String> {
-        let (image, set) = crate::gpu::blit::ColorSet::new(init, |format| self.generic.color_image(size, format))?;
+    pub(crate) fn create_attachments(&mut self, size: Size, init: crate::gpu::blit::PassInit<Image>) -> Result<Output, String> {
+        let (image, set) = crate::gpu::blit::AttachmentSet::new(init, |format| self.generic.color_image(size, format))?;
         Ok(Output { image, colors: Some(Box::new(set)) })
     }
 
@@ -655,12 +656,13 @@ impl WgpuRenderer {
             FrameTarget::Window(frame) => frame.texture.create_view(&Default::default()),
             FrameTarget::Texture(output) => output.image.view.clone(),
         };
-        let has_depth = matches!(target, FrameTarget::Window(_));
         let mut encoder = self
             .core
             .device
             .create_command_encoder(&wgpu::CommandEncoderDescriptor { label: Some("neocogi.encoder") });
         let mut attachments = Vec::new();
+        let depth;
+
         // Keep source copies and destination views aligned by location.
         // The render pass and every pipeline must have identical holes.
         let mut colors: [Option<wgpu::RenderPassColorAttachment<'_>>; 4] = Default::default();
@@ -671,6 +673,19 @@ impl WgpuRenderer {
         match &target {
             #[cfg(feature = "extended-rendering")]
             FrameTarget::Texture(Output { colors: Some(set), .. }) => {
+                span = 0;
+                depth = set.depth.as_ref().map(|d| {
+                    let image = &d.image;
+                    attachments.push(image.clone());
+                    let load = if let Some(source) = &d.init.previous {
+                        encoder.copy_texture_to_texture(source._texture.as_image_copy(), image._texture.as_image_copy(), source._texture.size());
+                        attachments.push(source.clone());
+                        wgpu::LoadOp::Load
+                    } else {
+                        wgpu::LoadOp::Clear(d.init.clear)
+                    };
+                    (image.view.clone(), load)
+                });
                 for (slot, (image, init)) in set.images.iter().zip(&set.init).enumerate() {
                     let (Some(image), Some(init)) = (image, init) else { continue };
                     attachments.push(image.clone());
@@ -690,12 +705,16 @@ impl WgpuRenderer {
                 }
             }
             FrameTarget::Texture(output) => {
+                depth = None;
                 attachments.push(output.image.clone());
                 colors[0] = Some(color_attachment(&view, self.clear_color.map(f64::from), false));
             }
-            FrameTarget::Window(_) => colors[0] = Some(color_attachment(&view, self.clear_color.map(f64::from), false)),
+            FrameTarget::Window(_) => {
+                depth = Some((self.presentation.depth()?.view.clone(), wgpu::LoadOp::Clear(self.clear_depth)));
+                colors[0] = Some(color_attachment(&view, self.clear_color.map(f64::from), false));
+            }
         }
-        self.record_commands(&mut encoder, &colors[..span], has_depth)?;
+        self.record_commands(&mut encoder, &colors[..span], depth)?;
         #[cfg(feature = "extended-rendering")]
         if let Some(request) = &capture {
             let FrameTarget::Window(frame) = &target else {
@@ -728,7 +747,7 @@ impl WgpuRenderer {
         &mut self,
         encoder: &mut wgpu::CommandEncoder,
         colors: &[Option<wgpu::RenderPassColorAttachment<'_>>],
-        has_depth: bool,
+        depth: Option<(wgpu::TextureView, wgpu::LoadOp<f32>)>,
     ) -> Result<(), FrameError> {
         // One pass preserves depth between draws and ordered views. Client regional clears
         // initialize only their own roots; they never become attachment-wide load operations.
@@ -736,11 +755,11 @@ impl WgpuRenderer {
             let mut pass = encoder.begin_render_pass(&wgpu::RenderPassDescriptor {
                 label: Some("neocogi.ui.render_pass"),
                 color_attachments: colors,
-                depth_stencil_attachment: if has_depth {
+                depth_stencil_attachment: if let Some((ref view, load)) = depth {
                     Some(wgpu::RenderPassDepthStencilAttachment {
-                        view: &self.presentation.depth()?.view,
+                        view,
                         depth_ops: Some(wgpu::Operations {
-                            load: wgpu::LoadOp::Clear(self.clear_depth),
+                            load,
                             // Generic views share depth within the pass; only regional commands reset it.
                             store: wgpu::StoreOp::Store,
                         }),

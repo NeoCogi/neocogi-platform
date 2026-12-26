@@ -174,15 +174,15 @@ pub struct Preparation<'a> {
 pub(super) struct Signature {
     /// Physical format at each output location, including inactive slots.
     pub(super) colors: [Option<wgpu::TextureFormat>; 4],
-    /// Presence of the host depth attachment.
-    pub(super) depth: bool,
+    /// Exact depth format selects compatible user and regional clear pipelines.
+    pub(super) depth: Option<wgpu::TextureFormat>,
 }
 impl Signature {
     /// A normal window or convenience image has one attachment.
     pub(super) fn single(format: wgpu::TextureFormat, depth: bool) -> Self {
         Self {
             colors: [Some(format), None, None, None],
-            depth,
+            depth: depth.then_some(super::DEPTH_FORMAT),
         }
     }
     /// A target with no corresponding output must have an empty write mask.
@@ -287,10 +287,13 @@ impl NativeResources for Backend {
         core.device.limits().max_color_attachment_bytes_per_sample
     }
     #[cfg(feature = "extended-rendering")]
-    fn color_limits(core: &Self::Core, format: GpuTextureFormat) -> Option<crate::gpu::native::ColorLimits> {
-        let mut limits = crate::gpu::native::ColorLimits::new(format, Self::render_extent(core))?;
+    fn attachment_limits(core: &Self::Core, format: GpuTextureFormat) -> Option<crate::gpu::native::AttachmentLimits> {
+        let mut limits = crate::gpu::native::AttachmentLimits::new(format, Self::render_extent(core))?;
         let native = sampled_format(format)?;
-        if !exact_color_io(core.device.adapter_info().backend, native) {
+        let depth = native.is_depth_stencil_format();
+        if depth {
+            Self::sampled_limits(core, format, GpuTextureDimension::D2)?;
+        } else if !exact_color_io(core.device.adapter_info().backend, native) {
             return None;
         }
         let features = native.guaranteed_format_features(core.device.features());
@@ -298,6 +301,9 @@ impl NativeResources for Backend {
             wgpu::TextureUsages::TEXTURE_BINDING | wgpu::TextureUsages::COPY_SRC | wgpu::TextureUsages::COPY_DST | wgpu::TextureUsages::RENDER_ATTACHMENT;
         if !features.allowed_usages.contains(usage) || (limits.blend && !features.flags.contains(wgpu::TextureFormatFeatureFlags::BLENDABLE)) {
             return None;
+        }
+        if depth {
+            return Some(limits);
         }
         limits.bytes = native.target_pixel_byte_cost()?;
         limits.alignment = native.target_component_alignment()?;
@@ -888,7 +894,7 @@ impl Executor {
                 Command::Draw(draw) => PreparedCommand::Draw(self.draw(draw, signature)?),
                 Command::ClearColor { rgba, clip, .. } => self.clear(signature, false, rgba.to_le_bytes().map(|byte| f32::from(byte) / 255.), 0., *clip)?,
                 Command::ClearDepth { depth: value, clip, .. } => {
-                    if !signature.depth {
+                    if signature.depth.is_none() {
                         return Err("depth commands require a host depth attachment".into());
                     }
                     self.clear(signature, true, [0.; 4], *value, *clip)?
@@ -1190,7 +1196,7 @@ impl Executor {
     /// Creates an exact reflected layout and complete fixed-state variant for the host target.
     fn pipeline(&mut self, source: &PipelineVersion, key: PipelineKey) -> Result<Rc<Pipeline>, String> {
         let depth = key.signature.depth;
-        if !depth && (source.info().depth.write || source.info().depth.compare != GpuCompare::Always) {
+        if depth.is_none() && (source.info().depth.write || source.info().depth.compare != GpuCompare::Always) {
             return Err("graphics pipeline requires a host depth attachment".into());
         }
         let groups = std::array::from_fn(|group| {
@@ -1330,8 +1336,8 @@ impl Executor {
                 },
                 ..Default::default()
             },
-            depth_stencil: depth.then(|| wgpu::DepthStencilState {
-                format: super::DEPTH_FORMAT,
+            depth_stencil: depth.map(|format| wgpu::DepthStencilState {
+                format,
                 depth_write_enabled: Some(state.depth.write),
                 depth_compare: Some(compare(state.depth.compare)),
                 stencil: Default::default(),
@@ -1420,8 +1426,8 @@ impl Executor {
                         buffers: &[],
                     },
                     primitive: Default::default(),
-                    depth_stencil: signature.depth.then_some(wgpu::DepthStencilState {
-                        format: super::DEPTH_FORMAT,
+                    depth_stencil: signature.depth.map(|format| wgpu::DepthStencilState {
+                        format,
                         depth_write_enabled: Some(depth_only),
                         depth_compare: Some(wgpu::CompareFunction::Always),
                         stencil: Default::default(),
@@ -1430,7 +1436,7 @@ impl Executor {
                     multisample: Default::default(),
                     fragment: Some(wgpu::FragmentState {
                         module: &module,
-                        entry_point: Some("fs"),
+                        entry_point: Some(if depth_only { "fs_depth" } else { "fs" }),
                         compilation_options: Default::default(),
                         targets: &signature.targets(u8::from(!depth_only), wgpu::ColorWrites::ALL, None),
                     }),
@@ -1570,6 +1576,7 @@ struct Values { color:vec4<f32>, params:vec4<f32> }
     return vec4(p[i],values.params.x,1.);
 }
 @fragment fn fs() -> @location(0) vec4<f32> { return values.color; }
+@fragment fn fs_depth() {}
 "#;
 
 /// Stage-separated texture groups are fixed by the portable shader profile.

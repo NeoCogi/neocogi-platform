@@ -36,6 +36,12 @@ pub(crate) fn create<B: crate::gpu::native::NativeResources>(
     {
         return Err(RENDER_E_PERMISSION);
     }
+    // Reading an imported shadow map is independent of testing the
+    // local depth buffer. The latter still needs an attached plane.
+    #[cfg(feature = "extended-rendering")]
+    if (info.depth.compare != GpuCompare::Always || info.depth.write) && !domain.target.has_depth() {
+        return Err(NC_E_INVALID_ARG);
+    }
     let owner = domain.account.resource()?;
     let byte_len = std::mem::size_of::<GpuPipelineInfo>()
         + info.vertex_buffer_count as usize * std::mem::size_of::<GpuVertexBufferLayout>()

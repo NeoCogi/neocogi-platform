@@ -24,26 +24,78 @@ pub(crate) struct ColorInit<I> {
     pub(crate) previous: Option<Rc<I>>,
 }
 
-/// One allocation per occupied location. The ordinary output allocation
-/// becomes the lowest occupied slot, even when slot zero is a hole.
-pub(crate) struct ColorSet<I> {
+/// Host depth initialization is independent of the first occupied color.
+pub(crate) struct DepthInit<I> {
+    /// Exact logical depth precision used to build the native pass.
+    pub(crate) format: GpuTextureFormat,
+    /// Safe default for DontCare, ignored by a load.
+    pub(crate) clear: f32,
+    /// Load pins a different physical image until the copy retires.
+    pub(crate) previous: Option<Rc<I>>,
+}
+
+/// The physical allocation request built after validating every aspect.
+pub(crate) struct PassInit<I> {
+    /// Indexed by fragment output, including holes.
+    pub(crate) colors: Colors<ColorInit<I>>,
+    /// A depth-only pass has this field and an empty color array.
+    pub(crate) depth: Option<DepthInit<I>>,
+}
+
+/// Strong references to every candidate. Preserve discarded images until
+/// the driver has finished accessing the whole framebuffer.
+pub(crate) struct PassImages<I> {
+    /// Private color versions indexed by shader location.
+    pub(crate) colors: Images<I>,
+    /// Private depth version, independent of color locations.
+    pub(crate) depth: Option<Rc<I>>,
+}
+impl<I> Default for PassImages<I> {
+    fn default() -> Self {
+        Self { colors: Default::default(), depth: None }
+    }
+}
+
+/// Native depth destination paired with its exact initialization request.
+pub(crate) struct DepthTarget<I> {
+    /// Fresh writable image.
+    pub(crate) image: Rc<I>,
+    /// Clear value or prior physical source.
+    pub(crate) init: DepthInit<I>,
+}
+
+/// One allocation per occupied location and an independent depth target.
+/// The ordinary frame path uses the first occupied image for dimensions.
+pub(crate) struct AttachmentSet<I> {
     /// Images remain private until the entire pass succeeds.
     pub(crate) images: Images<I>,
     /// Same occupied slots as images. Loads pin the previous revisions.
     pub(crate) init: Colors<ColorInit<I>>,
+    /// Optional depth, including when no color is present.
+    pub(crate) depth: Option<DepthTarget<I>>,
 }
-impl<I> ColorSet<I> {
-    /// Allocate all destinations in the selected physical formats. The
-    /// first occupied image provides the shape to the common frame path.
-    pub(crate) fn new(init: Colors<ColorInit<I>>, mut allocate: impl FnMut(GpuTextureFormat) -> Result<Rc<I>, String>) -> Result<(Rc<I>, Self), String> {
+impl<I> AttachmentSet<I> {
+    /// Allocate before executing any host clear or copy.
+    pub(crate) fn new(request: PassInit<I>, mut allocate: impl FnMut(GpuTextureFormat) -> Result<Rc<I>, String>) -> Result<(Rc<I>, Self), String> {
+        let init = request.colors;
         let mut images: Images<I> = Default::default();
         for (slot, op) in init.iter().enumerate() {
             if let Some(op) = op {
                 images[slot] = Some(allocate(op.format)?);
             }
         }
-        let first = images.iter().flatten().next().ok_or("empty color target")?.clone();
-        Ok((first, Self { images, init }))
+        let depth = match request.depth {
+            Some(init) => Some(DepthTarget { image: allocate(init.format)?, init }),
+            None => None,
+        };
+        let first = images
+            .iter()
+            .flatten()
+            .next()
+            .or_else(|| depth.as_ref().map(|d| &d.image))
+            .ok_or("empty target")?
+            .clone();
+        Ok((first, Self { images, init, depth }))
     }
 
     /// Keep bit indices stable when the target has holes.
@@ -53,8 +105,17 @@ impl<I> ColorSet<I> {
     }
 
     /// Private outputs are only exposed to the submitting device.
-    pub(crate) fn snapshots(set: Option<&Self>, single: &Rc<I>) -> Images<I> {
-        set.map_or_else(|| [Some(single.clone()), None, None, None], |set| set.images.clone())
+    pub(crate) fn snapshots(set: Option<&Self>, single: &Rc<I>) -> PassImages<I> {
+        match set {
+            Some(set) => PassImages {
+                colors: set.images.clone(),
+                depth: set.depth.as_ref().map(|d| d.image.clone()),
+            },
+            None => PassImages {
+                colors: [Some(single.clone()), None, None, None],
+                depth: None,
+            },
+        }
     }
 }
 
@@ -168,17 +229,20 @@ impl<I> Blit<I> {
 
 /// Exercise the real host load path in the native frame lifecycle tests.
 #[cfg(all(test, any(feature = "wgpu", feature = "vulkan")))]
-pub(crate) fn load_rgba<I>(image: Rc<I>) -> Colors<ColorInit<I>> {
-    [
-        Some(ColorInit {
-            format: GpuTextureFormat::Rgba8Unorm,
-            clear: GpuClearColor::Float([0.; 4]),
-            previous: Some(image),
-        }),
-        None,
-        None,
-        None,
-    ]
+pub(crate) fn load_rgba<I>(image: Rc<I>) -> PassInit<I> {
+    PassInit {
+        depth: None,
+        colors: [
+            Some(ColorInit {
+                format: GpuTextureFormat::Rgba8Unorm,
+                clear: GpuClearColor::Float([0.; 4]),
+                previous: Some(image),
+            }),
+            None,
+            None,
+            None,
+        ],
+    }
 }
 
 #[cfg(test)]

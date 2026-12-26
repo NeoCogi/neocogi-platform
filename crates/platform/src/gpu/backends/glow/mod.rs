@@ -112,6 +112,9 @@ pub(in crate::gpu::backends::glow) struct FramebufferAllocation {
     /// Additional raw image owners outlive deletion of a sparse framebuffer.
     #[cfg(feature = "extended-rendering")]
     _colors: crate::gpu::blit::Images<ImageAllocation>,
+    /// Keep the raw depth allocation until its FBO is destroyed.
+    #[cfg(feature = "extended-rendering")]
+    _depth: Option<Rc<ImageAllocation>>,
 }
 impl Drop for FramebufferAllocation {
     fn drop(&mut self) {
@@ -138,9 +141,11 @@ struct OutputState {
 #[cfg(feature = "extended-rendering")]
 struct MultiColor {
     /// The pass retains the old and new image owners until retirement.
-    set: crate::gpu::blit::ColorSet<Image>,
+    set: crate::gpu::blit::AttachmentSet<Image>,
     /// Only slots with Load allocate a read framebuffer.
     reads: crate::gpu::blit::Colors<FramebufferAllocation>,
+    /// The depth source has no color read buffer.
+    depth_read: Option<FramebufferAllocation>,
 }
 
 /// GL draw-buffer index i must name COLOR_ATTACHMENTi or NONE.
@@ -164,7 +169,12 @@ impl OutputState {
 impl Drop for OutputState {
     fn drop(&mut self) {
         #[cfg(feature = "extended-rendering")]
-        for read in self.colors.take().into_iter().flat_map(|colors| colors.reads.into_iter().flatten()) {
+        for read in self
+            .colors
+            .take()
+            .into_iter()
+            .flat_map(|colors| colors.reads.into_iter().flatten().chain(colors.depth_read))
+        {
             if let Err(SendError(packet)) = self.retired.send(generic::Retirement::Framebuffer(read)) {
                 drop(packet);
             }
@@ -184,8 +194,8 @@ pub struct Output {
 #[cfg(feature = "extended-rendering")]
 impl Output {
     /// Return all private candidates to the device without publishing them.
-    pub(crate) fn images(&self) -> crate::gpu::blit::Images<Image> {
-        crate::gpu::blit::ColorSet::snapshots(self.state.colors.as_ref().map(|c| &c.set), &self.state.image)
+    pub(crate) fn images(&self) -> crate::gpu::blit::PassImages<Image> {
+        crate::gpu::blit::AttachmentSet::snapshots(self.state.colors.as_ref().map(|c| &c.set), &self.state.image)
     }
 
     /// Validate completeness during preparation before touching the destination.
@@ -194,18 +204,22 @@ impl Output {
         core.current().map_err(FrameError::new)?;
         let gl = core.dispatch();
         // SAFETY: the owning context is current. The source is a compatible
-        // initialized color image and the new FBO is owned before any check.
+        // initialized attachment image and the new FBO is owned before any check.
         let read = unsafe {
             let read = FramebufferAllocation {
                 core: core.clone(),
                 raw: gl.create_framebuffer().map_err(FrameError::new)?,
                 _image: previous.allocation.clone(),
                 _colors: Default::default(),
+                #[cfg(feature = "extended-rendering")]
+                _depth: None,
             };
             let restore = bindings::Framebuffer::Read.save(&core).map_err(FrameError::new)?;
             gl.bind_framebuffer(glow::READ_FRAMEBUFFER, Some(read.raw));
-            gl.framebuffer_texture_2d(glow::READ_FRAMEBUFFER, glow::COLOR_ATTACHMENT0, glow::TEXTURE_2D, Some(previous.raw), 0);
-            gl.read_buffer(glow::COLOR_ATTACHMENT0);
+            let depth = previous.format.info().is_ok_and(|i| i.class == crate::gpu::abi::GpuTextureClass::Depth);
+            let point = if depth { glow::DEPTH_ATTACHMENT } else { glow::COLOR_ATTACHMENT0 };
+            gl.framebuffer_texture_2d(glow::READ_FRAMEBUFFER, point, glow::TEXTURE_2D, Some(previous.raw), 0);
+            gl.read_buffer(if depth { glow::NONE } else { glow::COLOR_ATTACHMENT0 });
             let status = gl.check_framebuffer_status(glow::READ_FRAMEBUFFER);
             restore();
             core.check_error("attach blit source").map_err(FrameError::new)?;
@@ -380,21 +394,29 @@ impl GLRenderer {
     }
     /// Build the complete sparse framebuffer before issuing clears or draws.
     #[cfg(feature = "extended-rendering")]
-    pub(crate) fn create_colors(&mut self, size: Size, init: crate::gpu::blit::Colors<crate::gpu::blit::ColorInit<Image>>) -> Result<Output, String> {
+    pub(crate) fn create_attachments(&mut self, size: Size, init: crate::gpu::blit::PassInit<Image>) -> Result<Output, String> {
         self.generic.maintain()?;
-        let (image, set) = crate::gpu::blit::ColorSet::new(init, |format| self.generic.color_image(size, format))?;
+        let (image, set) = crate::gpu::blit::AttachmentSet::new(init, |format| self.generic.color_image(size, format))?;
         let mut reads: crate::gpu::blit::Colors<FramebufferAllocation> = Default::default();
         for (i, color) in set.init.iter().enumerate() {
             if let Some(source) = color.as_ref().and_then(|c| c.previous.as_ref()) {
                 reads[i] = Some(Output::read_framebuffer(source).map_err(|e| e.to_string())?);
             }
         }
+        let depth_read = set
+            .depth
+            .as_ref()
+            .and_then(|d| d.init.previous.as_deref())
+            .map(Output::read_framebuffer)
+            .transpose()
+            .map_err(|e| e.to_string())?;
         let allocation = FramebufferAllocation {
             core: self.core.clone(),
             // SAFETY: allocation selected the owning context. The local guard
             // releases the new name on every subsequent error.
             raw: unsafe { self.gl.create_framebuffer()? },
             _image: image.allocation.clone(),
+            _depth: set.depth.as_ref().map(|d| d.image.allocation.clone()),
             _colors: set.images.each_ref().map(|image| image.as_ref().map(|v| v.allocation.clone())),
         };
         let restore = bindings::Framebuffer::Draw.save(&self.core)?;
@@ -411,6 +433,10 @@ impl GLRenderer {
                     0,
                 );
             }
+            if let Some(depth) = &set.depth {
+                self.gl
+                    .framebuffer_texture_2d(glow::DRAW_FRAMEBUFFER, glow::DEPTH_ATTACHMENT, glow::TEXTURE_2D, Some(depth.image.raw), 0);
+            }
             self.gl.draw_buffers(&draw_buffers(set.mask()));
             self.gl.check_framebuffer_status(glow::DRAW_FRAMEBUFFER)
         };
@@ -422,7 +448,7 @@ impl GLRenderer {
         Ok(Output {
             state: Rc::new(OutputState {
                 image,
-                colors: Some(MultiColor { set, reads }),
+                colors: Some(MultiColor { set, reads, depth_read }),
                 allocation: Some(allocation),
                 retired: self.generic.sender(),
             }),
@@ -556,6 +582,27 @@ impl GLRenderer {
                     }
                 }
                 self.gl.draw_buffers(&draw_buffers(colors.set.mask()));
+                if let Some(depth) = &colors.set.depth {
+                    self.gl.depth_mask(true);
+                    if let Some(read) = &colors.depth_read {
+                        self.gl.bind_framebuffer(glow::READ_FRAMEBUFFER, Some(read.raw));
+                        self.gl.blit_framebuffer(
+                            0,
+                            0,
+                            size.width,
+                            size.height,
+                            0,
+                            0,
+                            size.width,
+                            size.height,
+                            glow::DEPTH_BUFFER_BIT,
+                            glow::NEAREST,
+                        );
+                    } else {
+                        self.gl.clear_depth_f32(depth.init.clear);
+                        self.gl.clear(glow::DEPTH_BUFFER_BIT);
+                    }
+                }
                 restore();
                 return self.generic.check().map_err(FrameError::new);
             }
@@ -686,6 +733,8 @@ impl RendererBackend for GLRenderer {
                     _image: image.allocation.clone(),
                     #[cfg(feature = "extended-rendering")]
                     _colors: Default::default(),
+                    #[cfg(feature = "extended-rendering")]
+                    _depth: None,
                 }),
                 image,
                 retired: self.generic.sender(),

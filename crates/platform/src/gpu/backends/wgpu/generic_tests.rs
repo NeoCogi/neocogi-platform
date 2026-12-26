@@ -1093,7 +1093,7 @@ fn gl_adapter_preserves_flat_primitive_order() {
     let mut executor =
         crate::gpu::backends::wgpu::generic::Executor::new(Core::with_flags(native.clone(), queue.clone(), adapter.get_downlevel_capabilities().flags));
     assert_eq!(<Backend as crate::gpu::native::NativeResources>::color_targets(&executor.core), 1);
-    let color = |format| <Backend as crate::gpu::native::NativeResources>::color_limits(&executor.core, format).is_some();
+    let color = |format| <Backend as crate::gpu::native::NativeResources>::attachment_limits(&executor.core, format).is_some();
     assert!(color(GpuTextureFormat::Rgba8Unorm));
     assert!(!color(GpuTextureFormat::R8Uint));
     assert!(!color(GpuTextureFormat::R32Uint));

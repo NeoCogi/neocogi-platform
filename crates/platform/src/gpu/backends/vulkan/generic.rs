@@ -258,15 +258,19 @@ impl ImageShape {
 impl NativeResources for Backend {
     #[cfg(feature = "extended-rendering")]
     fn render_extent(core: &Self::Core) -> [u32; 2] {
-        Self::color_limits(core, GpuTextureFormat::Rgba8Unorm).map_or([0; 2], |color| color.extent)
+        Self::attachment_limits(core, GpuTextureFormat::Rgba8Unorm).map_or([0; 2], |color| color.extent)
     }
 
     #[cfg(feature = "extended-rendering")]
-    fn color_limits(core: &Self::Core, format: GpuTextureFormat) -> Option<crate::gpu::native::ColorLimits> {
-        let mut color = crate::gpu::native::ColorLimits::new(format, core.framebuffer_extent())?;
+    fn attachment_limits(core: &Self::Core, format: GpuTextureFormat) -> Option<crate::gpu::native::AttachmentLimits> {
+        let mut color = crate::gpu::native::AttachmentLimits::new(format, core.framebuffer_extent())?;
         let native = sampled_format(format)?;
-        let mut required = vk::FormatFeatureFlags::COLOR_ATTACHMENT
-            | vk::FormatFeatureFlags::SAMPLED_IMAGE
+        let depth = format.info().ok()?.class == GpuTextureClass::Depth;
+        let mut required = if depth {
+            vk::FormatFeatureFlags::DEPTH_STENCIL_ATTACHMENT
+        } else {
+            vk::FormatFeatureFlags::COLOR_ATTACHMENT
+        } | vk::FormatFeatureFlags::SAMPLED_IMAGE
             | vk::FormatFeatureFlags::TRANSFER_SRC
             | vk::FormatFeatureFlags::TRANSFER_DST;
         if color.blend {
@@ -287,7 +291,7 @@ impl NativeResources for Backend {
                 native,
                 vk::ImageType::TYPE_2D,
                 vk::ImageTiling::OPTIMAL,
-                super::output_usage(),
+                if depth { super::depth_usage() } else { super::output_usage() },
                 vk::ImageCreateFlags::empty(),
             )
         };
@@ -1060,7 +1064,7 @@ impl Signature {
     }
     /// Native images and attachment references use exactly this format map.
     #[cfg(feature = "extended-rendering")]
-    pub(super) fn colors(set: &crate::gpu::blit::ColorSet<Texture>) -> Self {
+    pub(super) fn colors(set: &crate::gpu::blit::AttachmentSet<Texture>) -> Self {
         let mut integers = 0u8;
         let colors = std::array::from_fn(|i| {
             let Some(init) = &set.init[i] else {
@@ -1074,7 +1078,7 @@ impl Signature {
         Self {
             mask: set.mask(),
             colors,
-            depth: None,
+            depth: set.depth.as_ref().map(|d| sampled_format(d.init.format).expect("allocated depth format")),
             integers,
         }
     }

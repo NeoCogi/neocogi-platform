@@ -659,7 +659,7 @@ The image always identifies the exact stored version, even if the host
 renders to the attachment again or drops the surface.
 
 For a single native image `read_texture_result` stages the requested
-rectangle on the native queue. A [multi-plane snapshot](#render-into-a-mip-or-layer)
+rectangle on the native queue. A [multi-plane snapshot](#render-into-a-color-mip-or-layer)
 already has canonical bytes and follows the ordinary texture copy path. Poll or wait for its submission before asking for the bytes.
 A copy to a texture or buffer needs the source pixels to prepare the
 destination's canonical bytes. The renderer reads just that rectangle,
@@ -807,7 +807,8 @@ Check `limits().max_render_width` and `max_render_height` as well as
 the byte limit. The framebuffer and viewport can be smaller than a
 sampled texture. Vulkan also checks the exact format and output usage.
 An attachment with neither `SAMPLED` nor `COPY_SRC` is private to the host.
-Select one or more distinct colors below `GpuLimits.max_color_targets`. GLES 3 exposes
+Select at least one color or depth attachment. Each color uses a distinct
+location below `GpuLimits.max_color_targets`. GLES 3 exposes
 four. Vulkan and wgpu limit this count to one without independent write
 masks. Check `format(format, GpuTextureDimension::D2, 1).attachment`
 and `texture_support` for the exact request. The format query reports
@@ -832,7 +833,46 @@ the next row. The source can drop immediately. Releasing the attachment
 handle relinquishes export access while the target retains the storage.
 Recreate the target to change its dimensions.
 
-### Render into a mip or layer
+### Depth-only and combined passes
+
+Query `format` for a single-sample `D2` depth format. Native GLES and
+Vulkan can render to `Depth16Unorm`, `Depth24Unorm` and `Depth32Float`
+when supported by the device. wgpu currently exposes `Depth16Unorm`
+on devices with depth copies and comparison samplers. Use one level
+and layer. Omit `COPY_SRC`. Depth transfer support for CPU-authored
+textures does not imply raw readback from a rendered depth image.
+
+```rust
+let mut desc = GpuAttachmentDesc::color(info.size);
+desc.texture.format = GpuTextureFormat::Depth16Unorm;
+let depth = targets.create_attachment(desc).into_result()?;
+let z = GpuAttachmentInfo { point: GpuAttachmentPoint::Depth, mip: 0, layer: 0 };
+let source = TargetDesc { attachments: vec![(z, depth.clone())] }.source()?;
+let prepass = targets.create_target(source.as_com_ref()).into_result()?;
+let mut pass = GpuPassInfo::color(info.size, 1, block_count, [0.0; 4]);
+pass.colors.fill(ComOption::None);
+pass.depth = ComOption::Some(GpuDepthOps {
+    load: GpuLoad::Clear, store: GpuStore::Store, clear: 1.0,
+});
+```
+
+A depth-only pipeline uses `GpuBlendState::no_color()`, a fragment
+entry without color outputs and a group with `color_slots` set to zero.
+Enable depth writes on the pipeline and grant `write_depth` to the
+group. A comparison other than `Always` also requires `read_depth`.
+Clear values must be finite and within [0,1]. `DontCare` initializes
+depth to one. A pass must specify depth operations exactly when a
+depth attachment is selected.
+
+To reuse the result, select the same depth storage alongside a color
+attachment of equal size and use `GpuLoad::Load` on depth. The new
+target requires its own groups and blocks. Alternatively, export the
+stored depth with `completed_attachment` and import the immutable
+snapshot into a group with `import_images` and `read_depth`. Sample it
+as `texture_depth` or `texture_shadow`. A subsequent discard prevents
+another load or export and leaves existing snapshots readable.
+
+### Render into a color mip or layer
 
 Use `GpuAttachmentInfo::mip` for the level and `layer` for the array
 layer, cube face or volume slice at that level. Use zero for a 2D

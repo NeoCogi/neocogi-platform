@@ -152,6 +152,8 @@ pub(crate) struct Target {
     pub(crate) info: GpuTargetInfo,
     /// Physical storages indexed by shader location, including holes.
     pub(crate) colors: [Option<Selection>; 4],
+    /// Depth can be the only occupied aspect of a target.
+    pub(crate) depth: Option<Selection>,
 }
 impl Target {
     /// Validate a transfer selector before touching any version or queue.
@@ -168,7 +170,7 @@ impl Target {
 }
 /// Shared descriptor validation for host creation and capability queries.
 /// Only known writers can create an allocation with transfer destinations.
-pub(crate) fn validate(desc: GpuAttachmentDesc, limits: &GpuLimits, color: Option<crate::gpu::native::ColorLimits>) -> Result<(), NcStatus> {
+pub(crate) fn validate(desc: GpuAttachmentDesc, limits: &GpuLimits, color: Option<crate::gpu::native::AttachmentLimits>) -> Result<(), NcStatus> {
     let d = desc.texture;
     if desc.samples == 0 || !d.usage.valid() || d.update != GpuBufferUpdate::Device || !d.usage.contains(GpuTextureUsage::RENDER_ATTACHMENT) {
         return Err(NC_E_INVALID_ARG);
@@ -260,8 +262,10 @@ impl<B: NativeResources> ResourceManager<B> {
             if info.layer >= z {
                 return Err(NC_E_OUT_OF_RANGE);
             }
+            let format = d.format.info()?;
             let slot = match info.point {
-                GpuAttachmentPoint::Color(n) if n < 4 => 1u8 << n,
+                GpuAttachmentPoint::Color(n) if n < 4 && format.color_renderable => 1u8 << n,
+                GpuAttachmentPoint::Depth if format.class == GpuTextureClass::Depth => 16,
                 _ => return Err(NC_E_INVALID_ARG),
             };
             let extent = Size { width: w as i32, height: h as i32 };
@@ -279,16 +283,35 @@ impl<B: NativeResources> ResourceManager<B> {
         let mut info = color_info(size.ok_or(NC_E_INVALID_ARG)?);
         info.colors = [ComOption::None; 4];
         let mut colors: [Option<Selection>; 4] = Default::default();
+        let mut depth = None;
         for (selection, id) in rows {
-            let GpuAttachmentPoint::Color(n) = selection.point else {
-                return Err(NC_E_INVALID_ARG);
-            };
-            info.colors[n as usize] = ComOption::Some(GpuTargetFormat::Texture(self.images.contents(&id)?.desc.texture.format));
-            let plane = self.images.contents(&id)?.plane(selection.mip, selection.layer)?;
-            colors[n as usize] = Some(Selection { storage: id, plane });
+            let storage = self.images.contents(&id)?;
+            let format = ComOption::Some(GpuTargetFormat::Texture(storage.desc.texture.format));
+            let plane = storage.plane(selection.mip, selection.layer)?;
+            let selected = Some(Selection { storage: id, plane });
+            match selection.point {
+                GpuAttachmentPoint::Color(n) => {
+                    info.colors[n as usize] = format;
+                    colors[n as usize] = selected;
+                }
+                GpuAttachmentPoint::Depth => {
+                    info.depth = format;
+                    depth = selected;
+                }
+                _ => return Err(NC_E_INVALID_ARG),
+            }
         }
-        Ok(Target { colors, info })
+        Ok(Target { colors, depth, info })
     }
+}
+
+/// All mutable heads needed by a pass. Depth has a distinct format
+/// and cannot alias any of the color storages.
+pub(crate) struct Writes<'a, B: NativeResources> {
+    /// One write per distinct color storage, with its selected planes.
+    pub(crate) colors: [Option<Write<'a, B>>; 4],
+    /// A single selected plane, independent of the color writes.
+    pub(crate) depth: Option<Write<'a, B>>,
 }
 
 impl<B: NativeResources> Table<Attachment, Contents<B>> {
@@ -312,11 +335,13 @@ impl<B: NativeResources> Table<Attachment, Contents<B>> {
     }
 
     /// Borrow each storage exactly once. Holes and repeated storage
-    /// references use distinct null or unaligned keys outside the table.
+    /// references use distinct small integers outside the allocation table.
     /// A repeated storage contributes another plane to its first entry.
-    pub(crate) fn writes(&mut self, target: &Target) -> Result<[Option<Write<'_, B>>; 4], NcStatus> {
+    pub(crate) fn writes(&mut self, target: &Target) -> Result<Writes<'_, B>, NcStatus> {
         const { assert!(std::mem::align_of::<Registration>() >= 4) };
-        let mut keys = [0, 1, 2, 3];
+        // Zero cannot name an Rc allocation. Leave four out because
+        // it is properly aligned on some 32-bit platforms.
+        let mut keys = [0, 1, 2, 3, 5];
         let mut planes = [[None; 4]; 4];
         for (i, selection) in target.colors.iter().enumerate() {
             if let Some(selection) = selection {
@@ -326,14 +351,24 @@ impl<B: NativeResources> Table<Attachment, Contents<B>> {
                 planes[first][i] = Some(selection.plane);
             }
         }
-        let mut writes: [Option<Write<'_, B>>; 4] = Default::default();
-        for (i, entry) in self.entries.get_disjoint_mut(keys.each_ref()).into_iter().enumerate() {
+        if let Some(depth) = &target.depth {
+            keys[4] = Rc::as_ptr(&depth.storage.0) as usize;
+        }
+        let [a, b, c, d, entry] = self.entries.get_disjoint_mut(keys.each_ref());
+        let mut colors = [None, None, None, None];
+        for (i, entry) in [a, b, c, d].into_iter().enumerate() {
             if keys[i] != i {
                 let (_, contents) = entry.filter(|(m, _)| m.as_ptr() as usize == keys[i]).ok_or(RENDER_E_OWNER)?;
-                writes[i] = Some(contents.write(planes[i])?);
+                colors[i] = Some(contents.write(planes[i])?);
             }
         }
-        Ok(writes)
+        let depth = if let Some(selection) = &target.depth {
+            let (_, contents) = entry.filter(|(m, _)| m.as_ptr() as usize == keys[4]).ok_or(RENDER_E_OWNER)?;
+            Some(contents.write([Some(selection.plane), None, None, None])?)
+        } else {
+            None
+        };
+        Ok(Writes { colors, depth })
     }
 
     /// Only the device can advance a head after resolving the exact same generation.

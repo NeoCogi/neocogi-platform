@@ -458,6 +458,12 @@ fn group_creation_authenticates_surface_ownership_and_attachment_permissions() {
     }
     let image = device.create_surface(RenderSurfaceDesc::Image(SIZE)).into_result().unwrap();
     for depth in [
+        RenderGroupPermissions {
+            read_depth: true,
+            import_images: false,
+            ..color_permissions()
+        },
+        #[cfg(not(feature = "extended-rendering"))]
         RenderGroupPermissions { read_depth: true, ..color_permissions() },
         RenderGroupPermissions { write_depth: true, ..color_permissions() },
         RenderGroupPermissions { clear_depth: true, ..color_permissions() },

@@ -5,11 +5,11 @@ use crate::gpu::{
 };
 use std::{cell::RefCell, rc::Rc};
 
-/// Physical limits for one renderable color image. These values are
+/// Physical limits for one renderable image. These values are
 /// detached from the device so callers can retain capability snapshots.
 #[cfg(feature = "extended-rendering")]
 #[derive(Clone, Copy)]
-pub struct ColorLimits {
+pub struct AttachmentLimits {
     /// Maximum width and height for all output allocation usages together.
     pub extent: [u32; 2],
     /// Aggregate framebuffer cost. Zero means no additional byte budget.
@@ -20,7 +20,7 @@ pub struct ColorLimits {
     pub blend: bool,
 }
 #[cfg(feature = "extended-rendering")]
-impl ColorLimits {
+impl AttachmentLimits {
     /// The ES core color formats are either blendable normalized values
     /// or integer values which bypass blending.
     pub fn new(format: crate::gpu::abi::GpuTextureFormat, extent: [u32; 2]) -> Option<Self> {
@@ -31,7 +31,7 @@ impl ColorLimits {
         if !crate::gpu::resource::sampled_format(format, crate::gpu::abi::GpuTextureDimension::D2, 1) {
             return None;
         }
-        (info.color_renderable && !extent.contains(&0)).then_some(Self {
+        ((info.color_renderable || info.class == GpuTextureClass::Depth) && !extent.contains(&0)).then_some(Self {
             extent,
             bytes: 0,
             alignment: 1,
@@ -77,8 +77,8 @@ pub trait NativeResources: Sized + 'static {
     }
     /// Require native render, preservation, readback and sampling support.
     #[cfg(feature = "extended-rendering")]
-    fn color_limits(core: &Self::Core, format: crate::gpu::abi::GpuTextureFormat) -> Option<ColorLimits> {
-        ColorLimits::new(format, Self::render_extent(core))
+    fn attachment_limits(core: &Self::Core, format: crate::gpu::abi::GpuTextureFormat) -> Option<AttachmentLimits> {
+        AttachmentLimits::new(format, Self::render_extent(core))
     }
 
     /// Bounds of the single-sample RGBA8 framebuffer and its viewport

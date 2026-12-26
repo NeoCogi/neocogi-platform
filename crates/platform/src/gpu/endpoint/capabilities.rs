@@ -87,7 +87,7 @@ type FormatLimits = [Option<[u32; 4]>; GpuTextureDimension::D2Array.0 as usize +
 pub(super) struct SampledFormats {
     /// The exact usages of a renderable image can be stricter than sampling.
     #[cfg(feature = "extended-rendering")]
-    colors: Rc<[Option<crate::gpu::native::ColorLimits>; GpuTextureFormat::Stencil8.0 as usize + 1]>,
+    attachments: Rc<[Option<crate::gpu::native::AttachmentLimits>; GpuTextureFormat::Stencil8.0 as usize + 1]>,
     /// A device restriction on allocated level zero, separate from
     /// the logical rules for partial blocks at lower mips.
     #[cfg(feature = "extended-rendering")]
@@ -113,7 +113,7 @@ impl SampledFormats {
             inferred,
             |format, dimension| B::sampled_limits(_core, format, dimension),
             #[cfg(feature = "extended-rendering")]
-            |format| B::color_limits(_core, format),
+            |format| B::attachment_limits(_core, format),
         )
     }
 
@@ -125,7 +125,7 @@ impl SampledFormats {
             inferred_array,
             query,
             #[cfg(feature = "extended-rendering")]
-            |format| crate::gpu::native::ColorLimits::new(format, [u32::MAX; 2]),
+            |format| crate::gpu::native::AttachmentLimits::new(format, [u32::MAX; 2]),
         )
     }
 
@@ -134,11 +134,11 @@ impl SampledFormats {
         _block_aligned: bool,
         _inferred_array: bool,
         _query: impl Fn(GpuTextureFormat, GpuTextureDimension) -> Option<[u32; 4]>,
-        #[cfg(feature = "extended-rendering")] color: impl Fn(GpuTextureFormat) -> Option<crate::gpu::native::ColorLimits>,
+        #[cfg(feature = "extended-rendering")] color: impl Fn(GpuTextureFormat) -> Option<crate::gpu::native::AttachmentLimits>,
     ) -> Self {
         Self {
             #[cfg(feature = "extended-rendering")]
-            colors: Rc::new(std::array::from_fn(|i| color(GpuTextureFormat(i as u8)))),
+            attachments: Rc::new(std::array::from_fn(|i| color(GpuTextureFormat(i as u8)))),
             #[cfg(feature = "extended-rendering")]
             block_aligned: _block_aligned,
             #[cfg(feature = "extended-rendering")]
@@ -165,7 +165,7 @@ impl SampledFormats {
         let mut bytes = 0u32;
         for slot in info.colors {
             if let neocogi_com_sdk::ComOption::Some(GpuTargetFormat::Texture(format)) = slot {
-                let color = self.color(format).ok_or(RENDER_E_UNSUPPORTED)?;
+                let color = self.attachment(format).ok_or(RENDER_E_UNSUPPORTED)?;
                 bytes = bytes
                     .checked_next_multiple_of(color.alignment)
                     .and_then(|n| n.checked_add(color.bytes))
@@ -184,8 +184,11 @@ impl SampledFormats {
     #[cfg(feature = "extended-rendering")]
     pub(super) fn validate_attachment(&self, desc: GpuAttachmentDesc, limits: &GpuLimits) -> Result<GpuSupport, NcStatus> {
         let texture = desc.texture;
-        crate::gpu::resource::attachment::validate(desc, limits, self.color(texture.format))?;
+        crate::gpu::resource::attachment::validate(desc, limits, self.attachment(texture.format))?;
         let layered = texture.dimension != GpuTextureDimension::D2 || texture.mip_count != 1;
+        if texture.format.info()?.class == GpuTextureClass::Depth && (layered || texture.usage.contains(GpuTextureUsage::COPY_SRC) || !self.supports(texture)) {
+            return Err(RENDER_E_UNSUPPORTED);
+        }
         if layered
             && (check_texture_extent(limits, texture).is_err()
                 || !self.supports(texture)
@@ -202,8 +205,8 @@ impl SampledFormats {
 
     /// A failed probe and an unrecognized tag never name a renderable format.
     #[cfg(feature = "extended-rendering")]
-    pub(super) fn color(&self, format: GpuTextureFormat) -> Option<crate::gpu::native::ColorLimits> {
-        self.colors.get(format.0 as usize).copied().flatten()
+    pub(super) fn attachment(&self, format: GpuTextureFormat) -> Option<crate::gpu::native::AttachmentLimits> {
+        self.attachments.get(format.0 as usize).copied().flatten()
     }
 
     /// All callers perform structural and logical format checks first.
@@ -431,20 +434,30 @@ impl IGpuCapabilities for Capabilities {
         let attachment = no;
         #[cfg(feature = "extended-rendering")]
         let attachment =
-            if self.limits.max_render_width > 0 && self.limits.max_render_height > 0 && samples == 1 && self.sampled_formats.color(format).is_some() {
-                if dimension == GpuTextureDimension::D2 { GpuSupport::Native } else { copy }
+            if self.limits.max_render_width > 0 && self.limits.max_render_height > 0 && samples == 1 && self.sampled_formats.attachment(format).is_some() {
+                if format.info().is_ok_and(|i| i.class == GpuTextureClass::Depth) {
+                    if dimension == GpuTextureDimension::D2 { sampled } else { no }
+                } else if dimension == GpuTextureDimension::D2 {
+                    GpuSupport::Native
+                } else {
+                    copy
+                }
             } else {
                 no
             };
         #[cfg(feature = "extended-rendering")]
         let (color_bytes_per_sample, color_alignment, blend) = self
             .sampled_formats
-            .color(format)
+            .attachment(format)
             .filter(|_| attachment != no)
             .map_or((0, 1, no), |v| (v.bytes, v.alignment, if v.blend { attachment } else { no }));
         #[cfg(not(feature = "extended-rendering"))]
         let (color_bytes_per_sample, color_alignment, blend) = (0, 1, no);
-        let blit = if attachment == no { no } else { GpuSupport::Emulated };
+        let blit = if attachment == no || !format.info().is_ok_and(|i| i.color_renderable) {
+            no
+        } else {
+            GpuSupport::Emulated
+        };
         ComResult::Ok(GpuFormatSupport {
             color_bytes_per_sample,
             color_alignment,
@@ -483,7 +496,7 @@ fn aggregate_color_cost_preserves_order_and_checks_alignment_and_overflow() {
     use GpuTextureFormat as F;
     use neocogi_com_sdk::ComOption;
     let mut formats = SampledFormats::new(false, false, |_, _| Some([16, 16, 1, 1]));
-    let rows = Rc::get_mut(&mut formats.colors).unwrap();
+    let rows = Rc::get_mut(&mut formats.attachments).unwrap();
     for (format, bytes, alignment) in [(F::R8Unorm, 1, 1), (F::Rgba32Uint, 16, 4)] {
         let color = rows[format.0 as usize].as_mut().unwrap();
         color.bytes = bytes;
@@ -506,6 +519,6 @@ fn aggregate_color_cost_preserves_order_and_checks_alignment_and_overflow() {
     assert_eq!(formats.validate_colors(&info, &limits), Err(RENDER_E_UNSUPPORTED));
     limits.max_color_attachment_bytes_per_sample = 0;
     formats.validate_colors(&info, &limits).unwrap();
-    Rc::get_mut(&mut formats.colors).unwrap()[F::Rgba32Uint.0 as usize].as_mut().unwrap().bytes = u32::MAX;
+    Rc::get_mut(&mut formats.attachments).unwrap()[F::Rgba32Uint.0 as usize].as_mut().unwrap().bytes = u32::MAX;
     assert_eq!(formats.validate_colors(&info, &limits), Err(RENDER_E_UNSUPPORTED));
 }

@@ -335,14 +335,14 @@ impl NativeResources for Backend {
         image.format
     }
     #[cfg(feature = "extended-rendering")]
-    fn color_limits(core: &Self::Core, format: GpuTextureFormat) -> Option<crate::gpu::native::ColorLimits> {
+    fn attachment_limits(core: &Self::Core, format: GpuTextureFormat) -> Option<crate::gpu::native::AttachmentLimits> {
         // RGBA/UNSIGNED_BYTE cannot preserve ten-bit normalized components.
         // Require an exact readback path before advertising this storage.
         if format == GpuTextureFormat::Rgb10A2Unorm {
             return None;
         }
         sampled_format(format)?;
-        crate::gpu::native::ColorLimits::new(format, Self::render_extent(core))
+        crate::gpu::native::AttachmentLimits::new(format, Self::render_extent(core))
     }
     fn image_size(image: &Image) -> Size {
         image.size
@@ -1126,9 +1126,6 @@ impl Executor {
     /// Target-dependent compiler adaptation stays in this renderer and is memoized on the source owner.
     fn create_pipeline(&mut self, source: &PipelineVersion, offscreen: bool) -> Result<Rc<Pipeline>, String> {
         let info = source.info();
-        if offscreen && (info.depth.write || info.depth.compare != GpuCompare::Always) {
-            return Err("offscreen target has no depth attachment".into());
-        }
         let attributes = Self::copied(source.attributes())?;
         #[cfg(feature = "extended-rendering")]
         let constants = source

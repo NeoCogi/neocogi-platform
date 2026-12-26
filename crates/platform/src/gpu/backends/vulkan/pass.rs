@@ -10,18 +10,19 @@ pub(super) fn create(
     color_final: vk::ImageLayout,
     depth_final: Option<vk::ImageLayout>,
 ) -> Result<vk::RenderPass> {
-    with_color_load(device, signature, color_final, depth_final, 0)
+    with_loads(device, signature, color_final, depth_final, 0, false)
 }
 
 /// A preserved color starts in attachment layout after a transfer. Format,
 /// samples, references and dependencies stay identical to the clear pass
 /// for render pass compatibility with existing framebuffers and pipelines.
-pub(super) fn with_color_load(
+pub(super) fn with_loads(
     device: &ash::Device,
     signature: generic::Signature,
     color_final: vk::ImageLayout,
     depth_final: Option<vk::ImageLayout>,
     loads: u8,
+    load_depth: bool,
 ) -> Result<vk::RenderPass> {
     if signature.depth.is_some() != depth_final.is_some() {
         return Err("depth format/final layout mismatch".into());
@@ -62,7 +63,11 @@ pub(super) fn with_color_load(
             vk::AttachmentDescription::default()
                 .format(format)
                 .samples(vk::SampleCountFlags::TYPE_1)
-                .load_op(vk::AttachmentLoadOp::CLEAR)
+                .load_op(if load_depth {
+                    vk::AttachmentLoadOp::LOAD
+                } else {
+                    vk::AttachmentLoadOp::CLEAR
+                })
                 .store_op(if final_layout == vk::ImageLayout::DEPTH_STENCIL_ATTACHMENT_OPTIMAL {
                     vk::AttachmentStoreOp::DONT_CARE
                 } else {
@@ -70,7 +75,11 @@ pub(super) fn with_color_load(
                 })
                 .stencil_load_op(vk::AttachmentLoadOp::DONT_CARE)
                 .stencil_store_op(vk::AttachmentStoreOp::DONT_CARE)
-                .initial_layout(vk::ImageLayout::UNDEFINED)
+                .initial_layout(if load_depth {
+                    vk::ImageLayout::DEPTH_STENCIL_ATTACHMENT_OPTIMAL
+                } else {
+                    vk::ImageLayout::UNDEFINED
+                })
                 .final_layout(final_layout),
         );
     }
@@ -89,7 +98,7 @@ pub(super) fn with_color_load(
             .src_stage_mask(stages)
             .dst_stage_mask(stages)
             .src_access_mask(writes)
-            .dst_access_mask(writes | vk::AccessFlags::COLOR_ATTACHMENT_READ),
+            .dst_access_mask(writes | vk::AccessFlags::COLOR_ATTACHMENT_READ | vk::AccessFlags::DEPTH_STENCIL_ATTACHMENT_READ),
     ];
     if color_final == vk::ImageLayout::TRANSFER_SRC_OPTIMAL || depth_final == Some(vk::ImageLayout::TRANSFER_SRC_OPTIMAL) {
         dependencies.push(

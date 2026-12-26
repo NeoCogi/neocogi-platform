@@ -63,6 +63,7 @@ The reference is native ES 3.0. Each row identifies a minimum distinguishing tes
 | Blend color at slot 0, write signed and unsigned IDs at slots 3 and 2 and sample a previous ID after replacement | Native pixels | Native pixels | Vulkan pixels | Pending |
 | Typed offscreen blits, channel expansion, signed and unsigned narrowing, integer filter rejection, partial preservation and one-pixel nearest at x = 4096 | Emulated, verified pixels | Emulated, verified pixels | Emulated on Vulkan, verified pixels | Pending |
 | All 15 RGBA8 target masks, per-slot loads, sparse shader outputs, regional clears and atomic rejection | Native pixels | Native pixels | Vulkan pixels, GL adapter limited to one slot | Pending |
+| Depth-only pass, regional clear, load with color, discard and sampling a retained snapshot | D16, D24, D32F | D16, D24, D32F | D16 on Vulkan | Pending |
 | Mixed numeric attachments and stencil state | Pending | Pending | Pending | Pending |
 | Packed depth/stencil round trip and BGRA capture before one present | Pending | Pending | Pending | Pending |
 | Per-occurrence queries and ordered synchronization | Pending | Pending | Pending | Pending |

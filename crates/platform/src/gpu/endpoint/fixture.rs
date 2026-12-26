@@ -104,12 +104,12 @@ impl<B: NativeResources> Driver<B> for Cpu<B> {
         &mut self,
         _: FrameInfo,
         _: ValidatedBlocks<'_, B>,
-        #[cfg(feature = "extended-rendering")] _: Option<Colors<ColorInit<B::Image>>>,
+        #[cfg(feature = "extended-rendering")] _: Option<PassInit<B::Image>>,
     ) -> Result<(), RenderError> {
         Err(RENDER_E_BACKEND.into())
     }
     #[cfg(feature = "extended-rendering")]
-    fn prepared_colors(_: &()) -> Images<B::Image> {
+    fn prepared_images(_: &()) -> PassImages<B::Image> {
         Default::default()
     }
     fn execute(
@@ -729,7 +729,8 @@ fn resource_capabilities_are_detached_and_bound_to_the_active_profile() {
                         GpuSupport::Emulated
                     }
                 };
-                assert_eq!(row.attachment, supported(color));
+                let depth_target = cfg!(feature = "extended-rendering") && dimension == D::D2 && info.class == GpuTextureClass::Depth && yes;
+                assert_eq!(row.attachment, supported(color || depth_target));
                 let blit = if color { GpuSupport::Emulated } else { supported(color) };
                 assert_eq!([row.blit_src, row.blit_dst], [blit; 2]);
                 assert_eq!(row.blend, supported(color && !integer));

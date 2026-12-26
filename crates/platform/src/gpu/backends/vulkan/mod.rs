@@ -472,16 +472,21 @@ impl VulkanRenderer {
     /// Realize a sparse pass and its dense framebuffer before recording.
     /// Allocation guards keep all failures private, including FBO rejection.
     #[cfg(feature = "extended-rendering")]
-    pub(crate) fn create_colors(&mut self, size: Size, init: crate::gpu::blit::Colors<crate::gpu::blit::ColorInit<Image>>) -> Result<Output> {
+    pub(crate) fn create_attachments(&mut self, size: Size, init: crate::gpu::blit::PassInit<Image>) -> Result<Output> {
         self.ensure_usable()?;
         self.generic.collect()?;
         let core = &self.context.core;
         if self.offscreen.is_none() {
             self.offscreen = Some(offscreen::Offscreen::new(core)?);
         }
-        let (image, set) = crate::gpu::blit::ColorSet::new(init, |format| {
-            let storage = generic::sampled_format(format).ok_or("unsupported Vulkan color format")?;
-            let native = generic::Image::allocate(core, size, storage, output_usage(), vk::ImageAspectFlags::COLOR)?;
+        let (image, set) = crate::gpu::blit::AttachmentSet::new(init, |format| {
+            let storage = generic::sampled_format(format).ok_or("unsupported Vulkan attachment format")?;
+            let (usage, aspect) = if format.info().map_err(|_| "invalid attachment format")?.class == crate::gpu::abi::GpuTextureClass::Depth {
+                (depth_usage(), vk::ImageAspectFlags::DEPTH)
+            } else {
+                (output_usage(), vk::ImageAspectFlags::COLOR)
+            };
+            let native = generic::Image::allocate(core, size, storage, usage, aspect)?;
             Ok(self.generic.own_color(native, size, None, format))
         })?;
         let loads = set
@@ -490,12 +495,27 @@ impl VulkanRenderer {
             .enumerate()
             .fold(0u8, |mask, (i, op)| mask | (u8::from(op.as_ref().is_some_and(|c| c.previous.is_some())) << i));
         let device = &self.context.device;
+        let depth_final = set.depth.as_ref().map(|_| vk::ImageLayout::SHADER_READ_ONLY_OPTIMAL);
+        let load_depth = set.depth.as_ref().is_some_and(|d| d.init.previous.is_some());
         let pass = ResourceGuard::new(
-            pass::with_color_load(device, generic::Signature::colors(&set), vk::ImageLayout::SHADER_READ_ONLY_OPTIMAL, None, loads)?,
+            pass::with_loads(
+                device,
+                generic::Signature::colors(&set),
+                vk::ImageLayout::SHADER_READ_ONLY_OPTIMAL,
+                depth_final,
+                loads,
+                load_depth,
+            )?,
             // SAFETY: an unpublished pass is not used by any submitted commands.
             |pass| unsafe { device.destroy_render_pass(pass, None) },
         );
-        let views: Vec<_> = set.images.iter().flatten().map(|image| image.native.view).collect();
+        let views: Vec<_> = set
+            .images
+            .iter()
+            .flatten()
+            .map(|image| image.native.view)
+            .chain(set.depth.iter().map(|d| d.image.native.view))
+            .collect();
         let info = vk::FramebufferCreateInfo::default()
             .render_pass(*pass.get())
             .attachments(&views)
@@ -510,6 +530,7 @@ impl VulkanRenderer {
             raw,
             _native: image.native.clone(),
             pass: Some(pass.into_inner()),
+            _depth: set.depth.as_ref().map(|d| d.image.native.clone()),
             _colors: set.images.each_ref().map(|image| image.as_ref().map(|v| v.native.clone())),
         });
         Ok(Output {
@@ -801,6 +822,8 @@ impl RendererBackend for VulkanRenderer {
             pass: None,
             #[cfg(feature = "extended-rendering")]
             _colors: Default::default(),
+            #[cfg(feature = "extended-rendering")]
+            _depth: None,
         };
         let image = self.generic.own_image(native, size, None);
         Ok(Output {
@@ -849,6 +872,13 @@ fn output_usage() -> vk::ImageUsageFlags {
     usage
 }
 
+/// Depth attachments end shader-readable and use transfer commands
+/// for Load. Use these same flags when probing the physical device.
+#[cfg(feature = "extended-rendering")]
+fn depth_usage() -> vk::ImageUsageFlags {
+    vk::ImageUsageFlags::SAMPLED | vk::ImageUsageFlags::DEPTH_STENCIL_ATTACHMENT | vk::ImageUsageFlags::TRANSFER_SRC | vk::ImageUsageFlags::TRANSFER_DST
+}
+
 /// Single-use unpublished native output; no Clone or initialized-image getter is provided.
 pub struct Output {
     /// Private target aggregate moves into one frame and cannot be reacquired after publication.
@@ -857,8 +887,8 @@ pub struct Output {
 #[cfg(feature = "extended-rendering")]
 impl Output {
     /// Snapshot all private images in fragment location order.
-    pub(crate) fn images(&self) -> crate::gpu::blit::Images<Image> {
-        crate::gpu::blit::ColorSet::snapshots(self.state.colors.as_ref(), &self.state.image)
+    pub(crate) fn images(&self) -> crate::gpu::blit::PassImages<Image> {
+        crate::gpu::blit::AttachmentSet::snapshots(self.state.colors.as_ref(), &self.state.image)
     }
 }
 /// Private completed/uncertain work shares the actual framebuffer/image aggregate.
@@ -867,7 +897,7 @@ struct OutputState {
     image: Rc<Image>,
     /// All locations for a sparse pass, including the first image.
     #[cfg(feature = "extended-rendering")]
-    colors: Option<crate::gpu::blit::ColorSet<Image>>,
+    colors: Option<crate::gpu::blit::AttachmentSet<Image>>,
     /// Attachment ownership follows uncertain use, including an empty host clear.
     framebuffer: Option<FramebufferAllocation>,
     /// Only this native target/backing clones the existing driver producer.
@@ -907,6 +937,9 @@ pub(in crate::gpu::backends::vulkan) struct FramebufferAllocation {
     /// Retain view allocations without creating a cycle with the retirement sender.
     #[cfg(feature = "extended-rendering")]
     _colors: crate::gpu::blit::Images<generic::Image>,
+    /// Retain the raw depth view until the framebuffer is destroyed.
+    #[cfg(feature = "extended-rendering")]
+    _depth: Option<Rc<generic::Image>>,
 }
 impl Drop for FramebufferAllocation {
     fn drop(&mut self) {

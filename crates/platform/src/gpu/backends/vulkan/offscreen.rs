@@ -102,7 +102,7 @@ impl Offscreen {
         #[cfg(not(feature = "extended-rendering"))]
         let clears = [clear];
         #[cfg(feature = "extended-rendering")]
-        let mut clears = [clear; 4];
+        let mut clears = [clear; 5];
         #[cfg(feature = "extended-rendering")]
         if let Some(colors) = &output.colors {
             // Clear values are indexed by dense framebuffer attachment, not
@@ -114,6 +114,9 @@ impl Offscreen {
                     C::Sint(int32) => vk::ClearColorValue { int32 },
                     C::Uint(uint32) => vk::ClearColorValue { uint32 },
                 };
+            }
+            if let Some(depth) = &colors.depth {
+                clears[signature.mask.count_ones() as usize].depth_stencil = vk::ClearDepthStencilValue { depth: depth.init.clear, stencil: 0 };
             }
         }
         for block in blocks {
@@ -148,8 +151,13 @@ impl Offscreen {
                     if let (Some(image), Some(init)) = (image, init)
                         && let Some(previous) = &init.previous
                     {
-                        initialize(device, self.command_buffer, image, previous, extent);
+                        initialize(device, self.command_buffer, image, previous, extent, vk::ImageAspectFlags::COLOR);
                     }
+                }
+                if let Some(depth) = &colors.depth
+                    && let Some(previous) = &depth.init.previous
+                {
+                    initialize(device, self.command_buffer, &depth.image, previous, extent, vk::ImageAspectFlags::DEPTH);
                 }
                 output.color_pass()?
             } else {
@@ -164,7 +172,7 @@ impl Offscreen {
                         offset: vk::Offset2D { x: 0, y: 0 },
                         extent,
                     })
-                    .clear_values(&clears[..signature.mask.count_ones() as usize]),
+                    .clear_values(&clears[..signature.mask.count_ones() as usize + usize::from(signature.depth.is_some())]),
                 vk::SubpassContents::INLINE,
             );
         }
@@ -246,12 +254,9 @@ impl Drop for Offscreen {
 /// The destination is unpublished. All inputs are in shader-read layout
 /// and retained by the submitted OutputState. Bounds were checked at issue.
 #[cfg(feature = "extended-rendering")]
-unsafe fn initialize(device: &ash::Device, command: vk::CommandBuffer, image: &Image, previous: &Image, size: vk::Extent2D) {
+unsafe fn initialize(device: &ash::Device, command: vk::CommandBuffer, image: &Image, previous: &Image, size: vk::Extent2D, aspect: vk::ImageAspectFlags) {
     use vk::{PipelineStageFlags as Stage, AccessFlags as Access, ImageLayout as Layout};
-    let range = vk::ImageSubresourceRange::default()
-        .aspect_mask(vk::ImageAspectFlags::COLOR)
-        .level_count(1)
-        .layer_count(1);
+    let range = vk::ImageSubresourceRange::default().aspect_mask(aspect).level_count(1).layer_count(1);
     let transition = |image, old, new, before, after| {
         vk::ImageMemoryBarrier::default()
             .src_queue_family_index(vk::QUEUE_FAMILY_IGNORED)
@@ -263,13 +268,28 @@ unsafe fn initialize(device: &ash::Device, command: vk::CommandBuffer, image: &I
             .src_access_mask(before)
             .dst_access_mask(after)
     };
-    let layers = vk::ImageSubresourceLayers::default().aspect_mask(vk::ImageAspectFlags::COLOR).layer_count(1);
+    let layers = vk::ImageSubresourceLayers::default().aspect_mask(aspect).layer_count(1);
     let copy = vk::ImageCopy::default().src_subresource(layers).dst_subresource(layers).extent(vk::Extent3D {
         width: size.width,
         height: size.height,
         depth: 1,
     });
-    let stages = Stage::VERTEX_SHADER | Stage::FRAGMENT_SHADER | Stage::COLOR_ATTACHMENT_OUTPUT;
+    let (target, tests, writes, reads) = if aspect == vk::ImageAspectFlags::DEPTH {
+        (
+            Layout::DEPTH_STENCIL_ATTACHMENT_OPTIMAL,
+            Stage::EARLY_FRAGMENT_TESTS | Stage::LATE_FRAGMENT_TESTS,
+            Access::DEPTH_STENCIL_ATTACHMENT_WRITE,
+            Access::DEPTH_STENCIL_ATTACHMENT_READ,
+        )
+    } else {
+        (
+            Layout::COLOR_ATTACHMENT_OPTIMAL,
+            Stage::COLOR_ATTACHMENT_OUTPUT,
+            Access::COLOR_ATTACHMENT_WRITE,
+            Access::COLOR_ATTACHMENT_READ,
+        )
+    };
+    let stages = Stage::VERTEX_SHADER | Stage::FRAGMENT_SHADER | tests;
     let dst = image.native.raw;
     let src = previous.native.raw;
     let read = Layout::SHADER_READ_ONLY_OPTIMAL;
@@ -277,16 +297,10 @@ unsafe fn initialize(device: &ash::Device, command: vk::CommandBuffer, image: &I
     let to = Layout::TRANSFER_DST_OPTIMAL;
     let before = [
         transition(dst, Layout::UNDEFINED, to, Access::empty(), Access::TRANSFER_WRITE),
-        transition(src, read, from, Access::SHADER_READ | Access::COLOR_ATTACHMENT_WRITE, Access::TRANSFER_READ),
+        transition(src, read, from, Access::SHADER_READ | writes, Access::TRANSFER_READ),
     ];
     let after = [
-        transition(
-            dst,
-            to,
-            Layout::COLOR_ATTACHMENT_OPTIMAL,
-            Access::TRANSFER_WRITE,
-            Access::COLOR_ATTACHMENT_READ | Access::COLOR_ATTACHMENT_WRITE,
-        ),
+        transition(dst, to, target, Access::TRANSFER_WRITE, reads | writes),
         transition(src, from, read, Access::TRANSFER_READ, Access::SHADER_READ),
     ];
     // SAFETY: All operations use one queue. The matching images are

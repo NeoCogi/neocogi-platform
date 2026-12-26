@@ -1131,6 +1131,8 @@ fn private_output_uses_production_pass_upload_and_completion_paths() {
             pass: None,
             #[cfg(feature = "extended-rendering")]
             _colors: Default::default(),
+            #[cfg(feature = "extended-rendering")]
+            _depth: None,
         }),
         retired: executor.sender(),
     });

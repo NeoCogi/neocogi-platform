@@ -299,6 +299,10 @@ impl Core {
         let mut required = [
             ("glBindFramebuffer", std::ptr::null()),
             ("glDepthRangef", std::ptr::null()),
+            ("glDepthMask", std::ptr::null()),
+            ("glDepthFunc", std::ptr::null()),
+            ("glClearDepthf", std::ptr::null()),
+            ("glClear", std::ptr::null()),
             ("glVertexAttribDivisor", std::ptr::null()),
             ("glVertexAttribPointer", std::ptr::null()),
             ("glVertexAttribIPointer", std::ptr::null()),

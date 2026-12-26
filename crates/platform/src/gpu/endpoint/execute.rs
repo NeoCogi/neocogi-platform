@@ -309,7 +309,7 @@ impl Driver<Backend> for Renderer {
         &mut self,
         frame_info: FrameInfo,
         batch: ValidatedBlocks<'_, Backend>,
-        #[cfg(feature = "extended-rendering")] init: Option<Colors<ColorInit<<Backend as NativeResources>::Image>>>,
+        #[cfg(feature = "extended-rendering")] init: Option<PassInit<<Backend as NativeResources>::Image>>,
     ) -> Result<Prepared, RenderError> {
         let dimensions = frame_info.dimensions();
         let size = Size {
@@ -325,7 +325,7 @@ impl Driver<Backend> for Renderer {
         let target = if offscreen {
             #[cfg(feature = "extended-rendering")]
             match init {
-                Some(colors) => Some(self.create_colors(size, colors).map_err(FrameError::new)?),
+                Some(attachments) => Some(self.create_attachments(size, attachments).map_err(FrameError::new)?),
                 None => Some(self.create_render_texture(size).map_err(|e| FrameError::new(e.to_string()))?),
             }
             #[cfg(not(feature = "extended-rendering"))]
@@ -355,7 +355,7 @@ impl Driver<Backend> for Renderer {
         })
     }
     #[cfg(feature = "extended-rendering")]
-    fn prepared_colors(prepared: &Prepared) -> Images<<Backend as NativeResources>::Image> {
+    fn prepared_images(prepared: &Prepared) -> PassImages<<Backend as NativeResources>::Image> {
         prepared.target.as_ref().map(Output::images).unwrap_or_default()
     }
     fn execute(

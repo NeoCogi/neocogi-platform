@@ -100,6 +100,10 @@ fn color_pass<I>(pass: GpuPassInfo, info: GpuTargetInfo, mut previous: Images<I>
         init[i] = Some(ColorInit { format, clear, previous });
         stores[i] = color.store;
     }
+    // The ordinary frame also supplies dimensions for depth-only work.
+    if frame.is_none() && matches!(info.depth, ComOption::Some(_)) {
+        frame = Some(FrameInfo::try_new_float(Dimensioni::new(pass.size.width, pass.size.height), [0.; 4]).map_err(|_| NC_E_INVALID_ARG)?);
+    }
     Ok(ColorPass {
         info: render,
         frame: frame.ok_or(NC_E_INVALID_ARG)?,
@@ -107,6 +111,36 @@ fn color_pass<I>(pass: GpuPassInfo, info: GpuTargetInfo, mut previous: Images<I>
         stores,
     })
 }
+
+/// Initialization for the driver and the independent decision to retain
+/// the result on the device after the submission succeeds.
+type DepthPass<I> = (Option<DepthInit<I>>, GpuStore);
+
+/// Resolve the selected depth plane before stream callbacks. The default
+/// depth is far. A load always copies from a previously stored image.
+fn depth_pass<B: NativeResources>(
+    resources: &ResourceManager<B>,
+    target: &attachment::Target,
+    pass: &mut GpuPassInfo,
+) -> Result<DepthPass<B::Image>, NcStatus> {
+    let ops = std::mem::replace(&mut pass.depth, ComOption::None);
+    let (selected, format, ops) = match (&target.depth, target.info.depth, ops) {
+        (None, ComOption::None, ComOption::None) => return Ok((None, GpuStore::Discard)),
+        (Some(selected), ComOption::Some(GpuTargetFormat::Texture(format)), ComOption::Some(ops)) => (selected, format, ops),
+        _ => return Err(NC_E_INVALID_ARG),
+    };
+    if !matches!(ops.store, GpuStore::Store | GpuStore::Discard) {
+        return Err(NC_E_INVALID_ARG);
+    }
+    let (clear, previous) = match ops.load {
+        GpuLoad::Clear if (0.0..=1.0).contains(&ops.clear) => (ops.clear, None),
+        GpuLoad::DontCare => (1., None),
+        GpuLoad::Load => (1., Some(resources.images.image(selected)?.ok_or(RENDER_E_STATE)?)),
+        _ => return Err(NC_E_INVALID_ARG),
+    };
+    Ok((Some(DepthInit { format, clear, previous }), ops.store))
+}
+
 /// The window has no history. Both color and depth must be initialized
 /// before first use, and presentation consumes the stored color exactly once.
 pub(super) fn window_pass(mut pass: GpuPassInfo) -> Result<(RenderInfo, FrameInfo), NcStatus> {
@@ -153,13 +187,14 @@ fn execute_offscreen<B: NativeResources, D: Driver<B>>(
     driver: &mut D,
     frame: FrameInfo,
     blocks: ValidatedBlocks<'_, B>,
-    init: Colors<ColorInit<B::Image>>,
+    init: PassInit<B::Image>,
     #[cfg(all(feature = "glow", any(test, feature = "test-support")))] last_pixels: &mut Vec<u8>,
-) -> Result<(Images<B::Image>, D::Fence), RenderError> {
-    let mask = crate::gpu::blit::color_mask(&init);
+) -> Result<(PassImages<B::Image>, D::Fence), RenderError> {
+    let mask = crate::gpu::blit::color_mask(&init.colors);
+    let depth = init.depth.is_some();
     let prepared = driver.prepare(frame, blocks, Some(init))?;
-    let images = D::prepared_colors(&prepared);
-    if crate::gpu::blit::color_mask(&images) != mask {
+    let images = D::prepared_images(&prepared);
+    if crate::gpu::blit::color_mask(&images.colors) != mask || images.depth.is_some() != depth {
         return Err(RENDER_E_BACKEND.into());
     }
     driver
@@ -290,15 +325,18 @@ impl<B: NativeResources, D: Driver<B>> IRenderTargets for Device<B, D> {
                 &mut self.driver,
                 frame,
                 blocks,
-                [Some(init), None, None, None],
+                PassInit {
+                    colors: [Some(init), None, None, None],
+                    depth: None,
+                },
                 #[cfg(all(feature = "glow", any(test, feature = "test-support")))]
                 &mut self.last_pixels,
             )?;
             // A transfer writes just the chosen destination storage,
             // using location zero on its private single-color framebuffer.
-            let image = images[0].clone().ok_or(RENDER_E_BACKEND)?;
+            let image = images.colors[0].clone().ok_or(RENDER_E_BACKEND)?;
             if let Some(write) = write {
-                write.accept(&images, [GpuStore::Store; 4]);
+                write.accept(&images.colors, [GpuStore::Store; 4]);
             } else {
                 let handle = self.resources.register_texture(self.identity.clone(), image.clone())?;
                 self.resources.surfaces.get_mut(dst)?.completed = Some(handle);
@@ -349,6 +387,8 @@ impl<B: NativeResources, D: Driver<B>> IRenderTargets for Device<B, D> {
                     previous[i] = self.resources.images.image(id)?;
                 }
             }
+            let mut pass = pass;
+            let (depth, depth_store) = depth_pass(&self.resources, selection, &mut pass)?;
             let ColorPass { info, frame, init, stores } = color_pass(pass, selection.info, previous)?;
             let mut submission = Submission::new(&mut self.render.prepared);
             submission.read(info, stream, &self.resources)?;
@@ -363,16 +403,19 @@ impl<B: NativeResources, D: Driver<B>> IRenderTargets for Device<B, D> {
                 &mut self.driver,
                 frame,
                 blocks,
-                init,
+                PassInit { colors: init, depth },
                 #[cfg(all(feature = "glow", any(test, feature = "test-support")))]
                 &mut self.last_pixels,
             )?;
             // The set of private images was checked against the pass before
             // execution. No allocation, callback or failure can split commit.
-            for write in writes.into_iter().flatten() {
-                write.accept(&images, stores);
+            for write in writes.colors.into_iter().flatten() {
+                write.accept(&images.colors, stores);
             }
-            Ok(transfer::SubmissionFence::colors(fence, images))
+            if let Some(write) = writes.depth {
+                write.accept(&[images.depth.clone(), None, None, None], [depth_store; 4]);
+            }
+            Ok(transfer::SubmissionFence::rendered_pass(fence, images))
         });
         // Provider calls may drop the final handles. Release the temporary
         // snapshot set and collect its weak registrations even on a short read.
