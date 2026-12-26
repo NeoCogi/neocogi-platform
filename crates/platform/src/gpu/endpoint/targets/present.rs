@@ -199,7 +199,14 @@ impl<B: NativeResources, D: Driver<B>> Device<B, D> {
             )
             .into_result()?;
         let domain = self.resources.resource_group(resources.as_com_ref())?;
-        let imported = self.resources.import_texture(self.identity.clone(), domain, blit.source)?;
+        let imported = self.resources.import_texture(
+            self.identity.clone(),
+            domain,
+            &TextureRecord {
+                image: blit.source,
+                usage: GpuTextureUsage::SAMPLED,
+            },
+        )?;
         let sampler = &cache.samplers[usize::from(blit.region.filter == GpuFilter::Linear)];
         let mut frame = self.begin_frame().into_result()?;
         let full = Rect {

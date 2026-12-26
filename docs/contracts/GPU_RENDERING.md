@@ -616,7 +616,7 @@ apply to textures. Extended providers report `Emulated` for
 `GpuFeature::TextureCopy`. Read the per-format `copy_src`, `copy_dst`,
 `readback` and `mip_generation` results and check `texture_support` for
 the actual usage combination. Copy-only textures cannot be bound to a
-shader. A `Device` texture must have `COPY_DST`, starts fully zeroed and
+shader. A `Device` texture created by `create_texture` must have `COPY_DST`, starts fully zeroed and
 rejects provider bytes, maps and CPU uploads. CPU-authored textures can
 include `COPY_SRC` alongside `SAMPLED` or use `COPY_SRC` alone.
 
@@ -643,11 +643,42 @@ the retired result is released.
 Each write constructs a complete private destination from the previous
 version and prepares it on the native driver. Canonical storage preserves
 the exact packed bits, including compressed and combined depth/stencil
-formats. Raw copies do no color conversion or swizzling. Native-only
-imports have no copy rights. Transfer admission charges the active bytes
+formats. Raw copies do no color conversion or swizzling.
+Transfer admission charges the active bytes
 changed, and the entire candidate consumes live storage including any
 required upload conversion. A failed validation, allocation, preparation
 or fence leaves the old contents and selected views intact.
+
+### Copying an imported image
+
+The extended renderer keeps an imported image on the device. A shader
+binding requires `SAMPLED`. A read or copy requires `COPY_SRC`, the
+group's `allow_transfers` permission and a positive `transfer_bytes`
+limit. A destination must belong to that same group and allow writes.
+The image always identifies the exact stored version, even if the host
+renders to the attachment again or drops the surface.
+
+`read_texture_result` stages the requested rectangle on the native
+queue. Poll or wait for its submission before asking for the bytes.
+A copy to a texture or buffer needs the source pixels to prepare the
+destination's canonical bytes. The renderer reads just that rectangle,
+charges its tightly packed size against both transfer and storage
+budgets and uses the ordinary private destination path. Both reads and
+copies reserve additional live bytes for native staging. Vulkan packs
+rows tightly. wgpu rounds each row up to 256 bytes. GL reads four
+channels of one byte each for normalized formats or four bytes each
+for integer formats. WebGL also needs a CPU copy of that pack buffer.
+A failed wait keeps this charge until completion is proven. Native drivers
+wait up to five seconds for the source. Browser calls only poll.
+
+If the source is still pending the operation returns `RENDER_E_BUSY`
+without changing the destination. Retry the call on a later event loop
+turn. There is one pending rectangle per device. A matching source
+registration and rectangle reuse that read. Another request for a
+different imported rectangle can replace it once the read completes.
+No destination handle or write permission survives the call. Dropping
+the import or closing its group releases an abandoned read's charges
+once the device observes completion.
 
 ### Generating mipmaps
 
@@ -774,7 +805,8 @@ level and layer, `Device` update and `RENDER_ATTACHMENT | SAMPLED`.
 Check `limits().max_render_width` and `max_render_height` as well as
 the byte limit. The framebuffer and viewport can be smaller than a
 sampled texture. Vulkan also checks the exact format and output usage.
-An attachment without `SAMPLED` is private to the host. Select one or
+An attachment with neither `SAMPLED` nor `COPY_SRC` is private to the host.
+Select one or
 more distinct colors below `GpuLimits.max_color_targets`. GLES 3 exposes
 four. Vulkan and wgpu limit this count to one without independent write
 masks. Check `format(format, GpuTextureDimension::D2, 1).attachment`
@@ -793,7 +825,7 @@ Standalone GLES preserves the original indices. The wgpu DX12 backend converts c
 `f32`. Its 32-bit signed and unsigned integer textures remain available
 for sampling, but cannot serve as attachments because a clear would
 round IDs such as `0x01000001`. Nonzero levels,
-transfer flags and multisampling are unavailable.
+`COPY_DST` and multisampling are unavailable.
 The device rejects an invalid aspect, duplicate slot,
 duplicate writable subresource or different extent. It reads the
 source length once and authenticates each handle before requesting
@@ -894,8 +926,13 @@ the last stored image, including pixels outside the new draws. It
 returns `RENDER_E_STATE` before the first store and after discard.
 `completed_attachment` returns
 `NC_E_NOT_FOUND` before the first store and after discard, or
-`RENDER_E_PERMISSION` without export rights. The sampled snapshot carries
-only `SAMPLED`. Import it through a group with `import_images` permission.
+`RENDER_E_PERMISSION` without export rights. `image_info` reports exactly
+the declared `SAMPLED` and `COPY_SRC` bits. Set one or both on the
+attachment descriptor before creation. For example, a picking target
+can export `R32Uint` IDs with `RENDER_ATTACHMENT | COPY_SRC`. Its
+import can be read but cannot be bound to a shader. `format().attachment` describes
+native storage. `texture_support` for the combined descriptor reports
+`Emulated` when `COPY_SRC` requests the staged transfer path above.
 
 Each pass prepares a distinct destination. A `Load` pass retains its
 source until the copy completes. GL blits from a separate read
@@ -1558,9 +1595,13 @@ allocation, driver compilation and upload remain fallible preparation work.
 Failure there rejects the frame and leaves the logical version retryable; it
 cannot silently roll version B back to A or rewrite previously captured A draws.
 
-Ordinary immutable `ITexture` images can be imported as sample-only
-`IGpuTexture` resources. The trusted graphics host may import an authenticated ordinary image
-into a group created with `import_images` enabled. The resources handle
+Ordinary immutable `ITexture` images from `create_image` and completed
+image surfaces support sampling and, in the extended renderer, copies
+from the image. The trusted graphics host can import one as an
+`IGpuTexture` into a group with `import_images` enabled. A group without
+`allow_transfers` loses `COPY_SRC`. If no usage remains the import
+returns `RENDER_E_PERMISSION`. Inspect `texture_info` on the import
+for its effective usage. The resources handle
 alone does not expose imports. The imported resource exposes no conversion back to
 `ITexture`, native key or renderer capability, and cannot be uploaded to.
 

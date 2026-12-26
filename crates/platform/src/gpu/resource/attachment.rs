@@ -98,7 +98,6 @@ pub(crate) fn validate(desc: GpuAttachmentDesc, limits: &GpuLimits, color: Optio
         || d.dimension != GpuTextureDimension::D2
         || desc.samples != 1
         || color.is_none_or(|c| d.width > c.extent[0] || d.height > c.extent[1])
-        || d.usage.contains(GpuTextureUsage::COPY_SRC)
         || d.usage.contains(GpuTextureUsage::COPY_DST)
     {
         return Err(RENDER_E_UNSUPPORTED);

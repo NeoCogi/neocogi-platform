@@ -52,7 +52,7 @@ impl<F: Fence> State<F> {
             Self::Pending(fence) => match fence.wait(timeout_ns) {
                 Ok(false) => GpuCompletion::Pending,
                 Ok(true) => {
-                    if let Some(transfer::Readback::Pixels(bytes)) = result
+                    if let Some(bytes) = result.and_then(transfer::Readback::staging)
                         && let Err(error) = fence.resolve_pixels(bytes)
                     {
                         // The GPU has finished. No further wait can repair

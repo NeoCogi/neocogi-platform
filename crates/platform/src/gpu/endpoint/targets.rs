@@ -134,7 +134,11 @@ fn stored<B: NativeResources>(resources: &ResourceManager<B>, record: &SurfaceRe
         return Err(NC_E_INVALID_ARG);
     }
     let size = record.image_size.ok_or(RENDER_E_UNSUPPORTED)?;
-    let image = record.completed.as_ref().map(|handle| resources.texture(handle.as_com_ref())).transpose()?;
+    let image = record
+        .completed
+        .as_ref()
+        .map(|handle| resources.texture_record(handle.as_com_ref()).map(|r| r.image.clone()))
+        .transpose()?;
     if image.as_ref().is_some_and(|image| B::image_size(image) != size) {
         return Err(RENDER_E_STATE);
     }
@@ -209,21 +213,23 @@ impl<B: NativeResources, D: Driver<B>> IRenderTargets for Device<B, D> {
             self.resources.textures.retain(|_, v| v.strong_count() != 0);
             let id = self.resources.attachments.get(attachment)?;
             let contents = self.resources.images.contents(id)?;
-            if !contents.desc.texture.usage.contains(GpuTextureUsage::SAMPLED) {
+            let usage = GpuTextureUsage {
+                bits: contents.desc.texture.usage.bits & (GpuTextureUsage::SAMPLED | GpuTextureUsage::COPY_SRC).bits,
+            };
+            if !usage.valid() {
                 return Err(RENDER_E_PERMISSION);
             }
             let image = contents.image.clone().ok_or(NC_E_NOT_FOUND)?;
-            self.resources.register_texture(self.identity.clone(), image)
+            self.resources.register_export(self.identity.clone(), TextureRecord { image, usage })
         })
     }
     fn image_info(&mut self, image: ComRef<'_, ITextureAbi>) -> ComResult<GpuTextureDesc, NcStatus> {
         ComResult::from_fn(|| {
-            let image = self.resources.texture(image)?;
-            Ok(GpuTextureDesc::sampled_2d(
-                B::image_size(&image),
-                B::image_format(&image),
-                GpuBufferUpdate::Device,
-            ))
+            let record = self.resources.texture_record(image)?;
+            Ok(GpuTextureDesc {
+                usage: record.usage,
+                ..GpuTextureDesc::sampled_2d(B::image_size(&record.image), B::image_format(&record.image), GpuBufferUpdate::Device)
+            })
         })
     }
     fn blit_result(

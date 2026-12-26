@@ -268,7 +268,10 @@ After success it returns an ordinary immutable `ITexture`, with top-left UVs and
 nearest filtering. Retained outputs remain unchanged after later frames, resize
 or surface release. Failed rendering preserves the previous completed image.
 Sampling an output requires a same-device import into a group with `import_images`
-enabled; importing grants no permission to render back into that immutable image.
+enabled. An extended group with `allow_transfers` can also copy or read
+the image within its transfer budget. An explicit attachment exports
+only the usages selected by the host. Imported images remain immutable.
+See [copying an imported image](GPU_RENDERING.md#copying-an-imported-image).
 
 Image rendering never acquires a native swapchain image, presents or clears the
 window backbuffer. Every backend allocates a fresh output per completed frame.

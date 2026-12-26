@@ -81,12 +81,26 @@ pub(super) struct Staging {
     /// Private, dedicated transfer destination.
     buffer: wgpu::Buffer,
 }
+impl PixelRead {
+    /// PixelRead bounds the active row at 64 MiB. Align every native
+    /// row, including the last, to match the mapped buffer allocation.
+    fn staging_stride(self) -> u32 {
+        (self.row as u32).next_multiple_of(wgpu::COPY_BYTES_PER_ROW_ALIGNMENT)
+    }
+
+    /// Both quota admission and allocation use the same padded size.
+    pub(crate) fn staging_bytes(self) -> Result<usize, neocogi_com_sdk::NcStatus> {
+        (self.staging_stride() as usize)
+            .checked_mul(self.rect.height as usize)
+            .ok_or(neocogi_com_sdk::NC_E_OUT_OF_RANGE)
+    }
+}
+
 impl Staging {
     /// Both stored and presentation textures use the same error-scoped allocation.
     fn new(core: &Core, read: PixelRead) -> Result<Self, String> {
-        let alignment = wgpu::COPY_BYTES_PER_ROW_ALIGNMENT;
-        let stride = (read.row as u32).div_ceil(alignment) * alignment;
-        let size = u64::from(stride) * read.rect.height as u64;
+        let stride = read.staging_stride();
+        let size = read.staging_bytes().map_err(|_| "pixel staging size overflow")? as u64;
         if size > core.device.limits().max_buffer_size {
             return Err("pixel staging exceeds adapter buffer limit".into());
         }

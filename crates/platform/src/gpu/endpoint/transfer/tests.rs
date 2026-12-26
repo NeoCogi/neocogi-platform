@@ -563,3 +563,132 @@ fn compressed_edge_copies_preserve_exact_blocks_and_bound_readback() {
         assert_eq!(out.as_slice(), [&payload[10 * n..11 * n], &payload[12 * n..]].concat());
     }
 }
+
+/// Imported transfers must yield on nonblocking drivers. Retrying with
+/// another box or buffer must never leak an old position or a future write.
+#[test]
+fn imported_copy_retry_is_scoped_to_one_source_box_and_reauthorizes_the_destination() {
+    use crate::gpu::testing::Image;
+    let mut gpu = DeviceFixture::new(Core::new()).unwrap();
+    let group = gpu
+        .group(
+            RenderGroupLimits { transfer_bytes: 4, ..Default::default() },
+            RenderGroupPermissions {
+                import_images: true,
+                allow_transfers: true,
+                ..Default::default()
+            },
+        )
+        .unwrap();
+    let r = group.resources().into_result().unwrap();
+    let image = Image::ordinary(gpu.core(), Size { width: 4, height: 1 }, 1);
+    let source = gpu.import_native(r.as_com_ref(), image.clone()).unwrap();
+    let mut first = destination(&mut gpu, &r);
+    let mut second = destination(&mut gpu, &r);
+    let mut readonly = buffer(&mut gpu, &r, GpuBufferUpdate::Dynamic, GpuBufferUsage::COPY_SRC);
+    let request = |gpu: &mut DeviceFixture, source: &ComBox<IGpuTextureAbi>, x, dst: &mut Buffer, offset| {
+        let region = GpuTextureRegion {
+            mip: 0,
+            x,
+            y: 0,
+            z: 0,
+            width: 1,
+            height: 1,
+            depth: 1,
+        };
+        let layout = GpuImageLayout { offset, row_bytes: 4, slice_bytes: 4 };
+        gpu.transfer()
+            .copy_texture_to_buffer_result(source.as_com_ref(), region, dst.as_com_mut(), layout)
+            .into_result()
+            .unwrap()
+    };
+    // A failed observation retains all eight bytes of staging (the
+    // private buffer plus the canonical scratch) until actual completion.
+    // Never reuse that failed read on a later successful observation.
+    let baseline = gpu.live_bytes(r.as_com_ref()).unwrap();
+    gpu.fail_next_read_wait();
+    let uncertain = request(&mut gpu, &source, 1, &mut first, 0);
+    rejected(&mut gpu, uncertain, RENDER_E_BACKEND);
+    assert_eq!(gpu.live_bytes(r.as_com_ref()).unwrap(), baseline + 8);
+    let pending = request(&mut gpu, &source, 1, &mut first, 0);
+    rejected(&mut gpu, pending, RENDER_E_BUSY);
+    let replaced = request(&mut gpu, &source, 2, &mut first, 0);
+    rejected(&mut gpu, replaced, RENDER_E_BUSY);
+    let denied = request(&mut gpu, &source, 2, &mut readonly, 0);
+    rejected(&mut gpu, denied, RENDER_E_PERMISSION);
+    let accepted = request(&mut gpu, &source, 2, &mut second, 3);
+    wait(&mut gpu, &accepted);
+    assert_eq!(gpu.buffer_snapshot(r.as_com_ref(), first.as_com_ref()).unwrap().key.revision, 0);
+    assert_eq!(
+        gpu.buffer_snapshot(r.as_com_ref(), second.as_com_ref()).unwrap().bytes.as_slice(),
+        &[0, 0, 0, 2, 2, 2, 2, 0]
+    );
+    drop(accepted);
+
+    // Dropping the import refunds the entire pending four-byte allowance
+    // even when the native image still has another public import.
+    let other = gpu.import_native(r.as_com_ref(), image).unwrap();
+    // A recorded draw still owns this version. Its lifetime must neither
+    // authorize another read nor keep abandoned staging charged.
+    let sealed_draw = gpu.texture_snapshot(r.as_com_ref(), source.as_com_ref()).unwrap();
+    let owners = Rc::strong_count(&sealed_draw);
+    let abandoned = request(&mut gpu, &source, 1, &mut first, 0);
+    rejected(&mut gpu, abandoned, RENDER_E_BUSY);
+    assert_eq!(Rc::strong_count(&sealed_draw), owners + 1);
+    drop(source);
+    let read = gpu.transfer().read_buffer_result(first.as_com_ref(), 0, 4).into_result().unwrap();
+    wait(&mut gpu, &read);
+    assert_eq!(Rc::strong_count(&sealed_draw), 1);
+    drop(read);
+    let pending = request(&mut gpu, &other, 1, &mut first, 0);
+    rejected(&mut gpu, pending, RENDER_E_BUSY);
+    drop(group);
+    let closed = request(&mut gpu, &other, 1, &mut first, 0);
+    rejected(&mut gpu, closed, NC_E_DROPPED);
+}
+
+/// One four-byte image, its four-byte readback and a native four-byte
+/// staging allocation must all fit before any GPU work can be accepted.
+#[test]
+fn imported_read_charges_native_staging_only_until_completion() {
+    use crate::gpu::testing::Image;
+    for live_bytes in [11, 12] {
+        let mut gpu = DeviceFixture::new(Core::new()).unwrap();
+        let owner = gpu
+            .group(
+                RenderGroupLimits {
+                    live_bytes,
+                    transfer_bytes: 4,
+                    ..Default::default()
+                },
+                RenderGroupPermissions {
+                    import_images: true,
+                    allow_transfers: true,
+                    ..Default::default()
+                },
+            )
+            .unwrap();
+        let r = owner.resources().into_result().unwrap();
+        let image = Image::ordinary(gpu.core(), Size { width: 1, height: 1 }, 1);
+        let source = gpu.import_native(r.as_com_ref(), image).unwrap();
+        let region = GpuTextureRegion {
+            mip: 0,
+            x: 0,
+            y: 0,
+            z: 0,
+            width: 1,
+            height: 1,
+            depth: 1,
+        };
+        let layout = GpuImageLayout::tightly_packed(4, 1).unwrap();
+        let work = gpu.transfer().read_texture_result(source.as_com_ref(), region, layout).into_result().unwrap();
+        if live_bytes == 11 {
+            rejected(&mut gpu, work, NC_E_OUT_OF_RANGE);
+            assert_eq!(gpu.live_bytes(r.as_com_ref()).unwrap(), 4);
+        } else {
+            assert_eq!(gpu.live_bytes(r.as_com_ref()).unwrap(), 12);
+            wait(&mut gpu, &work);
+            assert_eq!(gpu.live_bytes(r.as_com_ref()).unwrap(), 8);
+        }
+    }
+}

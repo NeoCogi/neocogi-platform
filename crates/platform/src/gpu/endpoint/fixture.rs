@@ -13,14 +13,34 @@ struct Cpu<B: NativeResources> {
     /// Simulate rejection after preparation and before the acceptance point.
     #[cfg(all(test, feature = "extended-rendering"))]
     reject_next: bool,
+    /// One observation error before an otherwise ordinary readback.
+    #[cfg(all(test, feature = "extended-rendering"))]
+    fail_read_wait: bool,
 }
 /// Deterministic stand-in for a device that needs one maintenance pass before signalling.
 #[cfg(feature = "extended-rendering")]
-struct CpuFence(bool);
+struct CpuFence {
+    /// The second poll always succeeds.
+    signaled: bool,
+    /// For a readback, repeat the source X coordinate in every byte.
+    pixels: Option<u8>,
+    /// Return an error without establishing whether work has completed.
+    #[cfg(test)]
+    fail_wait: bool,
+}
 #[cfg(feature = "extended-rendering")]
 impl crate::gpu::native::Fence for CpuFence {
     fn wait(&mut self, timeout_ns: u64) -> Result<bool, String> {
-        Ok(std::mem::replace(&mut self.0, true) || timeout_ns != 0)
+        #[cfg(test)]
+        if std::mem::take(&mut self.fail_wait) {
+            return Err("fixture could not observe completion".into());
+        }
+        Ok(std::mem::replace(&mut self.signaled, true) || timeout_ns != 0)
+    }
+    fn resolve_pixels(&mut self, bytes: &mut [u8]) -> Result<(), String> {
+        assert!(self.signaled);
+        bytes.fill(self.pixels.take().expect("resolve once per read"));
+        Ok(())
     }
     fn wait_gpu(&self) -> Result<(), String> {
         Ok(())
@@ -31,8 +51,15 @@ impl<B: NativeResources> Driver<B> for Cpu<B> {
     #[cfg(feature = "extended-rendering")]
     type Fence = CpuFence;
     #[cfg(feature = "extended-rendering")]
-    fn read_pixels(&mut self, _: &Rc<B::Image>, _: crate::gpu::readback::PixelRead) -> Result<Self::Fence, String> {
-        Err("CPU fixture has no native pixel storage".into())
+    const COPY_WAIT_NS: u64 = 0;
+    #[cfg(feature = "extended-rendering")]
+    fn read_pixels(&mut self, _: &Rc<B::Image>, read: crate::gpu::readback::PixelRead) -> Result<Self::Fence, String> {
+        Ok(CpuFence {
+            signaled: false,
+            pixels: Some(read.rect.x as u8),
+            #[cfg(test)]
+            fail_wait: std::mem::take(&mut self.fail_read_wait),
+        })
     }
     #[cfg(feature = "extended-rendering")]
     fn fence(&mut self) -> Result<CpuFence, String> {
@@ -40,7 +67,12 @@ impl<B: NativeResources> Driver<B> for Cpu<B> {
         if std::mem::take(&mut self.reject_next) {
             return Err("fixture rejected submission".into());
         }
-        Ok(CpuFence(false))
+        Ok(CpuFence {
+            signaled: false,
+            pixels: None,
+            #[cfg(test)]
+            fail_wait: false,
+        })
     }
     fn core_ref(&self) -> &Rc<B::Core> {
         &self.core
@@ -186,11 +218,15 @@ impl<B: NativeResources> TestDevice<B> {
             },
             #[cfg(feature = "extended-rendering")]
             work: completion::Queue::new(),
+            #[cfg(feature = "extended-rendering")]
+            staging: None,
             alive: Rc::new(()),
             driver: Cpu {
                 core,
                 #[cfg(all(test, feature = "extended-rendering"))]
                 reject_next: false,
+                #[cfg(all(test, feature = "extended-rendering"))]
+                fail_read_wait: false,
             },
             compiler,
             extent,
@@ -221,6 +257,11 @@ impl<B: NativeResources> TestDevice<B> {
     #[cfg(all(test, feature = "extended-rendering"))]
     pub(crate) fn reject_next_submission(&mut self) {
         self.local().unwrap().driver.reject_next = true;
+    }
+    /// Simulate a wait failure that cannot prove retirement.
+    #[cfg(all(test, feature = "extended-rendering"))]
+    pub(crate) fn fail_next_read_wait(&mut self) {
+        self.local().unwrap().driver.fail_read_wait = true;
     }
     /// Test target setup through the same exclusive COM projection as a host.
     #[cfg(all(test, feature = "extended-rendering"))]

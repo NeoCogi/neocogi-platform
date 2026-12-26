@@ -1783,7 +1783,13 @@ impl Executor {
             &self.core,
             size,
             format,
-            vk::ImageUsageFlags::SAMPLED | vk::ImageUsageFlags::TRANSFER_DST,
+            vk::ImageUsageFlags::SAMPLED
+                | vk::ImageUsageFlags::TRANSFER_DST
+                | if cfg!(feature = "extended-rendering") {
+                    vk::ImageUsageFlags::TRANSFER_SRC
+                } else {
+                    vk::ImageUsageFlags::empty()
+                },
             vk::ImageAspectFlags::COLOR,
         )?;
         let staging = Rc::new(Allocation::new(

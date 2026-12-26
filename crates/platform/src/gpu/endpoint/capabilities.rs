@@ -361,6 +361,9 @@ impl IGpuCapabilities for Capabilities {
                 &self.limits,
                 self.sampled_formats.color(desc.format),
             ) {
+                // Storage is native. Exporting bytes also requests the
+                // staged copy path, which determines the combined result.
+                Ok(()) if desc.usage.contains(GpuTextureUsage::COPY_SRC) => ComResult::Ok(GpuSupport::Emulated),
                 Ok(()) => ComResult::Ok(GpuSupport::Native),
                 Err(RENDER_E_UNSUPPORTED) => ComResult::Ok(GpuSupport::Unsupported),
                 Err(err) => ComResult::Err(err),

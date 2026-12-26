@@ -97,6 +97,22 @@ impl Edit {
             Self::Mips(_, _, _, bytes) => *bytes,
         }
     }
+    /// Native import reads are tightly packed relative to the selection.
+    /// Keep the validated destination pitches and replace only the source
+    /// coordinates. Imports currently expose one two-dimensional subresource.
+    pub(super) fn packed_source(&mut self) -> Result<GpuImageLayout, NcStatus> {
+        let Self::Copy(rows) = self else { return Err(RENDER_E_PERMISSION) };
+        if rows.depth != 1 {
+            return Err(RENDER_E_UNSUPPORTED);
+        }
+        let layout = GpuImageLayout::tightly_packed(rows.width as u64, rows.height as u32)?;
+        rows.src = Address {
+            first: 0,
+            pitch: rows.width,
+            slice: layout.slice_bytes as usize,
+        };
+        Ok(layout)
+    }
     /// The caller installs a complete candidate only after all rows succeed.
     pub(super) fn apply(&self, source: &[u8], target: &mut [u8]) -> Result<(), NcStatus> {
         let rows = match self {

@@ -57,6 +57,16 @@ pub(crate) trait Driver<B: NativeResources>: Sized + 'static {
     /// Record completion of all preceding work on this device.
     #[cfg(feature = "extended-rendering")]
     fn fence(&mut self) -> Result<Self::Fence, String>;
+    /// A staged native copy may briefly wait for the source pixels.
+    /// Browser calls must yield to the event loop before polling again.
+    #[cfg(feature = "extended-rendering")]
+    const COPY_WAIT_NS: u64 = if cfg!(target_arch = "wasm32") { 0 } else { 5_000_000_000 };
+    /// Additional storage beyond the canonical result. Charge physical
+    /// copy pitches and any extra scratch before issuing the native read.
+    #[cfg(feature = "extended-rendering")]
+    fn readback_bytes(read: crate::gpu::readback::PixelRead) -> Result<usize, NcStatus> {
+        Ok(read.packed_len())
+    }
     /// Copy a stored image rectangle into private native staging.
     #[cfg(feature = "extended-rendering")]
     fn read_pixels(&mut self, image: &Rc<B::Image>, read: crate::gpu::readback::PixelRead) -> Result<Self::Fence, String>;
@@ -124,6 +134,10 @@ pub(crate) struct Device<B: NativeResources, D: Driver<B>> {
     /// Submitted operations outlive their public handles and retire before the driver.
     #[cfg(feature = "extended-rendering")]
     work: completion::Queue<transfer::SubmissionFence<B, D::Fence>>,
+    /// At most one pending import read for copies into device storage.
+    /// It cannot hold a destination borrow across a caller retry.
+    #[cfg(feature = "extended-rendering")]
+    staging: Option<transfer::Staging<B, D::Fence>>,
     /// The concrete renderer, fixed for the lifetime of this object.
     driver: D,
     /// Stable child metadata, minted only by this device.
@@ -151,6 +165,8 @@ impl<B: NativeResources, D: Driver<B>> Drop for Device<B, D> {
         let _ = self.driver.select();
         self.render = RenderState::new();
         self.resources = ResourceManager::new();
+        #[cfg(feature = "extended-rendering")]
+        self.staging.take();
         let _ = self.driver.retire();
     }
 }
@@ -160,6 +176,8 @@ impl<B: NativeResources, D: Driver<B>> Device<B, D> {
     fn collect(&mut self) {
         self.render.discard_dropped_frame();
         self.resources.remove_dropped_handles();
+        #[cfg(feature = "extended-rendering")]
+        transfer::Staging::collect(&mut self.staging);
         self.render.discard_dropped_frame();
     }
 
@@ -498,14 +516,14 @@ impl<B: NativeResources, D: Driver<B>> IRenderHost for Device<B, D> {
             if !group.permissions.import_images {
                 return Err(RENDER_E_PERMISSION.into());
             }
-            let image = self.resources.texture(image)?;
-            if !Rc::ptr_eq(self.driver.core_ref(), B::image_core(&image)) {
+            let record = self.resources.texture_record(image)?;
+            if !Rc::ptr_eq(self.driver.core_ref(), B::image_core(&record.image)) {
                 return Err(RENDER_E_OWNER.into());
             }
             self.select_resource_storage(&group)?;
             self.collect();
             group.ensure_open()?;
-            Ok(self.resources.import_texture(self.identity.clone(), group, image)?)
+            Ok(self.resources.import_texture(self.identity.clone(), group, &record)?)
         })();
         ComResult::Ok(texture_import_result(result.map_err(|e| e.context("import texture"))))
     }
@@ -587,7 +605,7 @@ impl NativeDevice {
     /// Inspect the completed physical image for a native pixel comparison.
     #[cfg(all(test, feature = "glow"))]
     pub(crate) fn image(&self, handle: ComRef<'_, ITextureAbi>) -> Result<Rc<<execute::Backend as NativeResources>::Image>, NcStatus> {
-        self.resources.texture(handle)
+        Ok(self.resources.texture_record(handle)?.image.clone())
     }
     /// Check whether this image registration is still live.
     pub(crate) fn contains_image(&self, key: usize) -> bool {

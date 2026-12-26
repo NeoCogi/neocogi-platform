@@ -104,7 +104,6 @@ impl PixelRead {
     }
 
     /// Byte count for native copies into a tightly packed allocation.
-    #[cfg(any(test, feature = "vulkan"))]
     pub(crate) fn packed_len(self) -> usize {
         self.row * self.rect.height as usize
     }

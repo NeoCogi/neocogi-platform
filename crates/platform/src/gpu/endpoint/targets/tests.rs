@@ -29,7 +29,7 @@ fn attachment_usage_is_host_only_and_cannot_be_forged() {
         (GpuTextureDesc { mip_count: 2, ..d }, 1, RENDER_E_UNSUPPORTED),
         (
             GpuTextureDesc {
-                usage: d.usage | GpuTextureUsage::COPY_SRC,
+                usage: d.usage | GpuTextureUsage::COPY_DST,
                 ..d
             },
             1,

@@ -3,7 +3,9 @@
 //! for unaligned copies, GL padding and readback. The native upload and
 //! queue fence must both succeed before changing the logical destination.
 use super::*;
+mod import;
 mod layout;
+pub(super) use import::Staging;
 use crate::gpu::{
     budget::{ByteCharge, TransferCharge},
     native::Fence,
@@ -12,12 +14,21 @@ use crate::gpu::{
 use neocogi_com_sdk::{ComMut, NcOutputWriter, NC_E_OUT_OF_RANGE};
 use std::ops::Range;
 
+/// The CPU path finishes the copy before publication. An imported
+/// native image fills its result only after queue completion.
+pub(super) enum TransferBytes {
+    /// Canonical payload from immutable staging.
+    Ready(Vec<u8>),
+    /// Zeroed destination for native pixel resolution.
+    Native(Vec<u8>),
+}
+
 /// Host result, separate from the source, driver, context and group authority.
 pub(super) enum Readback {
-    /// Group transfers already contain the accepted immutable CPU bytes.
+    /// A group transfer is charged through the lifetime of its receipt.
     Transfer {
         /// Exact requested interval with offset zero relative to the result.
-        bytes: Vec<u8>,
+        bytes: TransferBytes,
         /// The result consumes both the global storage and explicit transfer quotas.
         _storage: ByteCharge,
         /// Retain transfer admission through all repeated reads.
@@ -28,12 +39,23 @@ pub(super) enum Readback {
     Pixels(Vec<u8>),
 }
 impl Readback {
+    /// Resolve only transfers backed by a real native pixel copy.
+    pub(super) fn staging(&mut self) -> Option<&mut [u8]> {
+        match self {
+            Self::Pixels(bytes) | Self::Transfer { bytes: TransferBytes::Native(bytes), .. } => Some(bytes),
+            Self::Transfer { bytes: TransferBytes::Ready(_), .. } => None,
+        }
+    }
     /// Validate even empty reads at the end before writing to the caller.
     pub(super) fn read(&self, mut out: NcOutputWriter<'_, u8>) -> Result<(), NcStatus> {
         let start = usize::try_from(out.offset()).map_err(|_| NC_E_OUT_OF_RANGE)?;
         let end = start.checked_add(out.capacity()).ok_or(NC_E_OUT_OF_RANGE)?;
         let bytes = match self {
-            Self::Transfer { bytes, .. } | Self::Pixels(bytes) => bytes,
+            Self::Transfer {
+                bytes: TransferBytes::Ready(bytes) | TransferBytes::Native(bytes),
+                ..
+            }
+            | Self::Pixels(bytes) => bytes,
         };
         out.extend_from_slice(bytes.get(start..end).ok_or(NC_E_OUT_OF_RANGE)?)
     }
@@ -57,6 +79,9 @@ enum Inputs<B: NativeResources> {
     Read {
         /// Exact submitted revision.
         _source: Capture<B>,
+        /// Native readback storage retires with the proof, independently
+        /// of the canonical bytes retained for repeated result access.
+        _staging: Option<ByteCharge>,
     },
     /// The previous destination supplies all bytes outside the edited interval.
     Copy {
@@ -285,13 +310,47 @@ impl<B: NativeResources, D: Driver<B>> Device<B, D> {
                 self.resources.remove_dropped_handles();
                 self.driver.retire().map_err(failure)?;
                 self.resources.remove_dropped_handles();
+                Staging::collect(&mut self.staging);
                 domain.ensure_open()?;
                 let source = from.capture(&self.resources)?;
                 let previous = to.map(|target| target.capture(&self.resources)).transpose()?;
-                let edit = op.edit(&source, previous.as_ref())?;
-                let bytes = source.bytes()?;
+                let mut edit = op.edit(&source, previous.as_ref())?;
                 let count = edit.count(to.is_none());
-                let transfer = domain.account.transfer(count)?;
+                // Native snapshots have no canonical shadow. Issue a normal
+                // asynchronous readback for a host read. For a staged device
+                // copy fetch only the selected source rectangle.
+                let staged;
+                let (bytes, transfer) = if let Capture::Texture(version) = &source
+                    && let Some(image) = version.imported_image()
+                {
+                    let read = op.import_read(version.desc, &mut edit)?;
+                    if to.is_none() {
+                        let staging = domain.account.bytes(D::readback_bytes(read)?)?;
+                        let result = Readback::Transfer {
+                            _storage: domain.account.bytes(count)?,
+                            _transfer: domain.account.transfer(count)?,
+                            bytes: TransferBytes::Native(zeroed(count)?),
+                        };
+                        let fence = self.driver.read_pixels(image, read).map_err(failure)?;
+                        domain.ensure_open()?;
+                        return Ok((
+                            SubmissionFence {
+                                fence,
+                                _inputs: Inputs::Read { _source: source, _staging: Some(staging) },
+                            },
+                            Some(result),
+                        ));
+                    }
+                    let Handle::Texture(handle) = from else {
+                        return Err(RENDER_E_PERMISSION.into());
+                    };
+                    let binding = self.resources.gpu_textures.binding(handle)?;
+                    staged = Staging::copy(&mut self.staging, &mut self.driver, &domain, version, binding, read)?;
+                    domain.ensure_open()?;
+                    (staged.bytes.as_slice(), staged.transfer)
+                } else {
+                    (source.bytes()?, domain.account.transfer(count)?)
+                };
                 let write = |target: &mut [u8]| edit.apply(bytes, target);
                 let fence = |driver: &mut D| -> Result<D::Fence, RenderError> {
                     domain.ensure_open()?;
@@ -305,7 +364,7 @@ impl<B: NativeResources, D: Driver<B>> Device<B, D> {
                         let mut bytes = zeroed(count)?;
                         write(&mut bytes)?;
                         let result = Readback::Transfer {
-                            bytes,
+                            bytes: TransferBytes::Ready(bytes),
                             _transfer: transfer,
                             _storage: storage,
                         };
@@ -313,7 +372,7 @@ impl<B: NativeResources, D: Driver<B>> Device<B, D> {
                         return Ok((
                             SubmissionFence {
                                 fence,
-                                _inputs: Inputs::Read { _source: source },
+                                _inputs: Inputs::Read { _source: source, _staging: None },
                             },
                             Some(result),
                         ));

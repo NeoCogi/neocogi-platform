@@ -1,5 +1,6 @@
 //! Exercise real sparse framebuffers through the host COM interfaces.
 use super::*;
+mod exports;
 use crate::gpu::source::TargetDesc;
 use neocogi_com_sdk::{ComOption, NcOutputBuffer, NC_OK};
 

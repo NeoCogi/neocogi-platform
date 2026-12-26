@@ -130,6 +130,8 @@ impl NativeDevice {
             limits: capabilities::limits(max_side),
             #[cfg(feature = "extended-rendering")]
             work: completion::Queue::new(),
+            #[cfg(feature = "extended-rendering")]
+            staging: None,
             #[cfg(any(test, feature = "test-support"))]
             alive: Rc::new(()),
             render: RenderState::new(),
@@ -179,6 +181,8 @@ impl NativeDevice {
             limits: capabilities::limits(max_side),
             #[cfg(feature = "extended-rendering")]
             work: completion::Queue::new(),
+            #[cfg(feature = "extended-rendering")]
+            staging: None,
             #[cfg(any(test, feature = "test-support"))]
             alive: Rc::new(()),
             render: RenderState::new(),
@@ -243,6 +247,10 @@ impl Driver<Backend> for Renderer {
         return self.insert_fence();
         #[cfg(not(feature = "vulkan"))]
         CompletionFence::insert(self.core_ref().clone())
+    }
+    #[cfg(all(feature = "extended-rendering", any(feature = "glow", feature = "webgl", feature = "wgpu")))]
+    fn readback_bytes(read: crate::gpu::readback::PixelRead) -> Result<usize, NcStatus> {
+        read.staging_bytes()
     }
     #[cfg(feature = "extended-rendering")]
     fn read_pixels(&mut self, image: &Rc<<Backend as NativeResources>::Image>, read: crate::gpu::readback::PixelRead) -> Result<Self::Fence, String> {

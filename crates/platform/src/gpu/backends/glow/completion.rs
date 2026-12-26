@@ -38,6 +38,14 @@ impl PixelRead {
         self.rect.width as usize * self.rect.height as usize * self.gl_encoding().2
     }
 
+    /// A browser copies the PBO into a second allocation before packing.
+    /// The two allocations overlap while converting the active rows.
+    pub(crate) fn staging_bytes(self) -> Result<usize, neocogi_com_sdk::NcStatus> {
+        self.gl_len()
+            .checked_mul(if cfg!(target_arch = "wasm32") { 2 } else { 1 })
+            .ok_or(neocogi_com_sdk::NC_E_OUT_OF_RANGE)
+    }
+
     /// Extract the requested components in little-endian host storage.
     /// Additional GL lanes and application pitch padding never overlap.
     fn pack_gl(self, src: &[u8], dst: &mut [u8]) -> Result<(), String> {

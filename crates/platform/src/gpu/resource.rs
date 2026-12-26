@@ -379,6 +379,10 @@ pub(crate) struct ResourceManager<B: NativeResources> {
 
 /// Public texture registration has a lifetime independent of native image captures.
 pub(crate) struct TextureRecord<B: NativeResources> {
+    /// Export rights belong to the authenticated handle. They never follow
+    /// a physical image across host-only aliases or copies.
+    #[cfg(feature = "extended-rendering")]
+    pub(crate) usage: GpuTextureUsage,
     /// Actual native allocation and physical lifetime.
     pub(crate) image: Rc<B::Image>,
 }
@@ -560,16 +564,24 @@ impl<B: NativeResources> ResourceManager<B> {
         &mut self,
         identity: DriverIdentity,
         domain: Rc<ResourceGroup<B>>,
-        image: Rc<B::Image>,
+        record: &TextureRecord<B>,
     ) -> Result<ComBox<IGpuTextureAbi>, NcStatus> {
         domain.ensure_open()?;
         if !domain.permissions.import_images {
             return Err(RENDER_E_PERMISSION);
         }
+        let image = record.image.clone();
         let size = B::image_size(image.as_ref());
         #[cfg(feature = "extended-rendering")]
         let (desc, len) = {
-            let desc = GpuTextureDesc::sampled_2d(size, B::image_format(&image), GpuBufferUpdate::Device);
+            let mut desc = GpuTextureDesc::sampled_2d(size, B::image_format(&image), GpuBufferUpdate::Device);
+            desc.usage = record.usage;
+            if !domain.permissions.allow_transfers {
+                desc.usage.bits &= GpuTextureUsage::SAMPLED.bits;
+            }
+            if !desc.usage.valid() {
+                return Err(RENDER_E_PERMISSION);
+            }
             (desc, desc.texture_bytes(MAX_IMAGE_BYTES as u64)? as usize)
         };
         #[cfg(not(feature = "extended-rendering"))]
