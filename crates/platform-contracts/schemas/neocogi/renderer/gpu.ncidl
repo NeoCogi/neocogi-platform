@@ -19,13 +19,15 @@ enum GpuBufferRole: u8 {
 }
 
 /// Fixed creation/update policy, independent of native API memory flags.
-enum GpuBufferUsage: u8 {
+enum GpuBufferUpdate: u8 {
     /// Complete initial data is supplied once; uploads are forbidden.
     Static,
     /// Writes preserve bytes or pixels outside the selected range.
     Dynamic,
     /// Replacement writes select bounded reusable storage for overlapping frames.
     Streamed,
+    /// GPU-authored storage. Geometry indices always require a CPU policy.
+    Device,
 }
 
 /// Programmable stages admitted by the portable graphics profile.
@@ -235,7 +237,7 @@ struct GpuBufferInfo {
     /// Fixed resource shape; changing capacity requires a new buffer.
     desc: GpuBufferDesc,
     /// Static, preserving dynamic, or replacement streaming writes.
-    usage: GpuBufferUsage,
+    update: GpuBufferUpdate,
 }
 
 /// Sampled shape retained by internal texture captures and read-only metadata.
@@ -548,7 +550,7 @@ interface IRenderEncoder: IRenderDriverBound {
         slot4: ComOption<&IGpuBuffer>, slot5: ComOption<&IGpuBuffer>,
         slot6: ComOption<&IGpuBuffer>, slot7: ComOption<&IGpuBuffer>,
         first_elements: [u32; 8], ranges: &[GpuDrawRange],
-        usage: GpuBufferUsage, indices: &[u16])
+        update: GpuBufferUpdate, indices: &[u16])
         -> ComResult<ComBox<IGpuGeometry>, Status>;
     /// Create ready geometry with private u32 indices. Ranges count index elements.
     fn create_indexed_geometry_u32(&mut self, resources: &IRenderResources,
@@ -557,7 +559,7 @@ interface IRenderEncoder: IRenderDriverBound {
         slot4: ComOption<&IGpuBuffer>, slot5: ComOption<&IGpuBuffer>,
         slot6: ComOption<&IGpuBuffer>, slot7: ComOption<&IGpuBuffer>,
         first_elements: [u32; 8], ranges: &[GpuDrawRange],
-        usage: GpuBufferUsage, indices: &[u32])
+        update: GpuBufferUpdate, indices: &[u32])
         -> ComResult<ComBox<IGpuGeometry>, Status>;
     /// Replace whole 16-bit indices at the slice's element offset.
     fn update_indices_u16(&mut self, geometry: &mut IGpuGeometry, indices: &[u16]) -> ComResult<(), Status>;

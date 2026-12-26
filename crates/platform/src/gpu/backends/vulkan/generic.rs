@@ -96,7 +96,7 @@ impl NativeResources for Backend {
             },
             source.pixels().map(|p| p.as_slice()),
             Some(source.receipt()),
-            source.usage(),
+            source.update(),
         )
     }
 }
@@ -1200,7 +1200,7 @@ impl Executor {
         format: vk::Format,
         pixels: Option<&[u8]>,
         charge: Option<BackingCharge>,
-        usage: GpuBufferUsage,
+        update: GpuBufferUpdate,
     ) -> Result<Rc<Texture>, String> {
         if self.unusable() {
             return Err("Vulkan graphics executor is unavailable".into());
@@ -1225,7 +1225,7 @@ impl Executor {
                 native,
                 size,
                 _charge: charge,
-                upload: (usage != GpuBufferUsage::Static).then_some(staging),
+                upload: (update != GpuBufferUpdate::Static).then_some(staging),
             }),
             retired: self.retired_tx.clone(),
         }))

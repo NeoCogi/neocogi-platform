@@ -332,7 +332,7 @@ fn quota_admission_precedes_bulk_copy_and_retained_versions_keep_their_charge() 
         &mut device,
         RenderGroupLimits {
             resources: 1,
-            live_bytes: 8,
+            live_bytes: 4,
             ..Default::default()
         },
     );
@@ -350,7 +350,7 @@ fn quota_admission_precedes_bulk_copy_and_retained_versions_keep_their_charge() 
     let captured = device.buffer_snapshot(factory.as_com_ref(), owner.as_com_ref()).unwrap();
     assert_eq!(
         device.upload(owner.as_com_mut(), neocogi_com_sdk::NcCopyFromBufferOffset::new(0, &[5; 4])),
-        ComResult::Err(RENDER_E_BUSY)
+        ComResult::Err(NC_E_OUT_OF_RANGE)
     );
     assert_eq!(device.live_bytes(factory.as_com_ref()).unwrap(), 4);
     drop(captured);
@@ -963,7 +963,7 @@ fn resource_owned_slots_retry_failures_and_check_health_on_reuse() {
 
 /// Size-only creation initializes fixed capacity; uploads preserve captured contents.
 #[test]
-fn size_only_storage_is_initialized_and_dynamic_uploads_wait_for_captures() {
+fn dynamic_uploads_preserve_captures_and_reuse_the_spare() {
     let mut device = new_device(ComArc::new(
         neocogi_platform::render::compiler::CompilerObject::new(neocogi_platform::render::shader::ShaderTarget::Wgsl).unwrap(),
     ));
@@ -974,10 +974,7 @@ fn size_only_storage_is_initialized_and_dynamic_uploads_wait_for_captures() {
         .unwrap();
     let before = device.buffer_snapshot(factory.as_com_ref(), owner.as_com_ref()).unwrap();
     assert_eq!(before.bytes().as_slice(), &[0; 4]);
-    assert_eq!(
-        device.upload(owner.as_com_mut(), NcCopyFromBufferOffset::new(1, &[9, 8])),
-        ComResult::Err(RENDER_E_BUSY)
-    );
+    assert_eq!(device.upload(owner.as_com_mut(), NcCopyFromBufferOffset::new(1, &[9, 8])), ComResult::Ok(()));
     assert_eq!(before.bytes().as_slice(), &[0; 4]);
     drop(before);
     device
@@ -986,7 +983,8 @@ fn size_only_storage_is_initialized_and_dynamic_uploads_wait_for_captures() {
         .unwrap();
     let after = device.buffer_snapshot(factory.as_com_ref(), owner.as_com_ref()).unwrap();
     assert_eq!(after.bytes().as_slice(), &[0, 9, 8, 0]);
-    assert_eq!(device.live_bytes(factory.as_com_ref()).unwrap(), 4);
+    assert_eq!(after.key.revision, 2);
+    assert_eq!(device.live_bytes(factory.as_com_ref()).unwrap(), 8);
 }
 
 /// Optional-tag rejection uses valid aligned initialized wire, not arbitrary foreign pointers.

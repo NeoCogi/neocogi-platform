@@ -34,7 +34,7 @@ fn existing_application_contracts() {
         abi::MODULE_ID,
         &abi::ABI_FINGERPRINT,
         "16269f0d14645911a05dcd75278f4ec2",
-        "16047c793b67629fd2a1a1c79820c15205755d76bc9a1232211dc89f1714a32c",
+        "940ccd8c03adedaaa9bf26a45e2ec538a6e8d8778990843179de190e8212e651",
     );
     check(
         audio::MODULE_ID,
@@ -46,74 +46,74 @@ fn existing_application_contracts() {
         platform::MODULE_ID,
         &platform::ABI_FINGERPRINT,
         "92a49c6ccdb35ecb9bcefebb67718804",
-        "601ecdbd653f68708df54a463effbf749159914eb79ce8e945cf3b956c2e8146",
+        "8ebeacf6ecb473af438bc7c4149e9d66a172af1afc36a3bdf2f741013965d15d",
     );
     interface::<platform::IClipboardCompletionAbi>(
         "a1cac0e0f9505b3a8c29797173420770",
-        "7ac56a121f934c6315f54d8839b0a22e1d853b96e8587a68a47f20e71ef972db",
+        "0a88a086056573c2aa3b710818e9edc545dc5fc4b3bd1b1e0ad53ec61a095bfa",
     );
     interface::<platform::IInputSinkAbi>(
         "ccada627a8475698953b7d2d94a3e30d",
-        "528b173867bff27a233cb277a4cfdbcd54f68aeb43711f03a8f47c3d98997203",
+        "a696ed32bb35abad2b0837982766ea34595274cf743ca9d6383134e7aa090be2",
     );
     interface::<platform::INativePathAbi>(
         "2040b880a7225749a9066961165bbd00",
-        "f2e6afdc3f14a30a8d1f41a4a8e100253dd349f12b37b86a69797deccf653a54",
+        "10eaf327771dafdb4ee3adab2e1e76c674483c392dfb1f916e3662f490d6b433",
     );
     interface::<platform::IPlatformWindowAbi>(
         "34a547abb4005e2681785aa94e7dc23e",
-        "38b72a24b777e081163238df453e06d69c52b958d7a7856e1b291d57a3cbfc76",
+        "581e9b0584593b6f576f41d1957212951e5df471d6d2d3663b7197eaeaabaede",
     );
     interface::<platform::ITextClipboardAbi>(
         "5aea430e47b15253bbb648d0dd62c7de",
-        "74c5709a6d0be03a917194ba75299099ce2fd1b1ca1f681052245a0ee628aefe",
+        "5d5b63e03a4db9c1a90d645dffb3874de13cbb44c75185734dacb4cd6a28e728",
     );
     interface::<platform::IWindowCreationResultAbi>(
         "cc273efdda7e55debc5749ee96137038",
-        "ead0afa9ae7e1f5ac793cc548d5446ae8ee05cb59a708d093bb883248d1d9061",
+        "33bc5e7ecc6e86db87db45ed7a91e2e323d9335423a71d5dc55f6a8f45cac4fc",
     );
     interface::<platform::PlatformAbi>(
         "b01992282d86560ab139a474f3d8faf6",
-        "5e175dfa1771e95ca1f64a02f200b7453a4bca40e160504c23009df3e2e05ad3",
+        "3064e4c12f2da4e5ed7ef1c9dcd5a071902f424a08dd3ab0aa75fe3f219c7218",
     );
     check(
         assembly::MODULE_ID,
         &assembly::ABI_FINGERPRINT,
         "0efe651a59b154dfad40391db3c2d8f5",
-        "1b60fcce0570605a7df0b450cdd79cf5e65df91822d5b4e2471c84e7b7fbb14c",
+        "0929d37aaacfae3591f0aa2f2d8f193080b28b774b39ba103ddd23ff40dc6635",
     );
     check(
         backend::MODULE_ID,
         &backend::ABI_FINGERPRINT,
         "d0fab4e068775ab2934ebebe00a95c95",
-        "b067a8a6f44ac832950aa8dea546626236a1057dcb797f927fbe44d41b072edb",
+        "9c74c3e4af19c3a62736863922d51d87c8d1cc36841effa216b14ecf163e31ef",
     );
     interface::<backend::IRenderBackendAbi>(
         "272c7b90f2b5596290e3a36e52f659fc",
-        "8aff58141ab7ca06e263d282abbbe2c5369a5c122d8d79521f488a38d6903b9a",
+        "e5a0ccf06527ecf06c85bcfbff530d5cf5f8542e489ccffd813ade962b00f27b",
     );
     interface::<backend::IRenderDeviceResultAbi>(
         "1dfcd69778a3532e8d1f804c1b78294a",
-        "58bb177aaebfc6e0fe008ded6c710b753df8422c15746e718fda7e418b1860a8",
+        "805c6466181f00497f4ff376ccdeff2a233d78fe2dd2a82b348df553d2499d09",
     );
     interface::<abi::IRenderDeviceAbi>(
         "89699fd561565ab1a18acba74ee13999",
-        "1c1afcafaecb6bba05b532a7ef9a5afad6f2520f6a11972415ac494074efab89",
+        "068f82f3191a1ab97b7987313fe2289bb19748da6965c798061014d8965398ce",
     );
     interface::<abi::IGpuGeometryAbi>(
         "b3f03a08ded15b019ff9035be180de39",
-        "bc4c9d8b94daca400dc628a327d0627f333b779b7b6bafddeead801831721efa",
+        "4a15b178bd2afdcab5c55827c5490810a501fe259b1232917541d60eaf8479e6",
     );
     interface::<abi::IRenderEncoderAbi>(
         "8aa18939b80159358dedcbefc949973b",
-        "3171131f17a4683b8112cbef70de66888ede47de1a0ffbfad25b29053005c65d",
+        "b3ff485b2e780c34581e6954b7eeac91726ef42e1cef8986705e52614d9b0dc2",
     );
     interface::<abi::IRenderHostAbi>(
         "c918ab16e1a45bf985c433ae7d93f8a3",
-        "85250e2eff586176a205090ac1036413e68c1e737a9fb884ec18af0003ab8726",
+        "461c29424b44ee59de5e388859029fa4e3123539d0472126974c840b55f98d96",
     );
     interface::<assembly::IWindowAttachmentFactoryAbi>(
         "76053a13815f54e5b25612b8ea9a7564",
-        "05cc6e1b4343d49ea34de9ba5aa59c3c47e33ac74a6d964ae7e1627cd60f1895",
+        "f9d6242ece48113f8fdcc5b7e5893bf3d1a491bd3b856451496a9e689ca74f29",
     );
 }

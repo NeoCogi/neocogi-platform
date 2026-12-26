@@ -17,7 +17,7 @@ impl<B: NativeResources, D: Driver<B>> Device<B, D> {
         &mut self,
         resources: ComRef<'_, IRenderResourcesAbi>,
         desc: GpuBufferDesc,
-        usage: GpuBufferUsage,
+        update: GpuBufferUpdate,
         source: Option<ComRef<'_, IGpuDataSourceAbi>>,
     ) -> Result<ComBox<IGpuBufferAbi>, NcStatus> {
         self.render.discard_dropped_frame();
@@ -30,7 +30,7 @@ impl<B: NativeResources, D: Driver<B>> Device<B, D> {
         self.collect();
         group.ensure_open()?;
         // A failed source read skips the second storage selection.
-        let buffer = BufferObject::create(&group, desc, usage, source).inspect_err(|_| self.render.discard_dropped_frame())?;
+        let buffer = BufferObject::create(&group, self.resources.content_key()?, desc, update, source).inspect_err(|_| self.render.discard_dropped_frame())?;
         if source.is_some() {
             self.select_resource_storage(&group).map_err(|e| e.status)?;
         }
@@ -69,14 +69,14 @@ impl<B: NativeResources, D: Driver<B>> Device<B, D> {
         inputs: VertexInputs<'_>,
         first: [u32; 8],
         ranges: NcCopyFromBufferOffset<'_, GpuDrawRange>,
-        indices: Option<(GpuBufferUsage, u64, IndexData<'_>)>,
+        indices: Option<(GpuBufferUpdate, u64, IndexData<'_>)>,
     ) -> Result<ComBox<IGpuGeometryAbi>, NcStatus> {
         self.render.discard_dropped_frame();
         // Both widths enter the same cleanup path before rejecting an offset.
         // Retain the original index-offset error precedence over group lookup.
         let indices = match indices {
             None => None,
-            Some((usage, 0, data)) => Some((usage, data)),
+            Some((update, 0, data)) => Some((update, data)),
             Some(_) => return Err(NC_E_INVALID_ARG),
         };
         let group = self.resources.resource_group(resources)?;
@@ -85,7 +85,7 @@ impl<B: NativeResources, D: Driver<B>> Device<B, D> {
         }
         self.select_resource_storage(&group).map_err(|e| e.status)?;
         self.collect();
-        let geometry = Geometry::new(&self.resources, group, inputs, first, ranges.as_slice(), indices)?;
+        let geometry = Geometry::new(&mut self.resources, group, inputs, first, ranges.as_slice(), indices)?;
         self.resources.register_geometry(self.identity.clone(), geometry)
     }
 
@@ -94,6 +94,8 @@ impl<B: NativeResources, D: Driver<B>> Device<B, D> {
         self.render.discard_dropped_frame();
         let group = self.resources.geometries.get(geometry)?.domain.clone();
         self.select_resource_storage(&group).map_err(|e| e.status)?;
+        // A pinned current version may need the group to pay for a spare.
+        self.collect();
         self.resources.geometries.get_mut(geometry)?.update_indices(first, data)
     }
 
@@ -136,13 +138,13 @@ impl<B: NativeResources, D: Driver<B>> IRenderEncoder for Device<B, D> {
         desc: GpuBufferDesc,
         data: ComRef<'_, IGpuDataSourceAbi>,
     ) -> ComResult<ComBox<IGpuBufferAbi>, NcStatus> {
-        self.create_buffer(resources, desc, GpuBufferUsage::Static, Some(data)).into()
+        self.create_buffer(resources, desc, GpuBufferUpdate::Static, Some(data)).into()
     }
     fn create_dynamic_buffer(&mut self, resources: ComRef<'_, IRenderResourcesAbi>, desc: GpuBufferDesc) -> ComResult<ComBox<IGpuBufferAbi>, NcStatus> {
-        self.create_buffer(resources, desc, GpuBufferUsage::Dynamic, None).into()
+        self.create_buffer(resources, desc, GpuBufferUpdate::Dynamic, None).into()
     }
     fn create_streamed_buffer(&mut self, resources: ComRef<'_, IRenderResourcesAbi>, desc: GpuBufferDesc) -> ComResult<ComBox<IGpuBufferAbi>, NcStatus> {
-        self.create_buffer(resources, desc, GpuBufferUsage::Streamed, None).into()
+        self.create_buffer(resources, desc, GpuBufferUpdate::Streamed, None).into()
     }
     fn create_sampler(&mut self, resources: ComRef<'_, IRenderResourcesAbi>, desc: GpuSamplerDesc) -> ComResult<ComBox<IGpuSamplerAbi>, NcStatus> {
         ComResult::from_fn(|| {
@@ -268,7 +270,12 @@ impl<B: NativeResources, D: Driver<B>> IRenderEncoder for Device<B, D> {
     fn upload(&mut self, buffer: ComMut<'_, IGpuBufferAbi>, data: NcCopyFromBufferOffset<'_, u8>) -> ComResult<(), NcStatus> {
         ComResult::from_fn(|| {
             self.check_buffer(buffer.as_com_ref())?;
-            self.resources.buffer_mut(buffer.as_com_ref())?.write_bytes(data.offset(), data.as_slice())
+            // Reclaim charges dropped by the caller or during selection before
+            // admitting a lazy spare. Resolve the owner again after collection.
+            self.collect();
+            let storage = self.resources.buffer_mut(buffer.as_com_ref())?;
+            storage.domain.ensure_open()?;
+            storage.write_bytes(data.offset(), data.as_slice())
         })
     }
     fn create_geometry(
@@ -301,12 +308,12 @@ impl<B: NativeResources, D: Driver<B>> IRenderEncoder for Device<B, D> {
         slot7: ComOption<ComRef<'_, IGpuBufferAbi>>,
         first_elements: [u32; 8],
         ranges: NcCopyFromBufferOffset<'_, GpuDrawRange>,
-        usage: GpuBufferUsage,
+        update: GpuBufferUpdate,
         indices: NcCopyFromBufferOffset<'_, u16>,
     ) -> ComResult<ComBox<IGpuGeometryAbi>, NcStatus> {
         let inputs = [slot0, slot1, slot2, slot3, slot4, slot5, slot6, slot7].map(Option::from);
         let data = IndexData::U16(indices.as_slice());
-        self.make_geometry(resources, inputs, first_elements, ranges, Some((usage, indices.offset(), data)))
+        self.make_geometry(resources, inputs, first_elements, ranges, Some((update, indices.offset(), data)))
             .into()
     }
     fn create_indexed_geometry_u32(
@@ -322,12 +329,12 @@ impl<B: NativeResources, D: Driver<B>> IRenderEncoder for Device<B, D> {
         slot7: ComOption<ComRef<'_, IGpuBufferAbi>>,
         first_elements: [u32; 8],
         ranges: NcCopyFromBufferOffset<'_, GpuDrawRange>,
-        usage: GpuBufferUsage,
+        update: GpuBufferUpdate,
         indices: NcCopyFromBufferOffset<'_, u32>,
     ) -> ComResult<ComBox<IGpuGeometryAbi>, NcStatus> {
         let inputs = [slot0, slot1, slot2, slot3, slot4, slot5, slot6, slot7].map(Option::from);
         let data = IndexData::U32(indices.as_slice());
-        self.make_geometry(resources, inputs, first_elements, ranges, Some((usage, indices.offset(), data)))
+        self.make_geometry(resources, inputs, first_elements, ranges, Some((update, indices.offset(), data)))
             .into()
     }
     fn update_indices_u16(&mut self, geometry: ComMut<'_, IGpuGeometryAbi>, indices: NcCopyFromBufferOffset<'_, u16>) -> ComResult<(), NcStatus> {

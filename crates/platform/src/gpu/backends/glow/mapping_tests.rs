@@ -35,7 +35,7 @@ fn uploaded_resource_slots_keep_native_names_across_uploads() {
             GeometryDesc::IndexedU32 {
                 streams: &[],
                 indices: &[0; 4],
-                usage: GpuBufferUsage::Dynamic,
+                update: GpuBufferUpdate::Dynamic,
             },
             &[GpuDrawRange { first: 0, count: 4 }],
         )
@@ -68,9 +68,9 @@ fn uploaded_resource_slots_keep_native_names_across_uploads() {
         }
     }
     executor.collect().unwrap();
-    for usage in [GpuBufferUsage::Dynamic, GpuBufferUsage::Streamed] {
+    for usage in [GpuBufferUpdate::Dynamic, GpuBufferUpdate::Streamed] {
         let mut create = |desc| {
-            if usage == GpuBufferUsage::Dynamic {
+            if usage == GpuBufferUpdate::Dynamic {
                 gpu.create_dynamic_buffer(resources.as_com_ref(), desc)
             } else {
                 gpu.create_streamed_buffer(resources.as_com_ref(), desc)
@@ -84,7 +84,15 @@ fn uploaded_resource_slots_keep_native_names_across_uploads() {
             format: GpuTextureFormat::Rgba8Unorm,
             mip_count: 1,
         });
-        let slots = if usage == GpuBufferUsage::Dynamic { 1 } else { 3 };
+        let slots = if usage == GpuBufferUpdate::Dynamic { 1 } else { 3 };
+        // Hold the first dynamic versions so only the lazy spare is available.
+        // Native ownership of that spare must exclude writes until retirement.
+        let pinned = (usage == GpuBufferUpdate::Dynamic).then(|| {
+            (
+                gpu.buffer_snapshot(resources.as_com_ref(), buffer.as_com_ref()).unwrap(),
+                gpu.texture_snapshot(resources.as_com_ref(), image.as_com_ref()).unwrap(),
+            )
+        });
         let mut expected = Vec::new();
         let mut retained_versions = Vec::new();
         for fill in 1..=8u8 {
@@ -111,7 +119,7 @@ fn uploaded_resource_slots_keep_native_names_across_uploads() {
                 gl.bind_buffer(glow::UNIFORM_BUFFER, Some(backing.raw));
                 assert_eq!(
                     gl.get_buffer_parameter_i32(glow::UNIFORM_BUFFER, glow::BUFFER_USAGE) as u32,
-                    if usage == GpuBufferUsage::Dynamic {
+                    if usage == GpuBufferUpdate::Dynamic {
                         glow::DYNAMIC_DRAW
                     } else {
                         glow::STREAM_DRAW
@@ -125,7 +133,7 @@ fn uploaded_resource_slots_keep_native_names_across_uploads() {
             }
             assert_eq!(super::super::tests::read_image(&gl, &texture, 2, 2), [fill; 16]);
             drop((source, pixels));
-            if usage == GpuBufferUsage::Dynamic {
+            if usage == GpuBufferUpdate::Dynamic {
                 assert_eq!(
                     crate::gpu::testing::write_buffer(&mut gpu, buffer.as_com_mut(), 0, &[fill; 4]),
                     Err(RENDER_E_BUSY)
@@ -146,7 +154,7 @@ fn uploaded_resource_slots_keep_native_names_across_uploads() {
             crate::gpu::testing::write_buffer(&mut gpu, buffer.as_com_mut(), 0, &[fill; 4]).unwrap();
             crate::gpu::testing::write_buffer(&mut gpu, image.as_com_mut(), 0, &[fill; 4]).unwrap();
         }
-        drop((buffer, image));
+        drop((pinned, buffer, image));
         gpu.tables();
         executor.collect().unwrap();
         assert_eq!(gpu.live_bytes(resources.as_com_ref()).unwrap(), 0);
@@ -176,7 +184,7 @@ fn logical_uniform_spans_use_private_native_extents() {
     uniforms::verify_separate_stages(&mut gpu, &resources, |gpu, owner| {
         uniforms::center_pixel(gpu, &mut renderer, owner.as_com_ref())
     });
-    for usage in [GpuBufferUsage::Static, GpuBufferUsage::Dynamic, GpuBufferUsage::Streamed] {
+    for usage in [GpuBufferUpdate::Static, GpuBufferUpdate::Dynamic, GpuBufferUpdate::Streamed] {
         for members in 1..=8 {
             for offset in [0, 256] {
                 let fixture = crate::gpu::testing::uniforms::fixture(&mut gpu, &resources, members, offset, usage);

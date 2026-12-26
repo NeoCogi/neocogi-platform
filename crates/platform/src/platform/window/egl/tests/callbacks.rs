@@ -72,7 +72,7 @@ fn indexed_mesh(device: &mut ComBox<IRenderDeviceAbi>, resources: &ComArc<IRende
         GeometryDesc::IndexedU16 {
             streams: &[],
             indices: &[0, 1, 2],
-            usage: GpuBufferUsage::Dynamic,
+            update: GpuBufferUpdate::Dynamic,
         },
         &[GpuDrawRange { first: 0, count: 3 }],
     )

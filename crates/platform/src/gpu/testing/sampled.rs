@@ -245,7 +245,7 @@ pub fn zero_storage_block(gpu: &mut IRenderDeviceWrapper, resources: &ComArc<IRe
             Empty,
             [0; 8],
             NcCopyFromBufferOffset::new(0, &middle),
-            GpuBufferUsage::Streamed,
+            GpuBufferUpdate::Streamed,
             NcCopyFromBufferOffset::new(0, &[0; 9]),
         )
         .into_result()
@@ -300,7 +300,7 @@ pub fn zero_storage_block(gpu: &mut IRenderDeviceWrapper, resources: &ComArc<IRe
             Empty,
             [0; 8],
             NcCopyFromBufferOffset::new(0, &[GpuDrawRange { first: 3, count: 3 }]),
-            GpuBufferUsage::Static,
+            GpuBufferUpdate::Static,
             NcCopyFromBufferOffset::new(0, &[0, 0, 0, 0, 1, 2]),
         )
         .into_result()

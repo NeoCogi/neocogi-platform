@@ -376,7 +376,7 @@ fn indexed_texture_case(operation: GpuBlendEquation, imported: bool) {
                 first_element: 0,
             }],
             indices: &[3, 0, 1, 2, 0, 2, 3],
-            usage: GpuBufferUsage::Static,
+            update: GpuBufferUpdate::Static,
         },
         &[GpuDrawRange { first: 1, count: 6 }],
     )
@@ -987,6 +987,12 @@ fn uploaded_resource_slots_keep_native_storage_across_queue_updates() {
         )
         .into_result()
         .unwrap();
+    // Hold the first dynamic versions so only the lazy spare is available.
+    // Native ownership of that spare must exclude writes until retirement.
+    let pinned = (
+        gpu.buffer_snapshot(resources.as_com_ref(), buffer.as_com_ref()).unwrap(),
+        gpu.texture_snapshot(resources.as_com_ref(), image.as_com_ref()).unwrap(),
+    );
     let mut expected = None;
     for fill in 1..=8u8 {
         crate::gpu::testing::write_buffer(&mut gpu, buffer.as_com_mut(), 0, &[fill; 17]).unwrap();
@@ -1013,7 +1019,7 @@ fn uploaded_resource_slots_keep_native_storage_across_queue_updates() {
         crate::gpu::testing::write_buffer(&mut gpu, buffer.as_com_mut(), 0, &[fill; 4]).unwrap();
         crate::gpu::testing::write_buffer(&mut gpu, image.as_com_mut(), 0, &[fill; 4]).unwrap();
     }
-    drop((buffer, image));
+    drop((pinned, buffer, image));
     gpu.tables();
     executor.collect().unwrap();
     assert_eq!(gpu.live_bytes(resources.as_com_ref()).unwrap(), 0);

@@ -87,7 +87,7 @@ pub fn write_pixels(
     }
     let mut pixels = neocogi_com_sdk::NcOutputBuffer::new();
     let mut image = vec![0; info.desc.byte_len()?];
-    if info.usage == GpuBufferUsage::Dynamic {
+    if info.update == GpuBufferUpdate::Dynamic {
         gpu.read(buffer.as_com_ref(), pixels.output(0, image.len())).into_result()?;
         image.copy_from_slice(pixels.as_slice());
     }

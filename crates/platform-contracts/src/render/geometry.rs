@@ -29,7 +29,7 @@ pub enum GeometryDesc<'a> {
         /// Complete initial contents. Each value must fit every stream.
         indices: &'a [u16],
         /// Lifetime and update policy of the index data alone.
-        usage: GpuBufferUsage,
+        update: GpuBufferUpdate,
     },
     /// Ranges address private 32-bit index elements.
     IndexedU32 {
@@ -38,7 +38,7 @@ pub enum GeometryDesc<'a> {
         /// Complete initial contents. Each value must fit every stream.
         indices: &'a [u32],
         /// Lifetime and update policy of the index data alone.
-        usage: GpuBufferUsage,
+        update: GpuBufferUpdate,
     },
 }
 
@@ -68,7 +68,7 @@ pub fn create_geometry(
     let ranges = NcCopyFromBufferOffset::new(0, ranges);
     match desc {
         GeometryDesc::Vertices { .. } => encoder.create_geometry(resources, s0, s1, s2, s3, s4, s5, s6, s7, first, ranges),
-        GeometryDesc::IndexedU16 { usage, indices, .. } => encoder.create_indexed_geometry_u16(
+        GeometryDesc::IndexedU16 { update, indices, .. } => encoder.create_indexed_geometry_u16(
             resources,
             s0,
             s1,
@@ -80,10 +80,10 @@ pub fn create_geometry(
             s7,
             first,
             ranges,
-            usage,
+            update,
             NcCopyFromBufferOffset::new(0, indices),
         ),
-        GeometryDesc::IndexedU32 { usage, indices, .. } => encoder.create_indexed_geometry_u32(
+        GeometryDesc::IndexedU32 { update, indices, .. } => encoder.create_indexed_geometry_u32(
             resources,
             s0,
             s1,
@@ -95,7 +95,7 @@ pub fn create_geometry(
             s7,
             first,
             ranges,
-            usage,
+            update,
             NcCopyFromBufferOffset::new(0, indices),
         ),
     }

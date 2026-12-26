@@ -2,7 +2,7 @@
 //! A recording references immutable slot versions, so geometry never needs a pipeline.
 use super::*;
 use crate::gpu::command::{DrawRange, IndexBinding, IndexFormat, VertexBinding};
-use buffer::{STREAM_SLOTS, UploadBytes};
+use buffer::UploadBytes;
 
 /// One entry per physical slot. Borrowed only during construction.
 pub(crate) type VertexInputs<'a> = [Option<ComRef<'a, IGpuBufferAbi>>; 8];
@@ -37,12 +37,12 @@ impl<B: NativeResources> Geometry<B> {
     /// Validate every source before registering anything. All candidate charges
     /// unwind together if a range, index, allocation or registration fails.
     pub(crate) fn new(
-        resources: &ResourceManager<B>,
+        resources: &mut ResourceManager<B>,
         domain: Rc<ResourceGroup<B>>,
         buffers: VertexInputs<'_>,
         first_elements: [u32; 8],
         ranges: &[GpuDrawRange],
-        data: Option<(GpuBufferUsage, IndexData<'_>)>,
+        data: Option<(GpuBufferUpdate, IndexData<'_>)>,
     ) -> Result<Self, NcStatus> {
         domain.ensure_open()?;
         if ranges.is_empty() {
@@ -91,7 +91,9 @@ impl<B: NativeResources> Geometry<B> {
         }
         let mut saved = Vec::new();
         saved.try_reserve_exact(ranges.len()).map_err(|_| NC_E_OUT_OF_MEMORY)?;
-        let indices = data.map(|(usage, input)| IndexBuffer::new(&domain, usage, capacity, input)).transpose()?;
+        let indices = data
+            .map(|(update, input)| IndexBuffer::new(&domain, resources.content_key()?, update, capacity, input))
+            .transpose()?;
         saved.extend_from_slice(ranges);
         Ok(Self {
             domain,
@@ -111,10 +113,10 @@ impl<B: NativeResources> Geometry<B> {
         if data.format() != indices.format {
             return Err(NC_E_INVALID_ARG);
         }
-        if !self.domain.permissions.write_resources || indices.usage == GpuBufferUsage::Static {
+        if !self.domain.permissions.write_resources || indices.update == GpuBufferUpdate::Static {
             return Err(RENDER_E_PERMISSION);
         }
-        indices.update(first, self.capacity, data)
+        indices.patch(&self.domain.account, first, self.capacity, data)
     }
 
     /// Admission charges only a count from the immutable range table.
@@ -135,7 +137,7 @@ impl<B: NativeResources> Geometry<B> {
     #[cfg(test)]
     pub(crate) fn audit_indices(&self) -> (usize, Vec<u8>, bool) {
         let indices = self.indices.as_ref().unwrap();
-        let buffer = &indices.slots[indices.current];
+        let buffer = indices.storage.capture();
         (Rc::as_ptr(buffer) as usize, buffer.bytes.as_slice().to_vec(), buffer.dirty.get())
     }
 
@@ -249,44 +251,46 @@ struct IndexBuffer<B: NativeResources> {
     /// Fixed element count, without native padding.
     capacity: u32,
     /// Static, preserving dynamic or full streamed replacement.
-    usage: GpuBufferUsage,
-    /// Every version owns its own live-byte receipt through native retirement.
-    slots: Vec<Rc<BufferVersion<B>>>,
-    /// Last successfully initialized slot.
-    current: usize,
+    update: GpuBufferUpdate,
+    /// Captures pin only the revision visible at draw time.
+    storage: VersionedStorage<BufferVersion<B>>,
 }
 
 impl<B: NativeResources> IndexBuffer<B> {
-    /// Reserve the complete storage budget before reading the input.
-    fn new(domain: &ResourceGroup<B>, usage: GpuBufferUsage, vertices: Option<u32>, data: IndexData<'_>) -> Result<Self, NcStatus> {
-        let count = match usage {
-            GpuBufferUsage::Streamed => STREAM_SLOTS,
-            GpuBufferUsage::Static | GpuBufferUsage::Dynamic => 1,
-            _ => return Err(NC_E_INVALID_ARG),
-        };
+    /// A typed initial payload is mandatory. GPU writers cannot bypass index admission.
+    fn new(domain: &ResourceGroup<B>, key: ContentKey, update: GpuBufferUpdate, vertices: Option<u32>, data: IndexData<'_>) -> Result<Self, NcStatus> {
         let capacity = data.capacity()?;
         let len = capacity as usize * data.width();
-        let mut slots = Vec::new();
-        slots.try_reserve_exact(count).map_err(|_| NC_E_OUT_OF_MEMORY)?;
-        for _ in 0..count {
-            let charge = Rc::new(domain.account.bytes(len)?);
-            let bytes = VersionBytes::Upload(UploadBytes::new(len)?);
-            slots.push(BufferVersion::linear(domain, LinearRole::Index, usage, bytes, charge));
-        }
-        data.validate(vertices)?;
-        data.copy_to(BufferVersion::writable(&mut slots[0])?);
+        let storage = VersionedStorage::new(
+            update,
+            len,
+            || {
+                let charge = Rc::new(domain.account.bytes(len)?);
+                let mut bytes = UploadBytes::new(len)?;
+                data.validate(vertices)?;
+                data.copy_to(bytes.bytes_mut());
+                Ok(BufferVersion::linear(
+                    domain,
+                    key,
+                    LinearRole::Index,
+                    update,
+                    VersionBytes::Upload(bytes),
+                    charge,
+                ))
+            },
+            &domain.account,
+        )?;
         Ok(Self {
             format: data.format(),
             capacity,
-            usage,
-            slots,
-            current: 0,
+            update,
+            storage,
         })
     }
 
     /// Validate the replacement slice before modifying any slot. Untouched
     /// dynamic elements were already validated against the same capacity.
-    fn update(&mut self, first: u64, vertices: Option<u32>, data: IndexData<'_>) -> Result<(), NcStatus> {
+    fn patch(&mut self, account: &Rc<Account>, first: u64, vertices: Option<u32>, data: IndexData<'_>) -> Result<(), NcStatus> {
         let end = first
             .checked_add(data.len() as u64)
             .filter(|&end| end <= u64::from(self.capacity))
@@ -294,22 +298,10 @@ impl<B: NativeResources> IndexBuffer<B> {
         if data.len() == 0 {
             return Ok(());
         }
-        let slot = (0..self.slots.len())
-            .map(|n| (self.current + n) % self.slots.len())
-            .find(|&i| BufferVersion::idle(&self.slots[i]))
-            .ok_or(RENDER_E_BUSY)?;
         data.validate(vertices)?;
         let start = first as usize * data.width();
         let end = end as usize * data.width();
-        let bytes = BufferVersion::writable(&mut self.slots[slot])?;
-        if self.usage == GpuBufferUsage::Streamed {
-            bytes[..start].fill(0);
-            bytes[end..].fill(0);
-        }
-        data.copy_to(&mut bytes[start..end]);
-        self.slots[slot].changed();
-        self.current = slot;
-        Ok(())
+        self.storage.patch(account, |bytes| data.copy_to(&mut bytes[start..end]))
     }
 
     /// Capture exactly the version visible at draw admission.
@@ -317,7 +309,7 @@ impl<B: NativeResources> IndexBuffer<B> {
         IndexBinding {
             format: self.format,
             offset: 0,
-            buffer: self.slots[self.current].clone(),
+            buffer: self.storage.capture().clone(),
         }
     }
 }

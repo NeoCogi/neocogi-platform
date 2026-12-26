@@ -65,7 +65,7 @@ fn distinct_streams_use_the_tightest_remaining_record_count() {
         ];
         let desc = GeometryDesc::IndexedU16 {
             streams: &streams,
-            usage: GpuBufferUsage::Static,
+            update: GpuBufferUpdate::Static,
             indices: &[0, 0, index],
         };
         assert_eq!(create_geometry(gpu.encoder(), r.as_com_ref(), desc, TRIANGLE).err(), error);
@@ -142,7 +142,7 @@ fn sparse_shared_streams_bound_all_indices_and_dynamic_writes_are_atomic() {
     ];
     let desc = |indices| GeometryDesc::IndexedU16 {
         streams: &streams,
-        usage: GpuBufferUsage::Dynamic,
+        update: GpuBufferUpdate::Dynamic,
         indices,
     };
     let prior = gpu.live_bytes(r.as_com_ref()).unwrap();
@@ -156,12 +156,26 @@ fn sparse_shared_streams_bound_all_indices_and_dynamic_writes_are_atomic() {
     crate::gpu::testing::write_buffer(&mut gpu, v.as_com_mut(), 1, &[7]).unwrap();
     drop(v);
     let before = snapshot(&mut gpu, &a);
+    assert_eq!(before.key.revision, 0);
+    gpu.update_indices_u16(a.as_com_mut(), NcCopyFromBufferOffset::new(0, &[2]))
+        .into_result()
+        .unwrap();
+    let second = snapshot(&mut gpu, &a);
+    assert_eq!(second.key.storage, before.key.storage);
+    assert_eq!(second.key.revision, 1);
+    assert_eq!(second.bytes.as_slice(), &[2, 0, 1, 0, 2, 0, 3, 0]);
+    assert_eq!(before.bytes.as_slice(), &[0, 0, 1, 0, 2, 0, 3, 0]);
     assert_eq!(gpu.update_indices_u16(a.as_com_mut(), NcCopyFromBufferOffset::new(4, &[])), ComResult::Ok(()));
     assert_eq!(
         gpu.update_indices_u16(a.as_com_mut(), NcCopyFromBufferOffset::new(0, &[2])),
         ComResult::Err(RENDER_E_BUSY)
     );
     drop(before);
+    gpu.update_indices_u16(a.as_com_mut(), NcCopyFromBufferOffset::new(0, &[0]))
+        .into_result()
+        .unwrap();
+    assert_eq!(snapshot(&mut gpu, &a).key.revision, 2);
+    drop(second);
     for (first, data, status) in [
         (1, &[3u16, 2, 4][..], NC_E_OUT_OF_RANGE),
         (1, &[2, u16::MAX], NC_E_INVALID_ARG),
@@ -177,7 +191,8 @@ fn sparse_shared_streams_bound_all_indices_and_dynamic_writes_are_atomic() {
         gpu.update_indices_u32(a.as_com_mut(), NcCopyFromBufferOffset::new(0, &[0])),
         ComResult::Err(NC_E_INVALID_ARG)
     );
-    assert!(!snapshot(&mut gpu, &a).dirty.get());
+    assert!(snapshot(&mut gpu, &a).dirty.get());
+    assert_eq!(snapshot(&mut gpu, &a).key.revision, 2);
     assert_eq!(snapshot(&mut gpu, &a).bytes.as_slice(), &[0, 0, 1, 0, 2, 0, 3, 0]);
     gpu.update_indices_u16(a.as_com_mut(), NcCopyFromBufferOffset::new(1, &[3, 0]))
         .into_result()
@@ -198,7 +213,7 @@ fn streamed_indices_preserve_captures_and_reuse_retired_slots() {
         GeometryDesc::IndexedU32 {
             streams: &[],
             indices: &[0xff_ffff, 1, 2],
-            usage: GpuBufferUsage::Streamed,
+            update: GpuBufferUpdate::Streamed,
         },
         TRIANGLE,
     )
@@ -268,7 +283,7 @@ fn construction_limits_permissions_and_revocation_apply_to_both_widths() {
         (&[], NC_E_INVALID_ARG),
     ] {
         assert!(matches!(create_geometry(gpu.encoder(),r.as_com_ref(),GeometryDesc::IndexedU32 {
-            streams:&[], indices:data, usage:GpuBufferUsage::Static
+            streams:&[], indices:data, update:GpuBufferUpdate::Static
         },TRIANGLE),Err(e) if e==error));
     }
     for ranges in [&[][..], &[GpuDrawRange { first: u32::MAX, count: 1 }], &[GpuDrawRange { first: 1, count: 3 }]] {
@@ -279,7 +294,7 @@ fn construction_limits_permissions_and_revocation_apply_to_both_widths() {
                 GeometryDesc::IndexedU16 {
                     streams: &[],
                     indices: &[0, 1, 2],
-                    usage: GpuBufferUsage::Streamed
+                    update: GpuBufferUpdate::Streamed
                 },
                 ranges
             )
@@ -293,7 +308,7 @@ fn construction_limits_permissions_and_revocation_apply_to_both_widths() {
         GeometryDesc::IndexedU16 {
             streams: &[],
             indices: &[0, 1, 2],
-            usage: GpuBufferUsage::Dynamic,
+            update: GpuBufferUpdate::Dynamic,
         },
         TRIANGLE,
     )
@@ -304,7 +319,7 @@ fn construction_limits_permissions_and_revocation_apply_to_both_widths() {
         GeometryDesc::IndexedU32 {
             streams: &[],
             indices: &[0, 1, 2],
-            usage: GpuBufferUsage::Streamed,
+            update: GpuBufferUpdate::Streamed,
         },
         TRIANGLE,
     )
@@ -355,13 +370,13 @@ fn invalid_creation_offsets_still_discard_an_abandoned_frame() {
 
         let group = r.as_com_ref();
         let ranges = NcCopyFromBufferOffset::new(range_offset, TRIANGLE);
-        let usage = GpuBufferUsage::Static;
+        let update = GpuBufferUpdate::Static;
         let result = if wide {
             let indices = NcCopyFromBufferOffset::new(index_offset, &[0, 1, 2]);
-            gpu.create_indexed_geometry_u32(group, Empty, Empty, Empty, Empty, Empty, Empty, Empty, Empty, [0; 8], ranges, usage, indices)
+            gpu.create_indexed_geometry_u32(group, Empty, Empty, Empty, Empty, Empty, Empty, Empty, Empty, [0; 8], ranges, update, indices)
         } else {
             let indices = NcCopyFromBufferOffset::new(index_offset, &[0, 1, 2]);
-            gpu.create_indexed_geometry_u16(group, Empty, Empty, Empty, Empty, Empty, Empty, Empty, Empty, [0; 8], ranges, usage, indices)
+            gpu.create_indexed_geometry_u16(group, Empty, Empty, Empty, Empty, Empty, Empty, Empty, Empty, [0; 8], ranges, update, indices)
         };
         assert!(matches!(result, ComResult::Err(NC_E_INVALID_ARG)));
         assert_eq!(
@@ -389,7 +404,7 @@ fn constructor_checks_offsets_roles_authority_and_failed_registration() {
         .unwrap();
     let account = gpu.domain(r.as_com_ref()).unwrap().account.clone();
     let prior = account.live_bytes();
-    let mut attempt = |resources, buffer, first, ranges, indices, usage| {
+    let mut attempt = |resources, buffer, first, ranges, indices, update| {
         gpu.create_indexed_geometry_u16(
             resources,
             Stream(buffer),
@@ -402,24 +417,29 @@ fn constructor_checks_offsets_roles_authority_and_failed_registration() {
             Empty,
             first,
             NcCopyFromBufferOffset::new(ranges, TRIANGLE),
-            usage,
+            update,
             NcCopyFromBufferOffset::new(indices, &[0, 1, 2]),
         )
         .into_result()
         .err()
     };
-    let usage = GpuBufferUsage::Static;
-    assert_eq!(attempt(foreign.as_com_ref(), v.as_com_ref(), [0; 8], 0, 0, usage), Some(RENDER_E_OWNER));
-    assert_eq!(attempt(r.as_com_ref(), u.as_com_ref(), [0; 8], 0, 0, usage), Some(NC_E_INVALID_ARG));
-    for (first, range_offset, data_offset, mode) in [([0; 8], 1, 0, usage), ([0; 8], 0, 1, usage), ([0, 1, 0, 0, 0, 0, 0, 0], 0, 0, usage)] {
+    let update = GpuBufferUpdate::Static;
+    assert_eq!(attempt(foreign.as_com_ref(), v.as_com_ref(), [0; 8], 0, 0, update), Some(RENDER_E_OWNER));
+    assert_eq!(attempt(r.as_com_ref(), u.as_com_ref(), [0; 8], 0, 0, update), Some(NC_E_INVALID_ARG));
+    for (first, range_offset, data_offset, mode) in [([0; 8], 1, 0, update), ([0; 8], 0, 1, update), ([0, 1, 0, 0, 0, 0, 0, 0], 0, 0, update)] {
         assert_eq!(
             attempt(r.as_com_ref(), v.as_com_ref(), first, range_offset, data_offset, mode),
             Some(NC_E_INVALID_ARG)
         );
     }
+    // A valid GPU-only policy would bypass validation of index elements.
+    assert_eq!(
+        attempt(r.as_com_ref(), v.as_com_ref(), [0; 8], 0, 0, GpuBufferUpdate::Device),
+        Some(NC_E_INVALID_ARG)
+    );
     // An invalid enum discriminant is rejected by generated decoding before dispatch.
     assert_eq!(
-        attempt(r.as_com_ref(), v.as_com_ref(), [0; 8], 0, 0, GpuBufferUsage(99)),
+        attempt(r.as_com_ref(), v.as_com_ref(), [0; 8], 0, 0, GpuBufferUpdate(99)),
         Some(neocogi_com_sdk::NC_E_INVALID_TAG)
     );
     let stream = VertexStream {
@@ -442,7 +462,7 @@ fn constructor_checks_offsets_roles_authority_and_failed_registration() {
             GeometryDesc::IndexedU32 {
                 streams: &[stream],
                 indices: &[0, 1, 2],
-                usage: GpuBufferUsage::Streamed
+                update: GpuBufferUpdate::Streamed
             },
             TRIANGLE
         ),
@@ -473,7 +493,7 @@ fn each_geometry_reservation_rolls_back_and_temporary_meshes_reuse_their_budget(
         let desc = || GeometryDesc::IndexedU16 {
             streams: &[],
             indices: &[0, 1, 2],
-            usage: GpuBufferUsage::Streamed,
+            update: GpuBufferUpdate::Streamed,
         };
         for _ in 0..128 {
             VALIDATED.set(0);
@@ -529,4 +549,54 @@ fn geometry_requires_registration_even_with_the_matching_driver_identity() {
         device.update_indices_u32(direct.as_com_mut(), NcCopyFromBufferOffset::new(0, &[])),
         ComResult::Err(RENDER_E_STATE)
     );
+}
+
+/// No maintenance call may be necessary between dropping the last owner and
+/// an update that needs exactly its byte quota for the spare.
+#[test]
+fn dynamic_spares_reclaim_dropped_bytes_before_admission() {
+    let mut gpu = Fixture::new(Core::new()).unwrap();
+    for indices in [false, true] {
+        let metadata = if indices {
+            size_of::<[Option<Stream>; 8]>() + std::mem::size_of_val(TRIANGLE)
+        } else {
+            0
+        };
+        let limit = metadata as u64 + 12;
+        let group = gpu
+            .group(RenderGroupLimits { live_bytes: limit, ..Default::default() }, Default::default())
+            .unwrap();
+        let r = group.resources().into_result().unwrap();
+        let other = gpu
+            .create_dynamic_buffer(r.as_com_ref(), GpuBufferDesc::Uniform { byte_len: 6 })
+            .into_result()
+            .unwrap();
+        if indices {
+            let desc = GeometryDesc::IndexedU16 {
+                streams: &[],
+                indices: &[0, 1, 2],
+                update: GpuBufferUpdate::Dynamic,
+            };
+            let mut mesh = create_geometry(gpu.encoder(), r.as_com_ref(), desc, TRIANGLE).unwrap();
+            let captured = snapshot(&mut gpu, &mesh);
+            assert_eq!(gpu.live_bytes(r.as_com_ref()).unwrap(), limit);
+            drop(other);
+            gpu.update_indices_u16(mesh.as_com_mut(), NcCopyFromBufferOffset::new(0, &[2]))
+                .into_result()
+                .unwrap();
+            assert_eq!(captured.bytes.as_slice(), &[0, 0, 1, 0, 2, 0]);
+            assert_eq!(gpu.live_bytes(r.as_com_ref()).unwrap(), limit);
+        } else {
+            let mut buffer = gpu
+                .create_dynamic_buffer(r.as_com_ref(), GpuBufferDesc::Uniform { byte_len: 6 })
+                .into_result()
+                .unwrap();
+            let captured = gpu.buffer_snapshot(r.as_com_ref(), buffer.as_com_ref()).unwrap();
+            assert_eq!(gpu.live_bytes(r.as_com_ref()).unwrap(), limit);
+            drop(other);
+            gpu.upload(buffer.as_com_mut(), NcCopyFromBufferOffset::new(2, &[9])).into_result().unwrap();
+            assert_eq!(captured.bytes.as_slice(), &[0; 6]);
+            assert_eq!(gpu.live_bytes(r.as_com_ref()).unwrap(), limit);
+        }
+    }
 }

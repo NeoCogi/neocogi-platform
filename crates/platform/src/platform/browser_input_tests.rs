@@ -537,20 +537,20 @@ async fn browser_texture_refresh(
     use web_sys::WebGl2RenderingContext as WebGl;
     // SAFETY: this private test buffer belongs to the live context and is deleted after all cases.
     let unpack = unsafe { gl.create_buffer().unwrap() };
-    for usage in [GpuBufferUsage::Dynamic, GpuBufferUsage::Streamed] {
+    for update in [GpuBufferUpdate::Dynamic, GpuBufferUpdate::Streamed] {
         let desc = GpuBufferDesc::Texture {
             size: Size { width: 2, height: 2 },
             format: GpuTextureFormat::Rgba8Unorm,
             mip_count: 1,
         };
-        let mut buffer = if usage == GpuBufferUsage::Dynamic {
+        let mut buffer = if update == GpuBufferUpdate::Dynamic {
             gpu.create_dynamic_buffer(resources.as_com_ref(), desc)
         } else {
             gpu.create_streamed_buffer(resources.as_com_ref(), desc)
         }
         .into_result()
         .unwrap();
-        let slots = if usage == GpuBufferUsage::Dynamic { 1 } else { 3 };
+        let slots = if update == GpuBufferUpdate::Dynamic { 2 } else { 3 };
         let mut names = Vec::new();
         let mut retained_versions = Vec::new();
         for fill in 1..=8u8 {
@@ -631,7 +631,7 @@ async fn browser_texture_refresh(
                 let mut pixels = [0; 16];
                 gl.read_pixels(0, 0, 2, 2, glow::RGBA, glow::UNSIGNED_BYTE, glow::PixelPackData::Slice(Some(&mut pixels)));
                 assert_eq!(gl.get_error(), glow::NO_ERROR);
-                assert_eq!(pixels, bytes, "usage={usage:?}, upload={fill}");
+                assert_eq!(pixels, bytes, "update={update:?}, upload={fill}");
                 gl.bind_framebuffer(glow::READ_FRAMEBUFFER, None);
                 gl.delete_framebuffer(framebuffer);
             }
@@ -700,12 +700,12 @@ async fn canonical_browser_derivatives() {
     });
     // Strict WebGL validates the complete native std140 block, unlike lenient native drivers.
     // Exercise the real compiler, COM buffer/pipeline/recording and actual renderer path.
-    for usage in [GpuBufferUsage::Static, GpuBufferUsage::Dynamic, GpuBufferUsage::Streamed] {
+    for update in [GpuBufferUpdate::Static, GpuBufferUpdate::Dynamic, GpuBufferUpdate::Streamed] {
         for members in 1..=8 {
             for offset in [0, 256] {
-                let fixture = crate::gpu::testing::uniforms::fixture(&mut gpu, &resources, members, offset, usage);
+                let fixture = crate::gpu::testing::uniforms::fixture(&mut gpu, &resources, members, offset, update);
                 let pixel = uniforms::center_pixel(&mut gpu, &mut renderer, fixture.block.as_com_ref());
-                assert_eq!(pixel, [255, 0, 0, 255], "members={members}, offset={offset}, usage={usage:?}");
+                assert_eq!(pixel, [255, 0, 0, 255], "members={members}, offset={offset}, update={update:?}");
             }
         }
     }

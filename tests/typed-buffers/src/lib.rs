@@ -105,7 +105,7 @@ mod tests {
                     first_element: 1,
                 }],
                 indices: &[0, 1, 2],
-                usage: GpuBufferUsage::Static,
+                update: GpuBufferUpdate::Static,
             },
             &[GpuDrawRange { first: 0, count: 3 }],
         )

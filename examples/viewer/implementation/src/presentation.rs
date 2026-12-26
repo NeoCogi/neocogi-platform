@@ -326,7 +326,7 @@ impl Graphics {
             let geometry = create_geometry(
                 encoder.as_com_mut(),
                 resources.as_com_ref(),
-                GeometryDesc::IndexedU32 { streams: &streams, indices: &primitive.indices, usage: GpuBufferUsage::Static },
+                GeometryDesc::IndexedU32 { streams: &streams, indices: &primitive.indices, update: GpuBufferUpdate::Static },
                 &[GpuDrawRange { first: 0, count }],
             )?;
             meshes.push(Mesh {

@@ -15,7 +15,7 @@ pub struct Fixture {
 
 /// Compile and record a scalar-member block ending exactly at public capacity.
 /// The final member supplies red=1; a prefix before an offset binding contains sentinel bytes.
-pub fn fixture(gpu: &mut IRenderDeviceWrapper, resources: &ComArc<IRenderResourcesAbi>, members: u32, offset: u64, usage: GpuBufferUsage) -> Fixture {
+pub fn fixture(gpu: &mut IRenderDeviceWrapper, resources: &ComArc<IRenderResourcesAbi>, members: u32, offset: u64, update: GpuBufferUpdate) -> Fixture {
     assert!((1..=8).contains(&members));
     let fields = (0..members).map(|index| format!("(v{index} f32)")).collect::<String>();
     let source = Bytes::source(
@@ -67,22 +67,22 @@ pub fn fixture(gpu: &mut IRenderDeviceWrapper, resources: &ComArc<IRenderResourc
     let mut bytes = vec![0xa5; capacity as usize];
     bytes[offset as usize..].fill(0);
     bytes[capacity as usize - 4..].copy_from_slice(&1f32.to_le_bytes());
-    let buffer = match usage {
-        GpuBufferUsage::Static => gpu
+    let buffer = match update {
+        GpuBufferUpdate::Static => gpu
             .create_static_buffer(resources.as_com_ref(), desc, Bytes::source(bytes.clone()).as_com_ref())
             .into_result()
             .unwrap(),
-        GpuBufferUsage::Dynamic => {
+        GpuBufferUpdate::Dynamic => {
             let mut buffer = gpu.create_dynamic_buffer(resources.as_com_ref(), desc).into_result().unwrap();
             gpu.upload(buffer.as_com_mut(), NcCopyFromBufferOffset::new(0, &bytes)).into_result().unwrap();
             buffer
         }
-        GpuBufferUsage::Streamed => {
+        GpuBufferUpdate::Streamed => {
             let mut buffer = gpu.create_streamed_buffer(resources.as_com_ref(), desc).into_result().unwrap();
             gpu.upload(buffer.as_com_mut(), NcCopyFromBufferOffset::new(0, &bytes)).into_result().unwrap();
             buffer
         }
-        _ => panic!("fixture usage must be known"),
+        _ => panic!("fixture update must be known"),
     };
     let mut read = NcOutputBuffer::new();
     gpu.read(buffer.as_com_ref(), read.output(0, capacity as usize)).into_result().unwrap();

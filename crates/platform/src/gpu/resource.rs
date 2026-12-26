@@ -2,6 +2,8 @@
 //! A handle owns a lifetime marker. The manager owns the mutable storage.
 //! Recorded draws keep only the exact immutable versions that they use.
 mod buffer;
+mod storage;
+use storage::{ContentKey, VersionedStorage};
 mod geometry;
 #[cfg(test)]
 pub(crate) use geometry::VALIDATED;
@@ -271,6 +273,8 @@ pub(crate) struct SurfaceRecord<B: NativeResources> {
 
 /// No device reference or execution facilities. Each table is local to its owner.
 pub(crate) struct ResourceManager<B: NativeResources> {
+    /// Device-local monotonically allocated storage identities. Never reused on collection.
+    last_storage: u64,
     /// Controllers and delegated handles share the same account and permissions.
     groups: Table<IRenderResourcesAbi, Rc<ResourceGroup<B>>>,
     /// Public buffer authority expires independently of logical vertex storage.
@@ -344,6 +348,7 @@ impl<B: NativeResources> ResourceManager<B> {
     /// Empty CPU tables require no renderer or driver identity.
     pub(crate) fn new() -> Self {
         Self {
+            last_storage: 0,
             groups: Table::default(),
             buffers: Table::default(),
             vertices: Table::default(),
@@ -357,6 +362,11 @@ impl<B: NativeResources> ResourceManager<B> {
             frames: Table::default(),
             views: Table::default(),
         }
+    }
+    /// Consume an identity before constructing storage. A failed admission leaves a gap.
+    pub(crate) fn content_key(&mut self) -> Result<ContentKey, NcStatus> {
+        self.last_storage = self.last_storage.checked_add(1).ok_or(NC_E_OUT_OF_RANGE)?;
+        Ok(ContentKey { storage: self.last_storage, revision: 0 })
     }
     /// Inject a failure before installing either half of a vertex registration.
     #[cfg(test)]
@@ -446,13 +456,14 @@ impl<B: NativeResources> ResourceManager<B> {
 
         let owner = domain.account.resource()?;
         let current = Rc::new(TextureVersion::<B> {
+            key: self.content_key()?,
             core: domain.target.core.clone(),
             native: NativeSlot::default(),
             desc,
             contents: TextureContents::Imported { image },
             charge: Rc::new(domain.account.bytes(len)?),
             dirty: Cell::new(false),
-            usage: GpuBufferUsage::Static,
+            update: GpuBufferUpdate::Static,
         });
 
         self.register_buffer(identity, BufferObject::imported(domain, current, owner))
@@ -583,12 +594,14 @@ pub enum LinearRole {
 
 /// Immutable buffer version owns its native realization, with no native-to-version back-reference.
 pub struct BufferVersion<B: NativeResources> {
+    /// Unambiguous even when a completed allocation is rewritten in place.
+    pub(crate) key: ContentKey,
     /// Fixes compatible native device/context before first realization.
     pub(crate) core: Rc<B::Core>,
     /// Fixed native target. Logical length is the initialized byte length.
     role: LinearRole,
     /// Native allocation policy is fixed independently of the role.
-    pub(crate) usage: GpuBufferUsage,
+    pub(crate) update: GpuBufferUpdate,
     /// A completed write refreshes existing native storage before its next use.
     dirty: Cell<bool>,
     /// Initialized fixed contents, immutable while any draw or native owner retains this slot.
@@ -600,12 +613,14 @@ pub struct BufferVersion<B: NativeResources> {
 }
 /// Immutable sampled version owns either initialized pixels or a directly shared native image.
 pub struct TextureVersion<B: NativeResources> {
+    /// Unambiguous even when a completed allocation is rewritten in place.
+    pub(crate) key: ContentKey,
     /// Driver compatibility/lifetime independent of logical domain admission.
     pub(crate) core: Rc<B::Core>,
     /// Complete admitted logical sampled-image shape.
     pub(crate) desc: GpuTextureInfo,
     /// Native image update policy matches the public texture-role buffer.
-    pub(crate) usage: GpuBufferUsage,
+    pub(crate) update: GpuBufferUpdate,
     /// Complete authored pixels changed after the previous concrete upload.
     dirty: Cell<bool>,
     /// Import keeps no public image COM capability, numeric key, or renderer facade.
@@ -788,8 +803,8 @@ mod permissions_tests;
 
 impl<B: crate::gpu::native::NativeResources> BufferVersion<B> {
     /// Fixed creation/update policy used by native allocation hints.
-    pub fn usage(&self) -> GpuBufferUsage {
-        self.usage
+    pub fn update(&self) -> GpuBufferUpdate {
+        self.update
     }
     /// Selects a native upload target independently of the public descriptor.
     pub fn role(&self) -> LinearRole {
@@ -803,8 +818,8 @@ impl<B: crate::gpu::native::NativeResources> BufferVersion<B> {
 
 impl<B: crate::gpu::native::NativeResources> TextureVersion<B> {
     /// Fixed image upload policy determines retained reusable staging capacity.
-    pub fn usage(&self) -> GpuBufferUsage {
-        self.usage
+    pub fn update(&self) -> GpuBufferUpdate {
+        self.update
     }
     /// Reads the admitted desc without granting mutation authority.
     pub fn desc(&self) -> GpuTextureInfo {

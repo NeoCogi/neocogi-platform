@@ -39,10 +39,10 @@ fn buffer_layout(source: &BufferVersion) -> Result<(u32, u32, i32), String> {
         LinearRole::Index => glow::ELEMENT_ARRAY_BUFFER,
         LinearRole::Uniform => glow::UNIFORM_BUFFER,
     };
-    let hint = match source.usage() {
-        GpuBufferUsage::Static => glow::STATIC_DRAW,
-        GpuBufferUsage::Dynamic => glow::DYNAMIC_DRAW,
-        GpuBufferUsage::Streamed => glow::STREAM_DRAW,
+    let hint = match source.update() {
+        GpuBufferUpdate::Static => glow::STATIC_DRAW,
+        GpuBufferUpdate::Dynamic => glow::DYNAMIC_DRAW,
+        GpuBufferUpdate::Streamed => glow::STREAM_DRAW,
         _ => return Err("invalid buffer usage".into()),
     };
     let len = source.bytes().as_slice().len();

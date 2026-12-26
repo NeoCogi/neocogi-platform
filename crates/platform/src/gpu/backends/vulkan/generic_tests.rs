@@ -770,7 +770,7 @@ fn indexed_texture_case(operation: GpuBlendEquation, imported: bool) {
                 first_element: 0,
             }],
             indices: &[3, 0, 1, 2, 0, 2, 3],
-            usage: GpuBufferUsage::Static,
+            update: GpuBufferUpdate::Static,
         },
         &[GpuDrawRange { first: 1, count: 6 }],
     )
@@ -1471,6 +1471,12 @@ fn uploaded_buffers_and_textures_reuse_their_own_native_allocations() {
         )
         .into_result()
         .unwrap();
+    // Hold the first dynamic versions so only the lazy spare is available.
+    // Native ownership of that spare must exclude writes until retirement.
+    let pinned = (
+        gpu.buffer_snapshot(resources.as_com_ref(), buffer.as_com_ref()).unwrap(),
+        gpu.texture_snapshot(resources.as_com_ref(), image.as_com_ref()).unwrap(),
+    );
     let mut handles = None;
     for fill in 1..=8u8 {
         crate::gpu::testing::write_buffer(&mut gpu, buffer.as_com_mut(), 0, &[fill; 16]).unwrap();
@@ -1513,7 +1519,7 @@ fn uploaded_buffers_and_textures_reuse_their_own_native_allocations() {
         crate::gpu::testing::write_buffer(&mut gpu, buffer.as_com_mut(), 0, &[fill; 4]).unwrap();
         crate::gpu::testing::write_buffer(&mut gpu, image.as_com_mut(), 0, &[fill; 4]).unwrap();
     }
-    drop((buffer, image));
+    drop((pinned, buffer, image));
     gpu.tables();
     executor.collect().unwrap();
     assert_eq!(core.live_allocations(), 0);
@@ -1543,6 +1549,8 @@ fn uncertain_texture_rewrites_exclude_uploads_and_other_compatible_executors() {
             .into_result()
             .unwrap();
         let rect = Rect { x: 0, y: 0, width: 2, height: 2 };
+        // Leave only one writable version while the native rewrite is outstanding.
+        let pinned = gpu.texture_snapshot(resources.as_com_ref(), image.as_com_ref()).unwrap();
         crate::gpu::testing::write_pixels(&mut gpu, image.as_com_mut(), rect, &[1; 16]).unwrap();
         let first = gpu.texture_snapshot(resources.as_com_ref(), image.as_com_ref()).unwrap();
         let native = first
@@ -1588,7 +1596,7 @@ fn uncertain_texture_rewrites_exclude_uploads_and_other_compatible_executors() {
             })
             .unwrap();
         assert_eq!(native.native.raw, handle);
-        drop((native, changed, image));
+        drop((pinned, native, changed, image));
         gpu.maintain().unwrap();
         compatible.collect().unwrap();
         assert_eq!(core.live_allocations(), 0);

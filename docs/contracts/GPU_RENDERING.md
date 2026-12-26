@@ -118,14 +118,22 @@ storage and group again before registration. A failed read, changed length,
 revocation or registration failure releases the candidate and its charges.
 Native allocation stays lazy for healthy buffers.
 
-Dynamic buffers reserve one preserving slot. Streamed buffers reserve three
-replacement slots, covering two queued frames plus a CPU writer. Slot count is
-an explicit bounded baseline policy, not an idle pool of arbitrary objects. A
-streamed write zeroes all unselected bytes/pixels, including shorter update tails.
-Every slot's full logical capacity is charged once at creation; no mapping
-scratch area or unbounded idle pool is reserved. Native destination
-storage is realized lazily once per slot and refreshed in place. Capacity changes
-require creating a new public buffer; ordinary writes do not create one.
+`GpuBufferUpdate` controls who writes a resource and how updates preserve data.
+Dynamic buffers start with one charged backing and reserve metadata for two.
+A write reuses the current backing when idle. If that backing is pinned,
+the writer copies the current contents into the spare and patches it. The
+first such write allocates the spare and charges its full size against the
+group. Excess live bytes return `NC_E_OUT_OF_RANGE`. Both backings remain
+available until the resource is released. Streamed buffers reserve and
+charge three replacement slots up front. Each streamed write initializes
+all unselected bytes to zero. Static buffers have one read-only version.
+
+Linear bytes, texture pixels and geometry indices use the same protocol.
+Every version has a device-local storage ID and a revision. Successful
+nonempty writes advance the revision exactly once, even if the native
+allocation is reused. An exhausted counter rejects the write before mutation.
+Captured versions keep their exact bytes and charges. Native destination
+storage is realized lazily per slot and refreshed in place.
 
 `encoder.upload(buffer, data)` copies bytes synchronously at the slice argument's
 logical byte offset. `encoder.read(buffer, output)` fills exactly the requested output
@@ -304,7 +312,8 @@ released as soon as the device collects the geometry.
 
 Creation initializes the full slice even without `write_resources`.
 Subsequent writes require that permission. A static mesh rejects all index
-writes. Dynamic indices use one slot and preserve untouched values. Streamed
+writes. `GpuBufferUpdate::Device` is invalid for geometry indices because
+all index values must pass CPU validation. Dynamic indices preserve untouched values across both slots. Streamed
 indices use three slots and zero all values outside the replacement. Empty
 writes still check authority, width and offset and leave the version alone.
 A nonempty write requires an idle slot. Busy or invalid writes preserve
@@ -317,7 +326,7 @@ width, ranges or stream membership requires a new geometry.
 | Closed group, expired required binding or dropped frame | `NC_E_DROPPED` |
 | Missing stream or pipeline, procedural draw with streams, index update on direct geometry | `RENDER_E_STATE` |
 | Duplicate or extra stream, wrong role, stride or width, restart marker, empty initial indices or range list, nonzero creation slice offset | `NC_E_INVALID_ARG` |
-| Unknown usage tag rejected by the generated decoder before dispatch | `NC_E_INVALID_TAG` |
+| Unknown update tag rejected by the generated decoder before dispatch | `NC_E_INVALID_TAG` |
 | Invalid element, base, ordinal, extent, arithmetic or quota | `NC_E_OUT_OF_RANGE` |
 | Static indices or missing write permission | `RENDER_E_PERMISSION` |
 | All eligible versions still in use | `RENDER_E_BUSY` |
@@ -346,7 +355,7 @@ declare those attributes at offsets 0 and 12 with stride 16.
 ```rust,no_run
 use neocogi_com_sdk::{ComArc, ComBox, ComMut, NcCopyFromBufferOffset, NcStatus};
 use neocogi_platform_contracts::render::{
-    abi::{GpuBufferUsage, GpuDrawRange, IGpuGeometryAbi, IRenderEncoderAbi, IRenderResourcesAbi, IRenderViewAbi},
+    abi::{GpuBufferUpdate, GpuDrawRange, IGpuGeometryAbi, IRenderEncoderAbi, IRenderResourcesAbi, IRenderViewAbi},
     geometry::{create_geometry, GeometryDesc, VertexStream},
     buffer::{GpuElement, TypedGpuBuffer, TypedGpuBufferDesc, TypedGpuBufferFactory},
 };
@@ -395,13 +404,13 @@ fn create_quad(
         GeometryDesc::IndexedU16 {
             streams: &streams,
             indices: &[0, 1, 2, 2, 3, 0],
-            usage: GpuBufferUsage::Dynamic,
+            update: GpuBufferUpdate::Dynamic,
         },
         &[GpuDrawRange { first: 0, count: 3 }, GpuDrawRange { first: 3, count: 3 }],
     )
 }
 
-/// Replace the second triangle while the dynamic slot is idle.
+/// Replace the second triangle while either dynamic slot is available.
 fn change_triangle(
     mut encoder: ComMut<'_, IRenderEncoderAbi>,
     mesh: &mut ComBox<IGpuGeometryAbi>,
@@ -786,8 +795,8 @@ Authored COM declarations use derived contract signatures and contain no native
 handles. Each immutable version owns its native slot, and each pipeline version owns its target
 variants. Prepared objects retain native allocations and opaque accounting receipts,
 never the parent version or a resource group. Uniform payloads use the same mechanism.
-There are no renderer-global resource maps, numeric version IDs, source-count scans,
-or passive weak realization receipts. Small host-only regional-clear variants are
+The device assigns storage IDs and revisions to distinguish content across
+in-place writes. Only its resource manager resolves logical registrations. Small host-only regional-clear variants are
 driver state, with no application resource identities.
 
 Every source, imported image, prepared block and consumed output checks its actual

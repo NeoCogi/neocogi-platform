@@ -219,7 +219,7 @@ impl IRenderEncoder for Device {
         _slot7: ComOption<ComRef<'_, IGpuBufferAbi>>,
         _first_elements: [u32; 8],
         _ranges: NcCopyFromBufferOffset<'_, GpuDrawRange>,
-        _usage: GpuBufferUsage,
+        _usage: GpuBufferUpdate,
         _indices: NcCopyFromBufferOffset<'_, u16>,
     ) -> ComResult<ComBox<IGpuGeometryAbi>, NcStatus> {
         ComResult::Err(NC_E_INVALID_ARG)
@@ -237,7 +237,7 @@ impl IRenderEncoder for Device {
         _slot7: ComOption<ComRef<'_, IGpuBufferAbi>>,
         _first_elements: [u32; 8],
         _ranges: NcCopyFromBufferOffset<'_, GpuDrawRange>,
-        _usage: GpuBufferUsage,
+        _usage: GpuBufferUpdate,
         _indices: NcCopyFromBufferOffset<'_, u32>,
     ) -> ComResult<ComBox<IGpuGeometryAbi>, NcStatus> {
         ComResult::Err(NC_E_INVALID_ARG)

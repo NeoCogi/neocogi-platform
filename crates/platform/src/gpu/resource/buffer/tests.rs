@@ -131,6 +131,11 @@ fn native_owners_block_rewrite_and_completed_writes_reuse_the_same_allocation() 
         .into_result()
         .unwrap();
     let capture = gpu.buffer_snapshot(resources.as_com_ref(), buffer.as_com_ref()).unwrap();
+    // A recorded first revision and a native owner of its successor occupy both slots.
+    let pinned = capture;
+    gpu.upload(buffer.as_com_mut(), NcCopyFromBufferOffset::new(0, &[1])).into_result().unwrap();
+    let capture = gpu.buffer_snapshot(resources.as_com_ref(), buffer.as_com_ref()).unwrap();
+    assert_ne!(pinned.key, capture.key);
     let native = capture.native(&mut Preparation::new(&core)).unwrap();
     let handle = Rc::as_ptr(&native);
     drop(capture);
@@ -160,7 +165,11 @@ fn busy_upload_keeps_old_contents_readable_and_capturable() {
         .create_dynamic_buffer(resources.as_com_ref(), GpuBufferDesc::Uniform { byte_len: 4 })
         .into_result()
         .unwrap();
+    let pinned = gpu.buffer_snapshot(resources.as_com_ref(), buffer.as_com_ref()).unwrap();
+    gpu.upload(buffer.as_com_mut(), NcCopyFromBufferOffset::new(0, &[0; 4])).into_result().unwrap();
     let capture = gpu.buffer_snapshot(resources.as_com_ref(), buffer.as_com_ref()).unwrap();
+    assert_eq!(pinned.key.revision, 0);
+    assert_eq!(capture.key.revision, 1);
     assert_eq!(
         gpu.upload(buffer.as_com_mut(), NcCopyFromBufferOffset::new(0, &[9; 4])),
         neocogi_com_sdk::ComResult::Err(RENDER_E_BUSY)
@@ -405,4 +414,58 @@ fn vertex_records_define_capacity_independently_of_pipelines() {
         neocogi_platform::render::buffer::TypedGpuBuffer::<u32>::wrap(gpu.encoder(), owner),
         Err(NC_E_INVALID_ARG)
     ));
+}
+
+/// Reusing either CPU allocation must still produce a unique revision. Patching
+/// a recycled spare copies the latest contents, including the untouched tail.
+#[test]
+fn preserving_edits_rotate_between_two_slots_without_recycling_keys() {
+    let (mut gpu, _group, resources) = setup();
+    let mut handle = gpu
+        .create_dynamic_buffer(resources.as_com_ref(), GpuBufferDesc::Uniform { byte_len: 4 })
+        .into_result()
+        .unwrap();
+    let first = gpu.buffer_snapshot(resources.as_com_ref(), handle.as_com_ref()).unwrap();
+    let id = first.key.storage;
+    let first_address = Rc::as_ptr(&first);
+    assert_eq!(first.key.revision, 0);
+    assert_eq!(gpu.live_bytes(resources.as_com_ref()).unwrap(), 4);
+    testing::write_buffer(&mut gpu, handle.as_com_mut(), 1, &[1, 2]).unwrap();
+    let second = gpu.buffer_snapshot(resources.as_com_ref(), handle.as_com_ref()).unwrap();
+    assert_eq!(gpu.live_bytes(resources.as_com_ref()).unwrap(), 8);
+    assert_eq!(first.bytes.as_slice(), &[0; 4]);
+    assert_eq!(second.bytes.as_slice(), &[0, 1, 2, 0]);
+    assert_eq!(second.key, ContentKey { storage: id, revision: 1 });
+    drop(first);
+    testing::write_buffer(&mut gpu, handle.as_com_mut(), 2, &[3]).unwrap();
+    let third = gpu.buffer_snapshot(resources.as_com_ref(), handle.as_com_ref()).unwrap();
+    assert_eq!(Rc::as_ptr(&third), first_address);
+    assert_eq!(third.key, ContentKey { storage: id, revision: 2 });
+    assert_eq!(third.bytes.as_slice(), &[0, 1, 3, 0]);
+    assert_eq!(second.bytes.as_slice(), &[0, 1, 2, 0]);
+    drop((second, third));
+    testing::write_buffer(&mut gpu, handle.as_com_mut(), 0, &[4]).unwrap();
+    let fourth = gpu.buffer_snapshot(resources.as_com_ref(), handle.as_com_ref()).unwrap();
+    assert_eq!(Rc::as_ptr(&fourth), first_address);
+    assert_eq!(fourth.key, ContentKey { storage: id, revision: 3 });
+    assert_eq!(fourth.bytes.as_slice(), &[4, 1, 3, 0]);
+}
+
+/// Exhaustion cannot wrap to a valid cached identity or partially publish a patch.
+#[test]
+fn exhausted_content_id_or_revision_does_not_change_storage() {
+    let mut manager = ResourceManager::<Backend>::new();
+    manager.last_storage = u64::MAX - 1;
+    let mut key = manager.content_key().unwrap();
+    assert_eq!(key.storage, u64::MAX);
+    assert_eq!(manager.content_key(), Err(NC_E_OUT_OF_RANGE));
+    key.revision = u64::MAX;
+    let (mut gpu, _controller, resources) = setup();
+    let group = gpu.tables().resource_group(resources.as_com_ref()).unwrap();
+    let mut buffer = BufferObject::create(&group, key, GpuBufferDesc::Uniform { byte_len: 4 }, GpuBufferUpdate::Dynamic, None).unwrap();
+    assert_eq!(buffer.write_bytes(0, &[1]), Err(NC_E_OUT_OF_RANGE));
+    let snapshot = buffer.linear().unwrap();
+    assert_eq!(snapshot.key, key);
+    assert_eq!(snapshot.bytes.as_slice(), &[0; 4]);
+    assert!(!snapshot.dirty.get());
 }

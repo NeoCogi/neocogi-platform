@@ -712,7 +712,7 @@ fn zero_instance_index_work_and_unsupported_restart_values_reject() {
         GeometryDesc::IndexedU16 {
             streams: &[],
             indices: &[0; 10],
-            usage: GpuBufferUsage::Static,
+            update: GpuBufferUpdate::Static,
         },
         &[GpuDrawRange { first: 0, count: 10 }],
     )
@@ -735,7 +735,7 @@ fn zero_instance_index_work_and_unsupported_restart_values_reject() {
             GeometryDesc::IndexedU16 {
                 streams: &[],
                 indices: &[u16::MAX, 0, 1],
-                usage: GpuBufferUsage::Static
+                update: GpuBufferUpdate::Static
             },
             &[GpuDrawRange { first: 0, count: 3 }]
         ),
@@ -928,7 +928,7 @@ fn sampled_and_uniform_versions_are_captured_per_draw() {
         GeometryDesc::IndexedU16 {
             streams: &streams,
             indices: &[0, 1, 2],
-            usage: GpuBufferUsage::Dynamic,
+            update: GpuBufferUpdate::Dynamic,
         },
         &[GpuDrawRange { first: 0, count: 3 }],
     )
@@ -1103,9 +1103,9 @@ fn pending_draw_capacity_tracks_the_selected_binding_kinds() {
 #[test]
 fn draw_work_is_independent_of_the_number_of_indices() {
     use crate::gpu::resource::VALIDATED;
-    for (short, usage) in [true, false]
+    for (short, update) in [true, false]
         .into_iter()
-        .flat_map(|short| [GpuBufferUsage::Static, GpuBufferUsage::Dynamic, GpuBufferUsage::Streamed].map(|usage| (short, usage)))
+        .flat_map(|short| [GpuBufferUpdate::Static, GpuBufferUpdate::Dynamic, GpuBufferUpdate::Streamed].map(|update| (short, update)))
     {
         let mut device = new_device(ComArc::new(
             neocogi_platform::render::compiler::CompilerObject::new(neocogi_platform::render::shader::ShaderTarget::Wgsl).unwrap(),
@@ -1129,13 +1129,13 @@ fn draw_work_is_independent_of_the_number_of_indices() {
             GeometryDesc::IndexedU16 {
                 streams: &streams,
                 indices: &[0, 1, 2, 0, 2, 1],
-                usage,
+                update,
             }
         } else {
             GeometryDesc::IndexedU32 {
                 streams: &streams,
                 indices: &[0, 1, 2, 0, 2, 1],
-                usage,
+                update,
             }
         };
         VALIDATED.set(0);
@@ -1144,18 +1144,18 @@ fn draw_work_is_independent_of_the_number_of_indices() {
         crate::gpu::testing::write_buffer(&mut device, vertices.as_com_mut(), 0, &floats(&[0.5])).unwrap();
         drop(vertices);
         assert_eq!(VALIDATED.get(), 6);
-        let update = |device: &mut Fixture, geometry: &mut ComBox<IGpuGeometryAbi>| {
+        let patch = |device: &mut Fixture, geometry: &mut ComBox<IGpuGeometryAbi>| {
             if short {
                 device.update_indices_u16(geometry.as_com_mut(), NcCopyFromBufferOffset::new(3, &[1, 0, 2]))
             } else {
                 device.update_indices_u32(geometry.as_com_mut(), NcCopyFromBufferOffset::new(3, &[1, 0, 2]))
             }
         };
-        // Dynamic indices have only one slot. Update before the first capture.
-        if usage == GpuBufferUsage::Dynamic {
-            assert_eq!(update(&mut device, &mut geometry), ComResult::Ok(()));
+        // Exercise preserving edits before capture and streamed replacement between draws.
+        if update == GpuBufferUpdate::Dynamic {
+            assert_eq!(patch(&mut device, &mut geometry), ComResult::Ok(()));
         }
-        let initial = if usage == GpuBufferUsage::Dynamic { 9 } else { 6 };
+        let initial = if update == GpuBufferUpdate::Dynamic { 9 } else { 6 };
         assert_eq!(VALIDATED.get(), initial);
         let pipeline = vertex_pipeline(&mut device, &factory);
         let mut frame = device.begin_frame().into_result().unwrap();
@@ -1165,13 +1165,13 @@ fn draw_work_is_independent_of_the_number_of_indices() {
             device.draw_geometry(view.as_com_mut(), geometry.as_com_ref(), i % 3, 1).into_result().unwrap();
         }
         assert_eq!(VALIDATED.get(), initial);
-        if usage == GpuBufferUsage::Static {
-            assert_eq!(update(&mut device, &mut geometry), ComResult::Err(RENDER_E_PERMISSION));
-        } else if usage == GpuBufferUsage::Streamed {
-            assert_eq!(update(&mut device, &mut geometry), ComResult::Ok(()));
+        if update == GpuBufferUpdate::Static {
+            assert_eq!(patch(&mut device, &mut geometry), ComResult::Err(RENDER_E_PERMISSION));
+        } else if update == GpuBufferUpdate::Streamed {
+            assert_eq!(patch(&mut device, &mut geometry), ComResult::Ok(()));
         }
         device.draw_geometry(view.as_com_mut(), geometry.as_com_ref(), 1, 1).into_result().unwrap();
-        assert_eq!(VALIDATED.get(), if usage == GpuBufferUsage::Static { 6 } else { 9 });
+        assert_eq!(VALIDATED.get(), if update == GpuBufferUpdate::Static { 6 } else { 9 });
         drop(geometry);
         device.end_view(view.as_com_mut()).into_result().unwrap();
         let owner = device.take_block(frame.as_com_mut()).into_result().unwrap();
@@ -1184,7 +1184,7 @@ fn draw_work_is_independent_of_the_number_of_indices() {
         assert_eq!(&a.vertex_buffers[0].buffer.bytes.as_slice()[..4], &0.5f32.to_le_bytes());
         let a = &a.index.as_ref().unwrap().buffer;
         let b = &b.index.as_ref().unwrap().buffer;
-        assert_eq!(Rc::ptr_eq(a, b), usage != GpuBufferUsage::Streamed);
+        assert_eq!(Rc::ptr_eq(a, b), update != GpuBufferUpdate::Streamed);
         let encode = |indices: [u32; 6]| -> Vec<u8> {
             if short {
                 indices.into_iter().flat_map(|i| (i as u16).to_le_bytes()).collect()
@@ -1195,8 +1195,8 @@ fn draw_work_is_independent_of_the_number_of_indices() {
         let original = encode([0, 1, 2, 0, 2, 1]);
         let preserved = encode([0, 1, 2, 1, 0, 2]);
         let replaced = encode([0, 0, 0, 1, 0, 2]);
-        let first = if usage == GpuBufferUsage::Dynamic { &preserved } else { &original };
-        let last = if usage == GpuBufferUsage::Streamed { &replaced } else { first };
+        let first = if update == GpuBufferUpdate::Dynamic { &preserved } else { &original };
+        let last = if update == GpuBufferUpdate::Streamed { &replaced } else { first };
         assert_eq!(a.bytes.as_slice(), first);
         assert_eq!(b.bytes.as_slice(), last);
     }
@@ -1271,7 +1271,7 @@ fn instance_only_draws_resolve_each_binding_and_skip_empty_commands() {
         GeometryDesc::IndexedU32 {
             streams: &[],
             indices: &[0x00ff_ffff, 1, 2],
-            usage: GpuBufferUsage::Dynamic,
+            update: GpuBufferUpdate::Dynamic,
         },
         &ranges,
     )

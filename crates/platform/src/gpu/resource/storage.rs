@@ -1,0 +1,130 @@
+//! Device-owned version selection for linear buffers, pixels and geometry indices.
+//! Logical registrations never pin a physical slot. Captures and driver work do.
+use super::*;
+
+/// Identifies the exact contents, including after reuse of the same native allocation.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+pub(crate) struct ContentKey {
+    /// Allocated once for this logical storage on the issuing device.
+    pub(crate) storage: u64,
+    /// Incremented only when a complete edit becomes visible.
+    pub(crate) revision: u64,
+}
+
+/// A version owns its CPU bytes, native realization and an independent byte charge.
+pub(super) trait Version: Sized {
+    /// Current contents and resource identity.
+    fn key(&self) -> ContentKey;
+    /// A recording may have gone away before its native resources retired.
+    fn native_idle(&self) -> bool;
+    /// Immutable CPU source for preserving an earlier revision.
+    fn contents(&self) -> Result<&[u8], NcStatus>;
+    /// Obtain all authoring bytes under exclusive ownership.
+    fn writable(&mut self) -> Result<&mut [u8], NcStatus>;
+    /// Build an independently charged zeroed candidate with identical metadata.
+    fn spare(&self, charge: Rc<ByteCharge>) -> Result<Self, NcStatus>;
+    /// Publish the new identity and invalidate any cached native contents.
+    fn changed(&mut self, key: ContentKey);
+}
+
+/// Complete storage for a single logical resource. Only the device can advance it.
+pub(super) struct VersionedStorage<T> {
+    /// Application policy, independent of how the bytes are bound for drawing.
+    update: GpuBufferUpdate,
+    /// All slot metadata is reserved before the first provider read.
+    slots: Vec<Rc<T>>,
+    /// Index of the last successfully committed revision.
+    current: usize,
+}
+
+/// Two queued frames and one writer. A streamed resource pays for all three up front.
+pub(super) const STREAM_SLOTS: usize = 3;
+
+impl<T: Version> VersionedStorage<T> {
+    /// Dynamic backing is charged lazily, streamed backing is charged at construction.
+    pub(super) fn new(update: GpuBufferUpdate, len: usize, build: impl FnOnce() -> Result<T, NcStatus>, account: &Rc<Account>) -> Result<Self, NcStatus> {
+        let capacity = match update {
+            GpuBufferUpdate::Static => 1,
+            GpuBufferUpdate::Dynamic => 2,
+            GpuBufferUpdate::Streamed => STREAM_SLOTS,
+            _ => return Err(NC_E_INVALID_ARG),
+        };
+        let mut slots = Vec::new();
+        slots.try_reserve_exact(capacity).map_err(|_| NC_E_OUT_OF_MEMORY)?;
+        // Reserve the entire streamed budget before callbacks or index validation.
+        let mut charges = [const { None }; STREAM_SLOTS - 1];
+        if update == GpuBufferUpdate::Streamed {
+            for charge in &mut charges {
+                *charge = Some(Rc::new(account.bytes(len)?));
+            }
+        }
+        slots.push(Rc::new(build()?));
+        for charge in charges.into_iter().flatten() {
+            slots.push(Rc::new(slots[0].spare(charge)?));
+        }
+        Ok(Self { update, slots, current: 0 })
+    }
+
+    /// Imported native storage is read-only and needs no CPU backing.
+    pub(super) fn immutable(value: Rc<T>) -> Self {
+        Self {
+            update: GpuBufferUpdate::Static,
+            slots: vec![value],
+            current: 0,
+        }
+    }
+
+    /// The immutable snapshot corresponding to the last successful edit.
+    pub(super) fn capture(&self) -> &Rc<T> {
+        &self.slots[self.current]
+    }
+
+    /// Keep the fallible slot selection independent of the operation that writes the bytes.
+    fn select(&mut self, account: &Rc<Account>) -> Result<(usize, ContentKey), NcStatus> {
+        let streamed = match self.update {
+            GpuBufferUpdate::Dynamic => false,
+            GpuBufferUpdate::Streamed => true,
+            _ => return Err(RENDER_E_PERMISSION),
+        };
+        let mut key = self.capture().key();
+        key.revision = key.revision.checked_add(1).ok_or(NC_E_OUT_OF_RANGE)?;
+        let free = (self.current..self.slots.len()).chain(0..self.current).find(|&i| {
+            let slot = &self.slots[i];
+            Rc::strong_count(slot) == 1 && Rc::weak_count(slot) == 0 && slot.native_idle()
+        });
+        let slot = match free {
+            Some(i) => i,
+            None if !streamed && self.slots.len() == 1 => {
+                let charge = Rc::new(account.bytes(self.capture().contents()?.len())?);
+                let spare = self.capture().spare(charge)?;
+                self.slots.push(Rc::new(spare));
+                1
+            }
+            None => return Err(RENDER_E_BUSY),
+        };
+        Ok((slot, key))
+    }
+
+    /// Capacity and permissions are checked by the caller before entering.
+    /// All fallible work precedes the infallible patch and revision change.
+    pub(super) fn patch(&mut self, account: &Rc<Account>, apply: impl FnOnce(&mut [u8])) -> Result<(), NcStatus> {
+        let (slot, key) = self.select(account)?;
+        let streamed = self.update == GpuBufferUpdate::Streamed;
+        let preserve = if !streamed && slot != self.current {
+            Some(self.capture().clone())
+        } else {
+            None
+        };
+        let value = Rc::get_mut(&mut self.slots[slot]).ok_or(RENDER_E_BUSY)?;
+        let dest = value.writable()?;
+        if let Some(old) = preserve {
+            dest.copy_from_slice(old.contents()?);
+        } else if streamed {
+            dest.fill(0);
+        }
+        apply(dest);
+        value.changed(key);
+        self.current = slot;
+        Ok(())
+    }
+}

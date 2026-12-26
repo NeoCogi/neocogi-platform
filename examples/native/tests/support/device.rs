@@ -168,7 +168,7 @@ impl<T: Observe> IRenderEncoder for Observed<T> {
             slot7: ComOption<ComRef<'_, IGpuBufferAbi>>,
             first_elements: [u32; 8],
             ranges: NcCopyFromBufferOffset<'_, GpuDrawRange>,
-            usage: GpuBufferUsage,
+            update: GpuBufferUpdate,
             indices: NcCopyFromBufferOffset<'_, u16>,
         ) -> ComBox<IGpuGeometryAbi>;
         create_indexed_geometry_u32(
@@ -183,7 +183,7 @@ impl<T: Observe> IRenderEncoder for Observed<T> {
             slot7: ComOption<ComRef<'_, IGpuBufferAbi>>,
             first_elements: [u32; 8],
             ranges: NcCopyFromBufferOffset<'_, GpuDrawRange>,
-            usage: GpuBufferUsage,
+            update: GpuBufferUpdate,
             indices: NcCopyFromBufferOffset<'_, u32>,
         ) -> ComBox<IGpuGeometryAbi>;
         update_indices_u16(
