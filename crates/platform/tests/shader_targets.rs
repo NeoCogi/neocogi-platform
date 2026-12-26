@@ -96,6 +96,7 @@ fn compiled_formats_match_renderer_backends() {
         let header = report.header().into_result().unwrap();
         assert_eq!(header.stage, GpuShaderStage::Vertex);
         assert_eq!(header.target, target);
+        assert_eq!(header.revision, neocogi_platform_contracts::render::shader::ast::PROGRAM_REVISION);
         let entry_len = report.entry_point().into_result().unwrap().byte_len().unwrap();
         let code_len = report.code().into_result().unwrap().len().unwrap();
         let prepared = PreparedShader::new(report, GpuShaderStage::Vertex, target, b"vs", 4194304).unwrap();
@@ -173,6 +174,14 @@ impl IShaderCompilation for ReportProbe {
     }
     fn diagnostic(&self) -> ComResult<ComArc<INcStringAbi>, NcStatus> {
         self.inner.diagnostic()
+    }
+    fn specialize_result(
+        &self,
+        request: ShaderVariantRequest,
+        assignments: NcCopyFromBufferOffset<'_, ShaderVaryingAssignment>,
+        captures: NcCopyFromBufferOffset<'_, GpuFeedbackVarying>,
+    ) -> ComResult<ComArc<IShaderVariantAbi>, NcStatus> {
+        self.inner.specialize_result(request, assignments, captures)
     }
     fn header(&self) -> ComResult<ShaderHeader, NcStatus> {
         self.inner.header()
@@ -363,5 +372,107 @@ fn text_artifact_limit_includes_the_entry() {
             PreparedShader::new(report(cap + 1), stage, target, entry, cap + 1),
             Err(NC_E_OUT_OF_RANGE)
         ));
+    }
+}
+
+/// The compiler has gone away before the first request. Two nonadjacent
+/// outputs exercise leaf order and the gap between their physical rows.
+#[test]
+fn raster_variants_own_code_and_validate_the_entire_map() {
+    use neocogi_com_sdk::{ComOption, NC_E_OUT_OF_RANGE};
+    const STAGE: &str = r#"(module
+      (struct U (value vec4))
+      (uniform u U vertex 0)
+      (struct Surface (clip vec4 (builtin position)) (uv vec2 (location 0)) (tint vec4 (location 3)))
+      (vertex vs ((p vec2 (location 0))) (returns Surface)
+        (return (Surface (vec4 p 0.0 1.0) p (. u value)))))"#;
+    let raster = ShaderVariantRequest {
+        kind: ShaderVariantKind::Raster,
+        feedback: ComOption::None,
+    };
+    let uv = ShaderVaryingAssignment { location: 0, row: 0, component: 0 };
+    let tint = ShaderVaryingAssignment { location: 3, row: 3, component: 0 };
+    for target in [ShaderTarget::Wgsl, ShaderTarget::SpirV, ShaderTarget::GlslEs300]
+        .into_iter()
+        .filter(|&t| supported(t))
+    {
+        let report = compile_source(target, STAGE);
+        assert_eq!(report.status().into_result(), Ok(NC_OK.code()));
+        let original = report.code().into_result().unwrap().to_vec().unwrap();
+        let link = |request, offset, rows: &[ShaderVaryingAssignment], capture_offset, captures: &[GpuFeedbackVarying]| {
+            report
+                .specialize_result(
+                    request,
+                    NcCopyFromBufferOffset::new(offset, rows),
+                    NcCopyFromBufferOffset::new(capture_offset, captures),
+                )
+                .into_result()
+        };
+        let rows = [uv, tint];
+        let bad_tag = ShaderVariantRequest {
+            kind: ShaderVariantKind::from_raw(u8::MAX),
+            ..raster
+        };
+        assert_eq!(link(bad_tag, 0, &rows, 0, &[]).err(), Some(neocogi_com_sdk::NC_E_INVALID_TAG));
+        let linked = link(raster, 0, &rows, 0, &[]);
+        if !cfg!(feature = "extended-rendering") {
+            assert_eq!(linked.err(), Some(RENDER_E_UNSUPPORTED));
+            continue;
+        }
+        let variant = linked.unwrap();
+        assert_eq!(variant.status().into_result(), Ok(NC_OK.code()));
+        assert_eq!(link(raster, 1, &rows, 0, &[]).err(), Some(NC_E_INVALID_ARG));
+        assert_eq!(link(raster, 0, &rows, 1, &[]).err(), Some(NC_E_INVALID_ARG));
+        assert_eq!(link(raster, 0, &[uv; 65], 0, &[]).err(), Some(NC_E_OUT_OF_RANGE));
+        assert_eq!(link(raster, 0, &rows, 0, &[GpuFeedbackVarying::Position; 65]).err(), Some(NC_E_OUT_OF_RANGE));
+        assert_eq!(link(raster, 0, &rows, 0, &[GpuFeedbackVarying::Position]).err(), Some(NC_E_INVALID_ARG));
+        assert_eq!(
+            link(
+                ShaderVariantRequest {
+                    feedback: ComOption::Some(GpuFeedbackMode::Separate),
+                    ..raster
+                },
+                0,
+                &rows,
+                0,
+                &[]
+            )
+            .err(),
+            Some(NC_E_INVALID_ARG)
+        );
+        assert_eq!(
+            link(
+                ShaderVariantRequest {
+                    kind: ShaderVariantKind::Standalone,
+                    ..raster
+                },
+                0,
+                &[],
+                0,
+                &[]
+            )
+            .err(),
+            Some(NC_E_INVALID_ARG)
+        );
+        let capture = ShaderVariantRequest {
+            kind: ShaderVariantKind::RasterAndCapture,
+            feedback: ComOption::Some(GpuFeedbackMode::Interleaved),
+        };
+        assert_eq!(link(capture, 0, &rows, 0, &[GpuFeedbackVarying::Position]).err(), Some(RENDER_E_UNSUPPORTED));
+        for bad in [
+            &[uv][..],
+            &[uv, uv],
+            &[tint, uv],
+            &[uv, ShaderVaryingAssignment { row: 16, ..tint }],
+            &[uv, ShaderVaryingAssignment { component: 1, ..tint }],
+        ] {
+            assert_eq!(link(raster, 0, bad, 0, &[]).err(), Some(NC_E_INVALID_ARG));
+        }
+        let moved = ShaderVaryingAssignment { row: 1, ..tint };
+        assert_eq!(link(raster, 0, &[uv, moved], 0, &[]).err(), Some(RENDER_E_UNSUPPORTED));
+        drop(report);
+        let payload = variant.code().into_result().unwrap();
+        drop(variant);
+        assert_eq!(payload.to_vec().unwrap(), original);
     }
 }

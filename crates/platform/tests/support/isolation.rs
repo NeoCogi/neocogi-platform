@@ -3,7 +3,7 @@ use neocogi_com_sdk::{ComArc, IUnknown, NC_E_NOINTERFACE};
 use neocogi_platform_contracts::render::{
     backend::abi::*,
     platform::assembly::*,
-    shader::ir::{IShaderEmissionAbi, IShaderProgramV1Abi, IShaderWriterV1Abi},
+    shader::ir::{IShaderEmissionAbi, IShaderProgramV2Abi, IShaderWriterV2Abi},
 };
 
 /// A public platform or compilation identity must reject the assembly, host, backend and writer projections.
@@ -21,7 +21,7 @@ pub(super) fn assert_no_bootstrap(owner: &ComArc<IUnknown>) {
         owner.query::<neocogi_platform_contracts::render::abi::IRenderDeviceAbi>().err(),
         Some(NC_E_NOINTERFACE)
     );
-    assert_eq!(owner.query::<IShaderWriterV1Abi>().err(), Some(NC_E_NOINTERFACE));
+    assert_eq!(owner.query::<IShaderWriterV2Abi>().err(), Some(NC_E_NOINTERFACE));
     assert_eq!(owner.query::<IShaderEmissionAbi>().err(), Some(NC_E_NOINTERFACE));
-    assert_eq!(owner.query::<IShaderProgramV1Abi>().err(), Some(NC_E_NOINTERFACE));
+    assert_eq!(owner.query::<IShaderProgramV2Abi>().err(), Some(NC_E_NOINTERFACE));
 }

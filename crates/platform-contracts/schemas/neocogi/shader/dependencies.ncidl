@@ -1,2 +1,2 @@
 extern neocogi.renderer;
-use neocogi.renderer::{GpuShaderStage, IRenderOutcome, ShaderQualifier, ShaderTarget};
+use neocogi.renderer::{GpuShaderStage, IRenderOutcome, ShaderQualifier, ShaderTarget, GpuFeedbackVarying, ShaderVariantRequest, ShaderVaryingAssignment};

@@ -16,6 +16,7 @@ mod python;
 mod reflection;
 mod select;
 mod syntax;
+pub(crate) mod variant;
 pub use objects::CompilerObject;
 pub use objects::Factory;
 pub(crate) use objects::{error_status, export_code};

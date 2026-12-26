@@ -7,7 +7,7 @@ use super::ir::*;
 use neocogi_com_sdk::{ComValue, NcOutputBuffer, NcStatus, NC_E_INVALID_ARG, NC_E_OUT_OF_RANGE, NC_E_OUT_OF_MEMORY};
 
 /// Wire format of the selected arena. Writers advertise this before accepting a program.
-pub const PROGRAM_REVISION: u32 = 1;
+pub const PROGRAM_REVISION: u32 = 2;
 /// Source validation admits 256 structures, functions and resources combined.
 const DECLARATIONS: u32 = 256;
 /// Each source has at most 100,000 syntax nodes. Inlining spends 65,536
@@ -78,7 +78,7 @@ pub struct ProgramTables {
     pub expressions: Vec<ProgramExpression>,
     /// Contiguous lists of direct argument IDs in evaluation order.
     pub operands: Vec<ExprId>,
-    /// In revision one the selected entry is the only retained string.
+    /// In revision two the selected entry is the only retained string.
     pub strings: Vec<u8>,
 }
 
@@ -142,7 +142,7 @@ impl ProgramTables {
     /// Import a single immutable generation without retaining the producer.
     /// A failed getter discards every prior row. Structural and semantic
     /// validation still precede use of this storage by a writer.
-    pub fn read(program: &IShaderProgramV1Wrapper) -> Result<(ProgramHeader, Self)> {
+    pub fn read(program: &IShaderProgramV2Wrapper) -> Result<(ProgramHeader, Self)> {
         let header = program.header().into_result()?;
         header.storage()?;
         // The SDK reserves both native and wire storage fallibly. Transfer

@@ -391,7 +391,7 @@ tests and `test-support` supplies WGSL fixtures alongside the selected renderer.
 binds the exact compiled backend through a private `IPlatformAssembly`.
 The drawable requirement and writer target and revision must match the
 build. The same backend identity must also supply an independently checked
-`IShaderWriterV1` projection. A mismatch rejects the one-shot binding.
+`IShaderWriterV2` projection. A mismatch rejects the one-shot binding.
 A failed profile call propagates its outer status. Successful activation
 takes the root once, before exposing it to the runtime.
 
@@ -787,12 +787,32 @@ Ownership, bounds, scoping and type rules also require a program reader.
 A synchronous writer borrows the program, receives the remaining code quota
 and returns one owned outcome. GLSL link names use a bounded output of at most
 eight records keyed by stage, kind and slot. Other encodings return zero names.
-The COM compiler retains one `IShaderWriterV1` after checking both target
-and program revision. The compiler reads portable reflection, passes the
-frozen owner through `emit_result` once and drops that owner on return.
+The COM compiler binds one `IShaderWriterV2` after checking both target
+and program revision. It repeats this check before every emission, including
+later compilations on the same instance. `IShaderProgramV2`, the writer
+profile and the
+exported `ShaderHeader` all require revision 2. A consumer checks the
+revision, stage and target before reading code. The first emission uses
+`ShaderVariantKind::Standalone` with empty assignment and capture slices.
 The writer imports every nonempty table, validates the received generation
-and invokes the same CPU emitter as the Rust compiler. Public compilation
-continues through the existing renderer namespace.
+and invokes the same CPU emitter as the Rust compiler.
+
+Compact builds release the program at the end of compilation. A successful
+extended report keeps the immutable selected program, the profiled CPU writer,
+the validated reflection and the original output limit. It holds no device,
+frontend session or input source. `specialize_result` can therefore emit
+another owned result after the compiler is released. Rejected compilations
+propagate their original error. Compact successful reports return
+`RENDER_E_UNSUPPORTED` for specialization.
+
+The current extended `Raster` request maps every user vertex output or
+fragment input in increasing logical location order. Each leaf occupies
+its own row with the same number and starts at component zero. The compiler
+and writer independently check the assignment count, locations, row bounds
+and vector widths. Nonidentity packing and vertex capture remain unsupported.
+Code for a requested variant must keep the same encoding, quota and native
+binding names. Each `IShaderVariant` has its own outcome and exports
+independently owned bytes. Releasing it cannot invalidate a code export.
 
 A failed writer call or table transfer returns an outer COM error. A
 completed writer rejection yields a compilation report with the original
@@ -802,7 +822,9 @@ encoding, exactly the required number of binding records, and a code
 length within the previously assigned budget. The compiler checks the code length during
 copy and rechecks status and target before releasing the writer report.
 A mismatched target or row count fails the COM call. Inconsistent binding
-keys in a complete transfer fail semantic validation in the report. The public exports retain no writer or program reference.
+keys in a complete transfer fail semantic validation in the report.
+The exported code, entry point and reflection items retain no writer or
+program reference.
 
 The [backend](../../crates/platform-contracts/schemas/neocogi/backend) imports
 the renderer and shader types. The [assembly](../../crates/platform-contracts/schemas/neocogi/assembly)
@@ -815,7 +837,7 @@ integration. Decoding a record confers no authority to use its addresses.
 
 ### Reader admission
 
-`ProgramTables::read` checks the V1 header and advertised storage before any
+`ProgramTables::read` checks the V2 header and advertised storage before any
 COM table call. A nonempty table requires one successful, exact-length copy.
 The caller owns the returned storage. Both locally built and imported rows
 must pass `ProgramView::new` before traversal. Neither the COM producer nor
@@ -823,7 +845,7 @@ any conversion buffer is retained by the view.
 
 Wire bytes and decoded rows are each limited to 64 MiB. Conversion scratch
 is bounded separately by the largest table's ABI payload. These limits
-exclude allocator overhead, validation workspace and emitted code. V1 accepts
+exclude allocator overhead, validation workspace and emitted code. V2 accepts
 at most 100,000 types, 256 original declarations, 64 fields per structure,
 eight selected resources and 128 entry bytes. The lowered local, expression
 and statement tables each admit up to 1,048,576 rows subject to the byte

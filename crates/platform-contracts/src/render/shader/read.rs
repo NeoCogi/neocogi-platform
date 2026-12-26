@@ -40,7 +40,7 @@ impl PreparedShader {
             return Err(if status.is_err() { status } else { NC_E_INVALID_ARG });
         }
         let header = report.header().into_result()?;
-        if header.stage != stage || header.target != target {
+        if header.stage != stage || header.target != target || header.revision != ast::PROGRAM_REVISION {
             return Err(NC_E_INVALID_ARG);
         }
         let entry_object = report.entry_point().into_result()?;
@@ -86,6 +86,7 @@ impl PreparedShader {
         let header = self.report.header().into_result()?;
         if header.stage != self.header.stage
             || header.target != self.header.target
+            || header.revision != self.header.revision
             || metadata != self.metadata
             || self.entry.byte_len()? != self.expected_len as u64
             || self.code.len()? != self.code_len as u64

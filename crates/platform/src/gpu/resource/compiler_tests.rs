@@ -182,6 +182,10 @@ enum Fault {
     ChangedStage,
     /// The second header changes the admitted target.
     ChangedTarget,
+    /// Obsolete artifact revision at first admission.
+    OldRevision,
+    /// Change revision after the importer has already copied the code.
+    ChangedRevision,
     /// Closure during a getter.
     CloseGetter,
     /// Closure during final report Release.
@@ -297,6 +301,14 @@ impl IShaderCompilation for ReportProxy {
             _ => self.inner.diagnostic(),
         }
     }
+    fn specialize_result(
+        &self,
+        request: ShaderVariantRequest,
+        assignments: NcCopyFromBufferOffset<'_, ShaderVaryingAssignment>,
+        captures: NcCopyFromBufferOffset<'_, GpuFeedbackVarying>,
+    ) -> ComResult<ComArc<IShaderVariantAbi>, NcStatus> {
+        self.inner.specialize_result(request, assignments, captures)
+    }
     fn header(&self) -> ComResult<ShaderHeader, NcStatus> {
         ComResult::from_fn(|| {
             self.probe.call();
@@ -304,6 +316,8 @@ impl IShaderCompilation for ReportProxy {
             let repeat = self.header_seen.replace(true);
             match self.probe.fault {
                 Fault::Stage => header.stage = GpuShaderStage::Fragment,
+                Fault::OldRevision => header.revision = 1,
+                Fault::ChangedRevision if repeat => header.revision = 1,
                 Fault::Target => header.target = ShaderTarget::Wgsl,
                 Fault::HeaderError => return Err(RENDER_E_BUSY),
                 Fault::HeaderTag => header.target = ShaderTarget::from_raw(255),
@@ -395,6 +409,8 @@ fn transfer_failures_reentry_and_release_close_are_atomic() {
         (Fault::Binary, NC_E_INVALID_ARG),
         (Fault::Stage, NC_E_INVALID_ARG),
         (Fault::Target, NC_E_INVALID_ARG),
+        (Fault::OldRevision, NC_E_INVALID_ARG),
+        (Fault::ChangedRevision, NC_E_INVALID_ARG),
         (Fault::HeaderError, RENDER_E_BUSY),
         (Fault::HeaderTag, neocogi_com_sdk::NC_E_INVALID_TAG),
         (Fault::ChangedStage, NC_E_INVALID_ARG),
@@ -697,7 +713,7 @@ impl IShaderLocation for LocationProbe {
 #[test]
 fn import_checks_each_location_qualifier() {
     use ShaderQualifier as Q;
-    for scalar in [ShaderScalar::Float32, ShaderScalar::Uint32] {
+    for scalar in [ShaderScalar::Float32, ShaderScalar::Uint32, ShaderScalar::Sint32] {
         for qualifier in [Q::Flat, Q::PerspectiveCenter, Q::PerspectiveCentroid] {
             let (mut device, factory, _) = fixture(ShaderTarget::SpirV, Fault::Qualifier(scalar, qualifier), 8 * 1024 * 1024);
             let source = crate::gpu::source::Bytes::source(SOURCE.as_bytes().to_vec());
@@ -707,7 +723,7 @@ fn import_checks_each_location_qualifier() {
                 source.as_com_ref(),
                 NcCopyFromBufferOffset::new(0, b"vs"),
             );
-            if scalar == ShaderScalar::Uint32 && qualifier != Q::Flat {
+            if scalar != ShaderScalar::Float32 && qualifier != Q::Flat {
                 assert_eq!(result.unwrap_err().status, NC_E_INVALID_ARG);
             } else {
                 let shader = result.unwrap();

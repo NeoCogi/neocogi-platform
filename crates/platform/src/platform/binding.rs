@@ -1,6 +1,8 @@
 //! Build-selected root activation and fixed CPU service composition.
 //! Only legal target/backend combinations compile this module.
 use super::*;
+use crate::render::abi::{GpuFeedbackVarying, ShaderVariantRequest, ShaderVaryingAssignment};
+use neocogi_com_sdk::NcCopyFromBufferOffset;
 mod open;
 use open::Gate;
 #[cfg(not(target_arch = "wasm32"))]
@@ -45,7 +47,7 @@ pub(super) fn profile() -> BackendProfile {
 
 /// A private COM identity shared by the native factory and CPU writer.
 /// It has no reverse edge to a compiler, root, drawable or device.
-#[com_object(persist = false, interfaces(IRenderBackend, IShaderWriterV1))]
+#[com_object(persist = false, interfaces(IRenderBackend, IShaderWriterV2))]
 struct Builtin {
     /// Empty outside a synchronous open request.
     gate: Gate,
@@ -53,12 +55,19 @@ struct Builtin {
     provider: crate::gpu::backends::writer::abi::Provider,
 }
 
-impl IShaderWriterV1 for Builtin {
+impl IShaderWriterV2 for Builtin {
     fn writer_profile(&self) -> ComResult<ShaderWriterProfile, NcStatus> {
         self.provider.writer_profile()
     }
-    fn emit_result(&self, program: ComRef<'_, IShaderProgramV1Abi>, cap: u64) -> ComResult<ComArc<IShaderEmissionAbi>, NcStatus> {
-        self.provider.emit_result(program, cap)
+    fn emit_result(
+        &self,
+        program: ComRef<'_, IShaderProgramV2Abi>,
+        request: ShaderVariantRequest,
+        assignments: NcCopyFromBufferOffset<'_, ShaderVaryingAssignment>,
+        captures: NcCopyFromBufferOffset<'_, GpuFeedbackVarying>,
+        cap: u64,
+    ) -> ComResult<ComArc<IShaderEmissionAbi>, NcStatus> {
+        self.provider.emit_result(program, request, assignments, captures, cap)
     }
 }
 
@@ -90,7 +99,7 @@ pub(super) enum Selection {
     /// No services requested yet. Always represents the compiled family.
     Direct,
     /// Both profiles and the projection's COM identity matched at binding.
-    Bound(ComArc<IShaderWriterV1Abi>, Gate),
+    Bound(ComArc<IShaderWriterV2Abi>, Gate),
 }
 
 impl Selection {
@@ -100,7 +109,7 @@ impl Selection {
         ComArc::try_new(CompilerObject::bind(profile().writer.target, writer)?)
     }
     /// Keep the authorization slot paired with the selected implementation.
-    fn writer(&self) -> Result<(ComArc<IShaderWriterV1Abi>, Gate), NcStatus> {
+    fn writer(&self) -> Result<(ComArc<IShaderWriterV2Abi>, Gate), NcStatus> {
         match self {
             Self::Direct => {
                 let gate = Gate::default();
@@ -130,13 +139,13 @@ impl From<NcStatus> for Error {
 
 /// Require the same allocation on both projections, and verify the writer
 /// independently even if the backend reported the correct profile.
-fn qualified(backend: &ComArc<IRenderBackendAbi>) -> Result<ComArc<IShaderWriterV1Abi>, Error> {
+fn qualified(backend: &ComArc<IRenderBackendAbi>) -> Result<ComArc<IShaderWriterV2Abi>, Error> {
     let expected = profile();
     if backend.profile().into_result()? != expected {
         return Err(Error::Rejected(NC_E_INVALID_ARG));
     }
     let writer = backend
-        .query::<IShaderWriterV1Abi>()
+        .query::<IShaderWriterV2Abi>()
         .map_err(|e| if e == NC_E_NOINTERFACE { Error::Rejected(e) } else { Error::Call(e) })?;
     if identity(backend) != identity(&writer) || writer.writer_profile().into_result()? != expected.writer {
         return Err(Error::Rejected(NC_E_INVALID_ARG));

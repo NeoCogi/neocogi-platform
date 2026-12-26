@@ -9,20 +9,33 @@ use std::{cell::Cell, rc::Rc};
 
 /// A reader in front of the native provider observes actual method buffers.
 /// The test retains the counter across these shared synchronous COM calls.
-#[com_object(persist = false, interfaces(IShaderWriterV1))]
+#[com_object(persist = false, interfaces(IShaderWriterV2))]
 struct InspectingWriter {
     /// Identity advertised before any program is offered.
     profile: ShaderWriterProfile,
+    /// Simulate a provider changing its revision after standalone emission.
+    change_profile: bool,
     /// Real native-free WGSL implementation.
-    inner: ComArc<IShaderWriterV1Abi>,
+    inner: ComArc<IShaderWriterV2Abi>,
     /// Total calls and most recent quota seen across the ABI.
     calls: Rc<Cell<(u32, u64)>>,
 }
-impl IShaderWriterV1 for InspectingWriter {
+impl IShaderWriterV2 for InspectingWriter {
     fn writer_profile(&self) -> ComResult<ShaderWriterProfile, NcStatus> {
-        ComResult::Ok(self.profile)
+        let mut profile = self.profile;
+        if self.change_profile && self.calls.get().0 != 0 {
+            profile.revision = 1;
+        }
+        ComResult::Ok(profile)
     }
-    fn emit_result(&self, program: ComRef<'_, IShaderProgramV1Abi>, limit: u64) -> ComResult<ComArc<IShaderEmissionAbi>, NcStatus> {
+    fn emit_result(
+        &self,
+        program: ComRef<'_, IShaderProgramV2Abi>,
+        request: ShaderVariantRequest,
+        assignments: NcCopyFromBufferOffset<'_, ShaderVaryingAssignment>,
+        captures: NcCopyFromBufferOffset<'_, GpuFeedbackVarying>,
+        limit: u64,
+    ) -> ComResult<ComArc<IShaderEmissionAbi>, NcStatus> {
         self.calls.set((self.calls.get().0 + 1, limit));
         ComResult::from_fn(|| {
             let (header, rows) = ProgramTables::read(&program)?;
@@ -37,7 +50,7 @@ impl IShaderWriterV1 for InspectingWriter {
             {
                 return Err(NC_E_INVALID_ARG);
             }
-            self.inner.emit_result(program, limit).into_result()
+            self.inner.emit_result(program, request, assignments, captures, limit).into_result()
         })
     }
 }
@@ -54,15 +67,23 @@ fn profiled_writer_observes_each_selected_program_once() {
     let target = ShaderTarget::Wgsl;
     let calls = Rc::new(Cell::new((0, 0)));
     let provider = |target, revision| {
-        ComArc::<IShaderWriterV1Abi>::new(InspectingWriter {
+        ComArc::<IShaderWriterV2Abi>::new(InspectingWriter {
+            change_profile: false,
             profile: ShaderWriterProfile { target, revision },
             inner: crate::assembly::cpu_writer(ShaderTarget::Wgsl).unwrap(),
             calls: calls.clone(),
         })
     };
-    assert!(matches!(CompilerObject::bind(target, provider(target, 2)), Err(NC_E_INVALID_ARG)));
-    assert!(matches!(CompilerObject::bind(target, provider(ShaderTarget::SpirV, 1)), Err(NC_E_INVALID_ARG)));
-    let compiler = ComArc::<ShaderCompilerAbi>::new(CompilerObject::bind(target, provider(target, 1)).unwrap());
+    assert!(matches!(
+        CompilerObject::bind(target, provider(target, PROGRAM_REVISION + 1)),
+        Err(NC_E_INVALID_ARG)
+    ));
+    assert!(matches!(
+        CompilerObject::bind(target, provider(ShaderTarget::SpirV, PROGRAM_REVISION)),
+        Err(NC_E_INVALID_ARG)
+    ));
+    assert!(matches!(CompilerObject::bind(target, provider(target, 1)), Err(NC_E_INVALID_ARG)));
+    let compiler = ComArc::<ShaderCompilerAbi>::new(CompilerObject::bind(target, provider(target, PROGRAM_REVISION)).unwrap());
     let request = |source: &str, limit: u64| {
         compiler
             .compile_result(
@@ -83,13 +104,48 @@ fn profiled_writer_observes_each_selected_program_once() {
     let rejected = request(SOURCE, (size - 1) as u64);
     assert_eq!(calls.get(), (2, (size - 3) as u64));
     drop(compiler);
-    assert_eq!(Rc::strong_count(&calls), 1);
+    let specialize = |report: &IShaderCompilationWrapper, kind| {
+        report
+            .specialize_result(
+                ShaderVariantRequest {
+                    kind,
+                    feedback: neocogi_com_sdk::ComOption::None,
+                },
+                NcCopyFromBufferOffset::new(0, &[]),
+                NcCopyFromBufferOffset::new(0, &[]),
+            )
+            .into_result()
+    };
+    assert_eq!(specialize(&rejected, ShaderVariantKind::Raster).err(), Some(NC_E_OUT_OF_RANGE));
+    let linked = specialize(&report, ShaderVariantKind::Raster);
+    #[cfg(feature = "extended-rendering")]
+    let artifact = {
+        assert_eq!(Rc::strong_count(&calls), 2);
+        assert_eq!(specialize(&report, ShaderVariantKind::Standalone).err(), Some(NC_E_INVALID_ARG));
+        let variant = linked.unwrap();
+        assert_eq!(calls.get(), (3, (size - 2) as u64));
+        assert_eq!(variant.status().into_result(), Ok(NC_OK.code()));
+        variant.code().into_result().unwrap()
+    };
+    #[cfg(not(feature = "extended-rendering"))]
+    {
+        assert_eq!(linked.err(), Some(RENDER_E_UNSUPPORTED));
+        assert_eq!(Rc::strong_count(&calls), 1);
+    }
     assert_eq!(rejected.status().into_result().unwrap(), NC_E_OUT_OF_RANGE.code());
     assert_eq!(
         rejected.diagnostic().into_result().unwrap().to_string_bounded(4096).unwrap(),
         CompileError::Limit.to_string()
     );
     let imported = PreparedShader::new(report, stage, target, b"fs", size).unwrap().copy().unwrap();
+    assert_eq!(Rc::strong_count(&calls), 1);
+    #[cfg(feature = "extended-rendering")]
+    {
+        assert_eq!(artifact.len().unwrap(), (size - 2) as u64);
+        let mut bytes = vec![0; size - 2];
+        artifact.copy_to(0, &mut bytes).unwrap();
+        assert_eq!(bytes, direct.code.wgsl().unwrap().as_bytes());
+    }
     assert_eq!(imported.code.wgsl(), direct.code.wgsl());
     assert_eq!(imported.uniforms, direct.uniforms);
     assert_eq!(imported.outputs, direct.outputs);
@@ -103,8 +159,9 @@ fn emission_cannot_change_its_profile() {
         target: ShaderTarget::SpirV,
         revision: PROGRAM_REVISION,
     };
-    let writer = ComArc::<IShaderWriterV1Abi>::new(InspectingWriter {
+    let writer = ComArc::<IShaderWriterV2Abi>::new(InspectingWriter {
         profile,
+        change_profile: false,
         inner: crate::assembly::cpu_writer(ShaderTarget::Wgsl).unwrap(),
         calls: Rc::new(Cell::new((0, 0))),
     });
@@ -121,16 +178,23 @@ fn emission_cannot_change_its_profile() {
 }
 
 /// A failed writer call has no readable operation report.
-#[com_object(persist = false, interfaces(IShaderWriterV1))]
+#[com_object(persist = false, interfaces(IShaderWriterV2))]
 struct Disconnected;
-impl IShaderWriterV1 for Disconnected {
+impl IShaderWriterV2 for Disconnected {
     fn writer_profile(&self) -> ComResult<ShaderWriterProfile, NcStatus> {
         ComResult::Ok(ShaderWriterProfile {
             target: ShaderTarget::Wgsl,
             revision: PROGRAM_REVISION,
         })
     }
-    fn emit_result(&self, _: ComRef<'_, IShaderProgramV1Abi>, _: u64) -> ComResult<ComArc<IShaderEmissionAbi>, NcStatus> {
+    fn emit_result(
+        &self,
+        _: ComRef<'_, IShaderProgramV2Abi>,
+        _: ShaderVariantRequest,
+        _: NcCopyFromBufferOffset<'_, ShaderVaryingAssignment>,
+        _: NcCopyFromBufferOffset<'_, GpuFeedbackVarying>,
+        _: u64,
+    ) -> ComResult<ComArc<IShaderEmissionAbi>, NcStatus> {
         ComResult::Err(neocogi_com_sdk::NC_E_DROPPED)
     }
 }
@@ -149,4 +213,96 @@ fn failed_writer_call_propagates_outside_report() {
         NcCopyFromBufferOffset::new(0, b"fs"),
     );
     assert!(matches!(call, ComResult::Err(neocogi_com_sdk::NC_E_DROPPED)));
+}
+
+/// An independently acquired writer must enforce the invocation contract
+/// even when a caller bypasses the compiler's specialization checks.
+#[test]
+fn writer_checks_requests_against_imported_programs() {
+    let selected = super::super::prepare(GpuShaderStage::Fragment, SOURCE, "fs", 4096).unwrap();
+    let program = ComArc::<IShaderProgramV2Abi>::new(selected.program);
+    let writer = crate::assembly::cpu_writer(ShaderTarget::Wgsl).unwrap();
+    let emit = |kind, offset, rows: &[ShaderVaryingAssignment], captures: &[GpuFeedbackVarying]| {
+        writer
+            .emit_result(
+                program.as_com_ref(),
+                ShaderVariantRequest {
+                    kind,
+                    feedback: neocogi_com_sdk::ComOption::None,
+                },
+                NcCopyFromBufferOffset::new(offset, rows),
+                NcCopyFromBufferOffset::new(0, captures),
+                selected.available as u64,
+            )
+            .into_result()
+    };
+    let assignment = ShaderVaryingAssignment { location: 0, row: 0, component: 0 };
+    assert_eq!(emit(ShaderVariantKind::Standalone, 1, &[], &[]).err(), Some(NC_E_INVALID_ARG));
+    assert_eq!(emit(ShaderVariantKind::Standalone, 0, &[assignment; 65], &[]).err(), Some(NC_E_OUT_OF_RANGE));
+    let linked_error = if cfg!(feature = "extended-rendering") {
+        NC_E_INVALID_ARG
+    } else {
+        RENDER_E_UNSUPPORTED
+    };
+    for (result, reason) in [
+        (emit(ShaderVariantKind::Standalone, 0, &[assignment], &[]), NC_E_INVALID_ARG),
+        (emit(ShaderVariantKind::Standalone, 0, &[], &[GpuFeedbackVarying::PointSize]), NC_E_INVALID_ARG),
+        (emit(ShaderVariantKind::Raster, 0, &[assignment], &[]), linked_error),
+        (emit(ShaderVariantKind::CaptureOnly, 0, &[], &[GpuFeedbackVarying::Position]), linked_error),
+    ] {
+        let report = result.unwrap();
+        assert_eq!(report.status().into_result(), Ok(reason.code()));
+        assert_eq!(report.code().into_result().err(), Some(reason));
+    }
+    assert_eq!(
+        emit(ShaderVariantKind::Standalone, 0, &[], &[]).unwrap().status().into_result(),
+        Ok(NC_OK.code())
+    );
+}
+
+/// A changed writer profile rejects further compilations and links before
+/// another emission. The independent standalone artifact stays usable.
+#[test]
+fn changed_profile_rejects_new_work_before_emission() {
+    let target = ShaderTarget::Wgsl;
+    let calls = Rc::new(Cell::new((0, 0)));
+    let writer = ComArc::new(InspectingWriter {
+        profile: ShaderWriterProfile { target, revision: PROGRAM_REVISION },
+        change_profile: true,
+        calls: calls.clone(),
+        inner: crate::assembly::cpu_writer(target).unwrap(),
+    });
+    let compiler = ComArc::<ShaderCompilerAbi>::new(CompilerObject::bind(target, writer).unwrap());
+    let compile = || {
+        compiler
+            .compile_result(
+                ShaderCompileRequest {
+                    stage: GpuShaderStage::Fragment,
+                    max_output_bytes: 4096,
+                },
+                NcCopyFromBufferOffset::new(0, SOURCE.as_bytes()),
+                NcCopyFromBufferOffset::new(0, b"fs"),
+            )
+            .into_result()
+    };
+    let report = compile().unwrap();
+    assert_eq!(compile().err(), Some(NC_E_INVALID_ARG));
+    assert_eq!(calls.get().0, 1);
+    drop(compiler);
+    let result = report.specialize_result(
+        ShaderVariantRequest {
+            kind: ShaderVariantKind::Raster,
+            feedback: neocogi_com_sdk::ComOption::None,
+        },
+        NcCopyFromBufferOffset::new(0, &[]),
+        NcCopyFromBufferOffset::new(0, &[]),
+    );
+    let expected = if cfg!(feature = "extended-rendering") {
+        NC_E_INVALID_ARG
+    } else {
+        RENDER_E_UNSUPPORTED
+    };
+    assert_eq!(result.into_result().err(), Some(expected));
+    assert_eq!(calls.get().0, 1);
+    assert!(!report.code().into_result().unwrap().is_empty().unwrap());
 }

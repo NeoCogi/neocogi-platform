@@ -25,10 +25,10 @@ impl Compiler {
 
 use crate::render::compiler::{CompilerObject, error_status};
 use neocogi_com_sdk::{ComArc, NcStatus};
-use neocogi_platform_contracts::render::shader::ir::IShaderWriterV1Abi;
+use neocogi_platform_contracts::render::shader::ir::IShaderWriterV2Abi;
 
 /// Construct the selected CPU implementation without touching the video driver.
-pub(crate) fn cpu_writer(target: ShaderTarget) -> Result<ComArc<IShaderWriterV1Abi>, NcStatus> {
+pub(crate) fn cpu_writer(target: ShaderTarget) -> Result<ComArc<IShaderWriterV2Abi>, NcStatus> {
     ComArc::try_new(provider(target)?)
 }
 

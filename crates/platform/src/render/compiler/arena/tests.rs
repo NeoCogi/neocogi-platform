@@ -39,7 +39,7 @@ fn selected_occurrences_survive_bulk_transfer() {
     assert_eq!(header.original_function_count, 4);
     assert_eq!(header.entry.index, 1);
     assert_eq!(header.resource_count, 1);
-    let arc: ComArc<IShaderProgramV1Abi> = ComArc::new(program);
+    let arc: ComArc<IShaderProgramV2Abi> = ComArc::new(program);
     let mut buffer = NcOutputBuffer::new();
     let n = header.expression_count as usize;
     for (offset, capacity) in [(0, n - 1), (1, n), (0, n + 1)] {

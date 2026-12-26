@@ -1,7 +1,7 @@
 //! Owned report graph: reports own exports, collections own items, items own only
 //! their own metadata/name. There are no back edges or whole-code item captures.
 use neocogi_platform_contracts::render::abi::*;
-use super::{CompileError, Emission, reflection::Reflection};
+use super::{CompileError, Emission, reflection::Reflection, variant::Request};
 use neocogi_platform_contracts::render::shader::{ir::*, ast::PROGRAM_REVISION};
 use neocogi_com_sdk::{NcOutputBuffer, NC_OK, ComBytesExt, ComStringExt};
 use neocogi_com_sdk::{
@@ -38,33 +38,76 @@ impl From<CompileError> for Failure {
     }
 }
 
+/// A validated program and its exact writer payload ceiling after entry deduction.
+struct Selected {
+    /// CPU-only immutable program. No device or native resource depends on this report.
+    program: ComArc<IShaderProgramV2Abi>,
+    /// Stage validated before the first writer call.
+    stage: GpuShaderStage,
+    /// Original code quota in bytes.
+    available: usize,
+}
+
 /// Fixed-format shader compiler plugin instance; no mutable diagnostics or session state.
 #[com_object(persist = false, interfaces(neocogi_platform_contracts::render::abi::ShaderCompiler))]
 pub struct CompilerObject {
     /// Retain a single profiled CPU writer, independent of device lifetime.
-    writer: ComArc<IShaderWriterV1Abi>,
+    writer: ComArc<IShaderWriterV2Abi>,
     /// The expected output encoding cannot be overridden by a request.
     target: ShaderTarget,
 }
 impl CompilerObject {
     /// Reject a different encoding or program revision before accepting work.
-    pub(crate) fn bind(target: ShaderTarget, writer: ComArc<IShaderWriterV1Abi>) -> Result<Self, NcStatus> {
-        let profile = writer.writer_profile().into_result()?;
-        if profile.target != target || profile.revision != PROGRAM_REVISION {
+    pub(crate) fn bind(target: ShaderTarget, writer: ComArc<IShaderWriterV2Abi>) -> Result<Self, NcStatus> {
+        let compiler = Self { writer, target };
+        compiler.check_profile()?;
+        Ok(compiler)
+    }
+
+    /// A foreign provider may change its advertised profile after binding.
+    /// Reject that change before passing another program to the writer.
+    fn check_profile(&self) -> Result<(), NcStatus> {
+        let profile = self.writer.writer_profile().into_result()?;
+        if profile.target != self.target || profile.revision != PROGRAM_REVISION {
             return Err(NC_E_INVALID_ARG);
         }
-        Ok(Self { writer, target })
+        Ok(())
     }
     /// Validate frontend input and independently reconcile the returned
     /// encoding, names and code. Transport errors preserve their status.
-    fn lower(&self, request: ShaderCompileRequest, source: &str, entry: &str) -> Result<Shader, Failure> {
+    fn lower(&self, request: ShaderCompileRequest, source: &str, entry: &str) -> Result<Exports, Failure> {
         let stage = request.stage;
         let prepared = super::prepare(stage, source, entry, usize::try_from(request.max_output_bytes).unwrap_or(usize::MAX))?;
         let reflection = Reflection::read(prepared.view(stage, entry)?)?;
         let available = prepared.available;
-        let program: ComArc<IShaderProgramV1Abi> = ComArc::try_new(prepared.program)?;
-        let report = self.writer.emit_result(program.as_com_ref(), available as u64).into_result()?;
-        drop(program);
+        let program: ComArc<IShaderProgramV2Abi> = ComArc::try_new(prepared.program)?;
+        let selected = Selected { program, stage, available };
+        let shader = self.emit(&selected, reflection, entry, Request::standalone())?;
+        #[cfg(feature = "extended-rendering")]
+        let retained = Retained::new(selected, self.writer.clone(), &shader);
+        Ok(Exports::new(
+            shader,
+            #[cfg(feature = "extended-rendering")]
+            retained,
+        )?)
+    }
+
+    /// The first emission and every specialization cross the same bounded
+    /// importer. A writer cannot change its encoding or increase the quota.
+    fn emit(&self, selected: &Selected, reflection: Reflection, entry: &str, request: Request<'_>) -> Result<Shader, Failure> {
+        self.check_profile()?;
+        let stage = selected.stage;
+        let available = selected.available;
+        let report = self
+            .writer
+            .emit_result(
+                selected.program.as_com_ref(),
+                request.info,
+                NcCopyFromBufferOffset::new(0, request.assignments),
+                NcCopyFromBufferOffset::new(0, request.captures),
+                available as u64,
+            )
+            .into_result()?;
         let status = NcStatus::from_code(report.status().into_result()?);
         if status.is_err() {
             // A secondary diagnostic failure cannot erase the primary status.
@@ -140,7 +183,7 @@ impl ShaderCompiler for CompilerObject {
                 self.lower(request, source, entry)
             })();
             let outcome = match result {
-                Ok(shader) => Outcome::Succeeded(Exports::new(shader)?),
+                Ok(exports) => Outcome::Succeeded(exports),
                 Err(Failure::Transport(status)) => return Err(status),
                 Err(Failure::Rejected(error)) => Outcome::Rejected {
                     status: error.status,
@@ -187,6 +230,9 @@ enum Outcome {
 }
 /// Independent immutable code exports and typed collections, each stored once.
 struct Exports {
+    /// Original checked program and writer, only for builds that support linking.
+    #[cfg(feature = "extended-rendering")]
+    retained: Box<Retained>,
     /// Required identity derived from the selected typed artifact.
     header: ShaderHeader,
     /// Selected entry name.
@@ -206,7 +252,7 @@ struct Exports {
 }
 impl Exports {
     /// Moves plain outputs into independent SDK-owned exports before publishing the report.
-    fn new(shader: Shader) -> Result<Self, NcStatus> {
+    fn new(shader: Shader, #[cfg(feature = "extended-rendering")] retained: Box<Retained>) -> Result<Self, NcStatus> {
         let locations = |values: Vec<neocogi_platform_contracts::render::shader::IoLocation>, direction| -> Result<ComArc<IShaderLocationsAbi>, NcStatus> {
             let items = values
                 .into_iter()
@@ -256,11 +302,14 @@ impl Exports {
                 .collect::<Result<_, _>>()?,
         })?;
         let header = ShaderHeader {
+            revision: PROGRAM_REVISION,
             stage: shader.stage,
             target: shader.code.target(),
         };
         Ok(Self {
             header,
+            #[cfg(feature = "extended-rendering")]
+            retained,
             entry: NcString::from_string(shader.entry),
             code: export_code(shader.code)?,
             inputs,
@@ -286,7 +335,31 @@ impl Report {
         }
     }
 }
+#[cfg(feature = "extended-rendering")]
+mod specialization;
+#[cfg(feature = "extended-rendering")]
+use specialization::Retained;
+
 impl IShaderCompilation for Report {
+    fn specialize_result(
+        &self,
+        request: ShaderVariantRequest,
+        assignments: NcCopyFromBufferOffset<'_, ShaderVaryingAssignment>,
+        captures: NcCopyFromBufferOffset<'_, GpuFeedbackVarying>,
+    ) -> ComResult<ComArc<IShaderVariantAbi>, NcStatus> {
+        ComResult::from_fn(|| {
+            let exports = self.exports()?;
+            #[cfg(feature = "extended-rendering")]
+            return exports
+                .retained
+                .specialize(exports.header.target, Request::read(request, &assignments, &captures)?);
+            #[cfg(not(feature = "extended-rendering"))]
+            {
+                let _ = (exports, request, assignments, captures);
+                Err(RENDER_E_UNSUPPORTED)
+            }
+        })
+    }
     fn status(&self) -> ComResult<i32, NcStatus> {
         ComResult::Ok(
             match &self.outcome {

@@ -6,7 +6,7 @@
 use super::*;
 use crate::{
     gpu::attachment::OpenError,
-    render::{backend::abi::*, platform::assembly::*, shader::ir::IShaderWriterV1Abi},
+    render::{backend::abi::*, platform::assembly::*, shader::ir::IShaderWriterV2Abi},
 };
 use neocogi_com_sdk::{ComBox, SharedBorrow, NC_E_NOINTERFACE};
 
@@ -168,7 +168,7 @@ fn clipboard_only(clipboard: &ComArc<ITextClipboardAbi>) -> Result<(), NcStatus>
         IWindowAttachmentFactoryAbi,
         IPlatformAssemblyAbi,
         IRenderBackendAbi,
-        IShaderWriterV1Abi,
+        IShaderWriterV2Abi,
         PlatformAbi,
         IPlatformWindowAbi,
         IRenderDeviceAbi,

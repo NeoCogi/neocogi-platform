@@ -382,6 +382,24 @@ enum GpuBlendState: u8 {
     },
 }
 
+/// Physical stream organization for transform feedback.
+enum GpuFeedbackMode: u8 {
+    /// One ordered record containing all selectors.
+    Interleaved,
+    /// Each selector writes a different destination.
+    Separate,
+}
+
+/// A selected output of a vertex program before rasterization.
+enum GpuFeedbackVarying: u8 {
+    /// Logical user varying location.
+    Location(u32),
+    /// Canonical clip position before target adaptation.
+    Position,
+    /// Shader point diameter.
+    PointSize,
+}
+
 /// Primitive assembly and graphics state plus exact source-array counts.
 struct GpuPipelineInfo {
     /// Logical primitive assembly, shared with every geometry on the pipeline.

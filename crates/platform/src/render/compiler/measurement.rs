@@ -4,7 +4,7 @@ use super::*;
 use neocogi_com_sdk::{ComArc, NC_E_OUT_OF_MEMORY};
 use neocogi_platform_contracts::render::shader::{
     ast::ProgramTables,
-    ir::{IShaderProgramV1Abi, ProgramExpression},
+    ir::{IShaderProgramV2Abi, ProgramExpression},
 };
 use std::{
     alloc::{GlobalAlloc, Layout, System},
@@ -126,7 +126,7 @@ fn selected_program_peak() {
     let stage = GpuShaderStage::Fragment;
     // Initialize any shared SDK caches before observing lifetimes.
     let warm = prepare(stage, &source, "fs", 65536).unwrap();
-    let owner = ComArc::<IShaderProgramV1Abi>::new(warm.program);
+    let owner = ComArc::<IShaderProgramV2Abi>::new(warm.program);
     drop(ProgramTables::read(&owner).unwrap());
     drop(owner);
 
@@ -150,7 +150,7 @@ fn selected_program_peak() {
     let freeze = boundary();
     let storage = program.view().unwrap().header().storage().unwrap();
     let direct = boundary();
-    let owner = ComArc::<IShaderProgramV1Abi>::new(program);
+    let owner = ComArc::<IShaderProgramV2Abi>::new(program);
     let (header, imported) = ProgramTables::read(&owner).unwrap();
     let transfer = boundary();
     ProgramView::new(header, &imported).unwrap();
@@ -199,7 +199,7 @@ fn reservation_failure_discards_unpublished_rows() {
         4096,
     )
     .unwrap();
-    let owner = ComArc::<IShaderProgramV1Abi>::new(prepared.program);
+    let owner = ComArc::<IShaderProgramV2Abi>::new(prepared.program);
     let header = owner.header().into_result().unwrap();
     let session = Session;
     WATCH.set(Some(Stats {

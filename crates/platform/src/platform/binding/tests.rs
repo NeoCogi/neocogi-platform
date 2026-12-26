@@ -3,7 +3,7 @@ use super::*;
 use neocogi_com_sdk::{NC_E_DROPPED, NC_OK};
 
 /// Offers a plausible profile with independently controlled writer responses.
-#[com_object(persist = false, interfaces(IRenderBackend, IShaderWriterV1))]
+#[com_object(persist = false, interfaces(IRenderBackend, IShaderWriterV2))]
 struct Probe {
     /// Deliberately separate declarations expose disagreement before native work.
     backend: BackendProfile,
@@ -30,11 +30,18 @@ impl IRenderBackend for Probe {
         panic!("native setup during activation")
     }
 }
-impl IShaderWriterV1 for Probe {
+impl IShaderWriterV2 for Probe {
     fn writer_profile(&self) -> ComResult<ShaderWriterProfile, NcStatus> {
         self.writer.into()
     }
-    fn emit_result(&self, _: ComRef<'_, IShaderProgramV1Abi>, _: u64) -> ComResult<ComArc<IShaderEmissionAbi>, NcStatus> {
+    fn emit_result(
+        &self,
+        _: ComRef<'_, IShaderProgramV2Abi>,
+        _: ShaderVariantRequest,
+        _: NcCopyFromBufferOffset<'_, ShaderVaryingAssignment>,
+        _: NcCopyFromBufferOffset<'_, GpuFeedbackVarying>,
+        _: u64,
+    ) -> ComResult<ComArc<IShaderEmissionAbi>, NcStatus> {
         panic!("unexpected emission during activation")
     }
 }
@@ -117,13 +124,13 @@ fn registered_and_direct_roots_keep_their_factory_private() {
         assert!(root.query::<IRenderBackendAbi>().is_err());
         assert!(root.query::<IPlatformAssemblyAbi>().is_err());
         assert!(root.query::<IWindowAttachmentFactoryAbi>().is_err());
-        assert!(root.query::<IShaderWriterV1Abi>().is_err());
+        assert!(root.query::<IShaderWriterV2Abi>().is_err());
         let factory = root.query::<ShaderCompilerFactoryAbi>().unwrap();
         let target = profile().writer.target;
         let compiler = factory.create(target).into_result().unwrap();
         drop((root, factory));
         assert!(compiler.query::<IRenderBackendAbi>().is_err());
-        assert!(compiler.query::<IShaderWriterV1Abi>().is_err());
+        assert!(compiler.query::<IShaderWriterV2Abi>().is_err());
         let result = compiler
             .compile(
                 ShaderCompileRequest {

@@ -7,7 +7,7 @@ use neocogi_com_sdk::{
 use neocogi_platform_contracts::render::{
     shader::{
         ir::*,
-        ast::{ProgramTables, ProgramView},
+        ast::{ProgramTables, ProgramView, PROGRAM_REVISION},
     },
     backend::abi::{DrawableRequest, NativeHandlePair, ViewRequirement},
 };
@@ -31,7 +31,7 @@ enum Fault {
 /// A strict table producer used only for ABI tests. All storage stays live
 /// until the last program reference drops, including during conversion.
 #[derive(Clone, Default)]
-#[com_object(persist = false, interfaces(IShaderProgramV1))]
+#[com_object(persist = false, interfaces(IShaderProgramV2))]
 struct Tables {
     /// The initialized rows whose encoded values will cross the boundary.
     rows: ProgramTables,
@@ -52,7 +52,7 @@ impl Tables {
             (rows.len() * size_of::<T::AbiRepr>()) as u64
         }
         ProgramHeader {
-            revision: 1,
+            revision: PROGRAM_REVISION,
             stage: GpuShaderStage::Fragment,
             entry: FunctionId { index: 0 },
             entry_name: StringSpan {
@@ -83,7 +83,7 @@ impl Tables {
 
     /// Compare every caller-owned row after releasing the producing interface.
     fn round_trip(self) {
-        let program: ComArc<IShaderProgramV1Abi> = ComArc::new(self.clone());
+        let program: ComArc<IShaderProgramV2Abi> = ComArc::new(self.clone());
         let header = program.header().into_result().unwrap();
         assert_eq!(header, self.describe());
         macro_rules! read {
@@ -125,7 +125,7 @@ fn copy<T: ComInlineValue>(mut dest: NcOutputWriter<'_, T>, rows: &[T]) -> ComRe
     dest.extend_from_slice(rows).into()
 }
 
-impl IShaderProgramV1 for Tables {
+impl IShaderProgramV2 for Tables {
     fn header(&self) -> ComResult<ProgramHeader, NcStatus> {
         let mut header = self.describe();
         match self.fault {
@@ -436,7 +436,7 @@ fn invalid_tags_and_partial_requests() {
         ..Default::default()
     };
 
-    let program: ComArc<IShaderProgramV1Abi> = ComArc::new(tables);
+    let program: ComArc<IShaderProgramV2Abi> = ComArc::new(tables);
     let mut out = NcOutputBuffer::new();
     for (offset, capacity) in [(1, 1), (0, 0), (0, 2)] {
         assert_eq!(program.operands(out.output(offset, capacity)).into_result(), Err(NC_E_INVALID_ARG));
@@ -553,7 +553,7 @@ fn worked_expression() {
     let expected = direct.header();
     let owner = Tables { rows: rows.clone(), ..Default::default() };
     assert_eq!(owner.describe(), expected);
-    let arc: ComArc<IShaderProgramV1Abi> = ComArc::new(owner);
+    let arc: ComArc<IShaderProgramV2Abi> = ComArc::new(owner);
     let (header, copy) = ProgramTables::read(&arc).unwrap();
     drop(arc);
     let imported = ProgramView::new(header, &copy).unwrap();
@@ -581,7 +581,7 @@ fn advertised_dimensions_precede_allocation_and_exact_table_reads() {
         (Fault::Short, NC_E_INVALID_ARG),
         (Fault::Transport, NC_E_OUT_OF_MEMORY),
     ] {
-        let arc: ComArc<IShaderProgramV1Abi> = ComArc::new(Tables { rows: worked(), fault });
+        let arc: ComArc<IShaderProgramV2Abi> = ComArc::new(Tables { rows: worked(), fault });
         assert_eq!(ProgramTables::read(&arc).unwrap_err(), status);
     }
     let rows = worked();
@@ -602,7 +602,8 @@ fn advertised_dimensions_precede_allocation_and_exact_table_reads() {
         ProgramHeader { entry: FunctionId { index: 1 }, ..h },
         ProgramHeader { function_count: 0, ..h },
         ProgramHeader { original_function_count: 0, ..h },
-        ProgramHeader { revision: 2, ..h },
+        ProgramHeader { revision: 1, ..h },
+        ProgramHeader { revision: PROGRAM_REVISION + 1, ..h },
         ProgramHeader { original_function_count: 257, ..h },
         ProgramHeader { string_bytes: 0, ..h },
         ProgramHeader { type_count: u32::MAX, ..h },

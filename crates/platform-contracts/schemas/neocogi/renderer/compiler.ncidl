@@ -51,7 +51,40 @@ struct ShaderHeader {
     stage: GpuShaderStage,
     /// Encoding derived from the compiler's selected code representation.
     target: ShaderTarget,
+    /// Program and writer revision that produced the artifact.
+    revision: u32,
 }
+
+/// One context for a writer invocation. Capture variants apply to vertex stages only.
+enum ShaderVariantKind: u8 {
+    /// Emit independent stage code for inspection.
+    Standalone,
+    /// Emit the stage for the supplied interstage assignments.
+    Raster,
+    /// Link raster outputs and ordered transform feedback.
+    RasterAndCapture,
+    /// Emit only the requested feedback outputs.
+    CaptureOnly,
+}
+
+/// Selection of the output code for a single validated program.
+struct ShaderVariantRequest {
+    /// Standalone validation or one linked use.
+    kind: ShaderVariantKind,
+    /// Present exactly when capturing vertex outputs.
+    feedback: ComOption<GpuFeedbackMode>,
+}
+
+/// One logical interstage location and the start of its physical vector lanes.
+struct ShaderVaryingAssignment {
+    /// Active leaf in strictly increasing logical order.
+    location: u32,
+    /// Physical vector location selected at link time.
+    row: u32,
+    /// First channel, with the whole vector contained in that row.
+    component: u8,
+}
+
 
 /// One portable scalar/vector location.
 struct ShaderLocationInfo {
@@ -99,6 +132,12 @@ interface ShaderCompilerFactory {
     fn create(&self, target: ShaderTarget) -> ComResult<ComArc<ShaderCompiler>, Status>;
 }
 
+/// Owned code for one checked link, with the original target and resource layout.
+interface IShaderVariant: IRenderOutcome {
+    /// The specialization payload, available on successful emission.
+    fn code(&self) -> ComResult<ComArc<INcBytes>, Status>;
+}
+
 /// Immutable outcome whose exports independently outlive the report.
 interface IShaderCompilation {
     /// Compilation status; transport errors remain outer failures.
@@ -109,11 +148,14 @@ interface IShaderCompilation {
     fn header(&self) -> ComResult<ShaderHeader, Status>;
     /// Selected entry, owned independently.
     fn entry_point(&self) -> ComResult<ComArc<INcString>, Status>;
-    /// The sole backend shader payload, owned independently of this report.
+    /// Standalone stage payload, owned independently of this report.
     /// Wgsl/GlslEs300 use UTF-8 without a terminator; SpirV uses little-endian u32 words.
     /// Validate the header stage and target before fetching code. GLSL uses main.
     /// Its vertex clip output is (x,-y,2z-w,w). No alternative format is exported.
     fn code(&self) -> ComResult<ComArc<INcBytes>, Status>;
+    /// Ask the original writer for a linked stage from the retained typed program.
+    fn specialize_result(&self, request: ShaderVariantRequest, assignments: &[ShaderVaryingAssignment],
+                         captures: &[GpuFeedbackVarying]) -> ComResult<ComArc<IShaderVariant>, Status>;
     /// Owned input location collection.
     fn inputs(&self) -> ComResult<ComArc<IShaderLocations>, Status>;
     /// Owned output location collection.

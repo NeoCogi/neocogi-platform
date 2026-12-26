@@ -1,9 +1,10 @@
 //! Synchronous COM adapter for the same CPU emitter used by Rust.
 //! The provider retains neither the program nor validation scratch.
-use crate::render::compiler::{Emit, export_code};
+use crate::render::compiler::{Emit, export_code, variant::Request};
+use neocogi_com_sdk::NcCopyFromBufferOffset;
 use neocogi_com_sdk::{com_object, ComRef, ComArc, ComResult, NcStatus, NcOutputWriter, INcBytesAbi, INcStringAbi, NcString, NC_E_INVALID_ARG, NC_OK};
 use neocogi_platform_contracts::render::{
-    abi::{IRenderOutcome, RenderError},
+    abi::{IRenderOutcome, RenderError, ShaderVariantRequest, ShaderVaryingAssignment, GpuFeedbackVarying},
     shader::{
         ShaderTarget,
         ast::{ProgramTables, ProgramView, PROGRAM_REVISION},
@@ -14,7 +15,7 @@ use neocogi_platform_contracts::render::{
 
 /// A backend-owned fixed CPU profile. Stateless emitters can be acquired
 /// even if the selected video driver cannot create a drawable.
-#[com_object(persist = false, interfaces(IShaderWriterV1))]
+#[com_object(persist = false, interfaces(IShaderWriterV2))]
 pub(crate) struct Provider {
     /// Immutable native output format.
     target: ShaderTarget,
@@ -40,8 +41,11 @@ struct Artifact {
 }
 impl Provider {
     /// Validate the complete imported generation before a single emission.
-    fn lower(&self, header: ProgramHeader, rows: &ProgramTables, cap: u64) -> Result<Artifact, RenderError> {
+    fn lower(&self, header: ProgramHeader, rows: &ProgramTables, request: &Request<'_>, cap: u64) -> Result<Artifact, RenderError> {
+        request.check()?;
         let view = ProgramView::new(header, rows)?;
+        #[cfg(feature = "extended-rendering")]
+        request.check_program(view)?;
         let limit = cap.min((MAX_SHADER_ARTIFACT_BYTES - view.entry_name().len()) as u64) as usize;
         let emission = (self.emit)(view, limit)?;
         let target = emission.code.target();
@@ -56,20 +60,28 @@ impl Provider {
     }
 }
 
-impl IShaderWriterV1 for Provider {
+impl IShaderWriterV2 for Provider {
     fn writer_profile(&self) -> ComResult<ShaderWriterProfile, NcStatus> {
         ComResult::Ok(ShaderWriterProfile {
             target: self.target,
             revision: PROGRAM_REVISION,
         })
     }
-    fn emit_result(&self, program: ComRef<'_, IShaderProgramV1Abi>, max_code_bytes: u64) -> ComResult<ComArc<IShaderEmissionAbi>, NcStatus> {
+    fn emit_result(
+        &self,
+        program: ComRef<'_, IShaderProgramV2Abi>,
+        request: ShaderVariantRequest,
+        assignments: NcCopyFromBufferOffset<'_, ShaderVaryingAssignment>,
+        captures: NcCopyFromBufferOffset<'_, GpuFeedbackVarying>,
+        max_code_bytes: u64,
+    ) -> ComResult<ComArc<IShaderEmissionAbi>, NcStatus> {
         ComResult::from_fn(|| {
             // A failed table getter prevents the call from acquiring its
             // input. Completed transfers proceed to operation validation.
+            let request = Request::read(request, &assignments, &captures)?;
             let (header, rows) = ProgramTables::read(&program)?;
             ComArc::try_new(Report {
-                result: self.lower(header, &rows, max_code_bytes),
+                result: self.lower(header, &rows, &request, max_code_bytes),
             })
         })
     }
