@@ -5,6 +5,8 @@ mod buffer;
 #[cfg(feature = "extended-rendering")]
 mod fetch;
 #[cfg(feature = "extended-rendering")]
+mod link;
+#[cfg(feature = "extended-rendering")]
 mod mapping;
 mod texture;
 pub(crate) use texture::{TextureObject, TextureUpload};
@@ -722,7 +724,11 @@ pub struct SamplerVersion<B: NativeResources> {
 #[cfg(feature = "extended-rendering")]
 pub(crate) struct ShaderCompilation {
     /// Retains the immutable program and writer for linked variants.
-    pub(crate) _report: ComArc<IShaderCompilationAbi>,
+    pub(crate) report: ComArc<IShaderCompilationAbi>,
+    /// Exact admission identity to check across later writer calls.
+    pub(crate) header: ShaderHeader,
+    /// Code limit of the original compilation, after entry deduction.
+    pub(crate) max_code_bytes: usize,
     /// Provider-side standalone code plus entry.
     pub(crate) _payload: ByteCharge,
     /// Decoded program rows. Reflection has independent structural limits.
@@ -736,7 +742,7 @@ pub struct ShaderVersion<B: NativeResources> {
     /// The shader and every dependent pipeline share the same compilation.
     /// The native receipt alone never retains a COM provider.
     #[cfg(feature = "extended-rendering")]
-    pub(crate) _compilation: ShaderCompilation,
+    pub(crate) compilation: ShaderCompilation,
     /// Validated code and reflection copied from the renderer-owned compiler.
     pub(crate) artifact: Shader,
     /// Native pipelines retain only the opaque receipt, not this source version.
@@ -763,6 +769,10 @@ pub struct PipelineVersion<B: NativeResources> {
     pub(crate) vertex: Rc<ShaderVersion<B>>,
     /// Immutable validated fragment dependency.
     pub(crate) fragment: Rc<ShaderVersion<B>>,
+    /// Blocks share this immutable pipeline. Only its first successful raster
+    /// link initializes the pair. No borrow guard spans a writer callback.
+    #[cfg(feature = "extended-rendering")]
+    pub(crate) raster: std::cell::OnceCell<link::Raster>,
     /// Required shared memoization; no borrow spans native pipeline construction.
     pub(crate) variants: RefCell<PipelineVariants<B>>,
     /// Native variant receipts share this and both shader reservations exactly once.
@@ -828,11 +838,36 @@ impl<B: NativeResources> ShaderVersion<B> {
 impl<B: NativeResources> PipelineVersion<B> {
     /// Keeps the admitted definition and both exact shader dependencies charged during native use.
     pub fn receipts(&self) -> [BackingCharge; 3] {
-        [BackingCharge::bytes(self._charge.clone()), self.vertex.receipt(), self.fragment.receipt()]
+        let receipts = [BackingCharge::bytes(self._charge.clone()), self.vertex.receipt(), self.fragment.receipt()];
+        #[cfg(feature = "extended-rendering")]
+        if let Some(link) = self.raster.get() {
+            return link.receipts(receipts);
+        }
+        receipts
+    }
+    /// Code for the selected vertex entry after CPU preparation.
+    pub fn vertex_code(&self) -> &crate::render::shader::ShaderCode {
+        #[cfg(feature = "extended-rendering")]
+        if let Some(code) = self.raster.get().and_then(link::Raster::vertex) {
+            return code;
+        }
+        &self.vertex.artifact.code
+    }
+    /// Code for the selected fragment entry after CPU preparation.
+    pub fn fragment_code(&self) -> &crate::render::shader::ShaderCode {
+        #[cfg(feature = "extended-rendering")]
+        if let Some(code) = self.raster.get().and_then(link::Raster::fragment) {
+            return code;
+        }
+        &self.fragment.artifact.code
     }
     /// Target-dependent variants belong to this source, never a global resource-id map.
     pub fn native(&self, key: B::PipelineKey, preparation: &mut B::Preparation<'_>) -> Result<Rc<B::Pipeline>, String> {
         check_core::<B>(&self.core, preparation)?;
+        #[cfg(feature = "extended-rendering")]
+        if self.needs_link() {
+            return Err("raster shaders were not prepared".into());
+        }
         if let Some((_, value)) = self
             .variants
             .try_borrow()

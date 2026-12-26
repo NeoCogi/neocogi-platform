@@ -199,10 +199,21 @@ impl<B: NativeResources, D: Driver<B>> Device<B, D> {
         let result = (|| {
             let mut submission = Submission::new(&mut self.render.prepared);
             submission.read(info, stream, &self.resources)?;
+            // The stream may have dropped unrelated resources, including
+            // the last owner of storage needed for variant admission.
+            #[cfg(feature = "extended-rendering")]
+            self.resources.remove_dropped_handles();
+            #[cfg(feature = "extended-rendering")]
+            let batch = submission.validate(self.driver.core_ref(), target)?;
             // Vulkan validates authoritative swapchain dimensions during prepare_window.
             if window && !D::VALIDATES_WINDOW_SIZE && self.driver.window_size(&self.extent)? != info.size {
                 return Err(RenderError::new(NC_E_INVALID_ARG, "window drawable size changed during frame preparation"));
             }
+            #[cfg(feature = "extended-rendering")]
+            if window && !D::VALIDATES_WINDOW_SIZE {
+                batch.recheck()?;
+            }
+            #[cfg(not(feature = "extended-rendering"))]
             let batch = submission.validate(self.driver.core_ref(), target)?;
             let prepared = self.driver.prepare(info, batch)?;
             self.driver.execute(

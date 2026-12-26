@@ -72,11 +72,32 @@ impl<'a, B: NativeResources> ValidatedBlocks<'a, B> {
             block.admit_on(core)?;
             target.check(block.target())?;
         }
+        #[cfg(feature = "extended-rendering")]
+        {
+            for block in blocks {
+                block.prepare_links()?;
+            }
+            // A late writer may close any controller, including one whose
+            // blocks have already completed their own specialization.
+            for block in blocks {
+                block.admit().map_err(preparation_error)?;
+            }
+        }
         Ok(ValidatedBlocks {
             blocks,
             offscreen: matches!(target, SubmissionTarget::Exact(_)),
         })
     }
+    /// The final drawable callback follows the writer calls and can still
+    /// revoke any earlier block before driver work begins.
+    #[cfg(feature = "extended-rendering")]
+    pub(super) fn recheck(&self) -> Result<(), RenderError> {
+        for block in self.blocks {
+            block.admit().map_err(preparation_error)?;
+        }
+        Ok(())
+    }
+
     /// Hand the accepted list and destination class to the selected renderer.
     pub(super) fn into_parts(self) -> (&'a [Rc<Block<B>>], bool) {
         (self.blocks, self.offscreen)

@@ -543,6 +543,37 @@ report while both provider reservations are still live. A native executable
 can keep the receiving charge until GPU completion without keeping the writer
 or program alive.
 
+### Linked raster stages
+
+Before native preparation an extended device specializes stages with
+interstage varyings through the two retained compilation reports. The
+current raster map uses one row per logical location. Stages without any
+linkage use their standalone code. The device holds no registry borrow
+during the calls. It checks the report identities and entry points before
+and after each specialization, imports code using the stage's original
+format and byte limit, and checks the group after releasing the exports.
+
+A recorded pipeline fixes the device, programs, writer identities, target,
+revision and ordered assignments. Blocks can share that pipeline. A
+pipeline-local `OnceCell` holds one successful pair across all native target
+variants. A failed second stage releases the first candidate and leaves the
+slot empty. No draw can use a partially prepared pair. Replaying an accepted
+pair requires no more writer calls.
+
+The device collects dropped resource handles after the last stream
+callback. It reserves at most the remaining group bytes for the incoming
+export. `IShaderCompilation::specialize_result(request, assignments,
+captures, max_code_bytes)` takes that current allowance as its final
+argument, excluding the entry point. The compiler passes the smaller of
+this amount and its original code ceiling to the writer. The caller can
+reduce this limit for a single emission without changing the report.
+
+The group pays for the actual incoming bytes and an independent receiving
+allocation before copying. If a stage matches the standalone bytes, both
+temporary charges are released. Otherwise the native pipeline uses the replacement
+and keeps its receiving charge through retirement. Both code paths retain
+the original entry point and resource bindings.
+
 ## Renderer handoff and diagnostics
 
 Vulkan consumes aligned guarded SPIR-V and the selected source entry. WGPU selects

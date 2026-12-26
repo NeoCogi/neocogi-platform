@@ -853,20 +853,11 @@ impl Executor {
         });
         let vertex = self.core.device.create_shader_module(wgpu::ShaderModuleDescriptor {
             label: Some("neocogi.gpu.vertex"),
-            source: wgpu::ShaderSource::Wgsl(source.vertex().artifact().code.wgsl().ok_or("WGPU requires validated WGSL")?.to_owned().into()),
+            source: wgpu::ShaderSource::Wgsl(source.vertex_code().wgsl().ok_or("WGPU requires validated WGSL")?.to_owned().into()),
         });
         let fragment = self.core.device.create_shader_module(wgpu::ShaderModuleDescriptor {
             label: Some("neocogi.gpu.fragment"),
-            source: wgpu::ShaderSource::Wgsl(
-                source
-                    .fragment()
-                    .artifact()
-                    .code
-                    .wgsl()
-                    .ok_or("WGPU requires validated WGSL")?
-                    .to_owned()
-                    .into(),
-            ),
+            source: wgpu::ShaderSource::Wgsl(source.fragment_code().wgsl().ok_or("WGPU requires validated WGSL")?.to_owned().into()),
         });
         let mut attributes: [Vec<wgpu::VertexAttribute>; 16] = std::array::from_fn(|_| Vec::new());
         for attribute in source.attributes() {

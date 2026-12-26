@@ -258,7 +258,12 @@ impl<B: NativeResources> TestDevice<B> {
     }
     /// Inspect the exact block the driver would prepare.
     pub fn block_snapshot(&mut self, block: ComRef<'_, IRenderViewBlockAbi>) -> Result<Rc<Block<B>>, NcStatus> {
-        self.local()?.resources.block_snapshot(block)
+        let snapshot = self.local()?.resources.block_snapshot(block)?;
+        // Direct native tests prepare this snapshot without passing through
+        // the production stream. Do the same CPU linking before driver use.
+        #[cfg(feature = "extended-rendering")]
+        snapshot.prepare_links().map_err(|error| error.status)?;
+        Ok(snapshot)
     }
     /// For internal backend validation, use the physical owner of this test driver.
     #[cfg(test)]

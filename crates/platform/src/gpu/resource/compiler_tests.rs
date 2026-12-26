@@ -160,6 +160,9 @@ fn inactive_profile_violations_reject_through_the_resource_factory() {
 /// One observable intervention at a legitimate foreign-call boundary.
 #[derive(Clone, Copy)]
 enum Fault {
+    /// Interventions in an otherwise valid linked stage, after shader import.
+    #[cfg(feature = "extended-rendering")]
+    Link(link::Action),
     /// Fully valid transfer.
     None,
     /// Error text getter fails independently of the original compilation status.
@@ -232,6 +235,10 @@ struct Probe {
     factory: RefCell<Option<neocogi_com_sdk::ComWeak<IRenderResourcesAbi>>>,
     /// Count provider and report callbacks.
     calls: Cell<u32>,
+    /// Shared synchronous writer callbacks can observe the retry order
+    /// without changing the immutable program or compilation response.
+    #[cfg(feature = "extended-rendering")]
+    links: Cell<u32>,
     /// Live charge at report destruction.
     release_bytes: Cell<u64>,
 }
@@ -313,8 +320,13 @@ impl IShaderCompilation for ReportProxy {
         request: ShaderVariantRequest,
         assignments: NcCopyFromBufferOffset<'_, ShaderVaryingAssignment>,
         captures: NcCopyFromBufferOffset<'_, GpuFeedbackVarying>,
+        max_code_bytes: u64,
     ) -> ComResult<ComArc<IShaderVariantAbi>, NcStatus> {
-        self.inner.specialize_result(request, assignments, captures)
+        #[cfg(feature = "extended-rendering")]
+        if let Fault::Link(action) = self.probe.fault {
+            return link::respond(self, action, request, assignments, captures, max_code_bytes).into();
+        }
+        self.inner.specialize_result(request, assignments, captures, max_code_bytes)
     }
     fn header(&self) -> ComResult<ShaderHeader, NcStatus> {
         ComResult::from_fn(|| {
@@ -395,6 +407,8 @@ fn fixture(target: ShaderTarget, fault: Fault, limit: u64) -> (Fixture, ComArc<I
         fault,
         factory: RefCell::new(None),
         calls: Cell::new(0),
+        #[cfg(feature = "extended-rendering")]
+        links: Cell::new(0),
         release_bytes: Cell::new(0),
     });
     let inner = ComArc::new(crate::render::compiler::CompilerObject::new(target).unwrap());
@@ -495,7 +509,7 @@ fn receiving_copy_headroom_and_final_retention_are_exact() {
         }
         #[cfg(feature = "extended-rendering")]
         let rows = {
-            let rows = u64::from(current._compilation._report.header().into_result().unwrap().program_bytes);
+            let rows = u64::from(current.compilation.report.header().into_result().unwrap().program_bytes);
             assert!(rows > 0);
             assert_eq!(probe.release_bytes.get(), 0);
             assert_eq!(group.account.live_bytes(), 2 * p + rows);
@@ -800,3 +814,5 @@ fn extended_report_lives_until_the_last_shader_version_owner() {
     drop(receipt);
     assert_eq!(group.account.live_bytes(), 0);
 }
+#[cfg(feature = "extended-rendering")]
+mod link;

@@ -94,7 +94,7 @@ impl CompilerObject {
             #[cfg(feature = "extended-rendering")]
             program_bytes,
         };
-        let shader = self.emit(&selected, reflection, entry, Request::standalone())?;
+        let shader = self.emit(&selected, reflection, entry, Request::standalone(), available)?;
         #[cfg(feature = "extended-rendering")]
         let retained = Retained::new(selected, self.writer.clone(), &shader);
         Ok(Exports::new(
@@ -106,10 +106,10 @@ impl CompilerObject {
 
     /// The first emission and every specialization cross the same bounded
     /// importer. A writer cannot change its encoding or increase the quota.
-    fn emit(&self, selected: &Selected, reflection: Reflection, entry: &str, request: Request<'_>) -> Result<Shader, Failure> {
+    fn emit(&self, selected: &Selected, reflection: Reflection, entry: &str, request: Request<'_>, limit: usize) -> Result<Shader, Failure> {
         self.check_profile()?;
         let stage = selected.stage;
-        let available = selected.available;
+        let available = selected.available.min(limit);
         let report = self
             .writer
             .emit_result(
@@ -362,16 +362,19 @@ impl IShaderCompilation for Report {
         request: ShaderVariantRequest,
         assignments: NcCopyFromBufferOffset<'_, ShaderVaryingAssignment>,
         captures: NcCopyFromBufferOffset<'_, GpuFeedbackVarying>,
+        max_code_bytes: u64,
     ) -> ComResult<ComArc<IShaderVariantAbi>, NcStatus> {
         ComResult::from_fn(|| {
             let exports = self.exports()?;
             #[cfg(feature = "extended-rendering")]
-            return exports
-                .retained
-                .specialize(exports.header.target, Request::read(request, &assignments, &captures)?);
+            return exports.retained.specialize(
+                exports.header.target,
+                Request::read(request, &assignments, &captures)?,
+                usize::try_from(max_code_bytes).unwrap_or(usize::MAX),
+            );
             #[cfg(not(feature = "extended-rendering"))]
             {
-                let _ = (exports, request, assignments, captures);
+                let _ = (exports, request, assignments, captures, max_code_bytes);
                 Err(RENDER_E_UNSUPPORTED)
             }
         })

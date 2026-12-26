@@ -77,6 +77,10 @@ impl PreparedShader {
     pub fn byte_len(&self) -> usize {
         self.expected_len + self.code_len
     }
+    /// Immutable header admitted with the original stage, target and entry.
+    pub fn header(&self) -> ShaderHeader {
+        self.header
+    }
     /// Size of the decoded selected rows retained by the compiler for later
     /// specialization. The receiving code copy has its own payload charge.
     pub fn program_bytes(&self) -> usize {

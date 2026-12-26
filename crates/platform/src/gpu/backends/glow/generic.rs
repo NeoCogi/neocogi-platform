@@ -827,9 +827,8 @@ impl Executor {
             .filter(|attr| !matches!(attr.source, GpuVertexSource::Stream { .. }))
             .collect();
         let layouts = Self::copied(source.vertex_buffers())?;
-        let vertex = super::shader_adapter::vertex(source.vertex().artifact().code.glsl().ok_or("GL requires a GLSL artifact")?, offscreen)?;
-        let (fragment, height_name) =
-            super::shader_adapter::fragment(source.fragment().artifact().code.glsl().ok_or("GL requires a GLSL artifact")?, offscreen)?;
+        let vertex = super::shader_adapter::vertex(source.vertex_code().glsl().ok_or("GL requires a GLSL artifact")?, offscreen)?;
+        let (fragment, height_name) = super::shader_adapter::fragment(source.fragment_code().glsl().ok_or("GL requires a GLSL artifact")?, offscreen)?;
         let raw = super::create_program(&self.gl, &vertex, &fragment).map_err(|error| error.to_string())?;
         // SAFETY: The linked program belongs to this checked current context and exact reflected stages.
         let target_height = height_name.and_then(|name| unsafe { self.gl.get_uniform_location(raw, &name) });

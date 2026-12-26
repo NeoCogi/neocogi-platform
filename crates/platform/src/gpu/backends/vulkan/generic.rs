@@ -1539,7 +1539,7 @@ impl Executor {
         let vertex = ResourceGuard::new(
             unsafe {
                 device.create_shader_module(
-                    &vk::ShaderModuleCreateInfo::default().code(source.vertex().artifact().code.spirv().ok_or("Vulkan requires SPIR-V")?),
+                    &vk::ShaderModuleCreateInfo::default().code(source.vertex_code().spirv().ok_or("Vulkan requires SPIR-V")?),
                     None,
                 )
             }
@@ -1549,7 +1549,7 @@ impl Executor {
         let fragment = ResourceGuard::new(
             unsafe {
                 device.create_shader_module(
-                    &vk::ShaderModuleCreateInfo::default().code(source.fragment().artifact().code.spirv().ok_or("Vulkan requires SPIR-V")?),
+                    &vk::ShaderModuleCreateInfo::default().code(source.fragment_code().spirv().ok_or("Vulkan requires SPIR-V")?),
                     None,
                 )
             }

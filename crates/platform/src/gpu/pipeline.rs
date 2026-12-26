@@ -114,6 +114,8 @@ pub(crate) fn create<B: crate::gpu::native::NativeResources>(
     let version = resource::PipelineVersion {
         core: domain.target.core.clone(),
         variants: std::cell::RefCell::new(Vec::new()),
+        #[cfg(feature = "extended-rendering")]
+        raster: std::cell::OnceCell::new(),
         info,
         #[cfg(feature = "extended-rendering")]
         procedural_indices: resource::primitive_list(info.primitive.topology) != info.primitive.topology

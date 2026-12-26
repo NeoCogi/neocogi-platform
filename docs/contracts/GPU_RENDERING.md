@@ -952,14 +952,18 @@ drawing contributions seal the preceding UI block and retain their original pain
 positions. Its chosen permissions disable depth tests, writes and clears, so the
 following UI overlay cannot disturb a drawing group's depth state. Image surfaces accept
 blocks bound to that exact image target, regardless of the group's purpose.
-The device authenticates each block as the stream lends it. After all stream
-and extent callbacks, it checks every group, then every physical owner and
-target. A closed group rejects the entire frame before native preparation,
-even if an earlier block has a mismatched target. Once this final validation
-succeeds, the driver consumes the accepted snapshots. Closure during native
-preparation affects future submissions. The accepted frame can complete if
-the backend stays healthy. Scratch storage releases every snapshot on return
-or unwind and retains only its vector capacity.
+The device authenticates each block as the stream lends it. It checks every
+group before validating physical owners and targets. A closed group takes
+precedence over a mismatched target. Extended preparation then resolves
+[linked shaders](SHADER_COMPILATION.md#linked-raster-stages) using only
+immutable snapshots. A writer can close an earlier block's group. The device
+therefore rechecks all groups after linking and after the final drawable
+callback. Vulkan checks the actual swapchain size during native preparation.
+
+The driver consumes the accepted snapshots only after these checks succeed.
+Closure during native preparation affects future submissions. The accepted
+frame can complete if the backend stays healthy. Scratch storage releases
+every snapshot on return or unwind and retains only its vector capacity.
 
 Normalized graphics positions use positive Y upward and depth in `[0,1]`.
 Sampled texture row zero and fragment-position Y use the top-left convention.

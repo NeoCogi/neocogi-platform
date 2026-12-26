@@ -120,6 +120,7 @@ fn profiled_writer_observes_each_selected_program_once() {
                 },
                 NcCopyFromBufferOffset::new(0, &[]),
                 NcCopyFromBufferOffset::new(0, &[]),
+                u64::MAX,
             )
             .into_result()
     };
@@ -131,6 +132,23 @@ fn profiled_writer_observes_each_selected_program_once() {
         assert_eq!(specialize(&report, ShaderVariantKind::Standalone).err(), Some(NC_E_INVALID_ARG));
         let variant = linked.unwrap();
         assert_eq!(calls.get(), (3, (size - 2) as u64));
+        // The caller can lower the allowance for a single linked stage.
+        // The same unmodified program remains available after rejection.
+        let limited = report
+            .specialize_result(
+                ShaderVariantRequest {
+                    kind: ShaderVariantKind::Raster,
+                    feedback: neocogi_com_sdk::ComOption::None,
+                },
+                NcCopyFromBufferOffset::new(0, &[]),
+                NcCopyFromBufferOffset::new(0, &[]),
+                1,
+            )
+            .into_result()
+            .unwrap();
+        assert_eq!(calls.get(), (4, 1));
+        assert_eq!(limited.status().into_result(), Ok(NC_E_OUT_OF_RANGE.code()));
+        assert_eq!(limited.code().into_result().err(), Some(NC_E_OUT_OF_RANGE));
         assert_eq!(variant.status().into_result(), Ok(NC_OK.code()));
         variant.code().into_result().unwrap()
     };
@@ -303,6 +321,7 @@ fn changed_profile_rejects_new_work_before_emission() {
         },
         NcCopyFromBufferOffset::new(0, &[]),
         NcCopyFromBufferOffset::new(0, &[]),
+        u64::MAX,
     );
     let expected = if cfg!(feature = "extended-rendering") {
         NC_E_INVALID_ARG

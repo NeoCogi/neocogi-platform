@@ -49,6 +49,18 @@ impl<B: crate::gpu::native::NativeResources> Block<B> {
         Ok(())
     }
 
+    /// Resolve shader variants on the CPU before any native driver borrows
+    /// the block. This never consults a mutable registration table.
+    #[cfg(feature = "extended-rendering")]
+    pub(crate) fn prepare_links(&self) -> Result<(), RenderError> {
+        for command in &self.commands {
+            if let Command::Draw(draw) = command {
+                draw.pipeline.prepare_link(&self.domain)?;
+            }
+        }
+        Ok(())
+    }
+
     /// Final local admission check after every foreign stream callback has completed.
     pub fn admit(&self) -> Result<(), NcStatus> {
         self.domain.ensure_open()

@@ -813,7 +813,7 @@ fn pipeline_retains_shader_artifacts_after_exclusive_shader_owners_expire() {
         use neocogi_com_sdk::{ComBytesExt, NC_OK};
         // The pipeline can still ask both original writers to specialize
         // after the application has released its two shader handles.
-        let report = &stage._compilation._report;
+        let report = &stage.compilation.report;
         let variant = report
             .specialize_result(
                 ShaderVariantRequest {
@@ -822,6 +822,7 @@ fn pipeline_retains_shader_artifacts_after_exclusive_shader_owners_expire() {
                 },
                 NcCopyFromBufferOffset::new(0, &[]),
                 NcCopyFromBufferOffset::new(0, &[]),
+                u64::MAX,
             )
             .into_result()
             .unwrap();

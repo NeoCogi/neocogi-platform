@@ -96,7 +96,7 @@ impl Shader {
 }
 
 /// One immutable backend representation. Text and aligned words retain distinct types.
-#[derive(Debug)]
+#[derive(Debug, Eq, PartialEq)]
 pub enum ShaderCode {
     /// Generated validated WGSL for WGPU.
     Wgsl(String),

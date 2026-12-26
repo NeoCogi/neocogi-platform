@@ -288,7 +288,10 @@ impl<B: NativeResources, D: Driver<B>> IRenderEncoder for Device<B, D> {
                 let artifact = prepared.copy()?;
                 #[cfg(feature = "extended-rendering")]
                 let compilation = ShaderCompilation {
-                    _report: prepared.into_compilation(),
+                    header: prepared.header(),
+                    report: prepared.into_compilation(),
+                    // Successful admission already proved the entry fits.
+                    max_code_bytes: cap - entry.len(),
                     _payload: provider_charge,
                     _program: program_charge,
                 };
@@ -302,7 +305,7 @@ impl<B: NativeResources, D: Driver<B>> IRenderEncoder for Device<B, D> {
                 let current = Rc::new(ShaderVersion {
                     core: domain.target.core.clone(),
                     #[cfg(feature = "extended-rendering")]
-                    _compilation: compilation,
+                    compilation,
                     artifact,
                     _charge: Rc::new(charge),
                 });

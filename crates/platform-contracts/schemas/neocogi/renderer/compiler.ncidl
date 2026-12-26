@@ -156,8 +156,9 @@ interface IShaderCompilation {
     /// Its vertex clip output is (x,-y,2z-w,w). No alternative format is exported.
     fn code(&self) -> ComResult<ComArc<INcBytes>, Status>;
     /// Ask the original writer for a linked stage from the retained typed program.
+    /// max_code_bytes bounds this emission and cannot increase the original allowance.
     fn specialize_result(&self, request: ShaderVariantRequest, assignments: &[ShaderVaryingAssignment],
-                         captures: &[GpuFeedbackVarying]) -> ComResult<ComArc<IShaderVariant>, Status>;
+                         captures: &[GpuFeedbackVarying], max_code_bytes: u64) -> ComResult<ComArc<IShaderVariant>, Status>;
     /// Owned input location collection.
     fn inputs(&self) -> ComResult<ComArc<IShaderLocations>, Status>;
     /// Owned output location collection.

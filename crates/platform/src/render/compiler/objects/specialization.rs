@@ -36,7 +36,7 @@ impl Retained {
 
     /// Validate before any further calls into a potentially foreign provider.
     /// Emitted bindings retain the exact names already exposed to the caller.
-    pub(super) fn specialize(&self, target: ShaderTarget, request: Request<'_>) -> Result<ComArc<IShaderVariantAbi>, NcStatus> {
+    pub(super) fn specialize(&self, target: ShaderTarget, request: Request<'_>, limit: usize) -> Result<ComArc<IShaderVariantAbi>, NcStatus> {
         request.raster(self.selected.stage, &self.reflection)?;
         // Reuse the original binding. emit checks its profile again before
         // sharing the frozen program with the writer.
@@ -53,7 +53,7 @@ impl Retained {
         for t in &mut reflection.textures {
             t.gl_name = None;
         }
-        let result = match compiler.emit(&self.selected, reflection, &self.entry, request) {
+        let result = match compiler.emit(&self.selected, reflection, &self.entry, request, limit) {
             Ok(shader) => {
                 if shader.uniforms != self.reflection.uniforms || shader.textures != self.reflection.textures {
                     return Err(NC_E_INVALID_ARG);

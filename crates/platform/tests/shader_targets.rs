@@ -180,8 +180,9 @@ impl IShaderCompilation for ReportProbe {
         request: ShaderVariantRequest,
         assignments: NcCopyFromBufferOffset<'_, ShaderVaryingAssignment>,
         captures: NcCopyFromBufferOffset<'_, GpuFeedbackVarying>,
+        max_code_bytes: u64,
     ) -> ComResult<ComArc<IShaderVariantAbi>, NcStatus> {
-        self.inner.specialize_result(request, assignments, captures)
+        self.inner.specialize_result(request, assignments, captures, max_code_bytes)
     }
     fn header(&self) -> ComResult<ShaderHeader, NcStatus> {
         self.inner.header()
@@ -405,6 +406,7 @@ fn raster_variants_own_code_and_validate_the_entire_map() {
                     request,
                     NcCopyFromBufferOffset::new(offset, rows),
                     NcCopyFromBufferOffset::new(capture_offset, captures),
+                    u64::MAX,
                 )
                 .into_result()
         };
