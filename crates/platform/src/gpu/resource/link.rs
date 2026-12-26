@@ -2,7 +2,7 @@
 //! A pipeline fixes the device, two program and writer identities, and the
 //! raster interface. Its single successful pair is shared across target keys.
 use super::*;
-use crate::render::shader::{IoLocation, ShaderCode, MAX_DIAGNOSTIC_BYTES};
+use crate::render::shader::{ShaderCode, MAX_DIAGNOSTIC_BYTES};
 use neocogi_com_sdk::{ComBytesExt, ComOption, ComStringExt, NcCopyFromBufferOffset, NC_OK};
 
 /// A distinct payload and the receipt needed if a native pipeline outlives
@@ -63,8 +63,13 @@ impl<B: NativeResources> PipelineVersion<B> {
         if !Rc::ptr_eq(&self.core, &group.target.core) {
             return Err(RENDER_E_OWNER.into());
         }
-        let vertex = self.vertex.link_stage(group, &self.vertex.artifact.outputs)?;
-        let fragment = self.fragment.link_stage(group, &self.fragment.artifact.inputs)?;
+        // Link once from the producer. The consumer receives the exact
+        // subset of those addresses, even with sparse or unused outputs.
+        let mask = self.fragment.artifact.inputs.iter().fold(0u64, |m, l| m | (1u64 << l.location));
+        let mut rows = crate::render::compiler::variant::assign(&self.vertex.artifact.outputs, mask)?;
+        let vertex = self.vertex.link_stage(group, &rows)?;
+        rows.retain(|a| mask & (1u64 << a.location) != 0);
+        let fragment = self.fragment.link_stage(group, &rows)?;
         group.ensure_open()?;
         self.raster.set(Raster { vertex, fragment }).map_err(|_| RenderError::from(RENDER_E_BUSY))
     }
@@ -89,18 +94,11 @@ impl<B: NativeResources> ShaderVersion<B> {
         Ok(())
     }
 
-    /// Link one stage using the current identity assignment. The public
+    /// Link one stage using its projection of the pipeline map. The public
     /// declaration was sorted and checked at import and matched at pipeline
     /// creation. The writer checks the supplied projection independently.
-    fn link_stage(&self, group: &ResourceGroup<B>, leaves: &[IoLocation]) -> Result<Option<Stage>, RenderError> {
+    fn link_stage(&self, group: &ResourceGroup<B>, rows: &[ShaderVaryingAssignment]) -> Result<Option<Stage>, RenderError> {
         self.check_report(group)?;
-        let mut rows = Vec::new();
-        rows.try_reserve_exact(leaves.len()).map_err(|_| NC_E_OUT_OF_MEMORY)?;
-        rows.extend(leaves.iter().map(|leaf| ShaderVaryingAssignment {
-            location: leaf.location,
-            row: leaf.location,
-            component: 0,
-        }));
         let source = &self.compilation;
         let cap = group.account.remaining_bytes().min(source.max_code_bytes as u64) as usize;
         if cap == 0 {
@@ -116,7 +114,7 @@ impl<B: NativeResources> ShaderVersion<B> {
                     kind: ShaderVariantKind::Raster,
                     feedback: ComOption::None,
                 },
-                NcCopyFromBufferOffset::new(0, &rows),
+                NcCopyFromBufferOffset::new(0, rows),
                 NcCopyFromBufferOffset::new(0, &[]),
                 cap as u64,
             )

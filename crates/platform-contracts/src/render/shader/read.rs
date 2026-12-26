@@ -264,7 +264,8 @@ fn native_name(value: &ComArc<INcStringAbi>, limit: usize, total: &mut usize) ->
 /// Checks the bounded collection and each location against its stage and direction.
 fn locations(list: ComArc<IShaderLocationsAbi>, stage: GpuShaderStage, direction: ShaderDirection) -> Result<Vec<IoLocation>, NcStatus> {
     let count = list.len().into_result()?;
-    if count > 16 {
+    let limit = IoLocation::limit(stage, direction == ShaderDirection::Input);
+    if count > limit {
         return Err(NC_E_OUT_OF_RANGE);
     }
     let mut values = Vec::<IoLocation>::new();
@@ -276,7 +277,7 @@ fn locations(list: ComArc<IShaderLocationsAbi>, stage: GpuShaderStage, direction
             shape: IoShape { kind: v.scalar, components: v.components },
             qualifier: v.qualifier,
         };
-        if v.stage != stage || v.direction != direction || !location.is_valid() || values.iter().any(|old| old.location == v.location) {
+        if v.stage != stage || v.direction != direction || v.location >= limit || !location.is_valid() || values.iter().any(|old| old.location == v.location) {
             return Err(NC_E_INVALID_ARG);
         }
         let again = item.info().into_result()?;

@@ -706,6 +706,10 @@ fn generated_wgsl_passes_native_module_validation() {
     }
     let mut programs = operator_sources().into_iter().map(|s| (s, GpuShaderStage::Fragment, "fs")).collect::<Vec<_>>();
     programs.push((PROJECTED.into(), GpuShaderStage::Fragment, "fs"));
+    #[cfg(feature = "extended-rendering")]
+    for (stage, entry) in [(GpuShaderStage::Vertex, "vs"), (GpuShaderStage::Fragment, "fs")] {
+        programs.push((PACKED_IO.into(), stage, entry));
+    }
     for source in [TRIANGLE, TEXTURED, QUALIFIERS] {
         programs.push((source.into(), GpuShaderStage::Vertex, "vs"));
         programs.push((source.into(), GpuShaderStage::Fragment, "fs"));
@@ -797,3 +801,54 @@ fn es300_emits_standard_derivative_spelling() {
 
 #[path = "support/baseline.rs"]
 mod baseline;
+
+/// The attribute and fragment output domains stay separate from logical
+/// varyings. This uses both a full row and four different interpolation groups.
+#[cfg(feature = "extended-rendering")]
+const PACKED_IO: &str = r#"(module
+  (struct V (clip vec4 (builtin position))
+    (uv vec2 (location 1)) (xy vec2 (location 16))
+    (centroid vec2 (location 31) (interpolate perspective centroid))
+    (a i32 (location 44)) (b u32 (location 63)))
+  (vertex vs ((position vec4 (location 15))) (returns V)
+    (return (V position (. position xy) (. position zw) (. position xy) 1 2u)))
+  (fragment fs ((v V)) (returns vec4 (location 0))
+    (return (+ (vec4 (. v uv) (. v xy)) (vec4 (. v centroid) (f32 (. v a)) (f32 (. v b)))))))"#;
+
+/// Verify both public compiler paths and validate the exact emitted bytes.
+#[cfg(feature = "extended-rendering")]
+#[test]
+fn logical_locations_survive_physical_row_packing() {
+    for target in targets() {
+        for (stage, entry) in [(GpuShaderStage::Vertex, "vs"), (GpuShaderStage::Fragment, "fs")] {
+            let direct = compile(target, stage, PACKED_IO, entry);
+            let shader = compile_report(target, stage, entry, PACKED_IO);
+            assert_eq!(direct.code, shader.code);
+            let values = if stage == GpuShaderStage::Vertex {
+                assert_eq!(shader.inputs[0].location, 15);
+                &shader.outputs
+            } else {
+                assert_eq!(shader.outputs[0].location, 0);
+                &shader.inputs
+            };
+            assert_eq!(values.iter().map(|v| v.location).collect::<Vec<_>>(), [1, 16, 31, 44, 63]);
+            validate(&shader);
+            if let Some(text) = shader.code.glsl() {
+                assert!(text.contains("nc_varying_63"));
+            }
+            if let Some(text) = shader.code.wgsl() {
+                assert!(text.contains("fn nc_main("));
+                assert!(!text.contains("@location(63)"));
+            }
+        }
+        let invalid = PACKED_IO.replace("(location 63)", "(location 64)");
+        let compiler = Compiler::new(target).unwrap();
+        for source in [
+            invalid,
+            PACKED_IO.replace("(location 15)", "(location 16)"),
+            PACKED_IO.replace("(location 63)", "(location 31)"),
+        ] {
+            assert!(compiler.compile(GpuShaderStage::Vertex, &source, "vs", MAX_SHADER_ARTIFACT_BYTES).is_err());
+        }
+    }
+}

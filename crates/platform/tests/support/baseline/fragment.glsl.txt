@@ -1,4 +1,4 @@
-784
+786
 entry fs stage 1 target 2
 in 0 0 2 1
 out 0 0 4 1
@@ -16,7 +16,7 @@ vec2 m1;
 };
 layout(std140) uniform nc_block_1_0 { nc_s1 nc_u_1_0; };
 uniform sampler2D nc_texture_1_0;
-in vec2 nc_varying0;
+in vec2 nc_varying_0;
 layout(location=0) out vec4 nc_color0;
 vec4 nc_f0(vec2 v0) {
 ivec2 nc_t0 = ivec2(0);
@@ -30,7 +30,7 @@ return (nc_f0((v0).m1) * (nc_u_1_0).m0);
 void main() {
 nc_s2 nc_arg0 = nc_s2(vec4(0.0),vec2(0.0));
 nc_arg0.m0 = gl_FragCoord;
-nc_arg0.m1 = nc_varying0;
+nc_arg0.m1 = nc_varying_0;
 vec4 nc_result = nc_f2(nc_arg0);
 nc_color0 = nc_result;
 }

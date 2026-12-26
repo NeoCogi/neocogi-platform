@@ -18,7 +18,11 @@ pub(crate) fn texture_name(r: &ProgramResource) -> String {
 }
 
 /// Lower a borrowed program with an exact upper bound on code bytes.
-pub(crate) fn emit(view: ProgramView<'_>, limit: usize) -> Result<crate::render::compiler::Emission, CompileError> {
+pub(crate) fn emit(
+    view: ProgramView<'_>,
+    limit: usize,
+    _layout: crate::render::compiler::variant::Layout,
+) -> Result<crate::render::compiler::Emission, CompileError> {
     let code = neocogi_platform_contracts::render::shader::ShaderCode::GlslEs300(encode(view, limit)?);
     let mut names = Vec::new();
     names.try_reserve_exact(view.tables().resources.len()).map_err(|_| CompileError::Allocation)?;
@@ -301,7 +305,7 @@ impl Writer<'_, Glsl> {
                     } else if fragment_output {
                         format!("nc_color{n}")
                     } else {
-                        format!("nc_varying{n}")
+                        format!("nc_varying_{n}")
                     };
                     let location = if vertex_input || fragment_output {
                         format!("layout(location={n}) ")
@@ -342,7 +346,7 @@ impl Writer<'_, Glsl> {
                 } else if stage == GpuShaderStage::Fragment && !input {
                     format!("nc_color{n}")
                 } else {
-                    format!("nc_varying{n}")
+                    format!("nc_varying_{n}")
                 }
             }
         }

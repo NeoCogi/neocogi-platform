@@ -39,7 +39,7 @@ fn scalar(value: S) -> Result<()> {
 
 /// Verify interned type identity, byte offsets, strides, ordered declarations,
 /// stage-local storage and all direct bindings before checking expressions.
-pub(super) fn validate(t: &ProgramTables, h: &ProgramHeader) -> Result<()> {
+pub(super) fn validate(t: &ProgramTables, h: &ProgramHeader, packed_varyings: bool) -> Result<()> {
     let mut eligible = filled(t.types.len(), Uniform::default())?;
     let mut keys = Vec::new();
     keys.try_reserve_exact(t.types.len()).map_err(|_| NC_E_OUT_OF_MEMORY)?;
@@ -160,7 +160,11 @@ pub(super) fn validate(t: &ProgramTables, h: &ProgramHeader) -> Result<()> {
         if entry {
             let mut output = Interface::default();
             output.field(t, f.result_type, f.result_binding.into(), h.stage, false)?;
+            if !packed_varyings {
+                require((input.locations | output.locations) <= u64::from(u16::MAX))?;
+            }
             if h.stage == GpuShaderStage::Vertex {
+                require(input.locations <= u64::from(u16::MAX))?;
                 require(output.builtins & (1 << Io::Position.raw()) != 0)?;
             } else {
                 require(output.locations == 1 && output.color)?;
@@ -175,8 +179,8 @@ pub(super) fn validate(t: &ProgramTables, h: &ProgramHeader) -> Result<()> {
 /// Distinct locations and builtins for one structure or entry direction.
 #[derive(Default)]
 struct Interface {
-    /// One bit per user location below sixteen.
-    locations: u16,
+    /// One bit per logical user location. Check the domain before shifting.
+    locations: u64,
     /// One bit per admitted builtin.
     builtins: u8,
     /// Fragment color has exactly four floating point lanes at location zero.

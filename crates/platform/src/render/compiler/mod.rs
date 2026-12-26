@@ -85,7 +85,7 @@ pub(crate) struct Emission {
 
 /// CPU emitter selected once by platform assembly. The input lifetime
 /// prevents the writer from retaining a borrowed program.
-pub(crate) type Emit = fn(ProgramView<'_>, usize) -> Result<Emission, CompileError>;
+pub(crate) type Emit = fn(ProgramView<'_>, usize, variant::Layout) -> Result<Emission, CompileError>;
 
 /// Stateless CPU compiler configured once for one output format.
 pub struct Compiler {
@@ -105,7 +105,11 @@ impl Compiler {
         let prepared = prepare(stage, source, entry, budget)?;
         let view = prepared.view(stage, entry)?;
         let reflection = reflection::Reflection::read(view)?;
-        let emitted = (self.writer)(view, prepared.available)?;
+        #[cfg(feature = "extended-rendering")]
+        let layout = variant::Layout::standalone(stage, &reflection)?;
+        #[cfg(not(feature = "extended-rendering"))]
+        let layout = variant::Layout::default();
+        let emitted = (self.writer)(view, prepared.available, layout)?;
         reflection.finish(stage, entry, self.target, prepared.available, emitted)
     }
 }

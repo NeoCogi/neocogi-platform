@@ -100,6 +100,10 @@ enum Declaration {
 
 /// One logical module with globally unique IDs and ordered SPIR-V sections.
 struct Writer<'a> {
+    /// Interstage decorations apply only to user varyings. Attribute and
+    /// color attachment indices are independent location domains.
+    #[cfg(feature = "extended-rendering")]
+    layout: crate::render::compiler::variant::Layout,
     /// Validated module borrowed for this one compilation.
     m: &'a Context<'a>,
     /// First absolute local in the current function. Native arrays are dense.
@@ -165,16 +169,22 @@ impl Body {
     }
 }
 /// Emits one entry without retaining another target or relying on runtime external tools.
-pub(crate) fn emit(view: ProgramView<'_>, limit: usize) -> Result<crate::render::compiler::Emission, CompileError> {
-    let code = neocogi_platform_contracts::render::shader::ShaderCode::SpirV(encode(view, limit)?);
+pub(crate) fn emit(
+    view: ProgramView<'_>,
+    limit: usize,
+    layout: crate::render::compiler::variant::Layout,
+) -> Result<crate::render::compiler::Emission, CompileError> {
+    let code = neocogi_platform_contracts::render::shader::ShaderCode::SpirV(encode(view, limit, layout)?);
     let names = Vec::new();
     Ok(crate::render::compiler::Emission { code, names })
 }
 /// Encode only after the selected arena has passed structural and semantic checks.
-fn encode(view: ProgramView<'_>, limit: usize) -> Result<Vec<u32>, CompileError> {
+fn encode(view: ProgramView<'_>, limit: usize, _layout: crate::render::compiler::variant::Layout) -> Result<Vec<u32>, CompileError> {
     let m = &Context::new(view)?;
     let index = view.header().entry.index as usize;
     let mut w = Writer {
+        #[cfg(feature = "extended-rendering")]
+        layout: _layout,
         m,
         base: 0,
         allocation_failed: false,
@@ -1224,7 +1234,24 @@ impl Writer<'_> {
         self.entry.push(variable);
         match field.binding.as_ref().unwrap() {
             Binding::Location(value) => {
-                self.decorate(variable, Dec::Location, &[value.location]);
+                #[cfg(feature = "extended-rendering")]
+                let location = if (self.stage == GpuShaderStage::Fragment) == input && !self.layout.fields.is_empty() {
+                    let (_, address) = *self
+                        .layout
+                        .fields
+                        .iter()
+                        .find(|(leaf, _)| leaf.location == value.location)
+                        .expect("validated interstage map");
+                    if address.component != 0 {
+                        self.decorate(variable, Dec::Component, &[u32::from(address.component)]);
+                    }
+                    address.row
+                } else {
+                    value.location
+                };
+                #[cfg(not(feature = "extended-rendering"))]
+                let location = value.location;
+                self.decorate(variable, Dec::Location, &[location]);
                 if (self.stage == GpuShaderStage::Vertex && !input) || (self.stage == GpuShaderStage::Fragment && input) {
                     match value.qualifier {
                         ShaderQualifier::Flat => self.decorate(variable, Dec::Flat, &[]),

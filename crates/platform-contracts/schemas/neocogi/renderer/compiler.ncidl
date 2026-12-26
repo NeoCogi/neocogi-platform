@@ -94,7 +94,7 @@ struct ShaderLocationInfo {
     stage: GpuShaderStage,
     /// Entry-relative direction.
     direction: ShaderDirection,
-    /// Unique location below sixteen.
+    /// Logical attribute (0-15), varying (0-63) or color attachment (0-3).
     location: u32,
     /// 32-bit component family.
     scalar: ShaderScalar,

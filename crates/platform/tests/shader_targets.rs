@@ -471,7 +471,14 @@ fn raster_variants_own_code_and_validate_the_entire_map() {
             assert_eq!(link(raster, 0, bad, 0, &[]).err(), Some(NC_E_INVALID_ARG));
         }
         let moved = ShaderVaryingAssignment { row: 1, ..tint };
-        assert_eq!(link(raster, 0, &[uv, moved], 0, &[]).err(), Some(RENDER_E_UNSUPPORTED));
+        let relocated = link(raster, 0, &[uv, moved], 0, &[]).unwrap();
+        assert_eq!(relocated.status().into_result(), Ok(NC_OK.code()));
+        let linked_bytes = relocated.code().into_result().unwrap().to_vec().unwrap();
+        // GL links by the original logical name. The other dialects encode
+        // the supplied physical row in the actual module.
+        assert_eq!(linked_bytes == original, target == ShaderTarget::GlslEs300);
+        let overlap = ShaderVaryingAssignment { row: 0, ..tint };
+        assert_eq!(link(raster, 0, &[uv, overlap], 0, &[]).err(), Some(NC_E_INVALID_ARG));
         drop(report);
         let payload = variant.code().into_result().unwrap();
         drop(variant);

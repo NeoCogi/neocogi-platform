@@ -58,7 +58,7 @@ impl Program {
 
     /// A direct emitter borrows the same records a remote writer imports.
     pub(super) fn view(&self) -> Result<ProgramView<'_>, CompileError> {
-        ProgramView::new(self.header, &self.rows).map_err(error)
+        ProgramView::for_writer(self.header, &self.rows, cfg!(feature = "extended-rendering")).map_err(error)
     }
 }
 
@@ -121,7 +121,7 @@ fn dynamic_aggregate_capture_keeps_its_original_address_type() {
             local,
             value: Option::<ExprId>::from(initializer).unwrap(),
         };
-        let super::ShaderCode::SpirV(words) = (Compiler::new(ShaderTarget::SpirV).unwrap().writer)(selected.view().unwrap(), 65536)
+        let super::ShaderCode::SpirV(words) = (Compiler::new(ShaderTarget::SpirV).unwrap().writer)(selected.view().unwrap(), 65536, Default::default())
             .unwrap()
             .code
         else {

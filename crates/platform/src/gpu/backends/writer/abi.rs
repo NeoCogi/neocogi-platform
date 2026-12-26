@@ -43,11 +43,13 @@ impl Provider {
     /// Validate the complete imported generation before a single emission.
     fn lower(&self, header: ProgramHeader, rows: &ProgramTables, request: &Request<'_>, cap: u64) -> Result<Artifact, RenderError> {
         request.check()?;
-        let view = ProgramView::new(header, rows)?;
+        let view = ProgramView::for_writer(header, rows, cfg!(feature = "extended-rendering"))?;
         #[cfg(feature = "extended-rendering")]
-        request.check_program(view)?;
+        let layout = request.layout(view)?;
+        #[cfg(not(feature = "extended-rendering"))]
+        let layout = Default::default();
         let limit = cap.min((MAX_SHADER_ARTIFACT_BYTES - view.entry_name().len()) as u64) as usize;
-        let emission = (self.emit)(view, limit)?;
+        let emission = (self.emit)(view, limit, layout)?;
         let target = emission.code.target();
         if self.target != target {
             return Err(NC_E_INVALID_ARG.into());

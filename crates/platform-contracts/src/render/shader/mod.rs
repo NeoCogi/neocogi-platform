@@ -25,7 +25,7 @@ pub struct IoShape {
 /// One user location in an entry point's input/output interface.
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub struct IoLocation {
-    /// Portable location, below sixteen.
+    /// Logical user location within its stage and direction.
     pub location: u32,
     /// Required scalar/vector interpretation.
     pub shape: IoShape,
@@ -34,11 +34,22 @@ pub struct IoLocation {
 }
 
 impl IoLocation {
+    /// Exclusive user-location limit. Interstage IDs identify logical
+    /// leaves. Physical rows are assigned only after stage matching.
+    pub fn limit(stage: GpuShaderStage, input: bool) -> u32 {
+        match (stage, input) {
+            (GpuShaderStage::Vertex, true) => 16,
+            (GpuShaderStage::Vertex, false) | (GpuShaderStage::Fragment, true) => 64,
+            (GpuShaderStage::Fragment, false) => 4,
+            _ => 0,
+        }
+    }
+
     /// Shared declaration and COM admission rule, including unknown raw tags.
     /// Each containing interface checks uniqueness and direction separately.
     pub fn is_valid(&self) -> bool {
         use ShaderQualifier as Q;
-        self.location < 16
+        self.location < 64
             && (1..=4).contains(&self.shape.components)
             && match self.shape.kind {
                 ShaderScalar::Float32 => matches!(self.qualifier, Q::Flat | Q::PerspectiveCenter | Q::PerspectiveCentroid),

@@ -30,7 +30,7 @@ pub fn cases() -> Vec<Case> {
             "(struct Dummy (a vec4 (builtin position)) (b vec4 (builtin position)))",
             GpuShaderStage::Vertex,
         ),
-        ("unused out of range", "(struct Dummy (a vec4 (location 16)))", GpuShaderStage::Vertex),
+        ("unused out of range", "(struct Dummy (a vec4 (location 64)))", GpuShaderStage::Vertex),
         ("unused matrix", "(struct Dummy (a mat2 (location 0)))", GpuShaderStage::Vertex),
         ("unused builtin shape", "(struct Dummy (a u32 (builtin position)))", GpuShaderStage::Vertex),
         (

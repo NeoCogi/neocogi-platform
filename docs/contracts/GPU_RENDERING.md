@@ -801,8 +801,8 @@ copies and the decoded program for specialization. Every dependent pipeline
 shares those same reservations. The [shader import rules](SHADER_COMPILATION.md#typed-program-and-writer-bindings)
 describe when each allocation is released. A successful compilation can still
 exceed the group's remaining space during import. Reflection is independently
-bounded to 16 input/output locations and four uniform or sampled slots per
-stage. Generated GLSL checks the output budget before growing its storage.
+bounded to 16 vertex attribute locations, up to 64 logical varyings in
+extended builds and four uniform or sampled slots per stage. Generated GLSL checks the output budget before growing its storage.
 Exhausted quota returns `NC_E_OUT_OF_RANGE`. Failed bounded allocation
 returns `NC_E_OUT_OF_MEMORY`. Compiler scratch has separate structural limits.
 

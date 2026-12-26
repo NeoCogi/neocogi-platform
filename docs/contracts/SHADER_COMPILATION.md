@@ -109,7 +109,10 @@ STAGE is `vertex` or `fragment`. Parameters use `(NAME TYPE [ATTRS...])`. Interf
 are checked, including inactive entries. Integer varyings are flat. Linear
 interpolation and sample-frequency qualifiers reject because ES 3.00 cannot
 represent the complete requested portable contract. User locations admit `f32`, `i32` and `u32`
-scalars or vectors, with no duplicates and locations below sixteen.
+scalars or vectors, with no duplicate IDs in one stage and direction.
+Vertex attributes use locations 0–15. Extended vertex outputs and fragment
+inputs use logical IDs 0–63. Compact stages keep direct varyings 0–15.
+A fragment currently emits one color at location zero.
 Entry structure members have direct builtin/location bindings; nested IO
 structures and IO attributes on helper signatures reject.
 
@@ -505,8 +508,8 @@ SPIR-V code bytes are exactly four times its word count. Inputs and temporary
 intermediate representations are not retained code and do not inflate this charge. The bounded GLSL writer checks growth before allocating. This is
 not a total compiler scratch/RSS, shader-time or native-device fault guarantee.
 
-Reflection is excluded from that charge but bounded: at most 16 inputs, 16 outputs,
-four uniforms and four sampled pairs per stage. GL-only native names are bounded by the
+Reflection has independent bounds of 16 attribute locations, 64 logical
+interstage leaves, four uniforms and four sampled pairs per stage. GL-only native names are bounded by the
 admitted GLSL length, with checked aggregate length bounded by eight such names.
 No new small name limit excludes existing long generated identifiers.
 
@@ -547,8 +550,9 @@ or program alive.
 
 Before native preparation an extended device specializes stages with
 interstage varyings through the two retained compilation reports. The
-current raster map uses one row per logical location. Stages without any
-linkage use their standalone code. The device holds no registry borrow
+pipeline assigns physical locations from the vertex outputs. It passes the
+matching subset to the fragment writer. Stages without any linkage use
+their standalone code. The device holds no registry borrow
 during the calls. It checks the report identities and entry points before
 and after each specialization, imports code using the stage's original
 format and byte limit, and checks the group after releasing the exports.
@@ -846,11 +850,23 @@ another owned result after the compiler is released. Rejected compilations
 propagate their original error. Compact successful reports return
 `RENDER_E_UNSUPPORTED` for specialization.
 
-The current extended `Raster` request maps every user vertex output or
-fragment input in increasing logical location order. Each leaf occupies
-its own row with the same number and starts at component zero. The compiler
-and writer independently check the assignment count, locations, row bounds
-and vector widths. Nonidentity packing and vertex capture remain unsupported.
+The extended `Raster` map lists vertex outputs or fragment inputs in
+increasing logical order. The compiler and writer independently check
+the assignment count, IDs, row bounds, component widths, occupancy, scalar
+families and interpolation modes. The current scalar and vector layout
+keeps direct locations when all fit. Otherwise it packs wider values first,
+then increasing IDs within a width, using up to 16 four-component rows.
+Unmatched producer outputs use separate rows to keep the consumer's row
+types identical. Built-ins, attributes and color outputs stay independent.
+
+For example, 17 smooth floats numbered 0–16 use four vectors and one scalar.
+A flat integer at ID 63 needs another row. WGSL calls the original entry
+once as an ordinary function and packs or reconstructs fields at the entry
+boundary. It zero-initializes unused lanes. SPIR-V uses `Location` and
+`Component` decorations. GLSL ES preserves the logical link names
+`nc_varying_<id>` and leaves physical allocation to the native linker.
+This layout covers scalar and vector leaves. Aggregate IO, device-specific
+component limits and transform feedback are separate constraints.
 Code for a requested variant must keep the same encoding, quota and native
 binding names. Each `IShaderVariant` has its own outcome and exports
 independently owned bytes. Releasing it cannot invalidate a code export.

@@ -1,4 +1,4 @@
-697
+699
 entry vs stage 0 target 2
 in 0 0 3 1
 in 1 0 2 1
@@ -17,7 +17,7 @@ vec2 m1;
 layout(std140) uniform nc_block_0_0 { nc_s0 nc_u_0_0; };
 layout(location=0) in vec3 nc_attribute0;
 layout(location=1) in vec2 nc_attribute1;
-out vec2 nc_varying0;
+out vec2 nc_varying_0;
 nc_s2 nc_f1(vec3 v0, vec2 v1) {
 return nc_s2(((nc_u_0_0).m0 * vec4(v0, 1.0)), v1);
 }
@@ -28,7 +28,7 @@ vec2 nc_arg1 = vec2(0.0);
 nc_arg1 = nc_attribute1;
 nc_s2 nc_result = nc_f1(nc_arg0, nc_arg1);
 gl_Position = nc_result.m0;
-nc_varying0 = nc_result.m1;
+nc_varying_0 = nc_result.m1;
 gl_PointSize = 1.0;
 gl_Position.y = -gl_Position.y;
 gl_Position.z = 2.0 * gl_Position.z - gl_Position.w;

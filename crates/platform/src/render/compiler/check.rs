@@ -458,8 +458,8 @@ impl Module {
                 shape: IoShape { kind, components: ty.lanes() },
                 qualifier: qualifier.unwrap_or(default),
             };
-            if !value.is_valid() {
-                return Err(node.error("locations must be below sixteen and integer locations must be flat"));
+            if !value.is_valid() || (!cfg!(feature = "extended-rendering") && location >= 16) {
+                return Err(node.error("invalid location or integer interpolation"));
             }
             Some(Binding::Location(value))
         } else {
@@ -525,6 +525,9 @@ impl Module {
             let error = |m: &str| Diagnostic { offset: field.offset, message: m.into() };
             match &field.binding {
                 Some(Binding::Location(value)) => {
+                    if cfg!(feature = "extended-rendering") && value.location >= IoLocation::limit(stage, input) {
+                        return Err(error("location exceeds stage limit"));
+                    }
                     if locations.iter().any(|l: &IoLocation| l.location == value.location) {
                         return Err(error("duplicate entry location"));
                     }

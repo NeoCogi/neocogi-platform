@@ -42,7 +42,7 @@ enum ProgramBuiltinIo: u8 {
 
 /// Binding of an entry parameter, result or interface member.
 enum ProgramBinding: u8 {
-    /// Portable location below sixteen with normalized interpolation.
+    /// Logical ID with normalized interpolation. Attributes use 0–15, varyings 0–63 and colors 0–3.
     Location { location: u32, qualifier: ShaderQualifier },
     /// Dedicated stage input or output.
     Builtin(ProgramBuiltinIo),

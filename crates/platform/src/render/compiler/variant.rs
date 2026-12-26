@@ -57,8 +57,8 @@ impl<'a> Request<'a> {
         Ok(())
     }
 
-    /// The initial V2 raster path uses the standalone identity layout. More
-    /// general packing and transform feedback require dedicated writer paths.
+    /// Validate the complete logical sequence and each physical lane
+    /// before offering this stage to a potentially foreign provider.
     #[cfg(feature = "extended-rendering")]
     pub(super) fn raster(&self, stage: GpuShaderStage, reflection: &super::reflection::Reflection) -> Result<(), NcStatus> {
         if self.info.kind != ShaderVariantKind::Raster {
@@ -71,32 +71,33 @@ impl<'a> Request<'a> {
         if !self.captures.is_empty() || !matches!(self.info.feedback, ComOption::None) {
             return Err(NC_E_INVALID_ARG);
         }
-        let leaves = if stage == GpuShaderStage::Vertex {
-            &reflection.outputs
-        } else {
-            &reflection.inputs
-        };
-        if leaves.len() != self.assignments.len() {
-            return Err(NC_E_INVALID_ARG);
-        }
-        for (leaf, a) in leaves.iter().zip(self.assignments) {
-            if a.location != leaf.location || a.row >= 16 || a.component as u16 + u16::from(leaf.shape.components) > 4 {
-                return Err(NC_E_INVALID_ARG);
-            }
-            if a.location != a.row || a.component != 0 {
-                return Err(RENDER_E_UNSUPPORTED);
-            }
-        }
-        Ok(())
+        packing::validate(packing::leaves(stage, reflection), self.assignments)
     }
 
-    /// Recompute stage metadata on the writer side from the validated rows.
+    /// A writer never trusts the compiler's copy of the reflected interface.
     #[cfg(feature = "extended-rendering")]
-    pub(crate) fn check_program(&self, view: crate::render::shader::ast::ProgramView<'_>) -> Result<(), RenderError> {
-        if self.info.kind != ShaderVariantKind::Standalone {
-            let reflection = super::reflection::Reflection::read(view)?;
-            self.raster(view.header().stage, &reflection)?;
+    pub(crate) fn layout(&self, view: crate::render::shader::ast::ProgramView<'_>) -> Result<Layout, RenderError> {
+        let stage = view.header().stage;
+        let reflection = super::reflection::Reflection::read(view)?;
+        if self.info.kind == ShaderVariantKind::Standalone {
+            return Ok(Layout::standalone(stage, &reflection)?);
         }
-        Ok(())
+        self.raster(stage, &reflection)?;
+        Ok(Layout::from_rows(packing::leaves(stage, &reflection), self.assignments))
     }
 }
+
+/// A stage-local map passed to the encoder. With no rearrangement the
+/// original interface can be emitted directly, including in compact builds.
+#[derive(Default)]
+pub(crate) struct Layout {
+    /// Complete logical map only when at least one leaf moves.
+    #[cfg(feature = "extended-rendering")]
+    pub(crate) fields: Vec<(crate::render::shader::IoLocation, ShaderVaryingAssignment)>,
+}
+
+#[cfg(feature = "extended-rendering")]
+#[path = "packing.rs"]
+mod packing;
+#[cfg(feature = "extended-rendering")]
+pub(crate) use packing::assign;

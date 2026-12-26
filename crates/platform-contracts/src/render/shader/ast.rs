@@ -203,11 +203,17 @@ pub struct ProgramView<'a> {
 impl<'a> ProgramView<'a> {
     /// Validate the complete program before handing out any checked references.
     pub fn new(header: ProgramHeader, tables: &'a ProgramTables) -> Result<Self> {
+        Self::for_writer(header, tables, true)
+    }
+
+    /// Admit a program for a specific writer. A standalone-only writer
+    /// needs a directly addressable row for each declared varying.
+    pub fn for_writer(header: ProgramHeader, tables: &'a ProgramTables, packed_varyings: bool) -> Result<Self> {
         require(header == tables.header(header.stage, header.entry, header.original_function_count)?)?;
         let name = std::str::from_utf8(&tables.strings).map_err(|_| NC_E_INVALID_ARG)?;
         require(!name.as_bytes()[0].is_ascii_digit() && name.bytes().all(|b| b.is_ascii_alphanumeric() || b == b'_'))?;
         shape::validate(tables, &header)?;
-        layout::validate(tables, &header)?;
+        layout::validate(tables, &header, packed_varyings)?;
         for &expression in &tables.expressions {
             expression::validate(tables, expression)?;
         }

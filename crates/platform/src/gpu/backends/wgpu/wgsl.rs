@@ -6,10 +6,17 @@ use neocogi_platform_contracts::render::shader::{ast::ProgramView, ir::*, Shader
 use neocogi_platform_contracts::render::abi::GpuShaderStage;
 
 use std::collections::BTreeSet;
+
+#[cfg(feature = "extended-rendering")]
+#[path = "interstage.rs"]
+mod interstage;
 /// Native helpers must be ordered by semantic type, independently of
 /// the order of first use or the allocation order of checked rows.
 #[derive(Default)]
 struct Wgsl {
+    /// Empty for the ordinary direct stage signature.
+    #[cfg(feature = "extended-rendering")]
+    layout: crate::render::compiler::variant::Layout,
     /// WGSL shift operators and types used by the selected functions, in deterministic order.
     shift_helpers: BTreeSet<(Binary, Ty)>,
     /// Typed WGSL identities required after expansion of selected functions.
@@ -17,14 +24,23 @@ struct Wgsl {
 }
 
 /// Lower a borrowed program with an exact upper bound on code bytes.
-pub(crate) fn emit(view: ProgramView<'_>, limit: usize) -> Result<crate::render::compiler::Emission, CompileError> {
-    let code = neocogi_platform_contracts::render::shader::ShaderCode::Wgsl(encode(view, limit)?);
+pub(crate) fn emit(
+    view: ProgramView<'_>,
+    limit: usize,
+    layout: crate::render::compiler::variant::Layout,
+) -> Result<crate::render::compiler::Emission, CompileError> {
+    let code = neocogi_platform_contracts::render::shader::ShaderCode::Wgsl(encode(view, limit, layout)?);
     let names = Vec::new();
     Ok(crate::render::compiler::Emission { code, names })
 }
 /// Encode only after the selected arena has passed structural and semantic checks.
-fn encode(view: ProgramView<'_>, limit: usize) -> Result<String, CompileError> {
-    Writer::emit(&super::writer::Context::new(view)?, limit, Wgsl::default())
+fn encode(view: ProgramView<'_>, limit: usize, _layout: crate::render::compiler::variant::Layout) -> Result<String, CompileError> {
+    let wgsl = Wgsl {
+        #[cfg(feature = "extended-rendering")]
+        layout: _layout,
+        ..Default::default()
+    };
+    Writer::emit(&super::writer::Context::new(view)?, limit, wgsl)
 }
 impl Dialect for Writer<'_, Wgsl> {
     const MUTABLE: &'static str = "var ";
@@ -92,6 +108,8 @@ impl Dialect for Writer<'_, Wgsl> {
             for (j, field) in self.m.members(i as usize).iter().enumerate() {
                 let declaration = self.decl(self.m.ty(field.type_id), &format!("m{j}"));
                 let binding = self.m.field(field.type_id, field.binding.into()).binding;
+                #[cfg(feature = "extended-rendering")]
+                let binding = if self.wrapped() { None } else { binding };
                 self.line(format!("{}{declaration},", Self::attribute(&binding)));
             }
             self.line("}");
@@ -112,7 +130,11 @@ impl Dialect for Writer<'_, Wgsl> {
             }
         }
     }
-    fn finish(&mut self, _: ProgramFunction) {
+    fn finish(&mut self, _entry: ProgramFunction) {
+        #[cfg(feature = "extended-rendering")]
+        if self.wrapped() {
+            self.entry_wrapper(_entry);
+        }
         for value in std::mem::take(&mut self.dialect.runtime_helpers) {
             let ty = self.ty(&value);
             let name = self.runtime_name(&value);
@@ -135,6 +157,8 @@ impl Dialect for Writer<'_, Wgsl> {
         }
     }
     fn signature(&mut self, f: ProgramFunction, entry: bool) {
+        #[cfg(feature = "extended-rendering")]
+        let entry = entry && !self.wrapped();
         let index = f.symbol_ordinal;
         let attr = |binding: &Option<Binding>| if entry { Self::attribute(binding) } else { String::new() };
         let params = self.parameters(f, attr);
