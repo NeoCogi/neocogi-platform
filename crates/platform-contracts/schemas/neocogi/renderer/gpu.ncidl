@@ -36,7 +36,7 @@ enum GpuBufferUpdate: u8 {
 enum GpuShaderStage: u8 {
     /// Vertex processing.
     Vertex,
-    /// Produce one color at location zero. Raster depth testing is pipeline state.
+    /// Produce attachment colors and optional depth according to the selected shader profile.
     Fragment,
 }
 

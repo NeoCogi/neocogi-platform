@@ -77,6 +77,18 @@ pub(crate) fn create<B: crate::gpu::native::NativeResources>(
     if fragment.artifact.writes_depth && !domain.target.has_depth() {
         return Err(NC_E_INVALID_ARG);
     }
+    // Current host targets expose only a single RGBA8 or BGRA8
+    // attachment. Keep typed and sparse outputs available for shader
+    // compilation without admitting incompatible native pipelines.
+    #[cfg(feature = "extended-rendering")]
+    if fragment
+        .artifact
+        .outputs
+        .iter()
+        .any(|v| v.location != 0 || v.shape.kind != ShaderScalar::Float32 || v.shape.components != 4)
+    {
+        return Err(RENDER_E_UNSUPPORTED);
+    }
     // A fragment entry with no color result can still update depth.
     // Reject enabled writes instead of exposing an undefined native color.
     if cfg!(feature = "extended-rendering") && fragment.artifact.outputs.is_empty() && info.color_write != 0 {

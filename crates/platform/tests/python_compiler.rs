@@ -602,3 +602,20 @@ fn fragment_depth_annotation_selects_a_depth_only_entry() {
         }
     }
 }
+
+/// The Python frontend preserves holes and signed outputs in result classes.
+#[test]
+fn sparse_fragment_colors_preserve_python_member_locations() {
+    let source = "class Out:\n    color: location[vec4, 0]\n    id: location[i32, 2]\n\n@fragment\ndef fs() -> Out:\n    return Out(vec4(1.0), -4)\n";
+    for target in targets() {
+        let stage = GpuShaderStage::Fragment;
+        if cfg!(feature = "extended-rendering") {
+            let shader = compile(target, stage, source, "fs");
+            validate(&shader);
+            assert_eq!(shader.outputs.iter().map(|v| v.location).collect::<Vec<_>>(), [0, 2]);
+            assert_eq!(shader.outputs[1].shape.kind, neocogi_platform_contracts::render::abi::ShaderScalar::Sint32);
+        } else {
+            assert!(Compiler::new(target).unwrap().compile(stage, source, "fs", MAX_SHADER_ARTIFACT_BYTES).is_err());
+        }
+    }
+}

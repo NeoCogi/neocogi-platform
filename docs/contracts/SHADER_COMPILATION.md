@@ -101,7 +101,7 @@ the native entry.
 | `(texture NAME STAGE SLOT [COUNT])` | Read-only float 2D texture with a paired sampler. Extended rendering accepts an optional count of consecutive pairs. |
 | `(fn NAME (PARAMS...) (returns TYPE) BODY...)` | Helper with forward calls and no recursion. Extended builds permit calls to `void` helpers. |
 | `(vertex NAME (PARAMS...) (returns TYPE [ATTRS...]) BODY...)` | Vertex entry requiring exactly one position builtin. |
-| `(fragment NAME (PARAMS...) (returns TYPE [ATTRS...]) BODY...)` | Fragment entry with one vec4 at location zero. Extended builds also allow depth, color with depth, or an unbound `void`. |
+| `(fragment NAME (PARAMS...) (returns TYPE [ATTRS...]) BODY...)` | Compact fragment entries return one vec4 at location zero. Extended builds allow sparse color outputs, depth, both, or an unbound `void`. |
 
 STAGE is `vertex` or `fragment`. Parameters use `(NAME TYPE [ATTRS...])`. Interface attributes are `(location N)`,
 `(builtin position|vertex_index|instance_index|front_facing|frag_depth|point_size|point_coord)`, and
@@ -112,6 +112,21 @@ represent the complete requested portable contract. User locations admit `f32`, 
 scalars or vectors, with no duplicate IDs in one stage and direction.
 Vertex attributes use locations 0–15. Extended vertex outputs and fragment
 inputs use logical IDs 0–63. Compact stages keep direct varyings 0–15.
+Extended fragment colors use independent locations 0–3. Float, signed
+and unsigned scalars and vectors each consume one location. Arrays of
+these types consume consecutive locations, one per element. Matrices
+and booleans are invalid as colors. Declarations can leave holes between
+them. For instance, this entry writes two colors and reserves no slot 1.
+
+```lisp
+(struct Result (rgba vec4 (location 0)) (id u32 (location 2)))
+(fragment fs () (returns Result) (return (Result (vec4 1.0) 42u)))
+```
+
+The stage packer never moves these locations. Reflection preserves the
+scalar kind and width per leaf. [Pipeline validation](GPU_RENDERING.md)
+checks the result against the target before any native calls.
+
 An output-free fragment has no output locations. Its pipeline must disable
 color writes. It still runs per fragment and can affect fixed-function depth.
 An extended fragment can return `f32` with `(builtin frag_depth)`, or

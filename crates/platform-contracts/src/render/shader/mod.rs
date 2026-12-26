@@ -207,7 +207,7 @@ pub struct Shader {
     pub textures: Vec<SampledTexture>,
     /// Location-based inputs, including vertex attributes or fragment varyings.
     pub inputs: Vec<IoLocation>,
-    /// Location-based outputs; fragment output is restricted to color location zero.
+    /// Location-based outputs. Extended fragment colors retain their original attachment indices.
     pub outputs: Vec<IoLocation>,
 }
 

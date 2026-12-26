@@ -700,6 +700,32 @@ fn fragment_depth_is_recomputed_from_selected_bindings() {
     t.locals[0].binding = t.functions[0].result_binding;
     assert_eq!(ProgramView::new(header, &t).err(), Some(NC_E_INVALID_ARG));
     t.locals[0].binding = input;
+    // Replacing the depth binding with location zero now produces
+    // an ordinary scalar color. A vertex-only builtin is still invalid.
     t.functions[0].result_binding = input;
+    assert!(!ProgramView::new(header, &t).unwrap().writes_builtin(ProgramBuiltinIo::FragDepth));
+    t.functions[0].result_binding = Some(ProgramBinding::Builtin(ProgramBuiltinIo::PointSize)).into();
+    assert_eq!(ProgramView::new(header, &t).err(), Some(NC_E_INVALID_ARG));
+}
+
+/// Recheck occupied output spans on the independent V2 reader. The
+/// tag and type are valid, only the end of the range is out of bounds.
+#[cfg(feature = "extended-rendering")]
+#[test]
+fn sparse_fragment_colors_reject_an_array_past_the_last_attachment() {
+    let source = "(module
+        (fragment fs () (returns (array vec4 2) (location 2))
+            (return ((array vec4 2) (vec4 1.0) (vec4 2.0)))))";
+    let checked = Module::validate(&syntax::parse(source).unwrap()).unwrap();
+    let selected = select::freeze(&optimize::run(&checked.rows).unwrap(), 0, GpuShaderStage::Fragment, "fs").unwrap();
+    let (header, mut t) = ProgramTables::read(&ComArc::<IShaderProgramV2Abi>::new(selected)).unwrap();
+    ProgramView::new(header, &t).unwrap();
+    assert_eq!(ProgramView::for_writer(header, &t, false).err(), Some(NC_E_INVALID_ARG));
+    let mut binding = Option::<ProgramBinding>::from(t.functions[0].result_binding).unwrap();
+    let ProgramBinding::Location { ref mut location, .. } = binding else {
+        panic!()
+    };
+    *location = 3;
+    t.functions[0].result_binding = Some(binding).into();
     assert_eq!(ProgramView::new(header, &t).err(), Some(NC_E_INVALID_ARG));
 }

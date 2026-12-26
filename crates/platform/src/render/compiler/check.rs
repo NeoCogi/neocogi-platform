@@ -659,6 +659,9 @@ impl Module {
                     if locations & mask != 0 {
                         return Err(error("duplicate entry location"));
                     }
+                    if cfg!(feature = "extended-rendering") && stage == GpuShaderStage::Fragment && !input && value.columns != 1 {
+                        return Err(error("fragment colors must be scalars, vectors or arrays of either"));
+                    }
                     locations |= mask;
                     color |= value.shape
                         == IoShape {
@@ -708,7 +711,7 @@ impl Module {
                 position
             } else {
                 #[cfg(feature = "extended-rendering")]
-                if locations == 0 && builtins[BuiltinIo::FragDepth as usize] {
+                if locations != 0 || builtins[BuiltinIo::FragDepth as usize] {
                     return Ok(true);
                 }
                 locations == 1 && color && !position

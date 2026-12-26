@@ -192,9 +192,13 @@ pub(super) fn validate(t: &ProgramTables, h: &ProgramHeader, extended: bool) -> 
             if h.stage == GpuShaderStage::Vertex {
                 require(input.locations <= u64::from(u16::MAX))?;
                 require(output.builtins & (1 << Io::Position.raw()) != 0)?;
+            } else if extended {
+                // Holes between declarations are legal. Each array occupies
+                // a consecutive interval entirely inside the color domain.
+                require(output.locations < (1 << IoLocation::limit(h.stage, false)))?;
+                require(output.locations != 0 || output.builtins & (1 << Io::FragDepth.raw()) != 0)?;
             } else {
-                let depth_only = extended && output.locations == 0 && output.builtins & (1 << Io::FragDepth.raw()) != 0;
-                require(depth_only || (output.locations == 1 && output.color))?;
+                require(output.locations == 1 && output.color)?;
             }
         } else {
             require(Option::<ProgramBinding>::from(f.result_binding).is_none())?;
@@ -268,7 +272,7 @@ struct Interface {
     locations: u64,
     /// One bit per admitted builtin.
     builtins: u8,
-    /// Fragment color has exactly four floating point lanes at location zero.
+    /// Compact color requires four floating point lanes at location zero.
     color: bool,
 }
 impl Interface {
@@ -320,6 +324,9 @@ impl Interface {
                     shape: IoShape { kind, components },
                     qualifier,
                 };
+                if direction == Some((GpuShaderStage::Fragment, false)) {
+                    require(columns == 1)?;
+                }
                 let mask = io.mask().ok_or(NC_E_INVALID_ARG)?;
                 require(self.locations & mask == 0)?;
                 self.locations |= mask;

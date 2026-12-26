@@ -143,7 +143,7 @@ fn invalid_programs_reject_for_every_target() {
         "(module (fn f () (returns f32) (return (f))))",
         "(module (vertex vs () (returns vec4 (builtin position)) (let x 0.0) (set x 1.0) (return (vec4 x))))",
         "(module (vertex vs () (returns vec4 (builtin position)) (return (vec4 (dpdy 1.0)))))",
-        "(module (fragment fs () (returns vec4 (location 1)) (return (vec4 1.0))))",
+        "(module (fragment fs () (returns vec4 (location 4)) (return (vec4 1.0))))",
         "(module (vertex vs ((x vec4 (location 16))) (returns vec4 (builtin position)) (return x)))",
         "(module (fn f () (returns f32) (if true (then (return 1.0)))))",
         "(module (fn f () (returns f32) (return (+ 1.0 1u))))",
@@ -2016,6 +2016,64 @@ fn programmable_point_builtins_have_typed_directions_and_target_limits() {
                 compiler.compile(GpuShaderStage::Fragment, &bad, "ordinary", MAX_SHADER_ARTIFACT_BYTES).is_err(),
                 "{bad}"
             );
+        }
+    }
+}
+
+/// Sparse attachment numbers survive writer import and wrapper emission.
+/// For arrays each native color owns one consecutive location.
+#[test]
+fn sparse_fragment_colors_keep_types_components_and_location_holes() {
+    use neocogi_platform_contracts::render::abi::ShaderScalar as S;
+    let sparse = "(module
+        (struct Out (id u32 (location 2)) (color vec4 (location 0)) (z f32 (builtin frag_depth)))
+        (fragment fs () (returns Out) (return (Out 7u (vec4 1.0) 0.5))))";
+    let array = "(module
+        (fragment fs () (returns (array ivec2 2) (location 2))
+            (return ((array ivec2 2) (ivec2 -3) (ivec2 2)))))";
+    let single = "(module (fragment fs () (returns vec3 (location 3)) (return (vec3 1.0))))";
+    let stage = GpuShaderStage::Fragment;
+    for target in targets() {
+        let compiler = Compiler::new(target).unwrap();
+        let reject = |s: &str| assert!(compiler.compile(stage, s, "fs", MAX_SHADER_ARTIFACT_BYTES).is_err(), "{s}");
+        for (source, expected) in [
+            (sparse, &[(0, S::Float32, 4), (2, S::Uint32, 1)][..]),
+            (array, &[(2, S::Sint32, 2), (3, S::Sint32, 2)]),
+            (single, &[(3, S::Float32, 3)][..]),
+        ] {
+            if !cfg!(feature = "extended-rendering") {
+                reject(source);
+                continue;
+            }
+            let shader = compile_report(target, stage, "fs", source);
+            assert_eq!(
+                shader
+                    .outputs
+                    .iter()
+                    .map(|v| (v.location, v.shape.kind, v.shape.components))
+                    .collect::<Vec<_>>(),
+                expected
+            );
+            assert_eq!(shader.writes_depth, source == sparse);
+            assert_eq!(shader.code, compile(target, stage, source, "fs").code);
+            validate(&shader);
+            #[cfg(feature = "wgpu")]
+            if let Some(text) = shader.code.wgsl() {
+                use wgpu::naga::{front::wgsl, valid};
+                let module = wgsl::parse_str(text).unwrap_or_else(|e| panic!("{}\n{text}", e.emit_to_string(text)));
+                valid::Validator::new(valid::ValidationFlags::all(), valid::Capabilities::empty())
+                    .validate(&module)
+                    .unwrap_or_else(|e| panic!("{e:?}\n{text}"));
+            }
+        }
+        for bad in [
+            sparse.replace("location 2", "location 0"),
+            sparse.replace("location 2", "location 4"),
+            array.replace("location 2", "location 3"),
+            "(module (fragment fs () (returns mat2 (location 0)) (return (mat2 (vec2 1.0) (vec2 0.0)))))".to_owned(),
+            single.replace("vec3", "bool").replace("(bool 1.0)", "true"),
+        ] {
+            reject(&bad);
         }
     }
 }

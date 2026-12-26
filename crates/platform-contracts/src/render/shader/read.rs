@@ -188,8 +188,11 @@ fn reflection<const EXTENDED: bool>(
 ) -> Result<Reflection, NcStatus> {
     let inputs = locations::<EXTENDED>(report.inputs().into_result()?, stage, ShaderDirection::Input)?;
     let outputs = locations::<EXTENDED>(report.outputs().into_result()?, stage, ShaderDirection::Output)?;
-    if stage == GpuShaderStage::Fragment
-        && !(EXTENDED && outputs.is_empty())
+    if EXTENDED && stage == GpuShaderStage::Fragment && outputs.iter().any(|v| v.columns != 1) {
+        return Err(NC_E_INVALID_ARG);
+    }
+    if !EXTENDED
+        && stage == GpuShaderStage::Fragment
         && (outputs.len() != 1
             || outputs[0].location != 0
             || outputs[0].shape

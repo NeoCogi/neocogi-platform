@@ -801,14 +801,20 @@ backend target before requesting that artifact. See
 [shader compilation](SHADER_COMPILATION.md) for the complete boundary. No public native binary bypasses the
 profile. Vertex and fragment stages support read-only uniform blocks and paired
 non-comparison sampled 2D float textures/samplers. Storage, atomics, compute,
-workgroup state and additional color attachments are rejected, including
+and workgroup state are rejected, including
 unused declarations. Extended rendering supports statically indexed arrays
 of paired textures through individual bindings, reported as
 `GpuFeature::SamplerArray` with `Emulated` support. Fragment discard
 and fragment depth replacement use native instructions in all three
 extended writers and report `Native` support.
 
-A color-producing fragment entry emits one `vec4<f32>` at location zero.
+The extended compiler preserves sparse color locations 0–3 and the signed,
+unsigned or floating component types of each output. For example, writing a
+float color and a picking ID at locations 0 and 2 preserves the hole at 1.
+Window and image pipelines still provide one four-channel normalized target.
+Their only supported color result is `vec4<f32>` at location zero.
+Incompatible outputs return `RENDER_E_UNSUPPORTED` before native preparation,
+even with writes disabled.
 An extended fragment entry may also return an `f32` depth, or return depth
 alone or `void`. Set `GpuPipelineInfo.color_write` to zero whenever the
 entry has no color result. The pipeline rejects any enabled channel in

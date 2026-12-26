@@ -473,3 +473,58 @@ fn fragment_depth_requires_an_attachment_even_with_depth_writes_disabled() {
         }
     }
 }
+
+/// Extended shaders may address more attachment families than the
+/// host window and image targets expose. Reject before native creation.
+#[cfg(feature = "extended-rendering")]
+#[test]
+fn sparse_fragment_colors_require_matching_target_attachments() {
+    let mut device = device();
+    for kind in [RenderSurfaceKind::Image, RenderSurfaceKind::Framebuffer] {
+        let target = surface(&mut device, kind).unwrap();
+        let (_owner, resources) = group(
+            &mut device,
+            target,
+            RenderGroupPermissions {
+                color_slots: 1,
+                write_color: true,
+                ..RenderGroupPermissions::none()
+            },
+        );
+        let source = crate::gpu::source::Bytes::source(
+            br#"(module
+            (vertex vs () (returns vec4 (builtin position)) (return (vec4 0.0)))
+            (fragment id () (returns u32 (location 0)) (return 7u))
+            (fragment slot () (returns vec4 (location 1)) (return (vec4 1.0)))
+            (fragment short () (returns vec2 (location 0)) (return (vec2 1.0)))
+            (struct Out (a vec4 (location 0)) (b ivec4 (location 2)))
+            (fragment both () (returns Out) (return (Out (vec4 1.0) (ivec4 -1)))))"#
+                .to_vec(),
+        );
+        let vertex = device
+            .create_shader(
+                resources.as_com_ref(),
+                GpuShaderStage::Vertex,
+                source.as_com_ref(),
+                neocogi_com_sdk::NcCopyFromBufferOffset::new(0, b"vs"),
+            )
+            .unwrap();
+        for entry in [b"id".as_slice(), b"slot", b"short", b"both"] {
+            let fragment = device
+                .create_shader(
+                    resources.as_com_ref(),
+                    GpuShaderStage::Fragment,
+                    source.as_com_ref(),
+                    neocogi_com_sdk::NcCopyFromBufferOffset::new(0, entry),
+                )
+                .unwrap();
+            let description = crate::gpu::source::PipelineDesc::default().source().unwrap();
+            assert!(matches!(
+                device
+                    .create_pipeline(resources.as_com_ref(), description.as_com_ref(), vertex.as_com_ref(), fragment.as_com_ref())
+                    .into_result(),
+                Err(RENDER_E_UNSUPPORTED)
+            ));
+        }
+    }
+}
