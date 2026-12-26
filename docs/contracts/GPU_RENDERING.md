@@ -2245,9 +2245,10 @@ respectively. Compact GL uses 0–3 and 4–7 for each class. GL checks
 the stage and combined limits of the selected context.
 
 Extended Vulkan and wgpu reserve one private uniform descriptor per
-stage for metadata at binding 12. Each stage with active textures or
-a `depth_range` input adds
-a private 144-byte block in its uniform group. The draw captures an
+stage at binding 12 so a `depth_range` input always fits. On Vulkan
+only stages reading `depth_range` use this descriptor. On wgpu stages
+with active textures also use it. A stage that needs it adds a private
+144-byte block in its uniform group. The draw captures an
 immutable buffer at offset zero. Identical consecutive stage contents
 in one recorder share a single charge until the last use retires.
 The private slot is absent from public reflection and bindings.
@@ -2258,7 +2259,18 @@ The private slot is absent from public reflection and bindings.
 | 64 | Four unsigned four-vectors of channel selectors |
 | 128 | Near, far, far minus near, zero as four floats |
 
-Slot `s` uses vector `s / 4`, lane `s % 4` in both tables. Unused words
+Extended Vulkan reports `TextureSwizzle` as `Native`. The GL and wgpu
+shader implementations report `Emulated`. Compact builds report
+`Unsupported`. Vulkan uses image views for channel selection and the accessible mip
+interval. The default binding reuses the image's existing view. A
+nonidentity mapping or a disabled mip filter on a multilevel image
+creates a view owned by the prepared draw. Cancellation or retirement
+destroys that view before releasing the image. The image allocation
+and texture charge stay shared. For an explicit integer level the
+shader checks `OpImageQueryLevels` before querying dimensions. Even
+when it reads `depth_range`, Vulkan leaves the first two tables zero. Rebuild compiler providers and SPIR-V consumers together.
+
+On wgpu and GL, slot `s` uses vector `s / 4`, lane `s % 4` in both tables. Unused words
 are zero. Map R, G, B, A, Zero and One to 0 through 5, storing successive
 selectors in three bits each from the least significant bit. The default
 depth vector is `[0, 1, 1, 0]`. GL reads `gl_DepthRange` directly

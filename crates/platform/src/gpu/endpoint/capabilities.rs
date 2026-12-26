@@ -308,15 +308,15 @@ impl IGpuCapabilities for Capabilities {
     }
 
     fn feature(&self, feature: GpuFeature) -> ComResult<GpuSupport, NcStatus> {
+        // Vulkan samples through the view's native component mapping.
+        // Text backends apply the same selection in the shader.
+        if cfg!(feature = "extended-rendering") && feature == GpuFeature::TextureSwizzle {
+            return ComResult::Ok(if cfg!(feature = "vulkan") { GpuSupport::Native } else { GpuSupport::Emulated });
+        }
         if cfg!(feature = "extended-rendering")
             && matches!(
                 feature,
-                GpuFeature::BufferMapping
-                    | GpuFeature::BufferCopy
-                    | GpuFeature::TextureCopy
-                    | GpuFeature::PrimitiveRestart
-                    | GpuFeature::SamplerArray
-                    | GpuFeature::TextureSwizzle
+                GpuFeature::BufferMapping | GpuFeature::BufferCopy | GpuFeature::TextureCopy | GpuFeature::PrimitiveRestart | GpuFeature::SamplerArray
             )
         {
             return ComResult::Ok(GpuSupport::Emulated);

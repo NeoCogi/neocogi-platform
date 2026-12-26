@@ -440,7 +440,7 @@ impl Writer<'_> {
             self.resources.push(pair);
         }
         #[cfg(feature = "extended-rendering")]
-        if self.m.has_textures() || self.m.view.reads_builtin(ProgramBuiltinIo::DepthRange) {
+        if self.m.view.reads_builtin(ProgramBuiltinIo::DepthRange) {
             let block = self.id();
             let uint = self.ty(&Ty::Vector(Scalar::Uint, 4));
             let float = self.ty(&Ty::Vector(Scalar::Float, 4));
@@ -1204,48 +1204,6 @@ impl Writer<'_> {
         };
         self.value(b, opcode, result, &[a, c])
     }
-    /// Index into one of the two four-vector tables. The slot is a
-    /// validated constant even when the level operand is dynamic.
-    #[cfg(feature = "extended-rendering")]
-    fn texture_word(&mut self, b: &mut Body, index: usize, swizzle: bool) -> u32 {
-        let uint = Ty::Scalar(Scalar::Uint);
-        let slot = self.m.bindings()[index].slot;
-        let row = self.constant(&uint, slot / 4 + 4 * u32::from(swizzle));
-        let lane = self.constant(&uint, slot % 4);
-        let scalar = self.ty(&uint);
-        let pointer = self.pointer(Storage::Uniform, scalar);
-        let address = self.raw_value(b, Op::AccessChain, pointer, &[self.metadata, row, lane]);
-        self.value(b, Op::Load, &uint, &[address])
-    }
-
-    /// Select only legal native lanes, including on the unchosen side
-    /// of OpSelect when a selector requests a constant zero or one.
-    #[cfg(feature = "extended-rendering")]
-    fn channels(&mut self, b: &mut Body, index: usize, read: u32, t: &Ty) -> u32 {
-        let word = self.texture_word(b, index, true);
-        let uint = Ty::Scalar(Scalar::Uint);
-        let scalar = t.scalar().expect("color vector");
-        let component = Ty::Scalar(scalar);
-        let boolean = Ty::Scalar(Scalar::Bool);
-        let three = self.constant(&uint, 3);
-        let seven = self.constant(&uint, 7);
-        let five = self.constant(&uint, 5);
-        let zero = self.zero(&component);
-        let one = self.constant(&component, if scalar == Scalar::Float { 1f32.to_bits() } else { 1 });
-        let lanes: [u32; 4] = std::array::from_fn(|i| {
-            let shift = self.constant(&uint, 3 * i as u32);
-            let bits = self.value(b, Op::ShiftRightLogical, &uint, &[word, shift]);
-            let code = self.value(b, Op::BitwiseAnd, &uint, &[bits, seven]);
-            let lane = self.value(b, Op::BitwiseAnd, &uint, &[code, three]);
-            let v = self.value(b, Op::VectorExtractDynamic, &component, &[read, lane]);
-            let constant = self.value(b, Op::UGreaterThan, &boolean, &[code, three]);
-            let high = self.value(b, Op::IEqual, &boolean, &[code, five]);
-            let literal = self.value(b, Op::Select, &component, &[high, one, zero]);
-            self.value(b, Op::Select, &component, &[constant, literal, v])
-        });
-        self.value(b, Op::CompositeConstruct, t, &lanes)
-    }
-
     /// Finish a guarded image operation. Invalid input produces a typed
     /// zero directly, bypassing both the native operation and swizzle.
     fn end_image_guard(&mut self, b: &mut Body, t: &Ty, before: u32, merge: u32, read: u32, empty: u32) -> u32 {
@@ -1307,17 +1265,14 @@ impl Writer<'_> {
     }
 
     /// The raw depth component occupies lane zero in a vector result.
-    /// Only color operations consume the channel selection table.
-    fn color_or_depth(&mut self, b: &mut Body, _index: usize, op: Op, t: &Ty, args: &[u32]) -> u32 {
+    /// Native view mapping has already selected the output color lanes.
+    fn color_or_depth(&mut self, b: &mut Body, op: Op, t: &Ty, args: &[u32]) -> u32 {
         #[cfg(feature = "extended-rendering")]
         if t.lanes() == 1 {
             let read = self.value(b, op, &Ty::Vector(Scalar::Float, 4), args);
             return self.value(b, Op::CompositeExtract, t, &[read, 0]);
         }
-        let read = self.value(b, op, t, args);
-        #[cfg(feature = "extended-rendering")]
-        let read = self.channels(b, _index, read, t);
-        read
+        self.value(b, op, t, args)
     }
 
     /// Emits portable intrinsics or their explicit image guards.
@@ -1433,7 +1388,7 @@ impl Writer<'_> {
                 if comparison {
                     return self.value(b, instruction, t, &operands[..count]);
                 }
-                let read = self.color_or_depth(b, i, instruction, t, &operands[..count]);
+                let read = self.color_or_depth(b, instruction, t, &operands[..count]);
                 return read;
             }
             #[cfg(not(feature = "extended-rendering"))]
@@ -1449,7 +1404,9 @@ impl Writer<'_> {
                     } else {
                         self.value(b, Op::Bitcast, &Ty::Scalar(Scalar::Uint), &[lod])
                     };
-                    let count = self.texture_word(b, i, false);
+                    // The descriptor view has precisely the levels accessible
+                    // through this sampler, independent of filtering LOD clamps.
+                    let count = self.value(b, Op::ImageQueryLevels, &Ty::Scalar(Scalar::Uint), &[image]);
                     let valid = self.value(b, Op::ULessThan, &Ty::Scalar(Scalar::Bool), &[u, count]);
                     (lod, Some((b.label, self.begin_guard(b, valid))))
                 } else {
@@ -1489,7 +1446,7 @@ impl Writer<'_> {
                 } else {
                     coordinate
                 };
-                let read = self.color_or_depth(b, i, Op::ImageFetch, t, &[image, coordinate, spirv::ImageOperands::LOD.bits(), level]);
+                let read = self.color_or_depth(b, Op::ImageFetch, t, &[image, coordinate, spirv::ImageOperands::LOD.bits(), level]);
                 self.end_image_guard(b, t, before, merge, read, empty)
             };
             #[cfg(feature = "extended-rendering")]

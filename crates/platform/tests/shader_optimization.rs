@@ -471,6 +471,32 @@ mod spv {
         result
     }
 
+    /// The descriptor view bounds exact loads even for a disabled mip
+    /// filter. Only depth_range still needs a private SPIR-V uniform.
+    #[cfg(feature = "extended-rendering")]
+    #[test]
+    fn texture_levels_come_from_the_view_and_depth_keeps_its_own_binding() {
+        for (input, contribution, depth) in [("", "(vec4 0.0)", false), ("(d vec3 (builtin depth_range))", "(vec4 d 0.0)", true)] {
+            let source = format!(
+                "(module (texture t vertex 0)
+                (vertex vs ({input}) (returns vec4 (builtin position))
+                    (return (+ (load t (ivec2 0) 1) {contribution}))))"
+            );
+            let shader = compile(ShaderTarget::SpirV, GpuShaderStage::Vertex, &source, "vs");
+            validate(&shader);
+            let code = instructions(shader.code.spirv().unwrap());
+            let index = |op: Op| code.iter().position(|i| i.op == op as u32).unwrap();
+            assert!(index(Op::ImageQueryLevels) < index(Op::BranchConditional));
+            assert!(index(Op::BranchConditional) < index(Op::ImageQuerySizeLod));
+            assert!(index(Op::ImageQuerySizeLod) < index(Op::ImageFetch));
+            assert_eq!(
+                code.iter()
+                    .any(|i| i.op == Op::Decorate as u32 && i.args[1..] == [spirv::Decoration::Binding as u32, 12]),
+                depth
+            );
+        }
+    }
+
     /// Require every eager op before the outer selection and the native pointer inside its true block.
     pub(super) fn assert_store_order(words: &[u32], value: StoreValue, target: StoreTarget) {
         let code = instructions(words);
@@ -490,13 +516,13 @@ mod spv {
             .find(|instruction| instruction.op == Op::FunctionCall as u32)
             .unwrap()
             .args[2];
-        // Private stage metadata uses its own read-only AccessChain.
-        // Keep checking the first address into writable storage, even
-        // when an invalid store target must suppress every such address.
-        let metadata = code
-            .iter()
-            .find(|i| i.op == Op::Decorate as u32 && i.args[1..] == [spirv::Decoration::Binding as u32, 12])
-            .map(|i| i.args[0]);
+        // VkImageView already maps sample lanes. There must be no
+        // extra descriptor access between sampling and the store.
+        assert!(
+            !code
+                .iter()
+                .any(|i| i.op == Op::Decorate as u32 && i.args[1..] == [spirv::Decoration::Binding as u32, 12])
+        );
         let code = function(source);
         let position = |op: Op| code.iter().position(|instruction| instruction.op == op as u32);
         let rhs_op = match value {
@@ -511,15 +537,7 @@ mod spv {
             rhs = position(Op::CompositeConstruct).unwrap();
         }
         let guard = position(Op::BranchConditional);
-        let pointer = code.iter().position(|i| i.op == Op::AccessChain as u32 && Some(i.args[2]) != metadata);
-        if cfg!(feature = "extended-rendering") && matches!(value, StoreValue::Sample) {
-            // The store must consume the mapped color, constructed after
-            // the sample and metadata read, before preparing its target.
-            let mapping = code.iter().position(|i| i.op == Op::AccessChain as u32 && Some(i.args[2]) == metadata).unwrap();
-            let color = position(Op::CompositeConstruct).unwrap();
-            assert!(rhs < mapping && mapping < color);
-            rhs = color;
-        }
+        let pointer = position(Op::AccessChain);
         assert_eq!(guard.is_some(), target.guarded());
         if !target.writes() {
             assert!(pointer.is_none() && guard.is_none());

@@ -538,11 +538,12 @@ fn initial_capabilities_distinguish_unsupported_operations_from_invalid_tags() {
                 || i == GpuFeature::TextureCopy.0
                 || i == GpuFeature::PrimitiveRestart.0
                 || i == GpuFeature::SamplerArray.0
-                || i == GpuFeature::TextureSwizzle.0)
+                || (!cfg!(feature = "vulkan") && i == GpuFeature::TextureSwizzle.0))
         {
             GpuSupport::Emulated
         } else if cfg!(feature = "extended-rendering")
             && (i == GpuFeature::Fence.0
+                || (cfg!(feature = "vulkan") && i == GpuFeature::TextureSwizzle.0)
                 || i == GpuFeature::Occlusion.0
                 || i == GpuFeature::ConservativeOcclusion.0
                 || i == GpuFeature::PixelReadback.0

@@ -878,7 +878,7 @@ impl Executor {
             metadata: pipeline
                 .metadata
                 .iter()
-                .map(|(stage, _)| crate::gpu::resource::metadata::StageMetadata::capture(*stage, &draw.textures, draw.pipeline.info().depth))
+                .map(|(stage, _)| crate::gpu::resource::metadata::StageMetadata::capture(*stage, &draw.textures, &draw.pipeline))
                 .collect(),
             pipeline,
             vertices,

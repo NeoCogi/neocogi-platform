@@ -56,9 +56,9 @@ pub struct SampledBinding<B: crate::gpu::native::NativeResources> {
     pub slot: u32,
     /// Exact texture version, independent of public owner liveness after admission.
     pub texture: Rc<TextureVersion<B>>,
-    /// Three bits per output lane, applied only to successful color reads.
+    /// Validated output lanes for the native image view or shader tables.
     #[cfg(feature = "extended-rendering")]
-    pub(crate) swizzle: u32,
+    pub(crate) swizzle: [GpuSwizzle; 4],
     /// Immutable filtering/addressing snapshot.
     pub sampler: Rc<SamplerVersion<B>>,
 }

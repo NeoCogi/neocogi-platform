@@ -970,6 +970,9 @@ pub(in crate::gpu::backends::vulkan) struct Image {
     core: Rc<Core>,
     /// Fixed image allocation containing every selected mip.
     pub(in crate::gpu::backends::vulkan) raw: vk::Image,
+    /// Native storage encoding, including imported host images.
+    #[cfg(feature = "extended-rendering")]
+    format: vk::Format,
     /// Read-only sampling or host-owned attachment view.
     pub(in crate::gpu::backends::vulkan) view: vk::ImageView,
 }
@@ -1058,11 +1061,53 @@ impl Image {
             .map_err(|error| core.failure("create graphics image view", error))?,
             |view| unsafe { device.destroy_image_view(view, None) },
         );
-        Ok(Rc::new(Self::new(core.clone(), image.into_inner(), memory, view.into_inner())))
+        Ok(Rc::new(Self {
+            _memory: memory,
+            core: core.clone(),
+            raw: image.into_inner(),
+            #[cfg(feature = "extended-rendering")]
+            format,
+            view: view.into_inner(),
+        }))
     }
 
-    pub(in crate::gpu::backends::vulkan) fn new(core: Rc<Core>, raw: vk::Image, memory: Memory, view: vk::ImageView) -> Self {
-        Self { _memory: memory, core, raw, view }
+    /// Reuse the image's own view unless the binding changes its component
+    /// mapping or hides mips. The selected texture version already starts
+    /// at relative level zero and retains all its layers.
+    #[cfg(feature = "extended-rendering")]
+    fn sampled_view(&self, desc: GpuTextureDesc, mip: GpuMipmapFilter, lanes: [GpuSwizzle; 4]) -> Result<Option<vk::ImageView>, String> {
+        let levels = if mip == GpuMipmapFilter::None { 1 } else { desc.mip_count };
+        if levels == desc.mip_count && lanes == GpuTextureView::IDENTITY {
+            return Ok(None);
+        }
+        let [r, g, b, a] = lanes.map(|lane| {
+            use vk::ComponentSwizzle as V;
+            match lane {
+                GpuSwizzle::R => V::R,
+                GpuSwizzle::G => V::G,
+                GpuSwizzle::B => V::B,
+                GpuSwizzle::A => V::A,
+                GpuSwizzle::Zero => V::ZERO,
+                GpuSwizzle::One => V::ONE,
+                _ => unreachable!("validated texture view"),
+            }
+        });
+        let shape = ImageShape::from_desc(desc);
+        let range = vk::ImageSubresourceRange::default()
+            .aspect_mask(image_aspects(desc.format).0)
+            .level_count(levels)
+            .layer_count(shape.layers);
+        let info = vk::ImageViewCreateInfo::default()
+            .image(self.raw)
+            .view_type(ImageShape::layout(shape.dimension).1)
+            .format(self.format)
+            .components(vk::ComponentMapping { r, g, b, a })
+            .subresource_range(range);
+        // SAFETY: matching immutable storage, validated range and sampled
+        // usage. The binding owns this view and keeps the image alive.
+        unsafe { self.core.device.create_image_view(&info, None) }
+            .map(Some)
+            .map_err(|e| self.core.failure("create sampled image view", e))
     }
 }
 impl Drop for Image {
@@ -1309,8 +1354,35 @@ enum PreparedCommand {
     #[cfg(feature = "extended-rendering")]
     Stencil(Rc<stencil::Pipeline>, u8, u8, Rect),
 }
-/// Native descriptor namespace/slot, exact image/sampler owners and this import's independent charge.
-type SampledBinding = (u32, u32, Rc<Texture>, Rc<Sampler>, BackingCharge);
+/// The descriptor's exact view and resource owners live together until
+/// cancellation or fence retirement. The original view belongs to the image.
+struct SampledBinding {
+    /// Stage-specific descriptor set.
+    group: u32,
+    /// Pair index within the set.
+    slot: u32,
+    /// Image backing the selected view.
+    texture: Rc<Texture>,
+    /// Optional private view. Absent when the image's full view suffices.
+    #[cfg(feature = "extended-rendering")]
+    view: Option<vk::ImageView>,
+    /// Immutable sampler owner.
+    sampler: Rc<Sampler>,
+    /// Independent logical charge, including for imported images.
+    _charge: BackingCharge,
+}
+
+#[cfg(feature = "extended-rendering")]
+impl Drop for SampledBinding {
+    /// Release only custom views, before dropping the last image reference.
+    fn drop(&mut self) {
+        let image = &self.texture.native;
+        if let Some(view) = self.view {
+            // SAFETY: only this binding owns the custom handle. All uses have retired.
+            unsafe { image.core.device.destroy_image_view(view, None) };
+        }
+    }
+}
 /// Consumed native binding owners are explicit; descriptor handles alone do not retain accounting.
 struct PreparedDraw {
     /// Native pipeline and immutable shader/layout dependencies.
@@ -1601,13 +1673,19 @@ impl Executor {
             .transpose()?;
         let mut textures = Vec::new();
         for binding in &draw.textures {
-            textures.push((
-                texture_group(binding.stage),
-                binding.slot,
-                binding.texture.native(&mut preparation)?,
-                binding.sampler.native(&mut preparation)?,
-                binding.texture.receipt(),
-            ));
+            let texture = binding.texture.native(&mut preparation)?;
+            let sampler = binding.sampler.native(&mut preparation)?;
+            textures.push(SampledBinding {
+                group: texture_group(binding.stage),
+                slot: binding.slot,
+                #[cfg(feature = "extended-rendering")]
+                view: texture
+                    .native
+                    .sampled_view(binding.texture.desc(), binding.sampler.desc().mipmap_filter, binding.swizzle)?,
+                texture,
+                sampler,
+                _charge: binding.texture.receipt(),
+            });
         }
         let mut uniforms = Vec::new();
         for binding in &draw.uniforms {
@@ -1627,9 +1705,14 @@ impl Executor {
         .map_err(|error| self.core.failure("allocate graphics descriptor sets", error))?;
         // Descriptor arrays remain live for the synchronous update call. The prepared draw keeps
         // every referenced resource owner; Vulkan descriptor sets do not retain logical receipts.
-        for (group, slot, texture, sampler, _) in &textures {
+        for pair in &textures {
+            let SampledBinding { group, slot, sampler, .. } = pair;
+            #[cfg(feature = "extended-rendering")]
+            let view = pair.view.unwrap_or(pair.texture.native.view);
+            #[cfg(not(feature = "extended-rendering"))]
+            let view = pair.texture.native.view;
             let image = [vk::DescriptorImageInfo::default()
-                .image_view(texture.native.view)
+                .image_view(view)
                 .image_layout(vk::ImageLayout::SHADER_READ_ONLY_OPTIMAL)];
             let sampled = [vk::DescriptorImageInfo::default().sampler(sampler.native.raw)];
             let writes = [

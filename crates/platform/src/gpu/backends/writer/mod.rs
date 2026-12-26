@@ -124,8 +124,11 @@ impl<'a> Context<'a> {
             first_binding,
         })
     }
-    /// Selected stages with sampled resources need the private texture state.
-    #[cfg(feature = "extended-rendering")]
+    /// Text writers need private state for stages with sampled resources.
+    #[cfg(all(
+        feature = "extended-rendering",
+        any(feature = "wgpu", feature = "glow", feature = "webgl", feature = "test-support", test)
+    ))]
     pub fn has_textures(&self) -> bool {
         self.bindings().iter().any(|r| matches!(self.ty(r.type_id), Ty::Texture(..)))
     }

@@ -82,7 +82,9 @@ fn check(name: &str, source: &str, stage: GpuShaderStage, entry: &str) {
             ShaderTarget::Wgsl => "wgsl",
             _ => unreachable!(),
         };
-        let name = if cfg!(feature = "extended-rendering") && name == "fragment" {
+        // Native Vulkan view mapping restores byte-for-byte agreement
+        // with the compact shader for this level-zero texture program.
+        let name = if cfg!(feature = "extended-rendering") && target != ShaderTarget::SpirV && name == "fragment" {
             "fragment_extended"
         } else {
             name

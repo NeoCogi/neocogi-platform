@@ -1306,6 +1306,9 @@ fn unsubmitted_variants_reuse_native_objects_and_reject_other_cores() {
         );
         let snapshot = gpu.block_snapshot(owner.as_com_ref()).unwrap();
         let Command::Draw(draw) = &snapshot.commands()[0] else { panic!("draw") };
+        // A texture-only stage must never allocate a metadata buffer.
+        assert_eq!(draw.textures.len(), 1);
+        assert!(draw.uniforms.is_empty());
         let source = Rc::downgrade(&draw.pipeline);
         assert!(other.prepare(&snapshot, vk::RenderPass::null(), offscreen).is_err());
         let first = executor.prepare(&snapshot, target.pass, target.signature).unwrap();
@@ -1313,6 +1316,9 @@ fn unsubmitted_variants_reuse_native_objects_and_reject_other_cores() {
         let repeated = executor.prepare(&snapshot, target.pass, target.signature).unwrap();
         let native = |block: &PreparedBlock| {
             let PreparedCommand::Draw(draw) = &block.0.commands[0] else { panic!("draw") };
+            assert!(draw._uniforms.is_empty());
+            #[cfg(feature = "extended-rendering")]
+            assert!(draw._textures[0].view.is_none(), "identity mapping must reuse the full view");
             draw.pipeline.clone()
         };
         assert!(Rc::ptr_eq(&native(&first), &native(&repeated)));

@@ -34,13 +34,15 @@ const _: () = {
 };
 
 impl<B: NativeResources> PipelineVersion<B> {
-    /// GL exposes gl_DepthRange directly. Other targets also need the
-    /// private block for a depth input in a stage without textures.
+    /// GL exposes gl_DepthRange directly. Vulkan image views carry the
+    /// sampling state. Only WGSL needs both tables in a private block.
     pub(crate) fn metadata_stages(&self) -> impl Iterator<Item = GpuShaderStage> {
-        let gl = B::shader_target(&self.core) == ShaderTarget::GlslEs300;
+        let target = B::shader_target(&self.core);
         [&self.vertex, &self.fragment]
             .into_iter()
-            .filter(move |s| !s.artifact.textures.is_empty() || (!gl && s.artifact.reads_depth_range))
+            .filter(move |s| {
+                (target != ShaderTarget::SpirV && !s.artifact.textures.is_empty()) || (target != ShaderTarget::GlslEs300 && s.artifact.reads_depth_range)
+            })
             .map(|s| s.artifact.stage)
     }
 
@@ -58,11 +60,16 @@ impl<B: NativeResources> PipelineVersion<B> {
 impl StageMetadata {
     /// Resolve only captured pairs. The hardware view is already based at
     /// relative level zero. Filtering LOD limits do not restrict raw reads.
-    pub(crate) fn capture<B: NativeResources>(stage: GpuShaderStage, pairs: &[SampledBinding<B>], depth: GpuDepthState) -> Self {
+    pub(crate) fn capture<B: NativeResources>(stage: GpuShaderStage, pairs: &[SampledBinding<B>], pipeline: &PipelineVersion<B>) -> Self {
+        let depth = pipeline.info().depth;
         let mut state = Self {
             depth_range: [depth.near, depth.far, depth.far - depth.near, 0.],
             ..Self::default()
         };
+        // A depth-only Vulkan block stays identical across view changes.
+        if B::shader_target(&pipeline.core) == ShaderTarget::SpirV {
+            return state;
+        }
         for pair in pairs.iter().filter(|p| p.stage == stage) {
             let slot = pair.slot as usize;
             state.levels[slot] = if pair.sampler.desc().mipmap_filter == GpuMipmapFilter::None {
@@ -70,7 +77,7 @@ impl StageMetadata {
             } else {
                 pair.texture.desc().mip_count
             };
-            state.swizzle[slot] = pair.swizzle;
+            state.swizzle[slot] = pack(pair.swizzle);
         }
         state
     }
