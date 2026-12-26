@@ -26,7 +26,7 @@ impl Retained {
                 uniforms: shader.uniforms.clone(),
                 textures: shader.textures.clone(),
                 // Pruning affects emission only. Every writer recomputes it from the program.
-                pruned: false,
+                wrapper: false,
             },
         })
     }

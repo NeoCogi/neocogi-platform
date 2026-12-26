@@ -88,13 +88,16 @@ pub(super) fn validate(t: &ProgramTables, h: &ProgramHeader, packed_varyings: bo
                 let mut align = 1;
                 let mut offset = 0;
                 let mut uniform = true;
-                let mut bindings = Interface::default();
+                let mut bindings = Interface {
+                    aggregates: packed_varyings,
+                    ..Default::default()
+                };
                 for field in t.fields.get(fields..end).ok_or(NC_E_INVALID_ARG)? {
                     let child = earlier(t, field.type_id, i)?;
                     let pos = round(offset, child.alignment);
                     require(field.byte_offset == pos)?;
                     if let Some(binding) = Option::<ProgramBinding>::from(field.binding) {
-                        bindings.add(child.kind, binding, None)?;
+                        bindings.add(t, child.kind, binding, None)?;
                         uniform = false;
                     }
                     let block_align = if matches!(child.kind, T::Array { .. } | T::Struct { .. }) {
@@ -144,7 +147,10 @@ pub(super) fn validate(t: &ProgramTables, h: &ProgramHeader, packed_varyings: bo
     for (i, f) in t.functions.iter().enumerate() {
         let entry = i == h.entry.index as usize;
         require(t.kind(f.result_type) != T::Texture)?;
-        let mut input = Interface::default();
+        let mut input = Interface {
+            aggregates: packed_varyings,
+            ..Default::default()
+        };
         let mut previous = None;
         for (index, local) in t.declarations(f.locals).iter().enumerate() {
             require(local.symbol_ordinal < MAX_NODES && previous.is_none_or(|old| old < local.symbol_ordinal))?;
@@ -158,7 +164,10 @@ pub(super) fn validate(t: &ProgramTables, h: &ProgramHeader, packed_varyings: bo
             }
         }
         if entry {
-            let mut output = Interface::default();
+            let mut output = Interface {
+                aggregates: packed_varyings,
+                ..Default::default()
+            };
             output.field(t, f.result_type, f.result_binding.into(), h.stage, false)?;
             if !packed_varyings {
                 require((input.locations | output.locations) <= u64::from(u16::MAX))?;
@@ -179,6 +188,8 @@ pub(super) fn validate(t: &ProgramTables, h: &ProgramHeader, packed_varyings: bo
 /// Distinct locations and builtins for one structure or entry direction.
 #[derive(Default)]
 struct Interface {
+    /// Compact writers require direct scalar and vector locations.
+    aggregates: bool,
     /// One bit per logical user location. Check the domain before shifting.
     locations: u64,
     /// One bit per admitted builtin.
@@ -191,10 +202,11 @@ impl Interface {
     fn field(&mut self, t: &ProgramTables, id: TypeId, binding: Option<ProgramBinding>, stage: GpuShaderStage, input: bool) -> Result<()> {
         let direction = Some((stage, input));
         match (binding, t.kind(id)) {
-            (Some(binding), ty) => self.add(ty, binding, direction),
+            (Some(binding), ty) => self.add(t, ty, binding, direction),
             (None, T::Struct { fields, .. }) => {
                 for member in t.members(fields) {
                     self.add(
+                        t,
                         t.kind(member.type_id),
                         Option::<ProgramBinding>::from(member.binding).ok_or(NC_E_INVALID_ARG)?,
                         direction,
@@ -207,12 +219,17 @@ impl Interface {
     }
 
     /// Validate direct binding shape even when the structure is only used locally.
-    fn add(&mut self, ty: T, binding: ProgramBinding, direction: Option<(GpuShaderStage, bool)>) -> Result<()> {
+    fn add(&mut self, t: &ProgramTables, ty: T, binding: ProgramBinding, direction: Option<(GpuShaderStage, bool)>) -> Result<()> {
         match binding {
             ProgramBinding::Location { location, qualifier } => {
-                let (scalar, components) = match ty {
-                    T::Scalar(s) => (s, 1),
-                    T::Vector { scalar, lanes } => (scalar, lanes),
+                let (element, elements) = match ty {
+                    T::Array { element_type, count, .. } if self.aggregates => (t.kind(element_type), u8::try_from(count).map_err(|_| NC_E_INVALID_ARG)?),
+                    _ => (ty, 1),
+                };
+                let (scalar, components, columns) = match element {
+                    T::Scalar(s) => (s, 1, 1),
+                    T::Vector { scalar, lanes } => (scalar, lanes, 1),
+                    T::Matrix { columns, rows, .. } if self.aggregates => (S::Float, rows, columns),
                     _ => return Err(NC_E_INVALID_ARG),
                 };
                 let kind = match scalar {
@@ -223,11 +240,15 @@ impl Interface {
                 };
                 let io = IoLocation {
                     location,
+                    first_location: location,
+                    columns,
+                    elements,
                     shape: IoShape { kind, components },
                     qualifier,
                 };
-                require(io.is_valid() && self.locations & (1 << location) == 0)?;
-                self.locations |= 1 << location;
+                let mask = io.mask().ok_or(NC_E_INVALID_ARG)?;
+                require(self.locations & mask == 0)?;
+                self.locations |= mask;
                 self.color |= location == 0 && scalar == S::Float && components == 4;
             }
             ProgramBinding::Builtin(b) => {

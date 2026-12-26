@@ -6,7 +6,9 @@ use neocogi_com_sdk::{ComArc, INcStringAbi, INcBytesAbi, ComStringExt, ComBytesE
 
 /// Owned foreign exports admitted before receiving code allocation. Metadata is
 /// separately bounded and deliberately excluded from the code-payload receipt.
-pub struct PreparedShader {
+/// Set `EXTENDED` for the full logical interface. A compact receiver
+/// accepts only directly addressable scalar and vector locations.
+pub struct ShaderReader<const EXTENDED: bool> {
     /// Retains the immutable report until all post-copy agreement checks finish.
     report: ComArc<IShaderCompilationAbi>,
     /// Stage and encoding checked against the requested artifact.
@@ -24,7 +26,7 @@ pub struct PreparedShader {
     /// Verified size of the code export in bytes.
     code_len: usize,
 }
-impl PreparedShader {
+impl<const EXTENDED: bool> ShaderReader<EXTENDED> {
     /// Admits the selected artifact using actual export lengths and item collections.
     /// Failure releases all acquired foreign owners.
     pub fn new(report: ComArc<IShaderCompilationAbi>, stage: GpuShaderStage, target: ShaderTarget, entry: &[u8], cap: usize) -> Result<Self, NcStatus> {
@@ -58,7 +60,7 @@ impl PreparedShader {
             return Err(NC_E_INVALID_ARG);
         }
         let code_len = code_len as usize;
-        let metadata = reflection(&report, stage, target, code_len)?;
+        let metadata = reflection::<EXTENDED>(&report, stage, target, code_len)?;
         let mut expected_entry = [0; 128];
         expected_entry[..entry.len()].copy_from_slice(entry);
         Ok(Self {
@@ -99,7 +101,7 @@ impl PreparedShader {
             return Err(NC_E_INVALID_ARG);
         }
         let code = ShaderCode::copy_export(&self.code, self.header.target, self.code_len)?;
-        let metadata = reflection(&self.report, self.header.stage, self.header.target, self.code_len)?;
+        let metadata = reflection::<EXTENDED>(&self.report, self.header.stage, self.header.target, self.code_len)?;
         let header = self.report.header().into_result()?;
         if header.stage != self.header.stage
             || header.target != self.header.target
@@ -171,9 +173,14 @@ fn spirv_words(value: &ComArc<INcBytesAbi>, words: usize) -> Result<Vec<u32>, Nc
 /// Metadata is bounded separately from code, and contains no opaque implementation types.
 type Reflection = (Vec<IoLocation>, Vec<IoLocation>, Vec<Uniform>, Vec<SampledTexture>);
 /// Copies independently accessible items and verifies finite qualifiers and uniqueness.
-fn reflection(report: &ComArc<IShaderCompilationAbi>, stage: GpuShaderStage, target: ShaderTarget, name_limit: usize) -> Result<Reflection, NcStatus> {
-    let inputs = locations(report.inputs().into_result()?, stage, ShaderDirection::Input)?;
-    let outputs = locations(report.outputs().into_result()?, stage, ShaderDirection::Output)?;
+fn reflection<const EXTENDED: bool>(
+    report: &ComArc<IShaderCompilationAbi>,
+    stage: GpuShaderStage,
+    target: ShaderTarget,
+    name_limit: usize,
+) -> Result<Reflection, NcStatus> {
+    let inputs = locations::<EXTENDED>(report.inputs().into_result()?, stage, ShaderDirection::Input)?;
+    let outputs = locations::<EXTENDED>(report.outputs().into_result()?, stage, ShaderDirection::Output)?;
     if stage == GpuShaderStage::Fragment
         && (outputs.len() != 1
             || outputs[0].location != 0
@@ -262,9 +269,10 @@ fn native_name(value: &ComArc<INcStringAbi>, limit: usize, total: &mut usize) ->
     Ok(name)
 }
 /// Checks the bounded collection and each location against its stage and direction.
-fn locations(list: ComArc<IShaderLocationsAbi>, stage: GpuShaderStage, direction: ShaderDirection) -> Result<Vec<IoLocation>, NcStatus> {
+fn locations<const EXTENDED: bool>(list: ComArc<IShaderLocationsAbi>, stage: GpuShaderStage, direction: ShaderDirection) -> Result<Vec<IoLocation>, NcStatus> {
     let count = list.len().into_result()?;
     let limit = IoLocation::limit(stage, direction == ShaderDirection::Input);
+    let limit = if EXTENDED { limit } else { limit.min(16) };
     if count > limit {
         return Err(NC_E_OUT_OF_RANGE);
     }
@@ -272,22 +280,22 @@ fn locations(list: ComArc<IShaderLocationsAbi>, stage: GpuShaderStage, direction
     for index in 0..count {
         let item = list.get(index).into_result()?;
         let v = item.info().into_result()?;
+        if !EXTENDED && (v.first_location != v.location || v.elements != 1 || v.columns != 1) {
+            return Err(NC_E_INVALID_ARG);
+        }
         let location = IoLocation {
             location: v.location,
+            first_location: v.first_location,
+            columns: v.columns,
+            elements: v.elements,
             shape: IoShape { kind: v.scalar, components: v.components },
             qualifier: v.qualifier,
         };
-        if v.stage != stage || v.direction != direction || v.location >= limit || !location.is_valid() || values.iter().any(|old| old.location == v.location) {
+        if v.stage != stage || v.direction != direction || v.location >= limit || !location.is_valid() {
             return Err(NC_E_INVALID_ARG);
         }
         let again = item.info().into_result()?;
-        if v.stage != again.stage
-            || v.direction != again.direction
-            || v.location != again.location
-            || v.scalar != again.scalar
-            || v.components != again.components
-            || v.qualifier != again.qualifier
-        {
+        if v != again {
             return Err(NC_E_INVALID_ARG);
         }
         values.push(location);
@@ -295,7 +303,24 @@ fn locations(list: ComArc<IShaderLocationsAbi>, stage: GpuShaderStage, direction
     if list.len().into_result()? != count {
         return Err(NC_E_INVALID_ARG);
     }
-    values.sort_by_key(|v| v.location);
+    values.sort_unstable_by_key(|v| v.location);
+    if values.windows(2).any(|pair| pair[0].location == pair[1].location) {
+        return Err(NC_E_INVALID_ARG);
+    }
+    if !EXTENDED {
+        return Ok(values);
+    }
+    // Each complete interval must be present exactly once, with identical
+    // origin, shape and interpolation even when a provider reorders rows.
+    let mut remaining = &values[..];
+    while let Some(first) = remaining.first() {
+        for expected in first.leaves() {
+            if remaining.first() != Some(&expected) {
+                return Err(NC_E_INVALID_ARG);
+            }
+            remaining = &remaining[1..];
+        }
+    }
     Ok(values)
 }
 

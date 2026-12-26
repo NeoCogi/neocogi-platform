@@ -27,6 +27,12 @@ pub struct IoShape {
 pub struct IoLocation {
     /// Logical user location within its stage and direction.
     pub location: u32,
+    /// Origin shared by all the leaves of one declaration.
+    pub first_location: u32,
+    /// One for scalars and vectors, two to four for a matrix.
+    pub columns: u8,
+    /// Array length, or one for a non-array value.
+    pub elements: u8,
     /// Required scalar/vector interpretation.
     pub shape: IoShape,
     /// Normalized interpolation must agree at both ends of a varying.
@@ -45,11 +51,32 @@ impl IoLocation {
         }
     }
 
+    /// Number of adjacent locations. Widen before multiplying even for
+    /// untrusted reflection with a pair of maximum byte counts.
+    pub fn count(&self) -> u32 {
+        u32::from(self.columns) * u32::from(self.elements)
+    }
+
+    /// All logical locations occupied by this declaration. Check the full
+    /// interval before shifting, including the one 64-leaf case.
+    pub fn mask(self) -> Option<u64> {
+        self.is_valid().then(|| (u64::MAX >> (64 - self.count())) << self.first_location)
+    }
+
+    /// Expand only a validated declaration, in element then column order.
+    pub fn leaves(self) -> impl Iterator<Item = Self> {
+        (self.first_location..self.first_location.saturating_add(self.count())).map(move |location| Self { location, ..self })
+    }
+
     /// Shared declaration and COM admission rule, including unknown raw tags.
     /// Each containing interface checks uniqueness and direction separately.
     pub fn is_valid(&self) -> bool {
         use ShaderQualifier as Q;
-        self.location < 64
+        self.first_location <= self.location
+            && self.location < 64
+            && self.location - self.first_location < self.count()
+            && self.count() <= 64 - self.first_location
+            && (self.columns == 1 || (self.columns <= 4 && self.shape.components >= 2 && self.shape.kind == ShaderScalar::Float32))
             && (1..=4).contains(&self.shape.components)
             && match self.shape.kind {
                 ShaderScalar::Float32 => matches!(self.qualifier, Q::Flat | Q::PerspectiveCenter | Q::PerspectiveCentroid),
@@ -163,7 +190,9 @@ pub mod ast;
 pub mod ir;
 
 mod read;
-pub use read::PreparedShader;
+pub use read::ShaderReader;
+/// Standalone artifact inspection admits the full logical interface.
+pub type PreparedShader = ShaderReader<true>;
 
 /// Opt-in portable-profile inputs shared by compiler and GPU acceptance tests.
 #[cfg(any(test, feature = "test-support"))]

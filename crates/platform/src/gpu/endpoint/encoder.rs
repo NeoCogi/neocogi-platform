@@ -272,7 +272,7 @@ impl<B: NativeResources, D: Driver<B>> IRenderEncoder for Device<B, D> {
                 drop(input_charge);
                 let report = result.into_result()?;
                 shader::check_compilation(&report)?;
-                let prepared = shader::PreparedShader::new(report, stage, target, &expected[..entry.len()], cap)?;
+                let prepared = shader::ShaderReader::<{ cfg!(feature = "extended-rendering") }>::new(report, stage, target, &expected[..entry.len()], cap)?;
                 self.collect();
                 domain.ensure_open()?;
                 provider_charge.shrink(prepared.byte_len())?;

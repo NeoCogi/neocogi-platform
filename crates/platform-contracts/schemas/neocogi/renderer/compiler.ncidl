@@ -96,6 +96,12 @@ struct ShaderLocationInfo {
     direction: ShaderDirection,
     /// Logical attribute (0-15), varying (0-63) or color attachment (0-3).
     location: u32,
+    /// First logical location of the originating declaration.
+    first_location: u32,
+    /// Matrix columns or one for a scalar or vector.
+    columns: u8,
+    /// Array length or one for a single value.
+    elements: u8,
     /// 32-bit component family.
     scalar: ShaderScalar,
     /// Scalar/vector width from one through four.

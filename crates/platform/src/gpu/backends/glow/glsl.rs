@@ -296,6 +296,13 @@ impl Writer<'_, Glsl> {
     }
     /// Recursively flattens structures to bound IO leaves, retaining their member path.
     fn leaves(&self, field: &Field, path: String, out: &mut Vec<(Field, String)>) {
+        #[cfg(feature = "extended-rendering")]
+        if let Some(children) = field.split() {
+            for (j, child) in children.enumerate() {
+                self.leaves(&child, format!("{path}[{j}]"), out);
+            }
+            return;
+        }
         if field.binding.is_some() {
             out.push((field.clone(), path));
         } else if let Ty::Struct(i) = field.ty {

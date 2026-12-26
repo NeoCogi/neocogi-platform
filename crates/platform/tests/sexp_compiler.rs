@@ -709,6 +709,7 @@ fn generated_wgsl_passes_native_module_validation() {
     #[cfg(feature = "extended-rendering")]
     for (stage, entry) in [(GpuShaderStage::Vertex, "vs"), (GpuShaderStage::Fragment, "fs")] {
         programs.push((PACKED_IO.into(), stage, entry));
+        programs.push((MATRIX_IO.into(), stage, entry));
         if stage == GpuShaderStage::Fragment {
             for name in ["fs", "whole", "empty"] {
                 programs.push((READS.into(), stage, name));
@@ -883,6 +884,74 @@ fn fragment_projection_preserves_whole_value_uses() {
             assert_eq!(shader.code, direct.code);
             assert_eq!(shader.inputs.iter().map(|i| i.location).collect::<Vec<_>>(), ids);
             validate(&shader);
+        }
+    }
+}
+
+/// Logical matrix columns and a one-element array both require splitting.
+/// The fragment indexes the array with a value computed from a live input.
+#[cfg(feature = "extended-rendering")]
+const MATRIX_IO: &str = r#"(module
+    (struct V (p vec4 (builtin position)) (a (array mat3 2) (location 10)) (i (array u32 1) (location 63)))
+    (vertex vs ((m mat3 (location 13))) (returns V)
+        (return (V (vec4 (index m 0) 1.0) ((array mat3 2) m m) ((array u32 1) 1u))))
+    (fragment fs ((v V)) (returns vec4 (location 0))
+        (return (vec4 (index (index (. v a) (index (. v i) 0)) 2) 1.0))))"#;
+
+/// Link metadata uses the aggregate origin on every column. Both code paths
+/// independently recover the array extent and the attribute's last slot.
+#[cfg(feature = "extended-rendering")]
+#[test]
+fn matrices_and_arrays_retain_their_full_interface_shapes() {
+    for target in targets() {
+        let vs = compile_report(target, GpuShaderStage::Vertex, "vs", MATRIX_IO);
+        let fs = compile_report(target, GpuShaderStage::Fragment, "fs", MATRIX_IO);
+        assert_eq!(vs.outputs, fs.inputs);
+        assert_eq!(vs.inputs.len(), 3);
+        assert_eq!(vs.outputs.len(), 7);
+        for (i, l) in vs.inputs.iter().enumerate() {
+            assert_eq!(
+                (l.location, l.first_location, l.columns, l.elements, l.shape.components),
+                (13 + i as u32, 13, 3, 1, 3)
+            );
+        }
+        for (i, l) in vs.outputs[..6].iter().enumerate() {
+            assert_eq!(
+                (l.location, l.first_location, l.columns, l.elements, l.shape.components),
+                (10 + i as u32, 10, 3, 2, 3)
+            );
+        }
+        assert_eq!(vs.outputs[6].location, 63);
+        for (stage, entry, report) in [(GpuShaderStage::Vertex, "vs", vs), (GpuShaderStage::Fragment, "fs", fs)] {
+            assert_eq!(compile(target, stage, MATRIX_IO, entry).code, report.code);
+            validate(&report);
+        }
+        let compiler = Compiler::new(target).unwrap();
+        for invalid in [
+            MATRIX_IO.replace("(location 13)", "(location 14)"),
+            MATRIX_IO.replace("(location 10)", "(location 59)"),
+            MATRIX_IO.replace("(location 63)", "(location 15)"),
+            MATRIX_IO.replace("mat3 2", "mat3 0"),
+            MATRIX_IO.replace("mat3 2", "mat3 256"),
+            MATRIX_IO.replace("(module", "(module (struct Dead (a mat2 (location 1)) (b f32 (location 2)))"),
+        ] {
+            assert!(
+                compiler.compile(GpuShaderStage::Fragment, &invalid, "fs", MAX_SHADER_ARTIFACT_BYTES).is_err(),
+                "{invalid}"
+            );
+        }
+    }
+}
+
+/// Compact receivers and compilers admit only scalar and vector IO.
+#[cfg(not(feature = "extended-rendering"))]
+#[test]
+fn compact_rejects_aggregate_locations_even_in_unused_declarations() {
+    for target in targets() {
+        let compiler = Compiler::new(target).unwrap();
+        for ty in ["mat2", "(array vec2 1)", "(array f32 2)"] {
+            let source = format!("(module (struct Unused (a {ty} (location 0))) (fragment fs () (returns vec4 (location 0)) (return (vec4 1.0))))");
+            assert!(compiler.compile(GpuShaderStage::Fragment, &source, "fs", MAX_SHADER_ARTIFACT_BYTES).is_err());
         }
     }
 }

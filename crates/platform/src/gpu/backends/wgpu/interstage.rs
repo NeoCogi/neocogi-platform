@@ -75,6 +75,14 @@ impl Writer<'_, Wgsl> {
     /// Rebuild a source argument from independent attributes or fragment
     /// inputs. A swizzle of one component produces a scalar in WGSL.
     fn argument(&self, field: Field, name: &str, rows: Option<&Rows>, declarations: &mut Vec<String>) -> String {
+        if let Some(children) = field.split() {
+            let args = children
+                .enumerate()
+                .map(|(j, child)| self.argument(child, &format!("{name}_{j}"), rows, declarations))
+                .collect::<Vec<_>>()
+                .join(", ");
+            return format!("{}({args})", self.ty(&field.ty));
+        }
         if let Ty::Struct(i) = field.ty {
             let args = self
                 .m
@@ -104,6 +112,12 @@ impl Writer<'_, Wgsl> {
     /// Scatter the result of a single invocation. WGSL permits indexed
     /// vector writes, but multi-component swizzles cannot be assigned.
     fn output_leaf(&self, field: Field, name: &str, value: &str, rows: Option<&Rows>, declarations: &mut Vec<String>, stores: &mut Vec<String>) {
+        if let Some(children) = field.split() {
+            for (j, child) in children.enumerate() {
+                self.output_leaf(child, &format!("{name}_{j}"), &format!("{value}[{j}]"), rows, declarations, stores);
+            }
+            return;
+        }
         if let (Some(rows), Some(Binding::Location(leaf))) = (rows, &field.binding) {
             if self.dialect.layout.omits(leaf.location) {
                 return;

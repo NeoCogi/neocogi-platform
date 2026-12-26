@@ -1,7 +1,7 @@
 //! Semantic keys used for checked arithmetic and native type caches.
 //! These hold no syntax, occurrences, renderer state or source names.
 //! Scalar and operation ordering is stable even if arena allocation changes.
-use neocogi_platform_contracts::render::shader::{ast::ProgramTables, ir::*, IoLocation};
+use neocogi_platform_contracts::render::shader::{ast::ProgramTables, ir::*, IoLocation, IoShape, ShaderScalar, ShaderQualifier};
 
 /// Scalar families are deliberately limited to portable 32-bit values and booleans.
 #[derive(Clone, Copy, Debug, Eq, PartialEq, Ord, PartialOrd, Hash)]
@@ -49,6 +49,37 @@ impl Ty {
             _ => 1,
         }
     }
+    /// Normalize one location declaration before splitting it into logical
+    /// leaves. Source checking and native lowering use the same column order.
+    pub(crate) fn location(&self, location: u32, qualifier: Option<ShaderQualifier>) -> Option<IoLocation> {
+        let (element, elements) = match self {
+            #[cfg(feature = "extended-rendering")]
+            Self::Array(element, count) => (element.as_ref(), u8::try_from(*count).ok()?),
+            _ => (self, 1),
+        };
+        let (scalar, components, columns) = match element {
+            Self::Scalar(s) => (*s, 1, 1),
+            Self::Vector(s, n) => (*s, *n, 1),
+            #[cfg(feature = "extended-rendering")]
+            Self::Matrix(c, r) => (Scalar::Float, *r, *c),
+            _ => return None,
+        };
+        let (kind, default) = match scalar {
+            Scalar::Float => (ShaderScalar::Float32, ShaderQualifier::PerspectiveCenter),
+            Scalar::Sint => (ShaderScalar::Sint32, ShaderQualifier::Flat),
+            Scalar::Uint => (ShaderScalar::Uint32, ShaderQualifier::Flat),
+            Scalar::Bool => return None,
+        };
+        Some(IoLocation {
+            location,
+            first_location: location,
+            columns,
+            elements,
+            shape: IoShape { kind, components },
+            qualifier: qualifier.unwrap_or(default),
+        })
+    }
+
     /// Boolean shape of componentwise comparisons.
     pub fn boolean(&self) -> Ty {
         if self.lanes() == 1 {

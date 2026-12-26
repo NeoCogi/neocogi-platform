@@ -113,8 +113,27 @@ scalars or vectors, with no duplicate IDs in one stage and direction.
 Vertex attributes use locations 0–15. Extended vertex outputs and fragment
 inputs use logical IDs 0–63. Compact stages keep direct varyings 0–15.
 A fragment currently emits one color at location zero.
-Entry structure members have direct builtin/location bindings; nested IO
-structures and IO attributes on helper signatures reject.
+Entry structures use directly bound members. Nested IO structures and
+IO attributes on helper signatures reject.
+
+Extended locations also admit floating-point matrices and one-dimensional
+arrays of numeric scalars, vectors and matrices. A declaration reserves one
+consecutive interval starting at the specified ID. A matrix uses one ID per
+column. Arrays use index order, then column order within each element. For
+example, `(basis (array mat3 2) (location 10))` occupies 10 through 15.
+Every `ShaderLocationInfo` row reports `first_location = 10`, `columns = 3`,
+`elements = 2` and `components = 3`. An ordinary scalar or vector reports
+its own location and both counts equal to one. The wire representation
+treats an array of length one like its element.
+
+The receiver checks both metadata traversals, including the origin and
+shape of every leaf, and rejects incomplete or overlapping intervals.
+A static read of any column or element keeps the full declaration live.
+Both stages must agree on the interval and shape even when different types
+would occupy the same physical lanes. For instance, a `mat2x3` cannot
+link to two individual `vec3` inputs. `PreparedShader` reads the full
+interface for inspection. The compact device uses `ShaderReader<false>`
+to restrict imported programs to direct scalar and vector locations.
 
 Every declared structure checks the shape of each bound member and rejects
 duplicate locations or builtins, even when no entry uses that structure.
@@ -874,8 +893,9 @@ once as an ordinary function and packs or reconstructs fields at the entry
 boundary. It zero-initializes unused lanes. SPIR-V uses `Location` and
 `Component` decorations. GLSL ES preserves the logical link names
 `nc_varying_<id>` and leaves physical allocation to the native linker.
-This layout covers scalar and vector leaves. Aggregate IO, device-specific
-component limits and transform feedback are separate constraints.
+The writers split arrays and matrices recursively, reconstruct entry
+arguments and extract result columns. Target-specific component budgets,
+ES packing guarantees and transform feedback impose additional constraints.
 Code for a requested variant must keep the same encoding, quota and native
 binding names. Each `IShaderVariant` has its own outcome and exports
 independently owned bytes. Releasing it cannot invalidate a code export.

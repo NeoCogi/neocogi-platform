@@ -111,7 +111,7 @@ impl Layout {
     /// An unchanged map needs no wrapper or extra stage metadata.
     pub(super) fn from_rows(stage: GpuShaderStage, reflection: &Reflection, map: &[ShaderVaryingAssignment]) -> Self {
         let values = leaves(stage, reflection);
-        if !reflection.pruned && map.len() == values.len() && map.iter().all(|a| a.location == a.row && a.component == 0) {
+        if !reflection.wrapper && map.len() == values.len() && map.iter().all(|a| a.location == a.row && a.component == 0) {
             return Self::Direct;
         }
         Self::Mapped(
@@ -135,6 +135,9 @@ mod tests {
         (0..count)
             .map(|location| IoLocation {
                 location,
+                first_location: location,
+                columns: 1,
+                elements: 1,
                 qualifier: ShaderQualifier::PerspectiveCenter,
                 shape: IoShape {
                     kind: ShaderScalar::Float32,

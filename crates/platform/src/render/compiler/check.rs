@@ -223,7 +223,9 @@ impl Module {
                             return Err(field.error("duplicate field or void member").into());
                         }
                         if fields.iter().any(|old| match (&old.binding, &f.binding) {
-                            (Some(Binding::Location(a)), Some(Binding::Location(b))) => a.location == b.location,
+                            (Some(Binding::Location(a)), Some(Binding::Location(b))) => {
+                                a.location < b.location + b.count() && b.location < a.location + a.count()
+                            }
                             (Some(Binding::Builtin(a)), Some(Binding::Builtin(b))) => a == b,
                             _ => false,
                         }) {
@@ -447,17 +449,9 @@ impl Module {
             }
         }
         let binding = if let Some(location) = location {
-            let (kind, default) = match ty {
-                Ty::Scalar(Scalar::Float) | Ty::Vector(Scalar::Float, _) => (ShaderScalar::Float32, Q::PerspectiveCenter),
-                Ty::Scalar(Scalar::Uint) | Ty::Vector(Scalar::Uint, _) => (ShaderScalar::Uint32, Q::Flat),
-                Ty::Scalar(Scalar::Sint) | Ty::Vector(Scalar::Sint, _) => (ShaderScalar::Sint32, Q::Flat),
-                _ => return Err(node.error("graphics locations require numeric scalar or vector values")),
-            };
-            let value = IoLocation {
-                location,
-                shape: IoShape { kind, components: ty.lanes() },
-                qualifier: qualifier.unwrap_or(default),
-            };
+            let value = ty
+                .location(location, qualifier)
+                .ok_or_else(|| node.error("unsupported graphics location type"))?;
             if !value.is_valid() || (!cfg!(feature = "extended-rendering") && location >= 16) {
                 return Err(node.error("invalid location or integer interpolation"));
             }
@@ -515,9 +509,11 @@ impl Module {
         state[i] = 2;
         Ok(())
     }
-    /// Reflects flattened interface locations and enforces builtin direction/type rules.
-    pub fn io(&self, fields: &[Field], stage: GpuShaderStage, input: bool) -> Result<(Vec<IoLocation>, bool), Diagnostic> {
-        let mut locations = Vec::new();
+    /// Validate every declaration without allocating or sorting a reflection
+    /// table. Only the selected program needs individual location records.
+    fn io(&self, fields: &[Field], stage: GpuShaderStage, input: bool) -> Result<bool, Diagnostic> {
+        let mut locations = 0u64;
+        let mut color = false;
         let mut builtins = [false; 4];
         let mut position = false;
         let mut pending: Vec<_> = fields.iter().collect();
@@ -525,13 +521,19 @@ impl Module {
             let error = |m: &str| Diagnostic { offset: field.offset, message: m.into() };
             match &field.binding {
                 Some(Binding::Location(value)) => {
-                    if cfg!(feature = "extended-rendering") && value.location >= IoLocation::limit(stage, input) {
+                    if cfg!(feature = "extended-rendering") && value.location + value.count() > IoLocation::limit(stage, input) {
                         return Err(error("location exceeds stage limit"));
                     }
-                    if locations.iter().any(|l: &IoLocation| l.location == value.location) {
+                    let mask = value.mask().ok_or_else(|| error("invalid location"))?;
+                    if locations & mask != 0 {
                         return Err(error("duplicate entry location"));
                     }
-                    locations.push(*value);
+                    locations |= mask;
+                    color |= value.shape
+                        == IoShape {
+                            kind: ShaderScalar::Float32,
+                            components: 4,
+                        };
                 }
                 Some(Binding::Builtin(b)) => {
                     if std::mem::replace(&mut builtins[*b as usize], true) {
@@ -564,26 +566,18 @@ impl Module {
                 },
             }
         }
-        locations.sort_by_key(|l| l.location);
-        Ok((locations, position))
+        Ok(input
+            || if stage == GpuShaderStage::Vertex {
+                position
+            } else {
+                locations == 1 && color && !position
+            })
     }
-    /// Enforces vertex position and the single fragment color output across every entry.
+
+    /// Require vertex position or the complete single-color fragment result.
     fn interface(&self, f: &Function, stage: GpuShaderStage) -> Result<(), Diagnostic> {
         self.io(&f.params, stage, true)?;
-        let (outputs, position) = self.io(std::slice::from_ref(&f.result), stage, false)?;
-        let valid = if stage == GpuShaderStage::Vertex {
-            position
-        } else {
-            outputs.len() == 1
-                && outputs[0].location == 0
-                && outputs[0].shape
-                    == IoShape {
-                        kind: ShaderScalar::Float32,
-                        components: 4,
-                    }
-                && !position
-        };
-        if !valid {
+        if !self.io(std::slice::from_ref(&f.result), stage, false)? {
             return Err(Diagnostic {
                 offset: f.offset,
                 message: "vertex requires position; fragment requires exactly one vec4 color at location zero".into(),

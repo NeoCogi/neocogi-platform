@@ -1,15 +1,15 @@
 //! Portable metadata extracted from selected declarations before native naming.
 use super::CompileError;
-use neocogi_platform_contracts::render::shader::{ast::ProgramView, ir::*, Shader, ShaderTarget, IoLocation, IoShape, SampledTexture, ShaderScalar, Uniform};
+use neocogi_platform_contracts::render::shader::{ast::ProgramView, ir::*, Shader, ShaderTarget, IoLocation, SampledTexture, Uniform};
 
 /// Location lists and stage-local resources, each in public slot order.
 #[derive(Default, Clone)]
 pub(super) struct Reflection {
     /// User entry inputs excluding builtins.
     pub inputs: Vec<IoLocation>,
-    /// An entry wrapper must supply zeros for unread fragment inputs.
+    /// WGSL needs an entry wrapper for aggregates or unread fragment inputs.
     #[cfg(feature = "extended-rendering")]
-    pub pruned: bool,
+    pub wrapper: bool,
     /// User entry outputs excluding builtins.
     pub outputs: Vec<IoLocation>,
     /// Slot and byte count. Only the selected GLSL writer adds a name.
@@ -20,38 +20,27 @@ pub(super) struct Reflection {
 
 /// Recover the normalized component type of a checked location. Interfaces
 /// cannot nest, so a structure contributes only its direct bound members.
-fn locations(view: ProgramView<'_>, ty: TypeId, binding: Option<ProgramBinding>, out: &mut Vec<IoLocation>) -> Result<(), CompileError> {
+fn locations(view: ProgramView<'_>, ty: TypeId, binding: Option<ProgramBinding>, out: &mut Vec<IoLocation>) -> Result<bool, CompileError> {
+    let mut aggregate = false;
     let t = view.tables();
     match binding {
         Some(ProgramBinding::Builtin(_)) => {}
         Some(ProgramBinding::Location { location, qualifier }) => {
-            let (scalar, components) = match t.kind(ty) {
-                ProgramType::Scalar(s) => (s, 1),
-                ProgramType::Vector { scalar, lanes } => (scalar, lanes),
-                _ => unreachable!("checked location shape"),
-            };
-            let kind = match scalar {
-                ProgramScalar::Uint => ShaderScalar::Uint32,
-                ProgramScalar::Sint => ShaderScalar::Sint32,
-                ProgramScalar::Float => ShaderScalar::Float32,
-                _ => unreachable!("checked location component"),
-            };
-            out.try_reserve(1).map_err(|_| CompileError::Allocation)?;
-            out.push(IoLocation {
-                location,
-                qualifier,
-                shape: IoShape { kind, components },
-            });
+            let ty = crate::render::semantics::semantic(t, ty);
+            aggregate = matches!(ty, crate::render::semantics::Ty::Array(..) | crate::render::semantics::Ty::Matrix(..));
+            let io = ty.location(location, Some(qualifier)).expect("checked location declaration");
+            out.try_reserve(io.count() as usize).map_err(|_| CompileError::Allocation)?;
+            out.extend(io.leaves());
         }
         None => {
             if let ProgramType::Struct { fields, .. } = t.kind(ty) {
                 for field in t.members(fields) {
-                    locations(view, field.type_id, field.binding.into(), out)?;
+                    aggregate |= locations(view, field.type_id, field.binding.into(), out)?;
                 }
             }
         }
     }
-    Ok(())
+    Ok(aggregate)
 }
 
 impl Reflection {
@@ -60,17 +49,24 @@ impl Reflection {
         let t = view.tables();
         let f = view.function(view.header().entry).expect("validated entry");
         let mut result = Self::default();
+        let mut wrapper = false;
         for param in &t.declarations(f.locals)[..f.parameter_count as usize] {
-            locations(view, param.type_id, param.binding.into(), &mut result.inputs)?;
+            wrapper |= locations(view, param.type_id, param.binding.into(), &mut result.inputs)?;
         }
         #[cfg(feature = "extended-rendering")]
         if view.header().stage == crate::render::abi::GpuShaderStage::Fragment {
             let live = fragment_reads(view, f)?;
             let declared = result.inputs.len();
-            result.inputs.retain(|v| live & (1u64 << v.location) != 0);
-            result.pruned = declared != result.inputs.len();
+            result.inputs.retain(|v| live & (1u64 << v.first_location) != 0);
+            wrapper |= declared != result.inputs.len();
         }
-        locations(view, f.result_type, f.result_binding.into(), &mut result.outputs)?;
+        wrapper |= locations(view, f.result_type, f.result_binding.into(), &mut result.outputs)?;
+        #[cfg(feature = "extended-rendering")]
+        {
+            result.wrapper = wrapper;
+        }
+        #[cfg(not(feature = "extended-rendering"))]
+        debug_assert!(!wrapper);
         for r in &t.resources {
             if t.kind(r.type_id) == ProgramType::Texture {
                 result.textures.try_reserve(1).map_err(|_| CompileError::Allocation)?;

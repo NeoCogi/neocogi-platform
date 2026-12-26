@@ -4,7 +4,6 @@ use crate::render::{compiler::CompileError, semantics::*};
 use neocogi_platform_contracts::render::shader::{
     ast::{ProgramTables, ProgramView},
     ir::*,
-    IoLocation, IoShape, ShaderScalar,
 };
 
 /// Entry parameter, result or IO structure member during native lowering.
@@ -14,6 +13,30 @@ pub(super) struct Field {
     pub ty: Ty,
     /// Builtin or normalized location on a bound leaf.
     pub binding: Option<Binding>,
+}
+
+#[cfg(feature = "extended-rendering")]
+impl Field {
+    /// One array element or matrix column per child. Keep the original
+    /// declaration shape on each child, advancing only its logical ID.
+    /// An array of matrices takes two steps before reaching a vector.
+    pub(super) fn split(&self) -> Option<impl Iterator<Item = Self>> {
+        let Some(Binding::Location(origin)) = &self.binding else { return None };
+        let (child, count, stride) = match &self.ty {
+            Ty::Array(element, n) => (element.as_ref().clone(), *n, u32::from(origin.columns)),
+            Ty::Matrix(c, r) => (Ty::Vector(Scalar::Float, *r), u32::from(*c), 1),
+            _ => return None,
+        };
+        let origin = *origin;
+        Some((0..count).map(move |i| {
+            let mut leaf = origin;
+            leaf.location += i * stride;
+            Self {
+                ty: child.clone(),
+                binding: Some(Binding::Location(leaf)),
+            }
+        }))
+    }
 }
 
 /// Index support shared by text and binary emission.
@@ -70,19 +93,7 @@ impl<'a> Context<'a> {
         let ty = self.ty(id).clone();
         let binding = binding.map(|b| match b {
             ProgramBinding::Builtin(io) => Binding::Builtin(BuiltinIo::from_tag(io)),
-            ProgramBinding::Location { location, qualifier } => {
-                let kind = match ty.scalar() {
-                    Some(Scalar::Uint) => ShaderScalar::Uint32,
-                    Some(Scalar::Sint) => ShaderScalar::Sint32,
-                    Some(Scalar::Float) => ShaderScalar::Float32,
-                    _ => unreachable!("validated location type"),
-                };
-                Binding::Location(IoLocation {
-                    location,
-                    qualifier,
-                    shape: IoShape { kind, components: ty.lanes() },
-                })
-            }
+            ProgramBinding::Location { location, qualifier } => Binding::Location(ty.location(location, Some(qualifier)).expect("checked location")),
         });
         Field { ty, binding }
     }

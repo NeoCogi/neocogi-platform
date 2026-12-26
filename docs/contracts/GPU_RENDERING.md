@@ -780,8 +780,12 @@ profile. Vertex and fragment stages support read-only uniform blocks and paired
 non-comparison sampled 2D float textures/samplers. Storage, atomics, compute,
 workgroup state, binding arrays and additional color attachments are rejected,
 including unused declarations. A fragment entry emits exactly one `vec4<f32>`
-color at location zero. Portable location inputs use f32, i32 or u32 scalars or vectors.
-Shader linkage compares locations, shapes, interpolation and sampling qualifiers.
+color at location zero. Location leaves use f32, i32 or u32 scalars or vectors.
+Extended vertex and interstage declarations may group those leaves into
+matrices and arrays. Bind a separate attribute for each vertex input column
+in array index order. A `mat3` at location 13 uses locations 13, 14 and 15.
+Shader linkage compares aggregate origins and dimensions, component shapes,
+interpolation and sampling qualifiers.
 Extended pipelines select the statically read fragment locations after validating
 all declarations. An unread flat output neither reserves a row nor restricts
 line topology. Compact pipelines keep their full declared interfaces.

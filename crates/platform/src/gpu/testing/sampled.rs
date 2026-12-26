@@ -440,6 +440,7 @@ pub(crate) fn primitive_block(gpu: &mut IRenderDeviceWrapper, resources: &ComArc
     let source = Bytes::source(
         br#"(module
     (struct Out (p vec4 (builtin position)) (id u32 (location 63))
+        (basis (array mat3 2) (location 24))
         (v0 f32 (location 0)) (v1 f32 (location 1)) (v2 f32 (location 2)) (v3 f32 (location 3)) (v4 f32 (location 4))
         (v5 f32 (location 5)) (v6 f32 (location 6)) (v7 f32 (location 7)) (v8 f32 (location 8)) (v9 f32 (location 9))
         (v10 f32 (location 10)) (v11 f32 (location 11)) (v12 f32 (location 12)) (v13 f32 (location 13))
@@ -455,10 +456,12 @@ pub(crate) fn primitive_block(gpu: &mut IRenderDeviceWrapper, resources: &ComArc
       (return (vec4 (index p i) 0.5 1.0)))
     (vertex vs ((i u32 (builtin vertex_index))) (returns vec4 (builtin position)) (return (pos i)))
     (vertex vsflat ((i u32 (builtin vertex_index))) (returns Out)
-      (return (Out (pos i) i 0.0 1.0 2.0 3.0 4.0 5.0 6.0 7.0 8.0 9.0 10.0 11.0 12.0 13.0 14.0 15.0 16.0 (vec4 1.0))))
+      (let m (mat3 (vec3 0.125) (vec3 0.25) (vec3 0.5)))
+      (let n (mat3 (vec3 0.125) (vec3 0.25) (vec3 1.0)))
+      (return (Out (pos i) i ((array mat3 2) m n) 0.0 1.0 2.0 3.0 4.0 5.0 6.0 7.0 8.0 9.0 10.0 11.0 12.0 13.0 14.0 15.0 16.0 (vec4 1.0))))
     (fragment fsflat ((v Out)) (returns vec4 (location 0))
       (let total (+ (+ (+ (+ (+ (+ (+ (+ (+ (+ (+ (+ (+ (+ (+ (+ (. v v0) (. v v1)) (. v v2)) (. v v3)) (. v v4)) (. v v5)) (. v v6)) (. v v7)) (. v v8)) (. v v9)) (. v v10)) (. v v11)) (. v v12)) (. v v13)) (. v v14)) (. v v15)) (. v v16)))
-      (return (vec4 (/ (f32 (. v id)) 16.0) (/ total 136.0) (/ (- (. v v16) (. v v0)) 16.0) 1.0)))
+      (return (vec4 (/ (f32 (. v id)) 16.0) (* (/ total 136.0) (. (index (index (. v basis) 1) 2) y)) (/ (- (. v v16) (. v v0)) 16.0) 1.0)))
     (fragment fs () (returns vec4 (location 0)) (return (vec4 1.0))))"#
             .to_vec(),
     );

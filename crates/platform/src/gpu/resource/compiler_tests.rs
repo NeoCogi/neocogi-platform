@@ -218,6 +218,10 @@ enum Fault {
     Qualifier(ShaderScalar, ShaderQualifier),
     /// Both reads are legal individually, but their interpolation differs.
     ChangedQualifier,
+    /// Invalid origin, column count, element count or truncated interval.
+    Aggregate(u32, u8, u8),
+    /// Change only a newly introduced layout field on the second getter.
+    ChangedColumns,
     /// Repeated location does not gain authority through aggregate counts.
     DuplicateLocation,
     /// Item belongs to the wrong entry direction.
@@ -382,7 +386,14 @@ impl IShaderCompilation for ReportProxy {
     fn inputs(&self) -> ComResult<ComArc<IShaderLocationsAbi>, NcStatus> {
         if matches!(
             self.probe.fault,
-            Fault::LocationCount | Fault::LocationEnum | Fault::DuplicateLocation | Fault::LocationDirection | Fault::Qualifier(..) | Fault::ChangedQualifier
+            Fault::Aggregate(..)
+                | Fault::ChangedColumns
+                | Fault::LocationCount
+                | Fault::LocationEnum
+                | Fault::DuplicateLocation
+                | Fault::LocationDirection
+                | Fault::Qualifier(..)
+                | Fault::ChangedQualifier
         ) || (matches!(self.probe.fault, Fault::ChangedInputs) && self.inputs_seen.replace(true))
         {
             return ComArc::try_new(LocationsProbe { fault: self.probe.fault }).into();
@@ -459,6 +470,13 @@ fn transfer_failures_reentry_and_release_close_are_atomic() {
             neocogi_com_sdk::NC_E_INVALID_TAG,
         ),
         (Fault::ChangedQualifier, NC_E_INVALID_ARG),
+        (Fault::Aggregate(u32::MAX, 1, 1), NC_E_INVALID_ARG),
+        (Fault::Aggregate(0, 0, 1), NC_E_INVALID_ARG),
+        (Fault::Aggregate(0, 1, 0), NC_E_INVALID_ARG),
+        (Fault::Aggregate(0, 2, 1), NC_E_INVALID_ARG),
+        (Fault::Aggregate(0, 1, 2), NC_E_INVALID_ARG),
+        (Fault::Aggregate(0, 255, 255), NC_E_INVALID_ARG),
+        (Fault::ChangedColumns, NC_E_INVALID_ARG),
         (Fault::DuplicateLocation, NC_E_INVALID_ARG),
         (Fault::LocationDirection, NC_E_INVALID_ARG),
     ] {
@@ -733,6 +751,11 @@ struct LocationProbe {
 }
 impl IShaderLocation for LocationProbe {
     fn info(&self) -> ComResult<ShaderLocationInfo, NcStatus> {
+        let (first_location, columns, elements) = match self.fault {
+            Fault::Aggregate(first, c, n) => (first, c, n),
+            Fault::ChangedColumns if self.seen.replace(true) => (0, 2, 1),
+            _ => (0, 1, 1),
+        };
         ComResult::Ok(ShaderLocationInfo {
             stage: GpuShaderStage::Vertex,
             direction: if matches!(self.fault, Fault::LocationDirection) {
@@ -741,6 +764,9 @@ impl IShaderLocation for LocationProbe {
                 ShaderDirection::Input
             },
             location: 0,
+            first_location,
+            columns,
+            elements,
             scalar: match self.fault {
                 Fault::LocationEnum => ShaderScalar::from_raw(255),
                 Fault::Qualifier(kind, _) => kind,

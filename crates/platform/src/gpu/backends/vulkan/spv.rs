@@ -1282,6 +1282,11 @@ impl Writer<'_> {
     }
     /// Rebuilds a source parameter from independent native input variables.
     fn input(&mut self, b: &mut Body, field: &Field) -> u32 {
+        #[cfg(feature = "extended-rendering")]
+        if let Some(children) = field.split() {
+            let values = children.map(|child| self.input(b, &child)).collect::<Vec<_>>();
+            return self.value(b, Op::CompositeConstruct, &field.ty, &values);
+        }
         if field.binding.is_some() {
             #[cfg(feature = "extended-rendering")]
             if self.stage == GpuShaderStage::Fragment && matches!(&field.binding,Some(Binding::Location(v)) if self.layout.omits(v.location)) {
@@ -1301,6 +1306,14 @@ impl Writer<'_> {
     }
     /// Extracts source results and applies canonical Vulkan clip-space Y conversion exactly once.
     fn output(&mut self, b: &mut Body, field: &Field, value: u32) {
+        #[cfg(feature = "extended-rendering")]
+        if let Some(children) = field.split() {
+            for (j, child) in children.enumerate() {
+                let member = self.value(b, Op::CompositeExtract, &child.ty, &[value, j as u32]);
+                self.output(b, &child, member);
+            }
+            return;
+        }
         if field.binding.is_some() {
             #[cfg(feature = "extended-rendering")]
             if self.stage == GpuShaderStage::Vertex && matches!(&field.binding,Some(Binding::Location(v)) if self.layout.omits(v.location)) {

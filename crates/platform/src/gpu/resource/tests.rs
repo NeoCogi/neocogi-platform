@@ -1690,3 +1690,54 @@ fn static_byte_limit_and_final_reservation_failure_refund_the_candidate() {
     drop(owner);
     assert_eq!(device.live_bytes(resources.as_com_ref()).unwrap(), 0);
 }
+
+/// Matching scalar families and contiguous locations do not make a matrix
+/// interchangeable with an array of its column vectors or separate fields.
+#[cfg(feature = "extended-rendering")]
+#[test]
+fn pipeline_requires_the_same_aggregate_at_both_stages() {
+    let mut device = new_device(ComArc::new(
+        neocogi_platform::render::compiler::CompilerObject::new(neocogi_platform::render::shader::ShaderTarget::Wgsl).unwrap(),
+    ));
+    let (_controller, factory) = resource_group(&mut device, RenderGroupLimits::default());
+    let code = crate::gpu::source::Bytes::source(
+        br#"(module
+      (struct V (p vec4 (builtin position)) (basis mat2x3 (location 6)))
+      (vertex vs () (returns V)
+        (return (V (vec4 1.0) (mat2x3 (vec3 1.0) (vec3 0.5)))))
+      (fragment matrix ((m mat2x3 (location 6))) (returns vec4 (location 0))
+        (return (vec4 (index m 0) 1.0)))
+      (fragment sequence ((m (array vec3 2) (location 6))) (returns vec4 (location 0))
+        (return (vec4 (index m 0) 1.0)))
+      (fragment separate ((a vec3 (location 6)) (b vec3 (location 7))) (returns vec4 (location 0))
+        (return (vec4 (+ a b) 1.0))))"#
+            .to_vec(),
+    );
+    let vs = device
+        .create_shader(
+            factory.as_com_ref(),
+            GpuShaderStage::Vertex,
+            code.as_com_ref(),
+            NcCopyFromBufferOffset::new(0, b"vs"),
+        )
+        .unwrap();
+    let desc = crate::gpu::source::PipelineDesc::default().source().unwrap();
+    for entry in ["matrix", "sequence", "separate"] {
+        let fs = device
+            .create_shader(
+                factory.as_com_ref(),
+                GpuShaderStage::Fragment,
+                code.as_com_ref(),
+                NcCopyFromBufferOffset::new(0, entry.as_bytes()),
+            )
+            .unwrap();
+        let pipeline = device
+            .create_pipeline(factory.as_com_ref(), desc.as_com_ref(), vs.as_com_ref(), fs.as_com_ref())
+            .into_result();
+        if entry == "matrix" {
+            assert!(pipeline.is_ok());
+        } else {
+            assert_eq!(pipeline.err(), Some(NC_E_INVALID_ARG));
+        }
+    }
+}
