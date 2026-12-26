@@ -32,7 +32,8 @@ The reference is native ES 3.0. Each row identifies a minimum distinguishing tes
 | Standalone fence, GPU wait, positive CPU wait and retirement after early release | Native | Native | Native | Pending, polling only |
 | `rejected_and_failed_submissions_have_distinct_lifetimes` and `abandoned_fences_stay_charged_until_retirement` | CPU fixture | CPU fixture | CPU fixture | Pending |
 | Uncertain native submit and terminal window failure | Failed swap tested | Queue submit and presentation lifecycle tested | Pending | Pending |
-| Pitched transfers and maps across three retained versions | Pending | Pending | Pending | Pending |
+| CPU mapping, explicit flush and readback through the same device in `extended-rendering` | Emulated | Emulated | Emulated | Pending |
+| Pitched GPU transfers across three retained versions | Pending | Pending | Pending | Pending |
 | U8, U16 and U32 strips with restart and record 65535 | Pending | Pending | Pending | Pending |
 | Discard through a void helper, 17 scalar varyings and a depth-only target | Pending | Pending | Pending | Pending |
 | Mip guards with distinct min and mag filters and integer loads | Pending | Pending | Pending | Pending |

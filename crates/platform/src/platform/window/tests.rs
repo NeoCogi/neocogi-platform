@@ -207,13 +207,65 @@ fn linked_window_and_graphics_share_reservation_but_not_input() {
     // alive while a second physical generation takes over the drawable.
     use crate::render::abi::{GpuCompletion, GpuFeature, GpuSupport, RENDER_E_BUSY, RENDER_E_OWNER};
     assert_eq!(report.feature(GpuFeature::Fence).into_result(), Ok(GpuSupport::Native));
+    use crate::render::abi::IRenderMappingAbi;
+    let address = retained.as_raw().object;
+    let support = report.feature(GpuFeature::BufferMapping).into_result().unwrap();
+    let extent = retained.extent().into_result().unwrap();
+    assert!(extent.query::<IRenderMappingAbi>().is_err());
+    drop(extent);
+    if cfg!(feature = "extended-rendering") {
+        assert_eq!(support, GpuSupport::Emulated);
+        let projection = retained.query_mut::<IRenderMappingAbi>().unwrap();
+        assert_eq!(projection.as_raw().object, address);
+        assert_eq!(identity(&first), identity(&projection.driver_identity().into_result().unwrap()));
+        // Exercise map-to-encoder transitions on this selected physical device.
+        use crate::render::abi::{GpuBufferDesc, GpuInvalidate, GpuMapInfo, GpuMapMode, RenderSurfaceDesc};
+        use neocogi_com_sdk::{NcCopyFromBufferOffset, NcOutputBuffer};
+        let target = retained.create_surface(RenderSurfaceDesc::Framebuffer).into_result().unwrap();
+        let group = retained
+            .create_group(Default::default(), target.as_com_ref(), Default::default())
+            .into_result()
+            .unwrap();
+        let resources = group.resources().into_result().unwrap();
+        let mut buffer = retained
+            .create_dynamic_buffer(resources.as_com_ref(), GpuBufferDesc::Uniform { byte_len: 16 })
+            .into_result()
+            .unwrap();
+        for value in 1..=3 {
+            let mut mapping = retained.query_mut::<IRenderMappingAbi>().unwrap();
+            let info = GpuMapInfo {
+                offset: 4,
+                byte_len: 8,
+                mode: GpuMapMode::Write,
+                invalidate: GpuInvalidate::Preserve,
+                explicit_flush: true,
+                unsynchronized: true,
+            };
+            let mut token = mapping.begin_map(buffer.as_com_mut(), info).into_result().unwrap();
+            mapping
+                .write_map(token.as_com_mut(), NcCopyFromBufferOffset::new(2, &[value; 4]))
+                .into_result()
+                .unwrap();
+            mapping.flush_map(token.as_com_mut(), 2, 3).into_result().unwrap();
+            mapping.end_map(token.as_com_mut()).into_result().unwrap();
+            let mut bytes = NcOutputBuffer::new();
+            retained.read(buffer.as_com_ref(), bytes.output(5, 5)).into_result().unwrap();
+            assert_eq!(bytes.as_slice(), &[0, value, value, value, 0]);
+        }
+    } else {
+        assert_eq!(support, GpuSupport::Unsupported);
+        assert!(matches!(retained.query_mut::<IRenderMappingAbi>(), Err(neocogi_com_sdk::NC_E_NOINTERFACE)));
+    }
     let fence = retained.fence_result().into_result().unwrap();
     assert_eq!(fence.status().into_result(), Ok(neocogi_com_sdk::NC_OK.code()));
     let work = fence.as_com_ref();
     assert_eq!(retained.completion_result(work).into_result().err(), Some(RENDER_E_BUSY));
     retained.wait_gpu(work).into_result().unwrap();
-    assert!(matches!(retained.poll(work).into_result(), Ok(GpuCompletion::Pending | GpuCompletion::Complete)));
-    assert_eq!(retained.wait(work,5_000_000_000).into_result(), Ok(GpuCompletion::Complete));
+    assert!(matches!(
+        retained.poll(work).into_result(),
+        Ok(GpuCompletion::Pending | GpuCompletion::Complete)
+    ));
+    assert_eq!(retained.wait(work, 5_000_000_000).into_result(), Ok(GpuCompletion::Complete));
     let completed = retained.completion_result(work).into_result().unwrap();
     check_outcome(&completed, "fence").unwrap();
     drop(retained.fence_result().into_result().unwrap());

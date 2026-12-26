@@ -62,11 +62,14 @@ impl IGpuCapabilities for Capabilities {
     }
 
     fn feature(&self, feature: GpuFeature) -> ComResult<GpuSupport, NcStatus> {
+        if cfg!(feature = "extended-rendering") && feature == GpuFeature::BufferMapping {
+            return ComResult::Ok(GpuSupport::Emulated);
+        }
         if feature == GpuFeature::Fence {
             return ComResult::Ok(GpuSupport::Native);
         }
         // Keep malformed integer tags distinct from recognized but unavailable requests.
-        if feature.0 > GpuFeature::MixedAttachmentBlend.0 {
+        if feature.0 > GpuFeature::BufferMapping.0 {
             return ComResult::Err(neocogi_com_sdk::NC_E_INVALID_TAG);
         }
         ComResult::Ok(GpuSupport::Unsupported)

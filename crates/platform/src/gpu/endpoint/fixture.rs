@@ -135,6 +135,11 @@ impl<B: NativeResources> TestDevice<B> {
     pub fn encoder(&mut self) -> ComMut<'_, IRenderEncoderAbi> {
         self.owner.query_mut().unwrap()
     }
+    /// The device alone lends the optional mapping projection.
+    #[cfg(all(test, feature = "extended-rendering"))]
+    pub(crate) fn mapping(&mut self) -> ComMut<'_, IRenderMappingAbi> {
+        self.owner.query_mut().unwrap()
+    }
     /// Test-only access to the exact object we allocated. There is no cast
     /// of an incoming interface and the saved address is never dereferenced.
     fn local(&mut self) -> Result<&mut Device<B, Cpu<B>>, NcStatus> {
@@ -335,8 +340,10 @@ fn initial_capabilities_distinguish_unsupported_operations_from_invalid_tags() {
     let limits = report.limits().into_result().unwrap();
     assert_eq!((limits.attributes, limits.streams, limits.max_stride), (16, 8, 252));
     assert_eq!(limits.total_bindings, 2 * (limits.textures_per_stage + limits.uniform_blocks_per_stage));
-    for i in 0..=GpuFeature::MixedAttachmentBlend.0 {
-        let expected = if i == GpuFeature::Fence.0 {
+    for i in 0..=GpuFeature::BufferMapping.0 {
+        let expected = if cfg!(feature = "extended-rendering") && i == GpuFeature::BufferMapping.0 {
+            GpuSupport::Emulated
+        } else if i == GpuFeature::Fence.0 {
             GpuSupport::Native
         } else {
             GpuSupport::Unsupported

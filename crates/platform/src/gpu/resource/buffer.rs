@@ -142,6 +142,9 @@ pub(crate) struct BufferObject<B: NativeResources> {
     pub(crate) domain: Rc<ResourceGroup<B>>,
     /// Immutable shape and creation/update policy.
     info: GpuBufferInfo,
+    /// A weak transaction link blocks new uses until end, cancellation or drop.
+    #[cfg(feature = "extended-rendering")]
+    pub(super) mapping: Weak<mapping::Link>,
     /// Shared publication protocol for both resource families.
     storage: Storage<B>,
     /// Public resource admission is independent of each slot's retained byte receipt.
@@ -221,6 +224,8 @@ impl<B: NativeResources> BufferObject<B> {
             domain: domain.clone(),
             info: GpuBufferInfo { desc, update },
             storage,
+            #[cfg(feature = "extended-rendering")]
+            mapping: Weak::new(),
             _owner: owner,
         })
     }
@@ -235,12 +240,39 @@ impl<B: NativeResources> BufferObject<B> {
             domain,
             info: GpuBufferInfo { desc, update: GpuBufferUpdate::Static },
             storage: Storage::Texture(VersionedStorage::immutable(value)),
+            #[cfg(feature = "extended-rendering")]
+            mapping: Weak::new(),
             _owner: owner,
         }
+    }
+    /// Old captures stay valid. New uses must wait for an outstanding map.
+    pub(super) fn ensure_unmapped(&self) -> Result<(), NcStatus> {
+        #[cfg(feature = "extended-rendering")]
+        if self.mapping.upgrade().is_some_and(|link| link.active()) {
+            self.domain.ensure_open()?;
+            return Err(RENDER_E_BUSY);
+        }
+        Ok(())
+    }
+
+    /// Commit the mapped interval and any whole-buffer invalidation as one revision.
+    #[cfg(feature = "extended-rendering")]
+    pub(super) fn commit_map(&mut self, info: GpuMapInfo, edited: bool, data: &[u8]) -> Result<(), NcStatus> {
+        let range = self.range(info.offset, data.len())?;
+        let Storage::Linear(storage) = &mut self.storage else {
+            return Err(NC_E_INVALID_ARG);
+        };
+        storage.patch_with(&self.domain.account, edited, |bytes| {
+            if info.invalidate == GpuInvalidate::Buffer {
+                bytes.fill(0);
+            }
+            bytes[range].copy_from_slice(data);
+        })
     }
     /// Captures only published linear storage; image roles reject.
     pub(crate) fn linear(&self) -> Result<&Rc<BufferVersion<B>>, NcStatus> {
         self.domain.ensure_open()?;
+        self.ensure_unmapped()?;
         self.linear_slot()
     }
     /// Tests can inspect the committed bytes after revocation without

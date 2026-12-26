@@ -31,12 +31,13 @@ can still use the [typed shader program](SHADER_COMPILATION.md#typed-program-and
 and CPU writer without opening a display.
 
 The [device](../../crates/platform/src/gpu/endpoint/mod.rs) owns the selected
-native driver, the sole public identity, the extent observer and two ordinary
-mutable fields. [RenderState](../../crates/platform/src/gpu/record.rs) keeps the
+native driver, the sole public identity, the extent observer and the
+[submission queue](../../crates/platform/src/gpu/endpoint/completion.rs). [RenderState](../../crates/platform/src/gpu/record.rs) keeps the
 current frame, view, command storage and ordered submission scratch space.
 [ResourceManager](../../crates/platform/src/gpu/resource.rs) holds typed tables
-for groups, buffers, shared vertex storage, geometry, shaders, samplers, pipelines, surfaces and recording
-handles. Neither field can select another driver or execute independently.
+for groups, buffers, mappings, shared vertex storage, geometry, shaders,
+samplers, pipelines, surfaces and recording handles. Device methods have
+exclusive access to the renderer and its resources.
 
 Only the owner can borrow the host or encoder with `query_mut`. The host
 creates targets and groups, maintains completed work and begins a frame.
@@ -160,13 +161,63 @@ prepared or submitted owners. Rust weak snapshot observers also exclude reuse
 because they can upgrade to readers. Weak driver bindings alone allow slot
 reuse. Busy returns immediately, leaves every published byte unchanged and keeps
 recording/reads available. Host maintenance releases completed native owners before
-a retry. There is no persistent public transfer state to cancel or poll.
+a retry. These direct transfers complete synchronously.
 
 GL/WebGL use SubData/TexSubImage; WGPU uses queue writes into the same native
 storage. Vulkan refreshes persistent mapped buffers or copies reusable staging
 into the same image. Native transfers remain fallible preparation work. CPU upload
 success publishes the CPU contents; native preparation may subsequently fail.
 No caller pointer, reference or output destination survives a transfer call.
+
+## Transactional CPU mappings
+
+An `extended-rendering` device exposes `IRenderMapping` on the same COM
+object and reports `GpuFeature::BufferMapping` as `Emulated`. The compact
+build reports `Unsupported` and a query returns `NC_E_NOINTERFACE`. Query
+through the owning `ComBox<IRenderDeviceAbi>`. Lend the mapping projection
+and encoder one at a time. A borrowed encoder cannot query its sibling.
+
+```rust
+let mut mapping = device.query_mut::<IRenderMappingAbi>()?;
+let info = GpuMapInfo {
+    offset: 16,
+    byte_len: 8,
+    mode: GpuMapMode::Write,
+    invalidate: GpuInvalidate::Preserve,
+    explicit_flush: true,
+    unsynchronized: true,
+};
+let mut map = mapping.begin_map(buffer.as_com_mut(), info).into_result()?;
+mapping.write_map(map.as_com_mut(), NcCopyFromBufferOffset::new(2, &[4, 5, 6])).into_result()?;
+mapping.flush_map(map.as_com_mut(), 2, 2).into_result()?;
+mapping.end_map(map.as_com_mut()).into_result()?;
+```
+
+The example commits `4` and `5` at absolute offsets 18 and 19. Offset 20
+keeps its old value for a dynamic buffer. Each flush snapshots its interval
+at that instant. Later overlapping flushes win. All map calls use byte
+offsets relative to the initial interval, whose length must be positive.
+
+| Mode | Permitted access |
+|---|---|
+| `Read` | Read CPU-authored linear bytes, including static data |
+| `Write` | Stage edits in isolated memory. May invalidate, explicitly flush or request unsynchronized staging |
+| `ReadWrite` | Read the original bytes and observe staged edits. Requires synchronized preserving access and implicit commit |
+
+Both writable modes require group write authority. Invalidation initializes
+the selected range or the whole candidate to zero. A streamed write clears
+omitted bytes on the first nonempty implicit edit or explicit flush. Scratch
+is charged against live bytes for the interval, twice for explicit flush.
+The device keeps up to 1,024 mapping registrations including expired handles
+retained by the caller.
+
+While mapped, direct access, new bindings and draws through existing bindings
+or geometry return `RENDER_E_BUSY`. Previous captures remain immutable.
+`end_map` publishes at most one revision and expires the map even if
+admission fails. `cancel_map`, dropping either owner or closing the group
+abandons pending edits. Maintenance and subsequent resource allocation
+reclaim abandoned scratch. A second end or cancel returns `RENDER_E_EXPIRED`.
+Foreign handles return `RENDER_E_OWNER`.
 
 ## Device capabilities
 

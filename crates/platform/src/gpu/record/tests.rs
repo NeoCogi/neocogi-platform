@@ -1516,3 +1516,47 @@ impl<B: NativeResources> RenderState<B> {
         (budget.draws, budget.elements)
     }
 }
+
+/// The recording did not retain the public handles. A map created after binding
+/// must block draws through both retained geometry and weak instance slots.
+#[test]
+#[cfg(feature = "extended-rendering")]
+fn map_after_binding_excludes_geometry_and_instances() {
+    for map_instance in [false, true] {
+        let mut device = new_device(ComArc::new(
+            neocogi_platform::render::compiler::CompilerObject::new(neocogi_platform::render::shader::ShaderTarget::Wgsl).unwrap(),
+        ));
+        let (_controller, factory) = resource_group(&mut device, RenderGroupLimits::default());
+        let pipeline = paired_pipeline(&mut device, &factory, GpuStepMode::Instance, 8);
+        let mut vertices = positions(&mut device, &factory, floats(&[0.0; 9]));
+        let mut instances = device
+            .create_dynamic_buffer(factory.as_com_ref(), GpuBufferDesc::Vertex { element_count: 2, stride: 8 })
+            .into_result()
+            .unwrap();
+        let geometry = triangle(&mut device, &factory, &vertices);
+        let mut frame = device.begin_frame().into_result().unwrap();
+        let mut view = device.begin_view(frame.as_com_mut(), root(), factory.as_com_ref()).into_result().unwrap();
+        device.bind_pipeline(view.as_com_mut(), pipeline.as_com_ref()).into_result().unwrap();
+        device
+            .bind_instance_buffer(view.as_com_mut(), 7, instances.as_com_ref(), 0)
+            .into_result()
+            .unwrap();
+        let info = GpuMapInfo {
+            offset: 1,
+            byte_len: 1,
+            mode: GpuMapMode::Read,
+            invalidate: GpuInvalidate::Preserve,
+            unsynchronized: false,
+            explicit_flush: false,
+        };
+        let buffer = if map_instance { &mut instances } else { &mut vertices };
+        let map = device.mapping().begin_map(buffer.as_com_mut(), info).into_result().unwrap();
+        assert_eq!(
+            device.draw_geometry(view.as_com_mut(), geometry.as_com_ref(), 0, 1),
+            ComResult::Err(RENDER_E_BUSY)
+        );
+        drop(map);
+        assert_eq!(device.end_view(view.as_com_mut()), ComResult::Err(RENDER_E_BUSY));
+        device.abort_frame(frame.as_com_mut()).into_result().unwrap();
+    }
+}

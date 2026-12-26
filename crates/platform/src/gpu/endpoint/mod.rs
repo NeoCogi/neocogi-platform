@@ -77,7 +77,8 @@ pub(crate) trait Driver<B: NativeResources>: Sized + 'static {
     fn synchronize(&self, canvas: &web_sys::HtmlCanvasElement) -> Result<(), String>;
 }
 
-#[com_object(persist=false,interfaces(IRenderDevice),ownership=exclusive)]
+#[cfg_attr(feature = "extended-rendering",com_object(persist=false,interfaces(IRenderDevice,IRenderMapping),ownership=exclusive))]
+#[cfg_attr(not(feature = "extended-rendering"),com_object(persist=false,interfaces(IRenderDevice),ownership=exclusive))]
 /// Own one renderer directly. Field order keeps the driver and extent alive
 /// until command payloads and resource tables have released their references.
 pub(crate) struct Device<B: NativeResources, D: Driver<B>> {

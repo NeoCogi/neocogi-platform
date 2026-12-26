@@ -496,3 +496,36 @@ impl<B: NativeResources, D: Driver<B>> IRenderEncoder for Device<B, D> {
         })
     }
 }
+
+#[cfg(feature = "extended-rendering")]
+impl<B: NativeResources, D: Driver<B>> IRenderMapping for Device<B, D> {
+    fn begin_map(&mut self, buffer: ComMut<'_, IGpuBufferAbi>, info: GpuMapInfo) -> ComResult<ComBox<IGpuMappingAbi>, NcStatus> {
+        ComResult::from_fn(|| {
+            let source = buffer.as_com_ref();
+            self.check_buffer(source)?;
+            self.collect();
+            self.resources.begin_map(self.identity.clone(), source, info)
+        })
+    }
+    fn read_map(&mut self, map: ComRef<'_, IGpuMappingAbi>, output: NcOutputWriter<'_, u8>) -> ComResult<(), NcStatus> {
+        ComResult::from_fn(|| self.resources.mapping(map)?.read(output))
+    }
+    fn write_map(&mut self, map: ComMut<'_, IGpuMappingAbi>, input: NcCopyFromBufferOffset<'_, u8>) -> ComResult<(), NcStatus> {
+        ComResult::from_fn(|| self.resources.mapping(map.as_com_ref())?.write(input))
+    }
+    fn flush_map(&mut self, map: ComMut<'_, IGpuMappingAbi>, offset: u64, byte_len: u64) -> ComResult<(), NcStatus> {
+        ComResult::from_fn(|| self.resources.mapping(map.as_com_ref())?.flush(offset, byte_len))
+    }
+    fn end_map(&mut self, map: ComMut<'_, IGpuMappingAbi>) -> ComResult<(), NcStatus> {
+        ComResult::from_fn(|| {
+            // Expire the token before any fallible selection or version admission.
+            let mapping = self.resources.take_mapping(map.as_com_ref())?;
+            self.select_resource_storage(mapping.group()).map_err(|e| e.status)?;
+            self.collect();
+            self.resources.commit_mapping(mapping)
+        })
+    }
+    fn cancel_map(&mut self, map: ComMut<'_, IGpuMappingAbi>) -> ComResult<(), NcStatus> {
+        ComResult::from_fn(|| self.resources.take_mapping(map.as_com_ref()).map(drop))
+    }
+}

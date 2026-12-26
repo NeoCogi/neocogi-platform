@@ -108,8 +108,14 @@ impl<T: Version> VersionedStorage<T> {
     /// Capacity and permissions are checked by the caller before entering.
     /// All fallible work precedes the infallible patch and revision change.
     pub(super) fn patch(&mut self, account: &Rc<Account>, apply: impl FnOnce(&mut [u8])) -> Result<(), NcStatus> {
+        self.patch_with(account, true, apply)
+    }
+
+    /// Range invalidation without an edit preserves the rest of a streamed
+    /// buffer. A committed write starts a replacement on that same ring.
+    pub(super) fn patch_with(&mut self, account: &Rc<Account>, edited: bool, apply: impl FnOnce(&mut [u8])) -> Result<(), NcStatus> {
         let (slot, key) = self.select(account)?;
-        let streamed = self.update == GpuBufferUpdate::Streamed;
+        let streamed = edited && self.update == GpuBufferUpdate::Streamed;
         let preserve = if !streamed && slot != self.current {
             Some(self.capture().clone())
         } else {

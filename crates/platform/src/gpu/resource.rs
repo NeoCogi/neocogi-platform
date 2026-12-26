@@ -2,6 +2,8 @@
 //! A handle owns a lifetime marker. The manager owns the mutable storage.
 //! Recorded draws keep only the exact immutable versions that they use.
 mod buffer;
+#[cfg(feature = "extended-rendering")]
+mod mapping;
 mod storage;
 use storage::{ContentKey, VersionedStorage};
 mod geometry;
@@ -95,6 +97,8 @@ macro_rules! handle {
 }
 handle!(GroupHandle, IRenderResources, shared);
 handle!(BufferHandle, IGpuBuffer, exclusive);
+#[cfg(feature = "extended-rendering")]
+handle!(MapHandle, IGpuMapping, exclusive);
 handle!(GeometryHandle, IGpuGeometry, exclusive);
 handle!(ShaderHandle, IGpuShader, exclusive);
 handle!(SamplerHandle, IGpuSampler, exclusive);
@@ -277,6 +281,9 @@ pub(crate) struct ResourceManager<B: NativeResources> {
     last_storage: u64,
     /// Controllers and delegated handles share the same account and permissions.
     groups: Table<IRenderResourcesAbi, Rc<ResourceGroup<B>>>,
+    /// Exclusive CPU transactions, including tombstones for ended receipts.
+    #[cfg(feature = "extended-rendering")]
+    maps: Table<IGpuMappingAbi, Option<mapping::Mapping<B>>>,
     /// Public buffer authority expires independently of logical vertex storage.
     pub(crate) buffers: Table<IGpuBufferAbi, BufferEntry<B>>,
     /// Meshes keep their logical vertex buffers alive through collection.
@@ -351,6 +358,8 @@ impl<B: NativeResources> ResourceManager<B> {
             last_storage: 0,
             groups: Table::default(),
             buffers: Table::default(),
+            #[cfg(feature = "extended-rendering")]
+            maps: Table::default(),
             vertices: Table::default(),
             geometries: Table::default(),
             textures: HashMap::new(),
@@ -378,6 +387,8 @@ impl<B: NativeResources> ResourceManager<B> {
     /// Submitted versions carry their own receipts through native completion.
     pub(crate) fn remove_dropped_handles(&mut self) {
         self.groups.collect();
+        #[cfg(feature = "extended-rendering")]
+        self.collect_maps();
         self.collect_buffers();
         self.samplers.collect();
         self.shaders.collect();

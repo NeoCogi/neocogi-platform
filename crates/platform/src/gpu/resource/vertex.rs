@@ -27,7 +27,7 @@ impl<B: NativeResources> Table<VertexBuffer, BufferObject<B>> {
     }
 
     /// Only the device with a live public buffer borrow can modify slots.
-    fn storage_mut(&mut self, vertex: &VertexBuffer) -> Result<&mut BufferObject<B>, NcStatus> {
+    pub(super) fn storage_mut(&mut self, vertex: &VertexBuffer) -> Result<&mut BufferObject<B>, NcStatus> {
         let ptr = Rc::as_ptr(&vertex.0);
         self.entries
             .get_mut(&(ptr as usize))
@@ -61,10 +61,12 @@ impl<B: NativeResources> ResourceManager<B> {
 
     /// Read storage only after resolving an original handle or its exact weak generation.
     pub(super) fn storage<'a>(&'a self, entry: &'a BufferEntry<B>) -> Result<&'a BufferObject<B>, NcStatus> {
-        match entry {
+        let storage = match entry {
             BufferEntry::Vertex(vertex) => self.vertices.storage(vertex),
             BufferEntry::Other(buffer) => Ok(buffer),
-        }
+        }?;
+        storage.ensure_unmapped()?;
+        Ok(storage)
     }
 
     /// Resolve a direct input without calling any methods on it.
@@ -79,9 +81,11 @@ impl<B: NativeResources> ResourceManager<B> {
 
     /// Uploads require both exclusive device access and a checked public handle.
     pub(crate) fn buffer_mut(&mut self, handle: ComRef<'_, IGpuBufferAbi>) -> Result<&mut BufferObject<B>, NcStatus> {
-        match self.buffers.get_mut(handle)? {
+        let storage = match self.buffers.get_mut(handle)? {
             BufferEntry::Vertex(vertex) => self.vertices.storage_mut(vertex),
             BufferEntry::Other(buffer) => Ok(buffer),
-        }
+        }?;
+        storage.ensure_unmapped()?;
+        Ok(storage)
     }
 }

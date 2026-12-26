@@ -469,3 +469,304 @@ fn exhausted_content_id_or_revision_does_not_change_storage() {
     assert_eq!(snapshot.bytes.as_slice(), &[0; 4]);
     assert!(!snapshot.dirty.get());
 }
+
+#[cfg(feature = "extended-rendering")]
+mod mapping {
+    use super::*;
+    use neocogi_com_sdk::ComResult;
+
+    /// Nonzero map base catches offset handling in both directions.
+    fn info(mode: GpuMapMode) -> GpuMapInfo {
+        GpuMapInfo {
+            offset: 2,
+            byte_len: 4,
+            mode,
+            invalidate: GpuInvalidate::Preserve,
+            explicit_flush: false,
+            unsynchronized: false,
+        }
+    }
+
+    /// Actual generated input/output offsets are relative to the map.
+    #[test]
+    fn staged_edits_exclude_direct_operations_and_commit_once() {
+        let (mut gpu, _group, r) = setup();
+        let mut buffer = gpu
+            .create_dynamic_buffer(r.as_com_ref(), GpuBufferDesc::Uniform { byte_len: 8 })
+            .into_result()
+            .unwrap();
+        testing::write_buffer(&mut gpu, buffer.as_com_mut(), 0, &[1, 2, 3, 4, 5, 6, 7, 8]).unwrap();
+        let captured = gpu.buffer_snapshot(r.as_com_ref(), buffer.as_com_ref()).unwrap();
+        let mut map = gpu.mapping().begin_map(buffer.as_com_mut(), info(GpuMapMode::ReadWrite)).into_result().unwrap();
+        assert_eq!(gpu.live_bytes(r.as_com_ref()).unwrap(), 12);
+        assert_eq!(
+            gpu.mapping().begin_map(buffer.as_com_mut(), info(GpuMapMode::Read)).into_result().err(),
+            Some(RENDER_E_BUSY)
+        );
+        let mut out = NcOutputBuffer::new();
+        assert_eq!(gpu.read(buffer.as_com_ref(), out.output(0, 1)), ComResult::Err(RENDER_E_BUSY));
+        assert_eq!(
+            gpu.upload(buffer.as_com_mut(), NcCopyFromBufferOffset::new(0, &[8])),
+            ComResult::Err(RENDER_E_BUSY)
+        );
+        assert_eq!(
+            gpu.mapping().write_map(map.as_com_mut(), NcCopyFromBufferOffset::new(3, &[7, 8])),
+            ComResult::Err(NC_E_OUT_OF_RANGE)
+        );
+        gpu.mapping()
+            .write_map(map.as_com_mut(), NcCopyFromBufferOffset::new(1, &[9, 8]))
+            .into_result()
+            .unwrap();
+        gpu.mapping().read_map(map.as_com_ref(), out.output(1, 3)).into_result().unwrap();
+        assert_eq!(out.as_slice(), &[9, 8, 6]);
+        assert_eq!(gpu.mapping().flush_map(map.as_com_mut(), 0, 1), ComResult::Err(RENDER_E_STATE));
+        gpu.mapping().end_map(map.as_com_mut()).into_result().unwrap();
+        assert_eq!(gpu.mapping().end_map(map.as_com_mut()), ComResult::Err(RENDER_E_EXPIRED));
+        assert_eq!(gpu.mapping().cancel_map(map.as_com_mut()), ComResult::Err(RENDER_E_EXPIRED));
+        let current = gpu.buffer_snapshot(r.as_com_ref(), buffer.as_com_ref()).unwrap();
+        assert_eq!(current.bytes.as_slice(), &[1, 2, 3, 9, 8, 6, 7, 8]);
+        assert_eq!(captured.bytes.as_slice(), &[1, 2, 3, 4, 5, 6, 7, 8]);
+        assert_eq!(current.key.revision, captured.key.revision + 1);
+        assert_eq!(gpu.live_bytes(r.as_com_ref()).unwrap(), 16);
+    }
+
+    /// Later unflushed writes cannot retroactively change an earlier flush.
+    #[test]
+    fn explicit_flush_snapshots_overlap_and_obey_initialization() {
+        let (mut gpu, _group, r) = setup();
+        for (invalidate, expected) in [
+            (GpuInvalidate::Preserve, [1, 1, 2, 7, 8, 1, 1, 1]),
+            (GpuInvalidate::Range, [1, 1, 2, 7, 8, 0, 1, 1]),
+            (GpuInvalidate::Buffer, [0, 0, 2, 7, 8, 0, 0, 0]),
+        ] {
+            let mut buffer = gpu
+                .create_dynamic_buffer(r.as_com_ref(), GpuBufferDesc::Uniform { byte_len: 8 })
+                .into_result()
+                .unwrap();
+            testing::write_buffer(&mut gpu, buffer.as_com_mut(), 0, &[1; 8]).unwrap();
+            let request = GpuMapInfo {
+                explicit_flush: true,
+                invalidate,
+                unsynchronized: true,
+                ..info(GpuMapMode::Write)
+            };
+            let mut map = gpu.mapping().begin_map(buffer.as_com_mut(), request).into_result().unwrap();
+            assert_eq!(gpu.live_bytes(r.as_com_ref()).unwrap(), 16);
+            assert_eq!(
+                gpu.mapping().read_map(map.as_com_ref(), NcOutputBuffer::new().output(0, 1)),
+                ComResult::Err(RENDER_E_PERMISSION)
+            );
+            gpu.mapping()
+                .write_map(map.as_com_mut(), NcCopyFromBufferOffset::new(0, &[2, 3, 4, 5]))
+                .into_result()
+                .unwrap();
+            gpu.mapping().flush_map(map.as_com_mut(), 0, 2).into_result().unwrap();
+            gpu.mapping()
+                .write_map(map.as_com_mut(), NcCopyFromBufferOffset::new(0, &[6, 7, 8, 9]))
+                .into_result()
+                .unwrap();
+            gpu.mapping().flush_map(map.as_com_mut(), 1, 2).into_result().unwrap();
+            assert_eq!(gpu.mapping().flush_map(map.as_com_mut(), u64::MAX, 1), ComResult::Err(NC_E_OUT_OF_RANGE));
+            gpu.mapping()
+                .write_map(map.as_com_mut(), NcCopyFromBufferOffset::new(0, &[0; 4]))
+                .into_result()
+                .unwrap();
+            gpu.mapping().end_map(map.as_com_mut()).into_result().unwrap();
+            assert_eq!(gpu.buffer_snapshot(r.as_com_ref(), buffer.as_com_ref()).unwrap().bytes.as_slice(), &expected);
+        }
+    }
+
+    /// Wrong-device calls, cancellation, abandonment and revocation never publish edits.
+    #[test]
+    fn mapping_expiry_and_failed_commit_release_exclusion() {
+        let (mut gpu, group, r) = setup();
+        let (mut foreign, _other, _) = setup();
+        let mut buffer = gpu
+            .create_dynamic_buffer(r.as_com_ref(), GpuBufferDesc::Uniform { byte_len: 8 })
+            .into_result()
+            .unwrap();
+        let pinned = gpu.buffer_snapshot(r.as_com_ref(), buffer.as_com_ref()).unwrap();
+        let request = info(GpuMapMode::Write);
+        let mut token = gpu.mapping().begin_map(buffer.as_com_mut(), request).into_result().unwrap();
+        assert_eq!(foreign.mapping().end_map(token.as_com_mut()), ComResult::Err(RENDER_E_OWNER));
+        gpu.mapping()
+            .write_map(token.as_com_mut(), NcCopyFromBufferOffset::new(0, &[7; 4]))
+            .into_result()
+            .unwrap();
+        gpu.mapping().cancel_map(token.as_com_mut()).into_result().unwrap();
+        let abandoned = gpu.mapping().begin_map(buffer.as_com_mut(), request).into_result().unwrap();
+        drop(abandoned);
+        testing::write_buffer(&mut gpu, buffer.as_com_mut(), 0, &[1]).unwrap();
+        let second = gpu.buffer_snapshot(r.as_com_ref(), buffer.as_com_ref()).unwrap();
+        assert_eq!(second.bytes.as_slice(), &[1, 0, 0, 0, 0, 0, 0, 0]);
+        let mut token = gpu.mapping().begin_map(buffer.as_com_mut(), request).into_result().unwrap();
+        gpu.mapping()
+            .write_map(token.as_com_mut(), NcCopyFromBufferOffset::new(1, &[2]))
+            .into_result()
+            .unwrap();
+        assert_eq!(gpu.mapping().end_map(token.as_com_mut()), ComResult::Err(RENDER_E_BUSY));
+        assert_eq!(gpu.mapping().end_map(token.as_com_mut()), ComResult::Err(RENDER_E_EXPIRED));
+        assert_eq!(gpu.live_bytes(r.as_com_ref()).unwrap(), 16);
+        drop(pinned);
+        testing::write_buffer(&mut gpu, buffer.as_com_mut(), 1, &[3]).unwrap();
+        let mut token = gpu.mapping().begin_map(buffer.as_com_mut(), request).into_result().unwrap();
+        drop(group);
+        assert_eq!(gpu.read(buffer.as_com_ref(), NcOutputBuffer::new().output(0, 1)), ComResult::Err(NC_E_DROPPED));
+        assert_eq!(
+            gpu.upload(buffer.as_com_mut(), NcCopyFromBufferOffset::new(0, &[1])),
+            ComResult::Err(NC_E_DROPPED)
+        );
+        assert_eq!(
+            gpu.mapping().write_map(token.as_com_mut(), NcCopyFromBufferOffset::new(0, &[1])),
+            ComResult::Err(NC_E_DROPPED)
+        );
+        assert_eq!(gpu.mapping().end_map(token.as_com_mut()), ComResult::Err(NC_E_DROPPED));
+        assert_eq!(gpu.mapping().end_map(token.as_com_mut()), ComResult::Err(RENDER_E_EXPIRED));
+    }
+
+    /// Reject combinations that cannot return coherent CPU bytes and check
+    /// map-relative reads without granting writes to static data.
+    #[test]
+    fn mapping_validates_modes_ranges_and_permissions_on_the_wire() {
+        let (mut gpu, _group, r) = setup();
+        let source = neocogi_platform::render::source::Bytes::source(vec![1, 2, 3, 4, 5, 6, 7, 8]);
+        let mut buffer = gpu
+            .create_static_buffer(r.as_com_ref(), GpuBufferDesc::Uniform { byte_len: 8 }, source.as_com_ref())
+            .into_result()
+            .unwrap();
+        let read = info(GpuMapMode::Read);
+        for (request, status) in [
+            (GpuMapInfo { mode: GpuMapMode(99), ..read }, neocogi_com_sdk::NC_E_INVALID_TAG),
+            (GpuMapInfo { byte_len: 0, ..read }, NC_E_INVALID_ARG),
+            (GpuMapInfo { offset: u64::MAX, ..read }, NC_E_OUT_OF_RANGE),
+            (GpuMapInfo { invalidate: GpuInvalidate::Range, ..read }, NC_E_INVALID_ARG),
+            (GpuMapInfo { explicit_flush: true, ..read }, NC_E_INVALID_ARG),
+            (GpuMapInfo { unsynchronized: true, ..read }, NC_E_INVALID_ARG),
+            (info(GpuMapMode::Write), RENDER_E_PERMISSION),
+            (info(GpuMapMode::ReadWrite), RENDER_E_PERMISSION),
+        ] {
+            assert_eq!(gpu.mapping().begin_map(buffer.as_com_mut(), request).into_result().err(), Some(status));
+            assert_eq!(gpu.live_bytes(r.as_com_ref()).unwrap(), 8);
+        }
+        let mut token = gpu.mapping().begin_map(buffer.as_com_mut(), read).into_result().unwrap();
+        let mut out = NcOutputBuffer::new();
+        gpu.mapping().read_map(token.as_com_ref(), out.output(0, 4)).into_result().unwrap();
+        assert_eq!(out.as_slice(), &[3, 4, 5, 6]);
+        assert_eq!(
+            gpu.mapping().write_map(token.as_com_mut(), NcCopyFromBufferOffset::new(0, &[])),
+            ComResult::Err(RENDER_E_PERMISSION)
+        );
+        gpu.mapping().end_map(token.as_com_mut()).into_result().unwrap();
+        assert_eq!(gpu.live_bytes(r.as_com_ref()).unwrap(), 8);
+        let mut token = gpu.mapping().begin_map(buffer.as_com_mut(), read).into_result().unwrap();
+        drop(buffer);
+        assert_eq!(gpu.mapping().end_map(token.as_com_mut()), ComResult::Err(RENDER_E_EXPIRED));
+    }
+
+    /// Streamed maps begin with old contents for reading. A nonempty edit
+    /// replaces them, including the bytes outside the mapped interval.
+    #[test]
+    fn streamed_mapping_preserves_only_until_the_first_committed_edit() {
+        let (mut gpu, _group, r) = setup();
+        let mut buffer = gpu
+            .create_streamed_buffer(r.as_com_ref(), GpuBufferDesc::Uniform { byte_len: 8 })
+            .into_result()
+            .unwrap();
+        testing::write_buffer(&mut gpu, buffer.as_com_mut(), 0, &[9; 8]).unwrap();
+        let initial = gpu.buffer_snapshot(r.as_com_ref(), buffer.as_com_ref()).unwrap();
+        let request = GpuMapInfo {
+            explicit_flush: true,
+            ..info(GpuMapMode::Write)
+        };
+        let mut token = gpu.mapping().begin_map(buffer.as_com_mut(), request).into_result().unwrap();
+        gpu.mapping()
+            .write_map(token.as_com_mut(), NcCopyFromBufferOffset::new(0, &[3]))
+            .into_result()
+            .unwrap();
+        gpu.mapping().end_map(token.as_com_mut()).into_result().unwrap();
+        assert_eq!(gpu.buffer_snapshot(r.as_com_ref(), buffer.as_com_ref()).unwrap().key, initial.key);
+        let mut token = gpu.mapping().begin_map(buffer.as_com_mut(), info(GpuMapMode::ReadWrite)).into_result().unwrap();
+        let mut out = NcOutputBuffer::new();
+        gpu.mapping().read_map(token.as_com_ref(), out.output(0, 4)).into_result().unwrap();
+        assert_eq!(out.as_slice(), &[9; 4]);
+        gpu.mapping()
+            .write_map(token.as_com_mut(), NcCopyFromBufferOffset::new(1, &[5]))
+            .into_result()
+            .unwrap();
+        gpu.mapping().end_map(token.as_com_mut()).into_result().unwrap();
+        let current = gpu.buffer_snapshot(r.as_com_ref(), buffer.as_com_ref()).unwrap();
+        assert_eq!(current.bytes.as_slice(), &[0, 0, 0, 5, 0, 0, 0, 0]);
+        assert_eq!(initial.bytes.as_slice(), &[9; 8]);
+    }
+
+    /// Invalidation alone is not a streamed write. Exercise idle reuse and
+    /// rotation to a different slot while the old contents remain pinned.
+    #[test]
+    fn streamed_range_invalidation_without_edits_preserves_other_bytes() {
+        let (mut gpu, _group, r) = setup();
+        for explicit_flush in [false, true] {
+            for pin in [false, true] {
+                let mut buffer = gpu
+                    .create_streamed_buffer(r.as_com_ref(), GpuBufferDesc::Uniform { byte_len: 8 })
+                    .into_result()
+                    .unwrap();
+                testing::write_buffer(&mut gpu, buffer.as_com_mut(), 0, &[9; 8]).unwrap();
+                let initial = pin.then(|| gpu.buffer_snapshot(r.as_com_ref(), buffer.as_com_ref()).unwrap());
+                let request = GpuMapInfo {
+                    explicit_flush,
+                    invalidate: GpuInvalidate::Range,
+                    ..info(GpuMapMode::Write)
+                };
+                let mut token = gpu.mapping().begin_map(buffer.as_com_mut(), request).into_result().unwrap();
+                if explicit_flush {
+                    gpu.mapping()
+                        .write_map(token.as_com_mut(), NcCopyFromBufferOffset::new(1, &[4]))
+                        .into_result()
+                        .unwrap();
+                }
+                gpu.mapping().end_map(token.as_com_mut()).into_result().unwrap();
+                let current = gpu.buffer_snapshot(r.as_com_ref(), buffer.as_com_ref()).unwrap();
+                assert_eq!(current.bytes.as_slice(), &[9, 9, 0, 0, 0, 0, 9, 9]);
+                if let Some(old) = initial {
+                    assert_eq!(old.bytes.as_slice(), &[9; 8]);
+                }
+            }
+        }
+    }
+
+    /// The peak includes the map and both physical versions until commit.
+    /// Refused writes refund scratch and cannot leave a stale lock.
+    #[test]
+    fn map_scratch_and_lazy_spare_share_the_byte_limit() {
+        let (mut gpu, _group, _) = setup();
+        let group = gpu
+            .group(RenderGroupLimits { live_bytes: 12, ..Default::default() }, Default::default())
+            .unwrap();
+        let r = group.resources().into_result().unwrap();
+        let mut buffer = gpu
+            .create_dynamic_buffer(r.as_com_ref(), GpuBufferDesc::Uniform { byte_len: 8 })
+            .into_result()
+            .unwrap();
+        let old = gpu.buffer_snapshot(r.as_com_ref(), buffer.as_com_ref()).unwrap();
+        let request = info(GpuMapMode::Write);
+        assert_eq!(
+            gpu.mapping()
+                .begin_map(buffer.as_com_mut(), GpuMapInfo { explicit_flush: true, ..request })
+                .into_result()
+                .err(),
+            Some(NC_E_OUT_OF_RANGE)
+        );
+        assert_eq!(gpu.live_bytes(r.as_com_ref()).unwrap(), 8);
+        let mut token = gpu.mapping().begin_map(buffer.as_com_mut(), request).into_result().unwrap();
+        gpu.mapping()
+            .write_map(token.as_com_mut(), NcCopyFromBufferOffset::new(0, &[3]))
+            .into_result()
+            .unwrap();
+        assert_eq!(gpu.mapping().end_map(token.as_com_mut()), ComResult::Err(NC_E_OUT_OF_RANGE));
+        assert_eq!(gpu.live_bytes(r.as_com_ref()).unwrap(), 8);
+        assert_eq!(gpu.buffer_snapshot(r.as_com_ref(), buffer.as_com_ref()).unwrap().key, old.key);
+        assert_eq!(old.bytes.as_slice(), &[0; 8]);
+        drop(old);
+        testing::write_buffer(&mut gpu, buffer.as_com_mut(), 0, &[9]).unwrap();
+    }
+}

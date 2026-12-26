@@ -99,9 +99,33 @@ impl<T: Observe> IRenderHost for Observed<T> {
         begin_frame() -> ComBox<IRenderRecordingFrameAbi>;
     }
 }
+#[com_object(persist = false, interfaces(IGpuCapabilities))]
+/// This recording probe exposes only the baseline device projections.
+struct ObservedCapabilities {
+    /// Preserve the actual device limits and results for delegated operations.
+    inner: ComArc<IGpuCapabilitiesAbi>,
+}
+impl IGpuCapabilities for ObservedCapabilities {
+    fn limits(&self) -> ComResult<GpuLimits, NcStatus> {
+        self.inner.limits()
+    }
+    fn feature(&self, feature: GpuFeature) -> ComResult<GpuSupport, NcStatus> {
+        if feature == GpuFeature::BufferMapping {
+            return ComResult::Ok(GpuSupport::Unsupported);
+        }
+        self.inner.feature(feature)
+    }
+    fn topology(&self, topology: GpuPrimitiveTopology) -> ComResult<GpuSupport, NcStatus> {
+        self.inner.topology(topology)
+    }
+}
 impl<T: Observe> IRenderEncoder for Observed<T> {
     fn capabilities(&self) -> ComResult<ComArc<IGpuCapabilitiesAbi>, NcStatus> {
-        self.inner.capabilities()
+        ComResult::from_fn(|| {
+            ComArc::try_new(ObservedCapabilities {
+                inner: self.inner.capabilities().into_result()?,
+            })
+        })
     }
     fn read(&mut self, buffer: ComRef<'_, IGpuBufferAbi>, output: NcOutputWriter<'_, u8>) -> ComResult<(), NcStatus> {
         self.observer.enter("read");
