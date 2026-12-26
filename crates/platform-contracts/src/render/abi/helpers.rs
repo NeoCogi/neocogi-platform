@@ -82,19 +82,48 @@ impl GpuBufferDesc {
     }
 }
 
+impl GpuVertexFormat {
+    /// Byte stride of one tightly packed attribute. Packed formats occupy a single word.
+    pub fn packed_stride(self, components: u8) -> Result<u32, NcStatus> {
+        use GpuVertexFormat as F;
+        let width = match self {
+            F::Sint8 | F::Uint8 => 1,
+            F::Float16 | F::Sint16 | F::Uint16 => 2,
+            F::Float32 | F::Fixed16x16 | F::Sint32 | F::Uint32 => 4,
+            F::Sint2101010Rev | F::Uint2101010Rev if components == 4 => return Ok(4),
+            F::Sint2101010Rev | F::Uint2101010Rev => return Err(NC_E_INVALID_ARG),
+            _ => return Err(neocogi_com_sdk::NC_E_INVALID_TAG),
+        };
+        if !(1..=4).contains(&components) {
+            return Err(NC_E_INVALID_ARG);
+        }
+        Ok(width * u32::from(components))
+    }
+}
+
+impl GpuVertexAttribute {
+    /// Read a field in a declared stream. Validation occurs against the layout and reflected input.
+    pub fn stream(location: u32, slot: u32, offset: u32, format: GpuVertexFormat, components: u8, conversion: GpuVertexConversion) -> Self {
+        Self {
+            location,
+            source: GpuVertexSource::Stream {
+                slot,
+                offset,
+                format,
+                components,
+                conversion,
+            },
+        }
+    }
+}
+
 impl GpuVertexStreamInfo {
     /// The sole representation allowed for an unbound slot.
     pub const EMPTY: Self = Self { offset: 0, stride: 0, element_count: 0 };
 
     /// Validate a complete final record, independently of which attributes the shader consumes.
     pub fn checked_end(self, buffer: GpuBufferDesc, max_stride: u32) -> Result<u64, NcStatus> {
-        if !buffer.usage.valid()
-            || !buffer.usage.contains(GpuBufferUsage::VERTEX)
-            || self.stride == 0
-            || self.element_count == 0
-            || !self.offset.is_multiple_of(4)
-            || !self.stride.is_multiple_of(4)
-        {
+        if !buffer.usage.valid() || !buffer.usage.contains(GpuBufferUsage::VERTEX) || self.stride == 0 || self.element_count == 0 {
             return Err(NC_E_INVALID_ARG);
         }
         if self.stride > max_stride {

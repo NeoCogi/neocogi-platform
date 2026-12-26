@@ -1264,6 +1264,7 @@ dependencies = [
  "ash",
  "ash-window",
  "glow 0.18.0",
+ "half",
  "js-sys",
  "khronos-egl",
  "libloading",

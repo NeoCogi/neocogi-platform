@@ -231,6 +231,12 @@ impl<B: NativeResources> BufferObject<B> {
         Ok(())
     }
 
+    /// Copy only the revision identity, even during a map commit or teardown.
+    #[cfg(feature = "extended-rendering")]
+    pub(crate) fn content_key(&self) -> ContentKey {
+        self.storage.capture().key
+    }
+
     /// Commit the mapped interval and any whole-buffer invalidation as one revision.
     #[cfg(feature = "extended-rendering")]
     pub(super) fn commit_map(&mut self, info: GpuMapInfo, edited: bool, data: &[u8]) -> Result<(), NcStatus> {

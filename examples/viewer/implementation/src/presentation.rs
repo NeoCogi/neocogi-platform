@@ -284,20 +284,15 @@ impl Graphics {
                     step: GpuStepMode::Vertex,
                 }],
                 attributes: [
-                    (GpuVertexFormat::Float32x3, 0),
-                    (GpuVertexFormat::Float32x3, 12),
-                    (GpuVertexFormat::Float32x2, 24),
-                    (GpuVertexFormat::Uint32x4, 32),
-                    (GpuVertexFormat::Float32x4, 48),
+                    (GpuVertexFormat::Float32, 3, GpuVertexConversion::Float, 0),
+                    (GpuVertexFormat::Float32, 3, GpuVertexConversion::Float, 12),
+                    (GpuVertexFormat::Float32, 2, GpuVertexConversion::Float, 24),
+                    (GpuVertexFormat::Uint32, 4, GpuVertexConversion::Integer, 32),
+                    (GpuVertexFormat::Float32, 4, GpuVertexConversion::Float, 48),
                 ]
                 .into_iter()
                 .enumerate()
-                .map(|(i, (format, offset))| GpuVertexAttribute {
-                    location: i as u32,
-                    slot: 0,
-                    format,
-                    offset,
-                })
+                .map(|(i, (format, components, conversion, offset))| GpuVertexAttribute::stream(i as u32, 0, offset, format, components, conversion))
                 .collect(),
                 bindings: bindings.clone(),
             }

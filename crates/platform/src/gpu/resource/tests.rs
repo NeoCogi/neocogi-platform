@@ -793,12 +793,7 @@ fn pipeline_retains_shader_artifacts_after_exclusive_shader_owners_expire() {
             stride: 12,
             step: GpuStepMode::Vertex,
         }],
-        attributes: vec![GpuVertexAttribute {
-            location: 0,
-            slot: 0,
-            format: GpuVertexFormat::Float32x3,
-            offset: 0,
-        }],
+        attributes: vec![GpuVertexAttribute::stream(0, 0, 0, GpuVertexFormat::Float32, 3, GpuVertexConversion::Float)],
         bindings: Vec::new(),
     });
     let pipeline = device
@@ -811,7 +806,7 @@ fn pipeline_retains_shader_artifacts_after_exclusive_shader_owners_expire() {
     let captured = device.pipeline_snapshot(factory.as_com_ref(), pipeline.as_com_ref()).unwrap();
     assert_eq!(captured.vertex.artifact.entry, "vs");
     assert_eq!(captured.fragment.artifact.entry, "fs");
-    assert_eq!(captured.attributes[0].format, GpuVertexFormat::Float32x3);
+    assert_eq!(captured.attributes()[0].format, crate::gpu::vertex::Format::Float32x3);
     assert!(captured.vertex.artifact.code.wgsl().unwrap().contains("@vertex"));
     let core = device.core();
     let account = device.domain(factory.as_com_ref()).unwrap().account.clone();
@@ -846,11 +841,11 @@ fn incompatible_attribute_footprints_and_shader_shapes_reject() {
     let (_controller, factory) = resource_group(&mut device, RenderGroupLimits::default());
     let vertex = shader(&mut device, &factory, GpuShaderStage::Vertex, b"vs");
     let fragment = shader(&mut device, &factory, GpuShaderStage::Fragment, b"fs");
-    for (stride, format, offset) in [
-        (8, GpuVertexFormat::Float32x3, 0),
-        (12, GpuVertexFormat::Uint32x3, 0),
-        (12, GpuVertexFormat::Float32x3, 1),
-        (256, GpuVertexFormat::Float32x3, 0),
+    for (stride, format, conversion, offset) in [
+        (8, GpuVertexFormat::Float32, GpuVertexConversion::Float, 0),
+        (12, GpuVertexFormat::Uint32, GpuVertexConversion::Integer, 0),
+        (12, GpuVertexFormat::Float32, GpuVertexConversion::Float, 1),
+        (u32::MAX, GpuVertexFormat::Float32, GpuVertexConversion::Float, 0),
     ] {
         let layout: ComArc<IGpuPipelineSourceAbi> = ComArc::new(PipelineSource {
             info: GpuPipelineInfo {
@@ -863,7 +858,7 @@ fn incompatible_attribute_footprints_and_shader_shapes_reject() {
                 stride,
                 step: GpuStepMode::Vertex,
             }],
-            attributes: vec![GpuVertexAttribute { location: 0, slot: 0, format, offset }],
+            attributes: vec![GpuVertexAttribute::stream(0, 0, offset, format, 3, conversion)],
             bindings: Vec::new(),
         });
         assert!(
@@ -875,7 +870,7 @@ fn incompatible_attribute_footprints_and_shader_shapes_reject() {
     }
 }
 
-/// Even byte-normalized four-channel formats require portable four-byte attribute alignment.
+/// Extended providers repack fields whose relative offset prevents native fetch.
 #[test]
 fn packed_color_footprint_uses_webgpu_alignment() {
     let mut device = new_device(ComArc::new(
@@ -915,12 +910,14 @@ fn packed_color_footprint_uses_webgpu_alignment() {
                 stride: 8,
                 step: GpuStepMode::Vertex,
             }],
-            attributes: vec![GpuVertexAttribute {
-                location: 0,
-                slot: 0,
-                format: GpuVertexFormat::Unorm8x4,
+            attributes: vec![GpuVertexAttribute::stream(
+                0,
+                0,
                 offset,
-            }],
+                GpuVertexFormat::Uint8,
+                4,
+                GpuVertexConversion::Normalized,
+            )],
             bindings: Vec::new(),
         });
         assert_eq!(
@@ -928,7 +925,7 @@ fn packed_color_footprint_uses_webgpu_alignment() {
                 .create_pipeline(factory.as_com_ref(), layout.as_com_ref(), vertex.as_com_ref(), fragment.as_com_ref())
                 .into_result()
                 .is_ok(),
-            offset == 0
+            offset == 0 || cfg!(feature = "extended-rendering")
         );
     }
 }

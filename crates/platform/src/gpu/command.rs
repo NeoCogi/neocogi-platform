@@ -12,7 +12,10 @@ pub struct VertexBinding<B: crate::gpu::native::NativeResources> {
     pub slot: u32,
     /// Exact admitted immutable bytes.
     pub buffer: Rc<BufferVersion<B>>,
-    /// Four-byte-aligned byte base inside that version.
+    /// Complete records proved by the logical binding, used when repacking.
+    #[cfg(feature = "extended-rendering")]
+    pub(crate) records: u32,
+    /// Byte base inside that version, aligned before the draw is sealed.
     pub offset: u64,
 }
 

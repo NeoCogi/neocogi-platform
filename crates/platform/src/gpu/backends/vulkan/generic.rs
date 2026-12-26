@@ -1574,7 +1574,7 @@ impl Executor {
             .map(|value| vk::VertexInputBindingDescription {
                 binding: value.slot,
                 stride: value.stride,
-                input_rate: if value.step == GpuStepMode::Instance {
+                input_rate: if matches!(value.step, GpuStepMode::Instance { .. }) {
                     vk::VertexInputRate::INSTANCE
                 } else {
                     vk::VertexInputRate::VERTEX
@@ -1827,17 +1827,17 @@ fn uniform_group(stage: GpuShaderStage) -> u32 {
     texture_group(stage) + 1
 }
 /// Explicit source bytes retain their integer/normalized interpretation.
-fn vertex_format(value: GpuVertexFormat) -> vk::Format {
+fn vertex_format(value: crate::gpu::vertex::Format) -> vk::Format {
     match value {
-        GpuVertexFormat::Float32 => vk::Format::R32_SFLOAT,
-        GpuVertexFormat::Float32x2 => vk::Format::R32G32_SFLOAT,
-        GpuVertexFormat::Float32x3 => vk::Format::R32G32B32_SFLOAT,
-        GpuVertexFormat::Float32x4 => vk::Format::R32G32B32A32_SFLOAT,
-        GpuVertexFormat::Uint32 => vk::Format::R32_UINT,
-        GpuVertexFormat::Uint32x2 => vk::Format::R32G32_UINT,
-        GpuVertexFormat::Uint32x3 => vk::Format::R32G32B32_UINT,
-        GpuVertexFormat::Uint32x4 => vk::Format::R32G32B32A32_UINT,
-        _ => vk::Format::R8G8B8A8_UNORM,
+        crate::gpu::vertex::Format::Float32 => vk::Format::R32_SFLOAT,
+        crate::gpu::vertex::Format::Float32x2 => vk::Format::R32G32_SFLOAT,
+        crate::gpu::vertex::Format::Float32x3 => vk::Format::R32G32B32_SFLOAT,
+        crate::gpu::vertex::Format::Float32x4 => vk::Format::R32G32B32A32_SFLOAT,
+        crate::gpu::vertex::Format::Uint32 => vk::Format::R32_UINT,
+        crate::gpu::vertex::Format::Uint32x2 => vk::Format::R32G32_UINT,
+        crate::gpu::vertex::Format::Uint32x3 => vk::Format::R32G32B32_UINT,
+        crate::gpu::vertex::Format::Uint32x4 => vk::Format::R32G32B32A32_UINT,
+        crate::gpu::vertex::Format::Unorm8x4 => vk::Format::R8G8B8A8_UNORM,
     }
 }
 /// Converts one validated nonmipmapped filter.

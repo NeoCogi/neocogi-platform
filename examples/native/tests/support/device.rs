@@ -110,6 +110,9 @@ impl IGpuCapabilities for ObservedCapabilities {
         }
         self.inner.feature(feature)
     }
+    fn vertex_format(&self, format: GpuVertexFormat, components: u8, conversion: GpuVertexConversion) -> ComResult<GpuSupport, NcStatus> {
+        self.inner.vertex_format(format, components, conversion)
+    }
     fn topology(&self, topology: GpuPrimitiveTopology) -> ComResult<GpuSupport, NcStatus> {
         self.inner.topology(topology)
     }

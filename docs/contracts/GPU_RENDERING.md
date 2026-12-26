@@ -107,8 +107,8 @@ return `RENDER_E_UNSUPPORTED`. Index data belongs to geometry.
 
 The linear capacity must be positive and at most 64 MiB. At geometry
 creation and instance binding, `GpuVertexStreamInfo` supplies a byte offset,
-byte stride and record count. Require a four-byte aligned offset, a stride
-from 4 through 252 divisible by four, a positive count and a checked
+byte stride and record count. Require a positive stride no larger than
+`limits.max_stride`, a positive record count and a checked
 `offset + stride * element_count <= byte_len`. Include the final record's
 padding. Each binding can describe a different region and record size.
 The pipeline supplies attribute layout and must agree with that stream's
@@ -319,8 +319,9 @@ can constrain it further. The dimension comes from the current ES context,
 Vulkan physical device or granted wgpu device. Check before data callbacks
 and on resize, including the nonzero side of a suspended surface.
 
-Current layouts allow 16 attributes, up to 16 streams, a maximum stride of 252
-bytes and a highest element index of 0x00ff_ffff. Each stage exposes four
+Current layouts allow 16 attributes, up to 16 streams and a highest
+element index of 0x00ff_ffff. The maximum logical stride is 252 bytes
+in compact builds and 2048 bytes with `extended-rendering`. Each stage exposes four
 texture and sampler pairs and four uniform blocks. Each block can bind up to
 16 KiB at a 256-byte aligned offset. The current target has one color slot
 and user images have one sample. Linear buffers and textures each have a
@@ -431,6 +432,65 @@ to inspect the original descriptor. A hole returns `NC_E_INVALID_ARG`
 and a slot outside the sixteen-entry table returns `NC_E_OUT_OF_RANGE`.
 The original and widened index data and the range table
 each have a 64 MiB limit. The driver creates native buffers lazily.
+
+### Vertex input
+
+A pipeline assigns each reflected location one `GpuVertexSource`. For
+example, a 16-byte record with a position and normalized color uses
+
+```rust
+let attributes = [
+    GpuVertexAttribute::stream(0, 0, 0, GpuVertexFormat::Float32, 3, GpuVertexConversion::Float),
+    GpuVertexAttribute::stream(1, 0, 12, GpuVertexFormat::Uint8, 4, GpuVertexConversion::Normalized),
+];
+```
+
+`format.packed_stride(components)` gives the size of a tightly packed
+field. Its byte offset plus this size must fit the record. Query
+`capabilities.vertex_format(format, components, conversion)` for a matching,
+aligned field. Direct formats are one through four `Float32` or `Uint32`
+lanes with `Float` or `Integer` conversion respectively, and four normalized
+`Uint8` lanes. The compact provider requires four-byte alignment for every
+offset and stride. Each field must match the shader width.
+
+The extended provider also converts fields using these rules.
+
+| Encoding | Conversion |
+| --- | --- |
+| `Float16`, `Float32`, signed `Fixed16x16` | `Float`. Fixed point divides by 65,536. |
+| `Uint8`, `Uint16`, `Uint32` | `Integer` for a uint shader input, `Float` for the numeric value, `Normalized` for [0,1]. |
+| `Sint8`, `Sint16`, `Sint32` | `Float` or `Normalized` for [−1,1]. Signed shader inputs await signed shader reflection. |
+| `Uint2101010Rev`, `Sint2101010Rev` | `Float` or `Normalized`. Require exactly four components in one little-endian word. X occupies the low ten bits and W the high two bits. |
+
+Signed normalization divides by the largest positive value of the field
+and clamps the minimum to −1. Unsigned normalization divides by the largest
+unsigned value. A shorter field takes missing lanes from (0,0,0,1). A
+longer field drops excess lanes. `ConstantFloat` and `ConstantUint` take
+four lanes and require no public stream. `ConstantSint` and signed integer
+fetch are unavailable until the shader type can be linked. GLES restores
+the constant values after disabling attribute arrays on every replay.
+Vulkan and wgpu use a private per-instance record in a free stream slot.
+A pipeline requiring a private slot when none is available is unsupported.
+
+`GpuStepMode::Vertex` advances per vertex. `Instance { divisor: d }` requires
+a positive divisor. Binding checks the entire declared span. A nonempty
+source range drawing N instances needs `N.div_ceil(d)` records. For N = 5
+and d = 2, the records are 0, 0, 1, 1, 2 and shader instance IDs are
+0 through 4. Compact providers support d = 1. Extended GL passes the divisor
+to the driver. Extended Vulkan and wgpu expand the necessary prefix, with
+divisor one on the resulting physical stream.
+
+Converted streams and unaligned bases use private aligned storage. The
+device caches up to 64 entries by pipeline generation, slot, source storage
+and revision, byte offset and declared record count. The immutable pipeline
+fixes stride, fields and divisor. An expanded prefix can serve shorter
+draws, and growth copies previous records before converting the suffix.
+Each allocation is limited to 64 MiB and charged against live group bytes.
+Only a draw that passes every conversion installs cache entries. An upload,
+mapped write or device copy evicts the previous revision at commit, even
+when the physical upload slot stays the same. Dropping the last registration
+also removes cache entries. Recorded commands retain their own references
+until execution and retirement release them.
 
 ### Primitive assembly
 
@@ -550,7 +610,7 @@ An upload through `as_gpu_buffer_mut()` requires earlier shared borrows to have 
 
 Create a bounded buffer once, retain its owner across frames and upload into it
 when the selected slots are available. This example defines a 16-byte vertex
-with a `Float32x3` position and `Unorm8x4` color. The application's pipeline must
+with three `Float32` position lanes and four normalized `Uint8` color lanes. The application's pipeline must
 declare those attributes at offsets 0 and 12 with stride 16.
 
 ```rust,no_run
@@ -791,9 +851,10 @@ Application GL state therefore cannot reinterpret an admitted tightly packed
 RGBA slice. Refresh retains native names and the existing version/completion
 ownership; establishing upload inputs does not restore arbitrary application
 state after the operation.
-The common profile limits strides to 252 bytes. WebGL 2 caps stride at 255,
-while WebGPU requires four-byte stride alignment. Attribute offsets use the
-minimum of four and the format size, including four-byte alignment for Unorm8x4.
+WebGL 2 caps stride at 255 bytes, while WebGPU requires four-byte stride
+alignment. Extended providers repack wide and unaligned records into the
+words consumed by the shader. A single WebGL stream that still requires
+256 physical bytes after conversion is unsupported.
 See the [WebGL 2 attribute rules](https://registry.khronos.org/webgl/specs/latest/2.0/#5.3)
 and [WebGPU vertex layout validation](https://gpuweb.github.io/gpuweb/#validating-gpuvertexbufferlayout).
 

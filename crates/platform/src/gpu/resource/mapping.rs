@@ -218,6 +218,9 @@ impl<B: NativeResources> ResourceManager<B> {
         };
         same_domain(&mapping.domain, &buffer.domain)?;
         let data = mapping.flushed.as_deref().unwrap_or(&mapping.scratch);
-        buffer.commit_map(mapping.info, mapping.edited, data)
+        let old = buffer.content_key();
+        buffer.commit_map(mapping.info, mapping.edited, data)?;
+        self.invalidate_vertices(old);
+        Ok(())
     }
 }

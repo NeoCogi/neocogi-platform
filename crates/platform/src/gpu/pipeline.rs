@@ -3,7 +3,7 @@ use crate::gpu::{
     abi::*,
     resource::{self, ResourceGroup},
 };
-use crate::render::shader::IoShape;
+use crate::gpu::vertex::{Input, Attribute};
 use neocogi_com_sdk::{ComRef, NcOutputBuffer, NcStatus, NC_E_INVALID_ARG, NC_E_OUT_OF_RANGE};
 use std::rc::Rc;
 
@@ -34,8 +34,14 @@ pub(crate) fn create<B: crate::gpu::native::NativeResources>(
     let owner = domain.account.resource()?;
     let byte_len = std::mem::size_of::<GpuPipelineInfo>()
         + info.vertex_buffer_count as usize * std::mem::size_of::<GpuVertexBufferLayout>()
-        + info.attribute_count as usize * std::mem::size_of::<GpuVertexAttribute>()
+        + info.attribute_count as usize * (std::mem::size_of::<GpuVertexAttribute>() + std::mem::size_of::<Attribute>())
         + info.binding_count as usize * std::mem::size_of::<GpuShaderBinding>();
+    // Extended lowering retains the logical declarations and the physical
+    // layouts. At most one extra stream holds non-GL constants.
+    #[cfg(feature = "extended-rendering")]
+    let byte_len = byte_len
+        + (info.vertex_buffer_count as usize + usize::from(!crate::gpu::vertex::DIRECT_INSTANCE && info.attribute_count > 0))
+            * std::mem::size_of::<GpuVertexBufferLayout>();
     let charge = domain.account.bytes(byte_len)?;
     let mut layouts = NcOutputBuffer::new();
     let mut attributes = NcOutputBuffer::new();
@@ -58,39 +64,7 @@ pub(crate) fn create<B: crate::gpu::native::NativeResources>(
     let layouts = layouts.into_vec();
     let attributes = attributes.into_vec();
     let bindings = bindings.into_vec();
-    for (index, layout) in layouts.iter().enumerate() {
-        if layout.slot >= limits.streams
-            || layout.stride == 0
-            || layout.stride > 252
-            || layout.stride % 4 != 0
-            || !matches!(layout.step, GpuStepMode::Vertex | GpuStepMode::Instance)
-            || layouts[..index].iter().any(|previous| previous.slot == layout.slot)
-        {
-            return Err(NC_E_INVALID_ARG);
-        }
-    }
-    if attributes.len() != vertex.artifact.inputs.len() {
-        return Err(NC_E_INVALID_ARG);
-    }
-    for (index, attribute) in attributes.iter().enumerate() {
-        let layout = layouts.iter().find(|layout| layout.slot == attribute.slot).ok_or(NC_E_INVALID_ARG)?;
-        let (size, align, shape) = vertex_format(attribute.format)?;
-        if attribute.location >= 16
-            || attribute.offset % align != 0
-            || attribute.offset.checked_add(size).filter(|end| *end <= layout.stride).is_none()
-            || attributes[..index].iter().any(|previous| previous.location == attribute.location)
-            || !vertex
-                .artifact
-                .inputs
-                .iter()
-                .any(|input| input.location == attribute.location && input.shape == shape)
-        {
-            return Err(NC_E_INVALID_ARG);
-        }
-    }
-    if layouts.iter().any(|layout| !attributes.iter().any(|attribute| attribute.slot == layout.slot)) {
-        return Err(NC_E_INVALID_ARG);
-    }
+    let input = Input::new(layouts, attributes, &vertex.artifact.inputs, limits)?;
     // Cross-module handles are not comparable; compare the reflected value
     // shape at each location instead, leaving no driver-only interface mismatch.
     for input in &fragment.artifact.inputs {
@@ -144,8 +118,7 @@ pub(crate) fn create<B: crate::gpu::native::NativeResources>(
         #[cfg(feature = "extended-rendering")]
         procedural_indices: resource::primitive_list(info.primitive.topology) != info.primitive.topology
             || (first_flat && info.primitive.topology == GpuPrimitiveTopology::Triangles),
-        vertex_buffers: layouts,
-        attributes,
+        input,
         bindings,
         vertex,
         fragment,
@@ -156,23 +129,6 @@ pub(crate) fn create<B: crate::gpu::native::NativeResources>(
         current: Rc::new(version),
         _owner: owner,
     })
-}
-
-/// Returns packed size/alignment and shader interpretation for an admitted attribute format.
-pub(crate) fn vertex_format(format: GpuVertexFormat) -> Result<(u32, u32, IoShape), NcStatus> {
-    let (components, size, align, kind) = match format {
-        GpuVertexFormat::Float32 => (1, 4, 4, ShaderScalar::Float32),
-        GpuVertexFormat::Float32x2 => (2, 8, 4, ShaderScalar::Float32),
-        GpuVertexFormat::Float32x3 => (3, 12, 4, ShaderScalar::Float32),
-        GpuVertexFormat::Float32x4 => (4, 16, 4, ShaderScalar::Float32),
-        GpuVertexFormat::Uint32 => (1, 4, 4, ShaderScalar::Uint32),
-        GpuVertexFormat::Uint32x2 => (2, 8, 4, ShaderScalar::Uint32),
-        GpuVertexFormat::Uint32x3 => (3, 12, 4, ShaderScalar::Uint32),
-        GpuVertexFormat::Uint32x4 => (4, 16, 4, ShaderScalar::Uint32),
-        GpuVertexFormat::Unorm8x4 => (4, 4, 4, ShaderScalar::Float32),
-        _ => return Err(NC_E_INVALID_ARG),
-    };
-    Ok((size, align, IoShape { kind, components }))
 }
 
 /// Rejects every unknown open-enum/fixed-state value before dispatching native API mappings.

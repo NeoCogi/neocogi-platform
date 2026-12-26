@@ -179,6 +179,7 @@ impl<B: NativeResources, D: Driver<B>> Device<B, D> {
                         // can revoke the group during this last native call.
                         domain.ensure_open()?;
                         target.install_copy(slot, &previous, candidate);
+                        self.resources.invalidate_vertices(previous.key);
                         Ok((
                             SubmissionFence {
                                 fence,

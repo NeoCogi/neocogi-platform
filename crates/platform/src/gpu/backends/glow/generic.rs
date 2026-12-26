@@ -273,7 +273,10 @@ pub struct Pipeline {
     /// Exact fixed state needed by replay after the source version expires.
     info: GpuPipelineInfo,
     /// Checked attributes copied once at successful variant construction.
-    attributes: Vec<GpuVertexAttribute>,
+    attributes: Vec<crate::gpu::vertex::Attribute>,
+    /// Generic attribute values must be restored after disabling arrays on every draw.
+    #[cfg(feature = "extended-rendering")]
+    constants: Vec<GpuVertexAttribute>,
     /// Checked stream stepping copied once at successful variant construction.
     layouts: Vec<GpuVertexBufferLayout>,
     /// Private target-coordinate adaptation location, not shader-compiler target policy.
@@ -815,6 +818,14 @@ impl Executor {
             return Err("offscreen target has no depth attachment".into());
         }
         let attributes = Self::copied(source.attributes())?;
+        #[cfg(feature = "extended-rendering")]
+        let constants = source
+            .input
+            .sources
+            .iter()
+            .copied()
+            .filter(|attr| !matches!(attr.source, GpuVertexSource::Stream { .. }))
+            .collect();
         let layouts = Self::copied(source.vertex_buffers())?;
         let vertex = super::shader_adapter::vertex(source.vertex().artifact().code.glsl().ok_or("GL requires a GLSL artifact")?, offscreen)?;
         let (fragment, height_name) =
@@ -831,6 +842,8 @@ impl Executor {
             retired: self.sender(),
             info,
             attributes,
+            #[cfg(feature = "extended-rendering")]
+            constants,
             layouts,
             target_height,
         });
@@ -984,6 +997,15 @@ impl Executor {
                 gl.disable_vertex_attrib_array(location);
                 gl.vertex_attrib_divisor(location, 0);
             }
+            #[cfg(feature = "extended-rendering")]
+            for attr in &draw.pipeline.constants {
+                match attr.source {
+                    GpuVertexSource::ConstantFloat([x, y, z, w]) => gl.vertex_attrib_4_f32(attr.location, x, y, z, w),
+                    GpuVertexSource::ConstantUint([x, y, z, w]) => gl.vertex_attrib_4_u32(attr.location, x, y, z, w),
+                    GpuVertexSource::ConstantSint([x, y, z, w]) => gl.vertex_attrib_4_i32(attr.location, x, y, z, w),
+                    GpuVertexSource::Stream { .. } => unreachable!(),
+                }
+            }
             for attribute in &draw.pipeline.attributes {
                 let (slot, buffer, offset) = draw
                     .vertices
@@ -1005,7 +1027,13 @@ impl Executor {
                 } else {
                     gl.vertex_attrib_pointer_f32(attribute.location, components, kind, normalized, layout.stride as i32, offset);
                 }
-                gl.vertex_attrib_divisor(attribute.location, if layout.step == GpuStepMode::Instance { 1 } else { 0 });
+                gl.vertex_attrib_divisor(
+                    attribute.location,
+                    match layout.step {
+                        GpuStepMode::Vertex => 0,
+                        GpuStepMode::Instance { divisor } => divisor,
+                    },
+                );
             }
             for (unit, texture, sampler, _) in &draw.textures {
                 gl.active_texture(glow::TEXTURE0 + unit);
@@ -1112,17 +1140,17 @@ fn blend_equation(value: GpuBlendEquation) -> (u32, u32, u32) {
     }
 }
 /// Interprets portable encoded attributes; integer inputs never use float conversion.
-fn vertex_format(value: GpuVertexFormat) -> (i32, u32, bool) {
+fn vertex_format(value: crate::gpu::vertex::Format) -> (i32, u32, bool) {
     match value {
-        GpuVertexFormat::Float32 => (1, glow::FLOAT, false),
-        GpuVertexFormat::Float32x2 => (2, glow::FLOAT, false),
-        GpuVertexFormat::Float32x3 => (3, glow::FLOAT, false),
-        GpuVertexFormat::Float32x4 => (4, glow::FLOAT, false),
-        GpuVertexFormat::Uint32 => (1, glow::UNSIGNED_INT, false),
-        GpuVertexFormat::Uint32x2 => (2, glow::UNSIGNED_INT, false),
-        GpuVertexFormat::Uint32x3 => (3, glow::UNSIGNED_INT, false),
-        GpuVertexFormat::Uint32x4 => (4, glow::UNSIGNED_INT, false),
-        _ => (4, glow::UNSIGNED_BYTE, true),
+        crate::gpu::vertex::Format::Float32 => (1, glow::FLOAT, false),
+        crate::gpu::vertex::Format::Float32x2 => (2, glow::FLOAT, false),
+        crate::gpu::vertex::Format::Float32x3 => (3, glow::FLOAT, false),
+        crate::gpu::vertex::Format::Float32x4 => (4, glow::FLOAT, false),
+        crate::gpu::vertex::Format::Uint32 => (1, glow::UNSIGNED_INT, false),
+        crate::gpu::vertex::Format::Uint32x2 => (2, glow::UNSIGNED_INT, false),
+        crate::gpu::vertex::Format::Uint32x3 => (3, glow::UNSIGNED_INT, false),
+        crate::gpu::vertex::Format::Uint32x4 => (4, glow::UNSIGNED_INT, false),
+        crate::gpu::vertex::Format::Unorm8x4 => (4, glow::UNSIGNED_BYTE, true),
     }
 }
 

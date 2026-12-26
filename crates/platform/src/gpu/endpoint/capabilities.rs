@@ -9,7 +9,7 @@ pub(super) fn limits(max_2d: u32) -> GpuLimits {
     GpuLimits {
         attributes: 16,
         streams: 16,
-        max_stride: 252,
+        max_stride: crate::gpu::vertex::MAX_STRIDE,
         max_element_index: (1 << 24) - 1,
         textures_per_stage: 4,
         uniform_blocks_per_stage: 4,
@@ -65,6 +65,13 @@ impl IGpuCapabilities for Capabilities {
         if cfg!(feature = "extended-rendering") && matches!(feature, GpuFeature::BufferMapping | GpuFeature::BufferCopy | GpuFeature::PrimitiveRestart) {
             return ComResult::Ok(GpuSupport::Emulated);
         }
+        if cfg!(feature = "extended-rendering") && feature == GpuFeature::Divisor {
+            return ComResult::Ok(if crate::gpu::vertex::DIRECT_INSTANCE {
+                GpuSupport::Native
+            } else {
+                GpuSupport::Emulated
+            });
+        }
         if cfg!(feature = "extended-rendering") && feature == GpuFeature::Fence {
             return ComResult::Ok(GpuSupport::Native);
         }
@@ -73,6 +80,12 @@ impl IGpuCapabilities for Capabilities {
             return ComResult::Err(neocogi_com_sdk::NC_E_INVALID_TAG);
         }
         ComResult::Ok(GpuSupport::Unsupported)
+    }
+
+    fn vertex_format(&self, format: GpuVertexFormat, components: u8, conversion: GpuVertexConversion) -> ComResult<GpuSupport, NcStatus> {
+        crate::gpu::vertex::Field::new(format, components, conversion)
+            .map(|field| field.support())
+            .into()
     }
 
     fn topology(&self, topology: GpuPrimitiveTopology) -> ComResult<GpuSupport, NcStatus> {

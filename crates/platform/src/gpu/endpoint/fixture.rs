@@ -393,10 +393,16 @@ fn reduced_texture_limit_is_enforced_and_independent_of_device_lifetime() {
 fn initial_capabilities_distinguish_unsupported_operations_from_invalid_tags() {
     let report = capabilities::export(capabilities::limits(2048)).unwrap();
     let limits = report.limits().into_result().unwrap();
-    assert_eq!((limits.attributes, limits.streams, limits.max_stride), (16, 16, 252));
+    assert_eq!((limits.attributes, limits.streams, limits.max_stride), (16, 16, crate::gpu::vertex::MAX_STRIDE));
     assert_eq!(limits.total_bindings, 2 * (limits.textures_per_stage + limits.uniform_blocks_per_stage));
     for i in 0..=GpuFeature::BufferMapping.0 {
-        let expected = if cfg!(feature = "extended-rendering")
+        let expected = if cfg!(feature = "extended-rendering") && i == GpuFeature::Divisor.0 {
+            if crate::gpu::vertex::DIRECT_INSTANCE {
+                GpuSupport::Native
+            } else {
+                GpuSupport::Emulated
+            }
+        } else if cfg!(feature = "extended-rendering")
             && (i == GpuFeature::BufferMapping.0 || i == GpuFeature::BufferCopy.0 || i == GpuFeature::PrimitiveRestart.0)
         {
             GpuSupport::Emulated
@@ -422,4 +428,61 @@ fn initial_capabilities_distinguish_unsupported_operations_from_invalid_tags() {
     }
     assert_eq!(report.feature(GpuFeature(255)).into_result(), Err(neocogi_com_sdk::NC_E_INVALID_TAG));
     assert_eq!(report.topology(GpuPrimitiveTopology(255)).into_result(), Err(neocogi_com_sdk::NC_E_INVALID_TAG));
+}
+
+/// Query all component widths and conversion rules through the generated
+/// vtable. A legal encoding can still lack a matching signed shader type.
+#[test]
+fn vertex_format_capabilities_cover_every_encoding_and_conversion() {
+    use GpuVertexConversion as C;
+    use GpuVertexFormat as F;
+    let report = capabilities::export(capabilities::limits(512)).unwrap();
+    let emulated = if cfg!(feature = "extended-rendering") {
+        GpuSupport::Emulated
+    } else {
+        GpuSupport::Unsupported
+    };
+    for (format, width, integer, signed, packed) in [
+        (F::Float32, 4, false, false, false),
+        (F::Float16, 2, false, false, false),
+        (F::Fixed16x16, 4, false, false, false),
+        (F::Uint8, 1, true, false, false),
+        (F::Sint8, 1, true, true, false),
+        (F::Uint16, 2, true, false, false),
+        (F::Sint16, 2, true, true, false),
+        (F::Uint32, 4, true, false, false),
+        (F::Sint32, 4, true, true, false),
+        (F::Uint2101010Rev, 1, true, false, true),
+        (F::Sint2101010Rev, 1, true, true, true),
+    ] {
+        for n in 0..=5 {
+            let valid = (1..=4).contains(&n) && (!packed || n == 4);
+            assert_eq!(format.packed_stride(n), if valid { Ok(u32::from(n) * width) } else { Err(NC_E_INVALID_ARG) });
+            for conversion in [C::Integer, C::Normalized, C::Float] {
+                let expected = if !valid || (!integer && conversion != C::Float) || (packed && conversion == C::Integer) {
+                    Err(NC_E_INVALID_ARG)
+                } else if format == F::Float32
+                    || (format == F::Uint32 && conversion == C::Integer)
+                    || (format == F::Uint8 && n == 4 && conversion == C::Normalized)
+                {
+                    Ok(GpuSupport::Native)
+                } else if signed && conversion == C::Integer {
+                    Ok(GpuSupport::Unsupported)
+                } else {
+                    Ok(emulated)
+                };
+                assert_eq!(
+                    report.vertex_format(format, n, conversion).into_result(),
+                    expected,
+                    "format {format:?} n={n} conversion {conversion:?}"
+                );
+            }
+        }
+    }
+    for (format, conversion) in [(F(255), C::Float), (F::Float32, C(255))] {
+        assert_eq!(
+            report.vertex_format(format, 4, conversion).into_result(),
+            Err(neocogi_com_sdk::NC_E_INVALID_TAG)
+        );
+    }
 }

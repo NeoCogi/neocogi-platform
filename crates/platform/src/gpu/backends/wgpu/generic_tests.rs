@@ -317,18 +317,8 @@ fn indexed_texture_case(operation: GpuBlendEquation, imported: bool) {
             step: GpuStepMode::Vertex,
         }],
         attributes: vec![
-            GpuVertexAttribute {
-                location: 0,
-                slot: 3,
-                offset: 0,
-                format: GpuVertexFormat::Float32x2,
-            },
-            GpuVertexAttribute {
-                location: 1,
-                slot: 3,
-                offset: 8,
-                format: GpuVertexFormat::Unorm8x4,
-            },
+            GpuVertexAttribute::stream(0, 3, 0, GpuVertexFormat::Float32, 2, GpuVertexConversion::Float),
+            GpuVertexAttribute::stream(1, 3, 8, GpuVertexFormat::Uint8, 4, GpuVertexConversion::Normalized),
         ],
         bindings: vec![
             GpuShaderBinding {
@@ -621,12 +611,7 @@ fn partial_preparation_failure_keeps_resource_versions_charged_through_upload_co
                 stride: 12,
                 step: GpuStepMode::Vertex,
             }],
-            attributes: vec![GpuVertexAttribute {
-                location: 0,
-                slot: 0,
-                offset: 0,
-                format: GpuVertexFormat::Float32x3,
-            }],
+            attributes: vec![GpuVertexAttribute::stream(0, 0, 0, GpuVertexFormat::Float32, 3, GpuVertexConversion::Float)],
             bindings: vec![
                 GpuShaderBinding {
                     stage: GpuShaderStage::Fragment,

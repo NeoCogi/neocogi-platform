@@ -585,7 +585,12 @@ fn vertex_records_define_capacity_independently_of_pipelines() {
         gpu.create_buffer(resources.as_com_ref(), desc, neocogi_com_sdk::ComOption::Some(short.as_com_ref())),
         ComResult::Err(NC_E_INVALID_ARG)
     ));
-    for stride in [0, 1, 6, 256] {
+    for stride in [1, 6] {
+        let span = GpuVertexStreamInfo { offset: 1, stride, element_count: 1 };
+        assert_eq!(span.checked_end(desc, 252), Ok(1 + u64::from(stride)));
+        assert_eq!(crate::gpu::vertex::validate_span(span, desc).is_ok(), cfg!(feature = "extended-rendering"));
+    }
+    for stride in [0, 256] {
         assert!(GpuVertexStreamInfo { offset: 0, stride, element_count: 1 }.checked_end(desc, 252).is_err());
     }
     assert_eq!(

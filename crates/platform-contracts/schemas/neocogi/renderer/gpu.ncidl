@@ -40,34 +40,60 @@ enum GpuShaderStage: u8 {
     Fragment,
 }
 
-/// Explicit packed vertex formats, independent of Rust record layout.
+/// Component encoding in a vertex record, independent of Rust record layout.
 enum GpuVertexFormat: u8 {
-    /// One 32-bit float.
+    /// IEEE binary32.
     Float32,
-    /// Two 32-bit floats.
-    Float32x2,
-    /// Three 32-bit floats.
-    Float32x3,
-    /// Four 32-bit floats.
-    Float32x4,
-    /// One unsigned integer.
+    /// IEEE binary16.
+    Float16,
+    /// Signed 16.16 fixed point.
+    Fixed16x16,
+    /// Signed byte.
+    Sint8,
+    /// Unsigned byte.
+    Uint8,
+    /// Signed half word.
+    Sint16,
+    /// Unsigned half word.
+    Uint16,
+    /// Signed word.
+    Sint32,
+    /// Unsigned word.
     Uint32,
-    /// Two unsigned integers.
-    Uint32x2,
-    /// Three unsigned integers.
-    Uint32x3,
-    /// Four unsigned integers.
-    Uint32x4,
-    /// Four bytes normalized into floating-point channels.
-    Unorm8x4,
+    /// Four signed fields, x in the low ten bits and w in the high two bits.
+    Sint2101010Rev,
+    /// Four unsigned fields, x in the low ten bits and w in the high two bits.
+    Uint2101010Rev,
+}
+
+/// Shader interpretation of the encoded components.
+enum GpuVertexConversion: u8 {
+    /// Preserve integer values and signedness for integer inputs.
+    Integer,
+    /// Convert each component to its floating-point value.
+    Float,
+    /// Map integer fields to the unit or signed unit interval.
+    Normalized,
+}
+
+/// Each location reads one record field or one constant vector. Missing lanes default to (0,0,0,1).
+enum GpuVertexSource: u8 {
+    /// Record-relative byte offset, with one to four components or exactly four for packed formats.
+    Stream { slot: u32, offset: u32, format: GpuVertexFormat, components: u8, conversion: GpuVertexConversion },
+    /// Floating-point value for every invocation.
+    ConstantFloat([f32; 4]),
+    /// Signed integer value for every invocation.
+    ConstantSint([i32; 4]),
+    /// Unsigned integer value for every invocation.
+    ConstantUint([u32; 4]),
 }
 
 /// Which draw index advances an attribute stream.
 enum GpuStepMode: u8 {
     /// Advance for each vertex.
     Vertex,
-    /// Advance for each instance.
-    Instance,
+    /// Advance after this positive number of instances, starting at record zero.
+    Instance { divisor: u32 },
 }
 
 /// Sampled texture formats in the portable profile.
@@ -384,22 +410,18 @@ struct GpuPipelineInfo {
 struct GpuVertexBufferLayout {
     /// Stream slot below the reported stream count.
     slot: u32,
-    /// Positive four-byte-aligned stride no greater than 252 bytes, portable to WebGL 2.
+    /// Positive record size within the reported stride limit.
     stride: u32,
     /// Vertex or instance advancement.
     step: GpuStepMode,
 }
 
-/// One explicit attribute footprint within a stream.
+/// A single reflected vertex shader input.
 struct GpuVertexAttribute {
     /// Shader input location below sixteen.
     location: u32,
-    /// Declared stream slot.
-    slot: u32,
-    /// Packed source element format.
-    format: GpuVertexFormat,
-    /// Byte offset whose entire format fits inside stride.
-    offset: u32,
+    /// Element in a declared layout or a per-pipeline value.
+    source: GpuVertexSource,
 }
 
 /// Expected stage/slot resource class and reflected byte count.
@@ -959,6 +981,8 @@ interface IGpuCapabilities {
     fn limits(&self) -> ComResult<GpuLimits, Status>;
     /// Unknown tags return NC_E_INVALID_TAG. Known omitted operations return Unsupported.
     fn feature(&self, feature: GpuFeature) -> ComResult<GpuSupport, Status>;
+    /// Fetch support for an aligned record and a matching input. A binding can require repacking.
+    fn vertex_format(&self, format: GpuVertexFormat, components: u8, conversion: GpuVertexConversion) -> ComResult<GpuSupport, Status>;
     /// Primitive support independent of a particular vertex layout.
     fn topology(&self, topology: GpuPrimitiveTopology) -> ComResult<GpuSupport, Status>;
 }

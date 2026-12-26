@@ -331,7 +331,14 @@ impl<B: NativeResources, D: Driver<B>> IRenderEncoder for Device<B, D> {
             self.collect();
             let storage = self.resources.buffer_mut(buffer.as_com_ref())?;
             storage.domain.ensure_open()?;
-            storage.write_bytes(data.offset(), data.as_slice())
+            #[cfg(feature = "extended-rendering")]
+            let old = storage.content_key();
+            storage.write_bytes(data.offset(), data.as_slice())?;
+            #[cfg(feature = "extended-rendering")]
+            if storage.content_key() != old {
+                self.resources.invalidate_vertices(old);
+            }
+            Ok(())
         })
     }
     fn create_geometry(

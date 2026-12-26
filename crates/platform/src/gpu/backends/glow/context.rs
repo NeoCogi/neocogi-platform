@@ -185,10 +185,21 @@ impl Core {
             return Err("unrelated GLES context".into());
         }
         select(&context)?;
-        // Pin the loader's initialization calls and every operation required
-        // for the advertised Fence capability before accepting a provider.
+        // Pin initialization, synchronization and vertex input dispatch before
+        // accepting the provider. A successful null result is still unavailable.
         let mut required = [
             ("glBindFramebuffer", std::ptr::null()),
+            ("glVertexAttribDivisor", std::ptr::null()),
+            ("glVertexAttribPointer", std::ptr::null()),
+            ("glVertexAttribIPointer", std::ptr::null()),
+            ("glEnableVertexAttribArray", std::ptr::null()),
+            ("glDisableVertexAttribArray", std::ptr::null()),
+            #[cfg(feature = "extended-rendering")]
+            ("glVertexAttrib4f", std::ptr::null()),
+            #[cfg(feature = "extended-rendering")]
+            ("glVertexAttribI4i", std::ptr::null()),
+            #[cfg(feature = "extended-rendering")]
+            ("glVertexAttribI4ui", std::ptr::null()),
             ("glFenceSync", std::ptr::null()),
             ("glClientWaitSync", std::ptr::null()),
             ("glWaitSync", std::ptr::null()),

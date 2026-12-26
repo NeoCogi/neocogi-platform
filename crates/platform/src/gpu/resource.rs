@@ -3,6 +3,8 @@
 //! Recorded draws keep only the exact immutable versions that they use.
 mod buffer;
 #[cfg(feature = "extended-rendering")]
+mod fetch;
+#[cfg(feature = "extended-rendering")]
 mod mapping;
 mod texture;
 pub(crate) use texture::{TextureObject, TextureUpload};
@@ -258,6 +260,12 @@ impl<I: ComInterface, T> Table<I, T> {
 impl<I, T> Table<I, T> {
     /// Remove dead registrations before charging more resources.
     pub(crate) fn collect(&mut self) {
+        self.collect_with(|_| ());
+    }
+
+    /// Release dependent cache entries when a logical registration expires.
+    /// The hook only observes the removed local value, never foreign code.
+    fn collect_with(&mut self, mut removed: impl FnMut(&T)) {
         // Clean tables take constant time, including during bulk creation.
         // Dropping an allocation can in turn release another public handle.
         if self.entries.len() + 1 == Rc::strong_count(&self.live) {
@@ -269,10 +277,17 @@ impl<I, T> Table<I, T> {
             && let std::collections::hash_map::Entry::Occupied(entry) = self.entries.entry(object)
             && entry.get().0.strong_count() == 0
         {
-            entry.remove();
+            removed(&entry.remove().1);
         }
         while self.entries.len() + 1 > Rc::strong_count(&self.live) {
-            self.entries.retain(|_, (m, _)| m.strong_count() != 0);
+            self.entries.retain(|_, (m, value)| {
+                if m.strong_count() == 0 {
+                    removed(value);
+                    false
+                } else {
+                    true
+                }
+            });
         }
     }
 }
@@ -291,6 +306,9 @@ pub(crate) struct SurfaceRecord<B: NativeResources> {
 pub(crate) struct ResourceManager<B: NativeResources> {
     /// Device-local monotonically allocated storage identities. Never reused on collection.
     last_storage: u64,
+    /// Bounded converted streams identified by immutable pipeline and source revision.
+    #[cfg(feature = "extended-rendering")]
+    converted: Vec<fetch::Converted<B>>,
     /// Controllers and delegated handles share the same account and permissions.
     groups: Table<IRenderResourcesAbi, Rc<ResourceGroup<B>>>,
     /// Exclusive CPU transactions, including tombstones for ended receipts.
@@ -370,6 +388,8 @@ impl<B: NativeResources> ResourceManager<B> {
     pub(crate) fn new() -> Self {
         Self {
             last_storage: 0,
+            #[cfg(feature = "extended-rendering")]
+            converted: Vec::new(),
             groups: Table::default(),
             buffers: Table::default(),
             gpu_textures: Table::default(),
@@ -409,6 +429,8 @@ impl<B: NativeResources> ResourceManager<B> {
         self.samplers.collect();
         self.shaders.collect();
         self.pipelines.collect();
+        #[cfg(feature = "extended-rendering")]
+        self.converted.retain(fetch::Converted::live);
         self.surfaces.collect();
 
         self.frames.collect();
@@ -418,6 +440,9 @@ impl<B: NativeResources> ResourceManager<B> {
     fn collect_buffers(&mut self) {
         self.geometries.collect();
         self.buffers.collect();
+        #[cfg(feature = "extended-rendering")]
+        self.vertices.collect_with(|value| fetch::discard(&mut self.converted, value.content_key()));
+        #[cfg(not(feature = "extended-rendering"))]
         self.vertices.collect();
     }
 
@@ -714,10 +739,8 @@ pub struct PipelineVersion<B: NativeResources> {
     /// or to preserve the last provoking vertex of a flat triangle.
     #[cfg(feature = "extended-rendering")]
     pub(crate) procedural_indices: bool,
-    /// Explicit portable stream stepping.
-    pub(crate) vertex_buffers: Vec<GpuVertexBufferLayout>,
-    /// Checked locations, formats and offsets.
-    pub(crate) attributes: Vec<GpuVertexAttribute>,
+    /// Logical bindings and the validated physical vertex layout.
+    pub(crate) input: crate::gpu::vertex::Input,
     /// Exact reflected stage-local resource declarations.
     pub(crate) bindings: Vec<GpuShaderBinding>,
     /// Immutable validated vertex dependency.
@@ -878,11 +901,11 @@ impl<B: crate::gpu::native::NativeResources> PipelineVersion<B> {
     }
     /// Reads the admitted vertex buffers without granting mutation authority.
     pub fn vertex_buffers(&self) -> &[GpuVertexBufferLayout] {
-        &self.vertex_buffers
+        &self.input.layouts
     }
     /// Reads the admitted attributes without granting mutation authority.
-    pub fn attributes(&self) -> &[GpuVertexAttribute] {
-        &self.attributes
+    pub fn attributes(&self) -> &[crate::gpu::vertex::Attribute] {
+        &self.input.attributes
     }
     /// Reads the admitted bindings without granting mutation authority.
     pub fn bindings(&self) -> &[GpuShaderBinding] {

@@ -885,7 +885,7 @@ impl Executor {
                     .find(|layout| layout.slot == slot)
                     .map(|layout| wgpu::VertexBufferLayout {
                         array_stride: u64::from(layout.stride),
-                        step_mode: if layout.step == GpuStepMode::Instance {
+                        step_mode: if matches!(layout.step, GpuStepMode::Instance { .. }) {
                             wgpu::VertexStepMode::Instance
                         } else {
                             wgpu::VertexStepMode::Vertex
@@ -1177,17 +1177,17 @@ fn filter(value: GpuFilter) -> wgpu::FilterMode {
     }
 }
 /// Converts every admitted explicit byte format, preserving unsigned integer interpretation.
-fn vertex_format(value: GpuVertexFormat) -> wgpu::VertexFormat {
+fn vertex_format(value: crate::gpu::vertex::Format) -> wgpu::VertexFormat {
     match value {
-        GpuVertexFormat::Float32 => wgpu::VertexFormat::Float32,
-        GpuVertexFormat::Float32x2 => wgpu::VertexFormat::Float32x2,
-        GpuVertexFormat::Float32x3 => wgpu::VertexFormat::Float32x3,
-        GpuVertexFormat::Float32x4 => wgpu::VertexFormat::Float32x4,
-        GpuVertexFormat::Uint32 => wgpu::VertexFormat::Uint32,
-        GpuVertexFormat::Uint32x2 => wgpu::VertexFormat::Uint32x2,
-        GpuVertexFormat::Uint32x3 => wgpu::VertexFormat::Uint32x3,
-        GpuVertexFormat::Uint32x4 => wgpu::VertexFormat::Uint32x4,
-        _ => wgpu::VertexFormat::Unorm8x4,
+        crate::gpu::vertex::Format::Float32 => wgpu::VertexFormat::Float32,
+        crate::gpu::vertex::Format::Float32x2 => wgpu::VertexFormat::Float32x2,
+        crate::gpu::vertex::Format::Float32x3 => wgpu::VertexFormat::Float32x3,
+        crate::gpu::vertex::Format::Float32x4 => wgpu::VertexFormat::Float32x4,
+        crate::gpu::vertex::Format::Uint32 => wgpu::VertexFormat::Uint32,
+        crate::gpu::vertex::Format::Uint32x2 => wgpu::VertexFormat::Uint32x2,
+        crate::gpu::vertex::Format::Uint32x3 => wgpu::VertexFormat::Uint32x3,
+        crate::gpu::vertex::Format::Uint32x4 => wgpu::VertexFormat::Uint32x4,
+        crate::gpu::vertex::Format::Unorm8x4 => wgpu::VertexFormat::Unorm8x4,
     }
 }
 /// Converts the validated complete depth predicate.

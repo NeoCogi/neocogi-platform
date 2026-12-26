@@ -17,6 +17,8 @@ enum Fault {
     Select,
     /// Fail address lookup.
     Resolve,
+    /// The provider succeeded but exposes no function for this entry.
+    Missing(&'static str),
     /// The swap cannot confirm presentation.
     Swap,
     /// A nested call loses the generation even though swap reports success.
@@ -60,6 +62,11 @@ impl IGlesContext for Probe {
     fn resolve(&self, name: NcCopyFromBufferOffset<'_, u8>) -> ComResult<GlProcAddress, NcStatus> {
         if self.hooks.fault.get() == Fault::Resolve {
             return ComResult::Err(NC_E_DROPPED);
+        }
+        if let Fault::Missing(symbol) = self.hooks.fault.get()
+            && name.as_slice() == symbol.as_bytes()
+        {
+            return ComResult::Ok(GlProcAddress { address: 0 });
         }
         self.context.resolve(name)
     }
@@ -106,6 +113,20 @@ fn import_binds_default_and_failed_swap_is_terminal() {
         for failure in [Fault::Select, Fault::Resolve] {
             hooks.fault.set(failure);
             assert!(matches!(acquire(), Err(OpenError::Call(NC_E_DROPPED))));
+        }
+        for symbol in [
+            "glVertexAttribDivisor",
+            "glVertexAttribPointer",
+            "glVertexAttribIPointer",
+            #[cfg(feature = "extended-rendering")]
+            "glVertexAttrib4f",
+            #[cfg(feature = "extended-rendering")]
+            "glVertexAttribI4i",
+            #[cfg(feature = "extended-rendering")]
+            "glVertexAttribI4ui",
+        ] {
+            hooks.fault.set(Fault::Missing(symbol));
+            assert!(matches!(acquire(), Err(OpenError::Rejected(error)) if error.message.contains(symbol)));
         }
         hooks.fault.set(Fault::None);
         hooks.selections.set(0);

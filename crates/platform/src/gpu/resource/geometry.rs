@@ -91,7 +91,7 @@ impl<B: NativeResources> Geometry<B> {
             let BufferEntry::Vertex(buffer) = entry else {
                 return Err(NC_E_INVALID_ARG);
             };
-            span.checked_end(object.info(), 252)?;
+            crate::gpu::vertex::validate_span(span, object.info())?;
             capacity = Some(capacity.map_or(span.element_count, |n| n.min(span.element_count)));
             streams[slot] = Some(Stream { buffer: buffer.clone(), span });
         }
@@ -236,6 +236,8 @@ impl<B: NativeResources> Geometry<B> {
             slot,
             buffer: object.linear()?.clone(),
             offset: stream.span.offset,
+            #[cfg(feature = "extended-rendering")]
+            records: stream.span.element_count,
         })
     }
 }

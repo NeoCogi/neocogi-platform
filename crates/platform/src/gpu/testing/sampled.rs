@@ -191,12 +191,7 @@ pub fn zero_storage_block(gpu: &mut IRenderDeviceWrapper, resources: &ComArc<IRe
             stride: 16,
             step: GpuStepMode::Vertex,
         }],
-        attributes: vec![GpuVertexAttribute {
-            location: 0,
-            slot: 0,
-            offset: 0,
-            format: GpuVertexFormat::Float32x4,
-        }],
+        attributes: vec![GpuVertexAttribute::stream(0, 0, 0, GpuVertexFormat::Float32, 4, GpuVertexConversion::Float)],
         ..Default::default()
     }
     .source()
@@ -289,14 +284,16 @@ pub fn zero_storage_block(gpu: &mut IRenderDeviceWrapper, resources: &ComArc<IRe
         vertex_buffers: vec![GpuVertexBufferLayout {
             slot: instance_slot,
             stride: 16,
-            step: GpuStepMode::Instance,
+            step: GpuStepMode::Instance { divisor: 1 },
         }],
-        attributes: vec![GpuVertexAttribute {
-            location: 0,
-            slot: instance_slot,
-            offset: 0,
-            format: GpuVertexFormat::Float32x4,
-        }],
+        attributes: vec![GpuVertexAttribute::stream(
+            0,
+            instance_slot,
+            0,
+            GpuVertexFormat::Float32,
+            4,
+            GpuVertexConversion::Float,
+        )],
         ..Default::default()
     }
     .source()
@@ -580,6 +577,7 @@ pub(crate) fn primitive_block(gpu: &mut IRenderDeviceWrapper, resources: &ComArc
         }
         gpu.pop(view.as_com_mut()).into_result().unwrap();
     }
+    fetch_points(gpu, resources, &mut view);
     gpu.end_view(view.as_com_mut()).into_result().unwrap();
     let block = gpu.take_block(frame.as_com_mut()).into_result().unwrap();
     gpu.end_frame(frame.as_com_mut()).into_result().unwrap();
@@ -595,7 +593,11 @@ pub(crate) fn assert_primitive_pixels(pixels: &[u8], first_provoking: bool) {
         // row five crosses its diagonal at one pixel center, where either
         // adjacent triangle can cover it under the native fill convention.
         let expected = match i {
-            1..=7 => [0, 255, 0, 255],
+            1..=2 => [32, 255, 255, 255],
+            3..=4 => [48, 255, 255, 255],
+            5 => [64, 255, 255, 255],
+            6 => [128, 255, 255, 255],
+            7 => [0, 255, 0, 255],
             8..=15 if !first_provoking => [32, 255, 255, 255],
             40..=41 => [191, 255, 255, 255],
             42 if pixel[0] == 191 => [191, 255, 255, 255],
@@ -604,5 +606,128 @@ pub(crate) fn assert_primitive_pixels(pixels: &[u8], first_provoking: bool) {
             _ => [255; 4],
         };
         assert_eq!(*pixel, expected, "primitive pixel ({},{})", i % 8, i / 8);
+    }
+}
+
+/// Draw five points from three records. A second pipeline changes both
+/// constant attributes and overwrites only the sixth pixel of the stretch.
+#[cfg(all(test, feature = "extended-rendering"))]
+fn fetch_points(gpu: &mut IRenderDeviceWrapper, resources: &ComArc<IRenderResourcesAbi>, view: &mut ComBox<IRenderViewAbi>) {
+    use neocogi_com_sdk::ComOption::{None as Empty, Some as Stream};
+    let code = Bytes::source(
+        br#"(module
+      (struct Out (p vec4 (builtin position)) (id u32 (location 0)))
+      (vertex vs ((i u32 (builtin instance_index)) (y vec4 (location 0)) (red u32 (location 1)) (dx f32 (location 2)) (bias u32 (location 3))) (returns Out)
+        (return (Out (vec4 (+ dx (* (f32 i) 0.25)) (. y x) (. y z) (. y w)) (+ red bias))))
+      (fragment fs ((id u32 (location 0))) (returns vec4 (location 0)) (return (vec4 (/ (f32 id) 16.0) 1.0 1.0 1.0))))"#
+            .to_vec(),
+    );
+    let vs = gpu
+        .create_shader(
+            resources.as_com_ref(),
+            GpuShaderStage::Vertex,
+            code.as_com_ref(),
+            NcCopyFromBufferOffset::new(0, b"vs"),
+        )
+        .unwrap();
+    let fs = gpu
+        .create_shader(
+            resources.as_com_ref(),
+            GpuShaderStage::Fragment,
+            code.as_com_ref(),
+            NcCopyFromBufferOffset::new(0, b"fs"),
+        )
+        .unwrap();
+    let primitive = GpuPrimitiveState {
+        topology: GpuPrimitiveTopology::Points,
+        restart: false,
+    };
+    // One unaligned half (0.875), a pad byte, then three integer records.
+    let data = Bytes::source(vec![99, 0, 0x3b, 99, 1, 2, 3]);
+    let buffer = gpu
+        .create_buffer(
+            resources.as_com_ref(),
+            GpuBufferDesc {
+                byte_len: 7,
+                usage: GpuBufferUsage::VERTEX,
+                update: GpuBufferUpdate::Static,
+            },
+            Stream(data.as_com_ref()),
+        )
+        .into_result()
+        .unwrap();
+    let mut spans = [GpuVertexStreamInfo::EMPTY; 16];
+    spans[0] = GpuVertexStreamInfo { offset: 1, stride: 3, element_count: 1 };
+    let mesh = gpu
+        .create_geometry(
+            resources.as_com_ref(),
+            primitive,
+            Stream(buffer.as_com_ref()),
+            Empty,
+            Empty,
+            Empty,
+            Empty,
+            Empty,
+            Empty,
+            Empty,
+            Empty,
+            Empty,
+            Empty,
+            Empty,
+            Empty,
+            Empty,
+            Empty,
+            Empty,
+            spans,
+            NcCopyFromBufferOffset::new(0, &[GpuDrawRange { first: 0, count: 1 }]),
+        )
+        .into_result()
+        .unwrap();
+    let slot = 1;
+    gpu.bind_instance_buffer(
+        view.as_com_mut(),
+        slot,
+        buffer.as_com_ref(),
+        GpuVertexStreamInfo { offset: 4, stride: 1, element_count: 3 },
+    )
+    .into_result()
+    .unwrap();
+    for (dx, bias, count) in [(-0.625, 1, 5), (0.625, 7, 1)] {
+        let desc = PipelineDesc {
+            state: GpuPipelineInfo { primitive, ..Default::default() },
+            vertex_buffers: vec![
+                GpuVertexBufferLayout {
+                    slot: 0,
+                    stride: 3,
+                    step: GpuStepMode::Vertex,
+                },
+                GpuVertexBufferLayout {
+                    slot,
+                    stride: 1,
+                    step: GpuStepMode::Instance { divisor: 2 },
+                },
+            ],
+            attributes: vec![
+                GpuVertexAttribute::stream(0, 0, 0, GpuVertexFormat::Float16, 1, GpuVertexConversion::Float),
+                GpuVertexAttribute::stream(1, slot, 0, GpuVertexFormat::Uint8, 1, GpuVertexConversion::Integer),
+                GpuVertexAttribute {
+                    location: 2,
+                    source: GpuVertexSource::ConstantFloat([dx, 0., 0., 0.]),
+                },
+                GpuVertexAttribute {
+                    location: 3,
+                    source: GpuVertexSource::ConstantUint([bias, 0, 0, 0]),
+                },
+            ],
+            ..Default::default()
+        }
+        .source()
+        .unwrap();
+        let pipeline = gpu
+            .create_pipeline(resources.as_com_ref(), desc.as_com_ref(), vs.as_com_ref(), fs.as_com_ref())
+            .into_result()
+            .unwrap();
+        gpu.bind_pipeline(view.as_com_mut(), pipeline.as_com_ref()).into_result().unwrap();
+        gpu.draw_geometry(view.as_com_mut(), mesh.as_com_ref(), 0, count).into_result().unwrap();
     }
 }

@@ -575,6 +575,8 @@ impl<B: crate::gpu::native::NativeResources> Recorder<B> {
             slot: layout.slot,
             buffer: object.linear()?.clone(),
             offset: bound.stream.offset,
+            #[cfg(feature = "extended-rendering")]
+            records: bound.stream.element_count,
         })
     }
 
@@ -587,7 +589,7 @@ impl<B: crate::gpu::native::NativeResources> Recorder<B> {
         let primitive = pipeline.info().primitive;
         let (geometry, range, index) = match request {
             DrawRequest::Procedural { first, count, instances } => {
-                if !pipeline.vertex_buffers.is_empty() || primitive.restart {
+                if !pipeline.input.bindings().is_empty() || primitive.restart {
                     return Err(RENDER_E_STATE);
                 }
                 if first.checked_add(count).is_none_or(|end| end > i32::MAX as u32) {
@@ -633,28 +635,27 @@ impl<B: crate::gpu::native::NativeResources> Recorder<B> {
         }
         let charge = self.domain.account.pending(
             std::mem::size_of::<Draw<B>>()
-                + pipeline.vertex_buffers.len() * std::mem::size_of::<VertexBinding<B>>()
+                + pipeline.vertex_buffers().len() * std::mem::size_of::<VertexBinding<B>>()
                 + texture_count * std::mem::size_of::<SampledBinding<B>>()
                 + uniform_count * std::mem::size_of::<UniformBinding<B>>(),
         )?;
         let mut streams = Vec::new();
         let mut textures = Vec::new();
         let mut uniforms = Vec::new();
-        streams.try_reserve_exact(pipeline.vertex_buffers.len()).map_err(|_| NC_E_OUT_OF_MEMORY)?;
+        streams.try_reserve_exact(pipeline.vertex_buffers().len()).map_err(|_| NC_E_OUT_OF_MEMORY)?;
         textures.try_reserve_exact(texture_count).map_err(|_| NC_E_OUT_OF_MEMORY)?;
         uniforms.try_reserve_exact(uniform_count).map_err(|_| NC_E_OUT_OF_MEMORY)?;
         if let Some((mesh, source_count)) = geometry {
             // Validated pipeline layouts use unique slots. Equal counts after
             // finding all required slots rule out additional vertex inputs.
             let mut matched = 0;
-            for layout in &pipeline.vertex_buffers {
+            for layout in pipeline.input.bindings() {
                 streams.push(match layout.step {
                     GpuStepMode::Vertex => {
                         matched += 1;
                         mesh.vertex(resources, layout.slot, layout.stride)?
                     }
-                    GpuStepMode::Instance => self.instance(resources, layout, if source_count == 0 { 0 } else { instances })?,
-                    _ => return Err(NC_E_INVALID_ARG),
+                    GpuStepMode::Instance { divisor } => self.instance(resources, layout, if source_count == 0 { 0 } else { instances.div_ceil(divisor) })?,
                 });
             }
             if matched != mesh.stream_count() {
@@ -717,6 +718,16 @@ impl<B: crate::gpu::native::NativeResources> Recorder<B> {
             return Ok(());
         }
         self.commands.try_reserve_exact(1).map_err(|_| NC_E_OUT_OF_MEMORY)?;
+        let viewport = self.stack.target(state.viewport)?;
+        let clip = self.stack.target(state.clip)?;
+        #[cfg(feature = "extended-rendering")]
+        resources.prepare_vertices(
+            &self.domain,
+            self.pipeline.as_ref().ok_or(RENDER_E_STATE)?,
+            &pipeline.input,
+            &mut streams,
+            instances,
+        )?;
         self.commands.push(Command::Draw(Draw {
             pipeline,
             vertex_buffers: streams,
@@ -724,8 +735,8 @@ impl<B: crate::gpu::native::NativeResources> Recorder<B> {
             textures,
             uniforms,
             range,
-            viewport: self.stack.target(state.viewport)?,
-            clip: self.stack.target(state.clip)?,
+            viewport,
+            clip,
             _charge: charge,
         }));
         Ok(())
@@ -767,7 +778,7 @@ impl<B: crate::gpu::native::NativeResources> Recorder<B> {
         let object = resources.buffers.binding(buffer)?;
         let value = resources.resolve_buffer(&object)?;
         same_domain(&self.domain, &value.domain)?;
-        stream.checked_end(value.info(), 252)?;
+        crate::gpu::vertex::validate_span(stream, value.info())?;
         *dst = Some(BoundInstance { object, stream });
         Ok(())
     }
