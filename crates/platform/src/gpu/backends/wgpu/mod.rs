@@ -57,6 +57,9 @@ pub struct Core {
     device: wgpu::Device,
     /// Native submission queue belongs to the same compatible device instance.
     queue: wgpu::Queue,
+    /// Public shader slots from the granted device descriptor.
+    #[cfg(feature = "extended-rendering")]
+    bindings: crate::render::shader::BindingLimits,
     /// The chosen HAL determines which vertex supplies a flat varying.
     #[cfg(feature = "extended-rendering")]
     first_provoking: bool,
@@ -68,6 +71,27 @@ pub struct Core {
 #[cfg(feature = "extended-rendering")]
 fn first_provoking(backend: wgpu::Backend) -> bool {
     backend != wgpu::Backend::Gl
+}
+
+/// Reserve binding 12 and its buffer budget in both stage-local uniform
+/// groups. Texture pairs occupy two successive binding indices.
+#[cfg(feature = "extended-rendering")]
+fn binding_limits(l: &wgpu::Limits, backend: wgpu::Backend) -> crate::render::shader::BindingLimits {
+    let profile = crate::render::shader::BindingLimits::profile(true);
+    // wgpu-hal 30's GLES binding map and command state each have sixteen
+    // combined texture and sampler slots. They use linear pipeline indices
+    // even when both stages declare disjoint bind groups. The advertised
+    // per-stage device limits alone would allow indexing past both arrays.
+    let pairs = if backend == wgpu::Backend::Gl { 16 / 2 } else { profile.textures };
+    let per_stage = l.max_non_sampler_bindings / 2;
+    let uniforms = l.max_uniform_buffers_per_shader_stage.min(per_stage).saturating_sub(1).min(profile.uniforms);
+    let textures = l
+        .max_samplers_per_shader_stage
+        .min(l.max_sampled_textures_per_shader_stage)
+        .min(l.max_bindings_per_bind_group / 2)
+        .min(per_stage.saturating_sub(uniforms + 1))
+        .min(pairs);
+    crate::render::shader::BindingLimits { textures, uniforms }
 }
 
 impl Core {
@@ -98,6 +122,8 @@ impl Core {
         Rc::new(Self {
             #[cfg(feature = "extended-rendering")]
             first_provoking: first_provoking(device.adapter_info().backend),
+            #[cfg(feature = "extended-rendering")]
+            bindings: binding_limits(&device.limits(), device.adapter_info().backend),
             device,
             queue,
             unavailable,
@@ -385,6 +411,8 @@ impl WgpuRenderer {
             required_features: wgpu::Features::empty(),
             required_limits: wgpu::Limits {
                 max_vertex_buffers: adapter.limits().max_vertex_buffers.min(16),
+                #[cfg(feature = "extended-rendering")]
+                max_uniform_buffers_per_shader_stage: adapter.limits().max_uniform_buffers_per_shader_stage.min(13),
                 ..wgpu::Limits::default()
             },
             experimental_features: wgpu::ExperimentalFeatures::disabled(),

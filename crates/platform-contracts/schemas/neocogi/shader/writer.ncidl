@@ -34,7 +34,7 @@ interface IShaderEmission: IRenderOutcome {
     fn target(&self) -> ComResult<ShaderTarget, Status>;
     /// Independently owned UTF-8 or little-endian SPIR-V words, without an entry name.
     fn code(&self) -> ComResult<ComArc<INcBytes>, Status>;
-    /// Requires offset zero and capacity equal to the number of selected GLSL bindings, at most eight.
+    /// Requires offset zero and capacity equal to the selected GLSL binding count, at most 28 per stage.
     /// Writes one row per binding. Other targets require zero capacity and return no rows.
     fn names(&self, out: &mut [ShaderBindingName]) -> ComResult<(), Status>;
 }

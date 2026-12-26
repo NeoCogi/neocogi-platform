@@ -1628,3 +1628,32 @@ fn uncertain_completion_submit_drains_before_destroying_objects() {
     let mut next = CompletionFence::insert(core).unwrap();
     assert!(next.wait(5_000_000_000).unwrap());
 }
+
+/// Public bindings fit both stages, their private blocks and all four
+/// color outputs even when the per-type and combined limits disagree.
+#[cfg(feature = "extended-rendering")]
+#[test]
+fn descriptor_counts_include_both_stages_and_private_blocks() {
+    use crate::render::shader::BindingLimits;
+    let mut l = vk::PhysicalDeviceLimits {
+        max_per_stage_resources: 128,
+        max_per_stage_descriptor_uniform_buffers: 13,
+        max_descriptor_set_uniform_buffers: 26,
+        max_per_stage_descriptor_samplers: 16,
+        max_per_stage_descriptor_sampled_images: 16,
+        max_descriptor_set_samplers: 32,
+        max_descriptor_set_sampled_images: 32,
+        ..Default::default()
+    };
+    assert_eq!(descriptor_limits(&l), BindingLimits::profile(true));
+    l.max_per_stage_descriptor_uniform_buffers = 12;
+    l.max_descriptor_set_samplers = 31;
+    assert_eq!(descriptor_limits(&l), BindingLimits { uniforms: 11, textures: 15 });
+    l.max_descriptor_set_uniform_buffers = 19;
+    l.max_descriptor_set_sampled_images = 25;
+    assert_eq!(descriptor_limits(&l), BindingLimits { uniforms: 8, textures: 12 });
+    l.max_per_stage_resources = 32;
+    assert_eq!(descriptor_limits(&l), BindingLimits { uniforms: 8, textures: 9 });
+    l.max_per_stage_resources = 4;
+    assert_eq!(descriptor_limits(&l), BindingLimits { uniforms: 0, textures: 0 });
+}

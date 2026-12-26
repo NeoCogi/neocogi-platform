@@ -35,6 +35,10 @@ pub struct Preparation<'a> {
     executor: &'a mut Executor,
 }
 impl NativeResources for Backend {
+    #[cfg(feature = "extended-rendering")]
+    fn binding_limits(core: &Self::Core) -> crate::render::shader::BindingLimits {
+        core.bindings
+    }
     fn interstage_components(core: &Self::Core) -> (u32, u32) {
         let n = core.device.limits().max_inter_stage_shader_variables.saturating_mul(4);
         (n, n)

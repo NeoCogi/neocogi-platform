@@ -1,9 +1,9 @@
-699
+698
 entry vs stage 0 target 2
 in 0 0 3 1
 in 1 0 2 1
 out 0 0 2 1
-uniform 0 64 nc_block_0_0
+uniform 0 64 nc_vs_ubo_0
 #version 300 es
 precision highp float;
 precision highp int;
@@ -14,7 +14,7 @@ struct nc_s2 {
 vec4 m0;
 vec2 m1;
 };
-layout(std140) uniform nc_block_0_0 { nc_s0 nc_u_0_0; };
+layout(std140) uniform nc_vs_ubo_0 { nc_s0 nc_u_0_0; };
 layout(location=0) in vec3 nc_attribute0;
 layout(location=1) in vec2 nc_attribute1;
 out vec2 nc_varying_0;

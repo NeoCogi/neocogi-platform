@@ -710,6 +710,7 @@ fn generated_wgsl_passes_native_module_validation() {
     for (stage, entry) in [(GpuShaderStage::Vertex, "vs"), (GpuShaderStage::Fragment, "fs")] {
         programs.push((PACKED_IO.into(), stage, entry));
         programs.push((MATRIX_IO.into(), stage, entry));
+        programs.push((neocogi_platform_contracts::render::shader::testing::binding_source(16, 12), stage, entry));
         if stage == GpuShaderStage::Fragment {
             for name in ["fs", "whole", "empty"] {
                 programs.push((READS.into(), stage, name));
@@ -974,5 +975,44 @@ fn selected_fragment_builtins_survive_report_import() {
         }
         let shader = compile_report(target, GpuShaderStage::Vertex, "vs", TRIANGLE);
         assert!(!shader.fragment_position && !shader.front_facing);
+    }
+}
+
+/// Exercise both profiles through static and generated V2 writers. The
+/// original module declares both stages in reverse slot order.
+#[test]
+fn binding_namespaces_admit_exactly_the_profile() {
+    use neocogi_platform_contracts::render::shader::{BindingLimits, testing::binding_source};
+    let limits = BindingLimits::profile(cfg!(feature = "extended-rendering"));
+    let source = binding_source(limits.textures, limits.uniforms);
+    for target in targets() {
+        for (stage, entry) in [(GpuShaderStage::Vertex, "vs"), (GpuShaderStage::Fragment, "fs")] {
+            let shader = compile_report(target, stage, entry, &source);
+            assert_eq!(shader.textures.len(), limits.textures as usize);
+            assert_eq!(shader.uniforms.len(), limits.uniforms as usize);
+            assert_eq!(compile(target, stage, &source, entry).code, shader.code);
+            validate(&shader);
+            for (i, t) in shader.textures.iter().enumerate() {
+                assert_eq!(t.slot, i as u32);
+                if target == ShaderTarget::GlslEs300 {
+                    assert_eq!(t.gl_name.as_ref().unwrap(), &format!("nc_{entry}_tex_{i}"));
+                }
+            }
+            for (i, u) in shader.uniforms.iter().enumerate() {
+                assert_eq!(u.slot, i as u32);
+                if target == ShaderTarget::GlslEs300 {
+                    assert_eq!(u.gl_block.as_ref().unwrap(), &format!("nc_{entry}_ubo_{i}"));
+                }
+            }
+        }
+        let compiler = Compiler::new(target).unwrap();
+        for bad in [
+            binding_source(limits.textures + 1, limits.uniforms),
+            binding_source(limits.textures, limits.uniforms + 1),
+            source.replace("vertextex1 vertex 1)", "vertextex1 vertex 0)"),
+            source.replace("fragmentblock1 U fragment 1)", "fragmentblock1 U fragment 0)"),
+        ] {
+            assert!(compiler.compile(GpuShaderStage::Vertex, &bad, "vs", MAX_SHADER_ARTIFACT_BYTES).is_err());
+        }
     }
 }

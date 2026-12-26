@@ -446,7 +446,7 @@ struct GpuVertexAttribute {
 struct GpuShaderBinding {
     /// Stage consuming this input.
     stage: GpuShaderStage,
-    /// Uniform slot below four or texture slot below four.
+    /// Stage-local index below the reported limit for this binding kind.
     slot: u32,
     /// Uniform block with its reflected size, or sampled texture/sampler pair.
     kind: GpuBindingKind,

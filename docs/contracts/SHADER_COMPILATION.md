@@ -249,7 +249,11 @@ that entry's reachable functions. Helper expansion preserves the declared image
 identity when computing coordinates. Operand temporaries hold values only.
 Binding groups follow the renderer contract:
 vertex texture/sampler pairs use group 0, vertex uniforms 1, fragment pairs 2,
-fragment uniforms 3. Pair bindings are `2*slot` and `2*slot+1`; slots are below four.
+fragment uniforms 3. Pair bindings are `2*slot` and `2*slot+1`.
+Uniform bindings use `slot`. `BindingLimits::profile` defines independent
+zero-based counts per stage and class. The compact profile has four
+pairs and four blocks. Extended rendering has 16 pairs and 12 blocks.
+Check the device's [binding limits](GPU_RENDERING.md) at import.
 Stage-crossing resource use rejects.
 
 Admission checks the complete module, including unused structures/resources,
@@ -528,8 +532,10 @@ intermediate representations are not retained code and do not inflate this charg
 not a total compiler scratch/RSS, shader-time or native-device fault guarantee.
 
 Reflection has independent bounds of 16 attribute locations, 64 logical
-interstage leaves, four uniforms and four sampled pairs per stage. GL-only native names are bounded by the
-admitted GLSL length, with checked aggregate length bounded by eight such names.
+interstage leaves and one stage's binding counts from the compiler
+profile. The admitted GLSL length bounds each GL-only native name.
+The checked aggregate covers at most eight names in compact builds
+and 28 in extended builds.
 No new small name limit excludes existing long generated identifiers.
 
 The device operation gate encloses the complete transaction. Input bytes are
@@ -850,7 +856,9 @@ Ownership, bounds, scoping and type rules also require a program reader.
 
 A synchronous writer borrows the program, receives the remaining code quota
 and returns one owned outcome. GLSL link names use a bounded output of at most
-eight records keyed by stage, kind and slot. Other encodings return zero names.
+eight or 28 records keyed by stage, kind and slot. For example, vertex
+texture 13 is `nc_vs_tex_13` and fragment block 0 is `nc_fs_ubo_0`.
+Other encodings return zero names.
 The COM compiler binds one `IShaderWriterV2` after checking both target
 and program revision. It repeats this check before every emission, including
 later compilations on the same instance. `IShaderProgramV2`, the writer
@@ -958,7 +966,9 @@ Wire bytes and decoded rows are each limited to 64 MiB. Conversion scratch
 is bounded separately by the largest table's ABI payload. These limits
 exclude allocator overhead, validation workspace and emitted code. V2 accepts
 at most 100,000 types, 256 original declarations, 64 fields per structure,
-eight selected resources and 128 entry bytes. The lowered local, expression
+eight selected resources in compact builds or 28 in extended builds,
+and 128 entry bytes. Selection remaps up to 56 module resources before
+building a stage-local use mask. The lowered local, expression
 and statement tables each admit up to 1,048,576 rows subject to the byte
 bounds. Operand slots cannot outnumber expressions. The lowered tree depth
 limit is 2,048 including the root statement. The source parser and optimizer

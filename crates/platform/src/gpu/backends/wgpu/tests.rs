@@ -312,3 +312,24 @@ fn flat_inputs_follow_the_selected_adapter() {
         assert!(first_provoking(backend));
     }
 }
+
+/// The GL adapter flattens both stages into one set of sixteen slots.
+/// The public counts also leave room for one private block in each stage.
+#[cfg(feature = "extended-rendering")]
+#[test]
+fn binding_counts_fit_device_and_adapter_tables() {
+    use crate::render::shader::BindingLimits;
+    use wgpu::Backend::{Gl, Vulkan};
+    let mut limits = wgpu::Limits::default();
+    assert_eq!(binding_limits(&limits, Vulkan), BindingLimits { textures: 16, uniforms: 11 });
+    assert_eq!(binding_limits(&limits, Gl), BindingLimits { textures: 8, uniforms: 11 });
+    limits.max_uniform_buffers_per_shader_stage = 13;
+    assert_eq!(binding_limits(&limits, Vulkan), BindingLimits::profile(true));
+    limits.max_bindings_per_bind_group = 31;
+    assert_eq!(binding_limits(&limits, Vulkan), BindingLimits { textures: 15, uniforms: 12 });
+    limits.max_non_sampler_bindings = 39;
+    assert_eq!(binding_limits(&limits, Gl), BindingLimits { textures: 6, uniforms: 12 });
+    limits.max_samplers_per_shader_stage = 5;
+    limits.max_sampled_textures_per_shader_stage = 4;
+    assert_eq!(binding_limits(&limits, Vulkan), BindingLimits { textures: 4, uniforms: 12 });
+}

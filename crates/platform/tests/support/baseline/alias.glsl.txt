@@ -1,7 +1,7 @@
-598
+597
 entry fs stage 1 target 2
 out 0 0 4 1
-uniform 0 4480 nc_block_1_0
+uniform 0 4480 nc_fs_ubo_0
 #version 300 es
 precision highp float;
 precision highp int;
@@ -14,7 +14,7 @@ mat4x4 m0[64];
 vec4 m1[4];
 nc_s0 m2[4];
 };
-layout(std140) uniform nc_block_1_0 { nc_s1 nc_u_1_0; };
+layout(std140) uniform nc_fs_ubo_0 { nc_s1 nc_u_1_0; };
 layout(location=0) out vec4 nc_color0;
 vec4 nc_f1(vec4 v0) {
 vec4 v1[4] = (nc_u_1_0).m1;

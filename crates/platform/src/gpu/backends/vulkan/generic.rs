@@ -35,7 +35,33 @@ pub struct Preparation<'a> {
     /// Host-selected compatible render pass, borrowed only for native pipeline construction.
     pass: vk::RenderPass,
 }
+/// Each texture consumes two descriptors. Reserve four color outputs
+/// against the fragment resource budget and one private block per stage.
+#[cfg(feature = "extended-rendering")]
+fn descriptor_limits(l: &vk::PhysicalDeviceLimits) -> crate::render::shader::BindingLimits {
+    let profile = crate::render::shader::BindingLimits::profile(true);
+    let stage = l.max_per_stage_resources.saturating_sub(4);
+    let uniforms = l
+        .max_per_stage_descriptor_uniform_buffers
+        .min(l.max_descriptor_set_uniform_buffers / 2)
+        .min(stage)
+        .saturating_sub(1)
+        .min(profile.uniforms);
+    let textures = l
+        .max_per_stage_descriptor_samplers
+        .min(l.max_per_stage_descriptor_sampled_images)
+        .min(l.max_descriptor_set_samplers / 2)
+        .min(l.max_descriptor_set_sampled_images / 2)
+        .min(stage.saturating_sub(uniforms + 1) / 2)
+        .min(profile.textures);
+    crate::render::shader::BindingLimits { textures, uniforms }
+}
+
 impl NativeResources for Backend {
+    #[cfg(feature = "extended-rendering")]
+    fn binding_limits(core: &Self::Core) -> crate::render::shader::BindingLimits {
+        descriptor_limits(&core.limits)
+    }
     fn interstage_components(core: &Self::Core) -> (u32, u32) {
         (core.limits.max_vertex_output_components, core.limits.max_fragment_input_components)
     }

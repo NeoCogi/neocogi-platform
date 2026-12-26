@@ -600,6 +600,7 @@ pub(crate) fn primitive_block(gpu: &mut IRenderDeviceWrapper, resources: &ComArc
         gpu.pop(view.as_com_mut()).into_result().unwrap();
     }
     fetch_points(gpu, resources, &mut view);
+    all_bindings(gpu, resources, &mut view);
     gpu.end_view(view.as_com_mut()).into_result().unwrap();
     let block = gpu.take_block(frame.as_com_mut()).into_result().unwrap();
     gpu.end_frame(frame.as_com_mut()).into_result().unwrap();
@@ -620,6 +621,7 @@ pub(crate) fn assert_primitive_pixels(pixels: &[u8], first_provoking: bool) {
             5 => [64, 255, 255, 255],
             6 => [128, 255, 255, 255],
             7 => [0, 255, 0, 255],
+            23 => [64, 128, 64, 255],
             8..=15 if !first_provoking => [32, 255, 255, 255],
             40..=41 => [191, 255, 255, 255],
             42 if pixel[0] == 191 => [191, 255, 255, 255],
@@ -768,4 +770,88 @@ fn fetch_points(gpu: &mut IRenderDeviceWrapper, resources: &ComArc<IRenderResour
         gpu.bind_pipeline(view.as_com_mut(), pipeline.as_com_ref()).into_result().unwrap();
         gpu.draw_geometry(view.as_com_mut(), mesh.as_com_ref(), 0, count).into_result().unwrap();
     }
+}
+
+/// Fill the full granted layout. Each stage samples its own color and
+/// consumes a distinct uniform component. If the fragment base aliases
+/// the vertex range or a descriptor is missing the resulting pixel differs.
+#[cfg(all(test, feature = "extended-rendering"))]
+fn all_bindings(gpu: &mut IRenderDeviceWrapper, resources: &ComArc<IRenderResourcesAbi>, view: &mut ComBox<IRenderViewAbi>) {
+    use neocogi_com_sdk::ComOption;
+    let limits = gpu.capabilities().into_result().unwrap().limits().into_result().unwrap();
+    let textures = limits.textures_per_stage;
+    let uniforms = limits.uniform_blocks_per_stage;
+    assert!((8..=16).contains(&textures));
+    assert!((11..=12).contains(&uniforms));
+    assert_eq!(limits.total_bindings, 2 * (textures + uniforms));
+    eprintln!("granted bindings per stage: {textures} textures and {uniforms} public blocks");
+    let code = Bytes::source(crate::render::shader::testing::binding_source(textures, uniforms).into_bytes());
+    let vs = gpu
+        .create_shader(
+            resources.as_com_ref(),
+            GpuShaderStage::Vertex,
+            code.as_com_ref(),
+            NcCopyFromBufferOffset::new(0, b"vs"),
+        )
+        .unwrap();
+    let fs = gpu
+        .create_shader(
+            resources.as_com_ref(),
+            GpuShaderStage::Fragment,
+            code.as_com_ref(),
+            NcCopyFromBufferOffset::new(0, b"fs"),
+        )
+        .unwrap();
+    let sampler = gpu.create_sampler(resources.as_com_ref(), GpuSamplerDesc::default()).into_result().unwrap();
+    let mut bindings = Vec::new();
+    let mut images = Vec::new();
+    let mut buffers = Vec::new();
+    for (stage, pixel, tint) in [
+        (GpuShaderStage::Vertex, [64, 0, 0, 0], [0.0f32, 0.0, 0.25, 0.0]),
+        (GpuShaderStage::Fragment, [0, 128, 0, 0], [0.0, 0.0, 0.0, 1.0]),
+    ] {
+        let image = gpu
+            .create_texture(
+                resources.as_com_ref(),
+                GpuTextureDesc::sampled_2d(Size { width: 1, height: 1 }, GpuTextureFormat::Rgba8Unorm, GpuBufferUpdate::Static),
+                ComOption::Some(Bytes::source(pixel.to_vec()).as_com_ref()),
+            )
+            .into_result()
+            .unwrap();
+        for slot in 0..textures {
+            gpu.bind_texture(view.as_com_mut(), stage, slot, image.as_com_ref(), sampler.as_com_ref())
+                .into_result()
+                .unwrap();
+            bindings.push(GpuShaderBinding {
+                stage,
+                slot,
+                kind: GpuBindingKind::SampledTexture,
+            });
+        }
+        images.push(image);
+        let bytes = tint.into_iter().flat_map(f32::to_ne_bytes).collect::<Vec<_>>();
+        let buffer = super::bind_uniform(gpu, resources.as_com_ref(), view, stage, 0, &bytes).unwrap();
+        for slot in 0..uniforms {
+            gpu.bind_uniform_buffer(view.as_com_mut(), stage, slot, buffer.as_com_ref(), 0, 16)
+                .into_result()
+                .unwrap();
+            bindings.push(GpuShaderBinding {
+                stage,
+                slot,
+                kind: GpuBindingKind::Uniform(16),
+            });
+        }
+        buffers.push(buffer);
+    }
+    let desc = PipelineDesc { bindings, ..Default::default() }.source().unwrap();
+    let pipeline = gpu
+        .create_pipeline(resources.as_com_ref(), desc.as_com_ref(), vs.as_com_ref(), fs.as_com_ref())
+        .into_result()
+        .unwrap();
+    gpu.bind_pipeline(view.as_com_mut(), pipeline.as_com_ref()).into_result().unwrap();
+    gpu.push_clip(view.as_com_mut(), Rect { x: 7, y: 2, width: 1, height: 1 })
+        .into_result()
+        .unwrap();
+    gpu.draw(view.as_com_mut(), 3, 1, 0).into_result().unwrap();
+    gpu.pop(view.as_com_mut()).into_result().unwrap();
 }

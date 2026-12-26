@@ -119,3 +119,44 @@ pub fn valid_mixed_module() -> String {
         "(module {SELECTED} (texture t fragment 0) (fragment outside () (returns vec4 (location 0)) (let size (vec2 (dimensions t))) (return (/ (sample t (vec2 0.5)) (. size x)))))"
     )
 }
+
+/// Fill both stage-local namespaces, including the last original resource
+/// ordinal. The vertex contribution and the fragment contribution reach
+/// separate pixel channels in the shared hardware test.
+pub fn binding_source(textures: u32, uniforms: u32) -> String {
+    use std::fmt::Write;
+    let mut source = String::from("(module (struct U (value vec4)) (struct V (p vec4 (builtin position)) (c vec4 (location 0)))");
+    for stage in ["vertex", "fragment"] {
+        for i in (0..textures).rev() {
+            write!(source, " (texture {stage}tex{i} {stage} {i})").unwrap();
+        }
+        for i in (0..uniforms).rev() {
+            write!(source, " (uniform {stage}block{i} U {stage} {i})").unwrap();
+        }
+    }
+    for stage in ["vertex", "fragment"] {
+        if stage == "vertex" {
+            source.push_str(
+                " (vertex vs ((i u32 (builtin vertex_index))) (returns V)
+                (let p ((array vec2 3) (vec2 -1.0 -1.0) (vec2 3.0 -1.0) (vec2 -1.0 3.0)))",
+            );
+        } else {
+            source.push_str(" (fragment fs ((v V)) (returns vec4 (location 0))");
+        }
+        source.push_str(" (var colors vec4 (vec4 0.0)) (var tints vec4 (vec4 0.0))");
+        for i in 0..textures {
+            write!(source, " (set colors (+ colors (sample-level {stage}tex{i} (vec2 0.5) 0.0)))").unwrap();
+        }
+        for i in 0..uniforms {
+            write!(source, " (set tints (+ tints (. {stage}block{i} value)))").unwrap();
+        }
+        write!(source, " (let total (+ (/ colors {textures}.0) (/ tints {uniforms}.0)))").unwrap();
+        source.push_str(if stage == "vertex" {
+            " (return (V (vec4 (index p i) 0.5 1.0) total)))"
+        } else {
+            " (return (+ total (. v c))))"
+        });
+    }
+    source.push(')');
+    source
+}

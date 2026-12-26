@@ -1,9 +1,9 @@
-786
+773
 entry fs stage 1 target 2
 in 0 0 2 1
 out 0 0 4 1
-uniform 0 16 nc_block_1_0
-texture 0 nc_texture_1_0
+uniform 0 16 nc_fs_ubo_0
+texture 0 nc_fs_tex_0
 #version 300 es
 precision highp float;
 precision highp int;
@@ -14,15 +14,15 @@ struct nc_s2 {
 vec4 m0;
 vec2 m1;
 };
-layout(std140) uniform nc_block_1_0 { nc_s1 nc_u_1_0; };
-uniform sampler2D nc_texture_1_0;
+layout(std140) uniform nc_fs_ubo_0 { nc_s1 nc_u_1_0; };
+uniform sampler2D nc_fs_tex_0;
 in vec2 nc_varying_0;
 layout(location=0) out vec4 nc_color0;
 vec4 nc_f0(vec2 v0) {
 ivec2 nc_t0 = ivec2(0);
 vec4 nc_t1 = vec4(0.0);
-if (all(lessThan(uvec2(nc_t0), uvec2(textureSize(nc_texture_1_0, 0))))) { nc_t1 = texelFetch(nc_texture_1_0, ivec2(nc_t0), 0); }
-return (textureLod(nc_texture_1_0, v0, 0.0) + (nc_t1 * vec4(0.00001)));
+if (all(lessThan(uvec2(nc_t0), uvec2(textureSize(nc_fs_tex_0, 0))))) { nc_t1 = texelFetch(nc_fs_tex_0, ivec2(nc_t0), 0); }
+return (textureLod(nc_fs_tex_0, v0, 0.0) + (nc_t1 * vec4(0.00001)));
 }
 vec4 nc_f2(nc_s2 v0) {
 return (nc_f0((v0).m1) * (nc_u_1_0).m0);

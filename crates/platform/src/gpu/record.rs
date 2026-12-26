@@ -513,9 +513,9 @@ pub(crate) struct Recorder<B: crate::gpu::native::NativeResources> {
     ramp: Option<Ramp<B>>,
     /// Fixed sixteen slots, indexed by physical pipeline slot.
     instances: Vec<Option<BoundInstance>>,
-    /// At most four sampled slots per stage.
+    /// One weak sampled binding per available stage slot.
     textures: Vec<BoundTexture>,
-    /// At most four weak uniform-buffer bindings per stage.
+    /// One weak uniform binding per available stage slot.
     uniforms: Vec<BoundUniform>,
     /// Commands already contain immutable resource versions and flattened bounds.
     commands: Vec<Command<B>>,
@@ -529,10 +529,14 @@ impl<B: crate::gpu::native::NativeResources> Recorder<B> {
     /// The frame counts the clear as attempted work before construction. The recorder reserves
     /// its command storage here. Color-only groups start with no commands.
     fn new(root: RenderViewRoot, domain: &Rc<ResourceGroup<B>>) -> Result<Self, NcStatus> {
+        let limits = B::binding_limits(&domain.target.core);
+        let texture_slots = 2 * limits.textures as usize;
+        let uniform_slots = 2 * limits.uniforms as usize;
         let bytes = std::mem::size_of::<Self>()
             + domain.account.limits.stack_depth as usize * std::mem::size_of::<crate::gpu::scope::ViewState>()
             + 16 * std::mem::size_of::<Option<BoundInstance>>()
-            + 8 * (std::mem::size_of::<BoundTexture>() + std::mem::size_of::<BoundUniform>());
+            + texture_slots * std::mem::size_of::<BoundTexture>()
+            + uniform_slots * std::mem::size_of::<BoundUniform>();
         let base = domain.account.pending(bytes)?;
         let stack = ViewStack::new(root, domain.account.limits.stack_depth)?;
         let mut result = Self {
@@ -549,8 +553,8 @@ impl<B: crate::gpu::native::NativeResources> Recorder<B> {
         };
         result.instances.try_reserve_exact(16).map_err(|_| NC_E_OUT_OF_MEMORY)?;
         result.instances.resize_with(16, || None);
-        result.textures.try_reserve_exact(8).map_err(|_| NC_E_OUT_OF_MEMORY)?;
-        result.uniforms.try_reserve_exact(8).map_err(|_| NC_E_OUT_OF_MEMORY)?;
+        result.textures.try_reserve_exact(texture_slots).map_err(|_| NC_E_OUT_OF_MEMORY)?;
+        result.uniforms.try_reserve_exact(uniform_slots).map_err(|_| NC_E_OUT_OF_MEMORY)?;
         if domain.permissions.initialize_depth {
             let charge = CommandCharge {
                 _charge: domain.account.pending(std::mem::size_of::<Command<B>>())?,
@@ -803,7 +807,7 @@ impl<B: crate::gpu::native::NativeResources> Recorder<B> {
         texture: ComRef<'_, IGpuTextureAbi>,
         sampler: ComRef<'_, IGpuSamplerAbi>,
     ) -> Result<(), NcStatus> {
-        stage_slot(stage, slot)?;
+        stage_slot(stage, slot, B::binding_limits(&self.domain.target.core).textures)?;
         let texture = resources.gpu_textures.binding(texture)?;
         let sampler = resources.samplers.binding(sampler)?;
         {
@@ -832,7 +836,7 @@ impl<B: crate::gpu::native::NativeResources> Recorder<B> {
         offset: u64,
         byte_len: u64,
     ) -> Result<(), NcStatus> {
-        stage_slot(stage, slot)?;
+        stage_slot(stage, slot, B::binding_limits(&self.domain.target.core).uniforms)?;
         if byte_len == 0 || byte_len > 16 * 1024 || !offset.is_multiple_of(256) {
             return Err(NC_E_INVALID_ARG);
         }
@@ -905,9 +909,9 @@ impl<B: crate::gpu::native::NativeResources> Recorder<B> {
         self.stack.info()
     }
 }
-/// Uniform and sampled slots share finite stage-local namespaces.
-fn stage_slot(stage: GpuShaderStage, slot: u32) -> Result<(), NcStatus> {
-    if !matches!(stage, GpuShaderStage::Vertex | GpuShaderStage::Fragment) || slot >= 4 {
+/// Uniform and sampled slots have separate finite stage-local namespaces.
+fn stage_slot(stage: GpuShaderStage, slot: u32, limit: u32) -> Result<(), NcStatus> {
+    if !matches!(stage, GpuShaderStage::Vertex | GpuShaderStage::Fragment) || slot >= limit {
         Err(NC_E_INVALID_ARG)
     } else {
         Ok(())

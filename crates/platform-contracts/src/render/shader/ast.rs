@@ -92,7 +92,7 @@ impl ProgramHeader {
         let mut size = ProgramStorage::default();
         size.charge::<ProgramTypeInfo>(self.type_count, 100_000)?;
         size.charge::<ProgramField>(self.field_count, DECLARATIONS * 64)?;
-        size.charge::<ProgramResource>(self.resource_count, 8)?;
+        size.charge::<ProgramResource>(self.resource_count, super::BindingLimits::profile(true).total())?;
         size.charge::<ProgramFunction>(self.function_count, DECLARATIONS)?;
         size.charge::<ProgramLocal>(self.local_count, MAX_NODES)?;
         size.charge::<ProgramStatement>(self.statement_count, MAX_NODES)?;
@@ -208,12 +208,12 @@ impl<'a> ProgramView<'a> {
 
     /// Admit a program for a specific writer. A standalone-only writer
     /// needs a directly addressable row for each declared varying.
-    pub fn for_writer(header: ProgramHeader, tables: &'a ProgramTables, packed_varyings: bool) -> Result<Self> {
+    pub fn for_writer(header: ProgramHeader, tables: &'a ProgramTables, extended: bool) -> Result<Self> {
         require(header == tables.header(header.stage, header.entry, header.original_function_count)?)?;
         let name = std::str::from_utf8(&tables.strings).map_err(|_| NC_E_INVALID_ARG)?;
         require(!name.as_bytes()[0].is_ascii_digit() && name.bytes().all(|b| b.is_ascii_alphanumeric() || b == b'_'))?;
         shape::validate(tables, &header)?;
-        layout::validate(tables, &header, packed_varyings)?;
+        layout::validate(tables, &header, extended)?;
         for &expression in &tables.expressions {
             expression::validate(tables, expression)?;
         }

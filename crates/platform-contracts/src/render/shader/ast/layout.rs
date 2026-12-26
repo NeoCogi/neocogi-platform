@@ -39,7 +39,7 @@ fn scalar(value: S) -> Result<()> {
 
 /// Verify interned type identity, byte offsets, strides, ordered declarations,
 /// stage-local storage and all direct bindings before checking expressions.
-pub(super) fn validate(t: &ProgramTables, h: &ProgramHeader, packed_varyings: bool) -> Result<()> {
+pub(super) fn validate(t: &ProgramTables, h: &ProgramHeader, extended: bool) -> Result<()> {
     let mut eligible = filled(t.types.len(), Uniform::default())?;
     let mut keys = Vec::new();
     keys.try_reserve_exact(t.types.len()).map_err(|_| NC_E_OUT_OF_MEMORY)?;
@@ -89,7 +89,7 @@ pub(super) fn validate(t: &ProgramTables, h: &ProgramHeader, packed_varyings: bo
                 let mut offset = 0;
                 let mut uniform = true;
                 let mut bindings = Interface {
-                    aggregates: packed_varyings,
+                    aggregates: extended,
                     ..Default::default()
                 };
                 for field in t.fields.get(fields..end).ok_or(NC_E_INVALID_ARG)? {
@@ -125,18 +125,21 @@ pub(super) fn validate(t: &ProgramTables, h: &ProgramHeader, packed_varyings: bo
     require(fields == t.fields.len())?;
     keys.sort_unstable();
     require(!keys.windows(2).any(|pair| pair[0] == pair[1]))?;
-    let mut slots = 0u8;
+    let limits = crate::render::shader::BindingLimits::profile(extended);
+    let mut slots = [0u16; 2];
     let mut previous = None;
     for r in &t.resources {
-        require(r.stage == h.stage && r.slot < 4 && r.symbol_ordinal < 16 && previous.is_none_or(|old| old < r.symbol_ordinal))?;
+        require(r.stage == h.stage && r.symbol_ordinal < 2 * limits.total() && previous.is_none_or(|old| old < r.symbol_ordinal))?;
         previous = Some(r.symbol_ordinal);
         let ty = t.types.get(r.type_id.index as usize).ok_or(NC_E_INVALID_ARG)?;
         require(ty.byte_len == r.byte_len && r.byte_len <= 16384)?;
         let texture = ty.kind == T::Texture;
         require(texture || eligible[r.type_id.index as usize].root)?;
-        let mask = 1 << (r.slot + if texture { 4 } else { 0 });
-        require(slots & mask == 0)?;
-        slots |= mask;
+        require(r.slot < if texture { limits.textures } else { limits.uniforms })?;
+        let mask = 1u16 << r.slot;
+        let occupied = &mut slots[usize::from(texture)];
+        require(*occupied & mask == 0)?;
+        *occupied |= mask;
     }
     // Original ordinals include declarations removed by reachability.
     let resources = previous.map_or(0, |last| last + 1);
@@ -148,7 +151,7 @@ pub(super) fn validate(t: &ProgramTables, h: &ProgramHeader, packed_varyings: bo
         let entry = i == h.entry.index as usize;
         require(t.kind(f.result_type) != T::Texture)?;
         let mut input = Interface {
-            aggregates: packed_varyings,
+            aggregates: extended,
             ..Default::default()
         };
         let mut previous = None;
@@ -165,11 +168,11 @@ pub(super) fn validate(t: &ProgramTables, h: &ProgramHeader, packed_varyings: bo
         }
         if entry {
             let mut output = Interface {
-                aggregates: packed_varyings,
+                aggregates: extended,
                 ..Default::default()
             };
             output.field(t, f.result_type, f.result_binding.into(), h.stage, false)?;
-            if !packed_varyings {
+            if !extended {
                 require((input.locations | output.locations) <= u64::from(u16::MAX))?;
             }
             if h.stage == GpuShaderStage::Vertex {

@@ -20,6 +20,12 @@ pub trait NativeResources: Sized + 'static {
     fn interstage_components(_core: &Self::Core) -> (u32, u32) {
         (64, 64)
     }
+    /// Binding ceilings after reserving private resources. The default
+    /// covers compact executors and the deterministic CPU fixture.
+    fn binding_limits(_core: &Self::Core) -> crate::render::shader::BindingLimits {
+        crate::render::shader::BindingLimits::profile(cfg!(feature = "extended-rendering"))
+    }
+
     /// Hardware/context lifetime only; no renderer, resource map, channel endpoint or submitted work.
     type Core: 'static;
     /// Initialized native vertex/index allocation, independent of its source version.

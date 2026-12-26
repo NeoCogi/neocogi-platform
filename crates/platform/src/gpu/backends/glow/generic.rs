@@ -65,6 +65,10 @@ pub struct Preparation<'a> {
     executor: &'a mut Executor,
 }
 impl NativeResources for Backend {
+    #[cfg(feature = "extended-rendering")]
+    fn binding_limits(core: &Self::Core) -> crate::render::shader::BindingLimits {
+        core.bindings
+    }
     fn interstage_components(core: &Self::Core) -> (u32, u32) {
         core.interstage
     }
@@ -601,7 +605,7 @@ impl Executor {
         textures.try_reserve_exact(draw.textures.len()).map_err(|error| error.to_string())?;
         for binding in &draw.textures {
             textures.push((
-                unit(binding.stage, binding.slot),
+                texture_unit(binding.stage, binding.slot),
                 binding.texture.native(&mut preparation)?,
                 binding.sampler.native(&mut preparation)?,
                 binding.texture.receipt(),
@@ -611,7 +615,7 @@ impl Executor {
         uniforms.try_reserve_exact(draw.uniforms.len()).map_err(|error| error.to_string())?;
         for binding in &draw.uniforms {
             let (buffer, offset, len) = Self::uniform(&binding.data, &mut preparation)?;
-            uniforms.push((unit(binding.stage, binding.slot), buffer, offset, len));
+            uniforms.push((block_unit(binding.stage, binding.slot), buffer, offset, len));
         }
         Ok(PreparedDraw {
             pipeline,
@@ -857,14 +861,14 @@ impl Executor {
                         .gl
                         .get_uniform_block_index(raw, uniform.gl_block.as_deref().ok_or("GL uniform lacks its native name")?)
                     {
-                        self.gl.uniform_block_binding(raw, index, unit(shader.stage, uniform.slot));
+                        self.gl.uniform_block_binding(raw, index, block_unit(shader.stage, uniform.slot));
                     }
                 }
                 for texture in &shader.textures {
                     let location = self
                         .gl
                         .get_uniform_location(raw, texture.gl_name.as_deref().ok_or("GL sampler lacks its native name")?);
-                    self.gl.uniform_1_i32(location.as_ref(), unit(shader.stage, texture.slot) as i32);
+                    self.gl.uniform_1_i32(location.as_ref(), texture_unit(shader.stage, texture.slot) as i32);
                 }
             }
             self.gl.use_program(None);
@@ -1087,8 +1091,16 @@ impl Drop for Executor {
 }
 
 /// Flattens the bounded stage-local resource namespace into native GL binding indices.
-fn unit(stage: GpuShaderStage, slot: u32) -> u32 {
-    if stage == GpuShaderStage::Vertex { slot } else { 4 + slot }
+fn texture_unit(stage: GpuShaderStage, slot: u32) -> u32 {
+    let limits = crate::render::shader::BindingLimits::profile(cfg!(feature = "extended-rendering"));
+    if stage == GpuShaderStage::Vertex { slot } else { limits.textures + slot }
+}
+
+/// UBO indices are independent of sampler units. Keep every fragment
+/// block above the complete vertex block range.
+fn block_unit(stage: GpuShaderStage, slot: u32) -> u32 {
+    let limits = crate::render::shader::BindingLimits::profile(cfg!(feature = "extended-rendering"));
+    if stage == GpuShaderStage::Vertex { slot } else { limits.uniforms + slot }
 }
 /// Maps one admitted non-mip filter.
 fn filter(value: GpuFilter) -> u32 {

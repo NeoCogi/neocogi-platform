@@ -118,7 +118,7 @@ struct ShaderLocationInfo {
 struct ShaderUniformInfo {
     /// Selected graphics stage.
     stage: GpuShaderStage,
-    /// Stage-local slot below four.
+    /// Stage-local block slot, below twelve in the extended profile.
     slot: u32,
     /// Exact WGSL block size, at most 16 KiB.
     byte_len: u32,
@@ -128,7 +128,7 @@ struct ShaderUniformInfo {
 struct ShaderSampledTextureInfo {
     /// Selected graphics stage.
     stage: GpuShaderStage,
-    /// Stage-local paired slot below four.
+    /// Stage-local paired slot, below sixteen in the extended profile.
     slot: u32,
 }
 

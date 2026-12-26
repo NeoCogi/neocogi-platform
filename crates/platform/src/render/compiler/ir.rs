@@ -69,7 +69,7 @@ pub(crate) struct Resource {
     pub ty: Ty,
     /// The sole stage authorized to read this binding.
     pub stage: GpuShaderStage,
-    /// Portable stage-local slot, always below four.
+    /// Stage-local slot validated against its binding class.
     pub slot: u32,
     /// Declaration offset used for stage and pairing failures.
     pub offset: usize,

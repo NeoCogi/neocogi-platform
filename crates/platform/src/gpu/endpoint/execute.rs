@@ -193,6 +193,10 @@ impl NativeDevice {
         let core = self.driver.core_ref();
         let target = Backend::shader_target(core);
         validate_target(target, profile)?;
+        let bindings = Backend::binding_limits(core);
+        self.limits.textures_per_stage = bindings.textures;
+        self.limits.uniform_blocks_per_stage = bindings.uniforms;
+        self.limits.total_bindings = 2 * bindings.total();
         (self.limits.vertex_output_components, self.limits.fragment_input_components) =
             crate::render::compiler::variant::component_limits(target, Backend::interstage_components(core));
         Ok(ComBox::try_new(self)?)

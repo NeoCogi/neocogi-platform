@@ -192,9 +192,10 @@ fn reflection<const EXTENDED: bool>(
     {
         return Err(NC_E_INVALID_ARG);
     }
+    let limits = BindingLimits::profile(EXTENDED);
     let list = report.uniforms().into_result()?;
     let count = list.len().into_result()?;
-    if count > 4 {
+    if count > limits.uniforms {
         return Err(NC_E_OUT_OF_RANGE);
     }
     let mut uniforms = Vec::<Uniform>::new();
@@ -202,11 +203,11 @@ fn reflection<const EXTENDED: bool>(
     for index in 0..count {
         let item = list.get(index).into_result()?;
         let info = item.info().into_result()?;
-        if info.stage != stage || info.slot >= 4 || info.byte_len == 0 || info.byte_len > 16384 || uniforms.iter().any(|v| v.slot == info.slot) {
+        if info.stage != stage || info.slot >= limits.uniforms || info.byte_len == 0 || info.byte_len > 16384 || uniforms.iter().any(|v| v.slot == info.slot) {
             return Err(NC_E_INVALID_ARG);
         }
         let gl_block = if target == ShaderTarget::GlslEs300 {
-            Some(native_name(&item.glsl_block_name().into_result()?, name_limit, &mut names)?)
+            Some(native_name(&item.glsl_block_name().into_result()?, name_limit, limits.total(), &mut names)?)
         } else {
             None
         };
@@ -225,18 +226,18 @@ fn reflection<const EXTENDED: bool>(
     }
     let list = report.sampled_textures().into_result()?;
     let count = list.len().into_result()?;
-    if count > 4 {
+    if count > limits.textures {
         return Err(NC_E_OUT_OF_RANGE);
     }
     let mut textures = Vec::<SampledTexture>::new();
     for index in 0..count {
         let item = list.get(index).into_result()?;
         let info = item.info().into_result()?;
-        if info.stage != stage || info.slot >= 4 || textures.iter().any(|v| v.slot == info.slot) {
+        if info.stage != stage || info.slot >= limits.textures || textures.iter().any(|v| v.slot == info.slot) {
             return Err(NC_E_INVALID_ARG);
         }
         let gl_name = if target == ShaderTarget::GlslEs300 {
-            Some(native_name(&item.glsl_name().into_result()?, name_limit, &mut names)?)
+            Some(native_name(&item.glsl_name().into_result()?, name_limit, limits.total(), &mut names)?)
         } else {
             None
         };
@@ -252,12 +253,15 @@ fn reflection<const EXTENDED: bool>(
     Ok((inputs, outputs, uniforms, textures))
 }
 /// Native identifiers are bounded by admitted GLSL length, retaining long valid names.
-fn native_name(value: &ComArc<INcStringAbi>, limit: usize, total: &mut usize) -> Result<String, NcStatus> {
+fn native_name(value: &ComArc<INcStringAbi>, limit: usize, count: u32, total: &mut usize) -> Result<String, NcStatus> {
     let len = usize::try_from(value.byte_len()?).map_err(|_| NC_E_OUT_OF_RANGE)?;
     if len == 0 || len > limit {
         return Err(NC_E_OUT_OF_RANGE);
     }
-    *total = total.checked_add(len).filter(|v| *v <= limit.saturating_mul(8)).ok_or(NC_E_OUT_OF_RANGE)?;
+    *total = total
+        .checked_add(len)
+        .filter(|v| *v <= limit.saturating_mul(count as usize))
+        .ok_or(NC_E_OUT_OF_RANGE)?;
     let name = string(value, len)?;
     if !name
         .bytes()

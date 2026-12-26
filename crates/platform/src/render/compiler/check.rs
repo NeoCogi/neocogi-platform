@@ -186,7 +186,8 @@ impl Module {
         let mut module = Self::default();
 
         let mut bodies = Vec::new();
-        let mut slots = [[[false; 4]; 2]; 2];
+        let limits = crate::render::shader::BindingLimits::profile(cfg!(feature = "extended-rendering"));
+        let mut slots = [[0u16; 2]; 2];
         for node in &root.list()?[1..] {
             let values = node.list()?;
             if values.len() < 2 {
@@ -245,14 +246,12 @@ impl Module {
                     let ty = if uniform { module.ty(&values[2])? } else { Ty::Texture };
                     let stage = parse_stage(&values[if uniform { 3 } else { 2 }])?;
                     let slot = values[if uniform { 4 } else { 3 }].number()?;
-                    if slot >= 4
-                        || std::mem::replace(
-                            &mut slots[usize::from(stage == GpuShaderStage::Vertex)][usize::from(uniform)][slot as usize],
-                            true,
-                        )
-                    {
-                        return Err(node.error("duplicate resource binding or slot outside 0..4").into());
+                    let mask = &mut slots[usize::from(stage == GpuShaderStage::Vertex)][usize::from(uniform)];
+                    let limit = if uniform { limits.uniforms } else { limits.textures };
+                    if slot >= limit || *mask & (1u16 << slot) != 0 {
+                        return Err(node.error("duplicate resource binding or slot outside the stage limit").into());
                     }
+                    *mask |= 1u16 << slot;
                     if uniform && (!matches!(ty, Ty::Struct(_)) || !module.uniform_type(&ty, true) || module.layout(&ty).1 > 16384) {
                         return Err(node
                             .error("uniform requires a named structure with portable std140 layout and at most 16 KiB")

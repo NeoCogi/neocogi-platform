@@ -330,8 +330,10 @@ describes the per-stage packing checks.
 
 Current layouts allow 16 attributes, up to 16 streams and a highest
 element index of 0x00ff_ffff. The maximum logical stride is 252 bytes
-in compact builds and 2048 bytes with `extended-rendering`. Each stage exposes four
-texture and sampler pairs and four uniform blocks. Each block can bind up to
+in compact builds and 2048 bytes with `extended-rendering`. Compact builds expose four texture and sampler pairs and four uniform
+blocks per stage. Extended builds expose up to 16 pairs and 12 blocks
+per stage. Query `textures_per_stage` and `uniform_blocks_per_stage`
+on the actual device before choosing slots. Each block can bind up to
 16 KiB at a 256-byte aligned offset. The current target has one color slot
 and user images have one sample. Linear buffers and textures each have a
 64 MiB ceiling.
@@ -818,7 +820,7 @@ shares those same reservations. The [shader import rules](SHADER_COMPILATION.md#
 describe when each allocation is released. A successful compilation can still
 exceed the group's remaining space during import. Reflection is independently
 bounded to 16 vertex attribute locations, up to 64 logical varyings in
-extended builds and four uniform or sampled slots per stage. Generated GLSL checks the output budget before growing its storage.
+extended builds and the shader profile's per-stage binding counts. Generated GLSL checks the output budget before growing its storage.
 Exhausted quota returns `NC_E_OUT_OF_RANGE`. Failed bounded allocation
 returns `NC_E_OUT_OF_MEMORY`. Compiler scratch has separate structural limits.
 
@@ -831,12 +833,33 @@ Unknown wire tags and factor values return `NC_E_INVALID_TAG` at the generated
 COM boundary before native mapping or pipeline publication.
 
 Binding groups are 0 for vertex sampled pairs, 1 for vertex uniforms, 2 for
-fragment sampled pairs and 3 for fragment uniforms. There are four slots per
-stage/class. Vertex and fragment modules may be compiled independently. Both
+fragment sampled pairs and 3 for fragment uniforms. Slots start at zero in each stage and class. Vertex and fragment modules may be compiled independently. Both
 may use uniform slot zero in the same pipeline. GLSL block names and their
 global member names include the stage and slot. A sampled slot uses texture binding `2*slot` and sampler binding
 `2*slot+1`. Uniform binding equals slot. Only GL reflection supplies generated native block and sampler names; non-GL
 items expose their portable slot/layout metadata without native names.
+
+`total_bindings` counts logical pipeline rows. Each pair counts once.
+With both stages full the upper bound is 16 rows in compact builds
+and 56 in extended builds. Extended GL uses texture units 0–15 and
+16–31, and block indices 0–11 and 12–23 for vertex and fragment
+respectively. Compact GL uses 0–3 and 4–7 for each class. GL checks
+the stage and combined limits of the selected context.
+
+Extended Vulkan and wgpu reserve one private uniform descriptor per
+stage for metadata at binding 12. A device with 12 uniform buffers
+per stage can grant 11 public blocks. Vulkan accounts for both
+descriptor sets of each class and the total stage resource budget.
+wgpu uses the limits granted at device creation. Its GL adapter in
+wgpu-hal 30 has 16 shared texture and sampler slots across both stages,
+so it grants at most eight pairs per stage. The draw test fills both
+stages together and reads back a pixel with separate contributions
+from each of the four binding groups.
+
+An extended shader can compile offline and still fail device import
+with `NC_E_OUT_OF_RANGE` when it requires a higher slot. Binding the
+first unavailable slot to a view returns `NC_E_INVALID_ARG` and rejects
+that recording session.
 
 `GpuShaderBinding` combines stage and slot with `GpuBindingKind::Uniform(u32)`
 or `SampledTexture`. Only uniform bindings carry a byte length, which must match

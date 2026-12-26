@@ -6,6 +6,7 @@ use neocogi_com_sdk::NC_E_OUT_OF_RANGE;
 /// These are ceilings of the current portable layout and compiler. A backend
 /// with more hardware slots cannot expose them until the writer can address them.
 pub(super) fn limits(max_2d: u32) -> GpuLimits {
+    let bindings = crate::render::shader::BindingLimits::profile(cfg!(feature = "extended-rendering"));
     GpuLimits {
         attributes: 16,
         streams: 16,
@@ -13,9 +14,9 @@ pub(super) fn limits(max_2d: u32) -> GpuLimits {
         max_element_index: (1 << 24) - 1,
         vertex_output_components: 64,
         fragment_input_components: 64,
-        textures_per_stage: 4,
-        uniform_blocks_per_stage: 4,
-        total_bindings: 16,
+        textures_per_stage: bindings.textures,
+        uniform_blocks_per_stage: bindings.uniforms,
+        total_bindings: 2 * bindings.total(),
         uniform_bytes: 16 * 1024,
         uniform_alignment: 256,
         // A 1-pixel high RGBA8 image must still fit the allocation policy.

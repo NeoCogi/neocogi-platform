@@ -114,6 +114,10 @@ fn mapped<T: Copy>(map: &[Option<T>], index: u32) -> Result<T> {
         .ok_or_else(|| CompileError::Invalid("missing selected declaration".into()))
 }
 
+/// Resources from both stages share one declaration ordinal space before
+/// selecting the entry and removing unreachable rows.
+const MODULE_RESOURCES: usize = 2 * crate::render::shader::BindingLimits::profile(cfg!(feature = "extended-rendering")).total() as usize;
+
 /// Map from each complete module declaration to its retained ID if reachable.
 struct Selection<'a> {
     /// Post-optimization generation, still in source order.
@@ -123,7 +127,7 @@ struct Selection<'a> {
     /// Dependency-ordered semantic type ID map.
     types: Vec<Option<TypeId>>,
     /// Selected resources keep their original relative order.
-    resources: [Option<ResourceId>; 16],
+    resources: [Option<ResourceId>; MODULE_RESOURCES],
     /// Call sites can only refer to already emitted functions.
     functions: [Option<FunctionId>; MAX_DECLARATIONS],
 }
@@ -135,7 +139,7 @@ impl Selection<'_> {
         let mut used = Vec::new();
         reserve(&mut used, t.types.len())?;
         used.resize(t.types.len(), false);
-        let mut resources = [false; 16];
+        let mut resources = [false; MODULE_RESOURCES];
         for &index in order {
             let f = t.functions[index];
             used[f.result_type.index as usize] = true;
@@ -276,7 +280,7 @@ pub(super) fn freeze(src: &ProgramTables, index: usize, stage: GpuShaderStage, n
         src,
         dst: ProgramTables::default(),
         types: Vec::new(),
-        resources: [None; 16],
+        resources: [None; MODULE_RESOURCES],
         functions: [None; MAX_DECLARATIONS],
     };
     selection.declarations(&order)?;

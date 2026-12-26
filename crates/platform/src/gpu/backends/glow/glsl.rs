@@ -12,13 +12,18 @@ struct Glsl {
     layout: crate::render::compiler::variant::Layout,
 }
 
+/// Explicit stage prefixes keep both declarations active in one program.
+fn prefix(stage: GpuShaderStage) -> &'static str {
+    if stage == GpuShaderStage::Vertex { "vs" } else { "fs" }
+}
+
 /// Stage-distinct block names are part of the compiler's native reflection contract.
 pub(crate) fn block_name(r: &ProgramResource) -> String {
-    format!("nc_block_{}_{}", r.stage.raw(), r.slot)
+    format!("nc_{}_ubo_{}", prefix(r.stage), r.slot)
 }
 /// Texture and implicit sampler become one native ES300 sampler.
 pub(crate) fn texture_name(r: &ProgramResource) -> String {
-    format!("nc_texture_{}_{}", r.stage.raw(), r.slot)
+    format!("nc_{}_tex_{}", prefix(r.stage), r.slot)
 }
 
 /// Lower a borrowed program with an exact upper bound on code bytes.

@@ -4,7 +4,7 @@ struct ProgramResource {
     type_id: TypeId,
     /// Graphics stage of the selected entry.
     stage: GpuShaderStage,
-    /// Stage-local slot below four, separate for blocks and sampled pairs.
+    /// Stage-local slot, separate for blocks and sampled pairs.
     slot: u32,
     /// Portable size in bytes, zero for non-storable types.
     byte_len: u32,

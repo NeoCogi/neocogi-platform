@@ -286,6 +286,15 @@ impl<B: NativeResources, D: Driver<B>> IRenderEncoder for Device<B, D> {
                 }
                 let charge = domain.account.bytes(prepared.byte_len())?;
                 let artifact = prepared.copy()?;
+                // An offline compiler can accept more slots than the
+                // physical device grants after private reservations.
+                #[cfg(feature = "extended-rendering")]
+                {
+                    let limits = B::binding_limits(&domain.target.core);
+                    if artifact.uniforms.iter().any(|u| u.slot >= limits.uniforms) || artifact.textures.iter().any(|t| t.slot >= limits.textures) {
+                        return Err(NC_E_OUT_OF_RANGE.into());
+                    }
+                }
                 #[cfg(feature = "extended-rendering")]
                 let compilation = ShaderCompilation {
                     header: prepared.header(),

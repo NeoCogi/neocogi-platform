@@ -55,9 +55,9 @@ struct Effects {
     /// Callee-first summaries of derivatives and implicit samples.
     fragment: [bool; DECLARATIONS as usize],
     /// Resource declarations directly read anywhere in the closure.
-    used: u8,
+    used: u32,
     /// Textures which have a matching sampler operation.
-    sampled: u8,
+    sampled: u32,
 }
 
 /// Walk one tree in the active lexical environment. The explicit stack also

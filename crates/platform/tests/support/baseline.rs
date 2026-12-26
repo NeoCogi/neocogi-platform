@@ -1,4 +1,4 @@
-//! Byte-for-byte fixtures from d3cf102 with explicit unit point size and canonical ES varying names.
+//! Byte-for-byte fixtures from d3cf102 with explicit unit point size and canonical ES varying and resource names.
 //! Use the same independent expectations for the direct and generated COM paths.
 use super::*;
 use neocogi_platform_contracts::render::shader::ShaderCode;

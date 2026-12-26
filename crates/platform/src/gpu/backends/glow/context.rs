@@ -27,6 +27,9 @@ const WEBGL_LOSS_REASON: &str = "WebGL context was lost; recreate the driver and
 /// Actual context/device lifetime, independent of renderer state, input routing and cleanup transport.
 /// Allocations may retain this core after every renderer facade has been released.
 pub struct Core {
+    /// Public binding counts after checking stage and context limits.
+    #[cfg(feature = "extended-rendering")]
+    pub(super) bindings: crate::render::shader::BindingLimits,
     /// Separate shader interface limits from this selected context.
     pub(super) interstage: (u32, u32),
     /// Dispatch is kept beside its real physical lifetime; it is not itself the lifetime guard.
@@ -140,6 +143,28 @@ fn resolve(context: &ComArc<IGlesContextAbi>, name: &str) -> Result<*const std::
 }
 
 impl Core {
+    /// GLSL private values use ordinary uniforms. Public uniform blocks
+    /// and texture units therefore each have their own full stage range.
+    #[cfg(feature = "extended-rendering")]
+    fn binding_limits(gl: &glow::Context) -> crate::render::shader::BindingLimits {
+        let profile = crate::render::shader::BindingLimits::profile(true);
+        // SAFETY: the new context is current. Every queried limit is a
+        // scalar integer of the ES 3.0 and WebGL 2 core APIs.
+        let get = |name| unsafe { gl.get_parameter_i32(name).max(0) as u32 };
+        let textures = profile
+            .textures
+            .min(get(glow::MAX_VERTEX_TEXTURE_IMAGE_UNITS))
+            .min(get(glow::MAX_TEXTURE_IMAGE_UNITS))
+            .min(get(glow::MAX_COMBINED_TEXTURE_IMAGE_UNITS).saturating_sub(profile.textures));
+        let uniforms = profile
+            .uniforms
+            .min(get(glow::MAX_VERTEX_UNIFORM_BLOCKS))
+            .min(get(glow::MAX_FRAGMENT_UNIFORM_BLOCKS))
+            .min(get(glow::MAX_COMBINED_UNIFORM_BLOCKS) / 2)
+            .min(get(glow::MAX_UNIFORM_BUFFER_BINDINGS).saturating_sub(profile.uniforms));
+        crate::render::shader::BindingLimits { textures, uniforms }
+    }
+
     /// Called only as the dedicated, current generation is adopted. Query
     /// once so later link preparation never touches a disowned context.
     fn interstage_limits(gl: &glow::Context) -> (u32, u32) {
@@ -182,6 +207,8 @@ impl Core {
     fn from_current(gl: Rc<glow::Context>, context: ComArc<IGlesContextAbi>) -> Rc<Self> {
         Rc::new(Self {
             interstage: Self::interstage_limits(&gl),
+            #[cfg(feature = "extended-rendering")]
+            bindings: Self::binding_limits(&gl),
             gl,
             state: RefCell::new(State::Live(Physical { context })),
         })
@@ -347,6 +374,8 @@ impl Core {
         let gl = Rc::new(glow::Context::from_webgl2_context(context.clone()));
         let core = Rc::new(Self {
             interstage: Self::interstage_limits(&gl),
+            #[cfg(feature = "extended-rendering")]
+            bindings: Self::binding_limits(&gl),
             gl,
             state: RefCell::new(State::Live(Physical { context, loss })),
             _drawable: drawable,

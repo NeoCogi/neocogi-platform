@@ -2247,3 +2247,42 @@ fn failed_conversion_and_replaced_revisions_release_the_cache_budget() {
         assert!(device.live_bytes(factory.as_com_ref()).unwrap() < baseline);
     }
 }
+
+/// A failed command rejects the current view. Use a fresh frame per
+/// rejection so every boundary reaches its own class and stage check.
+#[test]
+fn first_missing_binding_in_each_stage_is_rejected() {
+    let mut device = new_device(ComArc::new(
+        neocogi_platform::render::compiler::CompilerObject::new(neocogi_platform::render::shader::ShaderTarget::Wgsl).unwrap(),
+    ));
+    let (_controller, factory) = resource_group(&mut device, RenderGroupLimits::default());
+    let limits = device.capabilities().into_result().unwrap().limits().into_result().unwrap();
+    let texture = device
+        .create_texture(
+            factory.as_com_ref(),
+            GpuTextureDesc::sampled_2d(Size { width: 1, height: 1 }, GpuTextureFormat::Rgba8Unorm, GpuBufferUpdate::Dynamic),
+            neocogi_com_sdk::ComOption::None,
+        )
+        .into_result()
+        .unwrap();
+    let sampler = device.create_sampler(factory.as_com_ref(), GpuSamplerDesc::default()).into_result().unwrap();
+    for stage in [GpuShaderStage::Vertex, GpuShaderStage::Fragment] {
+        for sampled in [true, false] {
+            let mut frame = device.begin_frame().into_result().unwrap();
+            let mut view = device.begin_view(frame.as_com_mut(), root(), factory.as_com_ref()).into_result().unwrap();
+            let status = if sampled {
+                let last = limits.textures_per_stage - 1;
+                device
+                    .bind_texture(view.as_com_mut(), stage, last, texture.as_com_ref(), sampler.as_com_ref())
+                    .into_result()
+                    .unwrap();
+                device.bind_texture(view.as_com_mut(), stage, last + 1, texture.as_com_ref(), sampler.as_com_ref())
+            } else {
+                let last = limits.uniform_blocks_per_stage - 1;
+                let buffer = crate::gpu::testing::bind_uniform(&mut device, factory.as_com_ref(), &mut view, stage, last, &[0; 16]).unwrap();
+                device.bind_uniform_buffer(view.as_com_mut(), stage, last + 1, buffer.as_com_ref(), 0, 16)
+            };
+            assert_eq!(status.into_result(), Err(NC_E_INVALID_ARG));
+        }
+    }
+}

@@ -88,10 +88,35 @@ impl IoLocation {
     }
 }
 
+/// Independent binding namespaces for one shader stage. The compiler
+/// enforces the selected profile and a device can reduce either count.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct BindingLimits {
+    /// Paired image and sampler locations, dense from zero.
+    pub textures: u32,
+    /// Uniform block locations, dense from zero.
+    pub uniforms: u32,
+}
+
+impl BindingLimits {
+    /// The extended profile addresses one complete ES 3.0 stage.
+    pub const fn profile(extended: bool) -> Self {
+        if extended {
+            Self { textures: 16, uniforms: 12 }
+        } else {
+            Self { textures: 4, uniforms: 4 }
+        }
+    }
+    /// Maximum expanded binding rows in a single selected entry.
+    pub const fn total(self) -> u32 {
+        self.textures + self.uniforms
+    }
+}
+
 /// Uniform metadata copied out of compiler IR before publication.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct Uniform {
-    /// Stage-local slot, below four.
+    /// Stage-local slot below the uniform block limit.
     pub slot: u32,
     /// Exact WGSL uniform byte length; native end padding is separate.
     pub byte_len: u32,
