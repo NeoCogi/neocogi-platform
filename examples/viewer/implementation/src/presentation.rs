@@ -267,7 +267,7 @@ impl Graphics {
         bindings.extend((0..2).map(|slot| GpuShaderBinding {
             stage: GpuShaderStage::Fragment,
             slot,
-            kind: GpuBindingKind::SampledTexture,
+            kind: GpuBindingKind::SampledTexture(GpuSampledType::FLOAT_2D),
         }));
         let mut pipeline = |front_face, cull| -> Result<ComBox<IGpuPipelineAbi>, RenderError> {
             let descriptor = PipelineDesc {
@@ -379,7 +379,7 @@ impl Graphics {
                 GpuShaderBinding {
                     stage: GpuShaderStage::Fragment,
                     slot: 1,
-                    kind: GpuBindingKind::SampledTexture,
+                    kind: GpuBindingKind::SampledTexture(GpuSampledType::FLOAT_2D),
                 },
             ],
             ..PipelineDesc::default()

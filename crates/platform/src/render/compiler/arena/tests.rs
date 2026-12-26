@@ -241,12 +241,42 @@ fn texture_array_admission_checks_declarations_and_every_element() {
     assert!(ProgramView::new(header, &t).is_ok());
     assert!(ProgramView::for_writer(header, &t, false).is_err());
     let kind = t.resources[0].type_id.index as usize;
-    assert_eq!(t.types[kind].kind, ProgramType::Texture { count: 3 });
-    for count in [0, 2, 4, 17, u32::MAX] {
-        t.types[kind].kind = ProgramType::Texture { count };
+    assert_eq!(
+        t.types[kind].kind,
+        ProgramType::Texture {
+            sampled: crate::render::abi::GpuSampledType::FLOAT_2D,
+            count: 3
+        }
+    );
+    use crate::render::abi::{GpuSampledType, GpuSampleType, GpuTextureDimension};
+    for sampled in [
+        GpuSampledType {
+            dimension: GpuTextureDimension::D3,
+            ..GpuSampledType::FLOAT_2D
+        },
+        GpuSampledType {
+            sample: GpuSampleType::Shadow,
+            ..GpuSampledType::FLOAT_2D
+        },
+        GpuSampledType {
+            sample: GpuSampleType(255),
+            ..GpuSampledType::FLOAT_2D
+        },
+    ] {
+        t.types[kind].kind = ProgramType::Texture { sampled, count: 3 };
         assert!(ProgramView::new(header, &t).is_err());
     }
-    t.types[kind].kind = ProgramType::Texture { count: 3 };
+    for count in [0, 2, 4, 17, u32::MAX] {
+        t.types[kind].kind = ProgramType::Texture {
+            sampled: crate::render::abi::GpuSampledType::FLOAT_2D,
+            count,
+        };
+        assert!(ProgramView::new(header, &t).is_err());
+    }
+    t.types[kind].kind = ProgramType::Texture {
+        sampled: crate::render::abi::GpuSampledType::FLOAT_2D,
+        count: 3,
+    };
     t.resources[2].slot = 14;
     assert!(ProgramView::new(header, &t).is_err());
     t.resources[2].slot = 0;

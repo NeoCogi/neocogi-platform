@@ -1300,7 +1300,7 @@ fn typed_binding_payloads_match_reflection_and_fail_without_leaking_quota() {
         kind: GpuBindingKind::Uniform(16),
     };
     let texture = GpuShaderBinding {
-        kind: GpuBindingKind::SampledTexture,
+        kind: GpuBindingKind::SampledTexture(GpuSampledType::FLOAT_2D),
         ..uniform
     };
     let baseline = device.live_bytes(factory.as_com_ref()).unwrap();
@@ -1340,6 +1340,26 @@ fn typed_binding_payloads_match_reflection_and_fail_without_leaking_quota() {
         ],
         vec![GpuShaderBinding { stage: GpuShaderStage::Vertex, ..uniform }, texture],
         vec![GpuShaderBinding { slot: 4, ..uniform }, texture],
+        vec![
+            uniform,
+            GpuShaderBinding {
+                kind: GpuBindingKind::SampledTexture(GpuSampledType {
+                    dimension: GpuTextureDimension::D3,
+                    ..GpuSampledType::FLOAT_2D
+                }),
+                ..texture
+            },
+        ],
+        vec![
+            uniform,
+            GpuShaderBinding {
+                kind: GpuBindingKind::SampledTexture(GpuSampledType {
+                    sample: GpuSampleType::Sint,
+                    ..GpuSampledType::FLOAT_2D
+                }),
+                ..texture
+            },
+        ],
         vec![uniform, texture, texture],
     ] {
         let description = PipelineDesc { bindings, ..Default::default() }.source().unwrap();
@@ -1837,5 +1857,62 @@ fn texture_patch_copies_active_rows_across_slices_and_preserves_captures() {
         }
         assert_eq!(texture.texture().unwrap().pixels().unwrap(), expected);
         assert_eq!(old.pixels().unwrap(), vec![55; len]);
+    }
+}
+
+/// Logical sampler completeness is independent of native image support.
+/// Enumerate every format and all filter combinations before a backend
+/// can substitute a widened or emulated storage encoding.
+#[cfg(feature = "extended-rendering")]
+#[test]
+fn sampled_types_and_filters_follow_logical_storage() {
+    use GpuTextureClass as Class;
+    use neocogi_com_sdk::ComOption;
+    for tag in 0..=GpuTextureFormat::Stencil8.0 {
+        let format = GpuTextureFormat(tag);
+        let info = format.info().unwrap();
+        let desc = GpuTextureDesc::sampled_2d(Size { width: 4, height: 4 }, format, GpuBufferUpdate::Static);
+        for compare in [false, true] {
+            for min_filter in [GpuFilter::Nearest, GpuFilter::Linear] {
+                for mag_filter in [GpuFilter::Nearest, GpuFilter::Linear] {
+                    for mipmap_filter in [GpuMipmapFilter::None, GpuMipmapFilter::Nearest, GpuMipmapFilter::Linear] {
+                        let sampler = GpuSamplerDesc {
+                            min_filter,
+                            mag_filter,
+                            mipmap_filter,
+                            compare: if compare { ComOption::Some(GpuCompare::Less) } else { ComOption::None },
+                            ..Default::default()
+                        };
+                        let nearest = min_filter == GpuFilter::Nearest && mag_filter == GpuFilter::Nearest && mipmap_filter != GpuMipmapFilter::Linear;
+                        let expected = match info.class {
+                            Class::Float if !compare && (nearest || info.filterable) => Some(GpuSampleType::Float),
+                            Class::Sint if !compare && nearest => Some(GpuSampleType::Sint),
+                            Class::Uint if !compare && nearest => Some(GpuSampleType::Uint),
+                            Class::Depth | Class::DepthStencil if compare => Some(GpuSampleType::Shadow),
+                            Class::Depth | Class::DepthStencil if nearest => Some(GpuSampleType::Depth),
+                            _ => None,
+                        };
+                        let actual = sampled_type(desc, desc.view(), sampler);
+                        assert_eq!(
+                            actual,
+                            expected
+                                .map(|sample| GpuSampledType { dimension: desc.dimension, sample })
+                                .ok_or(NC_E_INVALID_ARG),
+                            "{format:?} {sampler:?}"
+                        );
+                        let view = GpuTextureView {
+                            swizzle: [GpuSwizzle::One; 4],
+                            ..desc.view()
+                        };
+                        let swizzled = sampled_type(desc, view, sampler);
+                        if matches!(info.class, Class::Depth | Class::DepthStencil) {
+                            assert_eq!(swizzled, Err(NC_E_INVALID_ARG));
+                        } else {
+                            assert_eq!(swizzled, actual);
+                        }
+                    }
+                }
+            }
+        }
     }
 }

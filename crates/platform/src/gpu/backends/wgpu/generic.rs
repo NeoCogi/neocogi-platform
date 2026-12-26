@@ -830,7 +830,7 @@ impl Executor {
                             min_binding_size: NonZeroU64::new(u64::from(byte_len)),
                         },
                     });
-                } else if binding.kind == GpuBindingKind::SampledTexture && texture_group(binding.stage) == group as u32 {
+                } else if matches!(binding.kind, GpuBindingKind::SampledTexture(_)) && texture_group(binding.stage) == group as u32 {
                     entries.push(wgpu::BindGroupLayoutEntry {
                         binding: binding.slot * 2,
                         visibility,

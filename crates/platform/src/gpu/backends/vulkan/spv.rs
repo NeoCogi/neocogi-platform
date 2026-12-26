@@ -241,7 +241,7 @@ impl Writer<'_> {
         }
         let (op, args) = match t {
             Ty::Void => (Op::TypeVoid, vec![]),
-            Ty::Texture(_) => unreachable!("image types use native resource declarations"),
+            Ty::Texture(..) => unreachable!("image types use native resource declarations"),
             Ty::Scalar(Scalar::Bool) => (Op::TypeBool, vec![]),
             Ty::Scalar(Scalar::Float) => (Op::TypeFloat, vec![32]),
             Ty::Scalar(s) => (Op::TypeInt, vec![32, u32::from(*s == Scalar::Sint)]),

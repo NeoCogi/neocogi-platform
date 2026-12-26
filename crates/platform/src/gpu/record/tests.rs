@@ -943,7 +943,7 @@ fn sampled_and_uniform_versions_are_captured_per_draw() {
             GpuShaderBinding {
                 stage: GpuShaderStage::Fragment,
                 slot: 0,
-                kind: GpuBindingKind::SampledTexture,
+                kind: GpuBindingKind::SampledTexture(GpuSampledType::FLOAT_2D),
             },
         ],
     );
@@ -1133,7 +1133,7 @@ fn pending_draw_capacity_tracks_the_selected_binding_kinds() {
                 bindings.push(GpuShaderBinding {
                     stage,
                     slot: 0,
-                    kind: GpuBindingKind::SampledTexture,
+                    kind: GpuBindingKind::SampledTexture(GpuSampledType::FLOAT_2D),
                 });
             }
             let pipeline = make_pipeline(
@@ -2539,7 +2539,7 @@ fn mip_selection_reclaims_dropped_registrations_on_draw() {
         vec![GpuShaderBinding {
             stage,
             slot: 0,
-            kind: GpuBindingKind::SampledTexture,
+            kind: GpuBindingKind::SampledTexture(GpuSampledType::FLOAT_2D),
         }],
     );
     let desc = GpuTextureDesc {

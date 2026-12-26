@@ -44,7 +44,7 @@ impl Blocks {
             offset: field.offset,
             message: message.into(),
         };
-        if matches!(field.ty, Ty::Void | Ty::Texture(_)) {
+        if matches!(field.ty, Ty::Void | Ty::Texture(..)) {
             return Err(error("expected a uniform value type").into());
         }
         if claimed {

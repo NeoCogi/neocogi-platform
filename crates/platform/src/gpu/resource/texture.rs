@@ -43,6 +43,42 @@ pub(crate) fn texture_bytes(desc: GpuTextureDesc, supplied: bool) -> Result<usiz
 pub(crate) fn sampled_format(format: GpuTextureFormat, dimension: GpuTextureDimension, samples: u32) -> bool {
     matches!(format, GpuTextureFormat::Rgba8Unorm | GpuTextureFormat::Rgba8Srgb) && dimension == GpuTextureDimension::D2 && samples == 1
 }
+/// Classify the admitted storage and sampler once, before replacing a
+/// binding. Neither descriptor changes across uploads. This is independent
+/// of the eventual pipeline and its stage-local expected type.
+pub(crate) fn sampled_type(desc: GpuTextureDesc, view: GpuTextureView, state: GpuSamplerDesc) -> Result<GpuSampledType, NcStatus> {
+    let compare = matches!(state.compare, neocogi_com_sdk::ComOption::Some(_));
+    if !cfg!(feature = "extended-rendering") {
+        // Creation and import only admit RGBA8 2D color in this profile.
+        if compare {
+            return Err(NC_E_INVALID_ARG);
+        }
+        return Ok(GpuSampledType::FLOAT_2D);
+    }
+    use GpuTextureClass as Class;
+    let info = desc.format.info()?;
+    let sample = match (info.class, compare) {
+        (Class::Float, false) => GpuSampleType::Float,
+        (Class::Sint, false) => GpuSampleType::Sint,
+        (Class::Uint, false) => GpuSampleType::Uint,
+        (Class::Depth | Class::DepthStencil, _) => {
+            // A scalar sample has no color channels to remap.
+            if view.swizzle != GpuTextureView::IDENTITY {
+                return Err(NC_E_INVALID_ARG);
+            }
+            if compare { GpuSampleType::Shadow } else { GpuSampleType::Depth }
+        }
+        (Class::Stencil, _) | (_, true) => return Err(NC_E_INVALID_ARG),
+    };
+    if !info.filterable
+        && !compare
+        && (state.min_filter != GpuFilter::Nearest || state.mag_filter != GpuFilter::Nearest || state.mipmap_filter == GpuMipmapFilter::Linear)
+    {
+        return Err(NC_E_INVALID_ARG);
+    }
+    Ok(GpuSampledType { dimension: desc.dimension, sample })
+}
+
 impl<B: NativeResources> TextureObject<B> {
     /// A complete provider is read only for the initial version.
     pub(crate) fn create(

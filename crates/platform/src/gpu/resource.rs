@@ -12,7 +12,7 @@ mod mapping;
 pub(crate) mod metadata;
 mod texture;
 pub(crate) use texture::{TextureObject, TextureUpload, texture_bytes};
-pub(crate) use texture::sampled_format;
+pub(crate) use texture::{sampled_format, sampled_type};
 mod storage;
 pub(crate) use storage::ContentKey;
 use storage::VersionedStorage;

@@ -111,7 +111,7 @@ impl Dialect for Writer<'_, Glsl> {
             }
             Ty::Struct(i) => format!("nc_s{i}"),
             Ty::Void => "void".into(),
-            Ty::Texture(_) => unreachable!("opaque image type cannot be emitted as a value"),
+            Ty::Texture(..) => unreachable!("opaque image type cannot be emitted as a value"),
         }
     }
     /// Variable/member declarations avoid invalid GLSL `T[N] name` syntax.
@@ -137,7 +137,7 @@ impl Dialect for Writer<'_, Glsl> {
                 self.m.members(*i).iter().map(|f| self.zero(self.m.ty(f.type_id))).collect::<Vec<_>>().join(",")
             ),
             Ty::Void => String::new(),
-            Ty::Texture(_) => unreachable!("opaque image has no zero initializer"),
+            Ty::Texture(..) => unreachable!("opaque image has no zero initializer"),
         }
     }
     fn preamble(&mut self, entry: ProgramFunction) {
@@ -166,7 +166,7 @@ impl Dialect for Writer<'_, Glsl> {
         for &r in self.m.bindings() {
             let name = self.resource_name(r);
             let ty = self.m.ty(r.type_id);
-            if matches!(ty, Ty::Texture(_)) {
+            if matches!(ty, Ty::Texture(..)) {
                 let precision = if cfg!(feature = "extended-rendering") { "highp " } else { "" };
                 self.line(format!("uniform {precision}sampler2D {name};"));
             } else {

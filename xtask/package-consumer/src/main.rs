@@ -57,7 +57,7 @@ fn typed_pipeline_contract() {
             abi::GpuShaderBinding {
                 stage: abi::GpuShaderStage::Fragment,
                 slot: 0,
-                kind: abi::GpuBindingKind::SampledTexture,
+                kind: abi::GpuBindingKind::SampledTexture(abi::GpuSampledType::FLOAT_2D),
             },
         ],
         ..Default::default()
@@ -89,7 +89,10 @@ fn typed_pipeline_contract() {
             gpu_contracts::GpuShaderBinding {
                 stage: gpu_contracts::GpuShaderStage::Fragment,
                 slot: 0,
-                kind: gpu_contracts::GpuBindingKind::SampledTexture
+                kind: gpu_contracts::GpuBindingKind::SampledTexture(gpu_contracts::GpuSampledType {
+                    dimension: gpu_contracts::GpuTextureDimension::D2,
+                    sample: gpu_contracts::GpuSampleType::Float,
+                })
             },
         ]
     );

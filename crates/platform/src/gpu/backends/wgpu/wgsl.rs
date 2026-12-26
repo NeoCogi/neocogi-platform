@@ -108,7 +108,7 @@ impl Dialect for Writer<'_, Wgsl> {
             }
             Ty::Struct(i) => format!("nc_s{i}"),
             Ty::Void => "void".into(),
-            Ty::Texture(_) => unreachable!("opaque image type cannot be emitted as a value"),
+            Ty::Texture(..) => unreachable!("opaque image type cannot be emitted as a value"),
         }
     }
 
@@ -150,7 +150,7 @@ impl Dialect for Writer<'_, Wgsl> {
             let name = self.resource_name(r);
             let ty = self.m.ty(r.type_id);
             let group = if r.stage == GpuShaderStage::Vertex { 0 } else { 2 };
-            if matches!(ty, Ty::Texture(_)) {
+            if matches!(ty, Ty::Texture(..)) {
                 self.line(format!(
                     "@group({group}) @binding({}) var {name}: texture_2d<f32>;\n@group({group}) @binding({}) var nc_sampler{i}: sampler;",
                     r.slot * 2,

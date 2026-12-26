@@ -30,7 +30,7 @@ fn blend_equations_and_binding_payloads_survive_real_com_calls() {
         GpuShaderBinding {
             stage: GpuShaderStage::Fragment,
             slot: 0,
-            kind: GpuBindingKind::SampledTexture,
+            kind: GpuBindingKind::SampledTexture(GpuSampledType::FLOAT_2D),
         },
     ];
     let mut states = vec![GpuBlendState::Replace];
@@ -88,5 +88,48 @@ fn malformed_blend_and_binding_wire_values_reject() {
     ] {
         // This is an ordinary open scalar wrapper, not an invalid Rust enum discriminant.
         assert_eq!(encode_inline(&equation).err(), Some(NC_E_INVALID_TAG));
+    }
+}
+
+/// Binding transport preserves both independent axes. Shape legality
+/// for a particular declaration is checked when importing the shader.
+#[test]
+fn sampled_binding_transports_dimension_and_sample_class() {
+    let mut ordered = std::collections::BTreeSet::new();
+    let mut hashed = std::collections::HashSet::new();
+    for dimension in [
+        GpuTextureDimension::D2,
+        GpuTextureDimension::D3,
+        GpuTextureDimension::Cube,
+        GpuTextureDimension::D2Array,
+    ] {
+        for sample in [
+            GpuSampleType::Float,
+            GpuSampleType::Sint,
+            GpuSampleType::Uint,
+            GpuSampleType::Depth,
+            GpuSampleType::Shadow,
+        ] {
+            let ty = GpuSampledType { dimension, sample };
+            assert!(ordered.insert(ty) && hashed.insert(ty));
+            let kind = GpuBindingKind::SampledTexture(ty);
+            let wire = encode_inline(&kind).unwrap();
+            // SAFETY: the matching codec produced the complete owned inline payload above.
+            assert_eq!(unsafe { decode_inline::<GpuBindingKind>(&wire) }, Ok(kind));
+        }
+    }
+    assert_eq!(ordered.len(), 20);
+    assert!(hashed.contains(&GpuSampledType::FLOAT_2D));
+    for ty in [
+        GpuSampledType {
+            sample: GpuSampleType(255),
+            ..GpuSampledType::FLOAT_2D
+        },
+        GpuSampledType {
+            dimension: GpuTextureDimension(255),
+            ..GpuSampledType::FLOAT_2D
+        },
+    ] {
+        assert_eq!(encode_inline(&GpuBindingKind::SampledTexture(ty)).err(), Some(NC_E_INVALID_TAG));
     }
 }

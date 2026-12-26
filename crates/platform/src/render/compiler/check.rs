@@ -7,6 +7,7 @@ mod outputs;
 #[cfg(feature = "extended-rendering")]
 mod uniforms;
 use super::ir::*;
+use crate::render::abi::GpuSampledType;
 use super::decimal::decimal;
 use super::{
     arena, CompileError, Diagnostic,
@@ -138,7 +139,7 @@ impl Module {
                 }
                 (a, round(s, a))
             }
-            Ty::Void | Ty::Texture(_) => (1, 0),
+            Ty::Void | Ty::Texture(..) => (1, 0),
         }
     }
     /// Member byte offsets are derived from the same layout used for reflection and SPIR-V.
@@ -298,7 +299,11 @@ impl Module {
                         arity(node, values, if uniform { 5 } else { 4 })?;
                         1
                     };
-                    let ty = if uniform { module.ty(&values[2])? } else { Ty::Texture(count) };
+                    let ty = if uniform {
+                        module.ty(&values[2])?
+                    } else {
+                        Ty::Texture(GpuSampledType::FLOAT_2D, count)
+                    };
                     let stage = parse_stage(&values[if uniform { 3 } else { 2 }])?;
                     let slot = values[if uniform { 4 } else { 3 }].number()?;
                     let mask = &mut slots[usize::from(stage == GpuShaderStage::Vertex)][usize::from(uniform)];
@@ -359,7 +364,7 @@ impl Module {
                             }
                             Field {
                                 name: name(&p[0])?,
-                                ty: Ty::Texture(1),
+                                ty: Ty::Texture(GpuSampledType::FLOAT_2D, 1),
                                 binding: None,
                                 offset: parameter.offset,
                             }
@@ -853,8 +858,10 @@ impl<'a, 'b> Checker<'a, 'b> {
         let f = &self.module.functions[i];
         if args.len() != f.params.len()
             || args.iter().zip(&f.params).any(|(a, p)| {
-                if cfg!(feature = "extended-rendering") && matches!(p.ty, Ty::Texture(_)) {
-                    !matches!(a.ty, Ty::Texture(_))
+                if cfg!(feature = "extended-rendering")
+                    && let Ty::Texture(expected, _) = p.ty
+                {
+                    !matches!(a.ty, Ty::Texture(actual,_) if actual==expected)
                         || !matches!(self.arena.rows.expression(a.id).kind, ProgramExprKind::Resource(_) | ProgramExprKind::Local(_))
                 } else {
                     a.ty != p.ty
@@ -959,7 +966,7 @@ impl<'a, 'b> Checker<'a, 'b> {
                     .params
                     .get(index)
                     .ok_or_else(|| node.error("invalid parameter copy"))?;
-                if cfg!(feature = "extended-rendering") && matches!(param.ty, Ty::Texture(_)) {
+                if cfg!(feature = "extended-rendering") && matches!(param.ty, Ty::Texture(..)) {
                     return Err(node.error("a texture parameter cannot be assigned").into());
                 }
                 #[cfg(feature = "extended-rendering")]
@@ -1048,7 +1055,7 @@ impl<'a, 'b> Checker<'a, 'b> {
                         (None, UNKNOWN)
                     };
                     let ty = declared.unwrap_or_else(|| value.as_ref().unwrap().ty.clone());
-                    if matches!(ty, Ty::Void | Ty::Texture(_)) || value.as_ref().is_some_and(|e| e.ty != ty) {
+                    if matches!(ty, Ty::Void | Ty::Texture(..)) || value.as_ref().is_some_and(|e| e.ty != ty) {
                         return Err(node.error("local initializer type differs from declared type").into());
                     }
                     let index = self.declare(&v[1], id, ty, mutable, facts)?;
@@ -1074,7 +1081,7 @@ impl<'a, 'b> Checker<'a, 'b> {
                         return Err(node.error("return accepts at most one value").into());
                     }
                     let value = v.get(1).map(|n| self.expr(n)).transpose()?;
-                    if value.as_ref().is_some_and(|e| matches!(e.ty, Ty::Void | Ty::Texture(_)))
+                    if value.as_ref().is_some_and(|e| matches!(e.ty, Ty::Void | Ty::Texture(..)))
                         || value.as_ref().map_or(&Ty::Void, |e| &e.ty) != &self.module.functions[self.function].result.ty
                     {
                         return Err(node.error("return type differs from function result").into());
@@ -1318,7 +1325,7 @@ impl<'a, 'b> Checker<'a, 'b> {
                 return Ok((self.uniform_value(uniform)?, UNKNOWN));
             }
             if let Some(i) = self.module.resources.iter().position(|r| r.name == value) {
-                if matches!(self.module.resources[i].ty, Ty::Texture(2..)) {
+                if matches!(self.module.resources[i].ty, Ty::Texture(_, 2..)) {
                     return Err(node.error("a texture array requires a constant element index").into());
                 }
                 self.resources.insert(i);
@@ -1406,7 +1413,7 @@ impl<'a, 'b> Checker<'a, 'b> {
             #[cfg(feature = "extended-rendering")]
             if let Ok(name) = v[1].atom()
                 && let Some((i, resource)) = self.module.resources.iter().enumerate().find(|(_, r)| r.name == name)
-                && let Ty::Texture(count) = resource.ty
+                && let Ty::Texture(sampled, count) = resource.ty
                 && !self
                     .scopes
                     .iter()
@@ -1422,7 +1429,7 @@ impl<'a, 'b> Checker<'a, 'b> {
                 }
                 self.resources.insert(i);
                 let id = ResourceId { index: i as u32, element };
-                return Ok((self.emit(Ty::Texture(count), ProgramExprKind::Resource(id), None)?, UNKNOWN));
+                return Ok((self.emit(Ty::Texture(sampled, count), ProgramExprKind::Resource(id), None)?, UNKNOWN));
             }
             let base = self.expr(&v[1])?;
             let index = self.expr(&v[2])?;
@@ -1485,7 +1492,7 @@ impl<'a, 'b> Checker<'a, 'b> {
                 return Err(node.error("array literal must contain at least one element").into());
             };
             let ty = Ty::Array(Box::new(first.ty.clone()), args.len() as u32);
-            if args.len() > 4096 || matches!(first.ty, Ty::Array(..) | Ty::Void | Ty::Texture(_)) || self.module.layout(&ty).1 > 65536 {
+            if args.len() > 4096 || matches!(first.ty, Ty::Array(..) | Ty::Void | Ty::Texture(..)) || self.module.layout(&ty).1 > 65536 {
                 return Err(node.error("array literal exceeds the portable element or value-size limits").into());
             }
             return self.construct(node, ty, &args, &inputs);

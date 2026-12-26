@@ -27,6 +27,8 @@ enum ProgramType: u8 {
     Void,
     /// Opaque texture paired with a sampler. Never a storable value.
     Texture {
+        /// Topology and result type of every element.
+        sampled: GpuSampledType,
         /// Number of contiguous paired slots in this declaration. Zero is invalid.
         count: u32,
     },

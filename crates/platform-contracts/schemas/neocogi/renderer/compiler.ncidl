@@ -136,6 +136,8 @@ struct ShaderUniformInfo {
 
 /// One active declaration of one or more paired textures and samplers.
 struct ShaderSampledTextureInfo {
+    /// Topology and sample type shared by every declared element.
+    sampled: GpuSampledType,
     /// Selected graphics stage.
     stage: GpuShaderStage,
     /// Stage-local paired slot, below sixteen in the extended profile.

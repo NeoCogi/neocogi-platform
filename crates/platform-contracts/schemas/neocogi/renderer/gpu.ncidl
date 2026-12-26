@@ -343,8 +343,8 @@ enum GpuBlendEquation: u8 {
 enum GpuBindingKind: u8 {
     /// A uniform block carrying its exact positive reflected byte length.
     Uniform(u32),
-    /// A two-dimensional sampled texture and sampler pair.
-    SampledTexture,
+    /// A texture and sampler pair with the exact shader declaration type.
+    SampledTexture(GpuSampledType),
 }
 
 /// Exhaustive recording state; terminal states cannot add commands.
@@ -433,6 +433,29 @@ enum GpuTextureDimension: u8 {
     Cube,
     /// Fixed layer count across all mip levels.
     D2Array,
+}
+
+/// Shader-visible texel and filtering semantics. Depth-stencil images
+/// expose only their depth aspect to sampling.
+enum GpuSampleType: u8 {
+    /// Floating, normalized or compressed color.
+    Float,
+    /// Signed integer color.
+    Sint,
+    /// Unsigned integer color.
+    Uint,
+    /// Raw depth value.
+    Depth,
+    /// Comparison against a depth reference.
+    Shadow,
+}
+
+/// One shader texture type independent of a particular storage format.
+struct GpuSampledType {
+    /// Spatial coordinates and optional array layer.
+    dimension: GpuTextureDimension,
+    /// Result family and need for depth comparison.
+    sample: GpuSampleType,
 }
 
 /// Allocation metadata for one formatted GPU texture.

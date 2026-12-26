@@ -96,7 +96,7 @@ fn image_block(host: &mut IRenderDeviceWrapper, resources: &ComArc<IRenderResour
         bindings: vec![GpuShaderBinding {
             stage: GpuShaderStage::Fragment,
             slot: 0,
-            kind: GpuBindingKind::SampledTexture,
+            kind: GpuBindingKind::SampledTexture(GpuSampledType::FLOAT_2D),
         }],
         ..PipelineDesc::default()
     }

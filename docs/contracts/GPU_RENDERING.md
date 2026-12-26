@@ -1149,15 +1149,43 @@ first unavailable slot to a view returns `NC_E_INVALID_ARG` and rejects
 that recording session.
 
 `GpuShaderBinding` combines stage and slot with `GpuBindingKind::Uniform(u32)`
-or `SampledTexture`. Only uniform bindings carry a byte length, which must match
-the shader's positive reflected block size exactly. Texture bindings have no
-dummy size. Pipeline admission compares the complete typed binding against
+or `SampledTexture(GpuSampledType)`. A uniform carries a byte length that must match
+the shader's positive reflected block size exactly. A texture instead carries
+its topology and sample type. Pipeline admission compares the complete binding against
 reflection and rejects missing, duplicate or mismatched bindings before publication.
 A [texture array](SHADER_COMPILATION.md#arrays-of-paired-textures) contributes
 one `GpuShaderBinding` and one `bind_texture` call per paired slot. Even if
 GL removes an inactive member, the public layout and the draw still
 require that member. Import checks the end of the interval against the
 actual device limit. Each element may use its own texture and sampler.
+
+For an ordinary 2D atlas the pipeline declaration is
+
+```rust
+GpuShaderBinding {
+    stage: GpuShaderStage::Fragment,
+    slot: 0,
+    kind: GpuBindingKind::SampledTexture(GpuSampledType::FLOAT_2D),
+}
+```
+
+`GpuSampledType::FLOAT_2D` pairs `GpuTextureDimension::D2` with
+`GpuSampleType::Float`. This is the current shader profile. The ABI also
+distinguishes signed, unsigned, raw depth and shadow inputs. Encoding a
+type does not guarantee driver support. Check the actual format and usage
+on the device. Shader import rejects unsupported types.
+
+The encoder validates the view and sampler before changing a binding.
+It records the type implied by the immutable descriptors alongside weak
+handles. Uploads can replace bytes without changing that type. Each draw
+compares it with the current pipeline, even after a pipeline switch and
+for an empty range. This separates the filter checks from per-draw work.
+
+Integer and raw depth sampling require nearest minification and
+magnification and either disabled or nearest mip selection. The same
+filter restriction applies to nonfilterable float storage. Comparison
+requires a depth aspect and a comparison sampler. Both kinds of depth
+input read a scalar and require the identity color swizzle.
 
 Uniform bytes use explicit column-major layouts whose member offsets, matrix
 column strides and array strides agree with std140. Differing layouts reject.

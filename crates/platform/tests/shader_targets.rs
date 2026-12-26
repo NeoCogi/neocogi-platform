@@ -538,6 +538,10 @@ enum ImageFault {
     Overflow,
     /// The second observation changes the declared length.
     ChangedCount,
+    /// The second observation claims a different coordinate rank.
+    ChangedDimension,
+    /// A deleted or unsupported declaration type must fail before use.
+    WrongType,
     /// A well-formed identifier owned by a different stage or slot.
     #[cfg(feature = "extended-rendering")]
     Alias(&'static str),
@@ -566,6 +570,9 @@ impl IShaderSampledTexture for ImageProbe {
                 info.count = u32::MAX;
             }
             ImageFault::ChangedCount => info.count += u32::from(again),
+            ImageFault::ChangedDimension if again => info.sampled.dimension = GpuTextureDimension::D3,
+            ImageFault::ChangedDimension => {}
+            ImageFault::WrongType => info.sampled.sample = GpuSampleType::Shadow,
             #[cfg(feature = "extended-rendering")]
             ImageFault::Alias(_) => {}
         }
@@ -594,6 +601,8 @@ fn image_operation_reflection_rejects_empty_and_changing_flags() {
             ImageFault::ZeroCount,
             ImageFault::Overflow,
             ImageFault::ChangedCount,
+            ImageFault::ChangedDimension,
+            ImageFault::WrongType,
         ] {
             let inner = compile_source(target, source);
             let item = inner.sampled_textures().into_result().unwrap().get(0).into_result().unwrap();

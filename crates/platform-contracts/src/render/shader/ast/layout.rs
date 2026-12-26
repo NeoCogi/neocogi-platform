@@ -115,7 +115,8 @@ pub(super) fn validate(t: &ProgramTables, h: &ProgramHeader, extended: bool) -> 
                 (align, size, uniform && size.is_multiple_of(16), (4, symbol_ordinal, 0))
             }
             T::Void => (1, 0, false, (5, 0, 0)),
-            T::Texture { count } => {
+            T::Texture { sampled, count } => {
+                require(sampled == crate::render::abi::GpuSampledType::FLOAT_2D)?;
                 require(count != 0 && count <= if extended { 16 } else { 1 })?;
                 (1, 0, false, (6, count, 0))
             }
@@ -136,7 +137,7 @@ pub(super) fn validate(t: &ProgramTables, h: &ProgramHeader, extended: bool) -> 
         previous = Some(r.symbol_ordinal);
         let ty = t.types.get(r.type_id.index as usize).ok_or(NC_E_INVALID_ARG)?;
         require(ty.byte_len == r.byte_len && r.byte_len <= 16384)?;
-        let (texture, mask) = if let T::Texture { count } = ty.kind {
+        let (texture, mask) = if let T::Texture { count, .. } = ty.kind {
             (
                 true,
                 crate::render::shader::BindingLimits::mask(r.slot, count, limits.textures).ok_or(NC_E_INVALID_ARG)?,

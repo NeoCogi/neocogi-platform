@@ -478,6 +478,8 @@ struct BoundInstance {
 
 /// One weakly observed texture/sampler pair.
 struct BoundTexture {
+    /// Immutable topology and sampling family checked at bind, matched at draw.
+    sampled: GpuSampledType,
     /// Consuming shader stage.
     stage: GpuShaderStage,
     /// Stage-local sampled pair slot.
@@ -654,7 +656,7 @@ impl<B: crate::gpu::native::NativeResources> Recorder<B> {
         for binding in pipeline.native_bindings() {
             match binding.kind {
                 GpuBindingKind::Uniform(_) => uniform_count += 1,
-                GpuBindingKind::SampledTexture => texture_count += 1,
+                GpuBindingKind::SampledTexture(_) => texture_count += 1,
             }
         }
         let charge = self.domain.account.pending(
@@ -714,12 +716,15 @@ impl<B: crate::gpu::native::NativeResources> Recorder<B> {
                         },
                     });
                 }
-                GpuBindingKind::SampledTexture => {
+                GpuBindingKind::SampledTexture(expected) => {
                     let bound = self
                         .textures
                         .iter()
                         .find(|bound| bound.stage == binding.stage && bound.slot == binding.slot)
                         .ok_or(RENDER_E_STATE)?;
+                    if bound.sampled != expected {
+                        return Err(NC_E_INVALID_ARG);
+                    }
                     let texture = {
                         let texture = resources.gpu_textures.resolve(&bound.texture)?;
                         same_domain(&self.domain, &texture.domain)?;
@@ -836,7 +841,7 @@ impl<B: crate::gpu::native::NativeResources> Recorder<B> {
         stage_slot(stage, slot, B::binding_limits(&self.domain.target.core).textures)?;
         let texture = resources.gpu_textures.binding(texture)?;
         let sampler = resources.samplers.binding(sampler)?;
-        {
+        let desc = {
             let texture = resources.gpu_textures.resolve(&texture)?;
             same_domain(&self.domain, &texture.domain)?;
             let desc = texture.texture()?.desc();
@@ -848,15 +853,13 @@ impl<B: crate::gpu::native::NativeResources> Recorder<B> {
             if !desc.usage.contains(GpuTextureUsage::SAMPLED) {
                 return Err(RENDER_E_PERMISSION);
             }
-        }
+            desc
+        };
         let state = resources.samplers.resolve(&sampler)?;
         same_domain(&self.domain, &state.domain)?;
-        // Currently every admitted image is color. Never combine
-        // a comparison sampler with a non-shadow image.
-        if matches!(state.current.desc().compare, neocogi_com_sdk::ComOption::Some(_)) {
-            return Err(NC_E_INVALID_ARG);
-        }
+        let sampled = sampled_type(desc, selection, state.current.desc())?;
         let next = BoundTexture {
+            sampled,
             stage,
             slot,
             texture,

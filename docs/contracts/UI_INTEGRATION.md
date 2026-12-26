@@ -4,6 +4,11 @@ The [UI workspace](https://github.com/NeoCogi/neocogi-ui) owns the frontend
 behavior described below. Its renderer integration must use the same generated
 COM contracts as the platform, including the exclusive device ABI.
 
+For a 2D color atlas use
+`GpuBindingKind::SampledTexture(GpuSampledType::FLOAT_2D)` in the
+pipeline binding. The shader declaration, stage and slot must match
+the pair that the compositor binds for the widget.
+
 ## Passing a frame through the compositor
 
 The application owns the device returned by window creation. The UI runtime

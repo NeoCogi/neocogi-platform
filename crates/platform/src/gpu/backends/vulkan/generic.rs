@@ -1588,7 +1588,7 @@ impl Executor {
                             .descriptor_count(1)
                             .stage_flags(stage),
                     );
-                } else if binding.kind == GpuBindingKind::SampledTexture && texture_group(binding.stage) == group {
+                } else if matches!(binding.kind, GpuBindingKind::SampledTexture(_)) && texture_group(binding.stage) == group {
                     bindings.push(
                         vk::DescriptorSetLayoutBinding::default()
                             .binding(binding.slot * 2)

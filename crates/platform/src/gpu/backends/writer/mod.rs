@@ -86,7 +86,7 @@ impl<'a> Context<'a> {
             for (i, &row) in rows.resources.iter().enumerate() {
                 first[i] = expanded.len() as u8;
                 let count = match rows.kind(row.type_id) {
-                    ProgramType::Texture { count } => count,
+                    ProgramType::Texture { count, .. } => count,
                     _ => 1,
                 };
                 for element in 0..count {
@@ -115,7 +115,7 @@ impl<'a> Context<'a> {
     /// Selected stages with sampled resources need the private texture state.
     #[cfg(feature = "extended-rendering")]
     pub fn has_textures(&self) -> bool {
-        self.bindings().iter().any(|r| matches!(self.ty(r.type_id), Ty::Texture(_)))
+        self.bindings().iter().any(|r| matches!(self.ty(r.type_id), Ty::Texture(..)))
     }
     /// Bindings in stable declaration order, then increasing element index.
     pub fn bindings(&self) -> &[ProgramResource] {

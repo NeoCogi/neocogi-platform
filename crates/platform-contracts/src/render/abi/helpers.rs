@@ -136,6 +136,36 @@ impl GpuVertexStreamInfo {
     }
 }
 
+impl GpuSampledType {
+    /// Default declaration for a paired 2D floating-point color texture.
+    pub const FLOAT_2D: Self = Self {
+        dimension: GpuTextureDimension::D2,
+        sample: GpuSampleType::Float,
+    };
+
+    /// Compare complete raw tags so even an unknown value has stable
+    /// equality, ordering and hashing when used as a type interning key.
+    fn key(self) -> (u8, u8) {
+        (self.dimension.0, self.sample.0)
+    }
+}
+impl Eq for GpuSampledType {}
+impl Ord for GpuSampledType {
+    fn cmp(&self, other: &Self) -> core::cmp::Ordering {
+        self.key().cmp(&other.key())
+    }
+}
+impl PartialOrd for GpuSampledType {
+    fn partial_cmp(&self, other: &Self) -> Option<core::cmp::Ordering> {
+        Some(self.cmp(other))
+    }
+}
+impl core::hash::Hash for GpuSampledType {
+    fn hash<H: core::hash::Hasher>(&self, state: &mut H) {
+        core::hash::Hash::hash(&self.key(), state);
+    }
+}
+
 impl Default for GpuTextureView {
     /// Identity mapping of the base level.
     fn default() -> Self {

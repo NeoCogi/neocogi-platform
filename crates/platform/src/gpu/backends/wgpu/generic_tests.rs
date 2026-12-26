@@ -327,7 +327,7 @@ fn indexed_texture_case(operation: GpuBlendEquation, imported: bool) {
             GpuShaderBinding {
                 stage: GpuShaderStage::Fragment,
                 slot: 0,
-                kind: GpuBindingKind::SampledTexture,
+                kind: GpuBindingKind::SampledTexture(GpuSampledType::FLOAT_2D),
             },
             GpuShaderBinding {
                 stage: GpuShaderStage::Fragment,
@@ -633,7 +633,7 @@ fn partial_preparation_failure_keeps_resource_versions_charged_through_upload_co
                 GpuShaderBinding {
                     stage: GpuShaderStage::Fragment,
                     slot: 0,
-                    kind: GpuBindingKind::SampledTexture,
+                    kind: GpuBindingKind::SampledTexture(GpuSampledType::FLOAT_2D),
                 },
                 GpuShaderBinding {
                     stage: GpuShaderStage::Fragment,

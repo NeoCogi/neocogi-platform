@@ -261,7 +261,7 @@ pub(super) fn validate(t: &ProgramTables, e: ProgramExpression, extended: bool) 
             t.resources[id.index as usize].type_id == e.type_id
                 && id.element
                     < match ty {
-                        T::Texture { count } => count,
+                        T::Texture { count, .. } => count,
                         _ => 1,
                     }
         }

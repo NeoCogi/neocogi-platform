@@ -670,7 +670,14 @@ channel in the texture view.
 A load or size query alone retains
 the declared image and sampler pair in reflection and the pipeline.
 The draw must bind both objects even if the native shader only reads
-the image. `ShaderSampledTextureInfo` reports the union of `uses_sample`,
+the image. `ProgramType::Texture { sampled, count }` carries a single
+`GpuSampledType` shared by all elements of a texture declaration.
+The type survives helper specialization. A formal accepts an element
+of a larger declaration only when both dimension and sample class agree.
+`ShaderSampledTextureInfo.sampled` is the same type in reflection and
+each [pipeline binding](GPU_RENDERING.md). The report reader rejects
+a changing type across observations. The declaration also reports
+the union of `uses_sample`,
 `uses_load` and `uses_dimensions` for that declaration in the selected
 entry and its reachable helpers. Writer-inserted bounds checks do not
 count as source queries. An empty use set or any change to the flags

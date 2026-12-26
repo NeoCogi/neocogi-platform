@@ -256,6 +256,7 @@ fn publication_requires_bijective_native_bindings_and_exact_code_budget() {
             uniforms: vec![Uniform { slot: 1, byte_len: 16, gl_block: None }],
             textures: vec![SampledTexture {
                 info: crate::render::abi::ShaderSampledTextureInfo {
+                    sampled: crate::render::abi::GpuSampledType::FLOAT_2D,
                     stage,
                     slot: 1,
                     count: 1,
@@ -388,6 +389,7 @@ fn array_names_cover_every_slot_and_reject_permuted_spellings() {
         Reflection {
             textures: vec![SampledTexture {
                 info: crate::render::abi::ShaderSampledTextureInfo {
+                    sampled: crate::render::abi::GpuSampledType::FLOAT_2D,
                     stage,
                     slot: 13,
                     count: 3,

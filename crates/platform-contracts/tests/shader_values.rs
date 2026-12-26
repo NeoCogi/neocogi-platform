@@ -403,7 +403,10 @@ fn every_variant_crosses_the_generated_method_buffers() {
             symbol_ordinal: 12,
         },
         ProgramType::Void,
-        ProgramType::Texture { count: 1 },
+        ProgramType::Texture {
+            sampled: neocogi_platform_contracts::render::abi::GpuSampledType::FLOAT_2D,
+            count: 1,
+        },
     ]
     .map(|kind| ProgramTypeInfo { kind, alignment: 4, byte_len: 4 })
     .into();

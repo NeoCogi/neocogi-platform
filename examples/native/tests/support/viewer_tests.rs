@@ -1050,7 +1050,7 @@ fn hdr_interpolation_probe() {
             GpuShaderBinding {
                 stage: GpuShaderStage::Fragment,
                 slot: 1,
-                kind: GpuBindingKind::SampledTexture,
+                kind: GpuBindingKind::SampledTexture(GpuSampledType::FLOAT_2D),
             },
         ],
         ..PipelineDesc::default()

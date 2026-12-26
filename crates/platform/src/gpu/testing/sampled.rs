@@ -112,7 +112,7 @@ fn record_fragment(
             .map(|slot| GpuShaderBinding {
                 stage: GpuShaderStage::Fragment,
                 slot,
-                kind: GpuBindingKind::SampledTexture,
+                kind: GpuBindingKind::SampledTexture(GpuSampledType::FLOAT_2D),
             })
             .collect(),
         ..Default::default()
@@ -1315,7 +1315,7 @@ fn all_bindings(gpu: &mut IRenderDeviceWrapper, resources: &ComArc<IRenderResour
             bindings.push(GpuShaderBinding {
                 stage,
                 slot,
-                kind: GpuBindingKind::SampledTexture,
+                kind: GpuBindingKind::SampledTexture(GpuSampledType::FLOAT_2D),
             });
         }
         images.push(image);
@@ -1401,7 +1401,7 @@ fn array_bindings(gpu: &mut IRenderDeviceWrapper, resources: &ComArc<IRenderReso
         bindings.push(GpuShaderBinding {
             stage,
             slot,
-            kind: GpuBindingKind::SampledTexture,
+            kind: GpuBindingKind::SampledTexture(GpuSampledType::FLOAT_2D),
         });
     }
     // Even though it has no active native uniform, the middle member is

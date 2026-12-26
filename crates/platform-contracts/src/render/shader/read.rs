@@ -250,7 +250,11 @@ fn reflection<const EXTENDED: bool>(
     for index in 0..count {
         let item = list.get(index).into_result()?;
         let info = item.info().into_result()?;
-        if info.stage != stage || !(info.uses_sample || info.uses_load || info.uses_dimensions) || (!EXTENDED && info.count != 1) {
+        if info.stage != stage
+            || info.sampled != crate::render::abi::GpuSampledType::FLOAT_2D
+            || !(info.uses_sample || info.uses_load || info.uses_dimensions)
+            || (!EXTENDED && info.count != 1)
+        {
             return Err(NC_E_INVALID_ARG);
         }
         let mask = BindingLimits::mask(info.slot, info.count, limits.textures).ok_or(NC_E_INVALID_ARG)?;

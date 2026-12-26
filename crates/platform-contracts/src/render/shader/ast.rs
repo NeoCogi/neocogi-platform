@@ -297,13 +297,14 @@ impl<'a> ProgramView<'a> {
     /// means the requested declaration does not belong to a reachable image.
     pub fn sampled_texture(&self, id: u32) -> Option<crate::render::abi::ShaderSampledTextureInfo> {
         let row = self.tables.resources.get(id as usize)?;
-        let ProgramType::Texture { count } = self.tables.kind(row.type_id) else {
+        let ProgramType::Texture { sampled, count } = self.tables.kind(row.type_id) else {
             return None;
         };
         let slot = row.slot;
         let bit = 1u16 << slot;
         let uses = self.images;
         ((uses.samples | uses.loads | uses.dimensions) & bit != 0).then_some(crate::render::abi::ShaderSampledTextureInfo {
+            sampled,
             stage: self.header.stage,
             slot,
             count,
