@@ -113,7 +113,7 @@ impl Pipeline {
         let assembly = vk::PipelineInputAssemblyStateCreateInfo::default().topology(vk::PrimitiveTopology::TRIANGLE_LIST);
         let viewport = vk::PipelineViewportStateCreateInfo::default().viewport_count(1).scissor_count(1);
         let raster = vk::PipelineRasterizationStateCreateInfo::default().line_width(1.);
-        let samples = vk::PipelineMultisampleStateCreateInfo::default().rasterization_samples(vk::SampleCountFlags::TYPE_1);
+        let samples = vk::PipelineMultisampleStateCreateInfo::default().rasterization_samples(signature.samples);
         let replace = vk::StencilOpState::default().compare_op(vk::CompareOp::ALWAYS).pass_op(vk::StencilOp::REPLACE);
         let tests = vk::PipelineDepthStencilStateCreateInfo::default()
             .stencil_test_enable(true)

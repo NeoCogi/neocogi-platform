@@ -1132,6 +1132,8 @@ fn private_output_uses_production_pass_upload_and_completion_paths() {
             #[cfg(feature = "extended-rendering")]
             _colors: Default::default(),
             #[cfg(feature = "extended-rendering")]
+            _multisampled: Default::default(),
+            #[cfg(feature = "extended-rendering")]
             _depth: None,
         }),
         retired: executor.sender(),

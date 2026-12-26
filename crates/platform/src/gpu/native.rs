@@ -12,6 +12,8 @@ use std::{cell::RefCell, rc::Rc};
 pub struct AttachmentLimits {
     /// Maximum width and height for all output allocation usages together.
     pub extent: [u32; 2],
+    /// Maximum extent for four-sample attachments, zero when unavailable.
+    pub multisample_extent: [u32; 2],
     /// Aggregate framebuffer cost. Zero means no additional byte budget.
     pub bytes: u32,
     /// Component alignment before this color is added to the framebuffer.
@@ -41,6 +43,7 @@ impl AttachmentLimits {
             bytes: 0,
             alignment: 1,
             blend: info.class == GpuTextureClass::Float,
+            multisample_extent: [0; 2],
             depth_blit_regions: !cfg!(feature = "wgpu"),
         })
     }
@@ -55,6 +58,11 @@ pub trait NativeResources: Sized + 'static {
     #[cfg(feature = "extended-rendering")]
     fn first_provoking(_core: &Self::Core) -> bool {
         false
+    }
+    /// The selected backend applies a user-specified fixed sample mask.
+    #[cfg(feature = "extended-rendering")]
+    fn sample_coverage(_core: &Self::Core) -> bool {
+        true
     }
     /// Inclusive aliased line-width interval on the selected device.
     #[cfg(feature = "extended-rendering")]

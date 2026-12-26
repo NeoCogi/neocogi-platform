@@ -199,12 +199,37 @@ pub(crate) fn validate(desc: GpuAttachmentDesc, limits: &GpuLimits, color: Optio
         return Err(NC_E_INVALID_ARG);
     }
     let bytes = layout(d).texture_bytes(limits.max_texture_bytes)?;
+    let color = color.ok_or(RENDER_E_UNSUPPORTED)?;
+    if desc.samples != 1 {
+        let info = d.format.info()?;
+        // Color storage also retains its single-sample resolve. Depth and
+        // stencil are transient and cannot be loaded or copied.
+        // GL retains a complete single-sample framebuffer alongside
+        // its renderbuffers, including a separate depth plane.
+        let planes = if info.color_renderable || cfg!(any(feature = "glow", feature = "webgl")) {
+            5
+        } else {
+            4
+        };
+        if desc.samples != 4
+            || limits.max_samples < 4
+            || d.dimension != GpuTextureDimension::D2
+            || d.mip_count != 1
+            || d.usage != GpuTextureUsage::RENDER_ATTACHMENT
+            || matches!(info.class, GpuTextureClass::Sint | GpuTextureClass::Uint)
+            || d.width > color.multisample_extent[0]
+            || d.height > color.multisample_extent[1]
+            || bytes > limits.max_texture_bytes / planes
+        {
+            return Err(RENDER_E_UNSUPPORTED);
+        }
+    }
     if d.width > limits.max_render_width
         || d.height > limits.max_render_height
         || d.width > limits.max_2d
         || d.height > limits.max_2d
-        || desc.samples != 1
-        || color.is_none_or(|c| d.width > c.extent[0] || d.height > c.extent[1])
+        || d.width > color.extent[0]
+        || d.height > color.extent[1]
         || d.usage.contains(GpuTextureUsage::COPY_DST)
     {
         return Err(RENDER_E_UNSUPPORTED);
@@ -279,8 +304,13 @@ impl<B: NativeResources> ResourceManager<B> {
         }
         let mut slots = 0u8;
         let mut size = None;
+        let mut samples = None;
         for (index, (info, id)) in rows.iter().enumerate() {
-            let d = self.images.contents(id)?.desc.texture;
+            let desc = self.images.contents(id)?.desc;
+            if samples.replace(desc.samples).is_some_and(|previous| previous != desc.samples) {
+                return Err(NC_E_INVALID_ARG);
+            }
+            let d = desc.texture;
             let [w, h, z] = d.level_extent(info.mip)?;
             if info.layer >= z {
                 return Err(NC_E_OUT_OF_RANGE);
@@ -311,6 +341,7 @@ impl<B: NativeResources> ResourceManager<B> {
             size = Some(extent);
         }
         let mut info = color_info(size.ok_or(NC_E_INVALID_ARG)?);
+        info.samples = samples.ok_or(NC_E_INVALID_ARG)?;
         info.colors = [ComOption::None; 4];
         let mut colors: [Option<Selection>; 4] = Default::default();
         let mut depth = None;

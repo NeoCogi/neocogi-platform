@@ -208,6 +208,8 @@ fn image_aspects(_format: GpuTextureFormat) -> (vk::ImageAspectFlags, vk::ImageA
 /// same shape used for probing and recording transitions.
 #[derive(Clone, Copy)]
 struct ImageShape {
+    /// Sample count of the physical allocation.
+    samples: vk::SampleCountFlags,
     /// Logical target selected by the declaration.
     dimension: GpuTextureDimension,
     /// Width, height and spatial depth at the base level.
@@ -222,6 +224,7 @@ impl ImageShape {
     /// Single-layer render targets, imported images and surface probes.
     fn planar(width: u32, height: u32) -> Self {
         Self {
+            samples: vk::SampleCountFlags::TYPE_1,
             dimension: GpuTextureDimension::D2,
             extent: vk::Extent3D { width, height, depth: 1 },
             layers: 1,
@@ -308,6 +311,36 @@ impl NativeResources for Backend {
         }
         let [w, h] = color.extent;
         color.extent = [w.min(properties.max_extent.width), h.min(properties.max_extent.height)];
+        let limits = &core.limits;
+        let samples = match format.info().ok()?.class {
+            GpuTextureClass::Depth => limits.framebuffer_depth_sample_counts,
+            GpuTextureClass::DepthStencil | GpuTextureClass::Stencil => limits.framebuffer_depth_sample_counts & limits.framebuffer_stencil_sample_counts,
+            GpuTextureClass::Float => limits.framebuffer_color_sample_counts,
+            _ => vk::SampleCountFlags::empty(),
+        };
+        if samples.contains(vk::SampleCountFlags::TYPE_4) {
+            // SAFETY: this read-only query uses exactly the usage of the
+            // transient color or depth allocation, without sampling or copies.
+            let properties = unsafe {
+                core.instance.get_physical_device_image_format_properties(
+                    core.physical,
+                    native,
+                    vk::ImageType::TYPE_2D,
+                    vk::ImageTiling::OPTIMAL,
+                    if depth {
+                        vk::ImageUsageFlags::DEPTH_STENCIL_ATTACHMENT
+                    } else {
+                        vk::ImageUsageFlags::COLOR_ATTACHMENT
+                    },
+                    vk::ImageCreateFlags::empty(),
+                )
+            };
+            if let Ok(ms) = properties
+                && ms.sample_counts.contains(vk::SampleCountFlags::TYPE_4)
+            {
+                color.multisample_extent = [color.extent[0].min(ms.max_extent.width), color.extent[1].min(ms.max_extent.height)];
+            }
+        }
         Some(color)
     }
 
@@ -724,7 +757,7 @@ impl Core {
             || height > properties.max_extent.height
             || depth > properties.max_extent.depth
             || shape.layers > properties.max_array_layers
-            || !properties.sample_counts.contains(vk::SampleCountFlags::TYPE_1)
+            || !properties.sample_counts.contains(shape.samples)
         {
             return Err("Vulkan image dimensions or samples exceed format capabilities".into());
         }
@@ -942,6 +975,19 @@ impl Image {
         Self::allocate_levels(core, ImageShape::planar(size.width as u32, size.height as u32), format, usage, aspect)
     }
 
+    /// A multisample target is never bound as a shader input or a transfer source.
+    #[cfg(feature = "extended-rendering")]
+    pub(super) fn multisample(core: &Rc<Core>, size: Size, format: vk::Format, aspect: vk::ImageAspectFlags) -> Result<Rc<Self>, String> {
+        let mut shape = ImageShape::planar(size.width as u32, size.height as u32);
+        shape.samples = vk::SampleCountFlags::TYPE_4;
+        let usage = if aspect == vk::ImageAspectFlags::COLOR {
+            vk::ImageUsageFlags::COLOR_ATTACHMENT
+        } else {
+            vk::ImageUsageFlags::DEPTH_STENCIL_ATTACHMENT
+        };
+        Self::allocate_levels(core, shape, format, usage, aspect)
+    }
+
     /// Publish one view of the entire allocation. No level can be
     /// sampled until its upload and the final layout transition finish.
     fn allocate_levels(
@@ -953,7 +999,7 @@ impl Image {
     ) -> Result<Rc<Self>, String> {
         let core = core.clone();
         let device = &core.device;
-        let ImageShape { dimension, extent, layers, mips } = shape;
+        let ImageShape { dimension, extent, layers, mips, samples } = shape;
         let (kind, view_type, flags) = ImageShape::layout(dimension);
         if mips == 0 || mips > core.image_levels(format, shape, usage)? {
             return Err("unsupported Vulkan mip count".into());
@@ -968,7 +1014,7 @@ impl Image {
                         .extent(extent)
                         .mip_levels(mips)
                         .array_layers(layers)
-                        .samples(vk::SampleCountFlags::TYPE_1)
+                        .samples(samples)
                         .tiling(vk::ImageTiling::OPTIMAL)
                         .usage(usage)
                         .sharing_mode(vk::SharingMode::EXCLUSIVE)
@@ -1044,6 +1090,8 @@ notifying!(Sampler, SamplerAllocation);
 /// Target compatibility is independent of swapchain geometry or descriptor-pool generations.
 #[derive(Clone, Copy, Eq, PartialEq, Hash)]
 pub struct Signature {
+    /// Every active raster attachment has the same sample count.
+    pub(super) samples: vk::SampleCountFlags,
     /// Active output locations. Subpass references include interior holes.
     pub(in crate::gpu::backends::vulkan) mask: u8,
     /// Physical encodings in fragment location order.
@@ -1058,6 +1106,7 @@ impl Signature {
     /// One normalized color for ordinary images and window rendering.
     pub(super) fn single(color: vk::Format, depth: Option<vk::Format>) -> Self {
         Self {
+            samples: vk::SampleCountFlags::TYPE_1,
             mask: 1,
             colors: [color, vk::Format::UNDEFINED, vk::Format::UNDEFINED, vk::Format::UNDEFINED],
             depth,
@@ -1079,6 +1128,7 @@ impl Signature {
             sampled_format(init.format).expect("allocated output format")
         });
         Self {
+            samples: vk::SampleCountFlags::from_raw(set.samples),
             mask: set.mask(),
             colors,
             depth: set.depth.as_ref().map(|d| sampled_format(d.init.format).expect("allocated depth format")),
@@ -2137,7 +2187,11 @@ impl Executor {
         } else {
             raster
         };
-        let multisample = vk::PipelineMultisampleStateCreateInfo::default().rasterization_samples(vk::SampleCountFlags::TYPE_1);
+        let mask = [crate::gpu::pipeline::sample_mask(state.multisample, signature.samples.as_raw())];
+        let multisample = vk::PipelineMultisampleStateCreateInfo::default()
+            .rasterization_samples(signature.samples)
+            .sample_mask(&mask)
+            .alpha_to_coverage_enable(state.multisample.alpha_to_coverage);
         let depth = vk::PipelineDepthStencilStateCreateInfo::default()
             .depth_test_enable(signature.depth.is_some())
             .depth_write_enable(state.depth.write)

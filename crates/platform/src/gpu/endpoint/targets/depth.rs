@@ -99,6 +99,7 @@ impl<B: NativeResources, D: Driver<B>> Device<B, D> {
             frame,
             blocks,
             PassInit {
+                samples: 1,
                 colors: Default::default(),
                 depth: Some(init),
             },

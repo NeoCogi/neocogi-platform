@@ -42,6 +42,9 @@ pub struct Core {
     /// Maximum full-extent viewport before the texture size ceiling.
     #[cfg(feature = "extended-rendering")]
     pub(super) render_extent: [u32; 2],
+    /// Per-format multisample renderbuffer support for this generation.
+    #[cfg(feature = "extended-rendering")]
+    pub(super) multisample: super::multisample::Limits,
     /// Cube, volume and layer limits for this generation only.
     #[cfg(feature = "extended-rendering")]
     pub(super) texture_limits: [u32; 3],
@@ -275,6 +278,8 @@ impl Core {
             #[cfg(feature = "extended-rendering")]
             render_extent: Self::render_extent(&gl),
             #[cfg(feature = "extended-rendering")]
+            multisample: super::multisample::Limits::probe(&gl),
+            #[cfg(feature = "extended-rendering")]
             texture_limits: Self::texture_limits(&gl),
             gl,
             state: RefCell::new(State::Live(Physical { context })),
@@ -337,6 +342,20 @@ impl Core {
             ("glGetFloatv", std::ptr::null()),
             #[cfg(feature = "extended-rendering")]
             ("glSamplerParameterf", std::ptr::null()),
+            #[cfg(feature = "extended-rendering")]
+            ("glGetInternalformativ", std::ptr::null()),
+            #[cfg(feature = "extended-rendering")]
+            ("glGenRenderbuffers", std::ptr::null()),
+            #[cfg(feature = "extended-rendering")]
+            ("glBindRenderbuffer", std::ptr::null()),
+            #[cfg(feature = "extended-rendering")]
+            ("glRenderbufferStorageMultisample", std::ptr::null()),
+            #[cfg(feature = "extended-rendering")]
+            ("glFramebufferRenderbuffer", std::ptr::null()),
+            #[cfg(feature = "extended-rendering")]
+            ("glDeleteRenderbuffers", std::ptr::null()),
+            #[cfg(feature = "extended-rendering")]
+            ("glSampleCoverage", std::ptr::null()),
             ("glDrawBuffers", std::ptr::null()),
             ("glFramebufferTexture2D", std::ptr::null()),
             ("glTexStorage2D", std::ptr::null()),
@@ -517,6 +536,8 @@ impl Core {
             line_widths: Self::raster_range(&gl, glow::ALIASED_LINE_WIDTH_RANGE),
             #[cfg(feature = "extended-rendering")]
             render_extent: Self::render_extent(&gl),
+            #[cfg(feature = "extended-rendering")]
+            multisample: super::multisample::Limits::probe(&gl, &context),
             #[cfg(feature = "extended-rendering")]
             texture_limits: Self::texture_limits(&gl),
             gl,

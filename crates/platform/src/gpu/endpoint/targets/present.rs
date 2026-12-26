@@ -158,7 +158,11 @@ impl<B: NativeResources, D: Driver<B>> Device<B, D> {
         if region.dst != GpuAttachmentPoint::Color(0) {
             return Err(NC_E_INVALID_ARG.into());
         }
-        let source = stored(&self.resources, self.resources.surfaces.get(src)?, region.src)?.ok_or(NC_E_NOT_FOUND)?;
+        let surface = self.resources.surfaces.get(src)?;
+        if surface.target.samples() != 1 {
+            return Err(RENDER_E_UNSUPPORTED.into());
+        }
+        let source = stored(&self.resources, surface, region.src)?.ok_or(NC_E_NOT_FOUND)?;
         let from = B::image_format(&source);
         if from.info()?.class != GpuTextureClass::Float {
             return Err(RENDER_E_UNSUPPORTED.into());

@@ -413,6 +413,16 @@ impl Default for GpuRasterizationState {
     }
 }
 
+impl Default for GpuMultisampleState {
+    /// Leave the rasterizer's sample mask unchanged.
+    fn default() -> Self {
+        Self {
+            alpha_to_coverage: false,
+            coverage: neocogi_com_sdk::ComOption::None,
+        }
+    }
+}
+
 impl Default for GpuPipelineInfo {
     /// A procedural triangle pipeline with no declared inputs and no depth effects.
     fn default() -> Self {
@@ -422,6 +432,7 @@ impl Default for GpuPipelineInfo {
             depth: GpuDepthState::default(),
             stencil: neocogi_com_sdk::ComOption::None,
             rasterization: GpuRasterizationState::default(),
+            multisample: GpuMultisampleState::default(),
             vertex_buffer_count: 0,
             attribute_count: 0,
             binding_count: 0,

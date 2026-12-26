@@ -344,7 +344,9 @@ impl NativeResources for Backend {
         if format != GpuTextureFormat::Stencil8 {
             sampled_format(format)?;
         }
-        crate::gpu::native::AttachmentLimits::new(format, Self::render_extent(core))
+        let mut limits = crate::gpu::native::AttachmentLimits::new(format, Self::render_extent(core))?;
+        limits.multisample_extent = limits.extent.map(|n| n.min(core.multisample.side(format)));
+        Some(limits)
     }
     fn image_size(image: &Image) -> Size {
         image.size
@@ -1329,6 +1331,16 @@ impl Executor {
             gl.viewport(view.x as i32, y as i32, view.width as i32, view.height as i32);
             gl.depth_range_f32(info.depth.near, info.depth.far);
             #[cfg(feature = "extended-rendering")]
+            {
+                if info.multisample.alpha_to_coverage {
+                    gl.enable(glow::SAMPLE_ALPHA_TO_COVERAGE);
+                }
+                if let neocogi_com_sdk::ComOption::Some(coverage) = info.multisample.coverage {
+                    gl.enable(glow::SAMPLE_COVERAGE);
+                    gl.sample_coverage(coverage.value, coverage.invert);
+                }
+            }
+            #[cfg(feature = "extended-rendering")]
             if let neocogi_com_sdk::ComOption::Some(bias) = info.depth.bias {
                 gl.enable(glow::POLYGON_OFFSET_FILL);
                 gl.polygon_offset(bias.factor, bias.units);
@@ -1616,5 +1628,19 @@ fn stencil_op(op: GpuStencilOp) -> u32 {
         Op::IncrementWrap => glow::INCR_WRAP,
         Op::DecrementWrap => glow::DECR_WRAP,
         _ => unreachable!("validated stencil operation"),
+    }
+}
+
+/// Renderbuffer storage uses the same sized internal format as the output texture.
+#[cfg(feature = "extended-rendering")]
+pub(super) fn renderbuffer_format(format: GpuTextureFormat) -> Option<u32> {
+    let physical = if format == GpuTextureFormat::Stencil8 {
+        GpuTextureFormat::Depth24Stencil8
+    } else {
+        format
+    };
+    match sampled_format(physical)? {
+        Encoding::Texels(internal, _, _) => Some(internal),
+        Encoding::Blocks(_) => None,
     }
 }

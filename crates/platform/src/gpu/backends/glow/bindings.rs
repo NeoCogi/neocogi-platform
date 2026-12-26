@@ -74,3 +74,22 @@ fn binding<T: wasm_bindgen::JsCast>(gl: &web_sys::WebGl2RenderingContext, name: 
         value.dyn_into::<T>().map(Some).map_err(|_| "unexpected WebGL binding type".into())
     }
 }
+
+/// Private multisample renderbuffers never replace a host-owned binding.
+pub(super) fn save_renderbuffer(core: &Core) -> Result<impl FnOnce() + '_, String> {
+    #[cfg(not(target_arch = "wasm32"))]
+    {
+        let gl = core.dispatch();
+        // SAFETY: The same context stays current throughout allocation.
+        let value = unsafe { gl.get_parameter_renderbuffer(glow::RENDERBUFFER_BINDING) };
+        core.check_error("save renderbuffer binding")?;
+        Ok(move || unsafe { gl.bind_renderbuffer(glow::RENDERBUFFER, value) })
+    }
+    #[cfg(target_arch = "wasm32")]
+    {
+        let gl = core.webgl()?;
+        let value = binding::<web_sys::WebGlRenderbuffer>(&gl, glow::RENDERBUFFER_BINDING)?;
+        core.check_error("save renderbuffer binding")?;
+        Ok(move || gl.bind_renderbuffer(glow::RENDERBUFFER, value.as_ref()))
+    }
+}

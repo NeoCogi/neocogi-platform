@@ -64,6 +64,8 @@ pub(crate) struct DepthInit<I> {
 
 /// The physical allocation request built after validating every aspect.
 pub(crate) struct PassInit<I> {
+    /// Common sample count for all selected aspects.
+    pub(crate) samples: u32,
     /// Indexed by fragment output, including holes.
     pub(crate) colors: Colors<ColorInit<I>>,
     /// A depth-only pass has this field and an empty color array.
@@ -95,8 +97,14 @@ pub(crate) struct DepthTarget<I> {
 /// One allocation per occupied location and an independent depth target.
 /// The ordinary frame path uses the first occupied image for dimensions.
 pub(crate) struct AttachmentSet<I> {
+    /// Native rasterization sample count.
+    pub(crate) samples: u32,
     /// Images remain private until the entire pass succeeds.
     pub(crate) images: Images<I>,
+    /// Additional color planes for drivers that use multisampled textures.
+    /// GL binds renderbuffers owned by the framebuffer instead.
+    #[cfg(any(feature = "vulkan", feature = "wgpu"))]
+    pub(crate) multisampled: Images<I>,
     /// Same occupied slots as images. Loads pin the previous revisions.
     pub(crate) init: Colors<ColorInit<I>>,
     /// Optional depth, including when no color is present.
@@ -104,16 +112,25 @@ pub(crate) struct AttachmentSet<I> {
 }
 impl<I> AttachmentSet<I> {
     /// Allocate before executing any host clear or copy.
-    pub(crate) fn new(request: PassInit<I>, mut allocate: impl FnMut(GpuTextureFormat) -> Result<Rc<I>, String>) -> Result<(Rc<I>, Self), String> {
+    pub(crate) fn new(request: PassInit<I>, mut allocate: impl FnMut(GpuTextureFormat, u32) -> Result<Rc<I>, String>) -> Result<(Rc<I>, Self), String> {
         let init = request.colors;
+        #[cfg(any(feature = "vulkan", feature = "wgpu"))]
+        let mut multisampled: Images<I> = Default::default();
         let mut images: Images<I> = Default::default();
         for (slot, op) in init.iter().enumerate() {
             if let Some(op) = op {
-                images[slot] = Some(allocate(op.format)?);
+                images[slot] = Some(allocate(op.format, 1)?);
+                #[cfg(any(feature = "vulkan", feature = "wgpu"))]
+                if request.samples > 1 {
+                    multisampled[slot] = Some(allocate(op.format, request.samples)?);
+                }
             }
         }
         let depth = match request.depth {
-            Some(init) => Some(DepthTarget { image: allocate(init.format)?, init }),
+            Some(init) => Some(DepthTarget {
+                image: allocate(init.format, request.samples)?,
+                init,
+            }),
             None => None,
         };
         let first = images
@@ -123,7 +140,17 @@ impl<I> AttachmentSet<I> {
             .or_else(|| depth.as_ref().map(|d| &d.image))
             .ok_or("empty target")?
             .clone();
-        Ok((first, Self { images, init, depth }))
+        Ok((
+            first,
+            Self {
+                samples: request.samples,
+                images,
+                init,
+                depth,
+                #[cfg(any(feature = "vulkan", feature = "wgpu"))]
+                multisampled,
+            },
+        ))
     }
 
     /// Keep bit indices stable when the target has holes.
@@ -259,6 +286,7 @@ impl<I> Blit<I> {
 #[cfg(all(test, any(feature = "wgpu", feature = "vulkan")))]
 pub(crate) fn load_rgba<I>(image: Rc<I>) -> PassInit<I> {
     PassInit {
+        samples: 1,
         depth: None,
         colors: [
             Some(ColorInit {

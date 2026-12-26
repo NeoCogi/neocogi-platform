@@ -193,6 +193,7 @@ impl CompletionFence {
                         _image: image.allocation.clone(),
                         _colors: Default::default(),
                         _depth: None,
+                        multisample: None,
                     },
                 )),
                 None => None,

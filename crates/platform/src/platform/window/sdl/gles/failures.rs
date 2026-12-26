@@ -143,6 +143,20 @@ fn import_binds_default_and_failed_swap_is_terminal() {
             "glGetFloatv",
             #[cfg(feature = "extended-rendering")]
             "glSamplerParameterf",
+            #[cfg(feature = "extended-rendering")]
+            "glGetInternalformativ",
+            #[cfg(feature = "extended-rendering")]
+            "glGenRenderbuffers",
+            #[cfg(feature = "extended-rendering")]
+            "glBindRenderbuffer",
+            #[cfg(feature = "extended-rendering")]
+            "glRenderbufferStorageMultisample",
+            #[cfg(feature = "extended-rendering")]
+            "glFramebufferRenderbuffer",
+            #[cfg(feature = "extended-rendering")]
+            "glDeleteRenderbuffers",
+            #[cfg(feature = "extended-rendering")]
+            "glSampleCoverage",
             "glDrawBuffers",
             "glFramebufferTexture2D",
             "glTexStorage2D",

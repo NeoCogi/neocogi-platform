@@ -248,7 +248,7 @@ impl Output {
         if let Some(set) = &self.colors {
             let colors = set.images.each_ref().map(|image| image.as_ref().map(|image| image._texture.format()));
             let depth = set.depth.as_ref().map(|d| d.image._texture.format());
-            return generic::Signature { colors, depth };
+            return generic::Signature { colors, depth, samples: set.samples };
         }
         generic::Signature::single(wgpu::TextureFormat::Rgba8Unorm, false)
     }
@@ -559,7 +559,7 @@ impl WgpuRenderer {
     /// Prepare one native image in each selected format before submission.
     #[cfg(feature = "extended-rendering")]
     pub(crate) fn create_attachments(&mut self, size: Size, init: crate::gpu::blit::PassInit<Image>) -> Result<Output, String> {
-        let (image, set) = crate::gpu::blit::AttachmentSet::new(init, |format| self.generic.color_image(size, format))?;
+        let (image, set) = crate::gpu::blit::AttachmentSet::new(init, |format, samples| self.generic.color_image(size, format, samples))?;
         Ok(Output { image, colors: Some(Box::new(set)) })
     }
 
@@ -707,7 +707,14 @@ impl WgpuRenderer {
                         C::Sint(v) => v.map(f64::from),
                         C::Uint(v) => v.map(f64::from),
                     };
-                    colors[slot] = Some(color_attachment(&image.view, clear, init.previous.is_some()));
+                    let mut color = color_attachment(&image.view, clear, init.previous.is_some());
+                    if let Some(ms) = &set.multisampled[slot] {
+                        attachments.push(ms.clone());
+                        color.view = &ms.view;
+                        color.resolve_target = Some(&image.view);
+                        color.ops.store = wgpu::StoreOp::Discard;
+                    }
+                    colors[slot] = Some(color);
                     span = slot + 1;
                 }
             }
@@ -721,7 +728,7 @@ impl WgpuRenderer {
                 colors[0] = Some(color_attachment(&view, self.clear_color.map(f64::from), false));
             }
         }
-        self.record_commands(&mut encoder, &colors[..span], depth)?;
+        Self::record_commands(&self.generic, &self.commands, [self.width, self.height], &mut encoder, &colors[..span], depth)?;
         #[cfg(feature = "extended-rendering")]
         if let Some(request) = &capture {
             let FrameTarget::Window(frame) = &target else {
@@ -751,7 +758,9 @@ impl WgpuRenderer {
 
     /// One pass preserves depth and painter order; each block establishes complete native state.
     fn record_commands(
-        &mut self,
+        generic: &generic::Executor,
+        commands: &[PreparedBlock],
+        [width, height]: [u32; 2],
         encoder: &mut wgpu::CommandEncoder,
         colors: &[Option<wgpu::RenderPassColorAttachment<'_>>],
         depth: Option<PassDepth>,
@@ -779,23 +788,20 @@ impl WgpuRenderer {
                 occlusion_query_set: None,
                 multiview_mask: None,
             });
-            pass.set_scissor_rect(0, 0, self.width, self.height);
-
-            for command in &self.commands {
-                self.generic
-                    .record(
-                        &mut pass,
-                        command,
-                        crate::gpu::abi::Size {
-                            width: self.width as i32,
-                            height: self.height as i32,
-                        },
-                        crate::gpu::abi::Size {
-                            width: self.width as i32,
-                            height: self.height as i32,
-                        },
-                    )
-                    .map_err(FrameError::new)?;
+            pass.set_scissor_rect(0, 0, width, height);
+            let size = Size {
+                width: width as i32,
+                height: height as i32,
+            };
+            for command in commands {
+                generic.record(&mut pass, command, size, size).map_err(FrameError::new)?;
+            }
+            // The GL backend can use a framebuffer blit at end of pass.
+            // Neither a clipped final draw nor rasterizer discard may
+            // restrict that resolve to the last command's scissor.
+            #[cfg(feature = "extended-rendering")]
+            if colors.iter().flatten().any(|color| color.resolve_target.is_some()) {
+                pass.set_scissor_rect(0, 0, width, height);
             }
         }
         Ok(())

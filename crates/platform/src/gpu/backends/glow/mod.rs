@@ -35,6 +35,8 @@ mod bindings;
 #[cfg(feature = "extended-rendering")]
 mod completion;
 #[cfg(feature = "extended-rendering")]
+mod multisample;
+#[cfg(feature = "extended-rendering")]
 pub(crate) use completion::CompletionFence;
 mod generic;
 pub use generic::{Backend, PreparedBlock};
@@ -115,6 +117,9 @@ pub(in crate::gpu::backends::glow) struct FramebufferAllocation {
     /// Keep the raw depth allocation until its FBO is destroyed.
     #[cfg(feature = "extended-rendering")]
     _depth: Option<Rc<ImageAllocation>>,
+    /// Optional renderbuffers and their separate draw framebuffer.
+    #[cfg(feature = "extended-rendering")]
+    multisample: Option<Box<multisample::Raster>>,
 }
 impl Drop for FramebufferAllocation {
     fn drop(&mut self) {
@@ -165,7 +170,12 @@ fn draw_buffers(mask: u8) -> [u32; 4] {
 impl OutputState {
     /// An active shared target always owns its attachment; only final Drop can take it.
     fn framebuffer(&self) -> Framebuffer {
-        self.allocation.as_ref().expect("live output attachment").raw
+        let allocation = self.allocation.as_ref().expect("live output attachment");
+        #[cfg(feature = "extended-rendering")]
+        if let Some(raster) = &allocation.multisample {
+            return raster.raw;
+        }
+        allocation.raw
     }
 }
 impl Drop for OutputState {
@@ -225,6 +235,8 @@ impl Output {
                 _colors: Default::default(),
                 #[cfg(feature = "extended-rendering")]
                 _depth: None,
+                #[cfg(feature = "extended-rendering")]
+                multisample: None,
             };
             let restore = bindings::Framebuffer::Read.save(&core).map_err(FrameError::new)?;
             gl.bind_framebuffer(glow::READ_FRAMEBUFFER, Some(read.raw));
@@ -408,7 +420,7 @@ impl GLRenderer {
     #[cfg(feature = "extended-rendering")]
     pub(crate) fn create_attachments(&mut self, size: Size, init: crate::gpu::blit::PassInit<Image>) -> Result<Output, String> {
         self.generic.maintain()?;
-        let (image, set) = crate::gpu::blit::AttachmentSet::new(init, |format| self.generic.color_image(size, format))?;
+        let (image, set) = crate::gpu::blit::AttachmentSet::new(init, |format, _| self.generic.color_image(size, format))?;
         let mut reads: crate::gpu::blit::Colors<FramebufferAllocation> = Default::default();
         for (i, color) in set.init.iter().enumerate() {
             if let Some(source) = color.as_ref().and_then(|c| c.previous.as_ref()) {
@@ -429,12 +441,14 @@ impl GLRenderer {
             .map(|blit| Output::read_framebuffer(&blit.source))
             .transpose()
             .map_err(|e| e.to_string())?;
+        let multisample = multisample::Raster::new(&self.core, &set, size)?;
         let allocation = FramebufferAllocation {
             core: self.core.clone(),
             // SAFETY: allocation selected the owning context. The local guard
             // releases the new name on every subsequent error.
             raw: unsafe { self.gl.create_framebuffer()? },
             _image: image.allocation.clone(),
+            multisample,
             _depth: set.depth.as_ref().map(|d| d.image.allocation.clone()),
             _colors: set.images.each_ref().map(|image| image.as_ref().map(|v| v.allocation.clone())),
         };
@@ -698,7 +712,13 @@ impl RendererFrame for GlFrame<'_> {
         let result = match (self.error.take(), std::mem::replace(&mut backend.target, DrawTarget::Window)) {
             (Some(error), _) => Err(error),
             (None, DrawTarget::Window) => Ok(None),
-            (None, DrawTarget::Texture(output)) => Ok(Some(output.image.clone())),
+            (None, DrawTarget::Texture(output)) => {
+                #[cfg(feature = "extended-rendering")]
+                let resolved = multisample::resolve(&output).map_err(FrameError::new);
+                #[cfg(not(feature = "extended-rendering"))]
+                let resolved: Result<(), FrameError> = Ok(());
+                resolved.map(|()| Some(output.image.clone()))
+            }
         };
         // Always service issued work and observe context loss, even with a primary draw error.
         let retirement = backend.generic.maintain().map_err(FrameError::new);
@@ -774,6 +794,8 @@ impl RendererBackend for GLRenderer {
                     _colors: Default::default(),
                     #[cfg(feature = "extended-rendering")]
                     _depth: None,
+                    #[cfg(feature = "extended-rendering")]
+                    multisample: None,
                 }),
                 image,
                 retired: self.generic.sender(),

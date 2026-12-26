@@ -22,6 +22,19 @@ pub(crate) fn create<B: crate::gpu::native::NativeResources>(
 ) -> Result<resource::PipelineObject<B>, NcStatus> {
     domain.ensure_open()?;
     validate_state(info, limits)?;
+    if let neocogi_com_sdk::ComOption::Some(value) = &mut info.multisample.coverage {
+        if !value.value.is_finite() {
+            return Err(NC_E_INVALID_ARG);
+        }
+        #[cfg(feature = "extended-rendering")]
+        if !B::sample_coverage(&domain.target.core) {
+            return Err(RENDER_E_UNSUPPORTED);
+        }
+        value.value = value.value.clamp(0., 1.);
+    }
+    if (info.multisample.alpha_to_coverage || matches!(info.multisample.coverage, neocogi_com_sdk::ComOption::Some(_))) && domain.target.samples() == 1 {
+        return Err(RENDER_E_UNSUPPORTED);
+    }
     if let neocogi_com_sdk::ComOption::Some(stencil) = &mut info.stencil {
         #[cfg(not(feature = "extended-rendering"))]
         {
@@ -95,6 +108,16 @@ pub(crate) fn create<B: crate::gpu::native::NativeResources>(
     // even if the fixed-function depth test and stores are disabled.
     #[cfg(feature = "extended-rendering")]
     if fragment.artifact.writes_depth && !domain.target.has_depth() {
+        return Err(NC_E_INVALID_ARG);
+    }
+    #[cfg(feature = "extended-rendering")]
+    if info.multisample.alpha_to_coverage
+        && !fragment
+            .artifact
+            .outputs
+            .iter()
+            .any(|o| o.location == 0 && o.shape.kind == ShaderScalar::Float32 && o.shape.components == 4)
+    {
         return Err(NC_E_INVALID_ARG);
     }
     // Check the numeric family and every stored component, including when
@@ -620,4 +643,18 @@ fn stencil_admission_checks_permissions_masks_and_precision() {
     state.front.compare = GpuCompare::Always;
     state.back.depth_fail = Op(255);
     assert_eq!(checked_stencil(&mut state, true, all), Err(NC_E_INVALID_ARG));
+}
+
+/// The mask has a nested set of covered samples as the fraction increases.
+/// Invert the chosen samples, never the fraction before rounding.
+#[cfg(any(feature = "vulkan", feature = "wgpu"))]
+pub(crate) fn sample_mask(state: GpuMultisampleState, samples: u32) -> u32 {
+    #[cfg(feature = "extended-rendering")]
+    if let neocogi_com_sdk::ComOption::Some(coverage) = state.coverage {
+        let n = (samples as f32 * coverage.value).round() as u32;
+        let mask = (1u32 << n) - 1;
+        return if coverage.invert { !mask } else { mask };
+    }
+    let _ = (state, samples);
+    u32::MAX
 }

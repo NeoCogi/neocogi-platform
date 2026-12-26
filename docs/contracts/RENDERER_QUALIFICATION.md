@@ -64,6 +64,7 @@ The reference is native ES 3.0. Each row identifies a minimum distinguishing tes
 | Typed offscreen blits, channel expansion, signed and unsigned narrowing, integer filter rejection, partial preservation and one-pixel nearest at x = 4096 | Emulated, verified pixels | Emulated, verified pixels | Emulated on Vulkan, verified pixels | Pending |
 | All 15 RGBA8 target masks, per-slot loads, sparse shader outputs, regional clears and atomic rejection | Native pixels | Native pixels | Vulkan pixels, GL adapter limited to one slot | Pending |
 | Depth-only pass, regional clear, load with color, discard and sampling a retained snapshot | D16, D24, D32F | D16, D24, D32F | D16 on Vulkan | Pending |
+| 4× coverage, inversion, alpha, sparse color resolve and clipped packed clears | 14 attachment formats, D24S8 and D32FS8 clears | 14 attachment formats, D24S8 and D32FS8 clears | 8 attachment formats, D32FS8 clears on Vulkan. GL adapter rejects fixed coverage and preserves both halves of a clipped resolve | Pending |
 | Depth and stencil blits, retained regions, disjoint self copies, rejected packed sources and x = 4096 precision | Six formats with regions | Six formats with regions | Three whole-image formats on Vulkan, regional requests rejected | Pending |
 | Front and back stencil operations, masked regional clears and independent packed loads and discards | S8, D24S8, D32FS8 | S8, D24S8, D32FS8 | S8 and D32FS8 on Vulkan | Pending |
 | Packed depth/stencil round trip and BGRA capture before one present | Pending | Pending | Pending | Pending |

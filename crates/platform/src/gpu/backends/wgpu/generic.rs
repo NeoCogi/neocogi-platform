@@ -172,6 +172,8 @@ pub struct Preparation<'a> {
 /// Physical pass compatibility, including holes in the fragment interface.
 #[derive(Clone, Copy, Eq, PartialEq, Hash)]
 pub(super) struct Signature {
+    /// Native pass compatibility includes the sample count.
+    pub(super) samples: u32,
     /// Physical format at each output location, including inactive slots.
     pub(super) colors: [Option<wgpu::TextureFormat>; 4],
     /// Exact depth format selects compatible user and regional clear pipelines.
@@ -181,6 +183,7 @@ impl Signature {
     /// A normal window or convenience image has one attachment.
     pub(super) fn single(format: wgpu::TextureFormat, depth: bool) -> Self {
         Self {
+            samples: 1,
             colors: [Some(format), None, None, None],
             depth: depth.then_some(super::DEPTH_FORMAT),
         }
@@ -287,6 +290,12 @@ impl NativeResources for Backend {
         core.device.limits().max_color_attachment_bytes_per_sample
     }
     #[cfg(feature = "extended-rendering")]
+    fn sample_coverage(core: &Self::Core) -> bool {
+        // In wgpu-hal 30 the GL and Metal implementations apply alpha
+        // coverage but ignore MultisampleState.mask.
+        matches!(core.device.adapter_info().backend, wgpu::Backend::Vulkan | wgpu::Backend::Dx12)
+    }
+    #[cfg(feature = "extended-rendering")]
     fn attachment_limits(core: &Self::Core, format: GpuTextureFormat) -> Option<crate::gpu::native::AttachmentLimits> {
         let mut limits = crate::gpu::native::AttachmentLimits::new(format, Self::render_extent(core))?;
         let native = attachment_format(format)?;
@@ -305,6 +314,10 @@ impl NativeResources for Backend {
             wgpu::TextureUsages::TEXTURE_BINDING | wgpu::TextureUsages::COPY_SRC | wgpu::TextureUsages::COPY_DST | wgpu::TextureUsages::RENDER_ATTACHMENT;
         if !features.allowed_usages.contains(usage) || (limits.blend && !features.flags.contains(wgpu::TextureFormatFeatureFlags::BLENDABLE)) {
             return None;
+        }
+        use wgpu::TextureFormatFeatureFlags as Flags;
+        if features.flags.contains(Flags::MULTISAMPLE_X4) && (depth || (limits.blend && features.flags.contains(Flags::MULTISAMPLE_RESOLVE))) {
+            limits.multisample_extent = limits.extent;
         }
         if depth {
             return Some(limits);
@@ -461,7 +474,7 @@ impl NativeResources for Backend {
                 sampled_format(desc.format).ok_or("unsupported compressed texture encoding")?,
                 Some(pixels),
                 Some(source.receipt()),
-                false,
+                None,
             );
         }
         let (desc, bytes) = source.upload_pixels()?;
@@ -471,7 +484,7 @@ impl NativeResources for Backend {
             sampled_format(desc.format).ok_or("unsupported sampled texture encoding")?,
             Some(&bytes),
             Some(source.receipt()),
-            false,
+            None,
         )
     }
 }
@@ -1034,10 +1047,10 @@ impl Executor {
     }
     /// Use the same validated format for the native view and later exports.
     #[cfg(feature = "extended-rendering")]
-    pub(super) fn color_image(&mut self, size: Size, format: GpuTextureFormat) -> Result<Rc<Image>, String> {
+    pub(super) fn color_image(&mut self, size: Size, format: GpuTextureFormat, samples: u32) -> Result<Rc<Image>, String> {
         let desc = GpuTextureDesc::sampled_2d(size, format, GpuBufferUpdate::Device);
         let native = attachment_format(format).ok_or("unsupported wgpu attachment format")?;
-        self.preflight(Vec::new(), |executor| executor.create_image(desc, 0, native, None, None, true))
+        self.preflight(Vec::new(), |executor| executor.create_image(desc, 0, native, None, None, Some(samples)))
     }
 
     /// Standalone ordinary/output construction owns initialization progress without a later frame.
@@ -1050,7 +1063,9 @@ impl Executor {
         target: bool,
     ) -> Result<Rc<Image>, String> {
         let desc = GpuTextureDesc::sampled_2d(size, GpuTextureFormat::Rgba8Unorm, GpuBufferUpdate::Static);
-        self.preflight(Vec::new(), |executor| executor.create_image(desc, 0, format, pixels, charge, target))
+        self.preflight(Vec::new(), |executor| {
+            executor.create_image(desc, 0, format, pixels, charge, target.then_some(1))
+        })
     }
     /// Generic textures, ordinary images and private outputs use exactly
     /// one owned native allocation. A nonzero base hides earlier mips
@@ -1062,12 +1077,17 @@ impl Executor {
         format: wgpu::TextureFormat,
         pixels: Option<&[u8]>,
         charge: Option<BackingCharge>,
-        target: bool,
+        target: Option<u32>,
     ) -> Result<Rc<Image>, String> {
         let size = desc.size();
         self.core.extent(size.width as u32, size.height as u32)?;
-        self.uploads.try_reserve(1).map_err(|e| e.to_string())?;
-        self.reserve_submission()?;
+        // A private output has no queue write until the render pass.
+        // Its target and then the frame packet retain the storage.
+        let upload = target.is_none() || pixels.is_some();
+        if upload {
+            self.uploads.try_reserve(1).map_err(|e| e.to_string())?;
+            self.reserve_submission()?;
+        }
         let core = self.core.clone();
         let result = core.scoped(|| {
             let extent = wgpu::Extent3d {
@@ -1079,21 +1099,22 @@ impl Executor {
                 label: Some("neocogi.image"),
                 size: extent,
                 mip_level_count: desc.mip_count,
-                sample_count: 1,
+                sample_count: target.unwrap_or(1),
                 dimension: if desc.dimension == GpuTextureDimension::D3 {
                     wgpu::TextureDimension::D3
                 } else {
                     wgpu::TextureDimension::D2
                 },
                 format,
-                usage: wgpu::TextureUsages::TEXTURE_BINDING
-                    | wgpu::TextureUsages::COPY_DST
-                    | wgpu::TextureUsages::COPY_SRC
-                    | if target {
-                        wgpu::TextureUsages::RENDER_ATTACHMENT
-                    } else {
-                        wgpu::TextureUsages::empty()
-                    },
+                usage: {
+                    use wgpu::TextureUsages as U;
+                    let transfer = U::TEXTURE_BINDING | U::COPY_DST | U::COPY_SRC;
+                    match target {
+                        None => transfer,
+                        Some(1) => transfer | U::RENDER_ATTACHMENT,
+                        Some(_) => U::RENDER_ATTACHMENT,
+                    }
+                },
                 view_formats: &[],
             });
             let view = raw.create_view(&wgpu::TextureViewDescriptor {
@@ -1122,7 +1143,9 @@ impl Executor {
                 }),
                 retired: self.retired_tx.clone(),
             });
-            self.uploads.push(Upload::Image { _resource: image.clone(), _receipt: None });
+            if upload {
+                self.uploads.push(Upload::Image { _resource: image.clone(), _receipt: None });
+            }
             if let Some(bytes) = pixels {
                 write_levels(&core.queue, &image._texture, desc, bytes)?;
             }
@@ -1391,7 +1414,11 @@ impl Executor {
                     _ => Default::default(),
                 },
             }),
-            multisample: Default::default(),
+            multisample: wgpu::MultisampleState {
+                count: key.signature.samples,
+                mask: u64::from(crate::gpu::pipeline::sample_mask(state.multisample, key.signature.samples)),
+                alpha_to_coverage_enabled: state.multisample.alpha_to_coverage,
+            },
             fragment: Some(wgpu::FragmentState {
                 module: &fragment,
                 entry_point: None,
@@ -1497,7 +1524,10 @@ impl Executor {
                         },
                         bias: Default::default(),
                     }),
-                    multisample: Default::default(),
+                    multisample: wgpu::MultisampleState {
+                        count: signature.samples,
+                        ..Default::default()
+                    },
                     fragment: Some(wgpu::FragmentState {
                         module: &module,
                         entry_point: Some(if kind == ClearKind::Color { "fs" } else { "fs_depth" }),

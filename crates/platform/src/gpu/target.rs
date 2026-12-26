@@ -100,6 +100,16 @@ impl<B: NativeResources> SurfaceTarget<B> {
         self.kind == RenderSurfaceKind::Framebuffer
     }
 
+    /// Explicit MSAA is opt-in. Window and ordinary image groups expose
+    /// only the single-sample pipeline state.
+    pub(crate) fn samples(&self) -> u32 {
+        #[cfg(feature = "extended-rendering")]
+        if let Some(selected) = &self.selection {
+            return selected.info.samples;
+        }
+        1
+    }
+
     /// Only explicit targets can grant access to stencil. Window depth
     /// formats can contain private stencil storage.
     pub(crate) fn has_stencil(&self) -> bool {

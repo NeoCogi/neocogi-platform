@@ -770,8 +770,8 @@ blocks per stage. Extended builds expose up to 16 pairs and 12 blocks
 per stage. Query `textures_per_stage` and `uniform_blocks_per_stage`
 on the actual device before choosing slots. Each block can bind up to
 16 KiB at a 256-byte aligned offset. Windows and convenience images have
-one color slot. Extended offscreen targets support up to four. User
-images have one sample. Linear buffers and textures each have a 64 MiB
+one color slot. Extended offscreen targets support up to four. Explicit attachments
+can request four samples on supported devices. Linear buffers and textures each have a 64 MiB
 ceiling.
 
 A query returns `GpuSupport::Native` for direct execution, `Emulated` for
@@ -825,13 +825,69 @@ targets so the read format and type work on ES contexts.
 Standalone GLES preserves the original indices. The wgpu DX12 backend converts clear values to
 `f32`. Its 32-bit signed and unsigned integer textures remain available
 for sampling, but cannot serve as attachments because a clear would
-round IDs such as `0x01000001`. `COPY_DST` and multisampling are unavailable.
+round IDs such as `0x01000001`. `COPY_DST` is unavailable for attachment creation.
 The device rejects an invalid aspect, duplicate slot,
-duplicate writable subresource or different extent. It reads the
+duplicate writable subresource, different extent or mixed sample counts. It reads the
 source length once and authenticates each handle before requesting
 the next row. The source can drop immediately. Releasing the attachment
 handle relinquishes export access while the target retains the storage.
 Recreate the target to change its dimensions.
+
+### Four-sample rendering and color resolve
+
+Check `limits().max_samples` and `format(format, GpuTextureDimension::D2, 4)`.
+A device exposes four samples only for supported normalized colors and
+depth or stencil formats. Integer targets remain single-sampled. The
+exact descriptor must fit the device extent and allocation limits,
+including the private resolve storage. Use one mip, one layer,
+`Device` updates and only `RENDER_ATTACHMENT`. All selected attachments
+must have the same sample count.
+
+```rust
+let mut desc = GpuAttachmentDesc::color(size);
+desc.samples = 4;
+desc.texture.usage = GpuTextureUsage::RENDER_ATTACHMENT;
+let support = caps.texture_support(desc.texture, desc.samples).into_result()?;
+if support != GpuSupport::Unsupported {
+    let color = targets.create_attachment(desc).into_result()?;
+    let source = TargetDesc::color(color).source()?;
+    let surface = targets.create_target(source.as_com_ref()).into_result()?;
+    assert_eq!(targets.target_info(surface.as_com_ref()).into_result()?.samples, 4);
+}
+```
+
+`GpuPipelineInfo.multisample` defaults to full raster coverage. Set
+`coverage` to `Some(GpuCoverage { value: 0.25, invert: true })` to
+retain the complement of the quarter-coverage mask. Supply a finite
+fraction. The device clamps it to [0, 1] before selecting samples.
+GLES uses native sample coverage. Query `GpuFeature::Coverage`. The
+wgpu GL and Metal adapters ignore fixed sample masks in wgpu-hal 30,
+so the renderer rejects pipelines specifying them. Alpha-to-coverage
+and resolve have separate capabilities.
+Vulkan and wgpu on Vulkan or DX12 round the fraction
+times four to the nearest integer, select that many low bits and
+optionally invert the mask. `alpha_to_coverage` also masks samples
+using the alpha from a four-component float output at location zero.
+Both operations require a multisampled attachment set.
+
+Use `Clear` or `DontCare`. Individual samples cannot survive into the
+next pass. Depth and stencil require `Discard`. Color `Store` retains
+an immutable resolve. GLES blits each occupied location individually
+from private renderbuffers. Vulkan and wgpu resolve during the render
+pass. The private single-sample result is visible to the host only
+through `blit_result`, which reports `GpuFeature::Resolve` as emulated.
+This second step permits independent destination versions and partial
+writes. `Discard` invalidates the result.
+
+To resolve into a single-sample target, use matching color formats,
+identical source and destination rectangles, `Nearest` and no flips.
+Outside the rectangle the destination keeps its previous pixels.
+Scale, flip, present, read back or export the single-sample destination
+in a subsequent operation. Direct pixel reads, image exports and
+window blits from multisample storage are unavailable. Exporting
+four-sample storage or `Stencil8` returns `RENDER_E_UNSUPPORTED`.
+Exporting a single-sample texture without export rights returns
+`RENDER_E_PERMISSION`.
 
 ### Depth-only and combined passes
 
@@ -884,7 +940,8 @@ For both aspects, select one `Depth24Stencil8` or `Depth32FloatStencil8`
 attachment at `GpuAttachmentPoint::DepthStencil`. Both entries in
 `target_info` report the same format. Selecting separate depth and
 stencil allocations returns `RENDER_E_UNSUPPORTED`. Use one D2 level,
-one layer and one sample. Check `texture_support` with the exact usage.
+one layer and one sample for preservation. Four-sample storage is transient.
+Check `texture_support` with the exact usage.
 
 | Backend | Stencil storage |
 | --- | --- |

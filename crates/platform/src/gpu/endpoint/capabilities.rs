@@ -85,6 +85,9 @@ type FormatLimits = [Option<[u32; 4]>; GpuTextureDimension::D2Array.0 as usize +
 /// table, shared by the device and any detached capability reports.
 #[derive(Clone)]
 pub(super) struct SampledFormats {
+    /// Fixed coverage is independent of alpha-to-coverage and resolve.
+    #[cfg(feature = "extended-rendering")]
+    sample_coverage: bool,
     /// The exact usages of a renderable image can be stricter than sampling.
     #[cfg(feature = "extended-rendering")]
     attachments: Rc<[Option<crate::gpu::native::AttachmentLimits>; GpuTextureFormat::Stencil8.0 as usize + 1]>,
@@ -114,6 +117,8 @@ impl SampledFormats {
             |format, dimension| B::sampled_limits(_core, format, dimension),
             #[cfg(feature = "extended-rendering")]
             |format| B::attachment_limits(_core, format),
+            #[cfg(feature = "extended-rendering")]
+            B::sample_coverage(_core),
         )
     }
 
@@ -126,6 +131,8 @@ impl SampledFormats {
             query,
             #[cfg(feature = "extended-rendering")]
             |format| crate::gpu::native::AttachmentLimits::new(format, [u32::MAX; 2]),
+            #[cfg(feature = "extended-rendering")]
+            true,
         )
     }
 
@@ -135,8 +142,11 @@ impl SampledFormats {
         _inferred_array: bool,
         _query: impl Fn(GpuTextureFormat, GpuTextureDimension) -> Option<[u32; 4]>,
         #[cfg(feature = "extended-rendering")] color: impl Fn(GpuTextureFormat) -> Option<crate::gpu::native::AttachmentLimits>,
+        #[cfg(feature = "extended-rendering")] sample_coverage: bool,
     ) -> Self {
         Self {
+            #[cfg(feature = "extended-rendering")]
+            sample_coverage,
             #[cfg(feature = "extended-rendering")]
             attachments: Rc::new(std::array::from_fn(|i| color(GpuTextureFormat(i as u8)))),
             #[cfg(feature = "extended-rendering")]
@@ -215,6 +225,16 @@ impl SampledFormats {
     #[cfg(feature = "extended-rendering")]
     pub(super) fn attachment(&self, format: GpuTextureFormat) -> Option<crate::gpu::native::AttachmentLimits> {
         self.attachments.get(format.0 as usize).copied().flatten()
+    }
+
+    /// Require at least one multisample color format before exposing resolve.
+    #[cfg(feature = "extended-rendering")]
+    pub(super) fn max_samples(&self) -> u32 {
+        if self.attachments.iter().flatten().any(|c| c.blend && !c.multisample_extent.contains(&0)) {
+            4
+        } else {
+            1
+        }
     }
 
     /// All callers perform structural and logical format checks first.
@@ -298,6 +318,15 @@ impl IGpuCapabilities for Capabilities {
         if cfg!(feature = "extended-rendering") && feature == GpuFeature::PixelReadback && self.limits.max_render_width > 0 && self.limits.max_render_height > 0
         {
             return ComResult::Ok(GpuSupport::Native);
+        }
+        #[cfg(feature = "extended-rendering")]
+        if self.limits.max_samples > 1 {
+            match feature {
+                GpuFeature::Resolve => return ComResult::Ok(GpuSupport::Emulated),
+                GpuFeature::Coverage if self.sampled_formats.sample_coverage => return ComResult::Ok(GpuSupport::Native),
+                GpuFeature::AlphaToCoverage => return ComResult::Ok(GpuSupport::Native),
+                _ => {}
+            }
         }
         if cfg!(feature = "extended-rendering") && feature == GpuFeature::RasterizerDiscard {
             return ComResult::Ok(if cfg!(feature = "wgpu") { GpuSupport::Emulated } else { GpuSupport::Native });
@@ -454,22 +483,25 @@ impl IGpuCapabilities for Capabilities {
         #[cfg(not(feature = "extended-rendering"))]
         let attachment = no;
         #[cfg(feature = "extended-rendering")]
-        let attachment =
-            if self.limits.max_render_width > 0 && self.limits.max_render_height > 0 && samples == 1 && self.sampled_formats.attachment(format).is_some() {
-                if !format.info().is_ok_and(|i| i.color_renderable) {
-                    match (dimension, format) {
-                        (GpuTextureDimension::D2, GpuTextureFormat::Stencil8) => GpuSupport::Emulated,
-                        (GpuTextureDimension::D2, _) => GpuSupport::Native,
-                        _ => no,
-                    }
-                } else if dimension == GpuTextureDimension::D2 {
-                    GpuSupport::Native
-                } else {
-                    copy
+        let attachment = if self.limits.max_render_width > 0
+            && self.limits.max_render_height > 0
+            && self.sampled_formats.attachment(format).is_some_and(|c| {
+                samples == 1 || (samples == 4 && self.limits.max_samples >= 4 && dimension == GpuTextureDimension::D2 && !c.multisample_extent.contains(&0))
+            }) {
+            if !format.info().is_ok_and(|i| i.color_renderable) {
+                match (dimension, format) {
+                    (GpuTextureDimension::D2, GpuTextureFormat::Stencil8) => GpuSupport::Emulated,
+                    (GpuTextureDimension::D2, _) => GpuSupport::Native,
+                    _ => no,
                 }
+            } else if dimension == GpuTextureDimension::D2 {
+                GpuSupport::Native
             } else {
-                no
-            };
+                copy
+            }
+        } else {
+            no
+        };
         #[cfg(feature = "extended-rendering")]
         let (color_bytes_per_sample, color_alignment, blend) = self
             .sampled_formats
@@ -494,8 +526,12 @@ impl IGpuCapabilities for Capabilities {
             },
             attachment,
             blend,
-            blit_src: blit,
-            blit_dst: blit,
+            blit_src: if samples > 1 && !format.info().is_ok_and(|i| i.color_renderable) {
+                no
+            } else {
+                blit
+            },
+            blit_dst: if samples == 1 { blit } else { no },
             mip_generation: mip,
             comparison: if cfg!(feature = "extended-rendering")
                 && format

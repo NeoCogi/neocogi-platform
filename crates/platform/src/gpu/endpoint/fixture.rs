@@ -186,9 +186,11 @@ impl<B: NativeResources> TestDevice<B> {
         #[cfg(feature = "extended-rendering")]
         let [max_cube, max_3d, max_layers] = B::texture_limits(&core);
         let bindings = B::binding_limits(&core);
+        let sampled_formats = capabilities::SampledFormats::probe::<B>(&core);
         let device = Device::<B, Cpu<B>> {
-            sampled_formats: capabilities::SampledFormats::probe::<B>(&core),
             limits: GpuLimits {
+                #[cfg(feature = "extended-rendering")]
+                max_samples: sampled_formats.max_samples(),
                 #[cfg(feature = "extended-rendering")]
                 max_color_targets: B::color_targets(&core).min(4),
                 #[cfg(feature = "extended-rendering")]
@@ -223,6 +225,7 @@ impl<B: NativeResources> TestDevice<B> {
             #[cfg(feature = "extended-rendering")]
             export: None,
             alive: Rc::new(()),
+            sampled_formats,
             driver: Cpu {
                 core,
                 #[cfg(all(test, feature = "extended-rendering"))]

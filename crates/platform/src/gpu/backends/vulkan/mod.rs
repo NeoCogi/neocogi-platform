@@ -479,7 +479,7 @@ impl VulkanRenderer {
         if self.offscreen.is_none() {
             self.offscreen = Some(offscreen::Offscreen::new(core)?);
         }
-        let (image, set) = crate::gpu::blit::AttachmentSet::new(init, |format| {
+        let (image, set) = crate::gpu::blit::AttachmentSet::new(init, |format, samples| {
             let storage = generic::sampled_format(format).ok_or("unsupported Vulkan attachment format")?;
             let (usage, aspect) = if !format.info().map_err(|_| "invalid attachment format")?.color_renderable {
                 // A depth-only view exposes no stencil to samplers. For render
@@ -488,7 +488,11 @@ impl VulkanRenderer {
             } else {
                 (output_usage(), vk::ImageAspectFlags::COLOR)
             };
-            let native = generic::Image::allocate(core, size, storage, usage, aspect)?;
+            let native = if samples > 1 {
+                generic::Image::multisample(core, size, storage, aspect)?
+            } else {
+                generic::Image::allocate(core, size, storage, usage, aspect)?
+            };
             Ok(self.generic.own_color(native, size, None, format))
         })?;
         let loads = set
@@ -497,7 +501,13 @@ impl VulkanRenderer {
             .enumerate()
             .fold(0u8, |mask, (i, op)| mask | (u8::from(op.as_ref().is_some_and(|c| c.previous.is_some())) << i));
         let device = &self.context.device;
-        let depth_final = set.depth.as_ref().map(|_| vk::ImageLayout::SHADER_READ_ONLY_OPTIMAL);
+        let depth_final = set.depth.as_ref().map(|_| {
+            if set.samples > 1 {
+                vk::ImageLayout::DEPTH_STENCIL_ATTACHMENT_OPTIMAL
+            } else {
+                vk::ImageLayout::SHADER_READ_ONLY_OPTIMAL
+            }
+        });
         let load = set.depth.as_ref().map(|d| d.init.load).unwrap_or_default();
         let pass = ResourceGuard::new(
             pass::with_loads(
@@ -512,12 +522,14 @@ impl VulkanRenderer {
             // SAFETY: an unpublished pass is not used by any submitted commands.
             |pass| unsafe { device.destroy_render_pass(pass, None) },
         );
-        let views: Vec<_> = set
-            .images
+        // The render pass orders raster colors, depth, then resolved colors.
+        let raster = if set.samples == 1 { &set.images } else { &set.multisampled };
+        let views: Vec<_> = raster
             .iter()
             .flatten()
             .map(|image| image.native.view)
             .chain(set.depth.iter().map(|d| d.image.native.view))
+            .chain(set.images.iter().flatten().filter(|_| set.samples > 1).map(|image| image.native.view))
             .collect();
         let info = vk::FramebufferCreateInfo::default()
             .render_pass(*pass.get())
@@ -534,6 +546,7 @@ impl VulkanRenderer {
             _native: image.native.clone(),
             pass: Some(pass.into_inner()),
             _depth: set.depth.as_ref().map(|d| d.image.native.clone()),
+            _multisampled: set.multisampled.each_ref().map(|image| image.as_ref().map(|v| v.native.clone())),
             _colors: set.images.each_ref().map(|image| image.as_ref().map(|v| v.native.clone())),
         });
         Ok(Output {
@@ -826,6 +839,8 @@ impl RendererBackend for VulkanRenderer {
             #[cfg(feature = "extended-rendering")]
             _colors: Default::default(),
             #[cfg(feature = "extended-rendering")]
+            _multisampled: Default::default(),
+            #[cfg(feature = "extended-rendering")]
             _depth: None,
         };
         let image = self.generic.own_image(native, size, None);
@@ -940,6 +955,9 @@ pub(in crate::gpu::backends::vulkan) struct FramebufferAllocation {
     /// Retain view allocations without creating a cycle with the retirement sender.
     #[cfg(feature = "extended-rendering")]
     _colors: crate::gpu::blit::Images<generic::Image>,
+    /// Keep every multisampled view alive until framebuffer retirement.
+    #[cfg(feature = "extended-rendering")]
+    _multisampled: crate::gpu::blit::Images<generic::Image>,
     /// Retain the raw depth view until the framebuffer is destroyed.
     #[cfg(feature = "extended-rendering")]
     _depth: Option<Rc<generic::Image>>,

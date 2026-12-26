@@ -30,7 +30,8 @@ pub(super) fn with_loads(
     }
     // Dense attachment descriptions match framebuffer view order.
     // Sparse subpass references preserve the fragment shader locations.
-    let mut attachments = Vec::with_capacity(5);
+    let ms = signature.samples != vk::SampleCountFlags::TYPE_1;
+    let mut attachments = Vec::with_capacity(if ms { 9 } else { 5 });
     let mut colors = [vk::AttachmentReference::default()
         .attachment(vk::ATTACHMENT_UNUSED)
         .layout(vk::ImageLayout::COLOR_ATTACHMENT_OPTIMAL); 4];
@@ -43,9 +44,9 @@ pub(super) fn with_loads(
         attachments.push(
             vk::AttachmentDescription::default()
                 .format(signature.colors[location])
-                .samples(vk::SampleCountFlags::TYPE_1)
+                .samples(signature.samples)
                 .load_op(if load { vk::AttachmentLoadOp::LOAD } else { vk::AttachmentLoadOp::CLEAR })
-                .store_op(vk::AttachmentStoreOp::STORE)
+                .store_op(if ms { vk::AttachmentStoreOp::DONT_CARE } else { vk::AttachmentStoreOp::STORE })
                 .stencil_load_op(vk::AttachmentLoadOp::DONT_CARE)
                 .stencil_store_op(vk::AttachmentStoreOp::DONT_CARE)
                 .initial_layout(if load {
@@ -53,7 +54,7 @@ pub(super) fn with_loads(
                 } else {
                     vk::ImageLayout::UNDEFINED
                 })
-                .final_layout(color_final),
+                .final_layout(if ms { vk::ImageLayout::COLOR_ATTACHMENT_OPTIMAL } else { color_final }),
         );
     }
     let depth = vk::AttachmentReference::default()
@@ -63,7 +64,7 @@ pub(super) fn with_loads(
         attachments.push(
             vk::AttachmentDescription::default()
                 .format(format)
-                .samples(vk::SampleCountFlags::TYPE_1)
+                .samples(signature.samples)
                 .load_op(if load_depth {
                     vk::AttachmentLoadOp::LOAD
                 } else {
@@ -92,9 +93,34 @@ pub(super) fn with_loads(
                 .final_layout(final_layout),
         );
     }
+    // Resolve references have the same sparse locations. Appending them
+    // leaves the indices of all clear values unchanged.
+    let mut resolves = colors;
+    if ms {
+        for (i, reference) in resolves.iter_mut().enumerate() {
+            if reference.attachment == vk::ATTACHMENT_UNUSED {
+                continue;
+            }
+            reference.attachment = attachments.len() as u32;
+            attachments.push(
+                vk::AttachmentDescription::default()
+                    .format(signature.colors[i])
+                    .samples(vk::SampleCountFlags::TYPE_1)
+                    .load_op(vk::AttachmentLoadOp::DONT_CARE)
+                    .store_op(vk::AttachmentStoreOp::STORE)
+                    .stencil_load_op(vk::AttachmentLoadOp::DONT_CARE)
+                    .stencil_store_op(vk::AttachmentStoreOp::DONT_CARE)
+                    .initial_layout(vk::ImageLayout::UNDEFINED)
+                    .final_layout(color_final),
+            );
+        }
+    }
     let mut subpass = vk::SubpassDescription::default()
         .pipeline_bind_point(vk::PipelineBindPoint::GRAPHICS)
         .color_attachments(&colors[..signature.slots()]);
+    if ms && signature.mask != 0 {
+        subpass = subpass.resolve_attachments(&resolves[..signature.slots()]);
+    }
     if signature.depth.is_some() {
         subpass = subpass.depth_stencil_attachment(&depth);
     }

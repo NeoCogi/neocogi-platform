@@ -698,6 +698,22 @@ struct GpuStencilState {
     back: GpuStencilFace,
 }
 
+/// Fraction of rasterized samples to retain.
+struct GpuCoverage {
+    /// A finite fraction clamped to [0, 1] before conversion to a mask.
+    value: f32,
+    /// Complement the selected mask before combining it with other coverage.
+    invert: bool,
+}
+
+/// Fixed-function sample masks on multisampled targets.
+struct GpuMultisampleState {
+    /// Convert the alpha from a four-component float output at location zero.
+    alpha_to_coverage: bool,
+    /// Optional constant sample coverage.
+    coverage: ComOption<GpuCoverage>,
+}
+
 /// Primitive assembly and graphics state plus exact source-array counts.
 struct GpuPipelineInfo {
     /// Logical primitive assembly, shared with every geometry on the pipeline.
@@ -710,6 +726,8 @@ struct GpuPipelineInfo {
     stencil: ComOption<GpuStencilState>,
     /// Culling, winding, line width, dither and rasterizer discard.
     rasterization: GpuRasterizationState,
+    /// Additional sample masks. The attachment set determines the sample count.
+    multisample: GpuMultisampleState,
     /// At most sixteen distinct stream slots, subject to the device limit.
     vertex_buffer_count: u32,
     /// At most sixteen distinct attribute locations.

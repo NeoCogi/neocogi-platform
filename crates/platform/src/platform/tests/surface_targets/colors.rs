@@ -3,6 +3,7 @@ use super::*;
 mod depth;
 mod exports;
 mod layers;
+mod multisample;
 use crate::gpu::source::TargetDesc;
 use neocogi_com_sdk::{ComOption, NcOutputBuffer, NC_OK};
 

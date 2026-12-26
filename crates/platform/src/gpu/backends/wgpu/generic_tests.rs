@@ -1098,6 +1098,7 @@ fn gl_adapter_preserves_flat_primitive_order() {
     assert!(!color(GpuTextureFormat::R8Uint));
     assert!(!color(GpuTextureFormat::R32Uint));
     let mut gpu = Fixture::new(executor.core.clone()).unwrap();
+    gl_sample_coverage(&mut gpu, &mut executor);
     gpu.set_stream_limit(executor.core.max_streams());
     let group = gpu
         .group(
@@ -1417,4 +1418,102 @@ fn assert_float_layouts(native: &wgpu::Device, queue: &wgpu::Queue) {
 fn float_sampling_reuses_compatible_pipeline_layouts() {
     let (native, queue) = device();
     assert_float_layouts(&native, &queue);
+}
+
+/// wgpu-hal GL accepts the mask parameter but ignores it. The capability
+/// and a real COM pipeline request must both decline fixed coverage.
+#[cfg(all(feature = "extended-rendering", target_os = "linux"))]
+fn gl_sample_coverage(gpu: &mut Fixture, executor: &mut crate::gpu::backends::wgpu::generic::Executor) {
+    use crate::gpu::source::TargetDesc;
+    use neocogi_com_sdk::ComOption;
+    let caps = gpu.capabilities().into_result().unwrap();
+    assert_eq!(caps.feature(GpuFeature::Coverage).into_result(), Ok(GpuSupport::Unsupported));
+    assert_eq!(caps.limits().into_result().unwrap().max_samples, 4);
+    assert_eq!(caps.feature(GpuFeature::AlphaToCoverage).into_result(), Ok(GpuSupport::Native));
+    let mut desc = GpuAttachmentDesc::color(Size { width: 4, height: 4 });
+    desc.samples = 4;
+    desc.texture.usage = GpuTextureUsage::RENDER_ATTACHMENT;
+    let color = gpu.targets().create_attachment(desc).into_result().unwrap();
+    let request = TargetDesc::color(color).source().unwrap();
+    let surface = gpu.targets().create_target(request.as_com_ref()).into_result().unwrap();
+    let group = gpu
+        .create_group(
+            Default::default(),
+            surface.as_com_ref(),
+            RenderGroupPermissions {
+                color_slots: 1,
+                clear_color: true,
+                write_color: true,
+                write_resources: true,
+                ..RenderGroupPermissions::none()
+            },
+        )
+        .into_result()
+        .unwrap();
+    let resources = group.resources().into_result().unwrap();
+    let source = Bytes::source(SHADER.as_bytes().to_vec());
+    let mut compile = |stage, name: &[u8]| {
+        gpu.create_shader(resources.as_com_ref(), stage, source.as_com_ref(), NcCopyFromBufferOffset::new(0, name))
+            .unwrap()
+    };
+    let vs = compile(GpuShaderStage::Vertex, b"fn");
+    let fs = compile(GpuShaderStage::Fragment, b"nc_f0");
+    let mut create = |coverage| {
+        let desc = PipelineDesc {
+            state: GpuPipelineInfo {
+                multisample: GpuMultisampleState { alpha_to_coverage: true, coverage },
+                ..Default::default()
+            },
+            bindings: [GpuShaderStage::Vertex, GpuShaderStage::Fragment]
+                .map(|stage| GpuShaderBinding {
+                    stage,
+                    slot: 0,
+                    kind: GpuBindingKind::Uniform(32),
+                })
+                .to_vec(),
+            ..Default::default()
+        };
+        gpu.create_pipeline(resources.as_com_ref(), desc.source().unwrap().as_com_ref(), vs.as_com_ref(), fs.as_com_ref())
+            .into_result()
+    };
+    assert_eq!(
+        create(ComOption::Some(GpuCoverage { value: 0.25, invert: false })).err(),
+        Some(RENDER_E_UNSUPPORTED)
+    );
+    create(ComOption::None).unwrap();
+
+    // Resolve a clipped clear on top of green. The untouched half must
+    // contain green even when the last scissor covered only the left.
+    let mut frame = gpu.begin_frame().into_result().unwrap();
+    let full = Rect { x: 0, y: 0, width: 4, height: 4 };
+    let mut view = gpu
+        .begin_view(frame.as_com_mut(), RenderViewRoot { local: full, target: full }, resources.as_com_ref())
+        .into_result()
+        .unwrap();
+    gpu.push_clip(view.as_com_mut(), Rect { width: 2, ..full }).into_result().unwrap();
+    gpu.clear_color(view.as_com_mut(), 0xffffffff).into_result().unwrap();
+    gpu.pop(view.as_com_mut()).into_result().unwrap();
+    gpu.end_view(view.as_com_mut()).into_result().unwrap();
+    let owner = gpu.take_block(frame.as_com_mut()).into_result().unwrap();
+    gpu.end_frame(frame.as_com_mut()).into_result().unwrap();
+    let snapshot = gpu.block_snapshot(owner.as_com_ref()).unwrap();
+    let mut signature = crate::gpu::backends::wgpu::generic::Signature::single(wgpu::TextureFormat::Rgba8Unorm, false);
+    signature.samples = 4;
+    let size = Size { width: 4, height: 4 };
+    let target = executor.color_image(size, GpuTextureFormat::Rgba8Unorm, 1).unwrap();
+    let raster = executor.color_image(size, GpuTextureFormat::Rgba8Unorm, 4).unwrap();
+    let commands = vec![executor.prepare_for(&snapshot, signature).unwrap()];
+    let mut encoder = executor.core.device.create_command_encoder(&Default::default());
+    let mut color = color_attachment(&raster.view, [0., 1., 0., 1.], false);
+    color.resolve_target = Some(&target.view);
+    color.ops.store = wgpu::StoreOp::Discard;
+    WgpuRenderer::record_commands(executor, &commands, [4, 4], &mut encoder, &[Some(color)], None).unwrap();
+    executor.reserve_submission().unwrap();
+    executor
+        .submit(Some(encoder.finish()), commands, vec![raster, target.clone()], Vec::new())
+        .unwrap();
+    let pixels = texture_pixels(&executor.core.device, &executor.core.queue, &target._texture, Dimensioni::new(4, 4));
+    for (i, pixel) in pixels.as_chunks::<4>().0.iter().copied().enumerate() {
+        assert_eq!(pixel, if i % 4 < 2 { [255; 4] } else { [0, 255, 0, 255] }, "resolved pixel {i}");
+    }
 }

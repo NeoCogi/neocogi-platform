@@ -402,6 +402,10 @@ fn stencil_requires_the_right_aspect_and_clear_permission() {
     assert_eq!(device.targets().create_attachment(desc).into_result().err(), Some(RENDER_E_UNSUPPORTED));
     desc.texture.usage = GpuTextureUsage::RENDER_ATTACHMENT;
     let stencil = device.targets().create_attachment(desc).into_result().unwrap();
+    assert_eq!(
+        device.targets().completed_attachment(stencil.as_com_ref()).into_result().err(),
+        Some(RENDER_E_UNSUPPORTED)
+    );
     desc.texture.format = F::Depth24Stencil8;
     let packed = device.targets().create_attachment(desc).into_result().unwrap();
     desc.texture.format = F::Depth16Unorm;

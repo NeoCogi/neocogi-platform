@@ -88,6 +88,7 @@ fn color_pass<I>(pass: GpuPassInfo, info: GpuTargetInfo, mut previous: Images<I>
         }
         let previous = match color.load {
             GpuLoad::Clear | GpuLoad::DontCare => None,
+            GpuLoad::Load if info.samples != 1 => return Err(RENDER_E_UNSUPPORTED),
             GpuLoad::Load => Some(previous[i].take().ok_or(RENDER_E_STATE)?),
             _ => return Err(NC_E_INVALID_ARG),
         };
@@ -156,6 +157,9 @@ fn depth_pass<B: NativeResources>(
         _ => return Err(NC_E_INVALID_ARG),
     }
     let Some(selected) = &target.depth else { return Ok((None, store)) };
+    if target.info.samples != 1 && (load.any() || store.any()) {
+        return Err(RENDER_E_UNSUPPORTED);
+    }
     let contents = resources.images.contents(&selected.storage)?;
     let plane = &contents.planes[selected.plane];
     if (load.depth && !plane.stored.depth) || (load.stencil && !plane.stored.stencil) {
@@ -288,6 +292,9 @@ impl<B: NativeResources, D: Driver<B>> IRenderTargets for Device<B, D> {
             self.resources.textures.retain(|_, v| v.strong_count() != 0);
             let id = self.resources.attachments.get(attachment)?;
             let contents = self.resources.images.contents_mut(id)?;
+            if contents.desc.samples != 1 || contents.desc.texture.format == GpuTextureFormat::Stencil8 {
+                return Err(RENDER_E_UNSUPPORTED);
+            }
             let usage = GpuTextureUsage {
                 bits: contents.desc.texture.usage.bits & (GpuTextureUsage::SAMPLED | GpuTextureUsage::COPY_SRC).bits,
             };
@@ -331,7 +338,14 @@ impl<B: NativeResources, D: Driver<B>> IRenderTargets for Device<B, D> {
         };
         let result = (|| {
             self.render.require_idle()?;
+            let samples = self.resources.surfaces.get(src)?.target.samples();
+            if self.resources.surfaces.get(dst)?.target.samples() != 1 {
+                return Err(RENDER_E_UNSUPPORTED.into());
+            }
             if !matches!(blit.src, GpuAttachmentPoint::Color(_)) || !matches!(blit.dst, GpuAttachmentPoint::Color(_)) {
+                if samples != 1 {
+                    return Err(RENDER_E_UNSUPPORTED.into());
+                }
                 return Ok((self.blit_depth(src, dst, blit)?, None));
             }
             let source = stored(&self.resources, self.resources.surfaces.get(src)?, blit.src)?.ok_or(NC_E_NOT_FOUND)?;
@@ -340,6 +354,9 @@ impl<B: NativeResources, D: Driver<B>> IRenderTargets for Device<B, D> {
             let surface = destination.target.clone();
             let from = B::image_format(&source);
             let to = surface.color_format(blit.dst)?;
+            if samples != 1 && (from != to || blit.src_rect != blit.dst_rect || blit.flip_x || blit.flip_y || blit.filter != GpuFilter::Nearest) {
+                return Err(NC_E_INVALID_ARG.into());
+            }
             // A resized destination has no initialized pixels in its new extent.
             let previous = match stored(&self.resources, destination, blit.dst) {
                 Err(RENDER_E_STATE) => None,
@@ -369,6 +386,7 @@ impl<B: NativeResources, D: Driver<B>> IRenderTargets for Device<B, D> {
                 frame,
                 blocks,
                 PassInit {
+                    samples: 1,
                     colors: [Some(init), None, None, None],
                     depth: None,
                 },
@@ -401,6 +419,9 @@ impl<B: NativeResources, D: Driver<B>> IRenderTargets for Device<B, D> {
             .issue_result(&self.success, |retained| {
                 self.render.require_idle()?;
                 let surface = self.resources.surfaces.get(src)?;
+                if surface.target.samples() != 1 {
+                    return Err(RENDER_E_UNSUPPORTED.into());
+                }
                 let image = stored(&self.resources, surface, point)?.ok_or(NC_E_NOT_FOUND)?;
                 let read = crate::gpu::readback::PixelRead::color(B::image_size(&image), B::image_format(&image), rect, layout)?;
                 if read.len > MAX_IMAGE_BYTES.saturating_sub(retained) {
@@ -446,7 +467,11 @@ impl<B: NativeResources, D: Driver<B>> IRenderTargets for Device<B, D> {
                 &mut self.driver,
                 frame,
                 blocks,
-                PassInit { colors: init, depth },
+                PassInit {
+                    samples: selection.info.samples,
+                    colors: init,
+                    depth,
+                },
                 #[cfg(all(feature = "glow", any(test, feature = "test-support")))]
                 &mut self.last_pixels,
             )?;

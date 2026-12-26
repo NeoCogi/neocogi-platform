@@ -208,6 +208,7 @@ impl NativeDevice {
         #[cfg(feature = "extended-rendering")]
         {
             self.limits.max_color_targets = Backend::color_targets(core).min(4);
+            self.limits.max_samples = self.sampled_formats.max_samples();
             self.limits.max_color_attachment_bytes_per_sample = Backend::color_byte_limit(core);
             [self.limits.max_render_width, self.limits.max_render_height] = Backend::render_extent(core).map(|n| n.min(self.limits.max_2d));
             [self.limits.min_line_width, self.limits.max_line_width] = Backend::line_widths(core);
