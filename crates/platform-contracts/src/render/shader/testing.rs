@@ -175,9 +175,9 @@ pub fn array_source(first: u32) -> String {
         (vertex vs ((i u32 (builtin vertex_index))) (returns vec4 (builtin position))
             (let p ((array vec2 3) (vec2 -1.0 -1.0) (vec2 3.0 -1.0) (vec2 -1.0 3.0)))
             (return (vec4 (index p i) 0.5 1.0)))
-        (fn last () (returns vec4) (return (sample-level (index images (+ 1 1)) (vec2 0.5) 0.0)))
+        (fn last ((img texture) (uv vec2)) (returns vec4) (return (sample-level img uv 0.0)))
         (fragment fs () (returns vec4 (location 0))
             (let a (load (index images 0u) (ivec2 0)))
-            (return (+ (+ a (last)) (+ (. tint value) (load final_image (ivec2 0)))))))"#
+            (return (+ (+ a (last (index images (+ 1 1)) (vec2 0.5))) (+ (. tint value) (load final_image (ivec2 0)))))))"#
     )
 }

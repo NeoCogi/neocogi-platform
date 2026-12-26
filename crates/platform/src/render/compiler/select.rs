@@ -38,6 +38,45 @@ fn visit(t: &ProgramTables, index: usize, seen: &mut [bool; MAX_DECLARATIONS], o
     order.push(index);
 }
 
+/// Compute expected reflection from checked source, independently of rewriting.
+/// Stage validation includes every argument. For reflection, forwarding an
+/// unused texture never evaluates a read. Process each reachable body once in
+/// callee-first order so its callers know which parameters reach an image op.
+#[cfg(feature = "extended-rendering")]
+pub(super) fn active_resources(t: &ProgramTables, index: usize) -> Result<super::ir::Declarations> {
+    use ProgramExprKind as E;
+    let mut order = Vec::new();
+    reserve(&mut order, t.functions.len())?;
+    visit(t, index, &mut [false; MAX_DECLARATIONS], &mut order);
+    let mut active = super::ir::Declarations::default();
+    let mut consumed = [0u16; MAX_DECLARATIONS];
+    for i in order {
+        let f = t.functions[i];
+        for e in expressions(t, f) {
+            let (args, mask) = match e.kind {
+                E::Resource(r) if !matches!(t.kind(e.type_id), ProgramType::Texture { .. }) => {
+                    active.insert(r.index as usize);
+                    continue;
+                }
+                E::Call { function, args } => (args, consumed[function.index as usize]),
+                E::Builtin { args, .. } => (args, 1),
+                _ => continue,
+            };
+            for (position, &id) in t.arguments(args).iter().enumerate() {
+                if mask & (1 << position) == 0 || !matches!(t.result(id), ProgramType::Texture { .. }) {
+                    continue;
+                }
+                match t.expression(id).kind {
+                    E::Resource(r) => active.insert(r.index as usize),
+                    E::Local(l) => consumed[i] |= 1 << (l.index - f.locals.first.index),
+                    _ => return Err(CompileError::Invalid("invalid texture argument".into())),
+                }
+            }
+        }
+    }
+    Ok(active)
+}
+
 /// Function-local structural IDs retain relative positions across compaction.
 /// Named declaration IDs use separate maps and keep their symbol ordinals.
 struct Move {

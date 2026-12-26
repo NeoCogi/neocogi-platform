@@ -292,11 +292,15 @@ def fs(p: builtin[vec4, position]) -> location[vec4, 0]:
 #[test]
 fn texture_arrays_share_reflection_and_artifacts() {
     let python = r#"images: texture[fragment, 13, 3]
+def fetch(img: texture) -> vec4:
+    return load(img, ivec2(0))
 @fragment
 def fs() -> location[vec4, 0]:
-    return load(images[1 + 1], ivec2(0))
+    return fetch(images[1 + 1])
 "#;
-    let sexp = "(module (texture images fragment 13 3) (fragment fs () (returns vec4 (location 0)) (return (load (index images (+ 1 1)) (ivec2 0)))))";
+    let sexp = "(module (texture images fragment 13 3)
+        (fn fetch ((img texture)) (returns vec4) (return (load img (ivec2 0))))
+        (fragment fs () (returns vec4 (location 0)) (return (fetch (index images (+ 1 1))))))";
     for target in targets() {
         let compiler = Compiler::new(target).unwrap();
         let fragment = GpuShaderStage::Fragment;
@@ -311,6 +315,8 @@ def fs() -> location[vec4, 0]:
         } else {
             invalid(&python.replace("13, 3", "1, 3"));
         }
+        invalid(&python.replace("    return load", "    img = images[0]\n    return load"));
+        invalid(&python.replace("    return load", "    other = img\n    return load"));
         invalid(&python.replace("13, 3", "14, 3"));
         invalid(&python.replace("1 + 1", "3"));
         invalid(&python.replace("fs()", "fs(i: builtin[vec4, position])").replace("1 + 1", "i32(i.x)"));

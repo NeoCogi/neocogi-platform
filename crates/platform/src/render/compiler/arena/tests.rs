@@ -263,3 +263,42 @@ fn texture_array_admission_checks_declarations_and_every_element() {
     }
     assert!(ProgramView::new(header, &t).is_ok());
 }
+
+/// The sixteenth parameter and locals past it must retain their ranks
+/// across a mix of texture and non-texture parameters. Unused image
+/// arguments have no value reads, but unused numeric arguments still do.
+#[cfg(feature = "extended-rendering")]
+#[test]
+fn opaque_formals_leave_only_concrete_references_in_program_tables() {
+    let s = "(module (texture unused fragment 0) (texture images fragment 1 3)
+        (texture eager fragment 4)
+        (fn tap ((x texture) (y texture) (p ivec2) (a f32) (b f32) (c f32)
+                 (d f32) (e f32) (f f32) (g f32) (h f32) (i f32) (j f32)
+                 (k f32) (ignored vec4) (z texture)) (returns vec4)
+            (let v (load z p)) (let w (load x p))
+            (return (+ v w)))
+        (fragment fs () (returns vec4 (location 0))
+          (return (tap (index images 0) unused (ivec2 0)
+            0.0 1.0 2.0 3.0 4.0 5.0 6.0 7.0 8.0 9.0 10.0
+            (load eager (ivec2 0)) (index images 2)))))";
+    let checked = Module::validate(&syntax::parse(s).unwrap()).unwrap();
+    let active = select::active_resources(&checked.rows, 1).unwrap();
+    assert_eq!(active.indices().collect::<Vec<_>>(), [1, 2]);
+    let stage = GpuShaderStage::Fragment;
+    let program = select::freeze(&optimize::run(&checked.rows).unwrap(), 1, stage, "fs").unwrap();
+    program.admit(stage, "fs", 1, active).unwrap();
+    let program: ComArc<IShaderProgramV2Abi> = ComArc::new(program);
+    let (header, t) = ProgramTables::read(&program).unwrap();
+    ProgramView::new(header, &t).unwrap();
+    assert_eq!(t.functions.len(), 1);
+    assert!(t.locals.iter().all(|p| !matches!(t.kind(p.type_id), ProgramType::Texture { .. })));
+    let ids = t
+        .expressions
+        .iter()
+        .filter_map(|e| match e.kind {
+            ProgramExprKind::Resource(r) => Some((r.index, r.element)),
+            _ => None,
+        })
+        .collect::<Vec<_>>();
+    assert_eq!(ids, [(1, 0), (0, 2), (0, 0)]);
+}

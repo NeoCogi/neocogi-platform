@@ -9,10 +9,17 @@ use neocogi_platform_contracts::render::shader::{access, ast::ProgramTables, ir:
 use ProgramExprKind as E;
 use ProgramStatement as S;
 
+#[cfg(feature = "extended-rendering")]
+mod textures;
+
 /// Limits additional IR work, independent of source size and helper-call fanout.
 pub(super) const EXPANSION_BUDGET: usize = 65_536;
 /// Deep or large helpers retain ordinary calls rather than expanding exponentially.
 pub(super) const MAX_DEPTH: usize = 8;
+/// Guarding a lexical suffix adds one nested block to the emitted program.
+/// Limit active guards across expanded bodies even for long, flat source.
+#[cfg(feature = "extended-rendering")]
+const MAX_RETURN_GUARDS: usize = 64;
 /// Small helpers cover projection/selection utilities without duplicating large algorithms.
 pub(super) const MAX_HELPER_COST: usize = 512;
 /// Work charged at each inline site, independent of table capacity.
@@ -36,8 +43,8 @@ struct Exit {
     result: LocalId,
 }
 
-/// All locals within one expansion are allocated consecutively before its
-/// body runs. This affine map covers even shadowed and unused declarations.
+/// All value locals in an expansion are consecutive, including shadowed and
+/// unused declarations. Specialized texture parameters occupy no value slots.
 #[derive(Clone, Copy)]
 struct Scope {
     /// Original range including the callee's parameters.
@@ -48,12 +55,20 @@ struct Scope {
     expanded: bool,
     /// Nontrivial expanded returns branch around the rest of the helper.
     exit: Option<Exit>,
+    /// Original parameter positions bound to concrete resources in this expansion.
+    #[cfg(feature = "extended-rendering")]
+    textures: u16,
+    /// Start of the corresponding run in `Rewrite::bindings`.
+    #[cfg(feature = "extended-rendering")]
+    first_binding: usize,
 }
 impl Scope {
     /// Discard this mapping on return from the expansion.
     fn local(self, id: LocalId) -> LocalId {
         let offset = id.index - self.source.first.index;
         debug_assert!(offset < self.source.count);
+        #[cfg(feature = "extended-rendering")]
+        let offset = offset - self.preceding_textures(offset);
         LocalId { index: self.first.index + offset }
     }
 }
@@ -91,6 +106,16 @@ struct Rewrite<'a> {
     depth: usize,
     /// Absolute base of the outer function, used to derive local ordinals.
     base: u32,
+    /// Concrete texture arguments of active expansions, in formal order.
+    #[cfg(feature = "extended-rendering")]
+    bindings: Vec<ResourceId>,
+    /// While copying an uninstantiated definition, preserve its calls. All
+    /// reachable instances are expanded from the original source instead.
+    #[cfg(feature = "extended-rendering")]
+    template: bool,
+    /// Lexical suffixes enclosing the current statement, including outer helpers.
+    #[cfg(feature = "extended-rendering")]
+    return_guards: usize,
 }
 
 /// Copy only declaration tables. Their internal references continue to
@@ -142,6 +167,12 @@ pub(super) fn run(src: &ProgramTables) -> Result<ProgramTables> {
         remaining: EXPANSION_BUDGET,
         depth: 0,
         base: 0,
+        #[cfg(feature = "extended-rendering")]
+        bindings: Vec::new(),
+        #[cfg(feature = "extended-rendering")]
+        template: false,
+        #[cfg(feature = "extended-rendering")]
+        return_guards: 0,
     };
     for &f in &src.functions {
         r.function(f)?;
@@ -152,6 +183,10 @@ pub(super) fn run(src: &ProgramTables) -> Result<ProgramTables> {
 impl Rewrite<'_> {
     /// Rebuild the four contiguous ownership ranges from their actual cursors.
     fn function(&mut self, mut f: ProgramFunction) -> Result<()> {
+        #[cfg(feature = "extended-rendering")]
+        {
+            self.template = self.has_textures(f);
+        }
         self.base = count(self.dst.locals.len())?;
         let s = count(self.dst.statements.len())?;
         let x = count(self.dst.expressions.len())?;
@@ -184,11 +219,27 @@ impl Rewrite<'_> {
         let first = LocalId {
             index: reserve(&mut self.dst.locals, source.count as usize)?,
         };
+        #[cfg(feature = "extended-rendering")]
+        let mut textures = 0u16;
         for &local in self.src.declarations(source) {
+            #[cfg(feature = "extended-rendering")]
+            if expanded && matches!(self.src.kind(local.type_id), ProgramType::Texture { .. }) {
+                textures |= 1 << local.symbol_ordinal;
+                continue;
+            }
             let symbol_ordinal = count(self.dst.locals.len())? - self.base;
             self.dst.locals.push(ProgramLocal { symbol_ordinal, ..local });
         }
-        Ok(Scope { source, first, expanded, exit: None })
+        Ok(Scope {
+            source,
+            first,
+            expanded,
+            exit: None,
+            #[cfg(feature = "extended-rendering")]
+            textures,
+            #[cfg(feature = "extended-rendering")]
+            first_binding: self.bindings.len() - textures.count_ones() as usize,
+        })
     }
     /// Synthesized declarations have no source name or interface binding.
     fn temporary(&mut self, type_id: TypeId, mutable: bool) -> Result<LocalId> {
@@ -283,6 +334,11 @@ impl Rewrite<'_> {
         let e = t.expression(id);
         let mut out = Vec::new();
         let kind = match e.kind {
+            #[cfg(feature = "extended-rendering")]
+            E::Local(local) if scope.is_texture(local) => {
+                let r = self.binding(scope, local);
+                return Ok((out, self.emit(E::Resource(r), t.resources[r.index as usize].type_id, None)?));
+            }
             E::Local(local) => E::Local(scope.local(local)),
             E::Literal(_) | E::Resource(_) => e.kind,
             E::Field { base, member } => {
@@ -338,17 +394,23 @@ impl Rewrite<'_> {
                 E::Builtin { op, args: self.arguments(values)? }
             }
             E::Call { function, args } => {
-                let values = self.operands(t.arguments(args), scope, &mut out)?;
                 let f = t.functions[function.index as usize];
+                #[cfg(feature = "extended-rendering")]
+                if !self.template && self.has_textures(f) {
+                    return self.specialize(f, t.arguments(args), scope);
+                }
+                let values = self.operands(t.arguments(args), scope, &mut out)?;
                 let charge = cost(&f);
-                if self.depth < MAX_DEPTH
+                let expand = self.depth < MAX_DEPTH
                     && charge <= MAX_HELPER_COST
                     && charge <= self.remaining
                     && t.kind(f.result_type) != ProgramType::Void
                     && t.declarations(f.locals)[..f.parameter_count as usize]
                         .iter()
-                        .any(|p| self.aggregate[p.type_id.index as usize])
-                {
+                        .any(|p| self.aggregate[p.type_id.index as usize]);
+                #[cfg(feature = "extended-rendering")]
+                let expand = expand && self.optional_expansion_fits(f);
+                if expand {
                     self.remaining -= charge;
                     let result = self.expand(f, values, &mut out)?;
                     return Ok((out, result));
@@ -360,7 +422,7 @@ impl Rewrite<'_> {
     }
 
     /// Inline only helpers admitted by the shared budget. Scoped parameters
-    /// each get one fresh local and one eager binding. Returned values escape
+    /// of value type get one fresh local and one eager binding. Results escape
     /// only after the caller's result has been established.
     fn expand(&mut self, f: ProgramFunction, args: Vec<ExprId>, out: &mut Vec<S>) -> Result<ExprId> {
         let mut scope = self.bind(f.locals, true)?;
@@ -448,7 +510,11 @@ impl Rewrite<'_> {
     fn block(&mut self, stmts: &[S], scope: Scope) -> Result<Vec<S>> {
         let t = self.src;
         let mut out = Vec::new();
-        reserve(&mut out, stmts.len())?;
+        // Repeated early returns split this slice into disjoint blocks.
+        // Reserving every remaining suffix would retain quadratic capacity.
+        if scope.exit.is_none() {
+            reserve(&mut out, stmts.len())?;
+        }
         for (i, &s) in stmts.iter().enumerate() {
             match s {
                 S::Let { local, initializer } => {
@@ -546,9 +612,22 @@ impl Rewrite<'_> {
             {
                 let suffix = &stmts[i + 1..];
                 if !suffix.is_empty() {
+                    // Check before descending. Successive guards must enclose
+                    // each other so later statements can see earlier locals.
+                    #[cfg(feature = "extended-rendering")]
+                    {
+                        if self.return_guards >= MAX_RETURN_GUARDS {
+                            return Err(CompileError::Invalid("expanded helper exceeds the nested return guard limit".into()));
+                        }
+                        self.return_guards += 1;
+                    }
                     let flag = self.local(exit.returned)?;
                     let condition = self.negate(flag)?;
                     let suffix = self.block(suffix, scope)?;
+                    #[cfg(feature = "extended-rendering")]
+                    {
+                        self.return_guards -= 1;
+                    }
                     push(&mut out, self.guard(condition, suffix)?)?;
                 }
                 break;

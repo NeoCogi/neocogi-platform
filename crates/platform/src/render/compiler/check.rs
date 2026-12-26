@@ -207,7 +207,7 @@ impl Module {
                 "struct" => {
                     // Otherwise (var copied true) would resolve the type
                     // ahead of the boolean initializer.
-                    if matches!(id.as_str(), "true" | "false") {
+                    if matches!(id.as_str(), "true" | "false") || (cfg!(feature = "extended-rendering") && id == "texture") {
                         return Err(values[1].error("reserved value name").into());
                     }
                     if values.len() < 3 || values.len() > 66 {
@@ -282,7 +282,21 @@ impl Module {
                         if p.len() < 2 {
                             return Err(parameter.error("expected (PARAMETER TYPE [BINDING])").into());
                         }
-                        let field = module.field(parameter, &p[0], &p[1], &p[2..])?;
+                        let field = if cfg!(feature = "extended-rendering") && p[1].atom().ok() == Some("texture") {
+                            // A helper takes one statically resolved element. The length
+                            // on a resource occurrence belongs to its declaration.
+                            if kind != "fn" || p.len() != 2 {
+                                return Err(parameter.error("a texture parameter must be an unbound helper input").into());
+                            }
+                            Field {
+                                name: name(&p[0])?,
+                                ty: Ty::Texture(1),
+                                binding: None,
+                                offset: parameter.offset,
+                            }
+                        } else {
+                            module.field(parameter, &p[0], &p[1], &p[2..])?
+                        };
                         if field.ty == Ty::Void || params.iter().any(|f: &Field| f.name == field.name) {
                             return Err(parameter.error("duplicate or void parameter").into());
                         }
@@ -798,6 +812,9 @@ impl<'a, 'b> Checker<'a, 'b> {
                     .params
                     .get(index)
                     .ok_or_else(|| node.error("invalid parameter copy"))?;
+                if cfg!(feature = "extended-rendering") && matches!(param.ty, Ty::Texture(_)) {
+                    return Err(node.error("a texture parameter cannot be assigned").into());
+                }
                 let value = self.emit(param.ty.clone(), ProgramExprKind::Local(self.local(index)), None)?;
                 let local = self.declare(&copy[1], param.name.clone(), param.ty.clone(), true, UNKNOWN)?;
                 statements.push(ProgramStatement::Let {
@@ -1273,7 +1290,10 @@ impl<'a, 'b> Checker<'a, 'b> {
                 self.fragment_only = true;
             }
             if matches!(intrinsic, Builtin::Sample | Builtin::SampleLevel | Builtin::Load | Builtin::Dimensions)
-                && !matches!(args.first().map(|a| self.arena.rows.expression(a.id).kind), Some(ProgramExprKind::Resource(_)))
+                && !matches!(
+                    args.first().map(|a| self.arena.rows.expression(a.id).kind),
+                    Some(ProgramExprKind::Resource(_) | ProgramExprKind::Local(_))
+                )
             {
                 return Err(node.error("image operations require a declared texture name").into());
             }
@@ -1286,7 +1306,16 @@ impl<'a, 'b> Checker<'a, 'b> {
         }
         if let Some(i) = self.module.functions.iter().position(|f| Some(f.name.as_str()) == op) {
             let f = &self.module.functions[i];
-            if args.len() != f.params.len() || args.iter().zip(&f.params).any(|(a, p)| a.ty != p.ty) {
+            if args.len() != f.params.len()
+                || args.iter().zip(&f.params).any(|(a, p)| {
+                    if cfg!(feature = "extended-rendering") && matches!(p.ty, Ty::Texture(_)) {
+                        !matches!(a.ty, Ty::Texture(_))
+                            || !matches!(self.arena.rows.expression(a.id).kind, ProgramExprKind::Resource(_) | ProgramExprKind::Local(_))
+                    } else {
+                        a.ty != p.ty
+                    }
+                })
+            {
                 return Err(node.error("function argument types or count differ from declaration").into());
             }
             if f.result.ty == Ty::Void {

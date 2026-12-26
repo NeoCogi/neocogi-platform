@@ -284,6 +284,27 @@ integer constant within the array. Reading an entire multi-element
 declaration as a scalar image, using a dynamic index or attempting to
 store a sampler in a value array fails before native compilation.
 
+An extended helper can take an immutable `texture` parameter. Supply a
+single declaration, a constant array element or a texture parameter of
+the calling helper. The same function can read different slots at different
+call sites.
+
+```lisp
+(module
+  (texture images fragment 13 3)
+  (fn read ((img texture) (p ivec2)) (returns vec4)
+    (return (load img p)))
+  (fragment fs () (returns vec4 (location 0))
+    (return (read (index images 2) (ivec2 0)))))
+```
+
+The corresponding Python-like signature is
+`def read(img: texture, p: ivec2) -> vec4:`. A texture cannot be an
+entry parameter, a writable local, a field or a return value. Stage checks
+include unused arguments. Reflection includes a texture only if an image
+operation consumes it, directly or through forwarding. An unused numeric
+argument such as `(load image p)` still evaluates and keeps its binding.
+
 The V2 table has one `ProgramResource` per declaration. Its opaque
 `ProgramType::Texture { count }` records the span. A `ResourceId` holds
 the declaration index and a validated constant element. Blocks require
@@ -534,12 +555,25 @@ eagerly, even when unused; short-circuit operands stay conditional. Expanded
 returns terminate remaining callee work, and loop conditions reevaluate after
 continue. Fresh typed locals preserve lexical scopes without name collisions.
 
-Expansion stops after eight nested levels, for helper costs above 512, or after
-65,536 units of additional IR work across the module. Remaining helpers use
-ordinary calls with value semantics. These are code-growth limits, not promises
-that every accepted algorithm has bounded GPU cost. Resource reflection and
-stage/derivative admission retain the original validated module's requirements.
-No output uses a runtime optimizer process or a shader-specific source rewrite.
+Expansion shares a limit of eight nested levels and 65,536 units of
+additional IR work across the module. Aggregate expansion is optional and
+also skips helpers costing more than 512 units. Those calls retain value
+semantics. Texture parameters require expansion, including in larger
+helpers. Each read becomes a reference to the caller's concrete declaration
+and element before selection. Exceeding the shared limits in a required
+expansion fails compilation. In extended builds, at most 64 nested
+early-return guards may enclose any statement across expanded helpers.
+Each guard keeps the suffix in scope for earlier declarations. The compiler
+checks this bound before entering a suffix and allocates its rows as needed.
+Straight-line statements consume no guards. The optimizer keeps an
+ordinary aggregate call when the callee has more return sites than
+available guards or directly calls a texture helper.
+
+The checker computes the expected active
+bindings from the original call graph in callee-first order. Admission
+compares those bindings with the selected program before emission.
+These limits bound compiler expansion. GPU execution cost depends on the
+algorithm.
 
 GLSL has standard `main`. Canonical vertex position `(x,y,z,w)` becomes
 `(x,-y,2*z-w,w)` once. Vulkan negates clip Y once. The renderer continues to own

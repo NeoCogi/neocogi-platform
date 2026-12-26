@@ -163,7 +163,10 @@ fn prepare(stage: GpuShaderStage, source: &str, entry: &str, budget: usize) -> R
                 .render(source),
             )
         })?;
+    #[cfg(not(feature = "extended-rendering"))]
     let resources = checked.module.functions[index].resources;
+    #[cfg(feature = "extended-rendering")]
+    let resources = select::active_resources(&checked.rows, index)?;
     drop(checked.module);
     let rewritten = optimize::run(&checked.rows)?;
     drop(checked.rows);

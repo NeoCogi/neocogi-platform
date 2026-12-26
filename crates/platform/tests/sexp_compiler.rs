@@ -1109,3 +1109,52 @@ fn paired_arrays_require_disjoint_ranges_and_constant_indices() {
         rejected(&src.replace("omitted vertex 0", "omitted vertex 15 2"));
     }
 }
+
+/// Check both the selected COM report and the native code produced after
+/// replacing texture formals with distinct constant array elements.
+#[test]
+fn opaque_arguments_follow_nested_calls_and_drop_unused_images() {
+    let src = r#"(module
+        (texture images fragment 1 2)
+        (texture unused fragment 0)
+        (texture other fragment 3)
+        (fn forward ((a texture) (p ivec2) (b texture) (c texture)) (returns vec4)
+            (return (combine b (read a p) c p)))
+        (fn combine ((x texture) (value vec4) (skip texture) (p ivec2)) (returns vec4)
+            (var color value)
+            (if (== (. p x) 1) (then (return (sample-level x (vec2 0.5) 0.0))))
+            (set color (+ color (read x p)))
+            (return color))
+        (fn read ((img texture) (coord ivec2)) (returns vec4) (return (load img coord)))
+        (fragment fs () (returns vec4 (location 0))
+            (return (+ (forward (index images 0) (ivec2 0) other unused)
+                       (forward other (ivec2 1) (index images 1) unused)))))"#;
+    let singleton = "(module (texture image fragment 0)
+        (fn read ((img texture)) (returns vec4) (return (load img (ivec2 0))))
+        (fragment fs () (returns vec4 (location 0)) (return (read image))))";
+    let stage = GpuShaderStage::Fragment;
+    for target in targets() {
+        let compiler = Compiler::new(target).unwrap();
+        let reject = |s: &str| assert!(compiler.compile(stage, s, "fs", MAX_SHADER_ARTIFACT_BYTES).is_err(), "{s}");
+        if !cfg!(feature = "extended-rendering") {
+            reject(singleton);
+            continue;
+        }
+        validate(&compile_report(target, stage, "fs", singleton));
+        let shader = compile_report(target, stage, "fs", src);
+        assert_eq!(shader.textures.iter().map(|r| r.slots()).collect::<Vec<_>>(), [1..3, 3..4]);
+        assert!(shader.textures.iter().all(|r| r.info.uses_load && r.info.uses_sample));
+        validate(&shader);
+        reject(&src.replace("unused fragment", "unused vertex"));
+        reject(&src.replace("other unused", "other images"));
+        reject(&src.replace("(read a p)", "(read p p)"));
+        reject(&src.replace("(read a p)", "(read (index a 0) p)"));
+        reject(&src.replace("(var color value)", "(let alias skip) (var color value)"));
+        reject(&src.replace("(var color value)", "(set skip x) (var color value)"));
+        reject(&singleton.replace("fs ()", "fs ((t texture))"));
+        reject(&singleton.replace("img texture", "img texture (location 0)"));
+        reject(&singleton.replace("img texture", "img (array texture 2)"));
+        reject(&singleton.replace("(fn read", "(struct texture (v f32)) (fn read"));
+        reject(&singleton.replace("(fn read", "(fn dead ((x texture)) (returns texture) (return x)) (fn read"));
+    }
+}
