@@ -971,6 +971,10 @@ struct GpuLimits {
     max_stride: u32,
     /// Largest real element index.
     max_element_index: u32,
+    /// Maximum user components before topology-dependent deductions.
+    vertex_output_components: u32,
+    /// Maximum input components before fragment built-in deductions.
+    fragment_input_components: u32,
     /// Texture and sampler pairs per stage.
     textures_per_stage: u32,
     /// Available uniform blocks per stage.

@@ -10,6 +10,10 @@ pub(super) struct Reflection {
     /// WGSL needs an entry wrapper for aggregates or unread fragment inputs.
     #[cfg(feature = "extended-rendering")]
     pub wrapper: bool,
+    /// Fragment entry consumes a four-component raster position.
+    pub fragment_position: bool,
+    /// Fragment entry consumes the primitive facing flag.
+    pub front_facing: bool,
     /// User entry outputs excluding builtins.
     pub outputs: Vec<IoLocation>,
     /// Slot and byte count. Only the selected GLSL writer adds a name.
@@ -20,22 +24,25 @@ pub(super) struct Reflection {
 
 /// Recover the normalized component type of a checked location. Interfaces
 /// cannot nest, so a structure contributes only its direct bound members.
-fn locations(view: ProgramView<'_>, ty: TypeId, binding: Option<ProgramBinding>, out: &mut Vec<IoLocation>) -> Result<bool, CompileError> {
+fn locations(view: ProgramView<'_>, ty: TypeId, binding: Option<ProgramBinding>, out: &mut Vec<IoLocation>, builtins: &mut u8) -> Result<bool, CompileError> {
     let mut aggregate = false;
     let t = view.tables();
     match binding {
-        Some(ProgramBinding::Builtin(_)) => {}
+        Some(ProgramBinding::Builtin(b)) => *builtins |= 1 << b.raw(),
         Some(ProgramBinding::Location { location, qualifier }) => {
             let ty = crate::render::semantics::semantic(t, ty);
             aggregate = matches!(ty, crate::render::semantics::Ty::Array(..) | crate::render::semantics::Ty::Matrix(..));
             let io = ty.location(location, Some(qualifier)).expect("checked location declaration");
             out.try_reserve(io.count() as usize).map_err(|_| CompileError::Allocation)?;
+            #[cfg(feature = "extended-rendering")]
             out.extend(io.leaves());
+            #[cfg(not(feature = "extended-rendering"))]
+            out.push(io);
         }
         None => {
             if let ProgramType::Struct { fields, .. } = t.kind(ty) {
                 for field in t.members(fields) {
-                    aggregate |= locations(view, field.type_id, field.binding.into(), out)?;
+                    aggregate |= locations(view, field.type_id, field.binding.into(), out, builtins)?;
                 }
             }
         }
@@ -50,8 +57,13 @@ impl Reflection {
         let f = view.function(view.header().entry).expect("validated entry");
         let mut result = Self::default();
         let mut wrapper = false;
+        let mut builtins = 0;
         for param in &t.declarations(f.locals)[..f.parameter_count as usize] {
-            wrapper |= locations(view, param.type_id, param.binding.into(), &mut result.inputs)?;
+            wrapper |= locations(view, param.type_id, param.binding.into(), &mut result.inputs, &mut builtins)?;
+        }
+        if view.header().stage == crate::render::abi::GpuShaderStage::Fragment {
+            result.fragment_position = builtins & (1 << ProgramBuiltinIo::Position.raw()) != 0;
+            result.front_facing = builtins & (1 << ProgramBuiltinIo::FrontFacing.raw()) != 0;
         }
         #[cfg(feature = "extended-rendering")]
         if view.header().stage == crate::render::abi::GpuShaderStage::Fragment {
@@ -60,7 +72,7 @@ impl Reflection {
             result.inputs.retain(|v| live & (1u64 << v.first_location) != 0);
             wrapper |= declared != result.inputs.len();
         }
-        wrapper |= locations(view, f.result_type, f.result_binding.into(), &mut result.outputs)?;
+        wrapper |= locations(view, f.result_type, f.result_binding.into(), &mut result.outputs, &mut builtins)?;
         #[cfg(feature = "extended-rendering")]
         {
             result.wrapper = wrapper;
@@ -145,6 +157,8 @@ impl Reflection {
         }
         Ok(Shader {
             stage,
+            fragment_position: self.fragment_position,
+            front_facing: self.front_facing,
             entry: entry.into(),
             code: emitted.code,
             inputs: self.inputs,

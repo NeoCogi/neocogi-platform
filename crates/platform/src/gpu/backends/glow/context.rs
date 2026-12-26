@@ -27,6 +27,8 @@ const WEBGL_LOSS_REASON: &str = "WebGL context was lost; recreate the driver and
 /// Actual context/device lifetime, independent of renderer state, input routing and cleanup transport.
 /// Allocations may retain this core after every renderer facade has been released.
 pub struct Core {
+    /// Separate shader interface limits from this selected context.
+    pub(super) interstage: (u32, u32),
     /// Dispatch is kept beside its real physical lifetime; it is not itself the lifetime guard.
     gl: Rc<glow::Context>,
     /// Shared allocations can encounter terminal native failure from Drop through &self.
@@ -138,6 +140,18 @@ fn resolve(context: &ComArc<IGlesContextAbi>, name: &str) -> Result<*const std::
 }
 
 impl Core {
+    /// Called only as the dedicated, current generation is adopted. Query
+    /// once so later link preparation never touches a disowned context.
+    fn interstage_limits(gl: &glow::Context) -> (u32, u32) {
+        // SAFETY: both parameters are integer limits of this current ES 3
+        // or WebGL 2 context. Nonpositive values grant no components.
+        unsafe {
+            (
+                gl.get_parameter_i32(glow::MAX_VERTEX_OUTPUT_COMPONENTS).max(0) as u32,
+                gl.get_parameter_i32(glow::MAX_FRAGMENT_INPUT_COMPONENTS).max(0) as u32,
+            )
+        }
+    }
     /// Query once during acquisition without a second foreign context selection.
     ///
     /// # Safety
@@ -167,6 +181,7 @@ impl Core {
     #[cfg(not(target_arch = "wasm32"))]
     fn from_current(gl: Rc<glow::Context>, context: ComArc<IGlesContextAbi>) -> Rc<Self> {
         Rc::new(Self {
+            interstage: Self::interstage_limits(&gl),
             gl,
             state: RefCell::new(State::Live(Physical { context })),
         })
@@ -329,8 +344,10 @@ impl Core {
             return Err("WebGL2 requires a default depth buffer".into());
         }
         let loss = CanvasLoss::register(canvas)?;
+        let gl = Rc::new(glow::Context::from_webgl2_context(context.clone()));
         let core = Rc::new(Self {
-            gl: Rc::new(glow::Context::from_webgl2_context(context.clone())),
+            interstage: Self::interstage_limits(&gl),
+            gl,
             state: RefCell::new(State::Live(Physical { context, loss })),
             _drawable: drawable,
         });

@@ -61,6 +61,25 @@ pub(crate) fn create<B: crate::gpu::native::NativeResources>(
     if vertex.artifact.stage != GpuShaderStage::Vertex || fragment.artifact.stage != GpuShaderStage::Fragment {
         return Err(NC_E_INVALID_ARG);
     }
+    // A compact pipeline consumes the entire standalone interface. It
+    // has no later projection step at which to enforce the device limits.
+    #[cfg(not(feature = "extended-rendering"))]
+    {
+        let vs = &vertex.artifact.outputs;
+        let fs = &fragment.artifact;
+        let (outputs, inputs) = if B::shader_target(&domain.target.core) == crate::render::shader::ShaderTarget::Wgsl {
+            (
+                4 * (vs.len() as u32 + u32::from(info.primitive.topology == GpuPrimitiveTopology::Points)),
+                4 * (fs.inputs.len() as u32 + u32::from(fs.front_facing)),
+            )
+        } else {
+            let count = |v: &[crate::render::shader::IoLocation]| v.iter().map(|l| u32::from(l.shape.components)).sum::<u32>();
+            (count(vs), count(&fs.inputs) + 4 * u32::from(fs.fragment_position) + u32::from(fs.front_facing))
+        };
+        if outputs > limits.vertex_output_components || inputs > limits.fragment_input_components {
+            return Err(NC_E_OUT_OF_RANGE);
+        }
+    }
     let layouts = layouts.into_vec();
     let attributes = attributes.into_vec();
     let bindings = bindings.into_vec();

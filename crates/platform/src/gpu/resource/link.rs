@@ -65,8 +65,11 @@ impl<B: NativeResources> PipelineVersion<B> {
         }
         // Pipeline creation matched every active fragment input against
         // its producer. Both stages now use exactly the same physical rows.
-        let limit = B::varying_rows(&self.core, self.info.primitive.topology);
-        let rows = crate::render::compiler::variant::assign(&self.fragment.artifact.inputs, limit)?;
+        let rows = crate::render::compiler::variant::raster_map(
+            &self.fragment.artifact,
+            B::interstage_components(&self.core),
+            self.info.primitive.topology == GpuPrimitiveTopology::Points,
+        )?;
         let vertex = self.vertex.link_stage(group, &rows)?;
         let fragment = self.fragment.link_stage(group, &rows)?;
         group.ensure_open()?;

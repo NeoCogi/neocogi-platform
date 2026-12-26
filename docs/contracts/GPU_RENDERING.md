@@ -319,6 +319,15 @@ can constrain it further. The dimension comes from the current ES context,
 Vulkan physical device or granted wgpu device. Check before data callbacks
 and on resize, including the nonzero side of a suspended surface.
 
+The two stage budgets are `vertex_output_components` and
+`fragment_input_components`. Both report user-visible 32-bit components,
+up to 64 in this profile. The Vulkan output count already excludes
+position and point size. The fragment count precedes any deductions for
+built-ins. On wgpu a row costs four components even for a single float.
+A point list uses one additional producer row and front facing consumes
+one consumer row. [Shader linking](SHADER_COMPILATION.md#typed-program-and-writer-bindings)
+describes the per-stage packing checks.
+
 Current layouts allow 16 attributes, up to 16 streams and a highest
 element index of 0x00ff_ffff. The maximum logical stride is 252 bytes
 in compact builds and 2048 bytes with `extended-rendering`. Each stage exposes four

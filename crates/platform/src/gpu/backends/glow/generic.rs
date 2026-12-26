@@ -65,6 +65,9 @@ pub struct Preparation<'a> {
     executor: &'a mut Executor,
 }
 impl NativeResources for Backend {
+    fn interstage_components(core: &Self::Core) -> (u32, u32) {
+        core.interstage
+    }
     fn shader_target(_core: &Self::Core) -> crate::render::shader::ShaderTarget {
         crate::render::shader::ShaderTarget::GlslEs300
     }

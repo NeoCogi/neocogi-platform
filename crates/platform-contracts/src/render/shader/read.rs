@@ -42,7 +42,11 @@ impl<const EXTENDED: bool> ShaderReader<EXTENDED> {
             return Err(if status.is_err() { status } else { NC_E_INVALID_ARG });
         }
         let header = report.header().into_result()?;
-        if header.stage != stage || header.target != target || header.revision != ast::PROGRAM_REVISION {
+        if (stage == GpuShaderStage::Vertex && (header.fragment_position || header.front_facing))
+            || header.stage != stage
+            || header.target != target
+            || header.revision != ast::PROGRAM_REVISION
+        {
             return Err(NC_E_INVALID_ARG);
         }
         if u64::from(header.program_bytes) > ast::MAX_PROGRAM_BYTES {
@@ -103,19 +107,15 @@ impl<const EXTENDED: bool> ShaderReader<EXTENDED> {
         let code = ShaderCode::copy_export(&self.code, self.header.target, self.code_len)?;
         let metadata = reflection::<EXTENDED>(&self.report, self.header.stage, self.header.target, self.code_len)?;
         let header = self.report.header().into_result()?;
-        if header.stage != self.header.stage
-            || header.target != self.header.target
-            || header.revision != self.header.revision
-            || header.program_bytes != self.header.program_bytes
-            || metadata != self.metadata
-            || self.entry.byte_len()? != self.expected_len as u64
-            || self.code.len()? != self.code_len as u64
+        if header != self.header || metadata != self.metadata || self.entry.byte_len()? != self.expected_len as u64 || self.code.len()? != self.code_len as u64
         {
             return Err(NC_E_INVALID_ARG);
         }
         let (inputs, outputs, uniforms, textures) = metadata;
         Ok(Shader {
             stage: self.header.stage,
+            fragment_position: header.fragment_position,
+            front_facing: header.front_facing,
             entry,
             code,
             inputs,

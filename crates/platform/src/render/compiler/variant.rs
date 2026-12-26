@@ -60,7 +60,7 @@ impl<'a> Request<'a> {
     /// Validate the complete logical sequence and each physical lane
     /// before offering this stage to a potentially foreign provider.
     #[cfg(feature = "extended-rendering")]
-    pub(super) fn raster(&self, stage: GpuShaderStage, reflection: &super::reflection::Reflection) -> Result<(), NcStatus> {
+    pub(super) fn raster(&self, target: ShaderTarget, stage: GpuShaderStage, reflection: &super::reflection::Reflection) -> Result<(), NcStatus> {
         if self.info.kind != ShaderVariantKind::Raster {
             return Err(if self.info.kind == ShaderVariantKind::Standalone || stage != GpuShaderStage::Vertex {
                 NC_E_INVALID_ARG
@@ -71,18 +71,18 @@ impl<'a> Request<'a> {
         if !self.captures.is_empty() || !matches!(self.info.feedback, ComOption::None) {
             return Err(NC_E_INVALID_ARG);
         }
-        packing::validate(packing::leaves(stage, reflection), self.assignments, stage == GpuShaderStage::Vertex)
+        packing::validate(packing::leaves(stage, reflection), self.assignments, stage == GpuShaderStage::Vertex, target)
     }
 
     /// A writer never trusts the compiler's copy of the reflected interface.
     #[cfg(feature = "extended-rendering")]
-    pub(crate) fn layout(&self, view: crate::render::shader::ast::ProgramView<'_>) -> Result<Layout, RenderError> {
+    pub(crate) fn layout(&self, target: ShaderTarget, view: crate::render::shader::ast::ProgramView<'_>) -> Result<Layout, RenderError> {
         let stage = view.header().stage;
         let reflection = super::reflection::Reflection::read(view)?;
         if self.info.kind == ShaderVariantKind::Standalone {
-            return Ok(Layout::standalone(stage, &reflection)?);
+            return Ok(Layout::standalone(target, stage, &reflection)?);
         }
-        self.raster(stage, &reflection)?;
+        self.raster(target, stage, &reflection)?;
         Ok(Layout::from_rows(stage, &reflection, self.assignments))
     }
 }
@@ -112,4 +112,15 @@ impl Layout {
 #[path = "packing.rs"]
 mod packing;
 #[cfg(feature = "extended-rendering")]
-pub(crate) use packing::assign;
+pub(crate) use packing::raster_map;
+#[cfg(feature = "extended-rendering")]
+#[path = "es_layout.rs"]
+mod es_layout;
+
+/// Translate hardware counts into the user-visible profile. The SPIR-V
+/// writer always exports four position components and one point size.
+/// Fragment deductions depend on the selected entry.
+pub(crate) fn component_limits(target: ShaderTarget, (outputs, inputs): (u32, u32)) -> (u32, u32) {
+    let reserved = if target == ShaderTarget::SpirV { 5 } else { 0 };
+    (outputs.saturating_sub(reserved).min(64), inputs.min(64))
+}

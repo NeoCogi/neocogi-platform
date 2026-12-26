@@ -317,6 +317,8 @@ impl Exports {
                 .collect::<Result<_, _>>()?,
         })?;
         let header = ShaderHeader {
+            fragment_position: shader.fragment_position,
+            front_facing: shader.front_facing,
             revision: PROGRAM_REVISION,
             #[cfg(feature = "extended-rendering")]
             program_bytes: retained.program_bytes(),

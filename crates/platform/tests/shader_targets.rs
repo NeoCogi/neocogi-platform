@@ -480,7 +480,7 @@ fn raster_variants_own_code_and_validate_the_entire_map() {
             &[ShaderVaryingAssignment { location: 2, ..uv }][..],
             &[uv, uv],
             &[tint, uv],
-            &[uv, ShaderVaryingAssignment { row: 16, ..tint }],
+            &[uv, ShaderVaryingAssignment { row: 64, ..tint }],
             &[uv, ShaderVaryingAssignment { component: 1, ..tint }],
         ] {
             assert_eq!(link(raster, 0, bad, 0, &[]).err(), Some(NC_E_INVALID_ARG));

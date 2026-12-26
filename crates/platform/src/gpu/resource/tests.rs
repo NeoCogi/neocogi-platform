@@ -1741,3 +1741,47 @@ fn pipeline_requires_the_same_aggregate_at_both_stages() {
         }
     }
 }
+
+/// The compact path has no late link pass. A full sixteen-location
+/// fragment signature cannot add another wgpu input for front facing.
+#[cfg(not(feature = "extended-rendering"))]
+#[test]
+fn compact_pipelines_charge_fragment_builtins_at_creation() {
+    let mut device = new_device(ComArc::new(
+        neocogi_platform::render::compiler::CompilerObject::new(neocogi_platform::render::shader::ShaderTarget::Wgsl).unwrap(),
+    ));
+    let (_controller, factory) = resource_group(&mut device, RenderGroupLimits::default());
+    let fields = (0..16).map(|n| format!("(f{n} f32 (location {n}))")).collect::<String>();
+    let source = format!(
+        "(module
+        (struct V (p vec4 (builtin position)) {fields})
+        (vertex vs () (returns V) (return (V (vec4 1.0) {})))
+        (fragment fits ((v V)) (returns vec4 (location 0)) (return (vec4 (. v f0))))
+        (fragment over ((v V) (front bool (builtin front_facing))) (returns vec4 (location 0)) (return (vec4 (. v f0)))))",
+        "1.0 ".repeat(16)
+    );
+    let code = crate::gpu::source::Bytes::source(source.into_bytes());
+    let vs = device
+        .create_shader(
+            factory.as_com_ref(),
+            GpuShaderStage::Vertex,
+            code.as_com_ref(),
+            NcCopyFromBufferOffset::new(0, b"vs"),
+        )
+        .unwrap();
+    let desc = crate::gpu::source::PipelineDesc::default().source().unwrap();
+    for entry in ["fits", "over"] {
+        let fs = device
+            .create_shader(
+                factory.as_com_ref(),
+                GpuShaderStage::Fragment,
+                code.as_com_ref(),
+                NcCopyFromBufferOffset::new(0, entry.as_bytes()),
+            )
+            .unwrap();
+        let result = device
+            .create_pipeline(factory.as_com_ref(), desc.as_com_ref(), vs.as_com_ref(), fs.as_com_ref())
+            .into_result();
+        assert_eq!(result.err(), (entry == "over").then_some(NC_E_OUT_OF_RANGE));
+    }
+}

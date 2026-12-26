@@ -51,6 +51,10 @@ struct ShaderHeader {
     stage: GpuShaderStage,
     /// Encoding derived from the compiler's selected code representation.
     target: ShaderTarget,
+    /// The emitted fragment entry consumes the position built-in.
+    fragment_position: bool,
+    /// The emitted fragment entry consumes the facing built-in.
+    front_facing: bool,
     /// Program and writer revision that produced the artifact.
     revision: u32,
     /// Decoded table bytes retained for specialization, zero for a standalone-only report.

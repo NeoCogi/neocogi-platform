@@ -955,3 +955,24 @@ fn compact_rejects_aggregate_locations_even_in_unused_declarations() {
         }
     }
 }
+
+/// Built-in deductions are based on the selected interface. Attribute
+/// and color locations remain independent of the fragment entry flags.
+#[test]
+fn selected_fragment_builtins_survive_report_import() {
+    for target in targets() {
+        for (params, p, f) in [
+            ("", false, false),
+            ("(p vec4 (builtin position))", true, false),
+            ("(front bool (builtin front_facing))", false, true),
+            ("(p vec4 (builtin position)) (front bool (builtin front_facing))", true, true),
+        ] {
+            let code = format!("(module (fragment fs ({params}) (returns vec4 (location 0)) (return (vec4 1.0))))");
+            let shader = compile_report(target, GpuShaderStage::Fragment, "fs", &code);
+            assert_eq!((shader.fragment_position, shader.front_facing), (p, f));
+            validate(&shader);
+        }
+        let shader = compile_report(target, GpuShaderStage::Vertex, "vs", TRIANGLE);
+        assert!(!shader.fragment_position && !shader.front_facing);
+    }
+}

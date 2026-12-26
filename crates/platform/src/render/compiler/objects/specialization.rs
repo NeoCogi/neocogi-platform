@@ -27,6 +27,8 @@ impl Retained {
                 textures: shader.textures.clone(),
                 // Pruning affects emission only. Every writer recomputes it from the program.
                 wrapper: false,
+                fragment_position: shader.fragment_position,
+                front_facing: shader.front_facing,
             },
         })
     }
@@ -39,7 +41,7 @@ impl Retained {
     /// Validate before any further calls into a potentially foreign provider.
     /// Emitted bindings retain the exact names already exposed to the caller.
     pub(super) fn specialize(&self, target: ShaderTarget, request: Request<'_>, limit: usize) -> Result<ComArc<IShaderVariantAbi>, NcStatus> {
-        request.raster(self.selected.stage, &self.reflection)?;
+        request.raster(target, self.selected.stage, &self.reflection)?;
         // Reuse the original binding. emit checks its profile again before
         // sharing the frozen program with the writer.
         let compiler = CompilerObject { target, writer: self.writer.clone() };

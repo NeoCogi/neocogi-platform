@@ -36,6 +36,9 @@ pub struct Preparation<'a> {
     pass: vk::RenderPass,
 }
 impl NativeResources for Backend {
+    fn interstage_components(core: &Self::Core) -> (u32, u32) {
+        (core.limits.max_vertex_output_components, core.limits.max_fragment_input_components)
+    }
     #[cfg(feature = "extended-rendering")]
     fn first_provoking(_core: &Self::Core) -> bool {
         true

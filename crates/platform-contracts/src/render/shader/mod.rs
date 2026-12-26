@@ -59,6 +59,7 @@ impl IoLocation {
 
     /// All logical locations occupied by this declaration. Check the full
     /// interval before shifting, including the one 64-leaf case.
+    #[inline]
     pub fn mask(self) -> Option<u64> {
         self.is_valid().then(|| (u64::MAX >> (64 - self.count())) << self.first_location)
     }
@@ -70,6 +71,7 @@ impl IoLocation {
 
     /// Shared declaration and COM admission rule, including unknown raw tags.
     /// Each containing interface checks uniqueness and direction separately.
+    #[inline]
     pub fn is_valid(&self) -> bool {
         use ShaderQualifier as Q;
         self.first_location <= self.location
@@ -111,6 +113,10 @@ pub struct SampledTexture {
 pub struct Shader {
     /// Selected graphics stage.
     pub stage: GpuShaderStage,
+    /// The fragment wrapper imports the rasterized position.
+    pub fragment_position: bool,
+    /// The fragment wrapper imports the facing flag.
+    pub front_facing: bool,
     /// Selected source entry used for report identity and emitted by SPIR-V.
     /// WGSL uses a generated symbol and supplies one entry for the selected stage.
     pub entry: String,

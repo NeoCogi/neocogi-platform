@@ -45,7 +45,7 @@ impl Provider {
         request.check()?;
         let view = ProgramView::for_writer(header, rows, cfg!(feature = "extended-rendering"))?;
         #[cfg(feature = "extended-rendering")]
-        let layout = request.layout(view)?;
+        let layout = request.layout(self.target, view)?;
         #[cfg(not(feature = "extended-rendering"))]
         let layout = Default::default();
         let limit = cap.min((MAX_SHADER_ARTIFACT_BYTES - view.entry_name().len()) as u64) as usize;

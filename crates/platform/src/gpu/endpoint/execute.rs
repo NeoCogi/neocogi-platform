@@ -189,8 +189,12 @@ impl NativeDevice {
         device.export(profile)
     }
     /// Verify the native target against the fixed writer before transferring the owner.
-    fn export(self, profile: BackendProfile) -> Result<ComBox<IRenderDeviceAbi>, OpenError> {
-        validate_target(Backend::shader_target(self.driver.core_ref()), profile)?;
+    fn export(mut self, profile: BackendProfile) -> Result<ComBox<IRenderDeviceAbi>, OpenError> {
+        let core = self.driver.core_ref();
+        let target = Backend::shader_target(core);
+        validate_target(target, profile)?;
+        (self.limits.vertex_output_components, self.limits.fragment_input_components) =
+            crate::render::compiler::variant::component_limits(target, Backend::interstage_components(core));
         Ok(ComBox::try_new(self)?)
     }
 }

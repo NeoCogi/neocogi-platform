@@ -187,6 +187,8 @@ enum Fault {
     ChangedTarget,
     /// Obsolete artifact revision at first admission.
     OldRevision,
+    /// Fragment built-ins are invalid on a vertex report, even on reread.
+    FragmentFlag(bool),
     /// Change revision after the importer has already copied the code.
     ChangedRevision,
     /// Claim more decoded rows than a V2 program can contain.
@@ -340,6 +342,8 @@ impl IShaderCompilation for ReportProxy {
             match self.probe.fault {
                 Fault::Stage => header.stage = GpuShaderStage::Fragment,
                 Fault::OldRevision => header.revision = 1,
+                Fault::FragmentFlag(false) => header.fragment_position = true,
+                Fault::FragmentFlag(true) if repeat => header.front_facing = true,
                 Fault::HugeProgram => header.program_bytes = u32::MAX,
                 Fault::ChangedProgram if repeat => header.program_bytes += 1,
                 #[cfg(feature = "extended-rendering")]
@@ -446,6 +450,8 @@ fn transfer_failures_reentry_and_release_close_are_atomic() {
         (Fault::Stage, NC_E_INVALID_ARG),
         (Fault::Target, NC_E_INVALID_ARG),
         (Fault::OldRevision, NC_E_INVALID_ARG),
+        (Fault::FragmentFlag(false), NC_E_INVALID_ARG),
+        (Fault::FragmentFlag(true), NC_E_INVALID_ARG),
         (Fault::ChangedRevision, NC_E_INVALID_ARG),
         (Fault::HeaderError, RENDER_E_BUSY),
         (Fault::HeaderTag, neocogi_com_sdk::NC_E_INVALID_TAG),

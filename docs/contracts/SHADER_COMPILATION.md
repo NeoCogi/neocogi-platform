@@ -882,20 +882,45 @@ An empty selection still runs the vertex entry and writes position. The
 compiler and writer independently check IDs, row bounds, component widths,
 occupancy, scalar families and interpolation modes. Unmatched producer
 outputs consume no rows. The two stages use the same assignments.
-The scalar and vector layout keeps direct locations when all fit.
-Otherwise it packs wider values first, then increasing IDs within a width,
-using up to 16 four-component rows. On wgpu the device limits this to its
-granted interstage variable count, minus one for point lists.
+A standalone vertex report precedes the choice of consumer. When its outputs
+would need more than 16 rows, the inspection artifact preserves all logical
+IDs. Device preparation must derive the live map before creating any native
+pipeline. A compact pipeline checks its complete standalone interface
+when the application creates the pipeline. It rejects excess physical use even if standalone compilation
+succeeded.
 
-For example, 17 smooth floats numbered 0–16 use four vectors and one scalar.
+WGSL and SPIR-V keep direct locations when all fit. Otherwise the writers
+pack wider values first, then increasing IDs within a width, using up to
+16 four-component rows. The `ShaderHeader` flags `fragment_position` and
+`front_facing` describe built-ins imported by the emitted fragment signature.
+They must both be false for a vertex report. A change between reads rejects
+the artifact. The [Vulkan interface limits](https://docs.vulkan.org/spec/latest/chapters/interfaces.html#interfaces-iointerfaces-limits)
+count the user components plus five for vertex position and point size,
+four for fragment position and one for facing when declared. The wgpu
+30 device grants a variable count. Deduct one output for a point list
+and one input for front facing. The tighter stage determines available rows.
+
+For example, 17 smooth floats numbered 0–16 use four vectors and one scalar
+in WGSL.
 A flat integer at ID 63 needs another row. WGSL calls the original entry
 once as an ordinary function and packs or reconstructs fields at the entry
 boundary. It zero-initializes unused lanes. SPIR-V uses `Location` and
 `Component` decorations. GLSL ES preserves the logical link names
 `nc_varying_<id>` and leaves physical allocation to the native linker.
 The writers split arrays and matrices recursively, reconstruct entry
-arguments and extract result columns. Target-specific component budgets,
-ES packing guarantees and transform feedback impose additional constraints.
+arguments and extract result columns.
+
+The GLES and WebGL 2 path checks both stages against the packing guarantee
+in [GLSL ES 3.00 chapter 11](https://registry.khronos.org/OpenGL/specs/es/3.0/GLSL_ES_Specification_3.00.pdf#page=130).
+Arrays keep consecutive rows. Rectangular matrices reserve an enclosing
+square, and `mat2` consumes two complete rows. Flat and smooth rows stay
+separate. The fragment grid includes the imported position and facing
+built-ins. The advertised component budgets apply before this test.
+If only rectangle packing fails, the logical IDs remain available for
+native linking. GLSL uses the names above regardless of predicted placement.
+A native link failure still aborts preparation before drawing.
+
+
 Code for a requested variant must keep the same encoding, quota and native
 binding names. Each `IShaderVariant` has its own outcome and exports
 independently owned bytes. Releasing it cannot invalidate a code export.

@@ -106,7 +106,7 @@ impl Compiler {
         let view = prepared.view(stage, entry)?;
         let reflection = reflection::Reflection::read(view)?;
         #[cfg(feature = "extended-rendering")]
-        let layout = variant::Layout::standalone(stage, &reflection)?;
+        let layout = variant::Layout::standalone(self.target, stage, &reflection)?;
         #[cfg(not(feature = "extended-rendering"))]
         let layout = variant::Layout::default();
         let emitted = (self.writer)(view, prepared.available, layout)?;

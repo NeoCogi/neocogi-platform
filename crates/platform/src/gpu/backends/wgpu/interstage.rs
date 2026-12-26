@@ -4,9 +4,10 @@ use super::*;
 use super::super::writer::Field;
 use crate::render::{abi::ShaderScalar, shader::IoLocation};
 
-/// One slot for each possible physical interstage row. A row's width
+/// Standalone inspection can expose every logical leaf before device
+/// admission. A linked program still uses at most 16 rows. Each width
 /// includes holes so that lane indices always match its declaration.
-type Rows = [Option<IoLocation>; 16];
+type Rows = [Option<IoLocation>; 64];
 
 impl Writer<'_, Wgsl> {
     /// Identity layouts retain the direct entry signature.
@@ -25,7 +26,7 @@ impl Writer<'_, Wgsl> {
     /// All leaves sharing a row have a common qualifier and component
     /// family. The highest occupied lane determines its physical type.
     fn rows(&self) -> Rows {
-        let mut rows: Rows = [None; 16];
+        let mut rows: Rows = [None; 64];
         for &(mut field, address) in self.fields() {
             let index = address.row as usize;
             field.location = address.row;

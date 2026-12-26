@@ -11,6 +11,8 @@ pub(super) fn limits(max_2d: u32) -> GpuLimits {
         streams: 16,
         max_stride: crate::gpu::vertex::MAX_STRIDE,
         max_element_index: (1 << 24) - 1,
+        vertex_output_components: 64,
+        fragment_input_components: 64,
         textures_per_stage: 4,
         uniform_blocks_per_stage: 4,
         total_bindings: 16,
