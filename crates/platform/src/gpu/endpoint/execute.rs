@@ -8,24 +8,24 @@ use neocogi_platform::render::RendererFrame;
 pub(crate) use neocogi_platform::gpu::backends::glow::{Backend, Core, GLRenderer as Renderer, Output, PreparedBlock};
 #[cfg(feature = "glow")]
 #[cfg(feature = "extended-rendering")]
-pub(crate) use neocogi_platform::gpu::backends::glow::CompletionFence;
+pub(crate) use neocogi_platform::gpu::backends::glow::{CompletionFence, QueryPool};
 #[cfg(feature = "vulkan")]
 pub(crate) use neocogi_platform::gpu::backends::vulkan::{Backend, VulkanRenderer as Renderer, Output, PreparedBlock};
 #[cfg(feature = "vulkan")]
 #[cfg(feature = "extended-rendering")]
-pub(crate) use neocogi_platform::gpu::backends::vulkan::CompletionFence;
+pub(crate) use neocogi_platform::gpu::backends::vulkan::{CompletionFence, QueryPool};
 #[cfg(feature = "vulkan")]
 pub(crate) use neocogi_platform::gpu::backends::vulkan::SurfaceObserver as Drawable;
 #[cfg(feature = "wgpu")]
 pub(crate) use neocogi_platform::gpu::backends::wgpu::{Backend, WgpuRenderer as Renderer, Output, PreparedBlock};
 #[cfg(feature = "wgpu")]
 #[cfg(feature = "extended-rendering")]
-pub(crate) use neocogi_platform::gpu::backends::wgpu::CompletionFence;
+pub(crate) use neocogi_platform::gpu::backends::wgpu::{CompletionFence, QueryPool};
 #[cfg(feature = "webgl")]
 pub(crate) use neocogi_platform::gpu::backends::glow::{Backend, Core, GLRenderer as Renderer, Output, PreparedBlock};
 #[cfg(feature = "webgl")]
 #[cfg(feature = "extended-rendering")]
-pub(crate) use neocogi_platform::gpu::backends::glow::CompletionFence;
+pub(crate) use neocogi_platform::gpu::backends::glow::{CompletionFence, QueryPool};
 
 use crate::gpu::attachment::OpenError;
 
@@ -311,6 +311,7 @@ impl Driver<Backend> for Renderer {
         frame_info: FrameInfo,
         batch: ValidatedBlocks<'_, Backend>,
         #[cfg(feature = "extended-rendering")] init: Option<PassInit<<Backend as NativeResources>::Image>>,
+        #[cfg(feature = "extended-rendering")] queries: Option<&mut query::Results>,
     ) -> Result<Prepared, RenderError> {
         let dimensions = frame_info.dimensions();
         let size = Size {
@@ -318,6 +319,10 @@ impl Driver<Backend> for Renderer {
             height: dimensions.height,
         };
         let (prepared, destination) = batch.into_parts();
+        #[cfg(feature = "extended-rendering")]
+        let bindings = query::Results::prepare(queries, prepared, size, |count, storage| {
+            QueryPool::new(self.core_ref().clone(), count, storage)
+        })?;
         let offscreen = destination == prepared::Destination::Offscreen;
         self.select().map_err(FrameError::new)?;
         #[cfg(feature = "vulkan")]
@@ -365,6 +370,10 @@ impl Driver<Backend> for Renderer {
                 continue;
             }
             blocks.push(self.prepare_block(block, offscreen).map_err(FrameError::new)?);
+        }
+        #[cfg(feature = "extended-rendering")]
+        for binding in bindings {
+            blocks[binding.block].bind_queries(binding)?;
         }
         Ok(Prepared {
             #[cfg(all(feature = "glow", any(test, feature = "test-support")))]

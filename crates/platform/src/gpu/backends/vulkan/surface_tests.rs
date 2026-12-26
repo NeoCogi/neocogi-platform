@@ -35,11 +35,11 @@ pub(crate) struct WindowProbe {
     /// Arms one retirement poll error after the next real accepted presentation call.
     pub(crate) fail_retirement: bool,
     /// A present call queued work, so the next fence observation may be replaced.
-    retirement_pending: bool,
+    pub(crate) retirement_pending: bool,
     /// Number of completed substitutions at the actual fence observation boundary.
     pub(crate) retirement_errors: usize,
     /// Keeps native owners in the ledger until the selected slot is explicitly waited.
-    defer_retirement: bool,
+    pub(crate) defer_retirement: bool,
     /// Fails the first observation of a previously submitted, waited slot before acquiring.
     fail_before_acquire: bool,
     /// The real waited fence, cleared before dispatch or on a failed final observation.

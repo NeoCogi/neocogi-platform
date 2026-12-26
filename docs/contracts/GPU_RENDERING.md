@@ -1411,6 +1411,73 @@ invalidates noncoherent staging memory after the fence signals. wgpu
 waits for both the queue and the mapping callback. A failed mapping
 produces a stable failed completion and exposes no partial data.
 
+## Queries on submitted blocks
+
+The extended renderer supports `GpuQuery::AnySamplesPassed`,
+`AnySamplesPassedConservative` and `PrimitivesWritten`. Check the matching
+`GpuFeature::Occlusion`, `ConservativeOcclusion` or `PrimitiveQuery`.
+Native GLES, Vulkan and wgpu on Vulkan use an exact visibility test for
+both boolean queries. The wgpu GL adapter exposes only the conservative
+test, which can return a false positive. A primitives-written query counts
+complete primitives emitted into transform feedback. With no active
+capture its answer is zero, even when the draw produces visible pixels.
+
+The host sets `allow_queries` and a nonzero `query_count` on the recording
+group. Start and end queries on the same view. Either visibility test may
+overlap one primitives-written query. Opening two visibility tests or
+two primitive counts rejects the view. A push or pop preserves both
+scopes. Reset and end_view require balanced scopes. Cancellation, expiration
+and frame abort discard open scopes.
+
+```rust
+let operation = device.begin_query(view.as_com_mut(), GpuQuery::AnySamplesPassed).into_result()?;
+device.draw(view.as_com_mut(), 3, 1, 0).into_result()?;
+device.end_query(view.as_com_mut(), operation).into_result()?;
+```
+
+Seal the block and submit it through `IRenderTargets::submit_result` or
+`IRenderDevice::submit_window_result`. The convenience methods without a
+submission receipt return `RENDER_E_STATE` for a block containing queries.
+Check immediate acceptance and observe successful completion before reading.
+A pending result returns `RENDER_E_BUSY`. A result read never polls the GPU.
+Window capture and query results can share a receipt.
+
+```rust
+let mut completion = device.query_mut::<IRenderCompletionAbi>()?;
+let index = GpuResultIndex { block_index: 1, operation };
+let visible = completion.query_result(work.as_com_ref(), index).into_result()? != 0;
+```
+
+The operation is local to the block. The block index is its zero-based
+position in this invocation. Submitting `[B, A, A]` where only `A` has
+operation 0 creates results at `(1, 0)` and `(2, 0)`. Those results can
+differ when the first execution writes depth. A subsequent `[A]` has only
+`(0, 0)` on its own receipt. Invalid indices return `NC_E_OUT_OF_RANGE`.
+Closing the group revokes reads with `NC_E_DROPPED`. The device retains
+the accepted work and its charges through retirement.
+
+Only user draws contribute. Each visible draw command inside an occlusion
+scope gets a separate native slot. The boolean result combines those slots
+with OR, so driver clears and internal fullscreen draws cannot change it.
+An empty scope returns zero. Vulkan resets the pool before the pass.
+wgpu resolves one set and maps a separate staging copy. GLES polls query
+availability after its fence. Delayed results keep the whole submission
+pending, including any pixel readback.
+
+The group limit bounds both operations per recorded block and live
+submitted results across receipts. Recording reserves command metadata.
+Each submitted occurrence reserves its own result count and storage.
+The device retires completed receipts abandoned by callbacks before
+checking these limits. It charges the host result, command index map
+and known native storage separately, including both wgpu buffers.
+Prepared commands retain their charges through GPU retirement even
+if no receipt survives. The device allows up to 65,536 operations and 4,096 queried draw segments
+per pass. The latter fits one wgpu query set. Extended passes also sum
+the source draw and element costs of each occurrence against the group's
+`frame_draws` and `frame_indices`. The aggregate draw and regional clear
+count cannot exceed `MAX_RENDER_BLOCKS`. All checks precede acquisition
+and attachment writes.
+
 ## GPU completion
 
 Query `IRenderCompletion` on the exclusive device when `GpuFeature::Fence`

@@ -75,6 +75,12 @@ pub(crate) struct ResourceGroup<B: NativeResources> {
     pub(crate) account: Rc<Account>,
 }
 impl<B: NativeResources> ResourceGroup<B> {
+    /// A submitted result may check closure without retaining a group or target.
+    #[cfg(feature = "extended-rendering")]
+    pub(crate) fn export_lifetime(&self) -> Weak<()> {
+        self.open.clone()
+    }
+
     /// Check before and after calls that can drop the controller.
     pub(crate) fn ensure_open(&self) -> Result<(), NcStatus> {
         if self.open.strong_count() == 0 { Err(NC_E_DROPPED) } else { Ok(()) }

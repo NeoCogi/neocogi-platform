@@ -45,6 +45,10 @@ use crate::gpu::native_window::NativeWindow;
 mod completion;
 #[cfg(feature = "extended-rendering")]
 pub(crate) use completion::CompletionFence;
+#[cfg(feature = "extended-rendering")]
+mod queries;
+#[cfg(feature = "extended-rendering")]
+pub(crate) use queries::QueryPool;
 mod generic;
 pub use generic::{Backend, PreparedBlock};
 /// One fixed native depth format is an executor detail, never drawing authority.
@@ -809,6 +813,8 @@ impl WgpuRenderer {
         colors: &[Option<wgpu::RenderPassColorAttachment<'_>>],
         depth: Option<PassDepth>,
     ) -> Result<(), FrameError> {
+        #[cfg(feature = "extended-rendering")]
+        let queries = commands.iter().find_map(PreparedBlock::query_pool);
         // One pass preserves depth between draws and ordered views. Client regional clears
         // initialize only their own roots; they never become attachment-wide load operations.
         {
@@ -829,6 +835,9 @@ impl WgpuRenderer {
                     None
                 },
                 timestamp_writes: None,
+                #[cfg(feature = "extended-rendering")]
+                occlusion_query_set: queries.map(|pool| &pool.set),
+                #[cfg(not(feature = "extended-rendering"))]
                 occlusion_query_set: None,
                 multiview_mask: None,
             });
@@ -847,6 +856,10 @@ impl WgpuRenderer {
             if colors.iter().flatten().any(|color| color.resolve_target.is_some()) {
                 pass.set_scissor_rect(0, 0, width, height);
             }
+        }
+        #[cfg(feature = "extended-rendering")]
+        if let Some(pool) = queries {
+            pool.resolve(encoder);
         }
         Ok(())
     }

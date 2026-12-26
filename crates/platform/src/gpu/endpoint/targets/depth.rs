@@ -103,6 +103,7 @@ impl<B: NativeResources, D: Driver<B>> Device<B, D> {
                 colors: Default::default(),
                 depth: Some(init),
             },
+            None,
             #[cfg(all(feature = "glow", any(test, feature = "test-support")))]
             &mut self.last_pixels,
         )?;

@@ -45,13 +45,23 @@ enum State<F> {
 }
 impl<F: Fence> State<F> {
     /// Poll at most once. Never reissue the operation or overwrite its first failure.
-    fn advance(&mut self, timeout_ns: u64, result: Option<&mut transfer::Readback>) -> GpuCompletion {
+    fn advance(&mut self, timeout_ns: u64, result: Option<&mut transfer::Readback>, queries: &mut query::Results) -> GpuCompletion {
         match self {
             Self::Complete => GpuCompletion::Complete,
             Self::Failed(..) => GpuCompletion::Failed,
             Self::Pending(fence) => match fence.wait(timeout_ns) {
                 Ok(false) => GpuCompletion::Pending,
                 Ok(true) => {
+                    // Availability can trail the queue fence in a browser.
+                    // Resolve the one-shot pixel map only after all queries.
+                    match queries.resolve() {
+                        Ok(false) => return GpuCompletion::Pending,
+                        Ok(true) => {}
+                        Err(error) => {
+                            *self = Self::Failed(operation_result(Err(failure(error))), None);
+                            return GpuCompletion::Failed;
+                        }
+                    }
                     if let Some(bytes) = result.and_then(transfer::Readback::staging)
                         && let Err(error) = fence.resolve_pixels(bytes)
                     {
@@ -75,7 +85,7 @@ impl<F: Fence> State<F> {
         }
     }
     /// Maintenance may retry proof after failure without changing the outcome.
-    fn retired(&mut self, result: Option<&mut transfer::Readback>) -> bool {
+    fn retired(&mut self, result: Option<&mut transfer::Readback>, queries: &mut query::Results) -> bool {
         match self {
             Self::Failed(_, held) => {
                 if held.as_mut().is_some_and(|f| f.wait(0) == Ok(true)) {
@@ -84,7 +94,7 @@ impl<F: Fence> State<F> {
                 held.is_none()
             }
             _ => {
-                self.advance(0, result);
+                self.advance(0, result, queries);
                 matches!(self, Self::Complete | Self::Failed(_, None))
             }
         }
@@ -101,6 +111,8 @@ struct Work<F> {
     state: State<F>,
     /// An immutable result remains available until the caller drops its receipt.
     result: Option<transfer::Readback>,
+    /// Independent of the optional capture on the same submission.
+    queries: query::Results,
 }
 
 /// A reserved slot and unique public lifetime. While this is outstanding
@@ -110,6 +122,8 @@ pub(super) struct Reservation {
     receipt: ComBox<IGpuSubmissionAbi>,
     /// Authentication expires when the receipt is released.
     marker: Weak<()>,
+    /// Reserved query storage moves to the queue only on acceptance.
+    queries: query::Results,
 }
 /// Failed immediate outcomes never enter the completion table.
 pub(super) fn rejected(error: RenderError) -> Result<ComBox<IGpuSubmissionAbi>, NcStatus> {
@@ -134,6 +148,19 @@ impl<F: Fence> Queue<F> {
         issue: impl FnOnce() -> Result<F, RenderError>,
     ) -> Result<ComBox<IGpuSubmissionAbi>, NcStatus> {
         self.issue_result(success, |_| issue().map(|fence| (fence, None)))
+    }
+
+    /// The pass constructs its result table after the final stream callback.
+    pub(super) fn issue_pass(
+        &mut self,
+        success: &ComArc<IRenderOutcomeAbi>,
+        issue: impl FnOnce(&mut Self, &mut query::Results) -> Result<F, RenderError>,
+    ) -> Result<ComBox<IGpuSubmissionAbi>, NcStatus> {
+        let Some(mut reservation) = self.reserve(success)? else {
+            return rejected(RENDER_E_BUSY.into());
+        };
+        let result = issue(self, &mut reservation.queries).map(|fence| (fence, None));
+        self.register(reservation, result)
     }
 
     /// All registration capacity and the success receipt exist before
@@ -174,7 +201,11 @@ impl<F: Fence> Queue<F> {
             immediate: success.clone(),
             _lifetime: lifetime,
         })?;
-        Ok(Some(Reservation { receipt, marker }))
+        Ok(Some(Reservation {
+            receipt,
+            marker,
+            queries: Default::default(),
+        }))
     }
     /// On acceptance the reserved slot needs no further allocation.
     pub(super) fn register(
@@ -182,13 +213,14 @@ impl<F: Fence> Queue<F> {
         reservation: Reservation,
         result: Result<(F, Option<transfer::Readback>), RenderError>,
     ) -> Result<ComBox<IGpuSubmissionAbi>, NcStatus> {
-        let Reservation { receipt, marker } = reservation;
+        let Reservation { receipt, marker, queries } = reservation;
         match result {
             Ok((fence, result)) => {
                 self.0.push(Work {
                     address: receipt.as_raw().object as usize,
                     lifetime: marker,
                     state: State::Pending(fence),
+                    queries,
                     result,
                 });
                 Ok(receipt)
@@ -211,7 +243,7 @@ impl<F: Fence> Queue<F> {
         if timeout_ns != 0 {
             return Err(RENDER_E_UNSUPPORTED);
         }
-        Ok(entry.state.advance(timeout_ns, entry.result.as_mut()))
+        Ok(entry.state.advance(timeout_ns, entry.result.as_mut(), &mut entry.queries))
     }
     /// Enqueue a dependency without a CPU wait or a change in observed status.
     pub(super) fn wait_gpu(&mut self, work: ComRef<'_, IGpuSubmissionAbi>) -> Result<(), NcStatus> {
@@ -229,6 +261,15 @@ impl<F: Fence> Queue<F> {
             State::Failed(result, _) => Ok(result.clone()),
         }
     }
+    /// Only a successful terminal proof makes individual results observable.
+    pub(super) fn query_result(&mut self, work: ComRef<'_, IGpuSubmissionAbi>, index: GpuResultIndex) -> Result<u64, NcStatus> {
+        let entry = self.lookup(work)?;
+        match &entry.state {
+            State::Pending(_) => Err(RENDER_E_BUSY),
+            State::Failed(..) => Err(RENDER_E_BACKEND),
+            State::Complete => entry.queries.get(index),
+        }
+    }
     /// Inspect a completed result without driving the native queue or revisiting the source.
     pub(super) fn readback(&mut self, work: ComRef<'_, IGpuSubmissionAbi>, output: neocogi_com_sdk::NcOutputWriter<'_, u8>) -> Result<(), NcStatus> {
         let entry = self.lookup(work)?;
@@ -241,7 +282,7 @@ impl<F: Fence> Queue<F> {
     /// A live handle pins its outcome. An unfinished operation pins its proof.
     pub(super) fn maintain(&mut self) {
         self.0
-            .retain_mut(|entry| !entry.state.retired(entry.result.as_mut()) || entry.lifetime.strong_count() != 0);
+            .retain_mut(|entry| !entry.state.retired(entry.result.as_mut(), &mut entry.queries) || entry.lifetime.strong_count() != 0);
     }
 }
 
@@ -250,7 +291,7 @@ impl<B: NativeResources, D: Driver<B>> Device<B, D> {
     /// The ordinary window path handles late resize, revocation and cleanup.
     /// Its cleanup may retire work but never consumes the reserved slot.
     pub(super) fn submit_window(&mut self, request: Window<'_>, capture: neocogi_com_sdk::ComOption<Rect>) -> Result<ComBox<IGpuSubmissionAbi>, NcStatus> {
-        let Some(reservation) = self.work.reserve(&self.success)? else {
+        let Some(mut reservation) = self.work.reserve(&self.success)? else {
             return rejected(RENDER_E_BUSY.into());
         };
         let result = (|| {
@@ -266,7 +307,7 @@ impl<B: NativeResources, D: Driver<B>> Device<B, D> {
             let (info, frame) = targets::window_pass(pass)?;
             let (fence, result) = match capture {
                 neocogi_com_sdk::ComOption::None => {
-                    self.submit(SubmissionTarget::Framebuffer, info, stream, Some(frame), None)?;
+                    self.submit(SubmissionTarget::Framebuffer, info, stream, Some(frame), Some(&mut reservation.queries), None)?;
                     (transfer::SubmissionFence::standalone(self.driver.fence().map_err(failure)?), None)
                 }
                 neocogi_com_sdk::ComOption::Some(rect) => {
@@ -276,7 +317,14 @@ impl<B: NativeResources, D: Driver<B>> Device<B, D> {
                     }
                     let mut capture = WindowCapture { read, fence: None };
                     let bytes = crate::gpu::resource::zeroed(capture.read.len)?;
-                    let source = self.submit(SubmissionTarget::Framebuffer, info, stream, Some(frame), Some(&mut capture))?;
+                    let source = self.submit(
+                        SubmissionTarget::Framebuffer,
+                        info,
+                        stream,
+                        Some(frame),
+                        Some(&mut reservation.queries),
+                        Some(&mut capture),
+                    )?;
                     let copy = capture.fence.ok_or(RENDER_E_BACKEND)?;
                     let proof = match source {
                         Some(image) => transfer::SubmissionFence::presented(copy, self.driver.fence().map_err(failure)?, image),
@@ -313,6 +361,9 @@ mod tests {
         let handle = device.completion().fence_result().into_result().unwrap();
         assert_eq!(handle.status().into_result(), Ok(NC_OK.code()));
         let work = handle.as_com_ref();
+        let index = GpuResultIndex { block_index: 0, operation: 0 };
+        assert_eq!(other.completion().query_result(work, index).into_result(), Err(RENDER_E_OWNER));
+        assert_eq!(device.completion().query_result(work, index).into_result(), Err(RENDER_E_BUSY));
         assert_eq!(other.completion().poll(work).into_result(), Err(RENDER_E_OWNER));
         assert_eq!(other.completion().wait_gpu(work).into_result(), Err(RENDER_E_OWNER));
         assert_eq!(other.completion().completion_result(work).into_result().err(), Some(RENDER_E_OWNER));
@@ -320,10 +371,18 @@ mod tests {
         assert_eq!(device.completion().wait(work, 0).into_result(), Ok(GpuCompletion::Pending));
         assert_eq!(device.completion().completion_result(work).into_result().err(), Some(RENDER_E_BUSY));
         assert_eq!(device.completion().poll(work).into_result(), Ok(GpuCompletion::Complete));
+        assert_eq!(
+            device.completion().query_result(work, index).into_result(),
+            Err(neocogi_com_sdk::NC_E_OUT_OF_RANGE)
+        );
         let result = device.completion().completion_result(work).into_result().unwrap();
         assert_eq!(result.status().into_result(), Ok(NC_OK.code()));
         device.maintain_result().into_result().unwrap();
         assert_eq!(device.completion().poll(work).into_result(), Ok(GpuCompletion::Complete));
+        assert_eq!(
+            device.completion().query_result(work, index).into_result(),
+            Err(neocogi_com_sdk::NC_E_OUT_OF_RANGE)
+        );
         assert_eq!(identity(&device.completion().completion_result(work).into_result().unwrap()), identity(&result));
         device.completion().wait_gpu(work).into_result().unwrap();
         drop(device);

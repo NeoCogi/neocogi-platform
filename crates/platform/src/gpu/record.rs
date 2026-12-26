@@ -21,8 +21,14 @@ pub struct Block<B: crate::gpu::native::NativeResources> {
     pub(crate) root: RenderViewRoot,
     /// Ordered generic commands, never callbacks or mutable public resources.
     pub(crate) commands: Vec<Command<B>>,
+    /// Source work retained for checking each submitted occurrence.
+    #[cfg(feature = "extended-rendering")]
+    cost: Cost,
+    /// Balanced ranges into the immutable command list, in begin order.
+    #[cfg(feature = "extended-rendering")]
+    pub(crate) operations: Vec<crate::gpu::query::Operation>,
     /// Keeps admission/native lifetime authority outside device-owned caches.
-    domain: Rc<ResourceGroup<B>>,
+    pub(crate) domain: Rc<ResourceGroup<B>>,
     /// Capacity of the original bounded recorder, retained with its transferred data.
     _base: PendingCharge,
 }
@@ -149,6 +155,16 @@ impl<B: NativeResources> ResourceManager<B> {
     }
 }
 
+/// Source work includes implicit clears and attempts skipped during lowering.
+#[cfg(feature = "extended-rendering")]
+#[derive(Default)]
+struct Cost {
+    /// Number of user draw and regional clear commands.
+    draws: u32,
+    /// Source elements, including instance multiplication.
+    elements: u64,
+}
+
 /// One account's cumulative attempts; retaining the account makes its map key generation-safe.
 struct Work {
     /// Counters only, never native device or UI ownership.
@@ -168,6 +184,35 @@ pub(crate) struct FrameCounters {
 impl FrameCounters {
     /// Count before storage selection and validation, including cancelled work.
     pub(crate) fn charge(&mut self, account: &Rc<Account>, elements: u64) -> Result<(), NcStatus> {
+        self.add(account, 1, elements)
+    }
+
+    /// Add a block's complete source work in constant time. The same immutable
+    /// block may occur more than once, including on a later submission.
+    #[cfg(feature = "extended-rendering")]
+    pub(crate) fn validate_stream<B: NativeResources>(blocks: &[Rc<Block<B>>]) -> Result<(), NcStatus> {
+        // An individual block already passed the group's recording limits.
+        if let [block] = blocks {
+            return if block.cost.draws <= MAX_RENDER_BLOCKS {
+                Ok(())
+            } else {
+                Err(NC_E_OUT_OF_RANGE)
+            };
+        }
+        let mut counters = Self::default();
+        let mut draws = 0u32;
+        let mut elements = 0u64;
+        for block in blocks {
+            let cost = &block.cost;
+            draws = draws.checked_add(cost.draws).filter(|n| *n <= MAX_RENDER_BLOCKS).ok_or(NC_E_OUT_OF_RANGE)?;
+            elements = elements.checked_add(cost.elements).ok_or(NC_E_OUT_OF_RANGE)?;
+            counters.add(&block.domain.account, cost.draws, cost.elements)?;
+        }
+        Ok(())
+    }
+
+    /// Recording and submission use independent totals with identical limits.
+    fn add(&mut self, account: &Rc<Account>, count: u32, elements: u64) -> Result<(), NcStatus> {
         let key = Rc::as_ptr(account) as usize;
         let work = &mut self.work;
         work.try_reserve(1).map_err(|_| NC_E_OUT_OF_MEMORY)?;
@@ -176,7 +221,7 @@ impl FrameCounters {
             draws: 0,
             elements: 0,
         });
-        let draws = entry.draws.checked_add(1).ok_or(NC_E_OUT_OF_RANGE)?;
+        let draws = entry.draws.checked_add(count).ok_or(NC_E_OUT_OF_RANGE)?;
         let total = entry.elements.checked_add(elements).ok_or(NC_E_OUT_OF_RANGE)?;
         // Record exhaustion too; another session cannot retry with a reset counter.
         entry.draws = draws;
@@ -392,7 +437,11 @@ impl<B: NativeResources> RenderState<B> {
     }
     /// Seal exactly once. A failed balance check rejects the view.
     pub(crate) fn end_view(&mut self, key: &ViewKey) -> Result<(), NcStatus> {
-        self.command(key, |_, r| if r.stack.depth() == 1 { Ok(()) } else { Err(RENDER_E_STATE) })?;
+        self.command(key, |_, r| {
+            #[cfg(feature = "extended-rendering")]
+            r.scopes.balanced()?;
+            if r.stack.depth() == 1 { Ok(()) } else { Err(RENDER_E_STATE) }
+        })?;
         let (_, current) = self.view(key)?;
         let CurrentView::Recording(k, r) = std::mem::replace(current, CurrentView::Empty) else {
             unreachable!()
@@ -525,6 +574,12 @@ pub(crate) struct Recorder<B: crate::gpu::native::NativeResources> {
     textures: Vec<BoundTexture>,
     /// One weak uniform binding per available stage slot.
     uniforms: Vec<BoundUniform>,
+    /// Source cost of this view, excluding sibling views on the same frame.
+    #[cfg(feature = "extended-rendering")]
+    cost: Cost,
+    /// Open scopes and balanced ranges belong to this view alone.
+    #[cfg(feature = "extended-rendering")]
+    scopes: crate::gpu::query::Scopes,
     /// Commands already contain immutable resource versions and flattened bounds.
     commands: Vec<Command<B>>,
     /// Group checked at each command and again before frame acceptance.
@@ -558,6 +613,14 @@ impl<B: crate::gpu::native::NativeResources> Recorder<B> {
             textures: Vec::new(),
             uniforms: Vec::new(),
             commands: Vec::new(),
+            #[cfg(feature = "extended-rendering")]
+            scopes: Default::default(),
+            #[cfg(feature = "extended-rendering")]
+            cost: if domain.permissions.initialize_depth {
+                Cost { draws: 1, elements: 3 }
+            } else {
+                Cost::default()
+            },
             domain: domain.clone(),
             base,
         };
@@ -580,6 +643,10 @@ impl<B: crate::gpu::native::NativeResources> Recorder<B> {
         Block {
             root: self.stack.root(),
             commands: self.commands,
+            #[cfg(feature = "extended-rendering")]
+            operations: self.scopes.operations,
+            #[cfg(feature = "extended-rendering")]
+            cost: self.cost,
             domain: self.domain,
             _base: self.base,
         }
@@ -799,8 +866,30 @@ impl<B: crate::gpu::native::NativeResources> Recorder<B> {
     pub(crate) fn pop(&mut self) -> Result<(), NcStatus> {
         self.stack.pop()
     }
+    /// A successful checked frame charge also bounds this view's partial sum.
+    pub(crate) fn charge(&mut self, work: &mut FrameCounters, elements: u64) -> Result<(), NcStatus> {
+        work.charge(&self.domain.account, elements)?;
+        #[cfg(feature = "extended-rendering")]
+        {
+            self.cost.draws += 1;
+            self.cost.elements += elements;
+        }
+        Ok(())
+    }
+    /// Append an operation without allocating any native query.
+    #[cfg(feature = "extended-rendering")]
+    pub(crate) fn begin_query(&mut self, kind: GpuQuery) -> Result<u32, NcStatus> {
+        self.scopes.begin(&self.domain, kind, self.commands.len())
+    }
+    /// Finish the matching operation without changing other open classes.
+    #[cfg(feature = "extended-rendering")]
+    pub(crate) fn end_query(&mut self, operation: u32) -> Result<(), NcStatus> {
+        self.scopes.end(operation, self.commands.len())
+    }
     /// Retains bindings, commands, attachment depth and all attempted-work charges.
     pub(crate) fn reset(&mut self) -> Result<(), NcStatus> {
+        #[cfg(feature = "extended-rendering")]
+        self.scopes.balanced()?;
         self.stack.reset();
         Ok(())
     }
@@ -915,7 +1004,7 @@ impl<B: crate::gpu::native::NativeResources> Recorder<B> {
     /// Checks explicit color-clear permission independently of the pipeline's blend/write masks.
     /// Attempted work remains charged on denial, which rejects the session without appending a command.
     pub(crate) fn clear_color(&mut self, work: &mut FrameCounters, rgba: u32) -> Result<(), NcStatus> {
-        work.charge(&self.domain.account, 3)?;
+        self.charge(work, 3)?;
         if !self.domain.permissions.clear_color || self.domain.permissions.color_slots & 1 == 0 {
             return Err(RENDER_E_PERMISSION);
         }
@@ -940,7 +1029,7 @@ impl<B: crate::gpu::native::NativeResources> Recorder<B> {
     /// Clear permission is separate from depth testing/writing. Denial rejects the session, while
     /// allowed calls still validate finite `[0, 1]` values and remain within the effective view clip.
     pub(crate) fn clear_depth(&mut self, work: &mut FrameCounters, depth: f32) -> Result<(), NcStatus> {
-        work.charge(&self.domain.account, 3)?;
+        self.charge(work, 3)?;
         if !self.domain.permissions.clear_depth {
             return Err(RENDER_E_PERMISSION);
         }
@@ -961,7 +1050,7 @@ impl<B: crate::gpu::native::NativeResources> Recorder<B> {
     /// Clear authority does not confer pipeline test or update permissions.
     #[cfg(feature = "extended-rendering")]
     pub(crate) fn clear_stencil(&mut self, work: &mut FrameCounters, value: u32, mask: u32) -> Result<(), NcStatus> {
-        work.charge(&self.domain.account, 3)?;
+        self.charge(work, 3)?;
         if !self.domain.permissions.clear_stencil {
             return Err(RENDER_E_PERMISSION);
         }

@@ -800,7 +800,7 @@ struct RenderGroupLimits {
     live_views: u32,
     /// Maximum view stack depth, including root; at most 64.
     stack_depth: u32,
-    /// Live query results, shared across recorded and submitted work. Zero disables queries.
+    /// Maximum queries per recorded block and maximum live results across submissions. Zero disables queries.
     query_count: u32,
     /// Maximum bytes reserved for transform feedback, including pending output.
     feedback_bytes: u64,
@@ -1098,6 +1098,10 @@ interface IRenderEncoder: IRenderDriverBound {
     fn clear_depth(&mut self, view: &mut IRenderView, depth: f32) -> ComResult<(), Status>;
     /// Replace only selected stencil bits inside the effective clip.
     fn clear_stencil(&mut self, view: &mut IRenderView, value: u32, mask: u32) -> ComResult<(), Status>;
+    /// Start a query in this view. Returns a zero-based operation within the sealed block.
+    fn begin_query(&mut self, view: &mut IRenderView, kind: GpuQuery) -> ComResult<u32, Status>;
+    /// End the matching open query. Each occurrence in the submitted stream has its own result.
+    fn end_query(&mut self, view: &mut IRenderView, operation: u32) -> ComResult<(), Status>;
     /// Seal balanced commands for take_block. A dropped handle alone never seals work.
     fn end_view(&mut self, view: &mut IRenderView) -> ComResult<(), Status>;
     /// Discard a healthy view. Preserve attempted work and the first error.
@@ -1160,6 +1164,8 @@ interface IRenderCompletion: IRenderDriverBound {
     fn readback(&mut self, work: &IGpuSubmission, output: &mut [u8]) -> ComResult<(), Status>;
     /// Retain the immutable final outcome. Pending work returns RENDER_E_BUSY.
     fn completion_result(&mut self, work: &IGpuSubmission) -> ComResult<ComArc<IRenderOutcome>, Status>;
+    /// Read an observed completed query without polling. Boolean answers are zero or one.
+    fn query_result(&mut self, work: &IGpuSubmission, index: GpuResultIndex) -> ComResult<u64, Status>;
 }
 
 /// Immutable identity of host-controlled renderable storage.
@@ -1612,6 +1618,24 @@ interface IGpuCapabilities {
     fn texture_support(&self, desc: GpuTextureDesc, samples: u32) -> ComResult<GpuSupport, Status>;
     /// Return per-operation support, with one sample for ordinary textures.
     fn format(&self, format: GpuTextureFormat, dimension: GpuTextureDimension, samples: u32) -> ComResult<GpuFormatSupport, Status>;
+}
+
+/// One occlusion and one primitives-written query may be open concurrently.
+enum GpuQuery: u8 {
+    /// True when a user draw passes the per-sample tests.
+    AnySamplesPassed,
+    /// May return true conservatively. An exact answer is permitted.
+    AnySamplesPassedConservative,
+    /// Count complete primitives emitted into transform feedback.
+    PrimitivesWritten,
+}
+
+/// Select one execution of one operation on the specified submission.
+struct GpuResultIndex {
+    /// Zero-based position in this invocation's submitted stream.
+    block_index: u32,
+    /// Zero-based ordinal returned when recording the operation.
+    operation: u32,
 }
 
 /// Execution state, independent of the immediate acceptance status.

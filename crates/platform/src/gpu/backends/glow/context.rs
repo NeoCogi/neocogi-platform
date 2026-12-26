@@ -356,6 +356,16 @@ impl Core {
             ("glDeleteRenderbuffers", std::ptr::null()),
             #[cfg(feature = "extended-rendering")]
             ("glSampleCoverage", std::ptr::null()),
+            #[cfg(feature = "extended-rendering")]
+            ("glGenQueries", std::ptr::null()),
+            #[cfg(feature = "extended-rendering")]
+            ("glDeleteQueries", std::ptr::null()),
+            #[cfg(feature = "extended-rendering")]
+            ("glBeginQuery", std::ptr::null()),
+            #[cfg(feature = "extended-rendering")]
+            ("glEndQuery", std::ptr::null()),
+            #[cfg(feature = "extended-rendering")]
+            ("glGetQueryObjectuiv", std::ptr::null()),
             ("glDrawBuffers", std::ptr::null()),
             ("glFramebufferTexture2D", std::ptr::null()),
             ("glTexStorage2D", std::ptr::null()),

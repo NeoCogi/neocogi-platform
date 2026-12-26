@@ -97,6 +97,7 @@ impl<'a, B: NativeResources> ValidatedBlocks<'a, B> {
         }
         #[cfg(feature = "extended-rendering")]
         {
+            crate::gpu::record::FrameCounters::validate_stream(blocks)?;
             for block in blocks {
                 block.prepare_links()?;
             }
@@ -115,6 +116,13 @@ impl<'a, B: NativeResources> ValidatedBlocks<'a, B> {
             },
         })
     }
+    /// Only passes admitting new query results need to reclaim the last
+    /// native query allocations before preparation.
+    #[cfg(feature = "extended-rendering")]
+    pub(super) fn has_queries(&self) -> bool {
+        self.blocks.iter().any(|block| !block.operations.is_empty())
+    }
+
     /// The final drawable callback follows the writer calls and can still
     /// revoke any earlier block before driver work begins.
     #[cfg(feature = "extended-rendering")]

@@ -52,6 +52,10 @@ use crate::gpu::resource_guard::ResourceGuard;
 mod completion;
 #[cfg(feature = "extended-rendering")]
 pub(crate) use completion::CompletionFence;
+#[cfg(feature = "extended-rendering")]
+mod queries;
+#[cfg(feature = "extended-rendering")]
+pub(crate) use queries::QueryPool;
 mod dispatch;
 mod generic;
 mod offscreen;
@@ -1923,6 +1927,10 @@ impl VulkanContext {
             .clear_values(&clear_values);
 
         unsafe {
+            #[cfg(feature = "extended-rendering")]
+            if let Some(pool) = commands.iter().find_map(PreparedBlock::query_pool) {
+                pool.reset(command_buffer);
+            }
             self.device
                 .cmd_begin_render_pass(command_buffer, &render_pass_info, vk::SubpassContents::INLINE);
         }

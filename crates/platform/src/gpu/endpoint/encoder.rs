@@ -129,7 +129,7 @@ impl<B: NativeResources, D: Driver<B>> Device<B, D> {
                     (count, *instances)
                 }
             };
-            work.charge(&r.domain.account, u64::from(count.unwrap_or(0)) * u64::from(instances.max(1)))?;
+            r.charge(work, u64::from(count.unwrap_or(0)) * u64::from(instances.max(1)))?;
             count?;
             Ok(r.domain.clone())
         })?;
@@ -685,6 +685,24 @@ impl<B: NativeResources, D: Driver<B>> IRenderEncoder for Device<B, D> {
         #[cfg(not(feature = "extended-rendering"))]
         {
             let _ = (value, mask);
+            self.command(view, |_, _, _| Err(RENDER_E_UNSUPPORTED))
+        }
+    }
+    fn begin_query(&mut self, view: ComMut<'_, IRenderViewAbi>, kind: GpuQuery) -> ComResult<u32, NcStatus> {
+        #[cfg(feature = "extended-rendering")]
+        return self.command(view, |_, _, r| r.begin_query(kind));
+        #[cfg(not(feature = "extended-rendering"))]
+        {
+            let _ = kind;
+            self.command(view, |_, _, _| Err(RENDER_E_UNSUPPORTED))
+        }
+    }
+    fn end_query(&mut self, view: ComMut<'_, IRenderViewAbi>, operation: u32) -> ComResult<(), NcStatus> {
+        #[cfg(feature = "extended-rendering")]
+        return self.command(view, |_, _, r| r.end_query(operation));
+        #[cfg(not(feature = "extended-rendering"))]
+        {
+            let _ = operation;
             self.command(view, |_, _, _| Err(RENDER_E_UNSUPPORTED))
         }
     }

@@ -11,6 +11,9 @@ pub(crate) struct Account {
     resources: Cell<u32>,
     /// Admitted immutable versions, including retained old versions.
     bytes: Cell<u64>,
+    /// Logical results, including each replay of the same block.
+    #[cfg(feature = "extended-rendering")]
+    queries: Cell<u32>,
     /// Active copy intervals and retained readback payloads share this limit.
     #[cfg(feature = "extended-rendering")]
     transfers: Cell<u64>,
@@ -46,6 +49,8 @@ impl Account {
             bytes: Cell::new(0),
             #[cfg(feature = "extended-rendering")]
             transfers: Cell::new(0),
+            #[cfg(feature = "extended-rendering")]
+            queries: Cell::new(0),
             pending: Cell::new(0),
             views: Cell::new(0),
         }))
@@ -61,6 +66,19 @@ impl Account {
             .ok_or(NC_E_OUT_OF_RANGE)?;
         self.resources.set(next);
         Ok(ResourceCharge(self.clone()))
+    }
+
+    /// Pending submissions and retained receipts share the result limit.
+    #[cfg(feature = "extended-rendering")]
+    pub(crate) fn queries(self: &Rc<Self>, count: u32) -> Result<QueryCharge, NcStatus> {
+        let total = self
+            .queries
+            .get()
+            .checked_add(count)
+            .filter(|n| *n <= self.limits.query_count)
+            .ok_or(NC_E_OUT_OF_RANGE)?;
+        self.queries.set(total);
+        Ok(QueryCharge { account: self.clone(), count })
     }
 
     /// Reserve a bounded interval for a queued operation or retained result.
@@ -140,6 +158,21 @@ impl Account {
     #[cfg(any(test, feature = "test-support"))]
     pub(crate) fn live_views(&self) -> u32 {
         self.views.get()
+    }
+}
+
+/// Logical results survive their originating block until receipt retirement.
+#[cfg(feature = "extended-rendering")]
+pub(crate) struct QueryCharge {
+    /// Group accounting has no authority over device state.
+    account: Rc<Account>,
+    /// Operations in one execution of one block.
+    count: u32,
+}
+#[cfg(feature = "extended-rendering")]
+impl Drop for QueryCharge {
+    fn drop(&mut self) {
+        self.account.queries.set(self.account.queries.get() - self.count);
     }
 }
 

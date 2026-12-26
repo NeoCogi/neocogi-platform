@@ -85,6 +85,9 @@ type FormatLimits = [Option<[u32; 4]>; GpuTextureDimension::D2Array.0 as usize +
 /// table, shared by the device and any detached capability reports.
 #[derive(Clone)]
 pub(super) struct SampledFormats {
+    /// Whether the adapter can exclude false positives.
+    #[cfg(feature = "extended-rendering")]
+    exact_occlusion: bool,
     /// Fixed coverage is independent of alpha-to-coverage and resolve.
     #[cfg(feature = "extended-rendering")]
     sample_coverage: bool,
@@ -119,6 +122,8 @@ impl SampledFormats {
             |format| B::attachment_limits(_core, format),
             #[cfg(feature = "extended-rendering")]
             B::sample_coverage(_core),
+            #[cfg(feature = "extended-rendering")]
+            B::exact_occlusion(_core),
         )
     }
 
@@ -133,6 +138,8 @@ impl SampledFormats {
             |format| crate::gpu::native::AttachmentLimits::new(format, [u32::MAX; 2]),
             #[cfg(feature = "extended-rendering")]
             true,
+            #[cfg(feature = "extended-rendering")]
+            true,
         )
     }
 
@@ -143,10 +150,13 @@ impl SampledFormats {
         _query: impl Fn(GpuTextureFormat, GpuTextureDimension) -> Option<[u32; 4]>,
         #[cfg(feature = "extended-rendering")] color: impl Fn(GpuTextureFormat) -> Option<crate::gpu::native::AttachmentLimits>,
         #[cfg(feature = "extended-rendering")] sample_coverage: bool,
+        #[cfg(feature = "extended-rendering")] exact_occlusion: bool,
     ) -> Self {
         Self {
             #[cfg(feature = "extended-rendering")]
             sample_coverage,
+            #[cfg(feature = "extended-rendering")]
+            exact_occlusion,
             #[cfg(feature = "extended-rendering")]
             attachments: Rc::new(std::array::from_fn(|i| color(GpuTextureFormat(i as u8)))),
             #[cfg(feature = "extended-rendering")]
@@ -327,6 +337,13 @@ impl IGpuCapabilities for Capabilities {
                 GpuFeature::AlphaToCoverage => return ComResult::Ok(GpuSupport::Native),
                 _ => {}
             }
+        }
+        #[cfg(feature = "extended-rendering")]
+        match feature {
+            GpuFeature::Occlusion if self.sampled_formats.exact_occlusion => return ComResult::Ok(GpuSupport::Native),
+            GpuFeature::ConservativeOcclusion => return ComResult::Ok(GpuSupport::Native),
+            GpuFeature::PrimitiveQuery => return ComResult::Ok(GpuSupport::Emulated),
+            _ => {}
         }
         if cfg!(feature = "extended-rendering") && feature == GpuFeature::RasterizerDiscard {
             return ComResult::Ok(if cfg!(feature = "wgpu") { GpuSupport::Emulated } else { GpuSupport::Native });

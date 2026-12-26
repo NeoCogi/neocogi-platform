@@ -212,6 +212,12 @@ impl IRenderEncoder for Device {
     fn pop(&mut self, _view: ComMut<'_, IRenderViewAbi>) -> ComResult<(), NcStatus> {
         ComResult::Err(NC_E_INVALID_ARG)
     }
+    fn begin_query(&mut self, _view: ComMut<'_, IRenderViewAbi>, _kind: GpuQuery) -> ComResult<u32, NcStatus> {
+        ComResult::Err(NC_E_INVALID_ARG)
+    }
+    fn end_query(&mut self, _view: ComMut<'_, IRenderViewAbi>, _operation: u32) -> ComResult<(), NcStatus> {
+        ComResult::Err(NC_E_INVALID_ARG)
+    }
     fn reset(&mut self, _view: ComMut<'_, IRenderViewAbi>) -> ComResult<(), NcStatus> {
         ComResult::Err(NC_E_INVALID_ARG)
     }

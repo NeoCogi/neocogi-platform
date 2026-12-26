@@ -38,6 +38,10 @@ mod completion;
 mod multisample;
 #[cfg(feature = "extended-rendering")]
 pub(crate) use completion::CompletionFence;
+#[cfg(feature = "extended-rendering")]
+mod queries;
+#[cfg(feature = "extended-rendering")]
+pub(crate) use queries::QueryPool;
 mod generic;
 pub use generic::{Backend, PreparedBlock};
 use std::{

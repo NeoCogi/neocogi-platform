@@ -195,3 +195,38 @@ fn closure_precedes_target_mismatch_in_either_order() {
         }
     }
 }
+
+/// Frame counters are local to recording. Replaying the same sealed block on
+/// a submission consumes its full share of both limits on every occurrence.
+#[cfg(feature = "extended-rendering")]
+#[test]
+fn replay_counts_draws_and_elements_including_implicit_clears() {
+    let mut device = fixture();
+    for (frame_draws, frame_indices, accepted) in [(2, 6, true), (1, 6, false), (2, 5, false)] {
+        let owner = device
+            .group(
+                RenderGroupLimits {
+                    frame_draws,
+                    frame_indices,
+                    ..Default::default()
+                },
+                RenderGroupPermissions {
+                    initialize_depth: true,
+                    clear_depth: true,
+                    ..Default::default()
+                },
+            )
+            .unwrap();
+        let resources = owner.resources().into_result().unwrap();
+        let view = block(&mut device, &resources, ROOT);
+        let snapshot = device.block_snapshot(view.as_com_ref()).unwrap();
+        let blocks = [snapshot.clone(), snapshot];
+        for count in [1, 2] {
+            let result = ValidatedBlocks::new(&blocks[..count], &device.core(), SubmissionTarget::Framebuffer);
+            assert_eq!(
+                result.err().map(|error| error.status),
+                (count == 2 && !accepted).then_some(neocogi_com_sdk::NC_E_OUT_OF_RANGE)
+            );
+        }
+    }
+}

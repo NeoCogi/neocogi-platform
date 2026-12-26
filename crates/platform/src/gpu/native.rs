@@ -59,6 +59,11 @@ pub trait NativeResources: Sized + 'static {
     fn first_provoking(_core: &Self::Core) -> bool {
         false
     }
+    /// Some adapters expose only conservative occlusion tests.
+    #[cfg(feature = "extended-rendering")]
+    fn exact_occlusion(_core: &Self::Core) -> bool {
+        true
+    }
     /// The selected backend applies a user-specified fixed sample mask.
     #[cfg(feature = "extended-rendering")]
     fn sample_coverage(_core: &Self::Core) -> bool {

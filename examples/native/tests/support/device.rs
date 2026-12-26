@@ -185,6 +185,8 @@ impl<T: Observe> IRenderEncoder for Observed<T> {
         push_clip(view: ComMut<'_, IRenderViewAbi>, local: Rect) -> ();
         pop(view: ComMut<'_, IRenderViewAbi>) -> ();
         reset(view: ComMut<'_, IRenderViewAbi>) -> ();
+        begin_query(view: ComMut<'_, IRenderViewAbi>, kind: GpuQuery) -> u32;
+        end_query(view: ComMut<'_, IRenderViewAbi>, operation: u32) -> ();
         bind_pipeline(view: ComMut<'_, IRenderViewAbi>, pipeline: ComRef<'_, IGpuPipelineAbi>) -> ();
         create_geometry(
             resources: ComRef<'_, IRenderResourcesAbi>,

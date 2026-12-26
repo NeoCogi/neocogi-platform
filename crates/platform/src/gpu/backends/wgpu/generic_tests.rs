@@ -1428,6 +1428,8 @@ fn gl_sample_coverage(gpu: &mut Fixture, executor: &mut crate::gpu::backends::wg
     use neocogi_com_sdk::ComOption;
     let caps = gpu.capabilities().into_result().unwrap();
     assert_eq!(caps.feature(GpuFeature::Coverage).into_result(), Ok(GpuSupport::Unsupported));
+    assert_eq!(caps.feature(GpuFeature::Occlusion).into_result(), Ok(GpuSupport::Unsupported));
+    assert_eq!(caps.feature(GpuFeature::ConservativeOcclusion).into_result(), Ok(GpuSupport::Native));
     assert_eq!(caps.limits().into_result().unwrap().max_samples, 4);
     assert_eq!(caps.feature(GpuFeature::AlphaToCoverage).into_result(), Ok(GpuSupport::Native));
     let mut desc = GpuAttachmentDesc::color(Size { width: 4, height: 4 });

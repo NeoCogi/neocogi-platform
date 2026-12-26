@@ -1271,6 +1271,9 @@ impl PreparedBlock {
 }
 /// Exact native snapshots and original logical capacity receipts share a completion lifetime.
 struct PreparedData {
+    /// Pass-specific query storage, retained as long as the submitted commands.
+    #[cfg(feature = "extended-rendering")]
+    queries: Option<crate::gpu::query::Binding<super::QueryPool>>,
     /// Native core also identifies the device for checked host-side replay.
     core: Rc<Core>,
     /// Reject incompatible attachment changes before emitting native target commands.
@@ -1495,6 +1498,8 @@ impl Executor {
             });
         }
         Ok(PreparedBlock(Rc::new(PreparedData {
+            #[cfg(feature = "extended-rendering")]
+            queries: None,
             core: self.core.clone(),
             signature,
             commands,
@@ -2314,7 +2319,11 @@ impl Executor {
     ) -> Result<(), String> {
         self.admit(block, signature)?;
         let device = &self.core.device;
-        for operation in &block.0.commands {
+        #[cfg_attr(
+            not(feature = "extended-rendering"),
+            expect(clippy::unused_enumerate_index, reason = "only query slots use command positions")
+        )]
+        for (_position, operation) in block.0.commands.iter().enumerate() {
             let clip = match operation {
                 PreparedCommand::Draw(draw) => draw.clip,
                 PreparedCommand::Color(_, clip) | PreparedCommand::Depth(_, clip) => *clip,
@@ -2389,6 +2398,12 @@ impl Executor {
                         for (slot, buffer, offset) in &draw.vertices {
                             device.cmd_bind_vertex_buffers(command, *slot, &[buffer.allocation.raw], &[*offset]);
                         }
+                        #[cfg(feature = "extended-rendering")]
+                        let query = block.0.queries.as_ref().and_then(|q| q.slots.index(_position).map(|slot| (q.pool.raw, slot)));
+                        #[cfg(feature = "extended-rendering")]
+                        if let Some((pool, slot)) = query {
+                            device.cmd_begin_query(command, pool, slot, vk::QueryControlFlags::empty());
+                        }
                         match draw.range {
                             DrawRange::Vertices { first, count, instances } => device.cmd_draw(command, count, instances, first, 0),
                             DrawRange::Indices { first, count, instances } => {
@@ -2396,6 +2411,10 @@ impl Executor {
                                 device.cmd_bind_index_buffer(command, buffer.allocation.raw, *offset, *format);
                                 device.cmd_draw_indexed(command, count, instances, first, 0, 0);
                             }
+                        }
+                        #[cfg(feature = "extended-rendering")]
+                        if let Some((pool, slot)) = query {
+                            device.cmd_end_query(command, pool, slot);
                         }
                     }
                 }
@@ -2540,3 +2559,16 @@ fn blend_equation(value: GpuBlendEquation) -> (vk::BlendFactor, vk::BlendFactor,
 #[cfg(test)]
 #[path = "generic_tests.rs"]
 pub(in crate::gpu::backends::vulkan) mod tests;
+
+#[cfg(feature = "extended-rendering")]
+impl PreparedBlock {
+    /// Attach this occurrence's indices once, before any command owner is cloned.
+    pub(crate) fn bind_queries(&mut self, binding: crate::gpu::query::Binding<super::QueryPool>) -> Result<(), crate::gpu::abi::RenderError> {
+        Rc::get_mut(&mut self.0).ok_or(crate::gpu::abi::RENDER_E_STATE)?.queries = Some(binding);
+        Ok(())
+    }
+    /// All blocks in an issued pass reference the same native set.
+    pub(super) fn query_pool(&self) -> Option<&super::QueryPool> {
+        self.0.queries.as_ref().map(|queries| queries.pool.as_ref())
+    }
+}

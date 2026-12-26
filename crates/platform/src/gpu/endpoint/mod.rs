@@ -29,6 +29,7 @@ use prepared::{ValidatedBlocks, Submission};
 use crate::gpu::{
     blit::{ColorInit, Colors, Images, PassInit, PassImages, DepthInit},
     readback::WindowCapture,
+    query,
 };
 mod resources;
 mod surface;
@@ -101,6 +102,7 @@ pub(crate) trait Driver<B: NativeResources>: Sized + 'static {
         frame: FrameInfo,
         blocks: ValidatedBlocks<'_, B>,
         #[cfg(feature = "extended-rendering")] init: Option<PassInit<B::Image>>,
+        #[cfg(feature = "extended-rendering")] queries: Option<&mut query::Results>,
     ) -> Result<Self::Prepared, RenderError>;
     /// Snapshot the private destinations. Only the caller accepting the
     /// entire pass after execution can make their contents visible.
@@ -255,6 +257,7 @@ impl<B: NativeResources, D: Driver<B>> Device<B, D> {
         info: RenderInfo,
         stream: ComRef<'_, IRenderStreamAbi>,
         #[cfg(feature = "extended-rendering")] explicit: Option<FrameInfo>,
+        #[cfg(feature = "extended-rendering")] queries: Option<&mut query::Results>,
         #[cfg(feature = "extended-rendering")] capture: Option<&mut WindowCapture<D::Fence>>,
     ) -> Result<Option<Rc<B::Image>>, RenderError> {
         self.render.require_idle()?;
@@ -277,7 +280,14 @@ impl<B: NativeResources, D: Driver<B>> Device<B, D> {
                 return Err(RenderError::new(NC_E_INVALID_ARG, "window drawable size changed during frame preparation"));
             }
             #[cfg(feature = "extended-rendering")]
-            if window && !D::VALIDATES_WINDOW_SIZE {
+            if queries.is_some() && batch.has_queries() {
+                // Waiting on an earlier receipt proves completion but the
+                // native commands can still hold the slot map and pool.
+                // Retire both those owners and receipts dropped by providers.
+                self.driver.retire().map_err(failure)?;
+                self.work.maintain();
+                batch.recheck()?;
+            } else if window && !D::VALIDATES_WINDOW_SIZE {
                 batch.recheck()?;
             }
             #[cfg(not(feature = "extended-rendering"))]
@@ -298,6 +308,8 @@ impl<B: NativeResources, D: Driver<B>> Device<B, D> {
                 batch,
                 #[cfg(feature = "extended-rendering")]
                 None,
+                #[cfg(feature = "extended-rendering")]
+                queries,
             )?;
             // Vulkan may replace the swapchain during preparation. Validate
             // against that generation before acquiring or executing anything.
@@ -386,6 +398,8 @@ impl<B: NativeResources, D: Driver<B>> IRenderDevice for Device<B, D> {
                 None,
                 #[cfg(feature = "extended-rendering")]
                 None,
+                #[cfg(feature = "extended-rendering")]
+                None,
             )
             .map(|_| ());
         ComResult::Ok(self.complete(result, "render window"))
@@ -432,6 +446,9 @@ impl<B: NativeResources, D: Driver<B>> IRenderCompletion for Device<B, D> {
     }
     fn readback(&mut self, work: ComRef<'_, IGpuSubmissionAbi>, output: neocogi_com_sdk::NcOutputWriter<'_, u8>) -> ComResult<(), NcStatus> {
         self.work.readback(work, output).into()
+    }
+    fn query_result(&mut self, work: ComRef<'_, IGpuSubmissionAbi>, index: GpuResultIndex) -> ComResult<u64, NcStatus> {
+        self.work.query_result(work, index).into()
     }
     fn completion_result(&mut self, work: ComRef<'_, IGpuSubmissionAbi>) -> ComResult<ComArc<IRenderOutcomeAbi>, NcStatus> {
         self.work.outcome(work, &self.success).into()
@@ -493,6 +510,8 @@ impl<B: NativeResources, D: Driver<B>> IRenderHost for Device<B, D> {
                     SubmissionTarget::Exact(&target),
                     info,
                     stream,
+                    #[cfg(feature = "extended-rendering")]
+                    None,
                     #[cfg(feature = "extended-rendering")]
                     None,
                     #[cfg(feature = "extended-rendering")]

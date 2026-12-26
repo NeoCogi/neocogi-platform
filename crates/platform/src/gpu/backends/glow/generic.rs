@@ -578,6 +578,9 @@ impl PreparedBlock {
 }
 /// Native representations retain no entire sealed block or Domain.
 struct PreparedData {
+    /// Pass-specific query storage, retained as long as the submitted commands.
+    #[cfg(feature = "extended-rendering")]
+    queries: Option<crate::gpu::query::Binding<super::QueryPool>>,
     /// Concrete compatible physical context, never the renderer facade.
     core: Rc<Core>,
     /// Coordinate/winding adaptation is part of the prepared target contract.
@@ -827,6 +830,8 @@ impl Executor {
         self.check()?;
         Ok(PreparedBlock {
             data: Rc::new(PreparedData {
+                #[cfg(feature = "extended-rendering")]
+                queries: None,
                 core: self.core.clone(),
                 offscreen,
                 commands,
@@ -1244,7 +1249,11 @@ impl Executor {
     /// Issue the commands under the active frame VAO in painter order.
     fn commands(&self, block: &PreparedBlock, logical: Size, physical: Size, offscreen: bool) -> Result<(), String> {
         let gl = &self.gl;
-        for command in &block.data.commands {
+        #[cfg_attr(
+            not(feature = "extended-rendering"),
+            expect(clippy::unused_enumerate_index, reason = "only query slots use command positions")
+        )]
+        for (_position, command) in block.data.commands.iter().enumerate() {
             let clip = match command {
                 PreparedCommand::Draw(draw) => draw.clip,
                 #[cfg(feature = "extended-rendering")]
@@ -1299,7 +1308,16 @@ impl Executor {
                         gl.clear_depth_f32(*depth);
                         gl.clear(glow::DEPTH_BUFFER_BIT);
                     }
-                    PreparedCommand::Draw(draw) => self.draw(draw, logical, physical, offscreen)?,
+                    PreparedCommand::Draw(draw) => {
+                        #[cfg(feature = "extended-rendering")]
+                        if let Some(binding) = &block.data.queries
+                            && let Some(slot) = binding.slots.index(_position)
+                        {
+                            binding.pool.draw(slot, || self.draw(draw, logical, physical, offscreen))?;
+                            continue;
+                        }
+                        self.draw(draw, logical, physical, offscreen)?;
+                    }
                 }
             }
         }
@@ -1642,5 +1660,14 @@ pub(super) fn renderbuffer_format(format: GpuTextureFormat) -> Option<u32> {
     match sampled_format(physical)? {
         Encoding::Texels(internal, _, _) => Some(internal),
         Encoding::Blocks(_) => None,
+    }
+}
+
+#[cfg(feature = "extended-rendering")]
+impl PreparedBlock {
+    /// Attach this occurrence's indices once, before any command owner is cloned.
+    pub(crate) fn bind_queries(&mut self, binding: crate::gpu::query::Binding<super::QueryPool>) -> Result<(), crate::gpu::abi::RenderError> {
+        Rc::get_mut(&mut self.data).ok_or(crate::gpu::abi::RENDER_E_STATE)?.queries = Some(binding);
+        Ok(())
     }
 }

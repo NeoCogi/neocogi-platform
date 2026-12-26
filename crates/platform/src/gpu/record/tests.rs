@@ -2653,3 +2653,70 @@ fn integer_texture_bindings_follow_pipeline_switches() {
         }
     }
 }
+
+/// A query scope is part of the view's state machine. Errors reject that
+/// view, and abandoning an open scope must never poison the next view.
+#[test]
+fn query_scopes_check_authority_balance_and_cleanup() {
+    let mut device = new_device(ComArc::new(
+        neocogi_platform::render::compiler::CompilerObject::new(neocogi_platform::render::shader::ShaderTarget::Wgsl).unwrap(),
+    ));
+    let visibility = GpuQuery::AnySamplesPassed;
+    let conservative = GpuQuery::AnySamplesPassedConservative;
+    let count = GpuQuery::PrimitivesWritten;
+    for case in 0..13 {
+        let group = device
+            .group(
+                RenderGroupLimits {
+                    query_count: if case == 1 { 0 } else { 2 },
+                    ..Default::default()
+                },
+                RenderGroupPermissions {
+                    allow_queries: case != 0,
+                    ..Default::default()
+                },
+            )
+            .unwrap();
+        let resources = group.resources().into_result().unwrap();
+        let mut frame = device.begin_frame().into_result().unwrap();
+        let mut view = device.begin_view(frame.as_com_mut(), root(), resources.as_com_ref()).into_result().unwrap();
+        let first = device
+            .begin_query(view.as_com_mut(), if case == 2 { GpuQuery(255) } else { visibility })
+            .into_result();
+        if case == 2 {
+            assert_eq!(first, Err(neocogi_com_sdk::NC_E_INVALID_TAG));
+        } else if !cfg!(feature = "extended-rendering") {
+            assert_eq!(first, Err(RENDER_E_UNSUPPORTED));
+        } else if case < 2 {
+            assert_eq!(first, Err([RENDER_E_PERMISSION, NC_E_OUT_OF_RANGE][case]));
+        } else {
+            assert_eq!(first, Ok(0));
+            match case {
+                3 => assert_eq!(device.begin_query(view.as_com_mut(), conservative).into_result(), Err(RENDER_E_STATE)),
+                4 => assert_eq!(device.end_query(view.as_com_mut(), 1).into_result(), Err(RENDER_E_STATE)),
+                5 => assert_eq!(device.reset(view.as_com_mut()).into_result(), Err(RENDER_E_STATE)),
+                6 => assert_eq!(device.end_view(view.as_com_mut()).into_result(), Err(RENDER_E_STATE)),
+                7 => {
+                    assert_eq!(device.begin_query(view.as_com_mut(), count).into_result(), Ok(1));
+                    assert_eq!(device.begin_query(view.as_com_mut(), count).into_result(), Err(RENDER_E_STATE));
+                }
+                8 => {
+                    assert_eq!(device.end_query(view.as_com_mut(), 0).into_result(), Ok(()));
+                    assert_eq!(device.end_query(view.as_com_mut(), 0).into_result(), Err(RENDER_E_STATE));
+                }
+                9 => {
+                    assert_eq!(device.end_query(view.as_com_mut(), 0).into_result(), Ok(()));
+                    assert_eq!(device.begin_query(view.as_com_mut(), conservative).into_result(), Ok(1));
+                    assert_eq!(device.begin_query(view.as_com_mut(), count).into_result(), Err(NC_E_OUT_OF_RANGE));
+                }
+                10 => device.cancel_view(view.as_com_mut()).into_result().unwrap(),
+                11 => device.expire_view(frame.as_com_mut()).into_result().unwrap(),
+                12 => {}
+                _ => unreachable!(),
+            }
+        }
+        device.abort_frame(frame.as_com_mut()).into_result().unwrap();
+        drop(view);
+        assert_eq!(device.recording_usage(resources.as_com_ref()).unwrap(), (0, 0));
+    }
+}

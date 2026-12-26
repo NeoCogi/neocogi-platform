@@ -290,6 +290,11 @@ impl NativeResources for Backend {
         core.device.limits().max_color_attachment_bytes_per_sample
     }
     #[cfg(feature = "extended-rendering")]
+    fn exact_occlusion(core: &Self::Core) -> bool {
+        // wgpu-hal's GL query set uses ANY_SAMPLES_PASSED_CONSERVATIVE.
+        core.device.adapter_info().backend != wgpu::Backend::Gl
+    }
+    #[cfg(feature = "extended-rendering")]
     fn sample_coverage(core: &Self::Core) -> bool {
         // In wgpu-hal 30 the GL and Metal implementations apply alpha
         // coverage but ignore MultisampleState.mask.
@@ -680,6 +685,9 @@ impl PreparedBlock {
 }
 /// Concrete native lowering and original metadata receipts share one completion lifetime.
 struct PreparedData {
+    /// Pass-specific query storage, retained as long as the submitted commands.
+    #[cfg(feature = "extended-rendering")]
+    queries: Option<crate::gpu::query::Binding<super::QueryPool>>,
     /// Exact physical device and target signature are checked before replay.
     core: Rc<Core>,
     /// Host color format and depth presence required by this prepared data.
@@ -951,6 +959,8 @@ impl Executor {
             });
         }
         Ok(PreparedBlock(Rc::new(PreparedData {
+            #[cfg(feature = "extended-rendering")]
+            queries: None,
             core: self.core.clone(),
             signature,
             commands,
@@ -1578,7 +1588,11 @@ impl Executor {
         logical: Size,
         physical: Size,
     ) -> Result<(), String> {
-        for command in &block.0.commands {
+        #[cfg_attr(
+            not(feature = "extended-rendering"),
+            expect(clippy::unused_enumerate_index, reason = "only query slots use command positions")
+        )]
+        for (_position, command) in block.0.commands.iter().enumerate() {
             let clip = match command {
                 PreparedCommand::Draw(draw) => draw.clip,
                 PreparedCommand::Clear { clip, .. } => *clip,
@@ -1627,6 +1641,12 @@ impl Executor {
                     for (slot, buffer, offset) in &draw.vertices {
                         pass.set_vertex_buffer(*slot, buffer.raw.slice(*offset..));
                     }
+                    #[cfg(feature = "extended-rendering")]
+                    let query = block.0.queries.as_ref().and_then(|q| q.slots.index(_position));
+                    #[cfg(feature = "extended-rendering")]
+                    if let Some(slot) = query {
+                        pass.begin_occlusion_query(slot);
+                    }
                     match draw.range {
                         DrawRange::Vertices { first, count, instances } => pass.draw(first..first + count, 0..instances),
                         DrawRange::Indices { first, count, instances } => {
@@ -1634,6 +1654,10 @@ impl Executor {
                             pass.set_index_buffer(buffer.raw.slice(*offset..), *format);
                             pass.draw_indexed(first..first + count, 0, 0..instances);
                         }
+                    }
+                    #[cfg(feature = "extended-rendering")]
+                    if query.is_some() {
+                        pass.end_occlusion_query();
                     }
                 }
             }
@@ -1836,5 +1860,18 @@ fn stencil_state(state: GpuStencilState) -> wgpu::StencilState {
         back: face(state.back),
         read_mask: if masked { 255 } else { state.front.read_mask },
         write_mask: state.front.write_mask,
+    }
+}
+
+#[cfg(feature = "extended-rendering")]
+impl PreparedBlock {
+    /// Attach this occurrence's indices once, before any command owner is cloned.
+    pub(crate) fn bind_queries(&mut self, binding: crate::gpu::query::Binding<super::QueryPool>) -> Result<(), crate::gpu::abi::RenderError> {
+        Rc::get_mut(&mut self.0).ok_or(crate::gpu::abi::RENDER_E_STATE)?.queries = Some(binding);
+        Ok(())
+    }
+    /// All blocks in an issued pass reference the same native set.
+    pub(super) fn query_pool(&self) -> Option<&super::QueryPool> {
+        self.0.queries.as_ref().map(|queries| queries.pool.as_ref())
     }
 }

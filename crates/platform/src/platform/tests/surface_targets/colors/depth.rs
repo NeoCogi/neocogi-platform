@@ -251,4 +251,5 @@ fn depth_only_load_discard_and_sampling_use_the_selected_storage() {
     }
 }
 
+mod queries;
 mod stencil;

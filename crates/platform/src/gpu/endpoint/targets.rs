@@ -228,11 +228,12 @@ fn execute_offscreen<B: NativeResources, D: Driver<B>>(
     frame: FrameInfo,
     blocks: ValidatedBlocks<'_, B>,
     init: PassInit<B::Image>,
+    queries: Option<&mut query::Results>,
     #[cfg(all(feature = "glow", any(test, feature = "test-support")))] last_pixels: &mut Vec<u8>,
 ) -> Result<(PassImages<B::Image>, D::Fence), RenderError> {
     let mask = crate::gpu::blit::color_mask(&init.colors);
     let depth = init.depth.is_some();
-    let prepared = driver.prepare(frame, blocks, Some(init))?;
+    let prepared = driver.prepare(frame, blocks, Some(init), queries)?;
     let images = D::prepared_images(&prepared);
     if crate::gpu::blit::color_mask(&images.colors) != mask || images.depth.is_some() != depth {
         return Err(RENDER_E_BACKEND.into());
@@ -390,6 +391,7 @@ impl<B: NativeResources, D: Driver<B>> IRenderTargets for Device<B, D> {
                     colors: [Some(init), None, None, None],
                     depth: None,
                 },
+                None,
                 #[cfg(all(feature = "glow", any(test, feature = "test-support")))]
                 &mut self.last_pixels,
             )?;
@@ -441,7 +443,7 @@ impl<B: NativeResources, D: Driver<B>> IRenderTargets for Device<B, D> {
         stream: ComRef<'_, IRenderStreamAbi>,
     ) -> ComResult<ComBox<IGpuSubmissionAbi>, NcStatus> {
         self.collect();
-        let result = self.work.issue(&self.success, || {
+        let result = self.work.issue_pass(&self.success, |queue, queries| {
             self.render.require_idle()?;
             let surface = self.resources.surfaces.get(target)?.target.clone();
             let selection = surface.selection.as_ref().ok_or(NC_E_INVALID_ARG)?;
@@ -459,6 +461,9 @@ impl<B: NativeResources, D: Driver<B>> IRenderTargets for Device<B, D> {
             self.resources.remove_dropped_handles();
             let blocks = submission.validate(self.driver.core_ref(), SubmissionTarget::Exact(&surface))?;
             self.driver.retire().map_err(failure)?;
+            // The last writer or stream callback may have dropped the last
+            // receipt holding this group's result count and storage.
+            queue.maintain();
             blocks.recheck()?;
             // Borrow every distinct head and reserve all slots before the
             // first native allocation. Even a full final slot rejects the set.
@@ -472,6 +477,7 @@ impl<B: NativeResources, D: Driver<B>> IRenderTargets for Device<B, D> {
                     colors: init,
                     depth,
                 },
+                Some(queries),
                 #[cfg(all(feature = "glow", any(test, feature = "test-support")))]
                 &mut self.last_pixels,
             )?;

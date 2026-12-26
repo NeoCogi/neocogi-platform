@@ -181,6 +181,10 @@ impl Offscreen {
             } else {
                 pass
             };
+            #[cfg(feature = "extended-rendering")]
+            if let Some(pool) = blocks.iter().find_map(PreparedBlock::query_pool) {
+                pool.reset(self.command_buffer);
+            }
             device.cmd_begin_render_pass(
                 self.command_buffer,
                 &vk::RenderPassBeginInfo::default()

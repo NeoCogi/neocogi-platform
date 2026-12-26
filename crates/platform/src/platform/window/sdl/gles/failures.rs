@@ -157,6 +157,16 @@ fn import_binds_default_and_failed_swap_is_terminal() {
             "glDeleteRenderbuffers",
             #[cfg(feature = "extended-rendering")]
             "glSampleCoverage",
+            #[cfg(feature = "extended-rendering")]
+            "glGenQueries",
+            #[cfg(feature = "extended-rendering")]
+            "glDeleteQueries",
+            #[cfg(feature = "extended-rendering")]
+            "glBeginQuery",
+            #[cfg(feature = "extended-rendering")]
+            "glEndQuery",
+            #[cfg(feature = "extended-rendering")]
+            "glGetQueryObjectuiv",
             "glDrawBuffers",
             "glFramebufferTexture2D",
             "glTexStorage2D",
