@@ -308,6 +308,16 @@ enum GpuBlendFactor: u8 {
     DstAlpha,
     /// OneMinusDstAlpha blend factor.
     OneMinusDstAlpha,
+    /// Respective RGB or alpha channel of the blend constant.
+    ConstantColor,
+    /// One minus the respective constant channel.
+    OneMinusConstantColor,
+    /// Constant alpha replicated across all components.
+    ConstantAlpha,
+    /// One minus the constant alpha.
+    OneMinusConstantAlpha,
+    /// Minimum of source alpha and one minus destination alpha for RGB. One for alpha.
+    SrcAlphaSaturate,
 }
 
 /// One color or alpha equation; only scaled arithmetic carries factors.
@@ -565,17 +575,24 @@ struct GpuSamplerDesc {
     compare: ComOption<GpuCompare>,
 }
 
-/// Source replacement or independent color and alpha blending.
-enum GpuBlendState: u8 {
-    /// Replace destination components directly with source components.
-    Replace,
-    /// Apply the selected equations independently to RGB and alpha.
-    Blend {
-        /// RGB equation.
-        color: GpuBlendEquation,
-        /// Alpha equation.
-        alpha: GpuBlendEquation,
-    },
+/// Independent equations for RGB and alpha. Min and max have no factors.
+struct GpuBlendComponents {
+    /// Equation for the first three components.
+    color: GpuBlendEquation,
+    /// Equation for coverage or opacity.
+    alpha: GpuBlendEquation,
+}
+
+/// Output routing and component writes apply even when blending is disabled.
+struct GpuBlendState {
+    /// Bit i selects fragment output at color location i.
+    color_outputs: u8,
+    /// RGBA component writes, in the low four bits.
+    color_write: u8,
+    /// Finite RGBA blend constant. Each component clamps to zero through one.
+    constant: [f32;4],
+    /// An absent pair replaces the destination without blending.
+    blend: ComOption<GpuBlendComponents>,
 }
 
 /// Physical stream organization for transform feedback.
@@ -624,8 +641,6 @@ struct GpuPipelineInfo {
     primitive: GpuPrimitiveState,
     /// Color/alpha blending.
     blend: GpuBlendState,
-    /// RGBA write bits in the low four bits.
-    color_write: u8,
     /// Depth effects and post-clip viewport mapping.
     depth: GpuDepthState,
     /// Face culling.

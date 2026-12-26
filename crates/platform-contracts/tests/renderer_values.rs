@@ -33,11 +33,15 @@ fn blend_equations_and_binding_payloads_survive_real_com_calls() {
             kind: GpuBindingKind::SampledTexture(GpuSampledType::FLOAT_2D),
         },
     ];
-    let mut states = vec![GpuBlendState::Replace];
+    let mut states = vec![GpuBlendState::default(), GpuBlendState::no_color()];
     for color in equations {
-        states.extend(equations.map(|alpha| GpuBlendState::Blend { color, alpha }));
+        states.extend(equations.map(|alpha| GpuBlendState {
+            constant: [0.125, 0.25, 0.75, 1.0],
+            color_outputs: 5,
+            ..GpuBlendState::equations(color, alpha)
+        }));
     }
-    assert_eq!(GpuBlendState::default(), GpuBlendState::Replace);
+    assert_eq!(GpuBlendState::default().color_outputs, 1);
     for blend in states {
         let source = PipelineDesc {
             state: GpuPipelineInfo { blend, ..Default::default() },
@@ -56,12 +60,8 @@ fn blend_equations_and_binding_payloads_survive_real_com_calls() {
 /// Invalid integer tags never become invalid Rust enums or reach native mappings.
 #[test]
 fn malformed_blend_and_binding_wire_values_reject() {
-    let mut wire = encode_inline(&GpuBlendState::Blend {
-        color: GpuBlendEquation::Min,
-        alpha: GpuBlendEquation::Max,
-    })
-    .unwrap();
-    wire.tag = 255;
+    let mut wire = encode_inline(&GpuBlendState::equations(GpuBlendEquation::Min, GpuBlendEquation::Max)).unwrap();
+    wire.blend.tag = 255;
     // SAFETY: the encoder initialized this self-contained wire; only its raw integer tag changed.
     assert_eq!(unsafe { decode_inline::<GpuBlendState>(&wire) }, Err(NC_E_INVALID_TAG));
     let mut wire = encode_inline(&GpuBlendEquation::Min).unwrap();

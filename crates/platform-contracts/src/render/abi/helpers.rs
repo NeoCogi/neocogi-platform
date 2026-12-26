@@ -322,9 +322,33 @@ impl Default for RenderGroupPermissions {
 }
 
 impl Default for GpuBlendState {
-    /// Opaque replacement has no dormant color or alpha equation.
+    /// Write every component of output zero without blending.
     fn default() -> Self {
-        Self::Replace
+        Self {
+            color_outputs: 1,
+            color_write: 15,
+            constant: [0.0; 4],
+            blend: neocogi_com_sdk::ComOption::None,
+        }
+    }
+}
+
+impl GpuBlendState {
+    /// Write every component of output zero using independent equations.
+    pub fn equations(color: GpuBlendEquation, alpha: GpuBlendEquation) -> Self {
+        Self {
+            blend: neocogi_com_sdk::ComOption::Some(GpuBlendComponents { color, alpha }),
+            ..Self::default()
+        }
+    }
+
+    /// No routed color outputs, for example in a depth-only pass.
+    pub fn no_color() -> Self {
+        Self {
+            color_outputs: 0,
+            color_write: 0,
+            ..Self::default()
+        }
     }
 }
 
@@ -357,7 +381,6 @@ impl Default for GpuPipelineInfo {
         Self {
             primitive: GpuPrimitiveState::default(),
             blend: GpuBlendState::default(),
-            color_write: 15,
             depth: GpuDepthState::default(),
             cull: GpuCullMode::None,
             front_face: GpuFrontFace::Ccw,

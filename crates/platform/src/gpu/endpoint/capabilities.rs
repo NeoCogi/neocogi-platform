@@ -201,6 +201,9 @@ impl IGpuCapabilities for Capabilities {
         if cfg!(feature = "extended-rendering") && feature == GpuFeature::PointSize && self.limits.max_point_size > 1.0 {
             return ComResult::Ok(GpuSupport::Native);
         }
+        if crate::gpu::pipeline::MIXED_CONSTANT_RGB && feature == GpuFeature::MixedConstantRgbFactors {
+            return ComResult::Ok(GpuSupport::Native);
+        }
         if crate::gpu::pipeline::REVERSED_DEPTH && feature == GpuFeature::ReversedDepthRange {
             return ComResult::Ok(GpuSupport::Native);
         }
@@ -214,7 +217,12 @@ impl IGpuCapabilities for Capabilities {
         if cfg!(feature = "extended-rendering")
             && matches!(
                 feature,
-                GpuFeature::Fence | GpuFeature::Discard | GpuFeature::FragmentDepth | GpuFeature::DepthRange | GpuFeature::DepthBias
+                GpuFeature::Fence
+                    | GpuFeature::BlendConstant
+                    | GpuFeature::Discard
+                    | GpuFeature::FragmentDepth
+                    | GpuFeature::DepthRange
+                    | GpuFeature::DepthBias
             )
         {
             return ComResult::Ok(GpuSupport::Native);

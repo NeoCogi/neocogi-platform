@@ -39,13 +39,13 @@ fn typed_pipeline_contract() {
     use neocogi_platform::render::{abi, source::PipelineDesc};
     let source: ComArc<gpu_contracts::IGpuPipelineSourceAbi> = PipelineDesc {
         state: abi::GpuPipelineInfo {
-            blend: abi::GpuBlendState::Blend {
-                color: abi::GpuBlendEquation::Subtract {
+            blend: abi::GpuBlendState::equations(
+                abi::GpuBlendEquation::Subtract {
                     src: abi::GpuBlendFactor::SrcAlpha,
                     dst: abi::GpuBlendFactor::OneMinusSrcAlpha,
                 },
-                alpha: abi::GpuBlendEquation::Min,
-            },
+                abi::GpuBlendEquation::Min,
+            ),
             ..Default::default()
         },
         bindings: vec![
@@ -67,14 +67,14 @@ fn typed_pipeline_contract() {
     .query()
     .unwrap();
     assert_eq!(
-        source.info().into_result().unwrap().blend,
-        gpu_contracts::GpuBlendState::Blend {
+        source.info().into_result().unwrap().blend.blend,
+        neocogi_com_sdk::ComOption::Some(gpu_contracts::GpuBlendComponents {
             color: gpu_contracts::GpuBlendEquation::Subtract {
                 src: gpu_contracts::GpuBlendFactor::SrcAlpha,
                 dst: gpu_contracts::GpuBlendFactor::OneMinusSrcAlpha
             },
             alpha: gpu_contracts::GpuBlendEquation::Min,
-        }
+        })
     );
     let mut bindings = neocogi_com_sdk::NcOutputBuffer::<gpu_contracts::GpuShaderBinding>::new();
     source.bindings(bindings.output(0, 2)).into_result().unwrap();

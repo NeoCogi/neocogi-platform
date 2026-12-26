@@ -1267,16 +1267,21 @@ impl Executor {
                 gl.depth_func(compare(info.depth.compare));
             }
             gl.color_mask(
-                info.color_write & 1 != 0,
-                info.color_write & 2 != 0,
-                info.color_write & 4 != 0,
-                info.color_write & 8 != 0,
+                info.blend.color_write & 1 != 0,
+                info.blend.color_write & 2 != 0,
+                info.blend.color_write & 4 != 0,
+                info.blend.color_write & 8 != 0,
             );
-            match info.blend {
-                GpuBlendState::Replace => gl.disable(glow::BLEND),
-                GpuBlendState::Blend { color, alpha } => {
+            match info.blend.blend {
+                neocogi_com_sdk::ComOption::None => gl.disable(glow::BLEND),
+                neocogi_com_sdk::ComOption::Some(GpuBlendComponents { color, alpha }) => {
                     let (src_color, dst_color, color_op) = blend_equation(color);
                     let (src_alpha, dst_alpha, alpha_op) = blend_equation(alpha);
+                    #[cfg(feature = "extended-rendering")]
+                    {
+                        let [r, g, b, a] = info.blend.constant;
+                        gl.blend_color(r, g, b, a);
+                    }
                     gl.enable(glow::BLEND);
                     gl.blend_func_separate(src_color, dst_color, src_alpha, dst_alpha);
                     gl.blend_equation_separate(color_op, alpha_op);
@@ -1452,6 +1457,16 @@ fn factor(value: GpuBlendFactor) -> u32 {
         GpuBlendFactor::SrcAlpha => glow::SRC_ALPHA,
         GpuBlendFactor::OneMinusSrcAlpha => glow::ONE_MINUS_SRC_ALPHA,
         GpuBlendFactor::DstAlpha => glow::DST_ALPHA,
+        #[cfg(feature = "extended-rendering")]
+        GpuBlendFactor::ConstantColor => glow::CONSTANT_COLOR,
+        #[cfg(feature = "extended-rendering")]
+        GpuBlendFactor::OneMinusConstantColor => glow::ONE_MINUS_CONSTANT_COLOR,
+        #[cfg(feature = "extended-rendering")]
+        GpuBlendFactor::ConstantAlpha => glow::CONSTANT_ALPHA,
+        #[cfg(feature = "extended-rendering")]
+        GpuBlendFactor::OneMinusConstantAlpha => glow::ONE_MINUS_CONSTANT_ALPHA,
+        #[cfg(feature = "extended-rendering")]
+        GpuBlendFactor::SrcAlphaSaturate => glow::SRC_ALPHA_SATURATE,
         _ => glow::ONE_MINUS_DST_ALPHA,
     }
 }

@@ -210,6 +210,14 @@ enum Read {
     /// a zero returned by the guard from a swizzled zero texel.
     #[cfg(feature = "extended-rendering")]
     Selected(GpuMipmapFilter, &'static str),
+    /// Restore a different blend constant before the second draw.
+    #[cfg(feature = "extended-rendering")]
+    Blend {
+        /// Requested state on the second draw.
+        state: GpuBlendState,
+        /// Unsupported factor combinations must reject at pipeline creation.
+        reject: bool,
+    },
     /// Read two distinct subranges of one texture in the same shader.
     #[cfg(feature = "extended-rendering")]
     Pair,
@@ -714,7 +722,154 @@ pub fn load_cases(_gpu: &mut IRenderDeviceWrapper) -> Vec<LoadCase> {
             }
         }
     }
+    #[cfg(feature = "extended-rendering")]
+    {
+        use GpuBlendFactor as F;
+        let report = _gpu.capabilities().into_result().unwrap();
+        assert_eq!(report.feature(GpuFeature::BlendConstant).into_result(), Ok(GpuSupport::Native));
+        let mixed = report.feature(GpuFeature::MixedConstantRgbFactors).into_result().unwrap();
+        assert_eq!(
+            mixed,
+            if cfg!(any(feature = "glow", feature = "vulkan")) {
+                GpuSupport::Native
+            } else {
+                GpuSupport::Unsupported
+            }
+        );
+        // Opaque white is the destination. The final color is white with
+        // half alpha before blending. A masked-out channel stays white.
+        let mut push = |name, src, dst, alpha, constant, mask, expected| {
+            let rgb = GpuBlendEquation::Add { src, dst };
+            let a = GpuBlendEquation::Add { src: alpha, dst: F::Zero };
+            let state = GpuBlendState {
+                constant,
+                color_write: mask,
+                ..GpuBlendState::equations(rgb, a)
+            };
+            cases.push(LoadCase {
+                name,
+                expected,
+                operation: Read::Blend { state, reject: false },
+            });
+        };
+        let rgba = [0.125, 0.5, 0.75, 0.25];
+        push("constant RGB", F::ConstantColor, F::Zero, F::ConstantAlpha, rgba, 15, [32, 128, 191, 32]);
+        push(
+            "inverse RGB",
+            F::Zero,
+            F::OneMinusConstantColor,
+            F::OneMinusConstantAlpha,
+            rgba,
+            15,
+            [223, 128, 64, 96],
+        );
+        push("replicated alpha", F::ConstantAlpha, F::Zero, F::ConstantColor, rgba, 15, [64, 64, 64, 32]);
+        push(
+            "inverse alpha",
+            F::Zero,
+            F::OneMinusConstantAlpha,
+            F::OneMinusConstantColor,
+            rgba,
+            15,
+            [191, 191, 191, 96],
+        );
+        push("clamp and mask", F::ConstantColor, F::Zero, F::One, [-1., 0., 2., 0.], 13, [0, 255, 255, 128]);
+        push("source saturation", F::SrcAlphaSaturate, F::Zero, F::SrcAlphaSaturate, rgba, 15, [0, 0, 0, 128]);
+        push("destination saturation", F::Zero, F::SrcAlphaSaturate, F::One, rgba, 15, [0, 0, 0, 128]);
+        for (name, src, dst, expected) in [
+            ("independent RGB and alpha factors", F::ConstantColor, F::ConstantAlpha, [96, 191, 255, 128]),
+            (
+                "alpha and inverse RGB factors",
+                F::ConstantAlpha,
+                F::OneMinusConstantColor,
+                [255, 191, 128, 128],
+            ),
+        ] {
+            let state = GpuBlendState {
+                constant: rgba,
+                ..GpuBlendState::equations(GpuBlendEquation::Add { src, dst }, GpuBlendEquation::Add { src: F::One, dst: F::Zero })
+            };
+            let reject = mixed == GpuSupport::Unsupported;
+            cases.push(LoadCase {
+                name,
+                expected: if reject { [255; 4] } else { expected },
+                operation: Read::Blend { state, reject },
+            });
+        }
+    }
     cases
+}
+
+/// Two consecutive draws force the driver to replace the dynamic
+/// blend constant. Use the same shader on every backend and target.
+#[cfg(feature = "extended-rendering")]
+fn blend_block(
+    gpu: &mut IRenderDeviceWrapper,
+    resources: &ComArc<IRenderResourcesAbi>,
+    root: Rect,
+    state: GpuBlendState,
+    reject: bool,
+) -> ComBox<IRenderViewBlockAbi> {
+    let source = Bytes::source(
+        br#"(module
+        (vertex vs ((i u32 (builtin vertex_index))) (returns vec4 (builtin position))
+            (let p ((array vec2 3) (vec2 -1.0 -1.0) (vec2 3.0 -1.0) (vec2 -1.0 3.0)))
+            (return (vec4 (index p i) 0.0 1.0)))
+        (fragment initial () (returns vec4 (location 0)) (return (vec4 1.0)))
+        (fragment fs () (returns vec4 (location 0)) (return (vec4 1.0 1.0 1.0 0.5))))"#
+            .to_vec(),
+    );
+    let vs = gpu
+        .create_shader(
+            resources.as_com_ref(),
+            GpuShaderStage::Vertex,
+            source.as_com_ref(),
+            NcCopyFromBufferOffset::new(0, b"vs"),
+        )
+        .unwrap();
+    let mut frame = gpu.begin_frame().into_result().unwrap();
+    let mut view = gpu
+        .begin_view(frame.as_com_mut(), RenderViewRoot { local: root, target: root }, resources.as_com_ref())
+        .into_result()
+        .unwrap();
+    let identity = GpuBlendEquation::Add {
+        src: GpuBlendFactor::ConstantColor,
+        dst: GpuBlendFactor::Zero,
+    };
+    let seed = GpuBlendState {
+        constant: [1.; 4],
+        ..GpuBlendState::equations(identity, identity)
+    };
+    for (entry, blend) in [(b"initial".as_slice(), seed), (b"fs", state)] {
+        let fs = gpu
+            .create_shader(
+                resources.as_com_ref(),
+                GpuShaderStage::Fragment,
+                source.as_com_ref(),
+                NcCopyFromBufferOffset::new(0, entry),
+            )
+            .unwrap();
+        let desc = PipelineDesc {
+            state: GpuPipelineInfo { blend, ..Default::default() },
+            ..Default::default()
+        }
+        .source()
+        .unwrap();
+        let pipeline = gpu
+            .create_pipeline(resources.as_com_ref(), desc.as_com_ref(), vs.as_com_ref(), fs.as_com_ref())
+            .into_result();
+        if reject && entry == b"fs" {
+            assert_eq!(pipeline.err(), Some(RENDER_E_UNSUPPORTED));
+            continue;
+        }
+        let pipeline = pipeline.unwrap();
+        gpu.bind_pipeline(view.as_com_mut(), pipeline.as_com_ref()).into_result().unwrap();
+        gpu.draw(view.as_com_mut(), 3, 1, 0).into_result().unwrap();
+    }
+    gpu.end_view(view.as_com_mut()).into_result().unwrap();
+    let block = gpu.take_block(frame.as_com_mut()).into_result().unwrap();
+    gpu.end_frame(frame.as_com_mut()).into_result().unwrap();
+    block
 }
 
 /// Start at one half, then change the last layer of a short mip.
@@ -988,6 +1143,8 @@ pub fn load_block(
 ) -> Result<ComBox<IRenderViewBlockAbi>, neocogi_com_sdk::NcStatus> {
     let root = Rect { x: 0, y: 0, width: 8, height: 8 };
     Ok(match case.operation {
+        #[cfg(feature = "extended-rendering")]
+        Read::Blend { state, reject } => blend_block(gpu, resources, root, state, reject),
         #[cfg(feature = "extended-rendering")]
         Read::Depth(desc, ref mut retained) => return depth_block(gpu, resources, root, desc, retained, &mut case.expected, _draw),
         #[cfg(feature = "extended-rendering")]
@@ -1658,7 +1815,10 @@ pub(crate) fn primitive_block(gpu: &mut IRenderDeviceWrapper, resources: &ComArc
         .unwrap();
     for color_write in [1, 0] {
         let desc = PipelineDesc {
-            state: GpuPipelineInfo { color_write, ..Default::default() },
+            state: GpuPipelineInfo {
+                blend: GpuBlendState { color_write, ..GpuBlendState::no_color() },
+                ..Default::default()
+            },
             ..Default::default()
         }
         .source()

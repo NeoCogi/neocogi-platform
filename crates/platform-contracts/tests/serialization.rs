@@ -47,15 +47,10 @@ fn generated_renderer_input_and_audio_values_round_trip() {
             GpuBlendEquation::Min,
             GpuBlendEquation::Max,
         ] {
-            round_trip(
-                &format,
-                GpuBlendState::Blend {
-                    color: equation,
-                    alpha: GpuBlendEquation::Max,
-                },
-            );
+            round_trip(&format, GpuBlendState::equations(equation, GpuBlendEquation::Max));
         }
-        round_trip(&format, GpuBlendState::Replace);
+        round_trip(&format, GpuBlendState::default());
+        round_trip(&format, GpuBlendState::no_color());
         // Open integer wrappers preserve unknown values; semantic GPU admission remains separate.
         round_trip(&format, GpuBlendFactor::from_raw(255));
         for key in [KeyCode::Character(u32::from('🦀')), KeyCode::Function(24), KeyCode::ArrowLeft] {

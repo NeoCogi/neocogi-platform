@@ -22,6 +22,7 @@ pub(crate) fn create<B: crate::gpu::native::NativeResources>(
 ) -> Result<resource::PipelineObject<B>, NcStatus> {
     domain.ensure_open()?;
     validate_state(info, limits)?;
+    info.blend = checked_blend(info.blend)?;
     info.depth = checked_depth(info.depth, info.primitive.topology)?;
     if cfg!(feature = "extended-rendering") && matches!(info.depth.bias, neocogi_com_sdk::ComOption::Some(_)) && !domain.target.has_depth() {
         return Err(NC_E_INVALID_ARG);
@@ -29,7 +30,7 @@ pub(crate) fn create<B: crate::gpu::native::NativeResources>(
     // Validate syntax first, then authorization. A zero color mask and Always/no-write depth state
     // need no attachment permissions; this permits color-only composition and independent depth work.
     let permissions = domain.permissions;
-    if (info.color_write != 0 && (!permissions.write_color || permissions.color_slots & 1 == 0))
+    if (info.blend.color_write != 0 && (!permissions.write_color || info.blend.color_outputs & !permissions.color_slots != 0))
         || (info.depth.write && !permissions.write_depth)
         || (info.depth.compare != GpuCompare::Always && !permissions.read_depth)
     {
@@ -93,9 +94,9 @@ pub(crate) fn create<B: crate::gpu::native::NativeResources>(
     {
         return Err(RENDER_E_UNSUPPORTED);
     }
-    // A fragment entry with no color result can still update depth.
-    // Reject enabled writes instead of exposing an undefined native color.
-    if cfg!(feature = "extended-rendering") && fragment.artifact.outputs.is_empty() && info.color_write != 0 {
+    // Output routing describes shader locations independently of the
+    // component mask. A depth-only shader routes no colors.
+    if cfg!(feature = "extended-rendering") && info.blend.color_outputs != u8::from(!fragment.artifact.outputs.is_empty()) {
         return Err(NC_E_INVALID_ARG);
     }
     // A compact pipeline consumes the entire standalone interface. It
@@ -236,58 +237,97 @@ fn validate_state(info: GpuPipelineInfo, limits: &GpuLimits) -> Result<(), NcSta
     if info.vertex_buffer_count > limits.streams || info.attribute_count > limits.attributes || info.binding_count > limits.total_bindings {
         return Err(NC_E_OUT_OF_RANGE);
     }
-    if info.color_write & !0xf != 0
-        || !matches!(
-            info.depth.compare,
-            GpuCompare::Never
-                | GpuCompare::Less
-                | GpuCompare::Equal
-                | GpuCompare::LessEqual
-                | GpuCompare::Greater
-                | GpuCompare::NotEqual
-                | GpuCompare::GreaterEqual
-                | GpuCompare::Always
-        )
-        || !matches!(info.cull, GpuCullMode::None | GpuCullMode::Front | GpuCullMode::Back)
+    if !matches!(
+        info.depth.compare,
+        GpuCompare::Never
+            | GpuCompare::Less
+            | GpuCompare::Equal
+            | GpuCompare::LessEqual
+            | GpuCompare::Greater
+            | GpuCompare::NotEqual
+            | GpuCompare::GreaterEqual
+            | GpuCompare::Always
+    ) || !matches!(info.cull, GpuCullMode::None | GpuCullMode::Front | GpuCullMode::Back)
         || !matches!(info.front_face, GpuFrontFace::Ccw | GpuFrontFace::Cw)
     {
         return Err(NC_E_INVALID_ARG);
     }
-    match info.blend {
-        GpuBlendState::Replace => {}
-        GpuBlendState::Blend { color, alpha } => {
-            validate_equation(color)?;
-            validate_equation(alpha)?;
-        }
-    }
     Ok(())
 }
 
-/// Validate only factors that participate in scaled arithmetic; min/max have no factors.
-fn validate_equation(equation: GpuBlendEquation) -> Result<(), NcStatus> {
-    let (src, dst) = match equation {
-        GpuBlendEquation::Add { src, dst } | GpuBlendEquation::Subtract { src, dst } | GpuBlendEquation::ReverseSubtract { src, dst } => (src, dst),
-        GpuBlendEquation::Min | GpuBlendEquation::Max => return Ok(()),
-    };
-    if [src, dst].iter().all(|factor| {
-        matches!(
-            *factor,
-            GpuBlendFactor::Zero
-                | GpuBlendFactor::One
-                | GpuBlendFactor::SrcColor
-                | GpuBlendFactor::OneMinusSrcColor
-                | GpuBlendFactor::DstColor
-                | GpuBlendFactor::OneMinusDstColor
-                | GpuBlendFactor::SrcAlpha
-                | GpuBlendFactor::OneMinusSrcAlpha
-                | GpuBlendFactor::DstAlpha
-                | GpuBlendFactor::OneMinusDstAlpha
-        )
-    }) {
-        Ok(())
-    } else {
-        Err(NC_E_INVALID_ARG)
+/// Only native GLES and Vulkan allow opposing constant-color and
+/// constant-alpha RGB factors. WebGL rejects the pair. wgpu exposes
+/// one RGBA blend constant and cannot represent both values at once.
+pub(crate) const MIXED_CONSTANT_RGB: bool = cfg!(all(
+    feature = "extended-rendering",
+    any(feature = "glow", feature = "vulkan"),
+    not(target_arch = "wasm32")
+));
+
+/// Distinguish an unscaled min/max from a pair of active factors.
+fn factors(equation: GpuBlendEquation) -> Option<[GpuBlendFactor; 2]> {
+    match equation {
+        GpuBlendEquation::Add { src, dst } | GpuBlendEquation::Subtract { src, dst } | GpuBlendEquation::ReverseSubtract { src, dst } => Some([src, dst]),
+        GpuBlendEquation::Min | GpuBlendEquation::Max => None,
     }
+}
+
+/// Classify the two active RGB factors independently of their signs.
+/// The alpha equation uses the same constant alpha for either family.
+fn constants(pair: [GpuBlendFactor; 2]) -> (bool, bool) {
+    use GpuBlendFactor as F;
+    (
+        pair.iter().any(|v| matches!(*v, F::ConstantColor | F::OneMinusConstantColor)),
+        pair.iter().any(|v| matches!(*v, F::ConstantAlpha | F::OneMinusConstantAlpha)),
+    )
+}
+
+/// Normalize and validate before allocating or reading any pipeline
+/// arrays. The current window and image targets only route slot zero.
+fn checked_blend(mut state: GpuBlendState) -> Result<GpuBlendState, NcStatus> {
+    use neocogi_com_sdk::ComOption;
+    if (state.color_outputs | state.color_write) & !15 != 0 || (state.color_outputs == 0 && state.color_write != 0) {
+        return Err(NC_E_INVALID_ARG);
+    }
+    if state.color_outputs > 1 || (!cfg!(feature = "extended-rendering") && state.color_outputs != 1) {
+        return Err(RENDER_E_UNSUPPORTED);
+    }
+    for component in &mut state.constant {
+        if !component.is_finite() {
+            return Err(NC_E_INVALID_ARG);
+        }
+        *component = component.clamp(0., 1.);
+    }
+    if let ComOption::Some(equations) = state.blend {
+        for equation in [equations.color, equations.alpha] {
+            if let Some(pair) = factors(equation) {
+                for value in pair {
+                    if value.0 > GpuBlendFactor::SrcAlphaSaturate.0 {
+                        return Err(NC_E_INVALID_ARG);
+                    }
+                    if !cfg!(feature = "extended-rendering") && value.0 > GpuBlendFactor::OneMinusDstAlpha.0 {
+                        return Err(RENDER_E_UNSUPPORTED);
+                    }
+                }
+            }
+        }
+        if !MIXED_CONSTANT_RGB && factors(equations.color).is_some_and(|pair| constants(pair) == (true, true)) {
+            return Err(RENDER_E_UNSUPPORTED);
+        }
+    }
+    Ok(state)
+}
+
+/// wgpu has one Constant factor. Replicate A into RGB for an RGB
+/// constant-alpha factor, leaving the independent alpha equation intact.
+#[cfg(all(feature = "wgpu", feature = "extended-rendering"))]
+pub(crate) fn wgpu_constant(state: GpuBlendState) -> [f32; 4] {
+    if let neocogi_com_sdk::ComOption::Some(equations) = state.blend
+        && factors(equations.color).is_some_and(|pair| constants(pair).1)
+    {
+        return [state.constant[3]; 4];
+    }
+    state.constant
 }
 
 /// Clamping precedes the native ordering test. Float conversion on the
@@ -328,4 +368,74 @@ fn depth_range_and_bias_have_checked_native_representations() {
         let valid = bias(-0.5, i32::MIN as f32);
         assert_eq!(checked_depth(valid, mode), Ok(valid));
     }
+}
+
+/// Check all source/destination permutations for both equations. Only
+/// the RGB equation can require two different constant representations.
+#[test]
+fn blend_factor_pairs_follow_the_target_and_channel() {
+    use GpuBlendFactor as F;
+    let identity = GpuBlendEquation::Add { src: F::One, dst: F::Zero };
+    for a in 0..=F::SrcAlphaSaturate.0 {
+        for b in 0..=F::SrcAlphaSaturate.0 {
+            let (src, dst) = (F(a), F(b));
+            let color = |x| x == F::ConstantColor || x == F::OneMinusConstantColor;
+            let alpha = |x| x == F::ConstantAlpha || x == F::OneMinusConstantAlpha;
+            let mixed = (color(src) && alpha(dst)) || (color(dst) && alpha(src));
+            let compact = a <= F::OneMinusDstAlpha.0 && b <= F::OneMinusDstAlpha.0;
+            for eq in [
+                GpuBlendEquation::Add { src, dst },
+                GpuBlendEquation::Subtract { src, dst },
+                GpuBlendEquation::ReverseSubtract { src, dst },
+            ] {
+                for (rgb, opacity, allowed) in [(eq, identity, !mixed || MIXED_CONSTANT_RGB), (identity, eq, true)] {
+                    let state = GpuBlendState::equations(rgb, opacity);
+                    assert_eq!(
+                        checked_blend(state),
+                        if allowed && (compact || cfg!(feature = "extended-rendering")) {
+                            Ok(state)
+                        } else {
+                            Err(RENDER_E_UNSUPPORTED)
+                        },
+                        "{state:?}"
+                    );
+                }
+            }
+        }
+    }
+    let bad = GpuBlendEquation::Add { src: F(255), dst: F::Zero };
+    assert_eq!(checked_blend(GpuBlendState::equations(bad, identity)), Err(NC_E_INVALID_ARG));
+}
+
+/// Clamping happens before snapshotting, including dormant constants.
+/// Component masks never authorize an undeclared output location.
+#[test]
+fn blend_routes_and_constant_values_are_validated_before_allocation() {
+    for (color_outputs, color_write) in [(0, 1), (16, 0), (1, 16), (255, 255)] {
+        assert_eq!(
+            checked_blend(GpuBlendState {
+                color_outputs,
+                color_write,
+                ..Default::default()
+            }),
+            Err(NC_E_INVALID_ARG)
+        );
+    }
+    assert_eq!(
+        checked_blend(GpuBlendState { color_outputs: 5, ..Default::default() }),
+        Err(RENDER_E_UNSUPPORTED)
+    );
+    assert_eq!(checked_blend(GpuBlendState::no_color()).is_ok(), cfg!(feature = "extended-rendering"));
+    for lane in 0..4 {
+        for invalid in [f32::NAN, f32::INFINITY, f32::NEG_INFINITY] {
+            let mut state = GpuBlendState::default();
+            state.constant[lane] = invalid;
+            assert_eq!(checked_blend(state), Err(NC_E_INVALID_ARG));
+        }
+    }
+    let state = GpuBlendState {
+        constant: [-4., 0.125, 0.75, 4.],
+        ..Default::default()
+    };
+    assert_eq!(checked_blend(state).unwrap().constant, [0., 0.125, 0.75, 1.]);
 }

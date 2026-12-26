@@ -73,7 +73,7 @@ pub use neocogi_platform::render::source;
 /// use std::rc::Rc;
 /// use neocogi_platform::gpu::resource::PipelineVersion;
 /// fn corrupt<B:neocogi_platform::gpu::native::NativeResources>(mut snapshot: Rc<PipelineVersion<B>>) {
-///     Rc::get_mut(&mut snapshot).unwrap().info.color_write = 0;
+///     Rc::get_mut(&mut snapshot).unwrap().info.blend.color_write = 0;
 /// }
 /// ```
 /// ```compile_fail

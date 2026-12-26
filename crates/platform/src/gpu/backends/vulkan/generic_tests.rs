@@ -406,7 +406,7 @@ fn pipeline(gpu: &mut Fixture, resources: &ComArc<IRenderResourcesAbi>, mask: u8
         gpu,
         resources,
         GpuPipelineInfo {
-            color_write: mask,
+            blend: GpuBlendState { color_write: mask, ..Default::default() },
             depth: GpuDepthState {
                 write: true,
                 compare: GpuCompare::LessEqual,
@@ -712,7 +712,7 @@ fn indexed_texture_case(operation: GpuBlendEquation, imported: bool) {
         .unwrap();
     let desc = PipelineDesc {
         state: GpuPipelineInfo {
-            blend: GpuBlendState::Blend { color: operation, alpha: operation },
+            blend: GpuBlendState::equations(operation, operation),
             ..Default::default()
         },
         vertex_buffers: vec![GpuVertexBufferLayout {

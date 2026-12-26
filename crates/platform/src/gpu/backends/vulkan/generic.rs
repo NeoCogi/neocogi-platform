@@ -1953,10 +1953,10 @@ impl Executor {
             .depth_test_enable(signature.depth.is_some())
             .depth_write_enable(state.depth.write)
             .depth_compare_op(compare(state.depth.compare));
-        let color = vk::PipelineColorBlendAttachmentState::default().color_write_mask(vk::ColorComponentFlags::from_raw(u32::from(state.color_write)));
-        let color = [match state.blend {
-            GpuBlendState::Replace => color.blend_enable(false),
-            GpuBlendState::Blend { color: rgb, alpha } => {
+        let color = vk::PipelineColorBlendAttachmentState::default().color_write_mask(vk::ColorComponentFlags::from_raw(u32::from(state.blend.color_write)));
+        let color = [match state.blend.blend {
+            neocogi_com_sdk::ComOption::None => color.blend_enable(false),
+            neocogi_com_sdk::ComOption::Some(GpuBlendComponents { color: rgb, alpha }) => {
                 let (src_color, dst_color, color_op) = blend_equation(rgb);
                 let (src_alpha, dst_alpha, alpha_op) = blend_equation(alpha);
                 color
@@ -1970,6 +1970,8 @@ impl Executor {
             }
         }];
         let color = vk::PipelineColorBlendStateCreateInfo::default().attachments(&color);
+        #[cfg(feature = "extended-rendering")]
+        let color = color.blend_constants(state.blend.constant);
         let dynamic = vk::PipelineDynamicStateCreateInfo::default().dynamic_states(&[vk::DynamicState::VIEWPORT, vk::DynamicState::SCISSOR]);
         let descriptor = vk::GraphicsPipelineCreateInfo::default()
             .stages(&stages)
@@ -2218,6 +2220,16 @@ fn factor(value: GpuBlendFactor) -> vk::BlendFactor {
         GpuBlendFactor::SrcAlpha => vk::BlendFactor::SRC_ALPHA,
         GpuBlendFactor::OneMinusSrcAlpha => vk::BlendFactor::ONE_MINUS_SRC_ALPHA,
         GpuBlendFactor::DstAlpha => vk::BlendFactor::DST_ALPHA,
+        #[cfg(feature = "extended-rendering")]
+        GpuBlendFactor::ConstantColor => vk::BlendFactor::CONSTANT_COLOR,
+        #[cfg(feature = "extended-rendering")]
+        GpuBlendFactor::OneMinusConstantColor => vk::BlendFactor::ONE_MINUS_CONSTANT_COLOR,
+        #[cfg(feature = "extended-rendering")]
+        GpuBlendFactor::ConstantAlpha => vk::BlendFactor::CONSTANT_ALPHA,
+        #[cfg(feature = "extended-rendering")]
+        GpuBlendFactor::OneMinusConstantAlpha => vk::BlendFactor::ONE_MINUS_CONSTANT_ALPHA,
+        #[cfg(feature = "extended-rendering")]
+        GpuBlendFactor::SrcAlphaSaturate => vk::BlendFactor::SRC_ALPHA_SATURATE,
         _ => vk::BlendFactor::ONE_MINUS_DST_ALPHA,
     }
 }

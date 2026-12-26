@@ -450,10 +450,12 @@ fn initial_capabilities_distinguish_unsupported_operations_from_invalid_tags() {
             GpuSupport::Emulated
         } else if cfg!(feature = "extended-rendering")
             && (i == GpuFeature::Fence.0
+                || i == GpuFeature::BlendConstant.0
                 || i == GpuFeature::Discard.0
                 || i == GpuFeature::FragmentDepth.0
                 || i == GpuFeature::DepthRange.0
                 || i == GpuFeature::DepthBias.0
+                || (crate::gpu::pipeline::MIXED_CONSTANT_RGB && i == GpuFeature::MixedConstantRgbFactors.0)
                 || (crate::gpu::pipeline::REVERSED_DEPTH && i == GpuFeature::ReversedDepthRange.0))
         {
             GpuSupport::Native

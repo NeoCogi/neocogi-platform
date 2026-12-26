@@ -1254,7 +1254,7 @@ Their only supported color result is `vec4<f32>` at location zero.
 Incompatible outputs return `RENDER_E_UNSUPPORTED` before native preparation,
 even with writes disabled.
 An extended fragment entry may also return an `f32` depth, or return depth
-alone or `void`. Set `GpuPipelineInfo.color_write` to zero whenever the
+alone or `void`. Set `GpuPipelineInfo.blend` to `GpuBlendState::no_color()` whenever the
 entry has no color result. The pipeline rejects any enabled channel in
 that case before native preparation. Both depth result shapes require a
 depth attachment even for `Always` with depth writes disabled. A
@@ -1305,13 +1305,54 @@ extended builds and the shader profile's per-stage binding counts. Generated GLS
 Exhausted quota returns `NC_E_OUT_OF_RANGE`. Failed bounded allocation
 returns `NC_E_OUT_OF_MEMORY`. Compiler scratch has separate structural limits.
 
-`GpuBlendState::Replace` carries no blend parameters. `Blend { color, alpha }`
-selects independent `GpuBlendEquation` values. `Add`, `Subtract` and
-`ReverseSubtract` carry their `src` and `dst` factors; `Min` and `Max` carry
-none and compare unscaled source/destination values. Native adapters supply
-canonical private factors where required (WebGPU requires both to be One).
-Unknown wire tags and factor values return `NC_E_INVALID_TAG` at the generated
-COM boundary before native mapping or pipeline publication.
+### Color routing and blending
+
+`GpuPipelineInfo.blend` contains both masks and the optional pair of
+equations. `color_outputs` has one bit per declared fragment color
+location. `color_write` selects the red, green, blue and alpha channels
+in bits 0–3. Disabling all writes from a color-producing shader keeps
+its location bit. A depth-only shader uses zero for both masks.
+
+`GpuBlendState::default()` replaces all components at location zero.
+Use `GpuBlendState::equations(color, alpha)` for independent RGB and
+alpha equations. `Add`, `Subtract` and `ReverseSubtract` carry their
+`src` and `dst` factors. `Min` and `Max` compare the unscaled terms.
+The wgpu driver supplies two unused One factors for these modes.
+
+```rust
+let blend = GpuBlendState {
+    constant: [0.15, 0.5, 0.8, 0.6],
+    color_write: 0b0111,
+    ..GpuBlendState::equations(
+        GpuBlendEquation::Add {
+            src: GpuBlendFactor::ConstantColor,
+            dst: GpuBlendFactor::OneMinusConstantColor,
+        },
+        GpuBlendEquation::Max,
+    )
+};
+```
+
+This mixes 15% source red, 50% source green and 80% source blue.
+The write mask preserves destination alpha. All four constants must
+be finite. Pipeline creation clamps them to [0,1].
+
+Extended pipelines report `GpuFeature::BlendConstant` and add
+`ConstantColor`, `ConstantAlpha`, their complements
+and `SrcAlphaSaturate`. The latter computes `min(src.a, 1 - dst.a)` for
+RGB and one for alpha, following [ES 3.0 table 4.2](https://registry.khronos.org/OpenGL/specs/es/3.0/es_spec_3.0.pdf#page=194).
+Before pairing a constant color factor with a constant alpha factor in
+one RGB equation, query `GpuFeature::MixedConstantRgbFactors`. Native
+GLES and Vulkan accept either order. WebGL 2 and wgpu reject that
+combination before native preparation. The alpha equation remains
+independent. wgpu replicates the alpha value across RGB when the RGB
+equation uses a constant alpha factor. GL and wgpu restore the dynamic
+constant on each blended draw. Vulkan bakes it into the pipeline.
+
+Unknown wire tags and factor values return `NC_E_INVALID_TAG` at the
+generated COM boundary before native mapping or pipeline creation.
+
+### Shader binding groups
 
 Binding groups are 0 for vertex sampled pairs, 1 for vertex uniforms, 2 for
 fragment sampled pairs and 3 for fragment uniforms. Slots start at zero in each stage and class. Vertex and fragment modules may be compiled independently. Both

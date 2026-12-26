@@ -143,6 +143,8 @@ fn import_binds_default_and_failed_swap_is_terminal() {
             "glUniform4ui",
             #[cfg(feature = "extended-rendering")]
             "glPolygonOffset",
+            #[cfg(feature = "extended-rendering")]
+            "glBlendColor",
         ] {
             hooks.fault.set(Fault::Missing(symbol));
             assert!(matches!(acquire(), Err(OpenError::Rejected(error)) if error.message.contains(symbol)));

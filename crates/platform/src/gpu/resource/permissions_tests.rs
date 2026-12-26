@@ -217,7 +217,10 @@ fn pipeline_color_write_depth_write_and_depth_read_permissions_are_separate() {
         for requested in 0..8 {
             let description = crate::gpu::source::PipelineDesc {
                 state: GpuPipelineInfo {
-                    color_write: if requested & 1 != 0 { 15 } else { 0 },
+                    blend: GpuBlendState {
+                        color_write: if requested & 1 != 0 { 15 } else { 0 },
+                        ..Default::default()
+                    },
                     depth: GpuDepthState {
                         write: requested & 2 != 0,
                         compare: if requested & 4 != 0 { GpuCompare::LessEqual } else { GpuCompare::Always },
@@ -454,7 +457,11 @@ fn fragment_depth_requires_an_attachment_even_with_depth_writes_disabled() {
         for (fragment, color_write, bias) in [(&both, 15, None), (&depth, 0, None), (&flat, 15, offset)] {
             let description = crate::gpu::source::PipelineDesc {
                 state: GpuPipelineInfo {
-                    color_write,
+                    blend: if color_write == 0 {
+                        GpuBlendState::no_color()
+                    } else {
+                        GpuBlendState::default()
+                    },
                     depth: GpuDepthState { bias: bias.into(), ..Default::default() },
                     ..Default::default()
                 },

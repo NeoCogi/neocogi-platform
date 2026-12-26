@@ -304,6 +304,8 @@ impl Core {
             ("glUniform4ui", std::ptr::null()),
             #[cfg(feature = "extended-rendering")]
             ("glPolygonOffset", std::ptr::null()),
+            #[cfg(feature = "extended-rendering")]
+            ("glBlendColor", std::ptr::null()),
         ];
         for (name, p) in &mut required {
             *p = resolve(&context, name)?;

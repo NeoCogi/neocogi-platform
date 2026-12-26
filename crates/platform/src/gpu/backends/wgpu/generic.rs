@@ -444,6 +444,9 @@ pub struct PipelineAllocation {
     _core: Rc<Core>,
     /// Clamped post-clip range used with each dynamic viewport.
     range: [f32; 2],
+    /// Dynamic constant restored for every use of this executable.
+    #[cfg(feature = "extended-rendering")]
+    constant: wgpu::Color,
     /// Complete target-compatible native executable.
     raw: wgpu::RenderPipeline,
     /// Stage-separated layouts remain with the matching executable.
@@ -1159,9 +1162,9 @@ impl Executor {
             })
             .collect();
         let state = source.info();
-        let blend = match state.blend {
-            GpuBlendState::Replace => None,
-            GpuBlendState::Blend { color, alpha } => Some(wgpu::BlendState {
+        let blend = match state.blend.blend {
+            neocogi_com_sdk::ComOption::None => None,
+            neocogi_com_sdk::ComOption::Some(GpuBlendComponents { color, alpha }) => Some(wgpu::BlendState {
                 color: component(color),
                 alpha: component(alpha),
             }),
@@ -1217,7 +1220,7 @@ impl Executor {
                 targets: &[Some(wgpu::ColorTargetState {
                     format,
                     blend,
-                    write_mask: wgpu::ColorWrites::from_bits_truncate(u32::from(state.color_write)),
+                    write_mask: wgpu::ColorWrites::from_bits_truncate(u32::from(state.blend.color_write)),
                 })],
             }),
             multiview_mask: None,
@@ -1226,6 +1229,11 @@ impl Executor {
         let value = Rc::new(Pipeline {
             allocation: Some(PipelineAllocation {
                 range: [state.depth.near, state.depth.far],
+                #[cfg(feature = "extended-rendering")]
+                constant: {
+                    let [r, g, b, a] = crate::gpu::pipeline::wgpu_constant(state.blend).map(f64::from);
+                    wgpu::Color { r, g, b, a }
+                },
                 _core: self.core.clone(),
                 raw,
                 groups,
@@ -1355,6 +1363,8 @@ impl Executor {
                         continue;
                     };
                     pass.set_pipeline(&draw.pipeline.raw);
+                    #[cfg(feature = "extended-rendering")]
+                    pass.set_blend_constant(draw.pipeline.constant);
                     pass.set_viewport(
                         view.x as f32,
                         view.y as f32,
@@ -1499,6 +1509,16 @@ fn factor(value: GpuBlendFactor) -> wgpu::BlendFactor {
         GpuBlendFactor::SrcAlpha => wgpu::BlendFactor::SrcAlpha,
         GpuBlendFactor::OneMinusSrcAlpha => wgpu::BlendFactor::OneMinusSrcAlpha,
         GpuBlendFactor::DstAlpha => wgpu::BlendFactor::DstAlpha,
+        #[cfg(feature = "extended-rendering")]
+        GpuBlendFactor::ConstantColor => wgpu::BlendFactor::Constant,
+        #[cfg(feature = "extended-rendering")]
+        GpuBlendFactor::OneMinusConstantColor => wgpu::BlendFactor::OneMinusConstant,
+        #[cfg(feature = "extended-rendering")]
+        GpuBlendFactor::ConstantAlpha => wgpu::BlendFactor::Constant,
+        #[cfg(feature = "extended-rendering")]
+        GpuBlendFactor::OneMinusConstantAlpha => wgpu::BlendFactor::OneMinusConstant,
+        #[cfg(feature = "extended-rendering")]
+        GpuBlendFactor::SrcAlphaSaturate => wgpu::BlendFactor::SrcAlphaSaturated,
         _ => wgpu::BlendFactor::OneMinusDstAlpha,
     }
 }

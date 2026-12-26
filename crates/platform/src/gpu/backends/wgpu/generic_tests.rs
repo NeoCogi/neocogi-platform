@@ -64,7 +64,7 @@ fn pipeline(gpu: &mut Fixture, resources: &ComArc<IRenderResourcesAbi>, mask: u8
                 compare: GpuCompare::LessEqual,
                 ..Default::default()
             },
-            color_write: mask,
+            blend: GpuBlendState { color_write: mask, ..Default::default() },
             ..Default::default()
         },
         bindings: [GpuShaderStage::Vertex, GpuShaderStage::Fragment]
@@ -311,7 +311,7 @@ fn indexed_texture_case(operation: GpuBlendEquation, imported: bool) {
         .unwrap();
     let desc = PipelineDesc {
         state: GpuPipelineInfo {
-            blend: GpuBlendState::Blend { color: operation, alpha: operation },
+            blend: GpuBlendState::equations(operation, operation),
             ..Default::default()
         },
         vertex_buffers: vec![GpuVertexBufferLayout {
@@ -1259,7 +1259,7 @@ fn assert_fragment_depth(native: &wgpu::Device, queue: &wgpu::Queue) {
             let fs = shader(GpuShaderStage::Fragment, fragment);
             let desc = PipelineDesc {
                 state: GpuPipelineInfo {
-                    color_write: if prepass { 0 } else { 15 },
+                    blend: if prepass { GpuBlendState::no_color() } else { GpuBlendState::default() },
                     depth: GpuDepthState {
                         write: prepass,
                         compare: GpuCompare::Less,
