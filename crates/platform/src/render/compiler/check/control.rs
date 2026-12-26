@@ -105,32 +105,29 @@ impl Checker<'_, '_> {
             },
         )?;
         let mut header = Vec::new();
-        let test = if post_test {
-            // The existing short-circuit lowering guards all condition
-            // work, including a prefix introduced by helper expansion.
-            self.binary_control(first, ProgramBinary::Or, condition)?
-        } else {
-            let step = self.action(&v[3], false)?;
-            if !step.is_empty() {
-                let initial = self.read_control(first)?;
-                let again = self
-                    .emit(Ty::Scalar(Scalar::Bool), E::Unary { op: ProgramUnary::Not, operand: initial }, None)?
-                    .id;
-                arena::push(&mut header, self.guard(again, step)?)?;
-            }
-            let stop = self
-                .emit(
-                    Ty::Scalar(Scalar::Bool),
-                    E::Unary {
-                        op: ProgramUnary::Not,
-                        operand: condition,
-                    },
-                    None,
-                )?
+        let stop = self
+            .emit(
+                Ty::Scalar(Scalar::Bool),
+                E::Unary {
+                    op: ProgramUnary::Not,
+                    operand: condition,
+                },
+                None,
+            )?
+            .id;
+        let exit = self.guard(stop, vec![S::Break])?;
+        let step = if post_test { vec![exit] } else { self.action(&v[3], false)? };
+        if !step.is_empty() {
+            let initial = self.read_control(first)?;
+            let again = self
+                .emit(Ty::Scalar(Scalar::Bool), E::Unary { op: ProgramUnary::Not, operand: initial }, None)?
                 .id;
-            arena::push(&mut header, self.guard(stop, vec![S::Break])?)?;
-            self.control_literal(Literal::Bool(true))?
-        };
+            arena::push(&mut header, self.guard(again, step)?)?;
+        }
+        if !post_test {
+            arena::push(&mut header, exit)?;
+        }
+        let test = self.control_literal(Literal::Bool(true))?;
         arena::push(&mut header, self.set_control(first, Literal::Bool(false))?)?;
         self.loops += 1;
         let (body, _) = self.block(&v[body_start..])?;
@@ -249,9 +246,9 @@ impl Checker<'_, '_> {
         for (i, arm) in arms.iter().enumerate() {
             let fields = arm.list()?;
             let (statements, exits) = self.block(&fields[if default == Some(i) { 1 } else { 2 }..])?;
-            // With a default and no jumps, every surviving path reaches
-            // the last arm. Preserve its terminal return in the typed IR.
-            if i + 1 == arms.len() && default.is_some() && !self.switches.last().unwrap().has_break {
+            // With a default, every path still active here reaches
+            // the last arm. Preserve that fact for definite assignment.
+            if i + 1 == arms.len() && default.is_some() {
                 arena::append(&mut body, statements)?;
                 terminal = exits;
             } else {
@@ -271,7 +268,10 @@ impl Checker<'_, '_> {
                     },
                 )?;
             }
-            arena::push(&mut body, S::Break)?;
+            if !terminal && !matches!(body.last(), Some(S::Break)) {
+                arena::push(&mut body, S::Break)?;
+            }
+            terminal = false;
             let condition = self.control_literal(Literal::Bool(true))?;
             arena::push(
                 out,

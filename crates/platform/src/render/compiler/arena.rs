@@ -162,7 +162,16 @@ impl<'a> Builder<'a> {
             first,
             count: count(structure.fields.len())?,
         };
-        let kind = ProgramType::Struct { fields, symbol_ordinal: count(i)? };
+        let symbol_ordinal = count(i)?;
+        #[cfg(feature = "extended-rendering")]
+        let symbol_ordinal = if let Some(owner) = self.source.functions.iter().position(|f| f.outputs.structure == Some(i)) {
+            let base =
+                neocogi_platform_contracts::render::shader::ast::output_structure_base(count(self.source.functions.len())?).ok_or(CompileError::Limit)?;
+            base + count(owner)?
+        } else {
+            symbol_ordinal
+        };
+        let kind = ProgramType::Struct { fields, symbol_ordinal };
         let byte_len = end.div_ceil(alignment) * alignment;
         let id = TypeId {
             index: push(&mut self.rows.types, ProgramTypeInfo { kind, alignment, byte_len })?,
@@ -231,10 +240,16 @@ impl<'a> Builder<'a> {
                 binding: f.params.get(j).and_then(|p| binding(&p.binding)).into(),
             });
         }
+        #[cfg(feature = "extended-rendering")]
+        let result_type = self.ty(&f.outputs.structure.map(Ty::Struct).unwrap_or_else(|| f.result.ty.clone()))?;
+        #[cfg(not(feature = "extended-rendering"))]
         let result_type = self.ty(&f.result.ty)?;
+        let parameter_count = f.params.len();
+        #[cfg(feature = "extended-rendering")]
+        let parameter_count = f.outputs.input_count(parameter_count);
         let row = ProgramFunction {
             symbol_ordinal: count(i)?,
-            parameter_count: count(f.params.len())?,
+            parameter_count: count(parameter_count)?,
             result_type,
             result_binding: binding(&f.result.binding).into(),
             locals: LocalSpan {

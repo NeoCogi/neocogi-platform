@@ -720,6 +720,7 @@ fn generated_wgsl_passes_native_module_validation() {
         programs.push((neocogi_platform_contracts::render::shader::testing::binding_source(16, 12, true), stage, entry));
         if stage == GpuShaderStage::Fragment {
             programs.push((neocogi_platform_contracts::render::shader::testing::STRUCTURED_FRAGMENT.into(), stage, entry));
+            programs.push((neocogi_platform_contracts::render::shader::testing::OUTPUT_FRAGMENT.into(), stage, entry));
             programs.push((VOID_CALL.into(), stage, entry));
             programs.push((DISCARD.into(), stage, entry));
             for name in ["fs", "whole", "empty"] {
@@ -1511,6 +1512,183 @@ fn structured_iteration_and_switches_share_checked_lowering() {
             "(do-while (> x 0.0) (set color (vec4 (dpdy x))))",
         ] {
             reject(&module(body));
+        }
+    }
+}
+
+/// Callers retain their mutable storage. Only input values and a single
+/// result structure cross the checked helper boundary.
+#[test]
+fn writable_parameters_use_value_result_semantics() {
+    use neocogi_platform_contracts::render::shader::testing::OUTPUT_FRAGMENT;
+    let stage = GpuShaderStage::Fragment;
+    for target in targets() {
+        let compiler = Compiler::new(target).unwrap();
+        let reject = |s: &str| assert!(compiler.compile(stage, s, "fs", MAX_SHADER_ARTIFACT_BYTES).is_err(), "{s}");
+        if !cfg!(feature = "extended-rendering") {
+            reject(OUTPUT_FRAGMENT);
+            continue;
+        }
+        validate(&compile_report(target, stage, "fs", OUTPUT_FRAGMENT));
+        reject(&OUTPUT_FRAGMENT.replace("(. v yx) (. v xy)", "(. v xx) (. v xy)"));
+        reject(&OUTPUT_FRAGMENT.replace("(pair (index a i)", "(pair 1.0"));
+        reject(&OUTPUT_FRAGMENT.replace("(var i i32 0)", "(let i 0)"));
+        reject(&OUTPUT_FRAGMENT.replace("a f32 (out)", "a texture (out)"));
+        reject(&OUTPUT_FRAGMENT.replace("fs ()", "fs ((p f32 (inout)))"));
+        let helper = |body: &str| {
+            format!(
+                "(module
+            (fn fill ((a vec2 (out)) (p f32)) (returns void) {body})
+            (fragment fs ((x f32 (location 0))) (returns vec4 (location 0))
+                (var v vec2) (call fill v x) (return (vec4 v v))))"
+            )
+        };
+        for body in [
+            "(set a (vec2 p))",
+            "(set (. a x) p) (set (. a y) (. a x))",
+            "(if (> p 0.0) (then (set a (vec2 p)) (return))) (set a (vec2 0.5))",
+            "(if (> p 0.0) (then (discard))) (set a (vec2 1.0))",
+            "(if (> p 0.0) (then (set a (vec2 p))) (else (set a (vec2 0.5))))",
+        ] {
+            validate(&compile_report(target, stage, "fs", &helper(body)));
+        }
+        for body in [
+            "(return)",
+            "(set (. a x) p)",
+            "(set (. a x) p) (set (. a y) (. a y))",
+            "(if (> p 0.0) (then (set a (vec2 p))))",
+            "(if (> p 0.0) (then (return))) (set a (vec2 p))",
+            "(while (> p 0.0) (set a (vec2 p)) (break))",
+            "(set a (. a yx))",
+            "(set (index a (i32 p)) p)",
+        ] {
+            let err = compiler.compile(stage, &helper(body), "fs", MAX_SHADER_ARTIFACT_BYTES).unwrap_err();
+            assert!(err.to_string().contains("out parameter"), "{err}\n{body}");
+        }
+    }
+}
+
+/// Cover composition with optional aggregate expansion, opaque inputs,
+/// dynamic and invalid guarded indices, short-circuiting and nested calls.
+#[cfg(feature = "extended-rendering")]
+#[test]
+fn writable_parameters_preserve_aggregate_and_opaque_calls() {
+    let fields = "(module
+        (struct Pair (x vec2) (y (array f32 2)))
+        (fn seed ((a f32 (out))) (returns void) (set a 1.0))
+        (fn make ((p Pair (out))) (returns void)
+            (set (. p x) (vec2 2.0))
+            (call seed (index (. p y) 0)) (set (index (. p y) 1) (. (. p x) y)))
+        (fn shift ((p Pair (inout))) (returns f32)
+            (let v (index (. p y) 0)) (set (. p x) (vec2 v)) (return v))
+        (fragment fs () (returns vec4 (location 0))
+            (var pair Pair) (call make pair) (let r (shift pair)) (return (vec4 (. pair x) r 1.0))))";
+    let texture = "(module (texture image fragment 0)
+        (fn read ((v vec4 (out)) (t texture) (p vec2)) (returns void)
+            (set v (sample-level t p 0.0)))
+        (fragment fs () (returns vec4 (location 0))
+            (var color vec4) (call read color image (vec2 0.5)) (return color)))";
+    let conditional = "(module
+        (fn inc ((n i32 (inout))) (returns bool)
+            (set n (+ n 1)) (return (< n 4)))
+        (fragment fs () (returns vec4 (location 0))
+            (var n i32) (while (&& (< n 4) (inc n)) (continue))
+            (return (vec4 (f32 n)))))";
+    let alias = "(module
+        (fn promote ((v f32 (inout)) (a f32 (out))) (returns void)
+            (set a v) (set v 2.0))
+        (fragment fs () (returns vec4 (location 0))
+            (var z (array f32 2)) (var i i32 0)
+            (call promote (index z i) (index z i))
+            (call promote (index z -1) (index z 2))
+            (return (vec4 (index z 0)))))";
+    let stage = GpuShaderStage::Fragment;
+    for target in targets() {
+        let compiler = Compiler::new(target).unwrap();
+        for source in [fields, texture, conditional, alias] {
+            validate(&compile_report(target, stage, "fs", source));
+        }
+        for invalid in [
+            fields.replace("(call seed (index (. p y) 0))", ""),
+            fields.replace("(index (. p y) 1)", "(index (. p y) 2)"),
+            fields.replace("(set (. p x) (vec2 2.0))", "(set (. p x) (. p x))"),
+            fields.replace(
+                "(set (. p x) (vec2 2.0))",
+                "(let missing (index (vec2 (. (. p x) x)) -1)) (set (. p x) (vec2 2.0))",
+            ),
+            fields.replace("a f32 (out)", "a f32 (inout)"),
+            "(module (fn huge ((a (array vec4 4096) (inout)) (b f32 (inout))) (returns void) (return))
+             (fragment fs () (returns void) (return)))"
+                .into(),
+        ] {
+            assert!(compiler.compile(stage, &invalid, "fs", MAX_SHADER_ARTIFACT_BYTES).is_err(), "{invalid}");
+        }
+    }
+}
+
+/// Generated result types share the bounded ordinal domain with source
+/// structures but must never count as another user declaration.
+#[cfg(feature = "extended-rendering")]
+#[test]
+fn writable_parameters_fit_the_declaration_boundary() {
+    let stage = GpuShaderStage::Fragment;
+    let source = |helpers: usize, extra: usize| {
+        let mut text = String::from("(module");
+        for i in 0..helpers {
+            text.push_str(&format!("(fn fill{i} ((x f32 (out))) (returns void) (set x 1.0))"));
+        }
+        for i in 0..extra {
+            text.push_str(&format!("(fn quiet{i} () (returns void) (return))"));
+        }
+        text.push_str(&format!("(fragment fs () (returns void) (var x f32) (call fill{} x)))", helpers - 1));
+        text
+    };
+    for target in targets() {
+        for (helpers, extra) in [(1, 254), (128, 0), (255, 0)] {
+            validate(&compile_report(target, stage, "fs", &source(helpers, extra)));
+        }
+        let compiler = Compiler::new(target).unwrap();
+        assert!(compiler.compile(stage, &source(255, 1), "fs", MAX_SHADER_ARTIFACT_BYTES).is_err());
+    }
+}
+
+/// Check breaks, continues and zero-trip edges independently from the
+/// existence of a syntactic store in a loop or switch.
+#[cfg(feature = "extended-rendering")]
+#[test]
+fn writable_parameters_require_assignment_on_every_surviving_exit() {
+    let helper = |body: &str| {
+        format!(
+            "(module
+        (fn fill ((a f32 (out)) (n i32)) (returns void) {body})
+        (fragment fs ((x f32 (location 0))) (returns vec4 (location 0))
+            (var v f32) (call fill v (i32 x)) (return (vec4 v))))"
+        )
+    };
+    let stage = GpuShaderStage::Fragment;
+    for target in targets() {
+        for body in [
+            "(do-while false (set a 1.0))",
+            "(do-while (> a 2.0) (set a 1.0) (continue))",
+            "(do-while false (if (== n 1) (then (set a 2.0) (break))) (set a 1.0))",
+            "(while true (set a 1.0) (break))",
+            "(for () true () (set a 1.0) (break))",
+            "(switch n (case 0 (set a 1.0) (break)) (default (set a 2.0) (break)))",
+            "(switch n (default (set a 1.0) (break)) (case 1) (case 2 (set a 2.0)))",
+        ] {
+            validate(&compile_report(target, stage, "fs", &helper(body)));
+        }
+        let compiler = Compiler::new(target).unwrap();
+        for body in [
+            "(do-while false (if (== n 1) (then (continue))) (set a 1.0))",
+            "(do-while false (if (== n 1) (then (break))) (set a 1.0))",
+            "(while true (if (== n 1) (then (break))) (set a 1.0) (break))",
+            "(for () (> n 0) () (set a 1.0) (break))",
+            "(switch n (case 0 (set a 1.0) (break)))",
+            "(switch n (case 0 (break)) (default (set a 2.0)))",
+        ] {
+            let err = compiler.compile(stage, &helper(body), "fs", MAX_SHADER_ARTIFACT_BYTES).unwrap_err();
+            assert!(err.to_string().contains("out parameter"), "{err}\n{body}");
         }
     }
 }

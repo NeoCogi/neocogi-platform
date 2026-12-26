@@ -521,3 +521,102 @@ fn switch_selector_and_iteration_actions_have_one_occurrence() {
     }
     assert_eq!(calls, [1, 1, 1]);
 }
+
+/// Check the generated COM program after normalization, optimization and
+/// selection. No writable path crosses the call and the nested index helper
+/// must occur only once despite input and output uses of its result.
+#[cfg(feature = "extended-rendering")]
+#[test]
+fn output_arguments_are_snapshots_and_ordered_stores() {
+    let source = "(module
+        (fn pair ((a f32 (out)) (b f32 (inout))) (returns f32)
+            (set a b) (set b (+ b 1.0)) (return 2.0))
+        (fn step ((i i32 (inout))) (returns i32)
+            (let old i) (set i (+ i 1)) (return old))
+        (fragment fs () (returns vec4 (location 0))
+            (var z (array f32 2)) (var i i32 0)
+            (let r (pair (index z i) (index z (step i))))
+            (return (vec4 r))))";
+    let checked = Module::validate(&syntax::parse(source).unwrap()).unwrap();
+    let selected = select::freeze(&optimize::run(&checked.rows).unwrap(), 2, GpuShaderStage::Fragment, "fs").unwrap();
+    let program: ComArc<IShaderProgramV2Abi> = ComArc::new(selected);
+    let (header, t) = ProgramTables::read(&program).unwrap();
+    ProgramView::new(header, &t).unwrap();
+    assert_eq!(t.functions.len(), 3);
+    for f in &t.functions[..2] {
+        assert_eq!(f.parameter_count, 1);
+        assert!(!t.declarations(f.locals)[0].mutable);
+        let ProgramType::Struct { fields, .. } = t.kind(f.result_type) else {
+            panic!("missing return structure")
+        };
+        assert_eq!(fields.count, if f.symbol_ordinal == 0 { 3 } else { 2 });
+    }
+    let entry = t.functions[2];
+    let mut calls = Vec::new();
+    let mut stores = Vec::new();
+    let mut snapshots = Vec::new();
+    for &s in t.block(entry.body) {
+        match s {
+            ProgramStatement::Capture { local, value } => {
+                if let ProgramExprKind::Call { function, args } = t.expression(value).kind {
+                    let ProgramExprKind::Local(input) = t.expression(t.arguments(args)[0]).kind else {
+                        panic!("uncaptured call input")
+                    };
+                    assert!(snapshots.contains(&input));
+                    calls.push(t.functions[function.index as usize].symbol_ordinal);
+                }
+                snapshots.push(local);
+            }
+            ProgramStatement::Store { destination, value } if matches!(t.expression(destination).kind, ProgramExprKind::Index { .. }) => {
+                let ProgramExprKind::Local(captured) = t.expression(value).kind else {
+                    panic!("missing guarded store capture")
+                };
+                let rhs = t
+                    .block(entry.body)
+                    .iter()
+                    .find_map(|&s| match s {
+                        ProgramStatement::Capture { local, value } if local == captured => Some(value),
+                        _ => None,
+                    })
+                    .unwrap();
+                let ProgramExprKind::Field { member, .. } = t.expression(rhs).kind else {
+                    panic!("missing output field")
+                };
+                stores.push(member.index);
+            }
+            ProgramStatement::Borrow { .. } => panic!("borrowed writable argument"),
+            _ => {}
+        }
+    }
+    assert_eq!(calls, [1, 0]);
+    assert_eq!(stores, [1, 2]);
+}
+
+/// The generated ordinal range is private even at the top of the type
+/// table. A helper can disappear after expansion while its record survives.
+#[cfg(feature = "extended-rendering")]
+#[test]
+fn output_arguments_use_only_their_owners_reserved_structure() {
+    let source = "(module
+        (fn init ((v vec4 (out))) (returns void) (set v (vec4 1.0)))
+        (fragment fs () (returns vec4 (location 0)) (var v vec4) (call init v) (return v)))";
+    let checked = Module::validate(&syntax::parse(source).unwrap()).unwrap();
+    let selected = select::freeze(&optimize::run(&checked.rows).unwrap(), 1, GpuShaderStage::Fragment, "fs").unwrap();
+    let (header, mut t) = ProgramTables::read(&ComArc::<IShaderProgramV2Abi>::new(selected)).unwrap();
+    ProgramView::new(header, &t).unwrap();
+    let result = t.functions[0].result_type;
+    let i = result.index as usize;
+    let ProgramType::Struct { fields, symbol_ordinal } = t.types[i].kind else {
+        panic!()
+    };
+    assert_eq!(symbol_ordinal, 254);
+    for ordinal in [255, 256] {
+        t.types[i].kind = ProgramType::Struct { fields, symbol_ordinal: ordinal };
+        assert_eq!(ProgramView::new(header, &t).err(), Some(NC_E_INVALID_ARG));
+    }
+    t.types[i].kind = ProgramType::Struct { fields, symbol_ordinal };
+    t.fields[fields.first as usize].binding = t.functions[1].result_binding;
+    assert_eq!(ProgramView::new(header, &t).err(), Some(NC_E_INVALID_ARG));
+    t.fields[fields.first as usize].binding = None.into();
+    ProgramView::new(header, &t).unwrap();
+}

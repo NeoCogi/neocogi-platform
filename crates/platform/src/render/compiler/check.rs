@@ -2,6 +2,8 @@
 //! Validation finishes for every declaration before optimization or selection.
 #[cfg(feature = "extended-rendering")]
 mod control;
+#[cfg(feature = "extended-rendering")]
+mod outputs;
 use super::ir::*;
 use super::decimal::decimal;
 use super::{
@@ -280,11 +282,15 @@ impl Module {
                         return Err(node.error("expected (fn NAME (PARAMETERS) (returns TYPE [BINDING]) BODY...)").into());
                     }
                     let mut params = Vec::new();
+                    #[cfg(feature = "extended-rendering")]
+                    let mut outputs = Outputs::default();
                     for parameter in values[2].list()? {
                         let p = parameter.list()?;
                         if p.len() < 2 {
                             return Err(parameter.error("expected (PARAMETER TYPE [BINDING])").into());
                         }
+                        #[cfg(feature = "extended-rendering")]
+                        let p = outputs.parameter(kind, params.len(), p)?;
                         let field = if cfg!(feature = "extended-rendering") && p[1].atom().ok() == Some("texture") {
                             // A helper takes one statically resolved element. The length
                             // on a resource occurrence belongs to its declaration.
@@ -318,6 +324,8 @@ impl Module {
                         return Err(node.error("helper signatures cannot declare graphics IO bindings").into());
                     }
                     module.functions.push(Function {
+                        #[cfg(feature = "extended-rendering")]
+                        outputs,
                         name: id,
                         params,
                         result,
@@ -335,6 +343,8 @@ impl Module {
                 return Err(node.error("module declaration limit is 256").into());
             }
         }
+        #[cfg(feature = "extended-rendering")]
+        module.output_structures()?;
         let mut arena = arena::Builder::all(&module)?;
         let mut metadata = Vec::new();
         arena::reserve(&mut metadata, bodies.len())?;
@@ -345,6 +355,8 @@ impl Module {
             }
             let start = arena.start()?;
             let mut checker = Checker::new(&module, i, &mut arena, start.base);
+            #[cfg(feature = "extended-rendering")]
+            let prelude = checker.output_locals()?;
             #[cfg(feature = "shader-python")]
             let (statements, returned) = checker.function_body(body)?;
             #[cfg(not(feature = "shader-python"))]
@@ -356,17 +368,21 @@ impl Module {
                 }
                 .into());
             }
-            let Checker { locals, resources, calls, .. } = checker;
             #[cfg(feature = "extended-rendering")]
-            let statements = if returned {
-                statements
-            } else {
-                // The only permitted fallthrough is void. Give every survivor
-                // an explicit return in the serialized program.
-                let mut body = statements;
-                arena::push(&mut body, ProgramStatement::Return(None.into()))?;
+            let statements = {
+                let mut body = if prelude.is_empty() {
+                    statements
+                } else {
+                    let mut body = prelude;
+                    arena::append(&mut body, statements)?;
+                    body
+                };
+                if !returned {
+                    arena::push(&mut body, checker.return_statement(None)?)?;
+                }
                 body
             };
+            let Checker { locals, resources, calls, .. } = checker;
             let body = arena.statements(statements)?;
             arena.finish(i, &module.functions[i], &locals, start, body)?;
             metadata.push((resources, calls));
@@ -374,6 +390,14 @@ impl Module {
         // Release the interner and the immutable signature borrow before
         // propagating transitive effects through the completed call graph.
         let rows = arena.into_rows();
+        #[cfg(feature = "extended-rendering")]
+        let rows = if module.functions.iter().any(|f| f.outputs.writable != 0) {
+            let normalized = super::optimize::normalize_outputs(&rows, &module.functions)?;
+            outputs::validate_assignments(&normalized, &module)?;
+            normalized
+        } else {
+            rows
+        };
         for (f, (resources, calls)) in module.functions.iter_mut().zip(metadata) {
             f.resources = resources;
             f.calls = calls;
@@ -755,6 +779,12 @@ impl<'a, 'b> Checker<'a, 'b> {
                 })
                 .into());
         }
+        #[cfg(feature = "extended-rendering")]
+        for (slot, arg) in args.iter().enumerate() {
+            if f.outputs.writes(slot) && !self.destination(arg)? {
+                return Err(node.error("out and inout require a mutable destination with distinct components").into());
+            }
+        }
         self.calls.insert(i);
         self.arguments(args)
     }
@@ -794,6 +824,8 @@ impl<'a, 'b> Checker<'a, 'b> {
                 mutable: false,
             })
             .collect();
+        #[cfg(feature = "extended-rendering")]
+        let locals = f.outputs.reorder(locals);
         let mut scope: Vec<_> = (0..locals.len()).collect();
         scope.sort_unstable_by_key(|&i| locals[i].name.as_str());
         Self {
@@ -832,6 +864,8 @@ impl<'a, 'b> Checker<'a, 'b> {
                 if cfg!(feature = "extended-rendering") && matches!(param.ty, Ty::Texture(_)) {
                     return Err(node.error("a texture parameter cannot be assigned").into());
                 }
+                #[cfg(feature = "extended-rendering")]
+                let index = self.module.functions[self.function].outputs.input(index);
                 let value = self.emit(param.ty.clone(), ProgramExprKind::Local(self.local(index)), None)?;
                 let local = self.declare(&copy[1], param.name.clone(), param.ty.clone(), true, UNKNOWN)?;
                 statements.push(ProgramStatement::Let {
@@ -944,7 +978,11 @@ impl<'a, 'b> Checker<'a, 'b> {
                         return Err(node.error("return type differs from function result").into());
                     }
                     returned = true;
-                    ProgramStatement::Return(value.map(|v| v.id).into())
+                    #[cfg(feature = "extended-rendering")]
+                    let result = self.return_statement(value.map(|v| v.id))?;
+                    #[cfg(not(feature = "extended-rendering"))]
+                    let result = ProgramStatement::Return(value.map(|v| v.id).into());
+                    result
                 }
                 "if" => {
                     if v.len() < 3 || v.len() > 4 {

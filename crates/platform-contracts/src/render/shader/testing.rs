@@ -221,3 +221,27 @@ pub const STRUCTURED_FRAGMENT: &str = "(module
             (continue))
         (if (|| (!= visits 4) (!= n 2)) (then (return (vec4 0.0))))
         (return (vec4 (check total)))))";
+
+/// White checks value-result parameter order with aliased destinations,
+/// an index expression that increments its argument and guarded stores.
+pub const OUTPUT_FRAGMENT: &str = "(module
+    (fn pair ((a f32 (out)) (b f32 (inout))) (returns f32)
+        (set a (+ b 4.0)) (set b (+ b 1.0)) (return 3.0))
+    (fn next ((i i32 (inout))) (returns i32)
+        (let old i) (set i (+ i 1)) (return old))
+    (fn swap ((a vec2 (out)) (b vec2 (inout))) (returns void)
+        (set a (vec2 5.0 6.0)) (set b (. b yx)))
+    (fn write ((n f32 (out))) (returns void) (set n 7.0))
+    (fragment fs () (returns vec4 (location 0))
+        (var i i32 0)
+        (var a (array f32 2))
+        (set (index a 0) 1.0)
+        (let r (pair (index a i) (index a i)))
+        (call write (index a (+ 1 (next i))))
+        (call write (index a (+ 1 i)))
+        (var v vec2 (vec2 1.0 2.0))
+        (call swap (. v yx) (. v xy))
+        (if (|| (!= r 3.0) (!= i 1)) (then (return (vec4 0.0))))
+        (if (|| (!= (index a 0) 2.0) (!= (index a 1) 7.0)) (then (return (vec4 0.0))))
+        (if (|| (!= (. v x) 2.0) (!= (. v y) 1.0)) (then (return (vec4 0.0))))
+        (return (vec4 1.0))))";

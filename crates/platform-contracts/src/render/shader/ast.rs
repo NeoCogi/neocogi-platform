@@ -10,6 +10,13 @@ use neocogi_com_sdk::{ComValue, NcOutputBuffer, NcStatus, NC_E_INVALID_ARG, NC_E
 pub const PROGRAM_REVISION: u32 = 2;
 /// Source validation admits 256 structures, functions and resources combined.
 const DECLARATIONS: u32 = 256;
+
+/// Extended V2 reserves the top nominal structure ordinals for helper
+/// result types in source function order. Every such structure replaces
+/// the declaration slot of its helper in this namespace.
+pub fn output_structure_base(original_function_count: u32) -> Option<u32> {
+    DECLARATIONS.checked_sub(original_function_count)
+}
 /// Each source has at most 100,000 syntax nodes. Inlining spends 65,536
 /// semantic units. Captures, loop guards and branch exits can add multiple
 /// rows per unit. Count the actual lowered nodes independently of source depth.

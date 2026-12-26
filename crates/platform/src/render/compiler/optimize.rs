@@ -10,7 +10,11 @@ use ProgramExprKind as E;
 use ProgramStatement as S;
 
 #[cfg(feature = "extended-rendering")]
+mod outputs;
+#[cfg(feature = "extended-rendering")]
 mod textures;
+#[cfg(feature = "extended-rendering")]
+use super::ir::Function;
 
 /// Limits additional IR work, independent of source size and helper-call fanout.
 pub(super) const EXPANSION_BUDGET: usize = 65_536;
@@ -106,6 +110,10 @@ struct Rewrite<'a> {
     depth: usize,
     /// Absolute base of the outer function, used to derive local ordinals.
     base: u32,
+    /// Populated only during the source pass that converts writable
+    /// arguments into value inputs and a single result structure.
+    #[cfg(feature = "extended-rendering")]
+    signatures: &'a [Function],
     /// Optional expansion is disabled on a retry after loss of uniformity.
     #[cfg(feature = "extended-rendering")]
     inline_aggregates: bool,
@@ -138,6 +146,23 @@ pub(super) fn run(src: &ProgramTables) -> Result<ProgramTables> {
 
 /// The retry still specializes opaque arguments under the original limits.
 pub(super) fn rewrite(src: &ProgramTables, inline_aggregates: bool) -> Result<ProgramTables> {
+    rebuild(
+        src,
+        inline_aggregates,
+        #[cfg(feature = "extended-rendering")]
+        &[],
+    )
+}
+
+/// Normalize call sites before analyzing control or selecting any entry.
+/// No inlining or texture substitution is allowed in this pass.
+#[cfg(feature = "extended-rendering")]
+pub(super) fn normalize_outputs(src: &ProgramTables, functions: &[Function]) -> Result<ProgramTables> {
+    rebuild(src, false, functions)
+}
+
+/// Rebuild all ownership spans and retain original function identities.
+fn rebuild(src: &ProgramTables, inline_aggregates: bool, #[cfg(feature = "extended-rendering")] signatures: &[Function]) -> Result<ProgramTables> {
     #[cfg(not(feature = "extended-rendering"))]
     let _ = inline_aggregates;
     let mut dst = ProgramTables {
@@ -178,6 +203,8 @@ pub(super) fn rewrite(src: &ProgramTables, inline_aggregates: bool) -> Result<Pr
         depth: 0,
         base: 0,
         #[cfg(feature = "extended-rendering")]
+        signatures,
+        #[cfg(feature = "extended-rendering")]
         inline_aggregates,
         #[cfg(feature = "extended-rendering")]
         bindings: Vec::new(),
@@ -197,7 +224,7 @@ impl Rewrite<'_> {
     fn function(&mut self, mut f: ProgramFunction) -> Result<()> {
         #[cfg(feature = "extended-rendering")]
         {
-            self.template = self.has_textures(f);
+            self.template = !self.signatures.is_empty() || self.has_textures(f);
         }
         self.base = count(self.dst.locals.len())?;
         let s = count(self.dst.statements.len())?;
@@ -325,14 +352,16 @@ impl Rewrite<'_> {
             let e = self.dst.expression(value);
             if last.is_some_and(|l| i < l) && !matches!(e.kind, E::Literal(_)) && !matches!(self.dst.kind(e.type_id), ProgramType::Texture { .. }) {
                 let local = self.temporary(e.type_id, false)?;
-                push(
-                    out,
-                    if self.aggregate[e.type_id.index as usize] {
-                        S::Borrow { local, source: value }
-                    } else {
-                        S::Let { local, initializer: Some(value).into() }
-                    },
-                )?;
+                let spill = if self.aggregate[e.type_id.index as usize] {
+                    S::Borrow { local, source: value }
+                } else {
+                    S::Let { local, initializer: Some(value).into() }
+                };
+                // During normalization a later prefix can write back to
+                // the root of an earlier aggregate operand. Own that value.
+                #[cfg(feature = "extended-rendering")]
+                let spill = if self.signatures.is_empty() { spill } else { S::Capture { local, value } };
+                push(out, spill)?;
                 value = self.local(local)?;
             }
             args.push(value);
@@ -407,6 +436,11 @@ impl Rewrite<'_> {
             }
             E::Call { function, args } => {
                 let f = t.functions[function.index as usize];
+                #[cfg(feature = "extended-rendering")]
+                if self.has_outputs(function) {
+                    let (body, value) = self.output_call(function, args, scope)?;
+                    return Ok((body, value.expect("checked value call")));
+                }
                 #[cfg(feature = "extended-rendering")]
                 if !self.template && self.has_textures(f) {
                     let (before, value) = self.specialize(f, t.arguments(args), scope)?;
@@ -560,7 +594,15 @@ impl Rewrite<'_> {
                         },
                     )?;
                 }
-                S::Capture { .. } | S::Borrow { .. } => unreachable!("checked source precedes lowering"),
+                #[cfg(feature = "extended-rendering")]
+                S::Capture { local, value } => {
+                    let (before, value) = self.expression(value, scope)?;
+                    extend(&mut out, before)?;
+                    push(&mut out, S::Capture { local: scope.local(local), value })?;
+                }
+                #[cfg(not(feature = "extended-rendering"))]
+                S::Capture { .. } => unreachable!("no compact source captures"),
+                S::Borrow { .. } => unreachable!("a borrow can only be introduced during expansion"),
                 S::Store { destination, value } => {
                     let (before, value) = self.expression(value, scope)?;
                     extend(&mut out, before)?;
@@ -573,7 +615,11 @@ impl Rewrite<'_> {
                     #[cfg(feature = "extended-rendering")]
                     {
                         let f = t.functions[function.index as usize];
-                        if !self.template && self.has_textures(f) {
+                        if self.has_outputs(function) {
+                            let (body, value) = self.output_call(function, args, scope)?;
+                            debug_assert!(value.is_none());
+                            extend(&mut out, body)?;
+                        } else if !self.template && self.has_textures(f) {
                             let (body, value) = self.specialize(f, t.arguments(args), scope)?;
                             debug_assert!(value.is_none());
                             extend(&mut out, body)?;
@@ -630,6 +676,20 @@ impl Rewrite<'_> {
                     // Keep the condition prefix inside the loop, so Continue
                     // executes it again. An early return bypasses that work.
                     let (prefix, test) = self.expression(condition, scope)?;
+                    #[cfg(feature = "extended-rendering")]
+                    if !self.signatures.is_empty() && prefix.is_empty() {
+                        // Preserve a mandatory first iteration and explicit
+                        // exit edges until output assignment is checked.
+                        let body = self.block(t.block(body), scope)?;
+                        push(
+                            &mut out,
+                            S::While {
+                                condition: test,
+                                body: self.statements(body)?,
+                            },
+                        )?;
+                        continue;
+                    }
                     let mut before = Vec::new();
                     if let Some(exit) = scope.exit {
                         let value = self.local(exit.returned)?;

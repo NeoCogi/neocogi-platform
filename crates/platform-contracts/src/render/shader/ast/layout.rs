@@ -151,7 +151,9 @@ pub(super) fn validate(t: &ProgramTables, h: &ProgramHeader, extended: bool) -> 
     }
     // Original ordinals include declarations removed by reachability.
     let resources = previous.map_or(0, |last| last + 1);
-    require(h.original_function_count + structures + resources <= DECLARATIONS)?;
+    if !extended {
+        require(h.original_function_count + structures + resources <= DECLARATIONS)?;
+    }
     for local in &t.locals {
         require(!matches!(t.kind(local.type_id), T::Void | T::Texture { .. }))?;
     }
@@ -197,7 +199,54 @@ pub(super) fn validate(t: &ProgramTables, h: &ProgramHeader, extended: bool) -> 
             require(Option::<ProgramBinding>::from(f.result_binding).is_none())?;
         }
     }
+    if extended {
+        output_records(t, h, resources)?;
+    }
     Ok(())
+}
+
+/// The type and function spans have already been checked. The top
+/// ordinals belong exclusively to flat result records, one per original
+/// helper. Expansion can remove an owner while retaining its record.
+fn output_records(t: &ProgramTables, h: &ProgramHeader, resources: u32) -> Result<()> {
+    let base = output_structure_base(h.original_function_count).ok_or(NC_E_INVALID_ARG)?;
+    let mut ordinary = 0;
+    let generated = |id| matches!(t.kind(id), T::Struct { symbol_ordinal, .. } if symbol_ordinal >= base);
+    let mut owners = [None; DECLARATIONS as usize];
+    for (i, f) in t.functions.iter().enumerate() {
+        owners[f.symbol_ordinal as usize] = Some(f.result_type);
+        if let T::Struct { symbol_ordinal, .. } = t.kind(f.result_type)
+            && symbol_ordinal >= base
+        {
+            require(i != h.entry.index as usize && symbol_ordinal - base == f.symbol_ordinal)?;
+        }
+        for param in &t.declarations(f.locals)[..f.parameter_count as usize] {
+            require(!generated(param.type_id))?;
+        }
+    }
+    for r in &t.resources {
+        require(!generated(r.type_id))?;
+    }
+    for (i, ty) in t.types.iter().enumerate() {
+        match ty.kind {
+            T::Array { element_type, .. } => require(!generated(element_type))?,
+            T::Struct { fields, symbol_ordinal } => {
+                let result = symbol_ordinal >= base;
+                if result {
+                    let owner = symbol_ordinal - base;
+                    require(fields.count <= 17 && owner != t.functions[h.entry.index as usize].symbol_ordinal)?;
+                    require(owners[owner as usize].is_none_or(|id| id.index as usize == i))?;
+                } else {
+                    ordinary = symbol_ordinal + 1;
+                }
+                for field in t.members(fields) {
+                    require(!generated(field.type_id) && (!result || Option::<ProgramBinding>::from(field.binding).is_none()))?;
+                }
+            }
+            _ => {}
+        }
+    }
+    require(ordinary + resources <= base)
 }
 
 /// Distinct locations and builtins for one structure or entry direction.

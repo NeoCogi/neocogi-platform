@@ -216,8 +216,8 @@ The extended S-expression frontend also accepts these structured statements.
   flag skips the update on entry. Fallthrough and `continue` run it before
   the next test. A loop-local `break` skips the update and test.
 - `(do-while CONDITION BODY...)` puts the test first in the source like
-  `while`. The body runs once before that test. The generated loop uses
-  `first || condition`, so every `continue` reaches the trailing test.
+  `while`. The body runs once before that test. The generated loop guards
+  the test with `!first`, so every `continue` reaches the trailing test.
 - `(switch SELECTOR ARM...)` evaluates one scalar `i32` or `u32` selector.
   Labels in `(case CONSTANT BODY...)` use distinct constant integers of
   the same signedness. The optional `(default BODY...)` may appear anywhere.
@@ -252,15 +252,67 @@ form is a bare invocation such as `consume(p)`.
     (call consume alpha)))
 ```
 
-Every surviving path ends in an explicit `Return(None)` after lowering
-void fallthrough. A statement call evaluates its arguments once from left
-to right. Its `ProgramStatement::Call` owns a range in the caller's operand
-table. Both kinds of calls contribute to resource use, stage restrictions
+For void helpers without writable parameters and for void entries, every
+surviving path ends in an explicit `Return(None)` after lowering fallthrough.
+A statement call evaluates its arguments once from left to right. When the
+callee remains void in V2, its `ProgramStatement::Call` owns a range in
+the caller's operand table. Both kinds of calls contribute to resource use, stage restrictions
 and reachability. The reader checks the callee comes first, each operand
 belongs to this call, types match, and the result is void for a statement
 or non-void for a value. An unbound void result never creates a local,
 output variable or empty result structure. SPIR-V still requires a result
 ID on the void `OpFunctionCall` instruction.
+
+With `extended-rendering`, S-expression helpers can declare writable value
+parameters. An entry or texture parameter cannot use these qualifiers.
+
+```lisp
+(module
+  (fn pair ((a f32 (out)) (b f32 (inout))) (returns f32)
+    (set a (+ b 4.0))
+    (set b (+ b 1.0))
+    (return 3.0))
+  (fragment fs () (returns vec4 (location 0))
+    (var values (array f32 2))
+    (var i i32 0)
+    (set (index values i) 1.0)
+    (let r (pair (index values i) (index values i)))
+    (return (vec4 r (index values i) 0.0 1.0))))
+```
+
+Both destinations name element zero. The helper computes 5 for `a` and 2
+for `b`. Copy-out writes 5 and then 2 to the same element. The ordinary
+result `r` is 3. The same rule applies when swizzles of separate arguments
+overlap. A single destination swizzle must have distinct lanes.
+
+1. Evaluate arguments left to right. Save each dynamic index once, including
+   indices of a pure `out` argument. Snapshot ordinary values and `inout`
+   inputs before the call. A pure `out` destination contributes no input.
+   A guarded read outside the valid range contributes zero.
+2. The callee updates private locals. All reads of `out` require definite
+   assignment, including the implicit read on each normal return. Track
+   individual scalar components of structures, arrays, matrices and vectors.
+   Keep assignments common to all surviving branches. A dynamic subscript
+   alone cannot establish a particular element. A loop that can run zero
+   times cannot establish assignment solely inside its body.
+3. Lower each normal return to one structure, with the ordinary value first
+   when present, followed by the output members in parameter order. Its
+   combined layout must fit the 64 KiB value limit. A void source helper
+   with outputs returns just those members. A discard returns nothing
+   and suppresses all copy-out.
+4. Capture that call exactly once. Project its members and store through
+   the saved destinations left to right. Skip invalid stores individually.
+   The writer receives immutable inputs, captures and typed stores.
+   Writable caller storage never crosses the boundary as a borrowed path.
+
+In extended V2, let `base = 256 - original_function_count`. Source
+structures occupy the low ordinals. The return structure of a writable
+helper uses `base + original_function_ordinal`. This keeps the fixed
+256-entry writer table and charges each source declaration once.
+A retained helper must own its result type. An expanded helper can leave
+its private result in the selected program after the call has disappeared.
+These structures cannot be nested, serve as parameters or uniforms,
+carry interface bindings or be returned by the graphics entry.
 
 Extended fragments can terminate an invocation with `(discard)`, spelled
 `discard` in the Python-like frontend. A discard inside a helper terminates

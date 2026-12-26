@@ -80,12 +80,52 @@ pub(crate) struct Local {
     /// Only mutable local paths may appear on the left of a store.
     pub mutable: bool,
 }
+/// Source-only helper parameter qualifiers. Each bit denotes one of
+/// sixteen source arguments. V2 receives only immutable inputs and
+/// returns one value containing the result and all output members.
+#[cfg(feature = "extended-rendering")]
+#[derive(Clone, Copy, Debug, Default)]
+pub(crate) struct Outputs {
+    /// Both output modes write into the caller at completion.
+    pub writable: u16,
+    /// Pure out parameters have no incoming value.
+    pub out: u16,
+    /// Nominal result structure. Only functions with writable arguments
+    /// need an extra type.
+    pub structure: Option<usize>,
+}
+#[cfg(feature = "extended-rendering")]
+impl Outputs {
+    /// Does argument i need a destination?
+    pub fn writes(self, i: usize) -> bool {
+        self.writable & (1 << i) != 0
+    }
+    /// Does argument i need a value on entry?
+    pub fn reads(self, i: usize) -> bool {
+        self.out & (1 << i) == 0
+    }
+    /// The V2 input prefix excludes pure out arguments.
+    pub fn input_count(self, count: usize) -> usize {
+        count - self.out.count_ones() as usize
+    }
+    /// Position of an input after dropping preceding pure out arguments.
+    pub fn input(self, i: usize) -> usize {
+        i - (self.out & ((1u16 << i) - 1)).count_ones() as usize
+    }
+    /// An output shadows the source name immediately after the inputs.
+    pub fn local(self, count: usize, i: usize) -> usize {
+        self.input_count(count) + (self.writable & ((1u16 << i) - 1)).count_ones() as usize
+    }
+}
 /// Function with complete transitive resource/call metadata derived during validation.
 #[derive(Debug)]
 pub(crate) struct Function {
     /// Unique source helper or entry name.
     pub name: String,
-    /// Ordered immutable parameters, occupying the initial local indices.
+    /// Source signature in call argument order.
+    #[cfg(feature = "extended-rendering")]
+    pub outputs: Outputs,
+    /// Input and output parameters as written, before normalization.
     pub params: Vec<Field>,
     /// Return type and optional entry binding.
     pub result: Field,
