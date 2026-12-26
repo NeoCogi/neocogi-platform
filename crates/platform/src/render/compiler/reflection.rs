@@ -3,10 +3,13 @@ use super::CompileError;
 use neocogi_platform_contracts::render::shader::{ast::ProgramView, ir::*, Shader, ShaderTarget, IoLocation, IoShape, SampledTexture, ShaderScalar, Uniform};
 
 /// Location lists and stage-local resources, each in public slot order.
-#[derive(Default)]
+#[derive(Default, Clone)]
 pub(super) struct Reflection {
     /// User entry inputs excluding builtins.
     pub inputs: Vec<IoLocation>,
+    /// An entry wrapper must supply zeros for unread fragment inputs.
+    #[cfg(feature = "extended-rendering")]
+    pub pruned: bool,
     /// User entry outputs excluding builtins.
     pub outputs: Vec<IoLocation>,
     /// Slot and byte count. Only the selected GLSL writer adds a name.
@@ -59,6 +62,13 @@ impl Reflection {
         let mut result = Self::default();
         for param in &t.declarations(f.locals)[..f.parameter_count as usize] {
             locations(view, param.type_id, param.binding.into(), &mut result.inputs)?;
+        }
+        #[cfg(feature = "extended-rendering")]
+        if view.header().stage == crate::render::abi::GpuShaderStage::Fragment {
+            let live = fragment_reads(view, f)?;
+            let declared = result.inputs.len();
+            result.inputs.retain(|v| live & (1u64 << v.location) != 0);
+            result.pruned = declared != result.inputs.len();
         }
         locations(view, f.result_type, f.result_binding.into(), &mut result.outputs)?;
         for r in &t.resources {
@@ -216,4 +226,51 @@ fn publication_requires_bijective_native_bindings_and_exact_code_budget() {
     ] {
         assert!(matches!(finish(gl, 2, vec![block, wrong]), Err(CompileError::Invalid(_))));
     }
+}
+
+/// Determine static use after selection. Each validated expression occurrence
+/// has one parent. Mark direct member projections first, then retain the
+/// complete parameter for every other use (including passing it to a helper).
+/// This is linear in expression count with bounded interface walks.
+#[cfg(feature = "extended-rendering")]
+fn fragment_reads(view: ProgramView<'_>, f: &ProgramFunction) -> Result<u64, CompileError> {
+    let t = view.tables();
+    let params = &t.declarations(f.locals)[..f.parameter_count as usize];
+    let first = f.expressions.first.index as usize;
+    let expressions = &t.expressions[first..][..f.expressions.count as usize];
+    let mut projected = Vec::new();
+    projected.try_reserve_exact(expressions.len()).map_err(|_| CompileError::Allocation)?;
+    projected.resize(expressions.len(), false);
+    let mut mask = 0;
+    let mut read = |binding: Option<ProgramBinding>| {
+        if let Some(ProgramBinding::Location { location, .. }) = binding {
+            mask |= 1u64 << location;
+        }
+    };
+    let param = |id: LocalId| params.get((id.index - f.locals.first.index) as usize);
+    for e in expressions {
+        if let ProgramExprKind::Field { base, member } = e.kind
+            && let ProgramExprKind::Local(id) = t.expression(base).kind
+            && let Some(p) = param(id)
+            && let ProgramType::Struct { fields, .. } = t.kind(p.type_id)
+        {
+            projected[base.index as usize - first] = true;
+            read(t.members(fields)[member.index as usize].binding.into());
+        }
+    }
+    for (e, projection) in expressions.iter().zip(projected) {
+        if !projection
+            && let ProgramExprKind::Local(id) = e.kind
+            && let Some(p) = param(id)
+        {
+            if let ProgramType::Struct { fields, .. } = t.kind(p.type_id) {
+                for field in t.members(fields) {
+                    read(field.binding.into());
+                }
+            } else {
+                read(p.binding.into());
+            }
+        }
+    }
+    Ok(mask)
 }

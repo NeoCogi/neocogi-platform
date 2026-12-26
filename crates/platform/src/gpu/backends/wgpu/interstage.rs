@@ -11,14 +11,22 @@ type Rows = [Option<IoLocation>; 16];
 impl Writer<'_, Wgsl> {
     /// Identity layouts retain the direct entry signature.
     pub(super) fn wrapped(&self) -> bool {
-        !self.dialect.layout.fields.is_empty()
+        matches!(self.dialect.layout, crate::render::compiler::variant::Layout::Mapped(_))
+    }
+
+    /// A forced empty projection still emits a wrapper for built-ins.
+    fn fields(&self) -> &[(IoLocation, crate::render::abi::ShaderVaryingAssignment)] {
+        let crate::render::compiler::variant::Layout::Mapped(fields) = &self.dialect.layout else {
+            unreachable!("entry wrapper requires a projection")
+        };
+        fields
     }
 
     /// All leaves sharing a row have a common qualifier and component
     /// family. The highest occupied lane determines its physical type.
     fn rows(&self) -> Rows {
         let mut rows: Rows = [None; 16];
-        for &(mut field, address) in &self.dialect.layout.fields {
+        for &(mut field, address) in self.fields() {
             let index = address.row as usize;
             field.location = address.row;
             field.shape.components = (address.component + field.shape.components).max(rows[index].map_or(0, |r| r.shape.components));
@@ -50,7 +58,7 @@ impl Writer<'_, Wgsl> {
 
     /// Find a leaf by its logical ID after validation of the whole map.
     fn address(&self, leaf: IoLocation, rows: &Rows) -> (u32, u8, u8) {
-        let (_, a) = self.dialect.layout.fields.iter().find(|(v, _)| *v == leaf).expect("validated varying");
+        let (_, a) = self.fields().iter().find(|(v, _)| *v == leaf).expect("validated varying");
         let width = rows[a.row as usize].unwrap().shape.components;
         (a.row, a.component, width)
     }
@@ -79,6 +87,9 @@ impl Writer<'_, Wgsl> {
             return format!("{}({args})", self.ty(&field.ty));
         }
         if let (Some(rows), Some(Binding::Location(leaf))) = (rows, &field.binding) {
+            if self.dialect.layout.omits(leaf.location) {
+                return self.zero(&field.ty);
+            }
             let (row, lane, width) = self.address(*leaf, rows);
             if width == leaf.shape.components {
                 return format!("nc_in.r{row}");
@@ -94,6 +105,9 @@ impl Writer<'_, Wgsl> {
     /// vector writes, but multi-component swizzles cannot be assigned.
     fn output_leaf(&self, field: Field, name: &str, value: &str, rows: Option<&Rows>, declarations: &mut Vec<String>, stores: &mut Vec<String>) {
         if let (Some(rows), Some(Binding::Location(leaf))) = (rows, &field.binding) {
+            if self.dialect.layout.omits(leaf.location) {
+                return;
+            }
             let (row, lane, width) = self.address(*leaf, rows);
             if width == leaf.shape.components {
                 stores.push(format!("nc_out.r{row} = {value};"));

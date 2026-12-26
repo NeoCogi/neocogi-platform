@@ -15,6 +15,12 @@ pub trait NativeResources: Sized + 'static {
     fn first_provoking(_core: &Self::Core) -> bool {
         false
     }
+    /// Row budget for the linked raster interface before writing either
+    /// variant. The implementation supports up to sixteen typed vectors.
+    #[cfg(feature = "extended-rendering")]
+    fn varying_rows(_core: &Self::Core, _topology: crate::gpu::abi::GpuPrimitiveTopology) -> u32 {
+        16
+    }
     /// Hardware/context lifetime only; no renderer, resource map, channel endpoint or submitted work.
     type Core: 'static;
     /// Initialized native vertex/index allocation, independent of its source version.

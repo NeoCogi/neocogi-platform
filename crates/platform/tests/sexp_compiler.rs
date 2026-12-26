@@ -576,7 +576,7 @@ const QUALIFIERS: &str = "(module
     (struct Shared (a vec4 (interpolate perspective centroid) (location 0)) (b u32 (location 1)) (c f32 (location 2) (interpolate flat)))
     (struct Output (position vec4 (builtin position)) (a vec4 (location 0) (interpolate perspective centroid)) (b u32 (location 1)) (c f32 (location 2) (interpolate flat)))
     (vertex vs ((v Shared)) (returns Output) (return (Output (. v a) (. v a) (. v b) (. v c))))
-    (fragment fs ((v Shared)) (returns vec4 (location 0)) (return (. v a))))";
+    (fragment fs ((v Shared)) (returns vec4 (location 0)) (return (+ (. v a) (vec4 (+ (f32 (. v b)) (. v c)))))))";
 
 /// Used types reach the writer via a resource array, an expanded helper and
 /// an immediate projection of a constructor with no named storage.
@@ -709,6 +709,11 @@ fn generated_wgsl_passes_native_module_validation() {
     #[cfg(feature = "extended-rendering")]
     for (stage, entry) in [(GpuShaderStage::Vertex, "vs"), (GpuShaderStage::Fragment, "fs")] {
         programs.push((PACKED_IO.into(), stage, entry));
+        if stage == GpuShaderStage::Fragment {
+            for name in ["fs", "whole", "empty"] {
+                programs.push((READS.into(), stage, name));
+            }
+        }
     }
     for source in [TRIANGLE, TEXTURED, QUALIFIERS] {
         programs.push((source.into(), GpuShaderStage::Vertex, "vs"));
@@ -849,6 +854,35 @@ fn logical_locations_survive_physical_row_packing() {
             PACKED_IO.replace("(location 63)", "(location 31)"),
         ] {
             assert!(compiler.compile(GpuShaderStage::Vertex, &source, "vs", MAX_SHADER_ARTIFACT_BYTES).is_err());
+        }
+    }
+}
+
+/// A direct projection and a helper argument have different static uses.
+/// The last entry has no live input and keeps its ordinary return value.
+#[cfg(feature = "extended-rendering")]
+const READS: &str = r#"(module
+    (struct Values (first vec4 (location 1)) (second vec4 (location 63)))
+    (fn use_all ((v Values)) (returns vec4) (return (+ (. v first) (. v second))))
+    (fragment fs ((v Values) (extra vec4 (location 16))) (returns vec4 (location 0))
+        (return (. v first)))
+    (fragment whole ((v Values)) (returns vec4 (location 0))
+        (return (use_all v)))
+    (fragment empty ((v Values) (extra vec4 (location 16))) (returns vec4 (location 0))
+        (return (vec4 1.0))))"#;
+
+/// Validate shape and metadata at both compiler paths, including an entry
+/// whose only live input stays at its original location.
+#[cfg(feature = "extended-rendering")]
+#[test]
+fn fragment_projection_preserves_whole_value_uses() {
+    for target in targets() {
+        for (entry, ids) in [("fs", &[1][..]), ("whole", &[1, 63]), ("empty", &[])] {
+            let shader = compile_report(target, GpuShaderStage::Fragment, entry, READS);
+            let direct = compile(target, GpuShaderStage::Fragment, READS, entry);
+            assert_eq!(shader.code, direct.code);
+            assert_eq!(shader.inputs.iter().map(|i| i.location).collect::<Vec<_>>(), ids);
+            validate(&shader);
         }
     }
 }

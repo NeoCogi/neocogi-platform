@@ -17,31 +17,29 @@ pub(super) fn leaves(stage: GpuShaderStage, reflection: &Reflection) -> &[IoLoca
 }
 
 /// A physical vector in WGSL has exactly one family and interpolation
-/// mode. Keep unmatched vertex outputs separate so both active stages
-/// derive the same physical width without peeking at the opposite writer.
+/// mode. Both stages use the same set of live leaves.
 #[derive(Clone, Copy)]
 struct Row {
     /// Scalar family and interpolation of the first assignment.
     first: IoLocation,
-    /// Matched and producer-only outputs occupy disjoint rows.
-    active: bool,
     /// First free component of a consecutive prefix.
     used: u8,
 }
 impl Row {
     /// Rows cannot mix integer signedness, sampling mode or interpolation.
-    fn accepts(&self, leaf: IoLocation, active: bool) -> bool {
-        self.first.shape.kind == leaf.shape.kind && self.first.qualifier == leaf.qualifier && self.active == active
+    fn accepts(&self, leaf: IoLocation) -> bool {
+        self.first.shape.kind == leaf.shape.kind && self.first.qualifier == leaf.qualifier
     }
 }
 
 /// Prefer the original declarations when every ID is addressable. Otherwise
 /// pack wider values first and use increasing logical ID as the tie breaker.
 /// The bounded search visits at most 64 leaves and 16 rows.
-pub(crate) fn assign(leaves: &[IoLocation], live: u64) -> Result<Vec<ShaderVaryingAssignment>, NcStatus> {
+pub(crate) fn assign(leaves: &[IoLocation], limit: u32) -> Result<Vec<ShaderVaryingAssignment>, NcStatus> {
     let mut result = Vec::new();
     result.try_reserve_exact(leaves.len()).map_err(|_| NC_E_OUT_OF_MEMORY)?;
-    if leaves.iter().all(|leaf| leaf.location < 16) {
+    let limit = limit.min(16) as usize;
+    if leaves.len() <= limit && leaves.iter().all(|leaf| (leaf.location as usize) < limit) {
         result.extend(leaves.iter().map(|l| ShaderVaryingAssignment {
             location: l.location,
             row: l.location,
@@ -50,24 +48,22 @@ pub(crate) fn assign(leaves: &[IoLocation], live: u64) -> Result<Vec<ShaderVaryi
         return Ok(result);
     }
     let mut rows = [None::<Row>; 16];
-    for active in [true, false] {
-        for width in (1..=4).rev() {
-            for &leaf in leaves {
-                if leaf.shape.components != width || (live & (1u64 << leaf.location) != 0) != active {
-                    continue;
-                }
-                let row = rows
-                    .iter()
-                    .position(|r| r.is_none_or(|r| r.accepts(leaf, active) && r.used + width <= 4))
-                    .ok_or(NC_E_OUT_OF_RANGE)?;
-                let state = rows[row].get_or_insert(Row { first: leaf, active, used: 0 });
-                result.push(ShaderVaryingAssignment {
-                    location: leaf.location,
-                    row: row as u32,
-                    component: state.used,
-                });
-                state.used += width;
+    for width in (1..=4).rev() {
+        for &leaf in leaves {
+            if leaf.shape.components != width {
+                continue;
             }
+            let row = rows[..limit]
+                .iter()
+                .position(|r| r.is_none_or(|r| r.accepts(leaf) && r.used + width <= 4))
+                .ok_or(NC_E_OUT_OF_RANGE)?;
+            let state = rows[row].get_or_insert(Row { first: leaf, used: 0 });
+            result.push(ShaderVaryingAssignment {
+                location: leaf.location,
+                row: row as u32,
+                component: state.used,
+            });
+            state.used += width;
         }
     }
     result.sort_unstable_by_key(|a| a.location);
@@ -76,21 +72,22 @@ pub(crate) fn assign(leaves: &[IoLocation], live: u64) -> Result<Vec<ShaderVaryi
 
 /// External callers may choose sparse rows or lane holes. Verify occupancy
 /// from the selected program's original widths before moving any component.
-pub(super) fn validate(leaves: &[IoLocation], map: &[ShaderVaryingAssignment]) -> Result<(), NcStatus> {
-    if leaves.len() != map.len() {
+pub(super) fn validate(leaves: &[IoLocation], map: &[ShaderVaryingAssignment], producer: bool) -> Result<(), NcStatus> {
+    if (!producer && leaves.len() != map.len()) || map.windows(2).any(|pair| pair[0].location >= pair[1].location) {
         return Err(NC_E_INVALID_ARG);
     }
     let mut rows = [None::<Row>; 16];
     let mut taken = [0u8; 16];
-    for (&leaf, a) in leaves.iter().zip(map) {
+    for a in map {
+        let leaf = *leaves.iter().find(|v| v.location == a.location).ok_or(NC_E_INVALID_ARG)?;
         let width = leaf.shape.components;
         let row = a.row as usize;
-        if leaf.location != a.location || row >= 16 || a.component > 4 - width {
+        if row >= 16 || a.component > 4 - width {
             return Err(NC_E_INVALID_ARG);
         }
         let mask = ((1u8 << width) - 1) << a.component;
-        let state = rows[row].get_or_insert(Row { first: leaf, active: true, used: 0 });
-        if !state.accepts(leaf, true) || taken[row] & mask != 0 {
+        let state = rows[row].get_or_insert(Row { first: leaf, used: 0 });
+        if !state.accepts(leaf) || taken[row] & mask != 0 {
             return Err(NC_E_INVALID_ARG);
         }
         taken[row] |= mask;
@@ -102,23 +99,29 @@ impl Layout {
     /// Standalone stages do not know which outputs have a consumer.
     pub(in crate::render::compiler) fn standalone(stage: GpuShaderStage, reflection: &Reflection) -> Result<Self, CompileError> {
         let values = leaves(stage, reflection);
-        let map = assign(values, u64::MAX).map_err(|status| {
+        let map = assign(values, 16).map_err(|status| {
             if status == NC_E_OUT_OF_MEMORY {
                 CompileError::Allocation
             } else {
                 CompileError::Invalid("interstage interface exceeds sixteen physical rows".into())
             }
         })?;
-        Ok(Self::from_rows(values, &map))
+        Ok(Self::from_rows(stage, reflection, &map))
     }
     /// An unchanged map needs no wrapper or extra stage metadata.
-    pub(super) fn from_rows(values: &[IoLocation], map: &[ShaderVaryingAssignment]) -> Self {
-        if map.iter().all(|a| a.location == a.row && a.component == 0) {
-            return Self::default();
+    pub(super) fn from_rows(stage: GpuShaderStage, reflection: &Reflection, map: &[ShaderVaryingAssignment]) -> Self {
+        let values = leaves(stage, reflection);
+        if !reflection.pruned && map.len() == values.len() && map.iter().all(|a| a.location == a.row && a.component == 0) {
+            return Self::Direct;
         }
-        let mut layout = Self::default();
-        layout.fields.extend(values.iter().copied().zip(map.iter().copied()));
-        layout
+        Self::Mapped(
+            map.iter()
+                .map(|&a| {
+                    let value = values.iter().find(|v| v.location == a.location).expect("validated raster assignment");
+                    (*value, a)
+                })
+                .collect(),
+        )
     }
 }
 
@@ -152,8 +155,8 @@ mod tests {
             for leaf in &mut leaves {
                 leaf.shape.components = width;
             }
-            let map = assign(&leaves, u64::MAX).unwrap();
-            validate(&leaves, &map).unwrap();
+            let map = assign(&leaves, 16).unwrap();
+            validate(&leaves, &map, false).unwrap();
             for (i, a) in map.iter().enumerate() {
                 assert_eq!(a.location, i as u32);
                 assert_eq!(a.row, i as u32 / u32::from(per));
@@ -161,12 +164,12 @@ mod tests {
             }
         }
         let mut values = scalars(17);
-        let map = assign(&values, u64::MAX).unwrap();
+        let map = assign(&values, 16).unwrap();
         assert_eq!((map[16].row, map[16].component), (4, 0));
         for v in &mut values {
             v.shape.components = 3;
         }
-        assert_eq!(assign(&values, u64::MAX).err(), Some(NC_E_OUT_OF_RANGE));
+        assert_eq!(assign(&values, 16).err(), Some(NC_E_OUT_OF_RANGE));
     }
 
     /// Rejection is independent of whether the producer chose the normal
@@ -174,23 +177,42 @@ mod tests {
     #[test]
     fn both_width_and_qualifier_constrain_shared_rows() {
         let mut values = scalars(17);
-        let mut map = assign(&values, u64::MAX).unwrap();
+        let mut map = assign(&values, 16).unwrap();
         for invalid in [0, 4, u8::MAX] {
             map[1].component = invalid;
-            assert_eq!(validate(&values, &map), Err(NC_E_INVALID_ARG));
+            assert_eq!(validate(&values, &map, false), Err(NC_E_INVALID_ARG));
         }
         map[1].component = 1;
         values[0].qualifier = ShaderQualifier::PerspectiveCentroid;
-        assert_eq!(validate(&values, &map), Err(NC_E_INVALID_ARG));
+        assert_eq!(validate(&values, &map, false), Err(NC_E_INVALID_ARG));
         for v in &mut values {
             v.qualifier = ShaderQualifier::Flat;
         }
         values[0].shape.kind = ShaderScalar::Sint32;
-        assert_eq!(validate(&values, &map), Err(NC_E_INVALID_ARG));
-        let fixed = assign(&values, u64::MAX).unwrap();
-        validate(&values, &fixed).unwrap();
+        assert_eq!(validate(&values, &map, false), Err(NC_E_INVALID_ARG));
+        let fixed = assign(&values, 16).unwrap();
+        validate(&values, &fixed, false).unwrap();
         assert_ne!(fixed[0].row, fixed[1].row);
-        let projected = assign(&values, 1 << 16).unwrap();
-        assert!(projected[..16].iter().all(|a| a.row != projected[16].row));
+        validate(&values, &fixed[..1], true).unwrap();
+        assert_eq!(validate(&values, &fixed[..1], false), Err(NC_E_INVALID_ARG));
+    }
+
+    /// A new producer-only scalar can fit the standalone interface without
+    /// displacing any of the sixteen three-lane values needed for raster.
+    #[test]
+    fn projection_reclaims_rows_and_respects_smaller_budgets() {
+        let mut values = scalars(17);
+        for leaf in &mut values[..16] {
+            leaf.shape.components = 3;
+        }
+        let standalone = assign(&values, 16).unwrap();
+        assert_eq!(standalone[16].component, 3);
+        let linked = assign(&values[..16], 16).unwrap();
+        validate(&values, &linked, true).unwrap();
+        assert_eq!(assign(&values[..16], 15).err(), Some(NC_E_OUT_OF_RANGE));
+        let scalars = scalars(16);
+        let tight = assign(&scalars, 15).unwrap();
+        assert_eq!((tight[15].row, tight[15].component), (3, 3));
+        assert_eq!(assign(&scalars, 0).err(), Some(NC_E_OUT_OF_RANGE));
     }
 }

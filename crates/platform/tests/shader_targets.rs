@@ -461,8 +461,23 @@ fn raster_variants_own_code_and_validate_the_entire_map() {
             feedback: ComOption::Some(GpuFeedbackMode::Interleaved),
         };
         assert_eq!(link(capture, 0, &rows, 0, &[GpuFeedbackVarying::Position]).err(), Some(RENDER_E_UNSUPPORTED));
+        // The linked consumer may read either, both or neither. An empty
+        // map still emits position and does not suppress the entry call.
+        for subset in [&[uv][..], &[tint], &[]] {
+            let projected = link(raster, 0, subset, 0, &[]).unwrap();
+            assert_eq!(projected.status().into_result(), Ok(NC_OK.code()));
+            let bytes = projected.code().into_result().unwrap().to_vec().unwrap();
+            assert_ne!(bytes, original);
+            if target == ShaderTarget::GlslEs300 {
+                let text = std::str::from_utf8(&bytes).unwrap();
+                assert!(text.contains("gl_Position"));
+                for row in &rows {
+                    assert_eq!(text.contains(&format!("nc_varying_{}", row.location)), subset.contains(row));
+                }
+            }
+        }
         for bad in [
-            &[uv][..],
+            &[ShaderVaryingAssignment { location: 2, ..uv }][..],
             &[uv, uv],
             &[tint, uv],
             &[uv, ShaderVaryingAssignment { row: 16, ..tint }],

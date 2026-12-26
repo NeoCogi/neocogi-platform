@@ -63,12 +63,11 @@ impl<B: NativeResources> PipelineVersion<B> {
         if !Rc::ptr_eq(&self.core, &group.target.core) {
             return Err(RENDER_E_OWNER.into());
         }
-        // Link once from the producer. The consumer receives the exact
-        // subset of those addresses, even with sparse or unused outputs.
-        let mask = self.fragment.artifact.inputs.iter().fold(0u64, |m, l| m | (1u64 << l.location));
-        let mut rows = crate::render::compiler::variant::assign(&self.vertex.artifact.outputs, mask)?;
+        // Pipeline creation matched every active fragment input against
+        // its producer. Both stages now use exactly the same physical rows.
+        let limit = B::varying_rows(&self.core, self.info.primitive.topology);
+        let rows = crate::render::compiler::variant::assign(&self.fragment.artifact.inputs, limit)?;
         let vertex = self.vertex.link_stage(group, &rows)?;
-        rows.retain(|a| mask & (1u64 << a.location) != 0);
         let fragment = self.fragment.link_stage(group, &rows)?;
         group.ensure_open()?;
         self.raster.set(Raster { vertex, fragment }).map_err(|_| RenderError::from(RENDER_E_BUSY))

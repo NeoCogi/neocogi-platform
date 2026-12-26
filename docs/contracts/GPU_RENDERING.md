@@ -782,6 +782,9 @@ workgroup state, binding arrays and additional color attachments are rejected,
 including unused declarations. A fragment entry emits exactly one `vec4<f32>`
 color at location zero. Portable location inputs use f32, i32 or u32 scalars or vectors.
 Shader linkage compares locations, shapes, interpolation and sampling qualifiers.
+Extended pipelines select the statically read fragment locations after validating
+all declarations. An unread flat output neither reserves a row nor restricts
+line topology. Compact pipelines keep their full declared interfaces.
 
 Dynamic array and uniform-buffer accesses remain within valid storage. Each direct
 writer emits guards returning zero for out-of-range reads and skipping out-of-range

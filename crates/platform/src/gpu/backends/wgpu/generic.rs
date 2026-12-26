@@ -35,6 +35,16 @@ pub struct Preparation<'a> {
     executor: &'a mut Executor,
 }
 impl NativeResources for Backend {
+    /// Point lists reserve one output variable in wgpu 30. Shrinking the
+    /// usable ID range as well keeps dense repacking within both bounds.
+    #[cfg(feature = "extended-rendering")]
+    fn varying_rows(core: &Self::Core, topology: GpuPrimitiveTopology) -> u32 {
+        core.device
+            .limits()
+            .max_inter_stage_shader_variables
+            .saturating_sub(u32::from(topology == GpuPrimitiveTopology::Points))
+    }
+
     #[cfg(feature = "extended-rendering")]
     fn first_provoking(core: &Self::Core) -> bool {
         core.first_provoking

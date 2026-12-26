@@ -850,14 +850,23 @@ another owned result after the compiler is released. Rejected compilations
 propagate their original error. Compact successful reports return
 `RENDER_E_UNSUPPORTED` for specialization.
 
-The extended `Raster` map lists vertex outputs or fragment inputs in
-increasing logical order. The compiler and writer independently check
-the assignment count, IDs, row bounds, component widths, occupancy, scalar
-families and interpolation modes. The current scalar and vector layout
-keeps direct locations when all fit. Otherwise it packs wider values first,
-then increasing IDs within a width, using up to 16 four-component rows.
-Unmatched producer outputs use separate rows to keep the consumer's row
-types identical. Built-ins, attributes and color outputs stay independent.
+The extended compiler checks all declarations before selecting active
+fragment inputs. A direct read of a structure member keeps that member.
+A use of the whole value, including a helper argument, keeps all its members.
+The compiler reflects those inputs and the writer repeats the selection
+from the checked entry. Zero values fill unread arguments internally.
+Built-ins, attributes and color outputs stay independent.
+
+The `Raster` map lists every active fragment input in increasing logical
+order. It can select any subset of the vertex outputs, including none.
+An empty selection still runs the vertex entry and writes position. The
+compiler and writer independently check IDs, row bounds, component widths,
+occupancy, scalar families and interpolation modes. Unmatched producer
+outputs consume no rows. The two stages use the same assignments.
+The scalar and vector layout keeps direct locations when all fit.
+Otherwise it packs wider values first, then increasing IDs within a width,
+using up to 16 four-component rows. On wgpu the device limits this to its
+granted interstage variable count, minus one for point lists.
 
 For example, 17 smooth floats numbered 0–16 use four vectors and one scalar.
 A flat integer at ID 63 needs another row. WGSL calls the original entry

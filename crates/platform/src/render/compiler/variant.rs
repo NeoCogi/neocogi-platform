@@ -71,7 +71,7 @@ impl<'a> Request<'a> {
         if !self.captures.is_empty() || !matches!(self.info.feedback, ComOption::None) {
             return Err(NC_E_INVALID_ARG);
         }
-        packing::validate(packing::leaves(stage, reflection), self.assignments)
+        packing::validate(packing::leaves(stage, reflection), self.assignments, stage == GpuShaderStage::Vertex)
     }
 
     /// A writer never trusts the compiler's copy of the reflected interface.
@@ -83,17 +83,29 @@ impl<'a> Request<'a> {
             return Ok(Layout::standalone(stage, &reflection)?);
         }
         self.raster(stage, &reflection)?;
-        Ok(Layout::from_rows(packing::leaves(stage, &reflection), self.assignments))
+        Ok(Layout::from_rows(stage, &reflection, self.assignments))
     }
 }
 
 /// A stage-local map passed to the encoder. With no rearrangement the
 /// original interface can be emitted directly, including in compact builds.
 #[derive(Default)]
-pub(crate) struct Layout {
-    /// Complete logical map only when at least one leaf moves.
+pub(crate) enum Layout {
+    /// Every declared field is active at its original location.
+    #[default]
+    Direct,
+    /// Only these fields cross the raster interface. An empty projection
+    /// still requires a wrapper when the source declares discarded values.
     #[cfg(feature = "extended-rendering")]
-    pub(crate) fields: Vec<(crate::render::shader::IoLocation, ShaderVaryingAssignment)>,
+    Mapped(Vec<(crate::render::shader::IoLocation, ShaderVaryingAssignment)>),
+}
+
+#[cfg(feature = "extended-rendering")]
+impl Layout {
+    /// A vertex attribute or color with the same ID remains independent.
+    pub(crate) fn omits(&self, location: u32) -> bool {
+        matches!(self, Self::Mapped(fields) if !fields.iter().any(|(v, _)| v.location == location))
+    }
 }
 
 #[cfg(feature = "extended-rendering")]

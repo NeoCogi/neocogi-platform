@@ -5,8 +5,12 @@ use crate::render::{compiler::CompileError, semantics::*};
 use neocogi_platform_contracts::render::shader::{ast::ProgramView, ir::*, ShaderQualifier};
 use neocogi_platform_contracts::render::abi::GpuShaderStage;
 use super::writer::Field;
-/// No additional helper collection is needed for ES300.
-struct Glsl;
+/// GLSL uses logical names. Only the active subset of the link map matters.
+struct Glsl {
+    /// Selection never changes attributes, colors or built-ins.
+    #[cfg(feature = "extended-rendering")]
+    layout: crate::render::compiler::variant::Layout,
+}
 
 /// Stage-distinct block names are part of the compiler's native reflection contract.
 pub(crate) fn block_name(r: &ProgramResource) -> String {
@@ -23,7 +27,7 @@ pub(crate) fn emit(
     limit: usize,
     _layout: crate::render::compiler::variant::Layout,
 ) -> Result<crate::render::compiler::Emission, CompileError> {
-    let code = neocogi_platform_contracts::render::shader::ShaderCode::GlslEs300(encode(view, limit)?);
+    let code = neocogi_platform_contracts::render::shader::ShaderCode::GlslEs300(encode(view, limit, _layout)?);
     let mut names = Vec::new();
     names.try_reserve_exact(view.tables().resources.len()).map_err(|_| CompileError::Allocation)?;
     for r in &view.tables().resources {
@@ -45,8 +49,15 @@ pub(crate) fn emit(
     Ok(crate::render::compiler::Emission { code, names })
 }
 /// Encode only after the selected arena has passed structural and semantic checks.
-fn encode(view: ProgramView<'_>, limit: usize) -> Result<String, CompileError> {
-    Writer::emit(&super::writer::Context::new(view)?, limit, Glsl)
+fn encode(view: ProgramView<'_>, limit: usize, _layout: crate::render::compiler::variant::Layout) -> Result<String, CompileError> {
+    Writer::emit(
+        &super::writer::Context::new(view)?,
+        limit,
+        Glsl {
+            #[cfg(feature = "extended-rendering")]
+            layout: _layout,
+        },
+    )
 }
 impl Dialect for Writer<'_, Glsl> {
     const MUTABLE: &'static str = "";
@@ -273,6 +284,16 @@ impl Dialect for Writer<'_, Glsl> {
     }
 }
 impl Writer<'_, Glsl> {
+    /// Select before emitting either declarations or the matching stores.
+    fn omitted(&self, _field: &Field, _input: bool) -> bool {
+        #[cfg(feature = "extended-rendering")]
+        if (self.m.view.header().stage == GpuShaderStage::Fragment) == _input
+            && let Some(Binding::Location(v)) = &_field.binding
+        {
+            return self.dialect.layout.omits(v.location);
+        }
+        false
+    }
     /// Recursively flattens structures to bound IO leaves, retaining their member path.
     fn leaves(&self, field: &Field, path: String, out: &mut Vec<(Field, String)>) {
         if field.binding.is_some() {
@@ -296,6 +317,9 @@ impl Writer<'_, Glsl> {
                 self.leaves(&self.m.field(f.result_type, f.result_binding.into()), String::new(), &mut leaves);
             }
             for (field, _) in leaves {
+                if self.omitted(&field, input) {
+                    continue;
+                }
                 if let Some(Binding::Location(value)) = field.binding {
                     let n = value.location;
                     let vertex_input = stage == GpuShaderStage::Vertex && input;
@@ -363,6 +387,9 @@ impl Writer<'_, Glsl> {
             let mut leaves = Vec::new();
             self.leaves(&param, name, &mut leaves);
             for (leaf, path) in leaves {
+                if self.omitted(&leaf, true) {
+                    continue;
+                }
                 self.line(format!("{path} = {};", self.native_io(leaf.binding.as_ref().unwrap(), stage, true)));
             }
         }
@@ -374,6 +401,9 @@ impl Writer<'_, Glsl> {
         let mut leaves = Vec::new();
         self.leaves(&result, "nc_result".into(), &mut leaves);
         for (leaf, path) in leaves {
+            if self.omitted(&leaf, false) {
+                continue;
+            }
             self.line(format!("{} = {path};", self.native_io(leaf.binding.as_ref().unwrap(), stage, false)));
         }
         if stage == GpuShaderStage::Vertex {

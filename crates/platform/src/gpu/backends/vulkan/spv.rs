@@ -1235,10 +1235,10 @@ impl Writer<'_> {
         match field.binding.as_ref().unwrap() {
             Binding::Location(value) => {
                 #[cfg(feature = "extended-rendering")]
-                let location = if (self.stage == GpuShaderStage::Fragment) == input && !self.layout.fields.is_empty() {
-                    let (_, address) = *self
-                        .layout
-                        .fields
+                let location = if (self.stage == GpuShaderStage::Fragment) == input
+                    && let crate::render::compiler::variant::Layout::Mapped(fields) = &self.layout
+                {
+                    let (_, address) = *fields
                         .iter()
                         .find(|(leaf, _)| leaf.location == value.location)
                         .expect("validated interstage map");
@@ -1283,6 +1283,10 @@ impl Writer<'_> {
     /// Rebuilds a source parameter from independent native input variables.
     fn input(&mut self, b: &mut Body, field: &Field) -> u32 {
         if field.binding.is_some() {
+            #[cfg(feature = "extended-rendering")]
+            if self.stage == GpuShaderStage::Fragment && matches!(&field.binding,Some(Binding::Location(v)) if self.layout.omits(v.location)) {
+                return self.zero(&field.ty);
+            }
             let pointer = self.io_variable(field, true);
             return self.value(b, Op::Load, &field.ty, &[pointer]);
         }
@@ -1298,6 +1302,10 @@ impl Writer<'_> {
     /// Extracts source results and applies canonical Vulkan clip-space Y conversion exactly once.
     fn output(&mut self, b: &mut Body, field: &Field, value: u32) {
         if field.binding.is_some() {
+            #[cfg(feature = "extended-rendering")]
+            if self.stage == GpuShaderStage::Vertex && matches!(&field.binding,Some(Binding::Location(v)) if self.layout.omits(v.location)) {
+                return;
+            }
             let pointer = self.io_variable(field, false);
             let value = if matches!(field.binding, Some(Binding::Builtin(BuiltinIo::Position))) {
                 let y = self.value(b, Op::CompositeExtract, &Ty::Scalar(Scalar::Float), &[value, 1]);

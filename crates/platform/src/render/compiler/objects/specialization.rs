@@ -25,6 +25,8 @@ impl Retained {
                 outputs: shader.outputs.clone(),
                 uniforms: shader.uniforms.clone(),
                 textures: shader.textures.clone(),
+                // Pruning affects emission only. Every writer recomputes it from the program.
+                pruned: false,
             },
         })
     }
@@ -41,12 +43,7 @@ impl Retained {
         // Reuse the original binding. emit checks its profile again before
         // sharing the frozen program with the writer.
         let compiler = CompilerObject { target, writer: self.writer.clone() };
-        let mut reflection = Reflection {
-            inputs: self.reflection.inputs.clone(),
-            outputs: self.reflection.outputs.clone(),
-            uniforms: self.reflection.uniforms.clone(),
-            textures: self.reflection.textures.clone(),
-        };
+        let mut reflection = self.reflection.clone();
         for u in &mut reflection.uniforms {
             u.gl_block = None;
         }
