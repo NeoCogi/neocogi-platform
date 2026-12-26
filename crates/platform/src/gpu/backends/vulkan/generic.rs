@@ -252,6 +252,32 @@ impl ImageShape {
 
 impl NativeResources for Backend {
     #[cfg(feature = "extended-rendering")]
+    fn render_extent(core: &Self::Core) -> [u32; 2] {
+        // SAFETY: this immutable query uses the physical device and instance
+        // that own the live rendering context, with the output allocation flags.
+        let properties = unsafe {
+            core.instance.get_physical_device_image_format_properties(
+                core.physical,
+                vk::Format::R8G8B8A8_UNORM,
+                vk::ImageType::TYPE_2D,
+                vk::ImageTiling::OPTIMAL,
+                super::output_usage(),
+                vk::ImageCreateFlags::empty(),
+            )
+        };
+        let Ok(properties) = properties else { return [0; 2] };
+        if properties.max_array_layers == 0
+            || properties.max_mip_levels == 0
+            || properties.max_extent.depth == 0
+            || !properties.sample_counts.contains(vk::SampleCountFlags::TYPE_1)
+        {
+            return [0; 2];
+        }
+        let [w, h] = core.framebuffer_extent();
+        [w.min(properties.max_extent.width), h.min(properties.max_extent.height)]
+    }
+
+    #[cfg(feature = "extended-rendering")]
     fn texture_limits(core: &Self::Core) -> [u32; 3] {
         [
             core.limits.max_image_dimension_cube,
@@ -603,6 +629,15 @@ impl Core {
         self.image_levels(format, ImageShape::planar(width, height), usage)
     }
 
+    /// Intersect the framebuffer with a full-extent viewport at origin.
+    fn framebuffer_extent(&self) -> [u32; 2] {
+        let upper = self.limits.viewport_bounds_range[1] as u32;
+        let [w, h] = self.limits.max_viewport_dimensions;
+        [
+            w.min(upper).min(self.limits.max_framebuffer_width),
+            h.min(upper).min(self.limits.max_framebuffer_height),
+        ]
+    }
     /// Recheck the exact image flags and extent at physical allocation.
     fn image_levels(&self, format: vk::Format, shape: ImageShape, usage: vk::ImageUsageFlags) -> Result<u32, String> {
         let (image, _, create) = ImageShape::layout(shape.dimension);
@@ -615,13 +650,8 @@ impl Core {
         if width == 0 || height == 0 || depth == 0 || width.max(height).max(depth) > side || shape.layers > self.limits.max_image_array_layers {
             return Err("Vulkan image dimensions exceed device limits".into());
         }
-        if usage.intersects(vk::ImageUsageFlags::COLOR_ATTACHMENT | vk::ImageUsageFlags::DEPTH_STENCIL_ATTACHMENT)
-            && (width > self.limits.max_framebuffer_width
-                || height > self.limits.max_framebuffer_height
-                || width > self.limits.max_viewport_dimensions[0]
-                || height > self.limits.max_viewport_dimensions[1]
-                || width as f32 > self.limits.viewport_bounds_range[1]
-                || height as f32 > self.limits.viewport_bounds_range[1])
+        let [max_width, max_height] = self.framebuffer_extent();
+        if usage.intersects(vk::ImageUsageFlags::COLOR_ATTACHMENT | vk::ImageUsageFlags::DEPTH_STENCIL_ATTACHMENT) && (width > max_width || height > max_height)
         {
             return Err("Vulkan render target exceeds framebuffer or viewport limits".into());
         }

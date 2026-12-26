@@ -17,6 +17,9 @@ pub struct SurfaceTarget<B: NativeResources> {
     pub(crate) core: Rc<B::Core>,
     /// Framebuffer view or independently submitted image, validated before publication.
     kind: RenderSurfaceKind,
+    /// Selected storage only. The device retains mutable contents separately.
+    #[cfg(feature = "extended-rendering")]
+    pub(crate) selection: Option<crate::gpu::resource::attachment::Target>,
 }
 
 /// Target requirement for already authenticated blocks on a single device.
@@ -43,9 +46,24 @@ impl<B: NativeResources> SurfaceTarget<B> {
     /// Rejects unknown wire-enum values before publishing an identity.
     pub(crate) fn new(core: Rc<B::Core>, kind: RenderSurfaceKind) -> Result<Rc<Self>, NcStatus> {
         match kind {
-            RenderSurfaceKind::Framebuffer | RenderSurfaceKind::Image => Ok(Rc::new(Self { core, kind })),
+            RenderSurfaceKind::Framebuffer | RenderSurfaceKind::Image => Ok(Rc::new(Self {
+                core,
+                kind,
+                #[cfg(feature = "extended-rendering")]
+                selection: None,
+            })),
             _ => Err(NC_E_INVALID_ARG),
         }
+    }
+
+    /// Only a verified attachment set can introduce a Target surface.
+    #[cfg(feature = "extended-rendering")]
+    pub(crate) fn explicit(core: Rc<B::Core>, selection: crate::gpu::resource::attachment::Target) -> Rc<Self> {
+        Rc::new(Self {
+            core,
+            kind: RenderSurfaceKind::Target,
+            selection: Some(selection),
+        })
     }
 
     /// Returns the validated kind without granting native target mutation or presentation authority.

@@ -78,3 +78,48 @@ fn copy<T: ComInlineValue>(data: &[T], mut output: NcOutputWriter<'_, T>) -> Res
 
 /// Retained compatibility metadata, independent of any native device/context lifetime.
 pub type DriverIdentity = ComArc<IRenderDriverIdentityAbi>;
+
+#[com_object(persist = false, interfaces(IRenderTargetSource))]
+/// Owned target selections. After creation the surface retains the
+/// selected storage independently of this source and its public handles.
+pub struct TargetDesc {
+    /// One to six color, depth or stencil selections.
+    pub attachments: Vec<(GpuAttachmentInfo, ComArc<IRenderAttachmentAbi>)>,
+}
+impl TargetDesc {
+    /// Retain a single color attachment at location zero, mip zero and layer zero.
+    pub fn color(attachment: ComArc<IRenderAttachmentAbi>) -> Self {
+        Self {
+            attachments: vec![(
+                GpuAttachmentInfo {
+                    point: GpuAttachmentPoint::Color(0),
+                    mip: 0,
+                    layer: 0,
+                },
+                attachment,
+            )],
+        }
+    }
+    /// Bound provider length before allocating a COM object.
+    pub fn source(self) -> Result<ComArc<IRenderTargetSourceAbi>, NcStatus> {
+        if !(1..=6).contains(&self.attachments.len()) {
+            return Err(NC_E_INVALID_ARG);
+        }
+        ComArc::try_new(self)
+    }
+}
+impl IRenderTargetSource for TargetDesc {
+    fn len(&self) -> ComResult<u32, NcStatus> {
+        u32::try_from(self.attachments.len()).map_err(|_| NC_E_OUT_OF_RANGE).into()
+    }
+    fn info(&self, index: u32) -> ComResult<GpuAttachmentInfo, NcStatus> {
+        self.attachments.get(index as usize).map(|row| row.0).ok_or(NC_E_OUT_OF_RANGE).into()
+    }
+    fn attachment(&self, index: u32) -> ComResult<neocogi_com_sdk::ComRef<'_, IRenderAttachmentAbi>, NcStatus> {
+        self.attachments
+            .get(index as usize)
+            .map(|row| row.1.as_com_ref())
+            .ok_or(NC_E_OUT_OF_RANGE)
+            .into()
+    }
+}

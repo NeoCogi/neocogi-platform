@@ -703,7 +703,9 @@ allocation supports CPU reads. Check `GpuFeature::BufferCopy` separately
 before submitting device copies. Texture copy flags require
 `GpuFeature::TextureCopy` and the corresponding per-format operations.
 A render-attachment flag on a group allocation is invalid.
-A host image target does not grant user-created texture attachment support.
+With `RENDER_ATTACHMENT` in an extended descriptor, `texture_support`
+checks host allocation through `IRenderTargets::create_attachment`.
+The encoder keeps rejecting the flag even when this query succeeds.
 
 ```rust
 let report = encoder.capabilities().into_result()?;
@@ -745,6 +747,76 @@ The generated ABI rejects an unknown tag with `NC_E_INVALID_TAG`. A valid
 operation without an implementation has status `RENDER_E_UNSUPPORTED`
 (−1008). A group can deny even a supported operation. See
 [renderer qualification](RENDERER_QUALIFICATION.md) for the tested scope.
+
+## Explicit offscreen targets
+
+Query `IRenderTargets` on the same exclusive device in an
+`extended-rendering` build. A host attachment identifies renderable
+storage. A target selects which slots and subresources a pass writes.
+Two targets may share storage. Blocks still belong to the exact surface
+selected when the host created their group.
+
+```rust
+use neocogi_platform::gpu::source::TargetDesc;
+
+let desc = GpuAttachmentDesc::color(size);
+let mut targets = device.query_mut::<IRenderTargetsAbi>()?;
+let color = targets.create_attachment(desc).into_result()?;
+let source = TargetDesc::color(color.clone()).source()?;
+let target = targets.create_target(source.as_com_ref()).into_result()?;
+drop(source);
+let info = targets.target_info(target.as_com_ref()).into_result()?;
+```
+
+`GpuAttachmentDesc::color` requests one sample, one RGBA8 unorm
+level and layer, `Device` update and `RENDER_ATTACHMENT | SAMPLED`.
+Check `limits().max_render_width` and `max_render_height` as well as
+the byte limit. The framebuffer and viewport can be smaller than a
+sampled texture. Vulkan also checks the exact format and output usage.
+An attachment without `SAMPLED` is private to the host. The current
+explicit target accepts one such color at location zero. Additional
+color locations, nonzero levels, transfer flags and multisampling are
+unavailable. The device rejects an invalid aspect, duplicate slot,
+duplicate writable subresource or different extent. It reads the
+source length once and authenticates each handle before requesting
+the next row. The source can drop immediately. Releasing the attachment
+handle relinquishes export access while the target retains the storage.
+Recreate the target to change its dimensions.
+
+Release the targets borrow before creating a group or recording views.
+After closing the frame, submit the sealed stream. A clear-only pass
+uses a zero block count and never calls the stream. Use a nonzero
+invocation and the exact selected extent.
+
+```rust
+let pass = GpuPassInfo::color(info.size, 1, block_count, [0.1, 0.2, 0.3, 1.0]);
+let mut targets = device.query_mut::<IRenderTargetsAbi>()?;
+let work = targets.submit_result(target.as_com_ref(), pass, stream.as_com_ref())
+    .into_result()?;
+check_outcome(&work, "offscreen pass")?;
+let image = targets.completed_attachment(color.as_com_ref()).into_result()?;
+let exported = targets.image_info(image.as_com_ref()).into_result()?;
+```
+
+`Clear` clamps finite float components to the RGBA8 range. `DontCare`
+initializes uncovered pixels to transparent black. `Store` makes the
+new immutable image available in queue order. `Discard` invalidates
+the attachment without affecting earlier snapshots. `Load` requires
+initialized content and currently returns `RENDER_E_UNSUPPORTED` for
+an initialized attachment. `completed_attachment` returns
+`NC_E_NOT_FOUND` before the first store and after discard, or
+`RENDER_E_PERMISSION` without export rights. The sampled snapshot carries
+only `SAMPLED`. Import it through a group with `import_images` permission.
+
+Each pass prepares a distinct destination before touching the accepted
+image. The device retains at most three live versions per attachment.
+Exports, imports and pending work may hold earlier versions. When all
+slots are occupied, release unused snapshots and service completions
+before retrying `RENDER_E_BUSY`. A rejected submission leaves the
+previous contents unchanged. A successful receipt permits polling
+through `IRenderCompletion`. Use `render_image` and `completed_image`
+only on the separate convenience image surface. Window target metadata
+is currently unavailable through `target_info`.
 
 ## GPU completion
 
@@ -1545,7 +1617,7 @@ cannot regain authority through a later widget's valid public token.
 
 Application setup creates every resource group through the same
 `IRenderHost::create_group(limits, surface, permissions)` call. The
-surface selects an existing framebuffer view or an independently rendered image.
+surface selects an existing framebuffer view, an independently rendered image or an explicit attachment set.
 Permissions separately control regional color/depth clears, color/depth writes,
 depth comparisons, resource updates, image imports and initial depth clearing.
 Several groups can share a target while retaining separate resources and quotas.

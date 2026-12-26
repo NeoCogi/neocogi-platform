@@ -22,6 +22,8 @@ enum RenderSurfaceKind: u8 {
     Framebuffer,
     /// Each successful independent submission publishes a fresh immutable color image.
     Image,
+    /// Explicit host attachments with immutable subresource selections.
+    Target,
 }
 
 /// Surface construction on the selected device; no native attachment is exposed.

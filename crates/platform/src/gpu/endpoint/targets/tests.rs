@@ -1,0 +1,194 @@
+//! Target construction and pass validation through the exclusive COM projections.
+use super::*;
+use crate::{
+    gpu::{endpoint::fixture::TestDevice, testing},
+    render::source::TargetDesc,
+};
+use neocogi_com_sdk::{NC_E_OUT_OF_RANGE, NC_E_NOT_FOUND};
+
+/// A non-square target makes extent checks sensitive to swapped axes.
+const SIZE: Size = Size { width: 8, height: 4 };
+
+/// Compare capability answers with host and delegated admission.
+#[test]
+fn attachment_usage_is_host_only_and_cannot_be_forged() {
+    let mut device = TestDevice::<testing::Backend>::new(testing::Core::new()).unwrap();
+    let mut other = TestDevice::<testing::Backend>::new(testing::Core::new()).unwrap();
+    let desc = GpuAttachmentDesc::color(SIZE);
+    let caps = device.encoder().capabilities().into_result().unwrap();
+    let d = desc.texture;
+    assert_eq!(caps.texture_support(d, 1).into_result(), Ok(GpuSupport::Native));
+    assert_eq!(caps.format(d.format, d.dimension, 1).into_result().unwrap().attachment, GpuSupport::Native);
+    assert_eq!(crate::gpu::resource::texture_bytes(d, false), Err(NC_E_INVALID_ARG));
+    for (texture, samples, error) in [
+        (d, 0, NC_E_INVALID_ARG),
+        (d, 2, RENDER_E_UNSUPPORTED),
+        (GpuTextureDesc { update: GpuBufferUpdate::Streamed, ..d }, 1, NC_E_INVALID_ARG),
+        (GpuTextureDesc { usage: GpuTextureUsage::SAMPLED, ..d }, 1, NC_E_INVALID_ARG),
+        (GpuTextureDesc { width: 0, ..d }, 1, NC_E_INVALID_ARG),
+        (GpuTextureDesc { mip_count: 2, ..d }, 1, RENDER_E_UNSUPPORTED),
+        (
+            GpuTextureDesc {
+                usage: d.usage | GpuTextureUsage::COPY_SRC,
+                ..d
+            },
+            1,
+            RENDER_E_UNSUPPORTED,
+        ),
+    ] {
+        assert_eq!(
+            device.targets().create_attachment(GpuAttachmentDesc { texture, samples }).into_result().err(),
+            Some(error)
+        );
+        if texture.usage.contains(GpuTextureUsage::RENDER_ATTACHMENT) {
+            let expected = if error == RENDER_E_UNSUPPORTED {
+                Ok(GpuSupport::Unsupported)
+            } else {
+                Err(error)
+            };
+            assert_eq!(caps.texture_support(texture, samples).into_result(), expected);
+        }
+    }
+    let a = device.targets().create_attachment(desc).into_result().unwrap();
+    let source = TargetDesc::color(a.clone()).source().unwrap();
+    assert_eq!(other.targets().create_target(source.as_com_ref()).into_result().err(), Some(RENDER_E_OWNER));
+    assert_eq!(other.targets().completed_attachment(a.as_com_ref()).into_result().err(), Some(RENDER_E_OWNER));
+    assert_eq!(device.targets().completed_attachment(a.as_com_ref()).into_result().err(), Some(NC_E_NOT_FOUND));
+    let private = device
+        .targets()
+        .create_attachment(GpuAttachmentDesc {
+            texture: GpuTextureDesc {
+                usage: GpuTextureUsage::RENDER_ATTACHMENT,
+                ..d
+            },
+            samples: 1,
+        })
+        .into_result()
+        .unwrap();
+    assert_eq!(
+        device.targets().completed_attachment(private.as_com_ref()).into_result().err(),
+        Some(RENDER_E_PERMISSION)
+    );
+    let target = device.targets().create_target(source.as_com_ref()).into_result().unwrap();
+    drop((source, a));
+    assert_eq!(target.kind().into_result(), Ok(RenderSurfaceKind::Target));
+    assert_eq!(device.resize(target.as_com_ref(), SIZE).into_result(), Err(NC_E_INVALID_ARG));
+    assert_eq!(device.surface_size(target.as_com_ref()).into_result().unwrap().width, 8);
+    assert_eq!(other.targets().target_info(target.as_com_ref()).into_result().err(), Some(RENDER_E_OWNER));
+    let info = device.targets().target_info(target.as_com_ref()).into_result().unwrap();
+    assert!(matches!(
+        info.colors[0],
+        ComOption::Some(GpuTargetFormat::Texture(GpuTextureFormat::Rgba8Unorm))
+    ));
+    assert!(matches!(info.presentation, ComOption::None));
+}
+
+#[test]
+fn target_selection_rejects_overlaps_dimensions_and_wrong_aspects() {
+    let mut device = TestDevice::<testing::Backend>::new(testing::Core::new()).unwrap();
+    let create = |device: &mut TestDevice<testing::Backend>, size| device.targets().create_attachment(GpuAttachmentDesc::color(size)).into_result().unwrap();
+    let a = create(&mut device, SIZE);
+    let b = create(&mut device, SIZE);
+    let c = create(&mut device, Size { height: 1, ..SIZE });
+    let first = GpuAttachmentInfo {
+        point: GpuAttachmentPoint::Color(0),
+        mip: 0,
+        layer: 0,
+    };
+    let second = GpuAttachmentInfo {
+        point: GpuAttachmentPoint::Color(1),
+        ..first
+    };
+    for (attachments, error) in [
+        (vec![(first, a.clone()), (first, b.clone())], NC_E_INVALID_ARG),
+        (vec![(first, a.clone()), (second, a.clone())], NC_E_INVALID_ARG),
+        (vec![(first, a.clone()), (second, c)], NC_E_INVALID_ARG),
+        (vec![(first, a.clone()), (second, b)], RENDER_E_UNSUPPORTED),
+        (vec![(GpuAttachmentInfo { mip: 1, ..first }, a.clone())], NC_E_OUT_OF_RANGE),
+        (vec![(GpuAttachmentInfo { layer: 1, ..first }, a.clone())], NC_E_OUT_OF_RANGE),
+        (
+            vec![(
+                GpuAttachmentInfo {
+                    point: GpuAttachmentPoint::Depth,
+                    ..first
+                },
+                a.clone(),
+            )],
+            NC_E_INVALID_ARG,
+        ),
+        (
+            vec![(
+                GpuAttachmentInfo {
+                    point: GpuAttachmentPoint::Color(4),
+                    ..first
+                },
+                a,
+            )],
+            NC_E_INVALID_ARG,
+        ),
+    ] {
+        let source = TargetDesc { attachments }.source().unwrap();
+        assert_eq!(device.targets().create_target(source.as_com_ref()).into_result().err(), Some(error));
+    }
+}
+
+/// Malformed pass metadata is rejected before any stream provider call.
+#[test]
+fn one_color_pass_checks_its_complete_envelope() {
+    let info = attachment::color_info(SIZE);
+    let valid = GpuPassInfo::color(SIZE, 77, 1, [-1., 0.25, 2., 0.]);
+    let (render, store) = color_pass(valid, info, false).unwrap();
+    assert_eq!(render.clear.to_le_bytes(), [0, 64, 255, 0]);
+    assert_eq!(store, GpuStore::Store);
+    let ComOption::Some(color) = valid.colors[0] else { unreachable!() };
+    let mut missing = valid;
+    missing.colors[0] = ComOption::None;
+    let mut extra = valid;
+    extra.colors[1] = valid.colors[0];
+    let with = |ops| {
+        let mut pass = valid;
+        pass.colors[0] = ComOption::Some(ops);
+        pass
+    };
+    for pass in [
+        missing,
+        extra,
+        GpuPassInfo { size: Size { width: 7, ..SIZE }, ..valid },
+        GpuPassInfo {
+            block_count: MAX_RENDER_BLOCKS + 1,
+            ..valid
+        },
+        GpuPassInfo { invocation: 0, ..valid },
+        GpuPassInfo {
+            depth: ComOption::Some(GpuDepthOps {
+                load: GpuLoad::Clear,
+                store: GpuStore::Store,
+                clear: 1.,
+            }),
+            ..valid
+        },
+        GpuPassInfo {
+            stencil: ComOption::Some(GpuStencilOps {
+                load: GpuLoad::Clear,
+                store: GpuStore::Store,
+                clear: 1,
+            }),
+            ..valid
+        },
+        with(GpuColorOps {
+            clear: GpuClearColor::Sint([0; 4]),
+            ..color
+        }),
+        with(GpuColorOps {
+            clear: GpuClearColor::Float([f32::NAN; 4]),
+            ..color
+        }),
+    ] {
+        assert_eq!(color_pass(pass, info, false).err(), Some(NC_E_INVALID_ARG));
+    }
+    let dont_care = with(GpuColorOps { load: GpuLoad::DontCare, ..color });
+    assert_eq!(color_pass(dont_care, info, false).unwrap().0.clear, 0);
+    let load = with(GpuColorOps { load: GpuLoad::Load, ..color });
+    assert_eq!(color_pass(load, info, false).err(), Some(RENDER_E_STATE));
+    assert_eq!(color_pass(load, info, true).err(), Some(RENDER_E_UNSUPPORTED));
+}

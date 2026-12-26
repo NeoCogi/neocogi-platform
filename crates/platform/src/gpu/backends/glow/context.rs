@@ -36,6 +36,9 @@ pub struct Core {
     /// Actual range of aliased point sizes for this context generation.
     #[cfg(feature = "extended-rendering")]
     pub(super) point_sizes: [f32; 2],
+    /// Maximum full-extent viewport before the texture size ceiling.
+    #[cfg(feature = "extended-rendering")]
+    pub(super) render_extent: [u32; 2],
     /// Cube, volume and layer limits for this generation only.
     #[cfg(feature = "extended-rendering")]
     pub(super) texture_limits: [u32; 3],
@@ -202,6 +205,14 @@ impl Core {
             )
         }
     }
+    /// Read the independent X and Y viewport bounds at context adoption.
+    #[cfg(feature = "extended-rendering")]
+    fn render_extent(gl: &glow::Context) -> [u32; 2] {
+        let mut size = [0; 2];
+        // SAFETY: a current ES3 context returns exactly two integer dimensions.
+        unsafe { gl.get_parameter_i32_slice(glow::MAX_VIEWPORT_DIMS, &mut size) };
+        size.map(|n| n.max(0) as u32)
+    }
     /// Read target-specific limits while adopting a current context.
     #[cfg(feature = "extended-rendering")]
     fn texture_limits(gl: &glow::Context) -> [u32; 3] {
@@ -246,6 +257,8 @@ impl Core {
             point_sizes: Self::raster_range(&gl, glow::ALIASED_POINT_SIZE_RANGE),
             #[cfg(feature = "extended-rendering")]
             line_widths: Self::raster_range(&gl, glow::ALIASED_LINE_WIDTH_RANGE),
+            #[cfg(feature = "extended-rendering")]
+            render_extent: Self::render_extent(&gl),
             #[cfg(feature = "extended-rendering")]
             texture_limits: Self::texture_limits(&gl),
             gl,
@@ -442,6 +455,8 @@ impl Core {
             point_sizes: Self::raster_range(&gl, glow::ALIASED_POINT_SIZE_RANGE),
             #[cfg(feature = "extended-rendering")]
             line_widths: Self::raster_range(&gl, glow::ALIASED_LINE_WIDTH_RANGE),
+            #[cfg(feature = "extended-rendering")]
+            render_extent: Self::render_extent(&gl),
             #[cfg(feature = "extended-rendering")]
             texture_limits: Self::texture_limits(&gl),
             gl,

@@ -26,6 +26,8 @@ mod transfer;
 use prepared::{ValidatedBlocks, Submission};
 mod resources;
 mod surface;
+#[cfg(feature = "extended-rendering")]
+mod targets;
 pub(crate) use execute::NativeDevice;
 
 #[com_object(persist = false, interfaces(IRenderDriverIdentity))]
@@ -81,7 +83,7 @@ pub(crate) trait Driver<B: NativeResources>: Sized + 'static {
     fn synchronize(&self, canvas: &web_sys::HtmlCanvasElement) -> Result<(), String>;
 }
 
-#[cfg_attr(feature = "extended-rendering",com_object(persist=false,interfaces(IRenderDevice,IRenderCompletion,IRenderTransfer),ownership=exclusive))]
+#[cfg_attr(feature = "extended-rendering",com_object(persist=false,interfaces(IRenderDevice,IRenderCompletion,IRenderTransfer,IRenderTargets),ownership=exclusive))]
 #[cfg_attr(not(feature = "extended-rendering"),com_object(persist=false,interfaces(IRenderDevice),ownership=exclusive))]
 /// Own one renderer directly. Field order keeps the driver and extent alive
 /// until command payloads and resource tables have released their references.
@@ -174,11 +176,17 @@ impl<B: NativeResources, D: Driver<B>> Device<B, D> {
             Err(error) => operation_result(Err(error.context(operation))),
         }
     }
-    /// A real failure wins over cleanup. Retry is legal only after successful cleanup.
-    fn cleanup<T>(&mut self, result: Result<T, RenderError>) -> Result<T, RenderError> {
+    /// Submission intake may release the final sealed blocks and images.
+    /// Prune weak records only after the borrowed block slice is gone.
+    fn collect_submitted(&mut self) {
         self.collect();
         self.resources.blocks.retain(|_, v| v.strong_count() != 0);
         self.resources.textures.retain(|_, v| v.strong_count() != 0);
+    }
+
+    /// A real failure wins over cleanup. Retry is legal only after successful cleanup.
+    fn cleanup<T>(&mut self, result: Result<T, RenderError>) -> Result<T, RenderError> {
+        self.collect_submitted();
         #[cfg(feature = "extended-rendering")]
         self.work.maintain();
         let cleanup = self.driver.retire().map_err(failure);
@@ -329,6 +337,9 @@ impl<B: NativeResources, D: Driver<B>> IRenderHost for Device<B, D> {
         ComResult::from_fn(|| {
             self.render.require_idle()?;
             let record = self.resources.surfaces.get_mut(surface)?;
+            if record.target.kind() != RenderSurfaceKind::Image {
+                return Err(NC_E_INVALID_ARG);
+            }
             let extent = record.image_size.as_mut().ok_or(NC_E_INVALID_ARG)?;
             surface::validate_size(&self.limits, size)?;
             *extent = size;
@@ -348,7 +359,7 @@ impl<B: NativeResources, D: Driver<B>> IRenderHost for Device<B, D> {
         let result = (|| -> Result<(), RenderError> {
             self.render.require_idle()?;
             let record = self.resources.surfaces.get(surface)?;
-            if record.image_size != Some(info.size) || info.clear.to_le_bytes()[3] != 255 {
+            if record.target.kind() != RenderSurfaceKind::Image || record.image_size != Some(info.size) || info.clear.to_le_bytes()[3] != 255 {
                 return Err(NC_E_INVALID_ARG.into());
             }
             let target = record.target.clone();

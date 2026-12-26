@@ -124,6 +124,8 @@ impl<B: NativeResources> TestDevice<B> {
         let identity = new_driver_identity();
         let extent = ComArc::new(TestExtent { identity: identity.clone() });
         #[cfg(feature = "extended-rendering")]
+        let [max_render_width, max_render_height] = B::render_extent(&core).map(|n| n.min(16384));
+        #[cfg(feature = "extended-rendering")]
         let [min_line_width, max_line_width] = B::line_widths(&core);
         #[cfg(feature = "extended-rendering")]
         let [min_point_size, max_point_size] = B::point_sizes(&core);
@@ -133,6 +135,10 @@ impl<B: NativeResources> TestDevice<B> {
         let device = Device::<B, Cpu<B>> {
             sampled_formats: capabilities::SampledFormats::probe::<B>(&core),
             limits: GpuLimits {
+                #[cfg(feature = "extended-rendering")]
+                max_render_width,
+                #[cfg(feature = "extended-rendering")]
+                max_render_height,
                 #[cfg(feature = "extended-rendering")]
                 min_line_width,
                 #[cfg(feature = "extended-rendering")]
@@ -189,6 +195,11 @@ impl<B: NativeResources> TestDevice<B> {
     #[cfg(all(test, feature = "extended-rendering"))]
     pub(crate) fn reject_next_submission(&mut self) {
         self.local().unwrap().driver.reject_next = true;
+    }
+    /// Test target setup through the same exclusive COM projection as a host.
+    #[cfg(all(test, feature = "extended-rendering"))]
+    pub(crate) fn targets(&mut self) -> ComMut<'_, IRenderTargetsAbi> {
+        self.owner.query_mut().unwrap()
     }
     /// The test host borrows exactly the production transfer interface.
     #[cfg(all(test, feature = "extended-rendering"))]
@@ -637,7 +648,8 @@ fn resource_capabilities_are_detached_and_bound_to_the_active_profile() {
                     }
                 );
                 for op in [row.attachment, row.blend] {
-                    assert_eq!(op, GpuSupport::Unsupported);
+                    let attachment = cfg!(feature = "extended-rendering") && format == F::Rgba8Unorm && dimension == D::D2 && samples == 1;
+                    assert_eq!(op, if attachment { GpuSupport::Native } else { GpuSupport::Unsupported });
                 }
             }
         }
@@ -704,10 +716,19 @@ fn resource_capabilities_match_all_group_usage_masks() {
                 usage: GpuTextureUsage { bits },
                 ..GpuTextureDesc::sampled_2d(Size { width: 1, height: 1 }, GpuTextureFormat::Rgba8Unorm, update)
             };
-            compare(
-                report.texture_support(desc, 1).into_result(),
-                device.create_texture(resources.as_com_ref(), desc, initial).into_result().map(drop),
-            );
+            let group = device.create_texture(resources.as_com_ref(), desc, initial).into_result().map(drop);
+            #[cfg(feature = "extended-rendering")]
+            if desc.usage.contains(GpuTextureUsage::RENDER_ATTACHMENT) {
+                assert_eq!(group, Err(NC_E_INVALID_ARG));
+                let host = device
+                    .targets()
+                    .create_attachment(GpuAttachmentDesc { texture: desc, samples: 1 })
+                    .into_result()
+                    .map(drop);
+                compare(report.texture_support(desc, 1).into_result(), host);
+                continue;
+            }
+            compare(report.texture_support(desc, 1).into_result(), group);
         }
     }
 }
@@ -1090,4 +1111,37 @@ fn array_mip_selection_cannot_change_an_inferred_gl_target() {
             (!valid).then_some(RENDER_E_UNSUPPORTED)
         );
     }
+}
+
+/// A sampled texture may fit even when the framebuffer or full viewport does not.
+#[cfg(all(test, feature = "extended-rendering"))]
+#[test]
+fn render_target_dimensions_are_distinct_from_texture_limits() {
+    use crate::gpu::testing;
+    let mut device = TestDevice::<testing::Backend>::new(testing::Core::new()).unwrap();
+    let limits = &mut device.local().unwrap().limits;
+    limits.max_render_width = 7;
+    limits.max_render_height = 5;
+    let caps = device.encoder().capabilities().into_result().unwrap();
+    for (width, height, supported) in [(7, 5, true), (7, 6, false), (8, 1, false), (1, 7, false)] {
+        let size = Size { width, height };
+        let desc = GpuAttachmentDesc::color(size);
+        let sample = GpuTextureDesc::sampled_2d(size, GpuTextureFormat::Rgba8Unorm, GpuBufferUpdate::Static);
+        assert_eq!(caps.texture_support(sample, 1).into_result(), Ok(GpuSupport::Native));
+        let expected = if supported { GpuSupport::Native } else { GpuSupport::Unsupported };
+        assert_eq!(caps.texture_support(desc.texture, 1).into_result(), Ok(expected));
+        let actual = device.targets().create_attachment(desc).into_result().map(drop);
+        assert_eq!(actual, if supported { Ok(()) } else { Err(RENDER_E_UNSUPPORTED) });
+    }
+    device.local().unwrap().limits.max_render_width = 0;
+    let reduced = device.encoder().capabilities().into_result().unwrap();
+    let row = |report: &ComArc<IGpuCapabilitiesAbi>| {
+        report
+            .format(GpuTextureFormat::Rgba8Unorm, GpuTextureDimension::D2, 1)
+            .into_result()
+            .unwrap()
+            .attachment
+    };
+    assert_eq!(row(&reduced), GpuSupport::Unsupported);
+    assert_eq!(row(&caps), GpuSupport::Native);
 }

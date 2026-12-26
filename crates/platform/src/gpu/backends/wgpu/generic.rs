@@ -196,6 +196,10 @@ fn view_dimension(dimension: GpuTextureDimension) -> wgpu::TextureViewDimension 
 
 impl NativeResources for Backend {
     #[cfg(feature = "extended-rendering")]
+    fn render_extent(core: &Self::Core) -> [u32; 2] {
+        [core.device.limits().max_texture_dimension_2d; 2]
+    }
+    #[cfg(feature = "extended-rendering")]
     fn texture_limits(core: &Self::Core) -> [u32; 3] {
         let limits = core.device.limits();
         [

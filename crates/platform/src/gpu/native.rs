@@ -29,6 +29,12 @@ pub trait NativeResources: Sized + 'static {
     /// Whether a compressed allocation's base extent must consist of
     /// whole blocks. Other mips may still end in a partial block.
     const BLOCK_ALIGNED_TEXTURES: bool = false;
+    /// Bounds of the single-sample RGBA8 framebuffer and its viewport
+    /// before the global texture side limit is applied.
+    #[cfg(feature = "extended-rendering")]
+    fn render_extent(_core: &Self::Core) -> [u32; 2] {
+        [u32::MAX; 2]
+    }
     /// Maximum cube side, volume side and array layer count in that order.
     /// CPU fixtures have no native constraint beyond the byte limits.
     #[cfg(feature = "extended-rendering")]

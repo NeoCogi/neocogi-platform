@@ -275,6 +275,10 @@ pub struct Preparation<'a> {
 }
 impl NativeResources for Backend {
     #[cfg(feature = "extended-rendering")]
+    fn render_extent(core: &Self::Core) -> [u32; 2] {
+        core.render_extent
+    }
+    #[cfg(feature = "extended-rendering")]
     fn texture_limits(core: &Self::Core) -> [u32; 3] {
         core.texture_limits
     }

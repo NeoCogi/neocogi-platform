@@ -601,7 +601,7 @@ impl RendererBackend for VulkanRenderer {
             &self.context.core,
             size,
             vk::Format::R8G8B8A8_UNORM,
-            vk::ImageUsageFlags::SAMPLED | vk::ImageUsageFlags::COLOR_ATTACHMENT | vk::ImageUsageFlags::TRANSFER_SRC,
+            output_usage(),
             vk::ImageAspectFlags::COLOR,
         )
         .map_err(TextureError::backend)?;
@@ -638,9 +638,8 @@ impl RendererBackend for VulkanRenderer {
             &self.context.core,
             <Backend as crate::gpu::native::NativeResources>::image_core(&output.state.image),
         ) || (size.width, size.height) != (actual.width, actual.height)
-            || info.clear().a != 255
         {
-            return Err(FrameError::new("invalid Vulkan output, extent, or clear"));
+            return Err(FrameError::new("invalid Vulkan output or extent"));
         }
         self.begin(size.width, size.height, info.clear()).map_err(FrameError::new)?;
         Ok(VulkanFrame {
@@ -656,6 +655,11 @@ impl RendererBackend for VulkanRenderer {
     fn create_texture(&mut self, size: Size, pixels: Option<&[u8]>) -> std::result::Result<Rc<Image>, TextureError> {
         self.create_texture(size, pixels)
     }
+}
+
+/// Keep physical-device capability checks and RGBA8 allocation in sync.
+fn output_usage() -> vk::ImageUsageFlags {
+    vk::ImageUsageFlags::SAMPLED | vk::ImageUsageFlags::COLOR_ATTACHMENT | vk::ImageUsageFlags::TRANSFER_SRC
 }
 
 /// Single-use unpublished native output; no Clone or initialized-image getter is provided.

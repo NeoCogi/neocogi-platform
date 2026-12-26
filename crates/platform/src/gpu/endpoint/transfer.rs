@@ -40,6 +40,8 @@ pub(super) struct SubmissionFence<B: NativeResources, F> {
 }
 /// Keep impossible combinations of payload and charge out of the queue.
 enum Inputs<B: NativeResources> {
+    /// A pass may discard its result or lose all public owners immediately.
+    Render { _image: Rc<B::Image> },
     /// A standalone fence has no resource group.
     Fence,
     /// The readback result retains its own storage and transfer charge.
@@ -59,6 +61,13 @@ enum Inputs<B: NativeResources> {
 }
 
 impl<B: NativeResources, F> SubmissionFence<B, F> {
+    /// Hold a submitted allocation until completion even after a discard.
+    pub(super) fn rendered(fence: F, image: Rc<B::Image>) -> Self {
+        Self {
+            fence,
+            _inputs: Inputs::Render { _image: image },
+        }
+    }
     /// The native fence already identifies the device and ordered queue.
     pub(super) fn standalone(fence: F) -> Self {
         Self { fence, _inputs: Inputs::Fence }

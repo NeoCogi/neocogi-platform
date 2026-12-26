@@ -32,6 +32,8 @@ pub(crate) use geometry::{primitive_list, Ramp};
 pub(crate) fn primitive_list(_: GpuPrimitiveTopology) -> GpuPrimitiveTopology {
     GpuPrimitiveTopology::Triangles
 }
+#[cfg(feature = "extended-rendering")]
+pub(crate) mod attachment;
 mod vertex;
 use vertex::{BufferEntry, VertexBuffer};
 pub(crate) use buffer::BufferObject;
@@ -355,6 +357,12 @@ pub(crate) struct ResourceManager<B: NativeResources> {
     pub(crate) shaders: Table<IGpuShaderAbi, ShaderObject<B>>,
     /// Pipelines with strong references to both shader versions.
     pub(crate) pipelines: Table<IGpuPipelineAbi, PipelineObject<B>>,
+    /// Public attachment registrations are distinct from target-held storage.
+    #[cfg(feature = "extended-rendering")]
+    pub(crate) attachments: Table<IRenderAttachmentAbi, attachment::Attachment>,
+    /// The last accepted contents, shared by every use of the same storage.
+    #[cfg(feature = "extended-rendering")]
+    pub(crate) images: Table<attachment::Attachment, attachment::Contents<B>>,
     /// Target metadata and last completed images.
     pub(crate) surfaces: Table<IRenderSurfaceAbi, SurfaceRecord<B>>,
     /// Immutable blocks remain owned by their handles.
@@ -426,6 +434,10 @@ impl<B: NativeResources> ResourceManager<B> {
             samplers: Table::default(),
             shaders: Table::default(),
             pipelines: Table::default(),
+            #[cfg(feature = "extended-rendering")]
+            attachments: Table::default(),
+            #[cfg(feature = "extended-rendering")]
+            images: Table::default(),
             surfaces: Table::default(),
             blocks: HashMap::new(),
             frames: Table::default(),
@@ -456,6 +468,8 @@ impl<B: NativeResources> ResourceManager<B> {
             || self.samplers.has_dropped()
             || self.pipelines.has_dropped()
             || self.shaders.has_dropped()
+            || self.attachments.has_dropped()
+            || self.images.has_dropped()
             || self.surfaces.has_dropped()
     }
 
@@ -473,6 +487,11 @@ impl<B: NativeResources> ResourceManager<B> {
         #[cfg(feature = "extended-rendering")]
         self.converted.retain(fetch::Converted::live);
         self.surfaces.collect();
+        #[cfg(feature = "extended-rendering")]
+        {
+            self.attachments.collect();
+            self.images.collect();
+        }
 
         self.frames.collect();
         self.views.collect();

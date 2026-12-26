@@ -52,6 +52,17 @@ impl<B: NativeResources> ResourceManager<B> {
             }
         };
         let target = SurfaceTarget::new(core, kind)?;
+        self.register_surface(identity, target, image_size)
+    }
+
+    /// Install a surface only after the complete selection is validated.
+    pub(super) fn register_surface(
+        &mut self,
+        identity: DriverIdentity,
+        target: Rc<SurfaceTarget<B>>,
+        image_size: Option<Size>,
+    ) -> Result<ComArc<IRenderSurfaceAbi>, NcStatus> {
+        let kind = target.kind();
         let lifetime = self.surfaces.registration();
         let marker = Rc::downgrade(&lifetime);
         let handle: ComArc<IRenderSurfaceAbi> = ComArc::try_new(Surface { identity, kind, _lifetime: lifetime })?;

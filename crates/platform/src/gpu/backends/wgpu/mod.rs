@@ -703,10 +703,7 @@ impl RendererBackend for WgpuRenderer {
     /// Consumes only a compatible destination; a completed image cannot be passed here again.
     fn texture_frame(&mut self, info: FrameInfo, output: Output) -> Result<WgpuFrame<'_>, FrameError> {
         let size = info.dimensions();
-        if !Rc::ptr_eq(&self.core, &output.image.core)
-            || info.clear().a != 255
-            || (size.width, size.height) != (output.image.size.width, output.image.size.height)
-        {
+        if !Rc::ptr_eq(&self.core, &output.image.core) || (size.width, size.height) != (output.image.size.width, output.image.size.height) {
             return Err(FrameError::new("invalid WGPU output"));
         }
         self.generic.collect().map_err(FrameError::new)?;

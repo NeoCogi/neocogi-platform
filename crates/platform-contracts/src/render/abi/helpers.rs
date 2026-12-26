@@ -473,3 +473,35 @@ impl TextureRegion {
         }
     }
 }
+
+impl GpuAttachmentDesc {
+    /// A single-sample color target whose stored version can be sampled.
+    pub fn color(size: Size) -> Self {
+        Self {
+            texture: GpuTextureDesc {
+                usage: GpuTextureUsage::RENDER_ATTACHMENT | GpuTextureUsage::SAMPLED,
+                ..GpuTextureDesc::sampled_2d(size, GpuTextureFormat::Rgba8Unorm, GpuBufferUpdate::Device)
+            },
+            samples: 1,
+        }
+    }
+}
+impl GpuPassInfo {
+    /// Clear color zero, execute an ordered stream and keep the result.
+    pub fn color(size: Size, invocation: u64, block_count: u32, clear: [f32; 4]) -> Self {
+        let mut colors = [neocogi_com_sdk::ComOption::None; 4];
+        colors[0] = neocogi_com_sdk::ComOption::Some(GpuColorOps {
+            load: GpuLoad::Clear,
+            store: GpuStore::Store,
+            clear: GpuClearColor::Float(clear),
+        });
+        Self {
+            size,
+            invocation,
+            block_count,
+            colors,
+            depth: neocogi_com_sdk::ComOption::None,
+            stencil: neocogi_com_sdk::ComOption::None,
+        }
+    }
+}

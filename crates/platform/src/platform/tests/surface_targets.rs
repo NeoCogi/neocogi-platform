@@ -561,3 +561,175 @@ fn glow_image_publication_requires_successful_finish_retirement() {
     assert_eq!(read_image(core.dispatch(), &pixels, 4, 4), [85, 102, 119, 255].repeat(16));
     assert_eq!(read_image(core.dispatch(), &old_pixels, 4, 4), [17, 34, 51, 255].repeat(16));
 }
+
+/// Exercise the public target, storage and completion projections on one device.
+/// The second surface shares storage, but groups may only submit to the surface
+/// used during registration. Retain the first image through discard and reuse.
+#[cfg(feature = "extended-rendering")]
+#[test]
+#[ignore = "requires a native display and graphics adapter"]
+fn explicit_passes_keep_their_last_stored_attachment_and_export_snapshots() {
+    use crate::{gpu::source::TargetDesc, render::abi::*};
+    use neocogi_com_sdk::{ComOption, NC_E_NOT_FOUND, NC_OK};
+    let _session = native_session();
+    let native = window();
+    let mut device = native.device;
+    let desc = GpuAttachmentDesc::color(SIZE);
+    let (attachment, first, second) = {
+        let mut targets = device.query_mut::<IRenderTargetsAbi>().unwrap();
+        let attachment = targets.create_attachment(desc).into_result().unwrap();
+        let source = TargetDesc::color(attachment.clone()).source().unwrap();
+        let first = targets.create_target(source.as_com_ref()).into_result().unwrap();
+        let second = targets.create_target(source.as_com_ref()).into_result().unwrap();
+        (attachment, first, second)
+    };
+    let group = device
+        .create_group(Default::default(), first.as_com_ref(), color_permissions())
+        .into_result()
+        .unwrap();
+    let resources = group.resources().into_result().unwrap();
+    let bounds = Rect {
+        x: 0,
+        y: 0,
+        width: 32,
+        height: SIZE.height,
+    };
+    let blocks = stream(vec![clear_block(&mut device, &resources, bounds, 0xff0000ff)]);
+    let empty = stream(vec![]);
+    let pass = GpuPassInfo::color(SIZE, 1, 1, [0., 1., 0., 0.5]);
+    let submit = |device: &mut ComBox<IRenderDeviceAbi>,
+                  target: &ComArc<IRenderSurfaceAbi>,
+                  pass: GpuPassInfo,
+                  blocks: &ComArc<IRenderStreamAbi>,
+                  expected: NcStatus| {
+        let work = device
+            .query_mut::<IRenderTargetsAbi>()
+            .unwrap()
+            .submit_result(target.as_com_ref(), pass, blocks.as_com_ref())
+            .into_result()
+            .unwrap();
+        assert_eq!(work.status().into_result(), Ok(expected.code()));
+        let mut completion = device.query_mut::<IRenderCompletionAbi>().unwrap();
+        if expected == NC_OK {
+            assert_eq!(completion.wait(work.as_com_ref(), 5_000_000_000).into_result(), Ok(GpuCompletion::Complete));
+        } else {
+            assert_eq!(completion.poll(work.as_com_ref()).into_result(), Err(RENDER_E_OWNER));
+        }
+    };
+    let mut load = pass;
+    let ComOption::Some(color) = &mut load.colors[0] else { unreachable!() };
+    color.load = GpuLoad::Load;
+    submit(&mut device, &first, load, &blocks, RENDER_E_STATE);
+    submit(&mut device, &first, pass, &blocks, NC_OK);
+    submit(&mut device, &second, pass, &blocks, RENDER_E_OWNER);
+    // The last stream callback closes an earlier group before admission.
+    // No output from this rejected pass can replace the first stored image.
+    let revoked = device
+        .create_group(Default::default(), first.as_com_ref(), color_permissions())
+        .into_result()
+        .unwrap();
+    let closing: ComArc<IRenderStreamAbi> = ComArc::new(ClosingStream {
+        blocks: vec![
+            clear_block(&mut device, &revoked.resources().into_result().unwrap(), bounds, 0xffff0000),
+            clear_block(&mut device, &resources, bounds, 0xff00ff00),
+        ],
+        close: RefCell::new(Some(revoked)),
+    });
+    submit(
+        &mut device,
+        &first,
+        GpuPassInfo { block_count: 2, ..pass },
+        &closing,
+        neocogi_com_sdk::NC_E_DROPPED,
+    );
+    drop(closing);
+    let old = {
+        let mut targets = device.query_mut::<IRenderTargetsAbi>().unwrap();
+        let image = targets.completed_attachment(attachment.as_com_ref()).into_result().unwrap();
+        let exported = targets.image_info(image.as_com_ref()).into_result().unwrap();
+        assert_eq!(exported.usage, GpuTextureUsage::SAMPLED);
+        assert_eq!(exported.size(), SIZE);
+        image
+    };
+    #[cfg(feature = "glow")]
+    let read = |device: &mut ComBox<IRenderDeviceAbi>, image: &ComArc<ITextureAbi>| {
+        let local = native.probe.local(device).unwrap();
+        let image = local.image(image.as_com_ref()).unwrap();
+        let core = local.physical();
+        core.current().unwrap();
+        crate::gpu::backends::glow::read_image(core.dispatch(), &image, SIZE.width, SIZE.height)
+    };
+    #[cfg(feature = "glow")]
+    {
+        let rgba = read(&mut device, &old);
+        assert_eq!(&rgba[..4], &[255, 0, 0, 255]);
+        assert_eq!(&rgba[200..204], &[0, 255, 0, 128]);
+    }
+    let solid = GpuPassInfo::color(SIZE, 2, 0, [0., 0., 1., 1.]);
+    let mut blank = solid;
+    let ComOption::Some(color) = &mut blank.colors[0] else { unreachable!() };
+    color.load = GpuLoad::DontCare;
+    submit(&mut device, &second, blank, &empty, NC_OK);
+    #[cfg(feature = "glow")]
+    {
+        let image = device
+            .query_mut::<IRenderTargetsAbi>()
+            .unwrap()
+            .completed_attachment(attachment.as_com_ref())
+            .into_result()
+            .unwrap();
+        assert!(read(&mut device, &image).iter().all(|&v| v == 0));
+    }
+    let mut discard = solid;
+    let ComOption::Some(color) = &mut discard.colors[0] else { unreachable!() };
+    color.store = GpuStore::Discard;
+    submit(&mut device, &second, discard, &empty, NC_OK);
+    assert_eq!(
+        device
+            .query_mut::<IRenderTargetsAbi>()
+            .unwrap()
+            .completed_attachment(attachment.as_com_ref())
+            .into_result()
+            .err(),
+        Some(NC_E_NOT_FOUND)
+    );
+    submit(&mut device, &first, load, &blocks, RENDER_E_STATE);
+    submit(&mut device, &second, solid, &empty, NC_OK);
+    let latest = device
+        .query_mut::<IRenderTargetsAbi>()
+        .unwrap()
+        .completed_attachment(attachment.as_com_ref())
+        .into_result()
+        .unwrap();
+    drop((attachment, blocks, group, resources, second));
+    // Selecting a target keeps its storage alive after public handle release.
+    submit(&mut device, &first, solid, &empty, NC_OK);
+    drop(first);
+    let framebuffer = device.create_surface(RenderSurfaceDesc::Framebuffer).into_result().unwrap();
+    let group = device
+        .create_group(Default::default(), framebuffer.as_com_ref(), color_permissions())
+        .into_result()
+        .unwrap();
+    let resources = group.resources().into_result().unwrap();
+    for (index, image) in [old, latest].iter().enumerate() {
+        let picture = stream(vec![image_block(&mut device, &resources, image)]);
+        device
+            .render_window(
+                RenderInfo {
+                    size: SIZE,
+                    invocation: 10 + index as u64,
+                    clear: 0xff000000,
+                    block_count: 1,
+                },
+                picture.as_com_ref(),
+            )
+            .map_err(|e| e.status)
+            .unwrap();
+        #[cfg(feature = "glow")]
+        {
+            let blue = [0, 0, 255, 255];
+            assert_eq!(pixel(&mut device, &native.probe, 4, 32), if index == 0 { [255, 0, 0, 255] } else { blue });
+            assert_eq!(pixel(&mut device, &native.probe, 50, 32), if index == 0 { [0, 255, 0, 255] } else { blue });
+        }
+    }
+}

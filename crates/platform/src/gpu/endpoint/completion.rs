@@ -93,7 +93,11 @@ impl<F: Fence> Queue<F> {
     }
 
     /// Allocate the return object and table space before issuing any work.
-    fn issue(&mut self, success: &ComArc<IRenderOutcomeAbi>, issue: impl FnOnce() -> Result<F, RenderError>) -> Result<ComBox<IGpuSubmissionAbi>, NcStatus> {
+    pub(super) fn issue(
+        &mut self,
+        success: &ComArc<IRenderOutcomeAbi>,
+        issue: impl FnOnce() -> Result<F, RenderError>,
+    ) -> Result<ComBox<IGpuSubmissionAbi>, NcStatus> {
         self.issue_result(success, || issue().map(|fence| (fence, None)))
     }
 

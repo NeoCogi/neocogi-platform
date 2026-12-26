@@ -1093,6 +1093,173 @@ interface IRenderCompletion: IRenderDriverBound {
     fn completion_result(&mut self, work: &IGpuSubmission) -> ComResult<ComArc<IRenderOutcome>, Status>;
 }
 
+/// Immutable identity of host-controlled renderable storage.
+interface IRenderAttachment: IRenderDriverBound {}
+
+/// Device-only storage, including any explicit export rights.
+struct GpuAttachmentDesc {
+    /// Requires RENDER_ATTACHMENT. Exported images never inherit that bit.
+    texture: GpuTextureDesc,
+    /// Number of samples per pixel, one for a plain texture.
+    samples: u32,
+}
+
+/// One destination in a render target.
+enum GpuAttachmentPoint: u8 {
+    /// Fragment output location in the range 0 through 3.
+    Color(u32),
+    /// Depth aspect.
+    Depth,
+    /// Stencil aspect.
+    Stencil,
+    /// Both aspects of a shared packed allocation.
+    DepthStencil,
+}
+
+/// Select exactly one subresource for the lifetime of a target.
+struct GpuAttachmentInfo {
+    /// Destination slot or aspects.
+    point: GpuAttachmentPoint,
+    /// Zero-based mip level.
+    mip: u32,
+    /// Array layer, cube face or slice at the selected level.
+    layer: u32,
+}
+
+/// Queried once at construction. The device keeps no provider callbacks.
+interface IRenderTargetSource {
+    /// Number of attachment selections, one through six.
+    fn len(&self) -> ComResult<u32, Status>;
+    /// Selection at a valid ordinal.
+    fn info(&self, index: u32) -> ComResult<GpuAttachmentInfo, Status>;
+    /// Local attachment corresponding to that selection.
+    fn attachment(&self, index: u32) -> ComResult<&IRenderAttachment, Status>;
+}
+
+/// The physical format of a rendering destination.
+enum GpuTargetFormat: u8 {
+    /// A format with a defined texture representation.
+    Texture(GpuTextureFormat),
+    /// Linear presentation with blue stored first.
+    Bgra8Unorm,
+    /// sRGB presentation with blue stored first.
+    Bgra8Srgb,
+    /// Opaque depth storage with at least 24 bits.
+    Depth24Plus,
+    /// Opaque depth storage with eight stencil bits.
+    Depth24PlusStencil8,
+}
+
+/// Effective rendering formats and window transfer capabilities.
+struct GpuTargetInfo {
+    /// Dimensions of the selected subresources in pixels.
+    size: Size,
+    /// Common sample count.
+    samples: u32,
+    /// Actual color formats indexed by fragment output location.
+    colors: [ComOption<GpuTargetFormat>; 4],
+    /// Depth aspect when present.
+    depth: ComOption<GpuTargetFormat>,
+    /// Stencil aspect when present.
+    stencil: ComOption<GpuTargetFormat>,
+    /// Actual presentation image, absent for offscreen targets.
+    presentation: ComOption<GpuTargetFormat>,
+    /// Whether one frame can be captured before presentation.
+    window_capture: GpuSupport,
+    /// Whether the window accepts a blit for presentation.
+    window_blit: GpuSupport,
+}
+
+/// Clear values in the destination's numeric class.
+enum GpuClearColor: u8 {
+    /// Floating-point or normalized storage.
+    Float([f32; 4]),
+    /// Signed integer storage.
+    Sint([i32; 4]),
+    /// Unsigned integer storage.
+    Uint([u32; 4]),
+}
+
+/// Initialization of one aspect at pass entry.
+enum GpuLoad: u8 {
+    /// Preserve the previous initialized version.
+    Load,
+    /// Initialize every pixel with the supplied value.
+    Clear,
+    /// Prior contents are unnecessary. Uncovered pixels must be safe to observe.
+    DontCare,
+}
+
+/// Whether a successful pass leaves readable data.
+enum GpuStore: u8 {
+    /// Keep the new version.
+    Store,
+    /// Invalidate this aspect until initialized again.
+    Discard,
+}
+
+/// Host operations for one color aspect.
+struct GpuColorOps {
+    /// Beginning of the pass.
+    load: GpuLoad,
+    /// End of the pass.
+    store: GpuStore,
+    /// Value used only for Clear.
+    clear: GpuClearColor,
+}
+
+/// Host operations for one depth aspect.
+struct GpuDepthOps {
+    /// Beginning of the pass.
+    load: GpuLoad,
+    /// End of the pass.
+    store: GpuStore,
+    /// Value used only for Clear.
+    clear: f32,
+}
+
+/// Host operations for one stencil aspect.
+struct GpuStencilOps {
+    /// Beginning of the pass.
+    load: GpuLoad,
+    /// End of the pass.
+    store: GpuStore,
+    /// Value used only for Clear.
+    clear: u32,
+}
+
+/// An ordered stream invocation against one immutable target selection.
+struct GpuPassInfo {
+    /// Must match the selected target size exactly.
+    size: Size,
+    /// Caller-selected nonzero identity passed to the stream.
+    invocation: u64,
+    /// Number of blocks to snapshot in order.
+    block_count: u32,
+    /// A value for every occupied color slot and no other slots.
+    colors: [ComOption<GpuColorOps>; 4],
+    /// Required exactly when depth is present.
+    depth: ComOption<GpuDepthOps>,
+    /// Required exactly when stencil is present.
+    stencil: ComOption<GpuStencilOps>,
+}
+
+/// Extended host projection on the exclusive rendering device.
+interface IRenderTargets: IRenderDriverBound {
+    /// Reserve a distinct uninitialized attachment.
+    fn create_attachment(&mut self, desc: GpuAttachmentDesc) -> ComResult<ComArc<IRenderAttachment>, Status>;
+    /// Copy the bounded selections and retain their local storage.
+    fn create_target(&mut self, source: &IRenderTargetSource) -> ComResult<ComArc<IRenderSurface>, Status>;
+    /// Inspect the selected target without acquiring it.
+    fn target_info(&mut self, target: &IRenderSurface) -> ComResult<GpuTargetInfo, Status>;
+    /// Retain the last accepted, stored version with its export rights.
+    fn completed_attachment(&mut self, attachment: &IRenderAttachment) -> ComResult<ComArc<ITexture>, Status>;
+    /// Inspect the immutable snapshot and its exportable usages.
+    fn image_info(&mut self, image: &ITexture) -> ComResult<GpuTextureDesc, Status>;
+    /// Submit one offscreen pass. Use IRenderCompletion on the same device.
+    fn submit_result(&mut self, target: &IRenderSurface, pass: GpuPassInfo, stream: &IRenderStream) -> ComResult<ComBox<IGpuSubmission>, Status>;
+}
+
 /// Trusted operations on the same exclusive device, including starting a CPU frame.
 interface IRenderHost: IRenderEncoder {
     /// Observe completed work and reclaim retired storage before quota-sensitive creation.
@@ -1286,6 +1453,10 @@ struct GpuLimits {
     min_texel_offset: i32,
     /// Inclusive maximum constant spatial texel offset.
     max_texel_offset: i32,
+    /// Maximum pixel width of an explicit RGBA8 target. Zero when unavailable.
+    max_render_width: u32,
+    /// Maximum pixel height of an explicit RGBA8 target. Zero when unavailable.
+    max_render_height: u32,
     /// Simultaneous color attachment slots.
     max_color_targets: u32,
     /// Maximum samples on a user-created image.

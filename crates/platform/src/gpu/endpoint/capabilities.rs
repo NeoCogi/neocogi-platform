@@ -32,6 +32,8 @@ pub(super) fn limits(max_2d: u32) -> GpuLimits {
         max_lod_bias: if cfg!(feature = "extended-rendering") { 2.0 } else { 0.0 },
         min_texel_offset: if cfg!(feature = "extended-rendering") { TextureOp::MIN_OFFSET } else { 0 },
         max_texel_offset: if cfg!(feature = "extended-rendering") { TextureOp::MAX_OFFSET } else { 0 },
+        max_render_width: if cfg!(feature = "extended-rendering") { max_2d } else { 0 },
+        max_render_height: if cfg!(feature = "extended-rendering") { max_2d } else { 0 },
         max_color_targets: 1,
         max_samples: 1,
         max_buffer_bytes: crate::gpu::resource::MAX_BUFFER_BYTES as u64,
@@ -287,6 +289,14 @@ impl IGpuCapabilities for Capabilities {
         if samples == 0 {
             return ComResult::Err(NC_E_INVALID_ARG);
         }
+        #[cfg(feature = "extended-rendering")]
+        if desc.usage.contains(GpuTextureUsage::RENDER_ATTACHMENT) {
+            return match crate::gpu::resource::attachment::validate(GpuAttachmentDesc { texture: desc, samples }, &self.limits) {
+                Ok(()) => ComResult::Ok(GpuSupport::Native),
+                Err(RENDER_E_UNSUPPORTED) => ComResult::Ok(GpuSupport::Unsupported),
+                Err(err) => ComResult::Err(err),
+            };
+        }
         let supplied = desc.update == GpuBufferUpdate::Static;
         match crate::gpu::resource::texture_bytes(desc, supplied) {
             Ok(bytes)
@@ -328,6 +338,17 @@ impl IGpuCapabilities for Capabilities {
         let mip = if crate::gpu::resource::mip::supported(format) { copy } else { no };
         #[cfg(not(feature = "extended-rendering"))]
         let mip = no;
+        #[cfg(not(feature = "extended-rendering"))]
+        let attachment = no;
+        #[cfg(feature = "extended-rendering")]
+        let attachment = if self.limits.max_render_width > 0
+            && self.limits.max_render_height > 0
+            && crate::gpu::resource::attachment::renderable(format, dimension, samples)
+        {
+            GpuSupport::Native
+        } else {
+            no
+        };
         ComResult::Ok(GpuFormatSupport {
             color_bytes_per_sample: 0,
             color_alignment: 1,
@@ -337,8 +358,8 @@ impl IGpuCapabilities for Capabilities {
             } else {
                 sampled
             },
-            attachment: no,
-            blend: no,
+            attachment,
+            blend: attachment,
             mip_generation: mip,
             comparison: if cfg!(feature = "extended-rendering")
                 && format

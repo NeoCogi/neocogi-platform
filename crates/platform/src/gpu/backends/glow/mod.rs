@@ -441,9 +441,8 @@ impl RendererBackend for GLRenderer {
                     width: dimensions.width,
                     height: dimensions.height,
                 })
-            || info.clear().a != 255
         {
-            return Err(FrameError::new("incompatible output driver, extent or clear"));
+            return Err(FrameError::new("incompatible output driver or extent"));
         }
         self.generic.collect().map_err(FrameError::new)?;
         self.generic.retain_target(output.state.clone()).map_err(FrameError::new)?;
