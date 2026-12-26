@@ -53,6 +53,7 @@ The reference is native ES 3.0. Each row identifies a minimum distinguishing tes
 | Explicit RGBA8 pass, shared storage, discard, replacement and sampling earlier snapshots | Native pixels | Native pixels | Native pixels | Pending |
 | Load, partial overwrite, retained source and top-left orientation | Native pixels | Native pixels | Native pixels | Pending |
 | Pitched RGBA8 host readback after overwrite and handle release, including private targets | Native pixels | Native pixels | Native pixels | Pending |
+| Cropped window capture retained past the next present, red/blue corners, midtone and alpha | Native RGBA, read and pack state restored | Pending | Native BGRA, verified RGBA result | Pending |
 | Explicit window pass, depth clear, format inspection and receipt exhaustion | Native pixels and swap count | Native, format change and pre-submit retry | Native | Pending |
 | Offscreen RGBA8 blits, both flips, scaling, partial writes and disjoint copies through aliased surfaces | Native pixels | Native pixels | Emulated, verified pixels | Pending |
 | Sparse color targets, mixed numeric attachments and stencil state | Pending | Pending | Pending | Pending |

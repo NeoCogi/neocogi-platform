@@ -1304,7 +1304,10 @@ fn explicit_window_pass_validates_before_presenting_once() {
             }
         };
         submit(&mut device, GpuPassInfo { depth: ComOption::None, ..pass }, ComOption::None, NC_E_INVALID_ARG);
-        submit(&mut device, pass, ComOption::Some(capture), RENDER_E_UNSUPPORTED);
+        submit(&mut device, pass, ComOption::Some(Rect { width: 0, ..capture }), NC_E_INVALID_ARG);
+        if info.window_capture == GpuSupport::Unsupported {
+            submit(&mut device, pass, ComOption::Some(capture), RENDER_E_UNSUPPORTED);
+        }
         // Even a valid pass must fail before touching presentation when
         // earlier live receipts occupy every submission slot.
         let blockers: Vec<_> = {
@@ -1340,6 +1343,144 @@ fn explicit_window_pass_validates_before_presenting_once() {
                     if n == 0 { [255, 0, 0, 255] } else { [0, 255, 0, 255] }
                 );
             }
+        }
+    }
+}
+
+/// Read the cropped rectangle after another swap, preserving channel order,
+/// encoded midtones, alpha and the frame's original top-left coordinates.
+#[cfg(feature = "extended-rendering")]
+#[test]
+#[ignore = "requires a native display and graphics adapter"]
+fn captured_window_pixels_belong_to_one_presentation() {
+    use crate::render::abi::*;
+    use neocogi_com_sdk::{ComOption, NcOutputBuffer, NC_E_OUT_OF_RANGE, NC_OK};
+    let _session = native_session();
+    let native = window();
+    let mut device = native.device;
+    let surface = device.create_surface(RenderSurfaceDesc::Framebuffer).into_result().unwrap();
+    let info = device
+        .query_mut::<IRenderTargetsAbi>()
+        .unwrap()
+        .target_info(surface.as_com_ref())
+        .into_result()
+        .unwrap();
+    eprintln!("window capture {:?}, presentation {:?}", info.window_capture, info.presentation);
+    #[cfg(feature = "glow")]
+    if info.samples == 1
+        && matches!(
+            info.presentation,
+            ComOption::Some(GpuTargetFormat::Texture(F::Rgba8Unorm | F::Rgba8Srgb | F::Rgb8Unorm | F::Rgb8Srgb))
+        )
+    {
+        assert_eq!(info.window_capture, GpuSupport::Native);
+    }
+    if info.window_capture == GpuSupport::Unsupported {
+        return;
+    }
+    let group = device
+        .create_group(Default::default(), surface.as_com_ref(), color_permissions())
+        .into_result()
+        .unwrap();
+    let resources = group.resources().into_result().unwrap();
+    let rect = Rect { x: 3, y: 9, width: 2, height: 2 };
+    let first = Rect { width: 1, height: 1, ..rect };
+    let last = Rect { x: 4, y: 10, ..first };
+    let blocks = stream(vec![
+        clear_block(&mut device, &resources, first, 0xff0000ff),
+        clear_block(&mut device, &resources, last, 0xffff0000),
+    ]);
+    let pass = GpuPassInfo::window(SIZE, 1, 2, [0., 0.5, 0., 0.25]);
+    let submit = |device: &mut ComBox<IRenderDeviceAbi>, rect| {
+        device
+            .submit_window_result(pass, blocks.as_com_ref(), ComOption::Some(rect))
+            .into_result()
+            .unwrap()
+    };
+    #[cfg(feature = "glow")]
+    let before = crate::platform::window::sdl::gles::SWAPS.get();
+    let failed = submit(&mut device, Rect { y: SIZE.height - 1, ..rect });
+    assert_eq!(failed.status().into_result(), Ok(NC_E_OUT_OF_RANGE.code()));
+    #[cfg(feature = "glow")]
+    let (core, buffer, fbo) = {
+        use glow::HasContext;
+        let core = native.probe.local(&mut device).unwrap().physical().clone();
+        core.current().unwrap();
+        let gl = core.dispatch();
+        // SAFETY: the native test owns this context. Retain an unrelated
+        // read FBO, pack buffer and row layout throughout the transfer.
+        let (buffer, fbo) = unsafe {
+            let buffer = gl.create_buffer().unwrap();
+            let fbo = gl.create_framebuffer().unwrap();
+            gl.bind_framebuffer(glow::READ_FRAMEBUFFER, None);
+            gl.read_buffer(glow::NONE);
+            gl.bind_framebuffer(glow::READ_FRAMEBUFFER, Some(fbo));
+            gl.bind_buffer(glow::PIXEL_PACK_BUFFER, Some(buffer));
+            gl.pixel_store_i32(glow::PACK_ROW_LENGTH, 37);
+            (buffer, fbo)
+        };
+        (core, buffer, fbo)
+    };
+    #[cfg(feature = "glow")]
+    {
+        native.probe.local(&mut device).unwrap().reject_next_capture();
+        let rejected = submit(&mut device, rect);
+        assert_eq!(rejected.status().into_result(), Ok(RENDER_E_BACKEND.code()));
+        assert_eq!(crate::platform::window::sdl::gles::SWAPS.get(), before);
+        assert!(native.probe.pixels(&mut device).unwrap().is_empty());
+    }
+    let work = submit(&mut device, rect);
+    assert_eq!(work.status().into_result(), Ok(NC_OK.code()));
+    #[cfg(feature = "glow")]
+    assert_eq!(crate::platform::window::sdl::gles::SWAPS.get(), before + 1);
+    let empty = stream(vec![]);
+    device
+        .render_window(
+            RenderInfo {
+                size: SIZE,
+                invocation: 2,
+                clear: 0xffffffff,
+                block_count: 0,
+            },
+            empty.as_com_ref(),
+        )
+        .unwrap();
+    let mut queue = device.query_mut::<IRenderCompletionAbi>().unwrap();
+    assert_eq!(queue.wait(work.as_com_ref(), 5_000_000_000).into_result(), Ok(GpuCompletion::Complete));
+    let mut bytes = NcOutputBuffer::new();
+    queue.readback(work.as_com_ref(), bytes.output(0, 16)).into_result().unwrap();
+    let pixels = bytes.as_slice().as_chunks::<4>().0;
+    assert_eq!(pixels[0], [255, 0, 0, 255]);
+    assert_eq!(pixels[3], [0, 0, 255, 255]);
+    assert_eq!(pixels[1], pixels[2]);
+    let ComOption::Some(format) = info.presentation else { unreachable!() };
+    use GpuTextureFormat as F;
+    let green = match format {
+        GpuTargetFormat::Bgra8Srgb | GpuTargetFormat::Texture(F::Rgb8Srgb | F::Rgba8Srgb) => 188u8,
+        _ => 128u8,
+    };
+    let alpha = if matches!(format, GpuTargetFormat::Texture(F::Rgb8Srgb | F::Rgb8Unorm)) {
+        255
+    } else {
+        64
+    };
+    assert_eq!([pixels[1][0], pixels[1][2], pixels[1][3]], [0, 0, alpha]);
+    assert!(pixels[1][1].abs_diff(green) <= 1, "{:?}", pixels[1]);
+    #[cfg(feature = "glow")]
+    {
+        use glow::HasContext;
+        let gl = core.dispatch();
+        // SAFETY: inspect and remove the test's own bindings on the same context.
+        unsafe {
+            assert_eq!(gl.get_parameter_framebuffer(glow::READ_FRAMEBUFFER_BINDING), Some(fbo));
+            assert_eq!(gl.get_parameter_buffer(glow::PIXEL_PACK_BUFFER_BINDING), Some(buffer));
+            assert_eq!(gl.get_parameter_i32(glow::PACK_ROW_LENGTH), 37);
+            gl.bind_framebuffer(glow::READ_FRAMEBUFFER, None);
+            assert_eq!(gl.get_parameter_i32(glow::READ_BUFFER) as u32, glow::NONE);
+            gl.read_buffer(glow::BACK);
+            gl.pixel_store_i32(glow::PACK_ROW_LENGTH, 0);
+            gl.delete_framebuffer(fbo);
+            gl.delete_buffer(buffer);
         }
     }
 }

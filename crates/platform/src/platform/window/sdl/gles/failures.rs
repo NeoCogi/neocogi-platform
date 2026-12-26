@@ -149,12 +149,24 @@ fn import_binds_default_and_failed_swap_is_terminal() {
             "glLineWidth",
             #[cfg(feature = "extended-rendering")]
             "glBlitFramebuffer",
-            #[cfg(feature = "extended-rendering")]
+            #[cfg(any(feature = "extended-rendering", test, feature = "test-support"))]
             "glReadBuffer",
+            #[cfg(any(feature = "extended-rendering", test, feature = "test-support"))]
+            "glBindBuffer",
+            #[cfg(any(feature = "extended-rendering", test, feature = "test-support"))]
+            "glPixelStorei",
+            #[cfg(feature = "extended-rendering")]
+            "glCheckFramebufferStatus",
             #[cfg(feature = "extended-rendering")]
             "glGetFramebufferAttachmentParameteriv",
-            #[cfg(feature = "extended-rendering")]
+            #[cfg(any(feature = "extended-rendering", test, feature = "test-support"))]
             "glReadPixels",
+            #[cfg(feature = "extended-rendering")]
+            "glBufferData",
+            #[cfg(feature = "extended-rendering")]
+            "glGenBuffers",
+            #[cfg(feature = "extended-rendering")]
+            "glDeleteBuffers",
             #[cfg(feature = "extended-rendering")]
             "glMapBufferRange",
             #[cfg(feature = "extended-rendering")]

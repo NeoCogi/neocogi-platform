@@ -70,33 +70,90 @@ impl CompletionFence {
     /// The offscreen texture's row zero is the logical top. Attach it to
     /// a temporary read FBO and preserve the caller's complete pack state.
     pub(crate) fn read_pixels(core: Rc<Core>, image: &Image, read: PixelRead) -> Result<Self, String> {
+        let pixels = Self::allocate(&core, read)?;
+        Self::copy_pixels(core, Some(image), pixels)
+    }
+
+    /// Reserve the PBO and check the default read framebuffer before drawing.
+    /// The returned operation only issues the copy and its completion proof.
+    pub(crate) fn prepare_window(core: Rc<Core>, read: PixelRead) -> Result<impl FnOnce() -> Result<Self, String>, String> {
+        let pixels = Self::allocate(&core, read)?;
+        let restore = bindings::Framebuffer::Read.save(&core)?;
+        // SAFETY: this context owns the default read framebuffer. Preserve
+        // the previous binding even when its completeness check fails.
+        let status = unsafe {
+            let gl = core.dispatch();
+            gl.bind_framebuffer(glow::READ_FRAMEBUFFER, None);
+            let status = gl.check_framebuffer_status(glow::READ_FRAMEBUFFER);
+            restore();
+            status
+        };
+        core.check_error("check default read framebuffer")?;
+        if status != glow::FRAMEBUFFER_COMPLETE {
+            return Err("incomplete window framebuffer".into());
+        }
+        Ok(move || Self::copy_pixels(core, None, pixels))
+    }
+
+    /// Reserve all pack storage, restoring client state even after GL errors.
+    fn allocate(core: &Rc<Core>, read: PixelRead) -> Result<Readback, String> {
         core.current()?;
         let gl = core.dispatch();
-        let rect = read.rect;
-        let names = [glow::PACK_ALIGNMENT, glow::PACK_ROW_LENGTH, glow::PACK_SKIP_ROWS, glow::PACK_SKIP_PIXELS];
-        // SAFETY: the source belongs to this current context. RAII owns all
-        // names before mutation. Restore bindings before propagating errors.
+        let restore = bindings::save_pack(core)?;
+        // SAFETY: tightly packed bytes are bounded by the host result limit.
+        // Ownership begins before any fallible storage operation.
         let pixels = unsafe {
-            let fbo = FramebufferAllocation {
-                core: core.clone(),
-                raw: gl.create_framebuffer()?,
-                _image: image.allocation.clone(),
-            };
             let pixels = Readback {
                 core: core.clone(),
                 pack: gl.create_buffer()?,
                 read,
             };
+            gl.bind_buffer(glow::PIXEL_PACK_BUFFER, Some(pixels.pack));
+            gl.buffer_data_size(glow::PIXEL_PACK_BUFFER, read.packed_len() as i32, glow::STREAM_READ);
+            restore();
+            pixels
+        };
+        core.check_error("reserve capture storage")?;
+        Ok(pixels)
+    }
+
+    /// Select either a private FBO or the back buffer for one asynchronous copy.
+    fn copy_pixels(core: Rc<Core>, image: Option<&Image>, pixels: Readback) -> Result<Self, String> {
+        core.current()?;
+        let gl = core.dispatch();
+        let rect = pixels.read.rect;
+        let names = [glow::PACK_ALIGNMENT, glow::PACK_ROW_LENGTH, glow::PACK_SKIP_ROWS, glow::PACK_SKIP_PIXELS];
+        // SAFETY: the source belongs to this current context. RAII owns all
+        // names before mutation. Restore bindings before propagating errors.
+        unsafe {
+            let fbo = match image {
+                Some(image) => Some((
+                    image,
+                    FramebufferAllocation {
+                        core: core.clone(),
+                        raw: gl.create_framebuffer()?,
+                        _image: image.allocation.clone(),
+                    },
+                )),
+                None => None,
+            };
             let restore_read = bindings::Framebuffer::Read.save(&core)?;
             let restore = bindings::save_pack(&core)?;
             let saved = names.map(|name| gl.get_parameter_i32(name));
-            gl.bind_framebuffer(glow::READ_FRAMEBUFFER, Some(fbo.raw));
-            gl.framebuffer_texture_2d(glow::READ_FRAMEBUFFER, glow::COLOR_ATTACHMENT0, glow::TEXTURE_2D, Some(image.raw), 0);
-            gl.read_buffer(glow::COLOR_ATTACHMENT0);
-            let complete = gl.check_framebuffer_status(glow::READ_FRAMEBUFFER) == glow::FRAMEBUFFER_COMPLETE;
+            let previous = if let Some((image, fbo)) = &fbo {
+                gl.bind_framebuffer(glow::READ_FRAMEBUFFER, Some(fbo.raw));
+                gl.framebuffer_texture_2d(glow::READ_FRAMEBUFFER, glow::COLOR_ATTACHMENT0, glow::TEXTURE_2D, Some(image.raw), 0);
+                gl.read_buffer(glow::COLOR_ATTACHMENT0);
+                None
+            } else {
+                gl.bind_framebuffer(glow::READ_FRAMEBUFFER, None);
+                let previous = gl.get_parameter_i32(glow::READ_BUFFER) as u32;
+                gl.read_buffer(glow::BACK);
+                Some(previous)
+            };
+            let complete = image.is_none() || gl.check_framebuffer_status(glow::READ_FRAMEBUFFER) == glow::FRAMEBUFFER_COMPLETE;
             if complete {
                 gl.bind_buffer(glow::PIXEL_PACK_BUFFER, Some(pixels.pack));
-                gl.buffer_data_size(glow::PIXEL_PACK_BUFFER, read.packed_len() as i32, glow::STREAM_READ);
                 for (name, value) in names.into_iter().zip([1, 0, 0, 0]) {
                     gl.pixel_store_i32(name, value);
                 }
@@ -114,13 +171,15 @@ impl CompletionFence {
                 }
             }
             restore();
+            if let Some(previous) = previous {
+                gl.read_buffer(previous);
+            }
             restore_read();
             core.check_error("copy pixels to pack buffer")?;
             if !complete {
                 return Err("incomplete pixel read framebuffer".into());
             }
-            pixels
-        };
+        }
         let mut fence = Self::insert(core)?;
         fence.pixels = Some(pixels);
         Ok(fence)

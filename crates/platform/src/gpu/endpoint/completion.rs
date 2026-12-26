@@ -252,12 +252,23 @@ impl<B: NativeResources, D: Driver<B>> Device<B, D> {
         };
         let result = (|| {
             let (info, frame) = targets::window_pass(pass)?;
-            if matches!(capture, neocogi_com_sdk::ComOption::Some(_)) {
-                return Err(RENDER_E_UNSUPPORTED.into());
-            }
-            self.submit(SubmissionTarget::Framebuffer, info, stream, Some(frame))?;
-            let fence = self.driver.fence().map_err(failure)?;
-            Ok((transfer::SubmissionFence::standalone(fence), None))
+            let (fence, result) = match capture {
+                neocogi_com_sdk::ComOption::None => {
+                    self.submit(SubmissionTarget::Framebuffer, info, stream, Some(frame), None)?;
+                    (self.driver.fence().map_err(failure)?, None)
+                }
+                neocogi_com_sdk::ComOption::Some(rect) => {
+                    let read = crate::gpu::readback::PixelRead::window(info.size, rect)?;
+                    if read.len > MAX_IMAGE_BYTES.saturating_sub(self.work.pixel_bytes()) {
+                        return Err(RENDER_E_BUSY.into());
+                    }
+                    let mut capture = WindowCapture { read, fence: None };
+                    let bytes = crate::gpu::resource::zeroed(capture.read.len)?;
+                    self.submit(SubmissionTarget::Framebuffer, info, stream, Some(frame), Some(&mut capture))?;
+                    (capture.fence.ok_or(RENDER_E_BACKEND)?, Some(transfer::Readback::Pixels(bytes)))
+                }
+            };
+            Ok((transfer::SubmissionFence::standalone(fence), result))
         })();
         self.work.register(reservation, result)
     }

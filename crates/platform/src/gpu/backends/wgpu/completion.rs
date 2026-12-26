@@ -37,47 +37,106 @@ impl CompletionFence {
     /// Encode one checked rectangle, then request a read mapping. Device
     /// polling drives the callback even when the application stops drawing.
     pub(crate) fn read_pixels(core: Rc<Core>, image: &Image, read: PixelRead) -> Result<Self, String> {
-        let rect = read.rect;
-        let alignment = wgpu::COPY_BYTES_PER_ROW_ALIGNMENT;
-        let stride = (read.row as u32).div_ceil(alignment) * alignment;
-        let (buffer, command) = core.scoped(|| {
-            let buffer = core.device.create_buffer(&wgpu::BufferDescriptor {
-                label: Some("pixel readback"),
-                size: u64::from(stride) * rect.height as u64,
-                usage: wgpu::BufferUsages::COPY_DST | wgpu::BufferUsages::MAP_READ,
-                mapped_at_creation: false,
-            });
-            let mut encoder = core.device.create_command_encoder(&wgpu::CommandEncoderDescriptor::default());
-            encoder.copy_texture_to_buffer(
-                wgpu::TexelCopyTextureInfo {
-                    texture: &image._texture,
-                    mip_level: 0,
-                    origin: wgpu::Origin3d { x: rect.x as u32, y: rect.y as u32, z: 0 },
-                    aspect: wgpu::TextureAspect::All,
-                },
-                wgpu::TexelCopyBufferInfo {
-                    buffer: &buffer,
-                    layout: wgpu::TexelCopyBufferLayout {
-                        offset: 0,
-                        bytes_per_row: Some(stride),
-                        rows_per_image: None,
-                    },
-                },
-                wgpu::Extent3d {
-                    width: rect.width as u32,
-                    height: rect.height as u32,
-                    depth_or_array_layers: 1,
-                },
-            );
-            Ok((buffer, encoder.finish()))
+        let staging = Staging::new(&core, read)?;
+        let command = core.scoped(|| {
+            let mut encoder = core.device.create_command_encoder(&Default::default());
+            staging.record(&mut encoder, &image._texture);
+            Ok(encoder.finish())
         })?;
         let index = core.scoped(|| Ok(core.queue.submit([command]))).inspect_err(|_| core.fail_submission())?;
+        Ok(staging.map(core, index))
+    }
+}
+
+/// A capture borrows just the receipt's fence slot during frame execution.
+pub(crate) struct Capture<'a> {
+    /// Allocated and validated before frame acquisition.
+    pub(super) staging: Staging,
+    /// Receives the proof of the single queue submission containing the copy.
+    pub(super) output: &'a mut Option<CompletionFence>,
+}
+
+impl super::WgpuRenderer {
+    /// Configure native channel order and allocate padded storage before acquisition.
+    pub(crate) fn prepare_capture<'a>(&self, capture: &'a mut crate::gpu::readback::WindowCapture<CompletionFence>) -> Result<Capture<'a>, String> {
+        use wgpu::TextureFormat::*;
+        let read = match self.presentation.config().format {
+            Bgra8Unorm | Bgra8UnormSrgb => capture.read.blue_first(),
+            Rgba8Unorm | Rgba8UnormSrgb => capture.read,
+            _ => return Err("unsupported presentation read format".into()),
+        };
+        Ok(Capture {
+            staging: Staging::new(&self.core, read)?,
+            output: &mut capture.fence,
+        })
+    }
+}
+
+/// The buffer remains unmapped while the command encoder writes to it.
+pub(super) struct Staging {
+    /// Validated region and canonical result layout.
+    read: PixelRead,
+    /// Native row pitch, including copy alignment.
+    stride: u32,
+    /// Private, dedicated transfer destination.
+    buffer: wgpu::Buffer,
+}
+impl Staging {
+    /// Both stored and presentation textures use the same error-scoped allocation.
+    fn new(core: &Core, read: PixelRead) -> Result<Self, String> {
+        let alignment = wgpu::COPY_BYTES_PER_ROW_ALIGNMENT;
+        let stride = (read.row as u32).div_ceil(alignment) * alignment;
+        let size = u64::from(stride) * read.rect.height as u64;
+        if size > core.device.limits().max_buffer_size {
+            return Err("pixel staging exceeds adapter buffer limit".into());
+        }
+        let buffer = core.scoped(|| {
+            Ok(core.device.create_buffer(&wgpu::BufferDescriptor {
+                label: Some("pixel readback"),
+                size,
+                usage: wgpu::BufferUsages::COPY_DST | wgpu::BufferUsages::MAP_READ,
+                mapped_at_creation: false,
+            }))
+        })?;
+        Ok(Self { read, stride, buffer })
+    }
+
+    /// Place the copy after the render pass and before ownership returns to the surface.
+    pub(super) fn record(&self, encoder: &mut wgpu::CommandEncoder, texture: &wgpu::Texture) {
+        let rect = self.read.rect;
+        let stride = self.stride;
+        encoder.copy_texture_to_buffer(
+            wgpu::TexelCopyTextureInfo {
+                texture,
+                mip_level: 0,
+                origin: wgpu::Origin3d { x: rect.x as u32, y: rect.y as u32, z: 0 },
+                aspect: wgpu::TextureAspect::All,
+            },
+            wgpu::TexelCopyBufferInfo {
+                buffer: &self.buffer,
+                layout: wgpu::TexelCopyBufferLayout {
+                    offset: 0,
+                    bytes_per_row: Some(stride),
+                    rows_per_image: None,
+                },
+            },
+            wgpu::Extent3d {
+                width: rect.width as u32,
+                height: rect.height as u32,
+                depth_or_array_layers: 1,
+            },
+        );
+    }
+
+    /// Mapping follows queue submission. The completion object owns its callback.
+    pub(super) fn map(self, core: Rc<Core>, index: wgpu::SubmissionIndex) -> CompletionFence {
+        let Self { read, stride, buffer } = self;
         let (send, ready) = mpsc::channel();
         buffer.slice(..).map_async(wgpu::MapMode::Read, move |result| {
             // Teardown may drop the receiving proof before wgpu delivers this callback.
             let _ = send.send(result);
         });
-        Ok(Self {
+        CompletionFence {
             core,
             index,
             pixels: Some(Readback {
@@ -87,7 +146,7 @@ impl CompletionFence {
                 ready,
                 mapped: None,
             }),
-        })
+        }
     }
 }
 impl Fence for CompletionFence {

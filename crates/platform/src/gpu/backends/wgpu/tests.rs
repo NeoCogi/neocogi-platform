@@ -421,3 +421,18 @@ fn depth_limits(gpu: &mut crate::gpu::testing::TestDevice<Backend>, flags: wgpu:
         assert_eq!(row.comparison, row.sampled);
     }
 }
+
+/// Never request an unadvertised usage or reinterpret a different pixel layout.
+#[cfg(feature = "extended-rendering")]
+#[test]
+fn capture_requires_the_configured_copy_bit_and_byte_color() {
+    use wgpu::{TextureFormat::*, TextureUsages as U};
+    let usage = U::RENDER_ATTACHMENT;
+    for format in [Bgra8Unorm, Bgra8UnormSrgb, Rgba8Unorm, Rgba8UnormSrgb] {
+        assert!(!direct_capture(format, usage));
+        assert!(direct_capture(format, usage | U::COPY_SRC));
+    }
+    for format in [Rgba16Float, Rgb10a2Unorm] {
+        assert!(!direct_capture(format, usage | U::COPY_SRC));
+    }
+}

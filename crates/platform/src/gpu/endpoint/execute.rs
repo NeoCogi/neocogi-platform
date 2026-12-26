@@ -1,6 +1,8 @@
 //! Native GPU execution remains local to this plugin; only construction differs between selected backends.
 use super::*;
-use neocogi_platform::render::{FrameError, RendererBackend, RendererFrame};
+use neocogi_platform::render::{FrameError, RendererBackend};
+#[cfg(not(all(feature = "extended-rendering", feature = "wgpu")))]
+use neocogi_platform::render::RendererFrame;
 
 #[cfg(feature = "glow")]
 pub(crate) use neocogi_platform::gpu::backends::glow::{Backend, Core, GLRenderer as Renderer, Output, PreparedBlock};
@@ -341,11 +343,30 @@ impl Driver<Backend> for Renderer {
     fn execute(
         &mut self,
         prepared: Prepared,
+        #[cfg(feature = "extended-rendering")] capture: Option<&mut WindowCapture<Self::Fence>>,
         #[cfg(all(feature = "glow", any(test, feature = "test-support")))] last_pixels: &mut Vec<u8>,
     ) -> Result<Option<Rc<<Backend as NativeResources>::Image>>, RenderError> {
         let Prepared { frame_info, blocks, target, .. } = prepared;
         #[cfg(feature = "glow")]
         let offscreen = target.is_some();
+        #[cfg(all(feature = "extended-rendering", feature = "vulkan"))]
+        if capture.is_some() {
+            return Err(RENDER_E_UNSUPPORTED.into());
+        }
+        #[cfg(all(feature = "extended-rendering", any(feature = "glow", feature = "webgl")))]
+        let capture = capture
+            .map(|out| {
+                let read = out.read.bottom_left(frame_info.dimensions().height);
+                let copy = CompletionFence::prepare_window(self.core_ref().clone(), read).map_err(FrameError::new)?;
+                #[cfg(all(test, feature = "glow"))]
+                if std::mem::take(&mut self.reject_capture) {
+                    return Err(FrameError::new("injected window staging failure"));
+                }
+                Ok::<_, FrameError>((out, copy))
+            })
+            .transpose()?;
+        #[cfg(all(feature = "extended-rendering", feature = "wgpu"))]
+        let capture = capture.map(|out| self.prepare_capture(out)).transpose().map_err(FrameError::new)?;
         let mut frame = match target {
             #[cfg(feature = "vulkan")]
             None => self.prepared_window_frame(frame_info),
@@ -357,16 +378,36 @@ impl Driver<Backend> for Renderer {
             frame.execute_block(block);
         }
         // Drop abandons; consuming finish alone submits. Vulkan/WGPU also present inside their finish.
+        #[cfg(all(feature = "extended-rendering", feature = "wgpu"))]
+        let completed = frame.finish_frame(capture)?;
+        #[cfg(not(all(feature = "extended-rendering", feature = "wgpu")))]
         let completed = frame.finish()?;
         #[cfg(any(feature = "glow", feature = "webgl"))]
         {
+            #[cfg(feature = "extended-rendering")]
+            if let Some((out, copy)) = capture {
+                out.fence = Some(copy().map_err(FrameError::new)?);
+            }
             #[cfg(all(any(test, feature = "test-support"), feature = "glow"))]
             if !offscreen {
                 use glow::HasContext;
                 last_pixels.resize(prepared.size.width as usize * prepared.size.height as usize * 4, 0);
-                // SAFETY: The complete RGBA output is allocated, and the live native context remains current.
+                let gl = self.core_ref().dispatch();
+                let pack = [glow::PACK_ALIGNMENT, glow::PACK_ROW_LENGTH, glow::PACK_SKIP_ROWS, glow::PACK_SKIP_PIXELS];
+                // SAFETY: the test owns this current native context. Isolate
+                // the probe from client pack buffers, pitches and read FBOs.
                 unsafe {
-                    self.core_ref().dispatch().read_pixels(
+                    let previous = gl.get_parameter_framebuffer(glow::READ_FRAMEBUFFER_BINDING);
+                    let buffer = gl.get_parameter_buffer(glow::PIXEL_PACK_BUFFER_BINDING);
+                    let saved = pack.map(|key| gl.get_parameter_i32(key));
+                    gl.bind_framebuffer(glow::READ_FRAMEBUFFER, None);
+                    let selector = gl.get_parameter_i32(glow::READ_BUFFER);
+                    gl.read_buffer(glow::BACK);
+                    gl.bind_buffer(glow::PIXEL_PACK_BUFFER, None);
+                    for (key, value) in pack.into_iter().zip([1, 0, 0, 0]) {
+                        gl.pixel_store_i32(key, value);
+                    }
+                    gl.read_pixels(
                         0,
                         0,
                         prepared.size.width,
@@ -375,6 +416,12 @@ impl Driver<Backend> for Renderer {
                         glow::UNSIGNED_BYTE,
                         glow::PixelPackData::Slice(Some(last_pixels)),
                     );
+                    for (key, value) in pack.into_iter().zip(saved) {
+                        gl.pixel_store_i32(key, value);
+                    }
+                    gl.bind_buffer(glow::PIXEL_PACK_BUFFER, buffer);
+                    gl.read_buffer(selector as u32);
+                    gl.bind_framebuffer(glow::READ_FRAMEBUFFER, previous);
                 }
             }
             #[cfg(not(target_arch = "wasm32"))]
@@ -455,5 +502,14 @@ impl NativeDevice {
             warm.1 / 100
         );
         Ok(())
+    }
+}
+
+/// Simulate the last failure of native staging before entering a frame.
+#[cfg(all(test, feature = "extended-rendering", feature = "glow"))]
+impl NativeDevice {
+    /// Exercise cleanup of already allocated staging without issuing work.
+    pub(crate) fn reject_next_capture(&mut self) {
+        self.driver.reject_capture = true;
     }
 }

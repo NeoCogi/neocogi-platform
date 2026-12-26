@@ -26,7 +26,7 @@ mod prepared;
 mod transfer;
 use prepared::{ValidatedBlocks, Submission};
 #[cfg(feature = "extended-rendering")]
-use crate::gpu::blit::ColorInit;
+use crate::gpu::{blit::ColorInit, readback::WindowCapture};
 mod resources;
 mod surface;
 #[cfg(feature = "extended-rendering")]
@@ -93,6 +93,7 @@ pub(crate) trait Driver<B: NativeResources>: Sized + 'static {
     fn execute(
         &mut self,
         prepared: Self::Prepared,
+        #[cfg(feature = "extended-rendering")] capture: Option<&mut WindowCapture<Self::Fence>>,
         #[cfg(all(feature = "glow", any(test, feature = "test-support")))] pixels: &mut Vec<u8>,
     ) -> Result<Option<Rc<B::Image>>, RenderError>;
     /// Check the canvas generation before a backing resize.
@@ -222,6 +223,7 @@ impl<B: NativeResources, D: Driver<B>> Device<B, D> {
         info: RenderInfo,
         stream: ComRef<'_, IRenderStreamAbi>,
         #[cfg(feature = "extended-rendering")] explicit: Option<FrameInfo>,
+        #[cfg(feature = "extended-rendering")] capture: Option<&mut WindowCapture<D::Fence>>,
     ) -> Result<Option<Rc<B::Image>>, RenderError> {
         self.render.require_idle()?;
         prepared::validate_info(info)?;
@@ -254,10 +256,7 @@ impl<B: NativeResources, D: Driver<B>> Device<B, D> {
             };
             #[cfg(feature = "extended-rendering")]
             let frame = match explicit {
-                Some(frame) => {
-                    self.driver.window_info(info.size)?;
-                    frame
-                }
+                Some(frame) => frame,
                 None => packed()?,
             };
             #[cfg(not(feature = "extended-rendering"))]
@@ -268,8 +267,19 @@ impl<B: NativeResources, D: Driver<B>> Device<B, D> {
                 #[cfg(feature = "extended-rendering")]
                 None,
             )?;
+            // Vulkan may replace the swapchain during preparation. Validate
+            // against that generation before acquiring or executing anything.
+            #[cfg(feature = "extended-rendering")]
+            if explicit.is_some() {
+                let current = self.driver.window_info(info.size)?;
+                if capture.is_some() && current.window_capture == GpuSupport::Unsupported {
+                    return Err(RENDER_E_UNSUPPORTED.into());
+                }
+            }
             self.driver.execute(
                 prepared,
+                #[cfg(feature = "extended-rendering")]
+                capture,
                 #[cfg(all(feature = "glow", any(test, feature = "test-support")))]
                 &mut self.last_pixels,
             )
@@ -323,6 +333,8 @@ impl<B: NativeResources, D: Driver<B>> IRenderDevice for Device<B, D> {
                 SubmissionTarget::Framebuffer,
                 info,
                 stream,
+                #[cfg(feature = "extended-rendering")]
+                None,
                 #[cfg(feature = "extended-rendering")]
                 None,
             )
@@ -432,6 +444,8 @@ impl<B: NativeResources, D: Driver<B>> IRenderHost for Device<B, D> {
                     SubmissionTarget::Exact(&target),
                     info,
                     stream,
+                    #[cfg(feature = "extended-rendering")]
+                    None,
                     #[cfg(feature = "extended-rendering")]
                     None,
                 )?

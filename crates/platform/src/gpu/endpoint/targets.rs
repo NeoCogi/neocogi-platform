@@ -100,6 +100,7 @@ fn execute_offscreen<B: NativeResources, D: Driver<B>>(
     let image = driver
         .execute(
             prepared,
+            None,
             #[cfg(all(feature = "glow", any(test, feature = "test-support")))]
             last_pixels,
         )?

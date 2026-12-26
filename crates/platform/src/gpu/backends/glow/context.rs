@@ -343,12 +343,24 @@ impl Core {
             ("glLineWidth", std::ptr::null()),
             #[cfg(feature = "extended-rendering")]
             ("glBlitFramebuffer", std::ptr::null()),
-            #[cfg(feature = "extended-rendering")]
+            #[cfg(any(feature = "extended-rendering", test, feature = "test-support"))]
             ("glReadBuffer", std::ptr::null()),
+            #[cfg(any(feature = "extended-rendering", test, feature = "test-support"))]
+            ("glBindBuffer", std::ptr::null()),
+            #[cfg(any(feature = "extended-rendering", test, feature = "test-support"))]
+            ("glPixelStorei", std::ptr::null()),
+            #[cfg(feature = "extended-rendering")]
+            ("glCheckFramebufferStatus", std::ptr::null()),
             #[cfg(feature = "extended-rendering")]
             ("glGetFramebufferAttachmentParameteriv", std::ptr::null()),
-            #[cfg(feature = "extended-rendering")]
+            #[cfg(any(feature = "extended-rendering", test, feature = "test-support"))]
             ("glReadPixels", std::ptr::null()),
+            #[cfg(feature = "extended-rendering")]
+            ("glBufferData", std::ptr::null()),
+            #[cfg(feature = "extended-rendering")]
+            ("glGenBuffers", std::ptr::null()),
+            #[cfg(feature = "extended-rendering")]
+            ("glDeleteBuffers", std::ptr::null()),
             #[cfg(feature = "extended-rendering")]
             ("glMapBufferRange", std::ptr::null()),
         ];

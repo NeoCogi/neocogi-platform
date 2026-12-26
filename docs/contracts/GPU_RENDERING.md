@@ -857,7 +857,32 @@ The window has no preserved history. Color must use `Store` and depth must
 use `Discard`. Both loads accept `Clear` or `DontCare`. The latter initializes
 color to zero or depth to one. `Load` fails with `RENDER_E_STATE`.
 Only color slot zero and depth are available. Stencil is unavailable.
-The capture and blit fields currently report `Unsupported` for windows.
+
+To capture a frame, check `target_info` on the window before submitting.
+Pass `ComOption::Some(rect)` to `submit_window_result` if `window_capture`
+is supported. Supply a nonempty top-left rectangle in drawable pixels.
+The driver checks the selected surface again after preparing the frame.
+An unavailable copy returns `RENDER_E_UNSUPPORTED` before acquisition.
+The renderer reserves both the host result and private transfer storage
+before acquisition or drawing. wgpu records the copy in the render
+encoder after the pass and tracks that submission's index. GLES reads
+the back buffer into a preallocated pixel pack buffer before swapping.
+The same frame draws, copies and presents once. No front-buffer history
+is required. A subsequent presentation cannot change the saved bytes.
+
+After the receipt completes, use `IRenderCompletion::readback` on that
+receipt. The result contains exactly `4 * width * height` bytes of RGBA8
+in top-left order. Raw sRGB values stay encoded. Alpha is linear and
+reads as 255 on an opaque RGB buffer. The same 64 MiB result budget
+covers window capture and offscreen reads together.
+
+GLES supports direct capture from single-sampled RGB8 and RGBA8
+default buffers, including their sRGB variants. wgpu requests `COPY_SRC`
+only on advertised RGBA8 or BGRA8 surfaces with that usage and reorders
+BGRA bytes after mapping. Other window formats and the standalone Vulkan
+driver currently report capture as unsupported. Window blits remain
+unavailable independently of capture.
+
 The compact interface returns `RENDER_E_UNSUPPORTED` for explicit passes.
 Both profiles support the ordinary `render_window` helper.
 

@@ -232,6 +232,9 @@ pub struct GLRenderer {
     /// Exercise begin rollback after the array has been acquired.
     #[cfg(test)]
     fail_begin: bool,
+    /// Fail after reserving the PBO and before any drawing or swap.
+    #[cfg(all(test, feature = "extended-rendering", feature = "glow"))]
+    pub(crate) reject_capture: bool,
     /// Exclusive current target; only this native implementation constructs it.
     target: DrawTarget,
     /// Prepared/completed work plus the one retirement receiver belong to this existing driver.
@@ -258,6 +261,8 @@ impl GLRenderer {
             incomplete_output: false,
             #[cfg(test)]
             fail_begin: false,
+            #[cfg(all(test, feature = "extended-rendering", feature = "glow"))]
+            reject_capture: false,
             target: DrawTarget::Window,
             generic,
         }
@@ -315,12 +320,14 @@ impl GLRenderer {
             24.. => T::Depth24Plus,
             _ => return Err(RENDER_E_UNSUPPORTED),
         };
-        Ok(crate::gpu::resource::attachment::window_info(
-            size,
-            T::Texture(color),
-            depth,
-            samples.max(1) as u32,
-        ))
+        let mut info = crate::gpu::resource::attachment::window_info(size, T::Texture(color), depth, samples.max(1) as u32);
+        // Fixed-point color buffers permit RGBA/UNSIGNED_BYTE even when
+        // the implementation prefers a different native read pair. Only
+        // advertise exact single-sample byte results, including opaque alpha.
+        if info.samples == 1 && matches!(color, F::Rgba8Unorm | F::Rgba8Srgb | F::Rgb8Unorm | F::Rgb8Srgb) {
+            info.window_capture = crate::gpu::abi::GpuSupport::Native;
+        }
+        Ok(info)
     }
     /// Realizes exact immutable objects, checking driver ownership even for empty/clear-only blocks.
     pub fn prepare_block(&mut self, block: &crate::gpu::record::Block<Backend>, offscreen: bool) -> Result<PreparedBlock, String> {

@@ -685,7 +685,7 @@ impl Executor {
         if self.uploads.is_empty() {
             return Ok(());
         }
-        self.submit(None, Vec::new(), Vec::new(), capacity)
+        self.submit(None, Vec::new(), Vec::new(), capacity).map(|_| ())
     }
     /// One fallible queue boundary owns every actual resource before submit, including queued writes.
     /// A scoped submit failure is terminal for this compatible core, without evicting version slots.
@@ -695,7 +695,7 @@ impl Executor {
         blocks: Vec<PreparedBlock>,
         attachments: Vec<Rc<Image>>,
         capacity: Vec<CommandCharge>,
-    ) -> Result<(), String> {
+    ) -> Result<wgpu::SubmissionIndex, String> {
         self.core.check()?;
         self.reserve_submission()?;
         let done = Arc::new(AtomicBool::new(false));
@@ -712,7 +712,7 @@ impl Executor {
         #[cfg(test)]
         let failure = std::mem::take(&mut self.submit_failure);
         let result = core.scoped(|| {
-            core.queue.submit(command);
+            let submission = core.queue.submit(command);
             #[cfg(test)]
             if failure {
                 // This reaches WGPU's actual queue-submit validation, after valid native work.
@@ -734,7 +734,7 @@ impl Executor {
                 core.queue.submit(Some(encoder.finish()));
             }
             core.queue.on_submitted_work_done(move || callback.store(true, Ordering::Release));
-            Ok(())
+            Ok(submission)
         });
         if result.is_err() {
             self.submitted[index].completion = Completion::Uncertain;

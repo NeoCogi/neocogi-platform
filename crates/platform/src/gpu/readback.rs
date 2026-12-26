@@ -2,6 +2,15 @@
 use super::abi::*;
 use neocogi_com_sdk::{NcStatus, NC_E_INVALID_ARG, NC_E_OUT_OF_RANGE};
 
+/// A single requested window copy. Keep the native fence beside the
+/// current submission until presentation and cleanup have both succeeded.
+pub(crate) struct WindowCapture<F> {
+    /// Validated rectangle with tightly packed, top-left RGBA8 output.
+    pub(crate) read: PixelRead,
+    /// Filled by the presenting backend after recording the copy.
+    pub(crate) fence: Option<F>,
+}
+
 /// A single, nonempty RGBA8 rectangle. Native scratch rows may have a
 /// different pitch. Only active bytes are ever exposed to a caller.
 #[derive(Clone, Copy, Debug)]
@@ -16,6 +25,10 @@ pub(crate) struct PixelRead {
     pitch: usize,
     /// Exclusive end of the final active row.
     pub(crate) len: usize,
+    /// Read source rows in descending order for the default GL framebuffer.
+    invert: bool,
+    /// The native copy retains a BGRA presentation format.
+    bgra: bool,
 }
 impl PixelRead {
     /// Reuse the texture footprint checks, including slice pitch and
@@ -43,7 +56,32 @@ impl PixelRead {
             offset: layout.offset as usize,
             pitch: if rect.height == 1 { footprint.row_data } else { layout.row_bytes } as usize,
             len: footprint.image_end as usize,
+            invert: false,
+            bgra: false,
         })
+    }
+
+    /// Presentation readback always returns a tight result starting at byte zero.
+    pub(crate) fn window(size: Size, rect: Rect) -> Result<Self, NcStatus> {
+        if rect.width <= 0 || rect.height <= 0 {
+            return Err(NC_E_INVALID_ARG);
+        }
+        Self::new(size, rect, GpuImageLayout::tightly_packed(rect.width as u64 * 4, rect.height as u32)?)
+    }
+
+    /// Convert the origin and the row traversal together, keeping offsets logical.
+    #[cfg(any(test, feature = "glow", feature = "webgl"))]
+    pub(crate) fn bottom_left(mut self, height: i32) -> Self {
+        self.rect.y = height - self.rect.y - self.rect.height;
+        self.invert = true;
+        self
+    }
+
+    /// A raw BGRA transfer preserves stored RGB encoding and linear alpha.
+    #[cfg(any(test, feature = "wgpu"))]
+    pub(crate) fn blue_first(mut self) -> Self {
+        self.bgra = true;
+        self
     }
 
     /// Byte count for native copies into a tightly packed allocation.
@@ -58,8 +96,16 @@ impl PixelRead {
         if stride < self.row || source.len() / stride < self.rect.height as usize || dst.len() != self.len {
             return Err("invalid native readback storage".into());
         }
-        for (out, input) in dst[self.offset..].chunks_mut(self.pitch).zip(source.chunks_exact(stride)) {
-            out[..self.row].copy_from_slice(&input[..self.row]);
+        let height = self.rect.height as usize;
+        for (y, out) in dst[self.offset..].chunks_mut(self.pitch).enumerate() {
+            let start = if self.invert { height - 1 - y } else { y } * stride;
+            let active = &mut out[..self.row];
+            active.copy_from_slice(&source[start..start + self.row]);
+            if self.bgra {
+                for pixel in active.as_chunks_mut::<4>().0 {
+                    pixel.swap(0, 2);
+                }
+            }
         }
         Ok(())
     }
@@ -68,6 +114,24 @@ impl PixelRead {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// Keep cropped rows, channel order, stored midtones and alpha exact.
+    #[test]
+    fn capture_converts_only_native_row_and_channel_order() {
+        let size = Size { width: 8, height: 7 };
+        let rect = Rect { x: 4, y: 1, width: 1, height: 2 };
+        let read = PixelRead::window(size, rect).unwrap();
+        let src = [17, 127, 255, 30, 0, 0, 0, 0, 255, 63, 5, 190, 0, 0, 0, 0];
+        let mut dst = [0; 8];
+        read.blue_first().pack(&src, 8, &mut dst).unwrap();
+        assert_eq!(dst, [255, 127, 17, 30, 5, 63, 255, 190]);
+        let gl = read.bottom_left(size.height);
+        assert_eq!(gl.rect.y, 4);
+        gl.pack(&src, 8, &mut dst).unwrap();
+        assert_eq!(dst, [255, 63, 5, 190, 17, 127, 255, 30]);
+        assert!(PixelRead::window(size, Rect { width: 0, ..rect }).is_err());
+        assert!(PixelRead::window(size, Rect { y: 6, ..rect }).is_err());
+    }
 
     /// Validate both the native staging interval and the exact caller view.
     #[test]

@@ -344,6 +344,13 @@ fn presentation_color(format: wgpu::TextureFormat) -> Option<crate::gpu::abi::Gp
     })
 }
 
+/// Direct copies need configured surface usage and an exact four-byte format.
+#[cfg(feature = "extended-rendering")]
+fn direct_capture(format: wgpu::TextureFormat, usage: wgpu::TextureUsages) -> bool {
+    use wgpu::TextureFormat::*;
+    usage.contains(wgpu::TextureUsages::COPY_SRC) && matches!(format, Bgra8Unorm | Bgra8UnormSrgb | Rgba8Unorm | Rgba8UnormSrgb)
+}
+
 /// Select only advertised formats while preserving the existing non-sRGB attachment policy.
 /// A naming-compatible partner is not necessarily supported by the actual surface.
 fn surface_format(formats: &[wgpu::TextureFormat]) -> Result<wgpu::TextureFormat, String> {
@@ -371,7 +378,12 @@ impl WgpuRenderer {
         use crate::gpu::abi::{GpuTargetFormat as T, RENDER_E_UNSUPPORTED, RENDER_E_BACKEND};
         self.core.check().map_err(|_| RENDER_E_BACKEND)?;
         let color = presentation_color(self.presentation.config().format).ok_or(RENDER_E_UNSUPPORTED)?;
-        Ok(crate::gpu::resource::attachment::window_info(size, color, T::Depth24Plus, 1))
+        let mut info = crate::gpu::resource::attachment::window_info(size, color, T::Depth24Plus, 1);
+        let config = self.presentation.config();
+        if direct_capture(config.format, config.usage) {
+            info.window_capture = crate::gpu::abi::GpuSupport::Native;
+        }
+        Ok(info)
     }
 
     /// Every acquisition owns its diagnostics, including an unexpected native NotConfigured result.
@@ -507,7 +519,12 @@ impl WgpuRenderer {
             .get_default_config(&adapter, width.max(1), height.max(1))
             .ok_or_else(|| "surface is not supported by adapter".to_string())?;
         // Retain the output transfer policy using a format the surface actually offers.
-        config.format = surface_format(&surface.get_capabilities(&adapter).formats)?;
+        let capabilities = surface.get_capabilities(&adapter);
+        config.format = surface_format(&capabilities.formats)?;
+        #[cfg(feature = "extended-rendering")]
+        if direct_capture(config.format, capabilities.usages) {
+            config.usage |= wgpu::TextureUsages::COPY_SRC;
+        }
         let depth_target = Self::configure_target(&core, &surface, &config)?;
         let generic = generic::Executor::new(core.clone());
         let renderer = Self {
@@ -570,12 +587,24 @@ impl WgpuRenderer {
         self.commands.clear();
     }
     /// Owns WGPU diagnostics before publishing an output or presenting a native frame.
-    fn finish(&mut self, target: FrameTarget) -> Result<Option<Rc<Image>>, FrameError> {
+    fn finish(
+        &mut self,
+        target: FrameTarget,
+        #[cfg(feature = "extended-rendering")] capture: Option<completion::Capture<'_>>,
+    ) -> Result<Option<Rc<Image>>, FrameError> {
         self.core.check().map_err(FrameError::new)?;
         let core = self.core.clone();
         let mut present = None;
         let result = core
-            .scoped(|| self.finish_target(target, &mut present).map_err(|error| error.to_string()))
+            .scoped(|| {
+                self.finish_target(
+                    target,
+                    &mut present,
+                    #[cfg(feature = "extended-rendering")]
+                    capture,
+                )
+                .map_err(|error| error.to_string())
+            })
             .map_err(FrameError::new)?;
         if let Some(frame) = present {
             self.present(frame)?;
@@ -607,7 +636,12 @@ impl WgpuRenderer {
     }
 
     /// Retains actual attachment and blocks before uncertain submit, even for a clear-only frame.
-    fn finish_target(&mut self, target: FrameTarget, present: &mut Option<wgpu::SurfaceTexture>) -> Result<Option<Rc<Image>>, FrameError> {
+    fn finish_target(
+        &mut self,
+        target: FrameTarget,
+        present: &mut Option<wgpu::SurfaceTexture>,
+        #[cfg(feature = "extended-rendering")] capture: Option<completion::Capture<'_>>,
+    ) -> Result<Option<Rc<Image>>, FrameError> {
         let view = match &target {
             FrameTarget::Window(frame) => frame.texture.create_view(&Default::default()),
             FrameTarget::Texture(output) => output.image.view.clone(),
@@ -656,10 +690,24 @@ impl WgpuRenderer {
             #[cfg(feature = "extended-rendering")]
             blit,
         )?;
+        #[cfg(feature = "extended-rendering")]
+        if let Some(request) = &capture {
+            let FrameTarget::Window(frame) = &target else {
+                return Err(FrameError::new("window capture requires a surface"));
+            };
+            request.staging.record(&mut encoder, &frame.texture);
+        }
         let blocks = std::mem::take(&mut self.commands);
-        self.generic
+        let index = self
+            .generic
             .submit(Some(encoder.finish()), blocks, attachments, Vec::new())
             .map_err(FrameError::new)?;
+        #[cfg(feature = "extended-rendering")]
+        if let Some(request) = capture {
+            *request.output = Some(request.staging.map(self.core.clone(), index));
+        }
+        #[cfg(not(feature = "extended-rendering"))]
+        let _ = index;
         match target {
             FrameTarget::Window(frame) => {
                 *present = Some(frame);
@@ -756,6 +804,22 @@ pub struct WgpuFrame<'a> {
     error: Option<FrameError>,
 }
 impl WgpuFrame<'_> {
+    /// Transfer an optional capture to the same terminal path as ordinary draws.
+    pub(crate) fn finish_frame(
+        mut self,
+        #[cfg(feature = "extended-rendering")] capture: Option<completion::Capture<'_>>,
+    ) -> Result<Option<Rc<Image>>, FrameError> {
+        if let Some(error) = self.error.take() {
+            return Err(error);
+        }
+        let target = self.target.take().expect("active frame has an explicit target");
+        self.backend.finish(
+            target,
+            #[cfg(feature = "extended-rendering")]
+            capture,
+        )
+    }
+
     /// Retains realized blocks at their original painter positions without UI-specific batching.
     pub fn execute_block(&mut self, block: &PreparedBlock) {
         if self.error.is_some() {
@@ -774,12 +838,11 @@ impl WgpuFrame<'_> {
 impl RendererFrame for WgpuFrame<'_> {
     type Image = Rc<Image>;
     /// Submit the whole selected target and observe all native error scopes before presentation.
-    fn finish(mut self) -> Result<Option<Rc<Image>>, FrameError> {
-        if let Some(error) = self.error.take() {
-            return Err(error);
-        }
-        let target = self.target.take().expect("active frame has an explicit target");
-        self.backend.finish(target)
+    fn finish(self) -> Result<Option<Rc<Image>>, FrameError> {
+        self.finish_frame(
+            #[cfg(feature = "extended-rendering")]
+            None,
+        )
     }
 }
 impl Drop for WgpuFrame<'_> {

@@ -76,7 +76,12 @@ impl<B: NativeResources> Driver<B> for Cpu<B> {
     ) -> Result<(), RenderError> {
         Err(RENDER_E_BACKEND.into())
     }
-    fn execute(&mut self, _: (), #[cfg(feature = "glow")] _: &mut Vec<u8>) -> Result<Option<Rc<B::Image>>, RenderError> {
+    fn execute(
+        &mut self,
+        _: (),
+        #[cfg(feature = "extended-rendering")] _: Option<&mut WindowCapture<Self::Fence>>,
+        #[cfg(feature = "glow")] _: &mut Vec<u8>,
+    ) -> Result<Option<Rc<B::Image>>, RenderError> {
         Err(RENDER_E_BACKEND.into())
     }
     #[cfg(target_arch = "wasm32")]
