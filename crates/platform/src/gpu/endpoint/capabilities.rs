@@ -1,0 +1,81 @@
+//! Freeze the renderer's usable subset at device creation. A capability report
+//! contains values only and remains readable after its device has shut down.
+use super::*;
+use neocogi_com_sdk::NC_E_OUT_OF_RANGE;
+
+/// These are ceilings of the current portable layout and compiler. A backend
+/// with more hardware slots cannot expose them until the writer can address them.
+pub(super) fn limits(max_2d: u32) -> GpuLimits {
+    GpuLimits {
+        attributes: 16,
+        streams: 8,
+        max_stride: 252,
+        max_element_index: (1 << 24) - 1,
+        textures_per_stage: 4,
+        uniform_blocks_per_stage: 4,
+        total_bindings: 16,
+        uniform_bytes: 16 * 1024,
+        uniform_alignment: 256,
+        // A 1-pixel high RGBA8 image must still fit the allocation policy.
+        max_2d: max_2d.min((MAX_IMAGE_BYTES / 4) as u32),
+        max_color_targets: 1,
+        max_samples: 1,
+        max_buffer_bytes: crate::gpu::resource::MAX_BUFFER_BYTES as u64,
+        max_texture_bytes: MAX_IMAGE_BYTES as u64,
+    }
+}
+
+/// Callers retain their own rules for empty dimensions. Surface suspension
+/// permits a zero dimension, but the other side must still fit the hardware.
+pub(super) fn check_extent(limits: &GpuLimits, size: Size) -> Result<(), NcStatus> {
+    if size.width < 0 || size.height < 0 {
+        return Err(NC_E_INVALID_ARG);
+    }
+    if size.width.max(size.height) as u32 > limits.max_2d {
+        return Err(NC_E_OUT_OF_RANGE);
+    }
+    Ok(())
+}
+
+impl<B: NativeResources, D: Driver<B>> Device<B, D> {
+    /// Check dimensions before calling application data providers or allocating storage.
+    pub(super) fn check_texture_size(&self, size: Size) -> Result<(), NcStatus> {
+        check_extent(&self.limits, size)
+    }
+}
+
+#[com_object(persist = false, interfaces(IGpuCapabilities))]
+/// Owned projection of the same limits used for resource admission.
+struct Capabilities {
+    /// Snapshot only. No back-reference to the physical GPU or execution state.
+    limits: GpuLimits,
+}
+
+/// Project on request so users that never inspect capabilities pay no COM allocation.
+pub(super) fn export(limits: GpuLimits) -> Result<ComArc<IGpuCapabilitiesAbi>, NcStatus> {
+    ComArc::try_new(Capabilities { limits })
+}
+
+impl IGpuCapabilities for Capabilities {
+    fn limits(&self) -> ComResult<GpuLimits, NcStatus> {
+        ComResult::Ok(self.limits)
+    }
+
+    fn feature(&self, feature: GpuFeature) -> ComResult<GpuSupport, NcStatus> {
+        // The optional operations are not exposed by the current portable command set.
+        // Keep malformed integer tags distinct from recognized but unavailable requests.
+        if feature.0 > GpuFeature::MixedAttachmentBlend.0 {
+            return ComResult::Err(neocogi_com_sdk::NC_E_INVALID_TAG);
+        }
+        ComResult::Ok(GpuSupport::Unsupported)
+    }
+
+    fn topology(&self, topology: GpuPrimitiveTopology) -> ComResult<GpuSupport, NcStatus> {
+        use GpuPrimitiveTopology as T;
+        match topology {
+            T::Triangles => ComResult::Ok(GpuSupport::Native),
+            T::Points | T::Lines | T::LineStrip | T::LineLoop | T::TriangleStrip | T::TriangleFan => ComResult::Ok(GpuSupport::Unsupported),
+            _ => ComResult::Err(neocogi_com_sdk::NC_E_INVALID_TAG),
+        }
+    }
+}

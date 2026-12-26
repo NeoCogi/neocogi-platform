@@ -13,8 +13,9 @@ the compositor and runtime schemas together with their implementations.
 The separate 0.4 UI contracts cannot consume a 0.5 platform object.
 
 1. Borrow `IRenderHost` from the device for maintenance, surface selection,
-   group creation, atlas import and texture preparation. Select color writes,
-   updates and imports for the overlay and disable depth operations. Begin
+   group creation, atlas import and texture preparation. Select color slot zero
+   (`color_slots: 1`), color writes, updates and imports for the overlay. Leave
+   depth, stencil, queries, feedback and explicit transfers disabled. Begin
    one recording frame and return the host borrow.
 2. Borrow `IRenderEncoder` from the same owner. Lend the encoder and the
    frame to the compositor. It opens one view per contribution and lends

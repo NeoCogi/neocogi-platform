@@ -46,13 +46,14 @@ fn group(
 #[test]
 fn clear_permissions_are_independent_and_enforced_through_recording_calls() {
     let mut device = device();
-    for color in [false, true] {
+    for (color, color_slots) in [(false, 0), (false, 1), (true, 0), (true, 1)] {
         for depth in [false, true] {
             let target = surface(&mut device, RenderSurfaceKind::Framebuffer).unwrap();
             let (_owner, resources) = group(
                 &mut device,
                 target,
                 RenderGroupPermissions {
+                    color_slots,
                     clear_color: color,
                     clear_depth: depth,
                     ..RenderGroupPermissions::none()
@@ -67,7 +68,7 @@ fn clear_permissions_are_independent_and_enforced_through_recording_calls() {
                 } else {
                     device.clear_color(view.as_com_mut(), 0xff123456)
                 };
-                let allowed = if test_depth { depth } else { color };
+                let allowed = if test_depth { depth } else { color && color_slots != 0 };
                 assert_eq!(result.into_result(), if allowed { Ok(()) } else { Err(RENDER_E_PERMISSION) });
                 if allowed {
                     device.end_view(view.as_com_mut()).into_result().unwrap();
@@ -178,8 +179,9 @@ fn pipeline_color_write_depth_write_and_depth_read_permissions_are_separate() {
   (fragment fs () (returns vec4 (location 0)) (return (vec4 1.0))))"#
             .to_vec(),
     );
-    for permission in 0..8 {
+    for permission in 0..16 {
         let permissions = RenderGroupPermissions {
+            color_slots: (permission >> 3) & 1,
             write_color: permission & 1 != 0,
             write_depth: permission & 2 != 0,
             read_depth: permission & 4 != 0,
@@ -216,7 +218,7 @@ fn pipeline_color_write_depth_write_and_depth_read_permissions_are_separate() {
             .source()
             .unwrap();
             let pipeline = device.create_pipeline(resources.as_com_ref(), description.as_com_ref(), vertex.as_com_ref(), fragment.as_com_ref());
-            if requested & !permission == 0 {
+            if requested & !permission == 0 && (requested & 1 == 0 || permissions.color_slots != 0) {
                 assert!(pipeline.into_result().is_ok(), "permissions={permission}, requested={requested}");
             } else {
                 assert!(
@@ -336,4 +338,62 @@ fn denied_upload_preserves_initialized_storage_and_logical_capacity() {
             .as_slice(),
         &[0; 4]
     );
+}
+
+/// Attachment slots constrain the two independent color permissions. Future
+/// optional rights must require explicit delegation on both default paths.
+#[test]
+fn additional_group_rights_and_resource_limits_are_bounded_at_creation() {
+    use neocogi_com_sdk::NC_E_OUT_OF_RANGE;
+    let mut device = device();
+    let deny = RenderGroupPermissions::none();
+    let ordinary = RenderGroupPermissions::default();
+    assert_eq!((deny.color_slots, ordinary.color_slots), (0, 1));
+    for p in [deny, ordinary] {
+        assert!(!p.read_stencil && !p.write_stencil && !p.clear_stencil);
+        assert!(!p.allow_queries && !p.allow_feedback && !p.allow_transfers);
+    }
+    let defaults = RenderGroupLimits::default();
+    assert_eq!((defaults.query_count, defaults.feedback_bytes, defaults.transfer_bytes), (0, 0, 0));
+    for kind in [RenderSurfaceKind::Framebuffer, RenderSurfaceKind::Image] {
+        let target = surface(&mut device, kind).unwrap();
+        for permissions in [
+            RenderGroupPermissions { color_slots: 2, ..deny },
+            RenderGroupPermissions { color_slots: 0x80, ..deny },
+            RenderGroupPermissions { read_stencil: true, ..deny },
+            RenderGroupPermissions { write_stencil: true, ..deny },
+            RenderGroupPermissions { clear_stencil: true, ..deny },
+        ] {
+            assert!(matches!(
+                device.create_group(defaults, target.as_com_ref(), permissions),
+                ComResult::Err(NC_E_INVALID_ARG)
+            ));
+        }
+        let maximum = RenderGroupLimits {
+            query_count: 65_536,
+            feedback_bytes: defaults.live_bytes,
+            transfer_bytes: defaults.live_bytes,
+            ..defaults
+        };
+        let _valid = device.create_group(maximum, target.as_com_ref(), deny).into_result().unwrap();
+        for invalid in [
+            RenderGroupLimits {
+                query_count: maximum.query_count + 1,
+                ..maximum
+            },
+            RenderGroupLimits {
+                feedback_bytes: maximum.live_bytes + 1,
+                ..maximum
+            },
+            RenderGroupLimits {
+                transfer_bytes: maximum.live_bytes + 1,
+                ..maximum
+            },
+        ] {
+            assert!(matches!(
+                device.create_group(invalid, target.as_com_ref(), deny),
+                ComResult::Err(NC_E_OUT_OF_RANGE)
+            ));
+        }
+    }
 }

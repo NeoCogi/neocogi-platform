@@ -34,6 +34,9 @@ pub const RENDER_E_PERMISSION: NcStatus = NcStatus::from_code(-1006);
 /// drawable size and record a new frame for the recovered presentation path.
 pub const RENDER_E_WINDOW_RETRY: NcStatus = NcStatus::from_code(-1007);
 
+/// A valid operation has no exact implementation on this device or build.
+pub const RENDER_E_UNSUPPORTED: NcStatus = NcStatus::from_code(-1008);
+
 impl GpuBufferDesc {
     /// Derives binding authority from the shape, avoiding a contradictory role field.
     pub fn role(self) -> GpuBufferRole {
@@ -88,6 +91,9 @@ impl Default for RenderGroupLimits {
             frame_indices: 64 * 1024 * 1024,
             live_views: 256,
             stack_depth: 64,
+            query_count: 0,
+            feedback_bytes: 0,
+            transfer_bytes: 0,
         }
     }
 }
@@ -104,6 +110,13 @@ impl RenderGroupPermissions {
             write_resources: false,
             import_images: false,
             initialize_depth: false,
+            read_stencil: false,
+            write_stencil: false,
+            clear_stencil: false,
+            color_slots: 0,
+            allow_queries: false,
+            allow_feedback: false,
+            allow_transfers: false,
         }
     }
 }
@@ -121,6 +134,8 @@ impl Default for RenderGroupPermissions {
             write_resources: true,
             import_images: false,
             initialize_depth: true,
+            color_slots: 1,
+            ..Self::none()
         }
     }
 }

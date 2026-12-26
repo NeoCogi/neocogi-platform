@@ -63,6 +63,11 @@ impl<B: NativeResources> SurfaceTarget<B> {
     /// An initial depth clear requires clear permission; every depth operation requires an attachment.
     /// These checks grant no operations: immutable permission fields still gate recording/pipelines.
     pub(crate) fn validate(&self, permissions: RenderGroupPermissions) -> Result<(), NcStatus> {
+        // Both current target classes have only color slot zero. Future MRT
+        // targets must validate against their actual attachment mask here.
+        if permissions.color_slots & !1 != 0 || permissions.read_stencil || permissions.write_stencil || permissions.clear_stencil {
+            return Err(NC_E_INVALID_ARG);
+        }
         if permissions.initialize_depth && !permissions.clear_depth {
             return Err(NC_E_INVALID_ARG);
         }

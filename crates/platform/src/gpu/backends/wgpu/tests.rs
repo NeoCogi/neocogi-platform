@@ -153,6 +153,7 @@ fn independent_texture_frames_preserve_pixels_and_native_surface_configuration()
         .group(
             Default::default(),
             neocogi_platform::render::abi::RenderGroupPermissions {
+                color_slots: 1,
                 clear_color: true,
                 write_color: true,
                 write_resources: true,

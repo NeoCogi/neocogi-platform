@@ -74,6 +74,7 @@ fn browser_surface_targets() {
     let drawable = device.synchronize_size().into_result().unwrap();
     assert!(window.query::<IRenderDeviceAbi>().is_err());
     let permissions = RenderGroupPermissions {
+        color_slots: 1,
         clear_color: true,
         write_color: true,
         write_resources: true,
@@ -298,6 +299,7 @@ fn drawable_loss_keeps_render_diagnostics() {
             Default::default(),
             framebuffer.as_com_ref(),
             RenderGroupPermissions {
+                color_slots: 1,
                 clear_color: true,
                 ..RenderGroupPermissions::none()
             },
@@ -388,6 +390,7 @@ async fn explicit_finish_latches_webgl_loss() {
         .group(
             Default::default(),
             RenderGroupPermissions {
+                color_slots: 1,
                 write_color: true,
                 ..RenderGroupPermissions::none()
             },
@@ -680,6 +683,7 @@ async fn canonical_browser_derivatives() {
         .group(
             Default::default(),
             neocogi_platform::render::abi::RenderGroupPermissions {
+                color_slots: 1,
                 clear_color: true,
                 write_color: true,
                 write_resources: true,

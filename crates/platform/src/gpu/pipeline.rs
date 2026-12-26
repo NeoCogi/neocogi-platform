@@ -24,7 +24,7 @@ pub(crate) fn create<B: crate::gpu::native::NativeResources>(
     // Validate syntax first, then authorization. A zero color mask and Always/no-write depth state
     // need no attachment permissions; this permits color-only composition and independent depth work.
     let permissions = domain.permissions;
-    if (info.color_write != 0 && !permissions.write_color)
+    if (info.color_write != 0 && (!permissions.write_color || permissions.color_slots & 1 == 0))
         || (info.depth_write && !permissions.write_depth)
         || (info.depth_compare != GpuCompare::Always && !permissions.read_depth)
     {

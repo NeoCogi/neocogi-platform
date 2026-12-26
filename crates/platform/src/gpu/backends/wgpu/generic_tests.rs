@@ -261,6 +261,7 @@ fn indexed_texture_case(operation: GpuBlendEquation, imported: bool) {
         gpu.group(
             RenderGroupLimits::default(),
             neocogi_platform::render::abi::RenderGroupPermissions {
+                color_slots: 1,
                 clear_color: true,
                 write_color: true,
                 write_resources: true,
@@ -619,6 +620,7 @@ fn partial_preparation_failure_keeps_resource_versions_charged_through_upload_co
             .group(
                 RenderGroupLimits::default(),
                 neocogi_platform::render::abi::RenderGroupPermissions {
+                    color_slots: 1,
                     clear_color: true,
                     write_color: true,
                     write_resources: true,
@@ -814,6 +816,7 @@ fn imported_preparation_flushes_initialization_before_refunding_native_storage()
         .group(
             RenderGroupLimits { live_bytes: 8, ..Default::default() },
             neocogi_platform::render::abi::RenderGroupPermissions {
+                color_slots: 1,
                 clear_color: true,
                 write_color: true,
                 write_resources: true,
@@ -864,6 +867,7 @@ fn native_slots_reuse_variants_reject_other_devices_and_release_without_submissi
         .group(
             Default::default(),
             neocogi_platform::render::abi::RenderGroupPermissions {
+                color_slots: 1,
                 clear_color: true,
                 write_color: true,
                 write_resources: true,

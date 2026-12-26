@@ -31,6 +31,9 @@ impl Account {
             || limits.live_views == 0
             || limits.stack_depth == 0
             || limits.stack_depth > 64
+            || limits.query_count > 65_536
+            || limits.feedback_bytes > limits.live_bytes
+            || limits.transfer_bytes > limits.live_bytes
         {
             return Err(NC_E_OUT_OF_RANGE);
         }

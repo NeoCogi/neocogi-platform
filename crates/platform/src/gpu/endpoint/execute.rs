@@ -73,15 +73,15 @@ impl NativeDevice {
             return Err("initial drawable extent must be positive".into());
         }
         #[cfg(feature = "glow")]
-        let driver = {
+        let (driver, max_side) = {
             let DrawableRequest::Gles3 { depth_bits } = request else {
                 return Err("incompatible GLES profile".into());
             };
             // SAFETY: the trusted adapter owns this dedicated context and all
             // dispatch entries for the lifetime of the returned projection.
-            let core = unsafe { Core::acquire(&drawable, depth_bits) }?;
+            let (core, max_side) = unsafe { Core::acquire(&drawable, depth_bits) }?;
 
-            Renderer::from_current(core, actual.width as u32, actual.height as u32)
+            (Renderer::from_current(core, actual.width as u32, actual.height as u32), max_side)
         };
         #[cfg(not(feature = "glow"))]
         let driver = {
@@ -99,11 +99,14 @@ impl NativeDevice {
 
             Renderer::from_window(window, actual.width as u32, actual.height as u32)?
         };
+        #[cfg(not(feature = "glow"))]
+        let max_side = driver.core_ref().max_texture_side();
         #[cfg(feature = "vulkan")]
         let drawable = driver.surface_observer();
         let identity = new_driver_identity();
         let extent = ComArc::try_new(Extent { identity: identity.clone(), drawable })?;
         let device = Self {
+            limits: capabilities::limits(max_side),
             #[cfg(any(test, feature = "test-support"))]
             alive: Rc::new(()),
             render: RenderState::new(),
@@ -138,6 +141,8 @@ impl NativeDevice {
             .map_err(|_| "canvas context is not WebGL 2")?;
         let core = Core::from_drawable(window.clone(), webgl, Some(drawable))?;
         let actual = core.drawable_size()?;
+        // SAFETY: from_drawable selected and verified this WebGL generation.
+        let max_side = unsafe { Core::current_max_texture_side(core.dispatch()) }?;
 
         let driver = Renderer::new(core.clone(), actual.width as u32, actual.height as u32)?;
         driver.synchronize(&window)?;
@@ -147,6 +152,7 @@ impl NativeDevice {
             drawable: core,
         })?;
         let device = Self {
+            limits: capabilities::limits(max_side),
             #[cfg(any(test, feature = "test-support"))]
             alive: Rc::new(()),
             render: RenderState::new(),

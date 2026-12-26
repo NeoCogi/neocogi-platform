@@ -153,6 +153,7 @@ fn canonical_signed_derivatives_match_window_and_texture_pixels() {
         .group(
             Default::default(),
             neocogi_platform::render::abi::RenderGroupPermissions {
+                color_slots: 1,
                 clear_color: true,
                 write_color: true,
                 write_resources: true,
@@ -259,6 +260,7 @@ fn ui_draws_clears_and_uploads_survive_application_gl_state() {
         .group(
             Default::default(),
             neocogi_platform::render::abi::RenderGroupPermissions {
+                color_slots: 1,
                 clear_color: true,
                 write_color: true,
                 write_resources: true,
@@ -1010,6 +1012,7 @@ fn unsubmitted_target_variants_release_the_source_and_all_charges() {
         .group(
             Default::default(),
             neocogi_platform::render::abi::RenderGroupPermissions {
+                color_slots: 1,
                 clear_color: true,
                 write_color: true,
                 write_resources: true,
@@ -1081,6 +1084,7 @@ fn exact_texel_reads_keep_coordinate_bounds_on_both_targets() {
         .group(
             Default::default(),
             neocogi_platform::render::abi::RenderGroupPermissions {
+                color_slots: 1,
                 clear_color: true,
                 write_color: true,
                 write_resources: true,
@@ -1153,6 +1157,7 @@ fn frame_arrays_end_before_indexed_buffer_retirement() {
         .group(
             Default::default(),
             neocogi_platform::render::abi::RenderGroupPermissions {
+                color_slots: 1,
                 clear_color: true,
                 write_color: true,
                 write_resources: true,

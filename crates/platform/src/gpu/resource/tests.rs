@@ -119,6 +119,7 @@ fn permitted_image_import_shares_native_storage_without_public_com_or_group_cycl
         .group(
             Default::default(),
             neocogi_platform::render::abi::RenderGroupPermissions {
+                color_slots: 1,
                 clear_color: true,
                 write_color: true,
                 write_resources: true,

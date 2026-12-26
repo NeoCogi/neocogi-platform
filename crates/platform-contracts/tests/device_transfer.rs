@@ -87,6 +87,9 @@ impl IRenderHost for Device {
     }
 }
 impl IRenderEncoder for Device {
+    fn capabilities(&self) -> ComResult<ComArc<IGpuCapabilitiesAbi>, NcStatus> {
+        ComResult::Err(RENDER_E_UNSUPPORTED)
+    }
     fn create_static_buffer(
         &mut self,
         _resources: ComRef<'_, IRenderResourcesAbi>,

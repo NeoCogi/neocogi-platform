@@ -249,6 +249,10 @@ impl Core {
         })
     }
 
+    /// The per-format and usage checks at image allocation can impose a smaller bound.
+    pub(crate) fn max_texture_side(&self) -> u32 {
+        self.limits.max_image_dimension2_d
+    }
     /// Finds a compatible heap with the requested properties; no caller-provided type index is used.
     fn memory_type(&self, bits: u32, properties: vk::MemoryPropertyFlags) -> Result<u32, String> {
         (0..self.memory.memory_type_count)

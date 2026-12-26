@@ -160,6 +160,40 @@ into the same image. Native transfers remain fallible preparation work. CPU uplo
 success publishes the CPU contents; native preparation may subsequently fail.
 No caller pointer, reference or output destination survives a transfer call.
 
+## Device capabilities
+
+`IRenderEncoder::capabilities` returns a detached, immutable `IGpuCapabilities`.
+A report can outlive the device and carries no execution or resource authority.
+Read it after opening the device. Offline shader compilation remains independent.
+Each new device needs its own report.
+
+```rust
+let report = encoder.capabilities().into_result()?;
+let limits = report.limits().into_result()?;
+let triangles = report.topology(GpuPrimitiveTopology::Triangles).into_result()?;
+let feedback = report.feature(GpuFeature::TransformFeedback).into_result()?;
+```
+
+`limits` reports upper bounds. A valid image must fit both `max_2d` and
+`max_texture_bytes`. Group quotas, the selected format and native allocation
+can constrain it further. The dimension comes from the current ES context,
+Vulkan physical device or granted wgpu device. Check before data callbacks
+and on resize, including the nonzero side of a suspended surface.
+
+Current layouts allow 16 attributes, 8 streams, a maximum stride of 252
+bytes and a highest element index of 0x00ff_ffff. Each stage exposes four
+texture and sampler pairs and four uniform blocks. Each block can bind up to
+16 KiB at a 256-byte aligned offset. The current target has one color slot
+and user images have one sample. Linear buffers and textures each have a
+64 MiB ceiling.
+
+A query returns `GpuSupport::Native` for direct execution, `Emulated` for
+an exact alternative path or `Unsupported` for a known unavailable operation.
+The generated ABI rejects an unknown tag with `NC_E_INVALID_TAG`. A valid
+operation without an implementation has status `RENDER_E_UNSUPPORTED`
+(−1008). A group can deny even a supported operation. See
+[renderer qualification](RENDERER_QUALIFICATION.md) for the tested scope.
+
 ## Geometry, ranges and instances
 
 Create one `IGpuGeometry` for a mesh or a collection of submeshes with the

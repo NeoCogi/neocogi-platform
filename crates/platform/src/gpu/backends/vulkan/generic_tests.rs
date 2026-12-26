@@ -655,6 +655,7 @@ fn indexed_texture_case(operation: GpuBlendEquation, imported: bool) {
         gpu.group(
             RenderGroupLimits::default(),
             neocogi_platform::render::abi::RenderGroupPermissions {
+                color_slots: 1,
                 clear_color: true,
                 write_color: true,
                 write_resources: true,
@@ -1114,6 +1115,7 @@ fn private_output_uses_production_pass_upload_and_completion_paths() {
         .group(
             Default::default(),
             neocogi_platform::render::abi::RenderGroupPermissions {
+                color_slots: 1,
                 clear_color: true,
                 write_color: true,
                 write_resources: true,
@@ -1245,6 +1247,7 @@ fn unsubmitted_variants_reuse_native_objects_and_reject_other_cores() {
         .group(
             Default::default(),
             neocogi_platform::render::abi::RenderGroupPermissions {
+                color_slots: 1,
                 clear_color: true,
                 write_color: true,
                 write_resources: true,

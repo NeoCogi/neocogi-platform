@@ -214,6 +214,7 @@ fn color_only_groups_seal_without_depth_initialization_and_cannot_clear_depth() 
         .group(
             RenderGroupLimits::default(),
             neocogi_platform::render::abi::RenderGroupPermissions {
+                color_slots: 1,
                 clear_color: true,
                 write_color: true,
                 write_resources: true,
@@ -258,6 +259,7 @@ fn color_only_group_pipeline_admission_excludes_depth_state() {
         .group(
             RenderGroupLimits::default(),
             neocogi_platform::render::abi::RenderGroupPermissions {
+                color_slots: 1,
                 clear_color: true,
                 write_color: true,
                 write_resources: true,

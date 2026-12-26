@@ -18,6 +18,7 @@ impl IRenderStream for Blocks {
 /// No depth permission is needed for composing color into either kind of surface.
 fn color_permissions() -> RenderGroupPermissions {
     RenderGroupPermissions {
+        color_slots: 1,
         clear_color: true,
         write_color: true,
         write_resources: true,

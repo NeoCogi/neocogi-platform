@@ -17,6 +17,7 @@ use crate::{
 use neocogi_com_sdk::{com_object, ComBox, ComArc, ComInterface, ComRef, ComResult, NcStatus, NC_E_INVALID_ARG, NC_E_OUT_OF_MEMORY, NC_E_NOT_FOUND};
 use std::rc::{Rc, Weak};
 
+mod capabilities;
 mod encoder;
 pub(crate) mod execute;
 #[cfg(any(test, feature = "test-support"))]
@@ -72,6 +73,8 @@ pub(crate) trait Driver<B: NativeResources>: Sized + 'static {
 /// Own one renderer directly. Field order keeps the driver and extent alive
 /// until command payloads and resource tables have released their references.
 pub(crate) struct Device<B: NativeResources, D: Driver<B>> {
+    /// Immutable public ceilings negotiated before the device is exposed.
+    limits: GpuLimits,
     /// Exclusive CPU recorder and frame scratch space.
     render: RenderState<B>,
     /// All mutable resource storage and handle registrations.
@@ -226,7 +229,9 @@ impl<B: NativeResources, D: Driver<B>> IRenderDevice for Device<B, D> {
     fn create_texture_result(&mut self, size: Size, pixels: InitialGpuData<'_>) -> ComResult<ComBox<ITextureCreationResultAbi>, NcStatus> {
         self.render.discard_dropped_frame();
         let result = (|| -> Result<_, RenderError> {
-            let bytes = read_initial(pixels, rgba_bytes(size)?)?;
+            let len = rgba_bytes(size)?;
+            self.check_texture_size(size)?;
+            let bytes = read_initial(pixels, len)?;
             self.driver.upload_image(size, bytes.as_deref()).map_err(failure)
         })();
         let result = self
@@ -243,7 +248,7 @@ impl<B: NativeResources, D: Driver<B>> IRenderHost for Device<B, D> {
     fn create_surface(&mut self, desc: RenderSurfaceDesc) -> ComResult<ComArc<IRenderSurfaceAbi>, NcStatus> {
         self.collect();
         self.resources
-            .create_surface(self.identity.clone(), self.driver.core_ref().clone(), desc)
+            .create_surface(self.identity.clone(), self.driver.core_ref().clone(), desc, &self.limits)
             .into()
     }
     fn surface_size(&mut self, surface: ComRef<'_, IRenderSurfaceAbi>) -> ComResult<Size, NcStatus> {
@@ -261,7 +266,7 @@ impl<B: NativeResources, D: Driver<B>> IRenderHost for Device<B, D> {
             self.render.require_idle()?;
             let record = self.resources.surfaces.get_mut(surface)?;
             let extent = record.image_size.as_mut().ok_or(NC_E_INVALID_ARG)?;
-            surface::validate_size(size)?;
+            surface::validate_size(&self.limits, size)?;
             *extent = size;
             Ok(())
         })

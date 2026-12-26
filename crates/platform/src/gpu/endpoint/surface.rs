@@ -22,7 +22,7 @@ impl IRenderSurface for Surface {
     }
 }
 /// Zero suspends rendering. The other dimension must still be representable.
-pub(super) fn validate_size(size: Size) -> Result<(), NcStatus> {
+pub(super) fn validate_size(limits: &GpuLimits, size: Size) -> Result<(), NcStatus> {
     if size.width < 0 || size.height < 0 {
         return Err(NC_E_INVALID_ARG);
     }
@@ -32,7 +32,8 @@ pub(super) fn validate_size(size: Size) -> Result<(), NcStatus> {
         width: size.width.max(1),
         height: size.height.max(1),
     })?;
-    Ok(())
+    // Reject malformed RGBA storage before applying the narrower device limits.
+    capabilities::check_extent(limits, size)
 }
 impl<B: NativeResources> ResourceManager<B> {
     /// Record the physical target and initial size without allocating image storage.
@@ -41,11 +42,12 @@ impl<B: NativeResources> ResourceManager<B> {
         identity: DriverIdentity,
         core: Rc<B::Core>,
         desc: RenderSurfaceDesc,
+        limits: &GpuLimits,
     ) -> Result<ComArc<IRenderSurfaceAbi>, NcStatus> {
         let (kind, image_size) = match desc {
             RenderSurfaceDesc::Framebuffer => (RenderSurfaceKind::Framebuffer, None),
             RenderSurfaceDesc::Image(size) => {
-                validate_size(size)?;
+                validate_size(limits, size)?;
                 (RenderSurfaceKind::Image, Some(size))
             }
         };

@@ -106,6 +106,7 @@ fn application_submits_layers_after_borrowed_widget_and_compositor_calls() {
             RenderGroupPermissions {
                 write_resources: true,
                 import_images: true,
+                color_slots: 1,
                 clear_color: true,
                 ..RenderGroupPermissions::none()
             },

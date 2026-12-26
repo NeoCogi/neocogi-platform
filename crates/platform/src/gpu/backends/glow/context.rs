@@ -138,6 +138,19 @@ fn resolve(context: &ComArc<IGlesContextAbi>, name: &str) -> Result<*const std::
 }
 
 impl Core {
+    /// Query once during acquisition without a second foreign context selection.
+    ///
+    /// # Safety
+    /// The ES3 or WebGL 2 context belonging to this dispatch must be current.
+    pub(crate) unsafe fn current_max_texture_side(gl: &glow::Context) -> Result<u32, String> {
+        // SAFETY: the caller has selected this context and both APIs support the query.
+        let side = unsafe { gl.get_parameter_i32(glow::MAX_TEXTURE_SIZE) };
+        if side <= 0 {
+            return Err("invalid GL maximum texture size".into());
+        }
+        Ok(side as u32)
+    }
+
     /// Transfer a trusted context and the dispatch loaded for it.
     ///
     /// # Safety
@@ -166,7 +179,7 @@ impl Core {
     /// a live context and a complete default framebuffer. Resolution must
     /// leave that context selected. Only the owning thread can call it.
     #[cfg(not(target_arch = "wasm32"))]
-    pub(crate) unsafe fn acquire(drawable: &ComArc<IDrawableAbi>, depth_bits: u8) -> Result<Rc<Self>, OpenError> {
+    pub(crate) unsafe fn acquire(drawable: &ComArc<IDrawableAbi>, depth_bits: u8) -> Result<(Rc<Self>, u32), OpenError> {
         let context = drawable.query::<IGlesContextAbi>()?;
         if context.as_raw().object != drawable.as_raw().object {
             return Err("unrelated GLES context".into());
@@ -232,7 +245,9 @@ impl Core {
                 );
             }
         }
-        Ok(Self::from_current(Rc::new(gl), context))
+        // SAFETY: dispatch and default framebuffer were just verified on this thread.
+        let max_side = unsafe { Self::current_max_texture_side(&gl) }?;
+        Ok((Self::from_current(Rc::new(gl), context), max_side))
     }
 
     /// Copy out the owner before a foreign call. Even terminal failure

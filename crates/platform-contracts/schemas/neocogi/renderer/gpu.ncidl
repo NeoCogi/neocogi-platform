@@ -363,6 +363,12 @@ struct RenderGroupLimits {
     live_views: u32,
     /// Maximum view stack depth, including root; at most 64.
     stack_depth: u32,
+    /// Live query results, shared across recorded and submitted work. Zero disables queries.
+    query_count: u32,
+    /// Maximum bytes reserved for transform feedback, including pending output.
+    feedback_bytes: u64,
+    /// Maximum bytes reserved for explicit transfers and retained readback.
+    transfer_bytes: u64,
 }
 
 /// Immutable permissions selected by application setup for one resource group.
@@ -386,6 +392,20 @@ struct RenderGroupPermissions {
     import_images: bool,
     /// Clear this group's recorded view rectangle to depth one before its first command; requires clear_depth.
     initialize_depth: bool,
+    /// Permit stencil comparisons and read-modify-write operations on a stencil target.
+    read_stencil: bool,
+    /// Permit nonzero stencil writes on a stencil target.
+    write_stencil: bool,
+    /// Permit explicit regional clears of an attached stencil aspect.
+    clear_stencil: bool,
+    /// Allowed color attachment bits. A set bit also requires the matching clear or write permission.
+    color_slots: u8,
+    /// Permit query scopes in this group's views.
+    allow_queries: bool,
+    /// Permit transform feedback in this group's views.
+    allow_feedback: bool,
+    /// Permit explicit copy and readback involving this group.
+    allow_transfers: bool,
 }
 
 /// First vertex or index element and count within one geometry.
@@ -481,6 +501,8 @@ interface IRenderResourceGroup {
 
 /// Borrowed device interface for creation, transfers and recording into a supplied view.
 interface IRenderEncoder: IRenderDriverBound {
+    /// Immutable rendering support on this device. Does not retain or grant access to the driver.
+    fn capabilities(&self) -> ComResult<ComArc<IGpuCapabilities>, Status>;
     /// Creates immutable initialized storage. Supplied bytes must exactly match the shape.
     fn create_static_buffer(&mut self, resources: &IRenderResources, desc: GpuBufferDesc, data: &IGpuDataSource)
         -> ComResult<ComBox<IGpuBuffer>, Status>;
@@ -640,4 +662,138 @@ interface IRenderDevice: IRenderHost {
 interface IRenderExtent: IRenderDriverBound {
     /// Read the physical extent without synchronizing or acquiring a target.
     fn size(&self) -> ComResult<Size, Status>;
+}
+
+/// Availability through the public renderer after negotiating the backend and writer.
+enum GpuSupport: u8 {
+    /// No exact path is exposed.
+    Unsupported,
+    /// Executed directly by the selected backend.
+    Native,
+    /// A verified equivalent implementation is available.
+    Emulated,
+}
+
+/// Optional rendering operations. Feature support cannot override resource group permissions.
+enum GpuFeature: u8 {
+    /// Fixed-index restart for indexed primitives.
+    PrimitiveRestart,
+    /// Per-instance advancement with an arbitrary divisor.
+    Divisor,
+    /// Shader-selected point diameter.
+    PointSize,
+    /// User-selected line width.
+    LineWidth,
+    /// User-selected viewport depth range.
+    DepthRange,
+    /// Slope and constant polygon offset.
+    DepthBias,
+    /// Independent front and back stencil functions and operations.
+    SeparateStencil,
+    /// Explicit dithering control.
+    Dither,
+    /// Sample coverage and inversion.
+    Coverage,
+    /// Convert alpha into a sample mask.
+    AlphaToCoverage,
+    /// Constant RGBA blend factors.
+    BlendConstant,
+    /// Per-view channel selection.
+    TextureSwizzle,
+    /// Host readback of a rendered image.
+    PixelReadback,
+    /// Copies between linear resources.
+    BufferCopy,
+    /// Copies between image subresources.
+    TextureCopy,
+    /// Rectangular image transfer with scaling.
+    Blit,
+    /// Multisample color resolve.
+    Resolve,
+    /// Exact any-samples-passed result.
+    Occlusion,
+    /// Conservative any-samples-passed result.
+    ConservativeOcclusion,
+    /// Count primitives written to transform feedback.
+    PrimitiveQuery,
+    /// Capture selected outputs from the vertex stage.
+    TransformFeedback,
+    /// Explicit completion objects.
+    Fence,
+    /// Write depth from a fragment program.
+    FragmentDepth,
+    /// Terminate a fragment invocation without writing outputs.
+    Discard,
+    /// Statically indexed arrays of sampled pairs.
+    SamplerArray,
+    /// Permit near depth greater than far depth.
+    ReversedDepthRange,
+    /// Independent front and back stencil values and masks.
+    SeparateStencilReferenceAndMasks,
+    /// Constant color and alpha in opposing RGB blend factors.
+    MixedConstantRgbFactors,
+    /// Sampling through an integer texture sampler.
+    IntegerTextureSampling,
+    /// Blend eligible color targets alongside integer attachments.
+    MixedAttachmentBlend,
+}
+
+/// Primitive assembly after vertex index validation.
+enum GpuPrimitiveTopology: u8 {
+    /// One point per vertex.
+    Points,
+    /// Independent directed line segments.
+    Lines,
+    /// Connected segments.
+    LineStrip,
+    /// Connected segments closed back to the first vertex.
+    LineLoop,
+    /// Independent triples.
+    Triangles,
+    /// Alternating triangle winding.
+    TriangleStrip,
+    /// Triangles sharing the first vertex.
+    TriangleFan,
+}
+
+/// Upper bounds through the selected implementation. Size and byte limits apply together.
+struct GpuLimits {
+    /// Distinct vertex input locations.
+    attributes: u32,
+    /// Independently bound vertex or instance buffers.
+    streams: u32,
+    /// Maximum byte distance between consecutive records.
+    max_stride: u32,
+    /// Largest real element index.
+    max_element_index: u32,
+    /// Texture and sampler pairs per stage.
+    textures_per_stage: u32,
+    /// Available uniform blocks per stage.
+    uniform_blocks_per_stage: u32,
+    /// Public binding rows across vertex and fragment stages.
+    total_bindings: u32,
+    /// Maximum bytes in one uniform binding.
+    uniform_bytes: u64,
+    /// Required alignment of a bound uniform byte offset.
+    uniform_alignment: u32,
+    /// Maximum width or height of a sampled 2D texture.
+    max_2d: u32,
+    /// Simultaneous color attachment slots.
+    max_color_targets: u32,
+    /// Maximum samples on a user-created image.
+    max_samples: u32,
+    /// Maximum logical byte length of a linear resource.
+    max_buffer_bytes: u64,
+    /// Maximum logical bytes of one texture.
+    max_texture_bytes: u64,
+}
+
+/// A device snapshot independent of any window, controller or current recording.
+interface IGpuCapabilities {
+    /// Application-visible limits after accounting for internal resources.
+    fn limits(&self) -> ComResult<GpuLimits, Status>;
+    /// Unknown tags return NC_E_INVALID_TAG. Known omitted operations return Unsupported.
+    fn feature(&self, feature: GpuFeature) -> ComResult<GpuSupport, Status>;
+    /// Primitive support independent of a particular vertex layout.
+    fn topology(&self, topology: GpuPrimitiveTopology) -> ComResult<GpuSupport, Status>;
 }

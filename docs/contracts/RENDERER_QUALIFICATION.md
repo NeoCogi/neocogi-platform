@@ -28,7 +28,7 @@ The reference is native ES 3.0. Each row identifies a minimum distinguishing tes
 | `compiler`, `sexp_compiler`, `compiler_plugin` and `shader_optimization` with validators | Passed | Passed | Passed | Pending |
 | `application_submits_layers_after_borrowed_widget_and_compositor_calls` with SDL offscreen | Native | Pending | Pending | Pending |
 | Uncapped dynamic glTF launch with NCB and runtime serialization | Pending | Native | Pending | Outside native deployment |
-| Granted limits, reduced device limits and group rights | Pending | Pending | Pending | Pending |
+| `reduced_texture_limit_is_enforced_and_independent_of_device_lifetime`, `framebuffer_views_and_image_targets_select_actual_surfaces_without_ui_roles` and group permissions | Passed | Passed | Passed | Pending |
 | Before/after issue errors and retirement after dropping a submission | Pending | Pending | Pending | Pending |
 | Pitched transfers and maps across three retained versions | Pending | Pending | Pending | Pending |
 | U8, U16 and U32 strips with restart and record 65535 | Pending | Pending | Pending | Pending |

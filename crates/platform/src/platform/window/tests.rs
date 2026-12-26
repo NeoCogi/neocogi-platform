@@ -200,11 +200,16 @@ fn linked_window_and_graphics_share_reservation_but_not_input() {
     crate::platform::tests::assert_no_bootstrap(&window.query().unwrap());
     let retained = result.take_device().into_result().unwrap();
     let first = retained.driver_identity().into_result().unwrap();
+    let report = retained.capabilities().into_result().unwrap();
+    let side = report.limits().into_result().unwrap().max_2d;
+    assert!(side >= 2048);
     drop((sink, window));
     assert!(!state.active.get());
     assert_eq!(state.released.get(), 2);
     assert_eq!(graphics().take_device().into_result().err(), Some(PLATFORM_E_BUSY));
     drop(retained);
+    // A capability export remains readable and does not reserve the drawable.
+    assert_eq!(report.limits().into_result().unwrap().max_2d, side);
     let endpoint = graphics().take_device().into_result().unwrap();
     assert_ne!(identity(&first), identity(&endpoint.driver_identity().into_result().unwrap()));
     assert!(endpoint.query_ref::<IPlatformWindowAbi>().is_err());

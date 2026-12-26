@@ -153,6 +153,7 @@ pub(super) fn run() {
                 Default::default(),
                 surface.as_com_ref(),
                 RenderGroupPermissions {
+                    color_slots: 1,
                     clear_color: true,
                     ..RenderGroupPermissions::none()
                 },
@@ -354,6 +355,7 @@ pub(super) fn run_window_depth() {
                 Default::default(),
                 surface.as_com_ref(),
                 RenderGroupPermissions {
+                    color_slots: 1,
                     write_color: true,
                     read_depth: !near,
                     write_depth: near,

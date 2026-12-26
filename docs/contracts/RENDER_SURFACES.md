@@ -108,9 +108,11 @@ Several groups can share a target. Each has separate resource ownership,
 quotas, permissions and closure state.
 
 The generated COM boundary rejects unknown enum tags with `NC_E_INVALID_TAG`.
-Image descriptors with invalid or over-budget dimensions return
-`NC_E_INVALID_ARG` before publication. This is the shared descriptor-size policy;
-group quota admission and native allocation failures belong to their own operations.
+On both image creation and resize, invalid dimensions or a size exceeding
+the portable RGBA byte budget return `NC_E_INVALID_ARG` first. An otherwise
+valid image with a side above `GpuLimits::max_2d` returns `NC_E_OUT_OF_RANGE`.
+A failed resize preserves the previous dimensions and completed image. Group
+quotas and native allocations are checked by the operations that consume them.
 
 | Descriptor | Dimensions | Submission | Depth |
 | --- | --- | --- | --- |
@@ -197,6 +199,9 @@ application role. Disabled operations return `RENDER_E_PERMISSION`.
 
 | Field | Operation permitted |
 | --- | --- |
+| `color_slots` | Bit mask of accessible attachment indices. Both current target kinds expose only bit zero. |
+| `read_stencil`, `write_stencil`, `clear_stencil` | Independent stencil permissions, invalid without a stencil aspect |
+| `allow_queries`, `allow_feedback`, `allow_transfers` | Independent delegation for optional operations, subject to device support and group quotas |
 | `clear_color` | Explicit regional color clears |
 | `clear_depth` | Explicit regional depth clears |
 | `write_color` | Pipelines with a nonzero color write mask |
@@ -205,6 +210,17 @@ application role. Disabled operations return `RENDER_E_PERMISSION`.
 | `write_resources` | Buffer, texture and geometry index updates. Initial creation remains allowed without it. |
 | `import_images` | The trusted host may import an authenticated immutable image into this group |
 | `initialize_depth` | Insert a depth-one clear at the start of each recorded view, within its root rectangle |
+
+A color clear requires `clear_color` and bit zero of `color_slots`. A pipeline
+with a nonzero color mask requires `write_color` and the same bit. An empty
+slot mask is valid and denies both. The ordinary default selects slot zero.
+`RenderGroupPermissions::none()` selects no slots. Both defaults disable
+stencil, queries, feedback and explicit transfers.
+
+Optional group limits default to zero. `query_count` permits at most 65,536
+live results. `feedback_bytes` and `transfer_bytes` each fit within `live_bytes`.
+The host can reserve ceilings for later use even on a device without those
+features. Quotas authorize no access and allocate no backing on their own.
 
 `initialize_depth` requires `clear_depth`. All four depth fields require a depth
 attachment. Inconsistent permissions return `NC_E_INVALID_ARG` at construction.
@@ -216,6 +232,7 @@ leaving depth tests, depth writes, depth clears and initialization off:
 
 ```rust
 let permissions = RenderGroupPermissions {
+    color_slots: 1,
     write_color: true,
     write_resources: true,
     import_images: true,

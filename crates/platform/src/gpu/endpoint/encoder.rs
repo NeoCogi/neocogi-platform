@@ -23,6 +23,9 @@ impl<B: NativeResources, D: Driver<B>> Device<B, D> {
         self.render.discard_dropped_frame();
         let group = self.resources.resource_group(resources)?;
         desc.byte_len()?;
+        if let Some(texture) = desc.texture_info() {
+            self.check_texture_size(texture.size)?;
+        }
         self.select_resource_storage(&group).map_err(|e| e.status)?;
         self.collect();
         group.ensure_open()?;
@@ -124,6 +127,9 @@ impl<B: NativeResources, D: Driver<B>> Device<B, D> {
 }
 
 impl<B: NativeResources, D: Driver<B>> IRenderEncoder for Device<B, D> {
+    fn capabilities(&self) -> ComResult<ComArc<IGpuCapabilitiesAbi>, NcStatus> {
+        capabilities::export(self.limits).into()
+    }
     fn create_static_buffer(
         &mut self,
         resources: ComRef<'_, IRenderResourcesAbi>,

@@ -825,7 +825,7 @@ impl<B: crate::gpu::native::NativeResources> Recorder<B> {
     /// Attempted work remains charged on denial, which rejects the session without appending a command.
     pub(crate) fn clear_color(&mut self, work: &mut FrameCounters, rgba: u32) -> Result<(), NcStatus> {
         work.charge(&self.domain.account, 3)?;
-        if !self.domain.permissions.clear_color {
+        if !self.domain.permissions.clear_color || self.domain.permissions.color_slots & 1 == 0 {
             return Err(RENDER_E_PERMISSION);
         }
         let charge = CommandCharge {

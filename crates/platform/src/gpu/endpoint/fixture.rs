@@ -88,6 +88,7 @@ impl<B: NativeResources> TestDevice<B> {
         let identity = new_driver_identity();
         let extent = ComArc::new(TestExtent { identity: identity.clone() });
         let device = Device::<B, Cpu<B>> {
+            limits: capabilities::limits(16_384),
             alive: Rc::new(()),
             driver: Cpu { core },
             compiler,
@@ -255,4 +256,78 @@ impl<B: NativeResources> TestDevice<B> {
         same_domain(&group, &value.domain)?;
         Ok(value.current.clone())
     }
+}
+
+/// A small physical limit must constrain texture buffers, host uploads, image
+/// creation and resize through the real COM methods, including suspended images.
+#[test]
+fn reduced_texture_limit_is_enforced_and_independent_of_device_lifetime() {
+    use crate::gpu::testing;
+    use neocogi_com_sdk::{ComOption, NC_E_OUT_OF_RANGE};
+    let mut device = TestDevice::<testing::Backend>::new(testing::Core::new()).unwrap();
+    device.local().unwrap().limits = capabilities::limits(4);
+    let report = device.encoder().capabilities().into_result().unwrap();
+    let limits = report.limits().into_result().unwrap();
+    assert_eq!(limits.max_2d, 4);
+    let allowed = Size { width: 4, height: 3 };
+    let image = device.create_surface(RenderSurfaceDesc::Image(allowed)).into_result().unwrap();
+    let owner = device.group(Default::default(), Default::default()).unwrap();
+    let resources = owner.resources().into_result().unwrap();
+    let desc = |size| GpuBufferDesc::Texture {
+        size,
+        format: GpuTextureFormat::Rgba8Unorm,
+        mip_count: 1,
+    };
+    let _accepted = device.create_dynamic_buffer(resources.as_com_ref(), desc(allowed)).into_result().unwrap();
+    for size in [Size { width: 5, height: 1 }, Size { width: 1, height: 5 }] {
+        assert!(matches!(
+            device.create_dynamic_buffer(resources.as_com_ref(), desc(size)),
+            ComResult::Err(NC_E_OUT_OF_RANGE)
+        ));
+        assert!(matches!(
+            device.create_surface(RenderSurfaceDesc::Image(size)),
+            ComResult::Err(NC_E_OUT_OF_RANGE)
+        ));
+        assert_eq!(device.create_texture(size, ComOption::None).unwrap_err().status, NC_E_OUT_OF_RANGE);
+        assert_eq!(device.resize(image.as_com_ref(), size), ComResult::Err(NC_E_OUT_OF_RANGE));
+    }
+    assert_eq!(
+        device.resize(image.as_com_ref(), Size { width: 5, height: 0 }),
+        ComResult::Err(NC_E_OUT_OF_RANGE)
+    );
+    // This request exceeds both the RGBA byte budget and the smaller physical limit.
+    // Portable descriptor errors have the same precedence on creation and resize.
+    let oversized = Size { width: 8193, height: 2048 };
+    assert!(matches!(
+        device.create_surface(RenderSurfaceDesc::Image(oversized)),
+        ComResult::Err(NC_E_INVALID_ARG)
+    ));
+    assert_eq!(device.resize(image.as_com_ref(), oversized), ComResult::Err(NC_E_INVALID_ARG));
+    assert_eq!(device.surface_size(image.as_com_ref()).into_result().unwrap(), allowed);
+    drop(device);
+    assert_eq!(report.limits().into_result().unwrap().max_2d, 4);
+}
+
+/// Every known but omitted operation has an explicit answer. Unknown raw
+/// fixed-width tags exercise the generated ABI's rejection path.
+#[test]
+fn initial_capabilities_distinguish_unsupported_operations_from_invalid_tags() {
+    let report = capabilities::export(capabilities::limits(2048)).unwrap();
+    let limits = report.limits().into_result().unwrap();
+    assert_eq!((limits.attributes, limits.streams, limits.max_stride), (16, 8, 252));
+    assert_eq!(limits.total_bindings, 2 * (limits.textures_per_stage + limits.uniform_blocks_per_stage));
+    for i in 0..=GpuFeature::MixedAttachmentBlend.0 {
+        assert_eq!(report.feature(GpuFeature(i)).into_result(), Ok(GpuSupport::Unsupported));
+    }
+    for i in 0..=GpuPrimitiveTopology::TriangleFan.0 {
+        let mode = GpuPrimitiveTopology(i);
+        let expected = if mode == GpuPrimitiveTopology::Triangles {
+            GpuSupport::Native
+        } else {
+            GpuSupport::Unsupported
+        };
+        assert_eq!(report.topology(mode).into_result(), Ok(expected));
+    }
+    assert_eq!(report.feature(GpuFeature(255)).into_result(), Err(neocogi_com_sdk::NC_E_INVALID_TAG));
+    assert_eq!(report.topology(GpuPrimitiveTopology(255)).into_result(), Err(neocogi_com_sdk::NC_E_INVALID_TAG));
 }

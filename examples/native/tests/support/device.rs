@@ -95,6 +95,9 @@ impl<T: Observe> IRenderHost for Observed<T> {
     }
 }
 impl<T: Observe> IRenderEncoder for Observed<T> {
+    fn capabilities(&self) -> ComResult<ComArc<IGpuCapabilitiesAbi>, NcStatus> {
+        self.inner.capabilities()
+    }
     fn read(&mut self, buffer: ComRef<'_, IGpuBufferAbi>, output: NcOutputWriter<'_, u8>) -> ComResult<(), NcStatus> {
         self.observer.enter("read");
         ComResult::from_fn(|| self.inner.read(buffer, output.forward()?).into_result())

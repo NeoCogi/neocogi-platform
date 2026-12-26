@@ -57,6 +57,11 @@ pub struct Core {
     unavailable: Arc<AtomicBool>,
 }
 impl Core {
+    /// Read the granted device limits, which can be lower than the adapter maximum.
+    pub(crate) fn max_texture_side(&self) -> u32 {
+        self.device.limits().max_texture_dimension_2d
+    }
+
     /// Takes one compatible device/queue pair. The device-loss callback belongs exclusively to Core.
     pub(in crate::gpu::backends::wgpu) fn new(device: wgpu::Device, queue: wgpu::Queue) -> Rc<Self> {
         // Record the granted device's backend and driver for native qualification runs.

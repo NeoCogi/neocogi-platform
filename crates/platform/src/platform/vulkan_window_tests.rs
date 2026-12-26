@@ -128,6 +128,7 @@ fn vulkan_com_window_prepares_the_selected_generation_and_retries_rejected_prese
             Default::default(),
             surface.as_com_ref(),
             RenderGroupPermissions {
+                color_slots: 1,
                 clear_color: true,
                 write_color: true,
                 write_resources: true,
