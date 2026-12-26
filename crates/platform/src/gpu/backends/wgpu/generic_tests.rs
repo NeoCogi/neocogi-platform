@@ -59,8 +59,11 @@ fn pipeline(gpu: &mut Fixture, resources: &ComArc<IRenderResourcesAbi>, mask: u8
         .unwrap();
     let description = PipelineDesc {
         state: GpuPipelineInfo {
-            depth_write: true,
-            depth_compare: GpuCompare::LessEqual,
+            depth: GpuDepthState {
+                write: true,
+                compare: GpuCompare::LessEqual,
+                ..Default::default()
+            },
             color_write: mask,
             ..Default::default()
         },
@@ -1220,7 +1223,15 @@ fn assert_fragment_depth(native: &wgpu::Device, queue: &wgpu::Queue) {
             .to_vec(),
     );
     let red = [255, 0, 0, 255];
-    for (entry, expected) in [(b"ordinary".as_slice(), red), (b"replace", [0, 255, 0, 255])] {
+    let green = [0, 255, 0, 255];
+    // With far=0.75 the two depths tie at 0.375. A positive offset
+    // on the first draw breaks that tie for the subsequent Less test.
+    for (entry, far, bias, expected) in [
+        (b"ordinary".as_slice(), 1., None, red),
+        (b"replace", 1., None, green),
+        (b"ordinary", 0.75, None, green),
+        (b"ordinary", 0.75, Some(GpuDepthBias { factor: 0., units: 8. }), red),
+    ] {
         let mut frame = gpu.begin_frame().into_result().unwrap();
         let root = Rect { x: 0, y: 0, width: 8, height: 8 };
         let mut view = gpu
@@ -1238,8 +1249,13 @@ fn assert_fragment_depth(native: &wgpu::Device, queue: &wgpu::Queue) {
             let desc = PipelineDesc {
                 state: GpuPipelineInfo {
                     color_write: if prepass { 0 } else { 15 },
-                    depth_write: prepass,
-                    depth_compare: GpuCompare::Less,
+                    depth: GpuDepthState {
+                        write: prepass,
+                        compare: GpuCompare::Less,
+                        far: if prepass { far } else { 1. },
+                        bias: if prepass { bias } else { None }.into(),
+                        ..Default::default()
+                    },
                     ..Default::default()
                 },
                 ..Default::default()

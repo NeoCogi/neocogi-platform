@@ -34,11 +34,13 @@ const _: () = {
 };
 
 impl<B: NativeResources> PipelineVersion<B> {
-    /// A stage with no active textures requires no texture state.
+    /// GL exposes gl_DepthRange directly. Other targets also need the
+    /// private block for a depth input in a stage without textures.
     pub(crate) fn metadata_stages(&self) -> impl Iterator<Item = GpuShaderStage> {
+        let gl = B::shader_target(&self.core) == ShaderTarget::GlslEs300;
         [&self.vertex, &self.fragment]
             .into_iter()
-            .filter(|s| !s.artifact.textures.is_empty())
+            .filter(move |s| !s.artifact.textures.is_empty() || (!gl && s.artifact.reads_depth_range))
             .map(|s| s.artifact.stage)
     }
 
@@ -56,9 +58,9 @@ impl<B: NativeResources> PipelineVersion<B> {
 impl StageMetadata {
     /// Resolve only captured pairs. The hardware view is already based at
     /// relative level zero. Filtering LOD limits do not restrict raw reads.
-    pub(crate) fn capture<B: NativeResources>(stage: GpuShaderStage, pairs: &[SampledBinding<B>]) -> Self {
+    pub(crate) fn capture<B: NativeResources>(stage: GpuShaderStage, pairs: &[SampledBinding<B>], depth: GpuDepthState) -> Self {
         let mut state = Self {
-            depth_range: [0., 1., 1., 0.],
+            depth_range: [depth.near, depth.far, depth.far - depth.near, 0.],
             ..Self::default()
         };
         for pair in pairs.iter().filter(|p| p.stage == stage) {

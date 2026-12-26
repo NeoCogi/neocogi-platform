@@ -422,7 +422,14 @@ fn initial_capabilities_distinguish_unsupported_operations_from_invalid_tags() {
                 || i == GpuFeature::TextureSwizzle.0)
         {
             GpuSupport::Emulated
-        } else if cfg!(feature = "extended-rendering") && (i == GpuFeature::Fence.0 || i == GpuFeature::Discard.0 || i == GpuFeature::FragmentDepth.0) {
+        } else if cfg!(feature = "extended-rendering")
+            && (i == GpuFeature::Fence.0
+                || i == GpuFeature::Discard.0
+                || i == GpuFeature::FragmentDepth.0
+                || i == GpuFeature::DepthRange.0
+                || i == GpuFeature::DepthBias.0
+                || (crate::gpu::pipeline::REVERSED_DEPTH && i == GpuFeature::ReversedDepthRange.0))
+        {
             GpuSupport::Native
         } else {
             GpuSupport::Unsupported

@@ -293,9 +293,15 @@ fn color_only_group_pipeline_admission_excludes_depth_state() {
         )
         .unwrap();
     for state in [
-        GpuPipelineInfo { depth_write: true, ..Default::default() },
         GpuPipelineInfo {
-            depth_compare: GpuCompare::LessEqual,
+            depth: GpuDepthState { write: true, ..Default::default() },
+            ..Default::default()
+        },
+        GpuPipelineInfo {
+            depth: GpuDepthState {
+                compare: GpuCompare::LessEqual,
+                ..Default::default()
+            },
             ..Default::default()
         },
     ] {

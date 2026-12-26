@@ -119,6 +119,9 @@ pub(crate) enum BuiltinIo {
     /// Fragment vec2 input with a top-left origin inside the current point.
     #[cfg(feature = "extended-rendering")]
     PointCoord,
+    /// Both stages can read the effective near, far and far minus near.
+    #[cfg(feature = "extended-rendering")]
+    DepthRange,
 }
 /// Literal bits avoid host Debug formatting and retain exact scalar type.
 #[derive(Clone, Copy, Debug)]
@@ -340,7 +343,8 @@ tags!(
     FrontFacing,
     FragDepth,
     PointSize,
-    PointCoord
+    PointCoord,
+    DepthRange
 );
 tags!(Unary, ProgramUnary, Negate, Not, Complement);
 tags!(

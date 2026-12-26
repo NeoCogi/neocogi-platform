@@ -690,6 +690,42 @@ when the physical upload slot stays the same. Dropping the last registration
 also removes cache entries. Recorded commands retain their own references
 until execution and retirement release them.
 
+### Depth state
+
+`GpuPipelineInfo.depth` groups the viewport interval, depth comparison,
+write enable and polygon offset. Its default maps clip depth to [0, 1],
+uses `Always`, disables writes and applies no offset. Depth read and
+write permissions remain independent. Changing the viewport interval
+requires neither permission and works with a color-only target.
+
+```rust
+let state = GpuPipelineInfo {
+    depth: GpuDepthState {
+        near: 0.25,
+        far: 0.75,
+        compare: GpuCompare::Less,
+        write: true,
+        bias: Some(GpuDepthBias { factor: 1.0, units: 2.0 }).into(),
+    },
+    ..Default::default()
+};
+```
+
+In extended builds, the device rejects nonfinite endpoints and clamps
+each endpoint to [0, 1] before testing order. Equal endpoints give a
+constant window depth. Native GLES and Vulkan advertise
+`GpuFeature::ReversedDepthRange`. wgpu and WebGL require near ≤ far.
+The viewport applies `near + z * (far - near)` after clipping.
+For the interval above, depth 0.25 becomes 0.375 before polygon offset.
+An explicit fragment depth replaces the interpolated value.
+
+`GpuFeature::DepthBias` enables a slope factor and a constant in units
+of the native depth resolution. Both must be finite. Filled triangles
+require a depth attachment for an offset. Points and lines ignore it.
+wgpu accepts only units exactly representable as a signed 32-bit
+integer. Other values return `RENDER_E_UNSUPPORTED`. Compact builds
+require the default clamped depth range and no offset.
+
 ### Primitive assembly
 
 The drivers issue independent point, line and triangle lists with native
@@ -1077,7 +1113,8 @@ respectively. Compact GL uses 0–3 and 4–7 for each class. GL checks
 the stage and combined limits of the selected context.
 
 Extended Vulkan and wgpu reserve one private uniform descriptor per
-stage for metadata at binding 12. Each stage with active textures adds
+stage for metadata at binding 12. Each stage with active textures or
+a `depth_range` input adds
 a private 144-byte block in its uniform group. The draw captures an
 immutable buffer at offset zero. Identical consecutive stage contents
 in one recorder share a single charge until the last use retires.
@@ -1092,7 +1129,8 @@ The private slot is absent from public reflection and bindings.
 Slot `s` uses vector `s / 4`, lane `s % 4` in both tables. Unused words
 are zero. Map R, G, B, A, Zero and One to 0 through 5, storing successive
 selectors in three bits each from the least significant bit. The default
-depth vector is `[0, 1, 1, 0]`. GL stores these texture tables in ordinary
+depth vector is `[0, 1, 1, 0]`. GL reads `gl_DepthRange` directly
+and stores the texture tables in ordinary
 stage-specific uniforms. It caches locations at link time, skips inactive
 rows and reserves uniform vector capacity before exposing the slot limits.
 

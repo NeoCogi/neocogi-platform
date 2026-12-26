@@ -285,6 +285,19 @@ impl Default for GpuPrimitiveState {
     }
 }
 
+impl Default for GpuDepthState {
+    /// Identity viewport mapping with no offset, tests or writes.
+    fn default() -> Self {
+        Self {
+            write: false,
+            compare: GpuCompare::Always,
+            near: 0.,
+            far: 1.,
+            bias: neocogi_com_sdk::ComOption::None,
+        }
+    }
+}
+
 impl Default for GpuPipelineInfo {
     /// A procedural triangle pipeline with no declared inputs and no depth effects.
     fn default() -> Self {
@@ -292,8 +305,7 @@ impl Default for GpuPipelineInfo {
             primitive: GpuPrimitiveState::default(),
             blend: GpuBlendState::default(),
             color_write: 15,
-            depth_write: false,
-            depth_compare: GpuCompare::Always,
+            depth: GpuDepthState::default(),
             cull: GpuCullMode::None,
             front_face: GpuFrontFace::Ccw,
             vertex_buffer_count: 0,

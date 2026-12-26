@@ -407,8 +407,11 @@ fn pipeline(gpu: &mut Fixture, resources: &ComArc<IRenderResourcesAbi>, mask: u8
         resources,
         GpuPipelineInfo {
             color_write: mask,
-            depth_write: true,
-            depth_compare: GpuCompare::LessEqual,
+            depth: GpuDepthState {
+                write: true,
+                compare: GpuCompare::LessEqual,
+                ..Default::default()
+            },
             ..Default::default()
         },
     )

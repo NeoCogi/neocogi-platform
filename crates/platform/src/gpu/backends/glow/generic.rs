@@ -634,7 +634,7 @@ impl Executor {
             metadata: pipeline
                 .metadata
                 .iter()
-                .map(|(stage, _)| crate::gpu::resource::metadata::StageMetadata::capture(*stage, &draw.textures))
+                .map(|(stage, _)| crate::gpu::resource::metadata::StageMetadata::capture(*stage, &draw.textures, draw.pipeline.info().depth))
                 .collect(),
             pipeline,
             vertices,
@@ -867,7 +867,7 @@ impl Executor {
     /// Target-dependent compiler adaptation stays in this renderer and is memoized on the source owner.
     fn create_pipeline(&mut self, source: &PipelineVersion, offscreen: bool) -> Result<Rc<Pipeline>, String> {
         let info = source.info();
-        if offscreen && (info.depth_write || info.depth_compare != GpuCompare::Always) {
+        if offscreen && (info.depth.write || info.depth.compare != GpuCompare::Always) {
             return Err("offscreen target has no depth attachment".into());
         }
         let attributes = Self::copied(source.attributes())?;
@@ -1033,13 +1033,18 @@ impl Executor {
         // by immutable draw admission. CPU snapshots cannot be changed during this replay.
         unsafe {
             gl.viewport(view.x as i32, y as i32, view.width as i32, view.height as i32);
-            gl.depth_range_f32(0.0, 1.0);
-            gl.depth_mask(info.depth_write);
-            if info.depth_compare == GpuCompare::Always && !info.depth_write {
+            gl.depth_range_f32(info.depth.near, info.depth.far);
+            #[cfg(feature = "extended-rendering")]
+            if let neocogi_com_sdk::ComOption::Some(bias) = info.depth.bias {
+                gl.enable(glow::POLYGON_OFFSET_FILL);
+                gl.polygon_offset(bias.factor, bias.units);
+            }
+            gl.depth_mask(info.depth.write);
+            if info.depth.compare == GpuCompare::Always && !info.depth.write {
                 gl.disable(glow::DEPTH_TEST);
             } else {
                 gl.enable(glow::DEPTH_TEST);
-                gl.depth_func(compare(info.depth_compare));
+                gl.depth_func(compare(info.depth.compare));
             }
             gl.color_mask(
                 info.color_write & 1 != 0,

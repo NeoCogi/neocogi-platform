@@ -104,7 +104,7 @@ the native entry.
 | `(fragment NAME (PARAMS...) (returns TYPE [ATTRS...]) BODY...)` | Compact fragment entries return one vec4 at location zero. Extended builds allow sparse color outputs, depth, both, or an unbound `void`. |
 
 STAGE is `vertex` or `fragment`. Parameters use `(NAME TYPE [ATTRS...])`. Interface attributes are `(location N)`,
-`(builtin position|vertex_index|instance_index|front_facing|frag_depth|point_size|point_coord)`, and
+`(builtin position|vertex_index|instance_index|front_facing|frag_depth|point_size|point_coord|depth_range)`, and
 `(interpolate perspective|flat [center|centroid])`. Builtin stage/direction/types
 are checked, including inactive entries. Integer varyings are flat. Linear
 interpolation and sample-frequency qualifiers reject because ES 3.00 cannot
@@ -148,6 +148,23 @@ writers use `gl_FragDepth`, WGSL `@builtin(frag_depth)` and SPIR-V
 `FragDepth` with `DepthReplacing`. Use `builtin[f32, frag_depth]` for
 the Python-like result annotation. Pipeline creation requires a depth
 attachment for either result shape, even with depth writes disabled.
+
+Both extended stages accept a `vec3` input bound to `depth_range`.
+The components are the clamped near and far values followed by far
+minus near. The value comes from the [pipeline depth state](GPU_RENDERING.md#depth-state)
+and is uniform throughout the draw.
+
+```lisp
+(fragment fs ((d vec3 (builtin depth_range))) (returns vec4 (location 0))
+  (return (vec4 d 1.0)))
+```
+
+`reads_depth_range` records this requirement independently of texture
+use. GLSL reads `gl_DepthRange`. The SPIR-V and WGSL writers load
+the last vector of the private stage block at binding 12, offset 128.
+A direct input or its member in an entry record consumes no varying
+location or public uniform slot. A shader may use it to guard a
+derivative without making control flow nonuniform.
 
 Extended ES and Vulkan shaders can write `point_size` on every vertex
 return and read `point_coord` as a fragment input for point lists.

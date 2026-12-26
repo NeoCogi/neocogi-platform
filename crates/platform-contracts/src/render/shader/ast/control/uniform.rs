@@ -128,6 +128,9 @@ impl Paths {
 enum Binding {
     /// Entry, parameter, mutable slot or unknown origin.
     Inputs(u32),
+    /// An entry record is varying as a whole, but this direct member
+    /// is the viewport's depth range and is identical across the draw.
+    DepthMember(u32),
     /// An immutable local takes the dependencies of its initializer.
     Initializer(ExprId),
 }
@@ -142,7 +145,7 @@ pub struct UniformControl {
 
 impl UniformControl {
     /// Analyze a structurally checked function after all of its callees.
-    /// Every entry parameter can vary between fragment invocations.
+    /// Entry values can vary except for the viewport depth interval.
     pub fn function(&mut self, t: &ProgramTables, index: usize, entry: bool) -> Result<FunctionEffects> {
         let f = t.functions[index];
         if self.functions.is_empty() {
@@ -208,6 +211,15 @@ impl<'a> Body<'a> {
             if i < f.parameter_count as usize {
                 if !entry {
                     locals[i] = Binding::Inputs(1 << i);
+                } else if !local.mutable {
+                    let range = Some(ProgramBinding::Builtin(ProgramBuiltinIo::DepthRange));
+                    if Option::<ProgramBinding>::from(local.binding) == range {
+                        locals[i] = Binding::Inputs(0);
+                    } else if let ProgramType::Struct { fields, .. } = t.kind(local.type_id)
+                        && let Some(j) = t.members(fields).iter().position(|m| Option::<ProgramBinding>::from(m.binding) == range)
+                    {
+                        locals[i] = Binding::DepthMember(j as u32);
+                    }
                 }
             } else if local.mutable && mutable < VARYING {
                 locals[i] = Binding::Inputs(mutable);
@@ -252,6 +264,7 @@ impl<'a> Body<'a> {
     fn local(&self, id: LocalId) -> u32 {
         match self.locals[(id.index - self.f.locals.first.index) as usize] {
             Binding::Inputs(value) => value,
+            Binding::DepthMember(_) => VARYING,
             Binding::Initializer(e) => self.expressions.get(self.offset(e)).map_or(VARYING, |p| p.value),
         }
     }
@@ -286,6 +299,12 @@ impl<'a> Body<'a> {
         Ok(match kind {
             E::Literal(_) | E::Resource(_) => Paths::default(),
             E::Local(id) => Paths::pure(self.local(id)),
+            E::Field { base, member }
+                if matches!(self.t.expression(base).kind,E::Local(id) if
+                    matches!(self.locals[(id.index - self.f.locals.first.index) as usize],Binding::DepthMember(i) if i == member.index)) =>
+            {
+                Paths::default()
+            }
             E::Field { base, .. } | E::Swizzle { base, .. } | E::Unary { operand: base, .. } => self.expr(base),
             E::Index { base, index, .. } => self.expr(base).then(self.expr(index), writes),
             E::Binary { op, left, right } => {

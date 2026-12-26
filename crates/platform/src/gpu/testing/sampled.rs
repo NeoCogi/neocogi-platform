@@ -926,6 +926,7 @@ pub(crate) fn primitive_block(gpu: &mut IRenderDeviceWrapper, resources: &ComArc
     fetch_points(gpu, resources, &mut view);
     all_bindings(gpu, resources, &mut view);
     array_bindings(gpu, resources, &mut view);
+    depth_range(gpu, resources, &mut view);
 
     // Exercise an output-free fragment stage after the known color pattern.
     // The unused input forces projection and the WGSL entry wrapper.
@@ -1017,6 +1018,7 @@ pub(crate) fn assert_primitive_pixels(pixels: &[u8], first_provoking: bool) {
             17 => [255, 0, 0, 255],
             22 => [32, 64, 128, 255],
             23 => [64, 128, 64, 255],
+            24..=25 => [64, 191, 96, 255],
             8..=15 if !first_provoking => [32, 255, 255, 255],
             40..=41 => [191, 255, 255, 255],
             42 if pixel[0] == 191 => [191, 255, 255, 255],
@@ -1202,8 +1204,8 @@ fn all_bindings(gpu: &mut IRenderDeviceWrapper, resources: &ComArc<IRenderResour
     let mut images = Vec::new();
     let mut buffers = Vec::new();
     for (stage, pixel, tint) in [
-        (GpuShaderStage::Vertex, [64, 0, 0, 0], [0.0f32, 0.0, 0.25, 0.0]),
-        (GpuShaderStage::Fragment, [0, 128, 0, 0], [0.0, 0.0, 0.0, 1.0]),
+        (GpuShaderStage::Vertex, [0, 0, 64, 0], [0.0f32, 0.0, 0.25, 0.0]),
+        (GpuShaderStage::Fragment, [0, 0, 128, 0], [0.0, 0.0, 0.0, 1.0]),
     ] {
         let image = gpu
             .create_texture(
@@ -1213,8 +1215,12 @@ fn all_bindings(gpu: &mut IRenderDeviceWrapper, resources: &ComArc<IRenderResour
             )
             .into_result()
             .unwrap();
+        // The same slot in the two stages maps blue to different
+        // channels. Shared or transposed metadata changes the pixel.
+        let mut selection = GpuTextureView::default();
+        selection.swizzle.swap(2, if stage == GpuShaderStage::Vertex { 0 } else { 1 });
         for slot in 0..textures {
-            gpu.bind_texture(view.as_com_mut(), stage, slot, image.as_com_ref(), Default::default(), sampler.as_com_ref())
+            gpu.bind_texture(view.as_com_mut(), stage, slot, image.as_com_ref(), selection, sampler.as_com_ref())
                 .into_result()
                 .unwrap();
             bindings.push(GpuShaderBinding {
@@ -1402,5 +1408,72 @@ pub(crate) fn assert_point_pixels(pixels: &[u8], bottom_up: bool) {
             [0, 0, 0, 255]
         };
         assert_eq!(pixel, expected, "({x},{y}) bottom_up={bottom_up}");
+    }
+}
+
+/// Both stages consume the viewport range without a texture. A
+/// reversed viewport uses the complementary clip depth to produce
+/// the same fragment position. A missing range yields a different blue.
+#[cfg(all(test, feature = "extended-rendering"))]
+fn depth_range(gpu: &mut IRenderDeviceWrapper, resources: &ComArc<IRenderResourcesAbi>, view: &mut ComBox<IRenderViewAbi>) {
+    let reversed = gpu
+        .capabilities()
+        .into_result()
+        .unwrap()
+        .feature(GpuFeature::ReversedDepthRange)
+        .into_result()
+        .unwrap()
+        == GpuSupport::Native;
+    let source = Bytes::source(
+        br#"(module
+        (struct V (p vec4 (builtin position)) (lo f32 (location 0)))
+        (struct F (p vec4 (builtin position)) (lo f32 (location 0)) (d vec3 (builtin depth_range)))
+        (vertex vs ((i u32 (builtin vertex_index)) (r vec3 (builtin depth_range))) (returns V)
+            (let pos ((array vec2 3) (vec2 -1.0 -1.0) (vec2 3.0 -1.0) (vec2 -1.0 3.0)))
+            (return (V (vec4 (index pos i) (. r x) 1.0) (min (. r x) (. r y)))))
+        (fragment fs ((v F)) (returns vec4 (location 0))
+            (let r (. v d))
+            (return (vec4 (. v lo) (+ (. v lo) (abs (. r z))) (. (. v p) z) 1.0))))"#
+            .to_vec(),
+    );
+    let mut shader = |stage, entry: &[u8]| {
+        gpu.create_shader(resources.as_com_ref(), stage, source.as_com_ref(), NcCopyFromBufferOffset::new(0, entry))
+            .unwrap()
+    };
+    let vertex = shader(GpuShaderStage::Vertex, b"vs");
+    let fragment = shader(GpuShaderStage::Fragment, b"fs");
+    for reverse in [false, true] {
+        let (near, far) = if reverse { (0.75, 0.25) } else { (0.25, 0.75) };
+        let desc = PipelineDesc {
+            state: GpuPipelineInfo {
+                depth: GpuDepthState { near, far, ..Default::default() },
+                ..Default::default()
+            },
+            ..Default::default()
+        }
+        .source()
+        .unwrap();
+        let result = gpu
+            .create_pipeline(resources.as_com_ref(), desc.as_com_ref(), vertex.as_com_ref(), fragment.as_com_ref())
+            .into_result();
+        if reverse && !reversed {
+            assert_eq!(result.unwrap_err(), RENDER_E_UNSUPPORTED);
+            continue;
+        }
+        let pipeline = result.unwrap();
+        gpu.bind_pipeline(view.as_com_mut(), pipeline.as_com_ref()).into_result().unwrap();
+        gpu.push_clip(
+            view.as_com_mut(),
+            Rect {
+                x: i32::from(reverse),
+                y: 3,
+                width: if reverse { 1 } else { 2 },
+                height: 1,
+            },
+        )
+        .into_result()
+        .unwrap();
+        gpu.draw(view.as_com_mut(), 3, 1, 0).into_result().unwrap();
+        gpu.pop(view.as_com_mut()).into_result().unwrap();
     }
 }

@@ -33,6 +33,7 @@ impl Retained {
                 writes_depth: shader.writes_depth,
                 writes_point_size: shader.writes_point_size,
                 reads_point_coord: shader.reads_point_coord,
+                reads_depth_range: shader.reads_depth_range,
             },
         })
     }

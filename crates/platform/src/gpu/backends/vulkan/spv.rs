@@ -387,7 +387,7 @@ impl Writer<'_> {
             self.resources.push(pair);
         }
         #[cfg(feature = "extended-rendering")]
-        if self.m.has_textures() {
+        if self.m.has_textures() || self.m.view.reads_builtin(ProgramBuiltinIo::DepthRange) {
             let block = self.id();
             let uint = self.ty(&Ty::Vector(Scalar::Uint, 4));
             let float = self.ty(&Ty::Vector(Scalar::Float, 4));
@@ -1491,6 +1491,8 @@ impl Writer<'_> {
                     BuiltinIo::PointSize => Io::PointSize,
                     #[cfg(feature = "extended-rendering")]
                     BuiltinIo::PointCoord => Io::PointCoord,
+                    #[cfg(feature = "extended-rendering")]
+                    BuiltinIo::DepthRange => unreachable!("viewport state is a uniform"),
                 } as u32],
             ),
         };
@@ -1498,6 +1500,18 @@ impl Writer<'_> {
     }
     /// Rebuilds a source parameter from independent native input variables.
     fn input(&mut self, b: &mut Body, field: &Field) -> u32 {
+        // Depth range is uniform for the whole draw. It never consumes
+        // a user location or an entry interface variable.
+        #[cfg(feature = "extended-rendering")]
+        if matches!(field.binding, Some(Binding::Builtin(BuiltinIo::DepthRange))) {
+            let vector = Ty::Vector(Scalar::Float, 4);
+            let ty = self.ty(&vector);
+            let pointer = self.pointer(Storage::Uniform, ty);
+            let row = self.constant(&Ty::Scalar(Scalar::Uint), 8);
+            let address = self.raw_value(b, Op::AccessChain, pointer, &[self.metadata, row]);
+            let value = self.value(b, Op::Load, &vector, &[address]);
+            return self.value(b, Op::VectorShuffle, &field.ty, &[value, value, 0, 1, 2]);
+        }
         #[cfg(feature = "extended-rendering")]
         if let Some(children) = field.split() {
             let values = children.map(|child| self.input(b, &child)).collect::<Vec<_>>();

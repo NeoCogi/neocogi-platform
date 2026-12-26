@@ -2085,3 +2085,56 @@ fn sparse_fragment_colors_keep_types_components_and_location_holes() {
         }
     }
 }
+
+/// The viewport interval occupies a private uniform row, never a
+/// location. Both direct parameters and record fields are uniform.
+#[test]
+fn depth_range_is_uniform_in_both_stages() {
+    let source = "(module
+        (struct F (p vec4 (builtin position)) (d vec3 (builtin depth_range)))
+        (vertex vs ((d vec3 (builtin depth_range))) (returns vec4 (builtin position))
+          (return (vec4 d 1.0)))
+        (fragment fs ((f F)) (returns vec4 (location 0))
+          (if (> (. (. f d) z) 0.0) (then (return (dpdx (. f p))))) (return (vec4 0.0)))
+        (fragment direct ((d vec3 (builtin depth_range))) (returns vec4 (location 0))
+          (if (> (. d z) 0.0) (then (return (dpdx (vec4 d 1.0))))) (return (vec4 0.0)))
+        (fragment ordinary () (returns vec4 (location 0)) (return (vec4 1.0))))";
+    for target in targets() {
+        let compiler = Compiler::new(target).unwrap();
+        for (stage, name) in [
+            (GpuShaderStage::Vertex, "vs"),
+            (GpuShaderStage::Fragment, "fs"),
+            (GpuShaderStage::Fragment, "direct"),
+        ] {
+            if cfg!(feature = "extended-rendering") {
+                let shader = compile_report(target, stage, name, source);
+                assert!(shader.reads_depth_range);
+                assert!(shader.inputs.is_empty() && shader.uniforms.is_empty() && shader.textures.is_empty());
+                assert_eq!(shader.code, compile(target, stage, source, name).code);
+                validate(&shader);
+            } else {
+                assert!(compiler.compile(stage, source, name, MAX_SHADER_ARTIFACT_BYTES).is_err());
+            }
+        }
+        if cfg!(feature = "extended-rendering") {
+            let ordinary = compile_report(target, GpuShaderStage::Fragment, "ordinary", source);
+            assert!(!ordinary.reads_depth_range);
+            validate(&ordinary);
+        }
+        for bad in [
+            source.replace("(d vec3", "(d vec4"),
+            source.replace("fs ((f F))", "fs ((f F) (d vec3 (builtin depth_range)))"),
+            source.replace("(returns vec4 (builtin position))", "(returns vec4 (builtin depth_range))"),
+            source.replace("(. (. f d) z)", "(. (. f p) z)"),
+            source.replace(
+                "(fragment ordinary",
+                "(fragment bad () (returns vec3 (builtin depth_range)) (return (vec3 1.0))) (fragment ordinary",
+            ),
+        ] {
+            assert!(
+                compiler.compile(GpuShaderStage::Fragment, &bad, "ordinary", MAX_SHADER_ARTIFACT_BYTES).is_err(),
+                "{bad}"
+            );
+        }
+    }
+}

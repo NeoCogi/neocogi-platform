@@ -22,6 +22,8 @@ pub(super) struct Reflection {
     pub writes_point_size: bool,
     /// Fragment input uses the normalized top-left point coordinate.
     pub reads_point_coord: bool,
+    /// Stage consumes the effective viewport depth interval.
+    pub reads_depth_range: bool,
     /// User entry outputs excluding builtins.
     pub outputs: Vec<IoLocation>,
     /// Slot and byte count. Only the selected GLSL writer adds a name.
@@ -74,6 +76,9 @@ impl Reflection {
         for param in &t.declarations(f.locals)[..f.parameter_count as usize] {
             wrapper |= locations(view, param.type_id, param.binding.into(), &mut result.inputs, &mut builtins)?;
         }
+        result.reads_depth_range = cfg!(feature = "extended-rendering") && builtins & (1 << ProgramBuiltinIo::DepthRange.raw()) != 0;
+        // WGSL must supply this argument from metadata instead of an IO attribute.
+        wrapper |= result.reads_depth_range;
         if view.header().stage == crate::render::abi::GpuShaderStage::Fragment {
             result.fragment_position = builtins & (1 << ProgramBuiltinIo::Position.raw()) != 0;
             result.reads_point_coord = cfg!(feature = "extended-rendering") && builtins & (1 << ProgramBuiltinIo::PointCoord.raw()) != 0;
@@ -215,6 +220,7 @@ impl Reflection {
             writes_depth: self.writes_depth,
             writes_point_size: self.writes_point_size,
             reads_point_coord: self.reads_point_coord,
+            reads_depth_range: self.reads_depth_range,
             entry: entry.into(),
             code: emitted.code,
             inputs: self.inputs,

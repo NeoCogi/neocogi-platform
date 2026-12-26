@@ -556,6 +556,8 @@ impl Module {
                         #[cfg(feature = "extended-rendering")]
                         "point_coord" => BuiltinIo::PointCoord,
                         #[cfg(feature = "extended-rendering")]
+                        "depth_range" => BuiltinIo::DepthRange,
+                        #[cfg(feature = "extended-rendering")]
                         "frag_depth" => BuiltinIo::FragDepth,
                         _ => return Err(a[1].error("unsupported builtin")),
                     });
@@ -598,6 +600,8 @@ impl Module {
                     BuiltinIo::FragDepth | BuiltinIo::PointSize => Ty::Scalar(Scalar::Float),
                     #[cfg(feature = "extended-rendering")]
                     BuiltinIo::PointCoord => Ty::Vector(Scalar::Float, 2),
+                    #[cfg(feature = "extended-rendering")]
+                    BuiltinIo::DepthRange => Ty::Vector(Scalar::Float, 3),
                 };
                 if ty != expected {
                     return Err(node.error("builtin has an invalid type"));
@@ -684,6 +688,8 @@ impl Module {
                         BuiltinIo::PointSize => stage == GpuShaderStage::Vertex && !input,
                         #[cfg(feature = "extended-rendering")]
                         BuiltinIo::PointCoord => stage == GpuShaderStage::Fragment && input,
+                        #[cfg(feature = "extended-rendering")]
+                        BuiltinIo::DepthRange => input,
                         #[cfg(feature = "extended-rendering")]
                         BuiltinIo::FragDepth => stage == GpuShaderStage::Fragment && !input,
                     };

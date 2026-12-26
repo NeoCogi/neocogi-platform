@@ -14,7 +14,7 @@ use std::rc::Rc;
 pub(crate) fn create<B: crate::gpu::native::NativeResources>(
     manager: &resource::ResourceManager<B>,
     domain: &Rc<ResourceGroup<B>>,
-    info: GpuPipelineInfo,
+    mut info: GpuPipelineInfo,
     limits: &GpuLimits,
     source: ComRef<'_, IGpuPipelineSourceAbi>,
     vertex: ComRef<'_, IGpuShaderAbi>,
@@ -22,12 +22,16 @@ pub(crate) fn create<B: crate::gpu::native::NativeResources>(
 ) -> Result<resource::PipelineObject<B>, NcStatus> {
     domain.ensure_open()?;
     validate_state(info, limits)?;
+    info.depth = checked_depth(info.depth, info.primitive.topology)?;
+    if cfg!(feature = "extended-rendering") && matches!(info.depth.bias, neocogi_com_sdk::ComOption::Some(_)) && !domain.target.has_depth() {
+        return Err(NC_E_INVALID_ARG);
+    }
     // Validate syntax first, then authorization. A zero color mask and Always/no-write depth state
     // need no attachment permissions; this permits color-only composition and independent depth work.
     let permissions = domain.permissions;
     if (info.color_write != 0 && (!permissions.write_color || permissions.color_slots & 1 == 0))
-        || (info.depth_write && !permissions.write_depth)
-        || (info.depth_compare != GpuCompare::Always && !permissions.read_depth)
+        || (info.depth.write && !permissions.write_depth)
+        || (info.depth.compare != GpuCompare::Always && !permissions.read_depth)
     {
         return Err(RENDER_E_PERMISSION);
     }
@@ -187,6 +191,45 @@ pub(crate) fn create<B: crate::gpu::native::NativeResources>(
     })
 }
 
+/// Native GLES and Vulkan accept decreasing viewport depth. WebGL
+/// and wgpu validate the ordering before executing render commands.
+pub(crate) const REVERSED_DEPTH: bool = cfg!(all(
+    feature = "extended-rendering",
+    any(feature = "glow", feature = "vulkan"),
+    not(target_arch = "wasm32")
+));
+
+/// Canonicalize before reserving any driver state. Clipping stays in
+/// homogeneous coordinates. Only the viewport maps the final interval.
+fn checked_depth(mut depth: GpuDepthState, topology: GpuPrimitiveTopology) -> Result<GpuDepthState, NcStatus> {
+    use neocogi_com_sdk::ComOption;
+    if !depth.near.is_finite() || !depth.far.is_finite() {
+        return Err(NC_E_INVALID_ARG);
+    }
+    depth.near = depth.near.clamp(0., 1.);
+    depth.far = depth.far.clamp(0., 1.);
+    if (!cfg!(feature = "extended-rendering") && (depth.near != 0. || depth.far != 1.)) || (depth.near > depth.far && !REVERSED_DEPTH) {
+        return Err(RENDER_E_UNSUPPORTED);
+    }
+    if let ComOption::Some(bias) = depth.bias {
+        if !bias.factor.is_finite() || !bias.units.is_finite() {
+            return Err(NC_E_INVALID_ARG);
+        }
+        if !cfg!(feature = "extended-rendering") {
+            return Err(RENDER_E_UNSUPPORTED);
+        }
+        // Polygon offset has no effect on non-polygon topologies.
+        if resource::primitive_list(topology) != GpuPrimitiveTopology::Triangles {
+            depth.bias = ComOption::None;
+        } else if cfg!(feature = "wgpu") && f64::from(bias.units as i32) != f64::from(bias.units) {
+            // wgpu exposes a signed integer constant. Never silently
+            // round or saturate, even for the first f32 above i32::MAX.
+            return Err(RENDER_E_UNSUPPORTED);
+        }
+    }
+    Ok(depth)
+}
+
 /// Rejects every unknown open-enum/fixed-state value before dispatching native API mappings.
 fn validate_state(info: GpuPipelineInfo, limits: &GpuLimits) -> Result<(), NcStatus> {
     resource::validate_primitive(info.primitive)?;
@@ -195,7 +238,7 @@ fn validate_state(info: GpuPipelineInfo, limits: &GpuLimits) -> Result<(), NcSta
     }
     if info.color_write & !0xf != 0
         || !matches!(
-            info.depth_compare,
+            info.depth.compare,
             GpuCompare::Never
                 | GpuCompare::Less
                 | GpuCompare::Equal
@@ -244,5 +287,45 @@ fn validate_equation(equation: GpuBlendEquation) -> Result<(), NcStatus> {
         Ok(())
     } else {
         Err(NC_E_INVALID_ARG)
+    }
+}
+
+/// Clamping precedes the native ordering test. Float conversion on the
+/// integral wgpu path must reject both fractions and positive overflow.
+#[test]
+fn depth_range_and_bias_have_checked_native_representations() {
+    use neocogi_com_sdk::ComOption;
+    use GpuPrimitiveTopology as T;
+    let range = |near, far| checked_depth(GpuDepthState { near, far, ..Default::default() }, T::Triangles);
+    assert_eq!(range(-1., 3.).unwrap(), GpuDepthState::default());
+    for bad in [f32::NAN, f32::INFINITY, f32::NEG_INFINITY] {
+        assert_eq!(range(bad, 1.), Err(NC_E_INVALID_ARG));
+        assert_eq!(range(0., bad), Err(NC_E_INVALID_ARG));
+    }
+    let bias = |factor, units| GpuDepthState {
+        bias: ComOption::Some(GpuDepthBias { factor, units }),
+        ..Default::default()
+    };
+    for invalid in [bias(1., f32::NAN), bias(f32::INFINITY, 0.)] {
+        assert_eq!(checked_depth(invalid, T::Triangles), Err(NC_E_INVALID_ARG));
+    }
+    let fractional = bias(-0.5, 0.5);
+    if !cfg!(feature = "extended-rendering") {
+        assert_eq!(range(0.25, 0.75), Err(RENDER_E_UNSUPPORTED));
+        assert_eq!(checked_depth(fractional, T::Triangles), Err(RENDER_E_UNSUPPORTED));
+        return;
+    }
+    let same = range(2., 1.).unwrap();
+    assert_eq!((same.near, same.far), (1., 1.));
+    assert_eq!(range(1., 0.).is_ok(), REVERSED_DEPTH);
+    for mode in [T::Points, T::Lines, T::LineLoop, T::LineStrip] {
+        assert_eq!(checked_depth(fractional, mode).unwrap(), GpuDepthState::default());
+    }
+    for mode in [T::Triangles, T::TriangleStrip, T::TriangleFan] {
+        for d in [fractional, bias(1., 2147483648.)] {
+            assert_eq!(checked_depth(d, mode), if cfg!(feature = "wgpu") { Err(RENDER_E_UNSUPPORTED) } else { Ok(d) });
+        }
+        let valid = bias(-0.5, i32::MIN as f32);
+        assert_eq!(checked_depth(valid, mode), Ok(valid));
     }
 }

@@ -115,6 +115,7 @@ fn import_binds_default_and_failed_swap_is_terminal() {
             assert!(matches!(acquire(), Err(OpenError::Call(NC_E_DROPPED))));
         }
         for symbol in [
+            "glDepthRangef",
             "glVertexAttribDivisor",
             "glVertexAttribPointer",
             "glVertexAttribIPointer",
@@ -130,6 +131,8 @@ fn import_binds_default_and_failed_swap_is_terminal() {
             "glSamplerParameterf",
             #[cfg(feature = "extended-rendering")]
             "glUniform4ui",
+            #[cfg(feature = "extended-rendering")]
+            "glPolygonOffset",
         ] {
             hooks.fault.set(Fault::Missing(symbol));
             assert!(matches!(acquire(), Err(OpenError::Rejected(error)) if error.message.contains(symbol)));

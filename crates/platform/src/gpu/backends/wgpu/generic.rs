@@ -226,6 +226,8 @@ allocation!(Sampler, SamplerAllocation, wgpu::Sampler);
 pub struct PipelineAllocation {
     /// Physical device lifetime only, with no driver or channel endpoint.
     _core: Rc<Core>,
+    /// Clamped post-clip range used with each dynamic viewport.
+    range: [f32; 2],
     /// Complete target-compatible native executable.
     raw: wgpu::RenderPipeline,
     /// Stage-separated layouts remain with the matching executable.
@@ -804,7 +806,7 @@ impl Executor {
 
     /// Creates an exact reflected layout and complete fixed-state variant for the host target.
     fn pipeline(&mut self, source: &PipelineVersion, format: wgpu::TextureFormat, depth: bool) -> Result<Rc<Pipeline>, String> {
-        if !depth && (source.info().depth_write || source.info().depth_compare != GpuCompare::Always) {
+        if !depth && (source.info().depth.write || source.info().depth.compare != GpuCompare::Always) {
             return Err("graphics pipeline requires a host depth attachment".into());
         }
         let groups = std::array::from_fn(|group| {
@@ -929,10 +931,18 @@ impl Executor {
             },
             depth_stencil: depth.then(|| wgpu::DepthStencilState {
                 format: super::DEPTH_FORMAT,
-                depth_write_enabled: Some(state.depth_write),
-                depth_compare: Some(compare(state.depth_compare)),
+                depth_write_enabled: Some(state.depth.write),
+                depth_compare: Some(compare(state.depth.compare)),
                 stencil: Default::default(),
-                bias: Default::default(),
+                bias: match state.depth.bias {
+                    #[cfg(feature = "extended-rendering")]
+                    neocogi_com_sdk::ComOption::Some(offset) => wgpu::DepthBiasState {
+                        constant: offset.units as i32,
+                        slope_scale: offset.factor,
+                        clamp: 0.,
+                    },
+                    _ => Default::default(),
+                },
             }),
             multisample: Default::default(),
             fragment: Some(wgpu::FragmentState {
@@ -950,6 +960,7 @@ impl Executor {
         });
         let value = Rc::new(Pipeline {
             allocation: Some(PipelineAllocation {
+                range: [state.depth.near, state.depth.far],
                 _core: self.core.clone(),
                 raw,
                 groups,
@@ -1079,7 +1090,14 @@ impl Executor {
                         continue;
                     };
                     pass.set_pipeline(&draw.pipeline.raw);
-                    pass.set_viewport(view.x as f32, view.y as f32, view.width as f32, view.height as f32, 0., 1.);
+                    pass.set_viewport(
+                        view.x as f32,
+                        view.y as f32,
+                        view.width as f32,
+                        view.height as f32,
+                        draw.pipeline.range[0],
+                        draw.pipeline.range[1],
+                    );
                     for (index, group) in draw.groups.iter().enumerate() {
                         pass.set_bind_group(index as u32, group, &[]);
                     }

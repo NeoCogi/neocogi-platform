@@ -249,6 +249,7 @@ impl Core {
         // accepting the provider. A successful null result is still unavailable.
         let mut required = [
             ("glBindFramebuffer", std::ptr::null()),
+            ("glDepthRangef", std::ptr::null()),
             ("glVertexAttribDivisor", std::ptr::null()),
             ("glVertexAttribPointer", std::ptr::null()),
             ("glVertexAttribIPointer", std::ptr::null()),
@@ -275,6 +276,8 @@ impl Core {
             ("glSamplerParameterf", std::ptr::null()),
             #[cfg(feature = "extended-rendering")]
             ("glUniform4ui", std::ptr::null()),
+            #[cfg(feature = "extended-rendering")]
+            ("glPolygonOffset", std::ptr::null()),
         ];
         for (name, p) in &mut required {
             *p = resolve(&context, name)?;

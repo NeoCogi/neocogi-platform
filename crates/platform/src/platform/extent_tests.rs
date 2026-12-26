@@ -305,8 +305,11 @@ fn depth_block(host: &mut IRenderDeviceWrapper, resources: &ComArc<IRenderResour
         .unwrap();
     let desc = PipelineDesc {
         state: GpuPipelineInfo {
-            depth_compare: compare,
-            depth_write: near,
+            depth: GpuDepthState {
+                compare,
+                write: near,
+                ..Default::default()
+            },
             ..Default::default()
         },
         ..Default::default()

@@ -573,6 +573,28 @@ enum GpuFeedbackVarying: u8 {
     PointSize,
 }
 
+/// Triangle depth offset before the depth comparison.
+struct GpuDepthBias {
+    /// Multiplier for maximum absolute depth slope.
+    factor: f32,
+    /// Constant offset in implementation depth resolution units.
+    units: f32,
+}
+
+/// Depth testing, viewport mapping and triangle offset.
+struct GpuDepthState {
+    /// Write passing depth values.
+    write: bool,
+    /// Always with write disabled suppresses depth attachment access.
+    compare: GpuCompare,
+    /// Window depth at clip depth zero. Finite and clamped to [0, 1].
+    near: f32,
+    /// Window depth at clip depth one. Finite and clamped to [0, 1].
+    far: f32,
+    /// Optional finite triangle offset.
+    bias: ComOption<GpuDepthBias>,
+}
+
 /// Primitive assembly and graphics state plus exact source-array counts.
 struct GpuPipelineInfo {
     /// Logical primitive assembly, shared with every geometry on the pipeline.
@@ -581,10 +603,8 @@ struct GpuPipelineInfo {
     blend: GpuBlendState,
     /// RGBA write bits in the low four bits.
     color_write: u8,
-    /// Write passing depth values.
-    depth_write: bool,
-    /// Depth comparison; Always with depth_write false disables depth effects.
-    depth_compare: GpuCompare,
+    /// Depth effects and post-clip viewport mapping.
+    depth: GpuDepthState,
     /// Face culling.
     cull: GpuCullMode,
     /// Front-facing winding.

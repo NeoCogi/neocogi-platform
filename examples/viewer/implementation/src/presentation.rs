@@ -272,8 +272,11 @@ impl Graphics {
         let mut pipeline = |front_face, cull| -> Result<ComBox<IGpuPipelineAbi>, RenderError> {
             let descriptor = PipelineDesc {
                 state: GpuPipelineInfo {
-                    depth_write: true,
-                    depth_compare: GpuCompare::Less,
+                    depth: GpuDepthState {
+                        write: true,
+                        compare: GpuCompare::Less,
+                        ..Default::default()
+                    },
                     cull,
                     front_face,
                     ..GpuPipelineInfo::default()

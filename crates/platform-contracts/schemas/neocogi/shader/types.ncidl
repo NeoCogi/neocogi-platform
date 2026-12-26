@@ -48,6 +48,8 @@ enum ProgramBuiltinIo: u8 {
     PointSize,
     /// Fragment vec2 input with a top-left origin inside the current point.
     PointCoord,
+    /// Vertex or fragment vec3 input of near, far and their difference.
+    DepthRange,
 }
 
 /// Binding of an entry parameter, result or interface member.

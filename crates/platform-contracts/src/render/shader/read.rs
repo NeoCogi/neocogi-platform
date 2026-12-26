@@ -43,6 +43,7 @@ impl<const EXTENDED: bool> ShaderReader<EXTENDED> {
         }
         let header = report.header().into_result()?;
         if (stage == GpuShaderStage::Vertex && (header.fragment_position || header.front_facing))
+            || (!EXTENDED && header.reads_depth_range)
             || ((header.uses_discard || header.writes_depth || header.reads_point_coord) && (!EXTENDED || stage != GpuShaderStage::Fragment))
             || (header.writes_point_size && (!EXTENDED || stage != GpuShaderStage::Vertex))
             || (EXTENDED && target == ShaderTarget::Wgsl && (header.writes_point_size || header.reads_point_coord))
@@ -123,6 +124,7 @@ impl<const EXTENDED: bool> ShaderReader<EXTENDED> {
             writes_depth: header.writes_depth,
             writes_point_size: header.writes_point_size,
             reads_point_coord: header.reads_point_coord,
+            reads_depth_range: header.reads_depth_range,
             entry,
             code,
             inputs,

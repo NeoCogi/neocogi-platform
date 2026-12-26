@@ -699,6 +699,8 @@ pub struct PipelineAllocation {
     _charges: [BackingCharge; 3],
     /// Native core, without renderer/cache/domain authority.
     core: Rc<Core>,
+    /// Clamped post-clip range used with each dynamic viewport.
+    range: [f32; 2],
     /// Exact target-compatible graphics executable.
     raw: vk::Pipeline,
     /// Four stage-separated descriptor namespaces.
@@ -1564,7 +1566,7 @@ impl Executor {
 impl Executor {
     /// Creates one exact layout/fixed-state executable for the compatible attachment signature.
     fn pipeline(&mut self, source: &PipelineVersion, pass: vk::RenderPass, signature: Signature) -> Result<Rc<Pipeline>, String> {
-        if signature.depth.is_none() && (source.info().depth_write || source.info().depth_compare != GpuCompare::Always) {
+        if signature.depth.is_none() && (source.info().depth.write || source.info().depth.compare != GpuCompare::Always) {
             return Err("graphics pipeline requires a host depth attachment".into());
         }
         let core = self.core.clone();
@@ -1693,11 +1695,20 @@ impl Executor {
             } else {
                 vk::FrontFace::CLOCKWISE
             });
+        #[cfg(feature = "extended-rendering")]
+        let raster = if let neocogi_com_sdk::ComOption::Some(bias) = state.depth.bias {
+            raster
+                .depth_bias_enable(true)
+                .depth_bias_constant_factor(bias.units)
+                .depth_bias_slope_factor(bias.factor)
+        } else {
+            raster
+        };
         let multisample = vk::PipelineMultisampleStateCreateInfo::default().rasterization_samples(vk::SampleCountFlags::TYPE_1);
         let depth = vk::PipelineDepthStencilStateCreateInfo::default()
             .depth_test_enable(signature.depth.is_some())
-            .depth_write_enable(state.depth_write)
-            .depth_compare_op(compare(state.depth_compare));
+            .depth_write_enable(state.depth.write)
+            .depth_compare_op(compare(state.depth.compare));
         let color = vk::PipelineColorBlendAttachmentState::default().color_write_mask(vk::ColorComponentFlags::from_raw(u32::from(state.color_write)));
         let color = [match state.blend {
             GpuBlendState::Replace => color.blend_enable(false),
@@ -1744,6 +1755,7 @@ impl Executor {
         // Exactly four layouts were created above, without foreign callbacks or count inputs.
         let groups: [vk::DescriptorSetLayout; 4] = groups.try_into().map_err(|_| "internal graphics layout count")?;
         let owner = PipelineAllocation {
+            range: [state.depth.near, state.depth.far],
             _charges: source.receipts(),
             core: core.clone(),
             raw,
@@ -1842,8 +1854,8 @@ impl Executor {
                                 y: view.y as f32,
                                 width: view.width as f32,
                                 height: view.height as f32,
-                                min_depth: 0.,
-                                max_depth: 1.,
+                                min_depth: draw.pipeline.range[0],
+                                max_depth: draw.pipeline.range[1],
                             }],
                         );
                         device.cmd_set_scissor(command, 0, &[region]);

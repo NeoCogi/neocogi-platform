@@ -134,11 +134,14 @@ impl Dialect for Writer<'_, Wgsl> {
             self.line("}");
         }
         #[cfg(feature = "extended-rendering")]
-        if self.m.has_textures() {
+        if self.m.has_textures() || self.m.view.reads_builtin(ProgramBuiltinIo::DepthRange) {
             let group = if self.m.view.header().stage == GpuShaderStage::Vertex { 1 } else { 3 };
             let slot = crate::gpu::resource::metadata::SLOT;
             self.line("struct NcMetadata { levels: array<vec4<u32>,4>, swizzle: array<vec4<u32>,4>, depth: vec4<f32>, }");
             self.line(format!("@group({group}) @binding({slot}) var<uniform> nc_meta: NcMetadata;"));
+        }
+        #[cfg(feature = "extended-rendering")]
+        if self.m.has_textures() {
             self.line("fn nc_channel(v: vec4<f32>, c: u32) -> f32 { return select(v[c & 3u], f32(c & 1u), c >= 4u); }");
             self.line("fn nc_channels(v: vec4<f32>, p: u32) -> vec4<f32> { return vec4<f32>(nc_channel(v, p & 7u), nc_channel(v, (p >> 3u) & 7u), nc_channel(v, (p >> 6u) & 7u), nc_channel(v, p >> 9u)); }");
         }
@@ -333,7 +336,7 @@ impl Writer<'_, Wgsl> {
                     // Unused structure members can carry declarations for a
                     // different entry. The selected entry was checked in encode.
                     #[cfg(feature = "extended-rendering")]
-                    BuiltinIo::PointSize | BuiltinIo::PointCoord => return String::new(),
+                    BuiltinIo::PointSize | BuiltinIo::PointCoord | BuiltinIo::DepthRange => return String::new(),
                 }
             ),
             Some(Binding::Location(value)) => {

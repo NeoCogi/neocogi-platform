@@ -758,7 +758,7 @@ impl<B: crate::gpu::native::NativeResources> Recorder<B> {
         #[cfg(feature = "extended-rendering")]
         for binding in pipeline.metadata_bindings() {
             let stage = binding.stage;
-            let data = metadata::StageMetadata::capture(stage, &textures);
+            let data = metadata::StageMetadata::capture(stage, &textures, pipeline.info().depth);
             uniforms.push(data.bind(resources, &self.domain, stage, &mut self.metadata[stage.0 as usize])?);
         }
         #[cfg(feature = "extended-rendering")]

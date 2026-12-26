@@ -84,6 +84,9 @@ impl Writer<'_, Wgsl> {
                 .join(", ");
             return format!("{}({args})", self.ty(&field.ty));
         }
+        if matches!(field.binding, Some(Binding::Builtin(BuiltinIo::DepthRange))) {
+            return "nc_meta.depth.xyz".into();
+        }
         if let Ty::Struct(i) = field.ty {
             let args = self
                 .m

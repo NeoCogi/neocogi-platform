@@ -78,6 +78,9 @@ impl IGpuCapabilities for Capabilities {
         if cfg!(feature = "extended-rendering") && feature == GpuFeature::PointSize && self.limits.max_point_size > 1.0 {
             return ComResult::Ok(GpuSupport::Native);
         }
+        if crate::gpu::pipeline::REVERSED_DEPTH && feature == GpuFeature::ReversedDepthRange {
+            return ComResult::Ok(GpuSupport::Native);
+        }
         if cfg!(feature = "extended-rendering") && feature == GpuFeature::Divisor {
             return ComResult::Ok(if crate::gpu::vertex::DIRECT_INSTANCE {
                 GpuSupport::Native
@@ -85,7 +88,12 @@ impl IGpuCapabilities for Capabilities {
                 GpuSupport::Emulated
             });
         }
-        if cfg!(feature = "extended-rendering") && matches!(feature, GpuFeature::Fence | GpuFeature::Discard | GpuFeature::FragmentDepth) {
+        if cfg!(feature = "extended-rendering")
+            && matches!(
+                feature,
+                GpuFeature::Fence | GpuFeature::Discard | GpuFeature::FragmentDepth | GpuFeature::DepthRange | GpuFeature::DepthBias
+            )
+        {
             return ComResult::Ok(GpuSupport::Native);
         }
         // Keep malformed integer tags distinct from recognized but unavailable requests.

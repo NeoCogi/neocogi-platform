@@ -63,6 +63,8 @@ struct ShaderHeader {
     writes_point_size: bool,
     /// Fragment input uses the normalized top-left point coordinate.
     reads_point_coord: bool,
+    /// Vertex or fragment input reads the clamped depth interval.
+    reads_depth_range: bool,
     /// Program and writer revision that produced the artifact.
     revision: u32,
     /// Decoded table bytes retained for specialization, zero for a standalone-only report.

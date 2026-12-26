@@ -218,8 +218,11 @@ fn pipeline_color_write_depth_write_and_depth_read_permissions_are_separate() {
             let description = crate::gpu::source::PipelineDesc {
                 state: GpuPipelineInfo {
                     color_write: if requested & 1 != 0 { 15 } else { 0 },
-                    depth_write: requested & 2 != 0,
-                    depth_compare: if requested & 4 != 0 { GpuCompare::LessEqual } else { GpuCompare::Always },
+                    depth: GpuDepthState {
+                        write: requested & 2 != 0,
+                        compare: if requested & 4 != 0 { GpuCompare::LessEqual } else { GpuCompare::Always },
+                        ..Default::default()
+                    },
                     ..GpuPipelineInfo::default()
                 },
                 ..crate::gpu::source::PipelineDesc::default()
@@ -418,6 +421,7 @@ fn fragment_depth_requires_an_attachment_even_with_depth_writes_disabled() {
           (vertex vs () (returns vec4 (builtin position)) (return (vec4 0.0)))
           (struct Out (c vec4 (location 0)) (z f32 (builtin frag_depth)))
           (fragment both () (returns Out) (return (Out (vec4 1.0) 0.25)))
+          (fragment flat () (returns vec4 (location 0)) (return (vec4 1.0)))
           (fragment depth () (returns f32 (builtin frag_depth)) (return 0.25)))"#
             .to_vec(),
     );
@@ -445,12 +449,13 @@ fn fragment_depth_requires_an_attachment_even_with_depth_writes_disabled() {
         let vertex = shader(GpuShaderStage::Vertex, b"vs");
         let both = shader(GpuShaderStage::Fragment, b"both");
         let depth = shader(GpuShaderStage::Fragment, b"depth");
-        for (fragment, color_write) in [(&both, 15), (&depth, 0)] {
+        let flat = shader(GpuShaderStage::Fragment, b"flat");
+        let offset = Some(GpuDepthBias { factor: 1., units: 1. });
+        for (fragment, color_write, bias) in [(&both, 15, None), (&depth, 0, None), (&flat, 15, offset)] {
             let description = crate::gpu::source::PipelineDesc {
                 state: GpuPipelineInfo {
                     color_write,
-                    depth_compare: GpuCompare::Always,
-                    depth_write: false,
+                    depth: GpuDepthState { bias: bias.into(), ..Default::default() },
                     ..Default::default()
                 },
                 ..Default::default()

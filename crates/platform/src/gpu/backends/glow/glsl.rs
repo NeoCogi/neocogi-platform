@@ -373,6 +373,8 @@ impl Writer<'_, Glsl> {
                 BuiltinIo::PointSize => "gl_PointSize".into(),
                 #[cfg(feature = "extended-rendering")]
                 BuiltinIo::PointCoord => "gl_PointCoord".into(),
+                #[cfg(feature = "extended-rendering")]
+                BuiltinIo::DepthRange => "vec3(gl_DepthRange.near, gl_DepthRange.far, gl_DepthRange.diff)".into(),
             },
             Binding::Location(value) => {
                 let n = value.location;

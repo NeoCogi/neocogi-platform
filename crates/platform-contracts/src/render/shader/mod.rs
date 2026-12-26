@@ -196,6 +196,8 @@ pub struct Shader {
     pub writes_point_size: bool,
     /// Fragment input uses the normalized top-left point coordinate.
     pub reads_point_coord: bool,
+    /// The selected stage receives the clamped viewport depth range.
+    pub reads_depth_range: bool,
     /// Selected source entry used for report identity and emitted by SPIR-V.
     /// WGSL uses a generated symbol and supplies one entry for the selected stage.
     pub entry: String,
