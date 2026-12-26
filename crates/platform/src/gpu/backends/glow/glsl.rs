@@ -142,6 +142,10 @@ impl Dialect for Writer<'_, Glsl> {
     }
     fn preamble(&mut self, entry: ProgramFunction) {
         self.line("#version 300 es\nprecision highp float;\nprecision highp int;");
+        #[cfg(feature = "extended-rendering")]
+        if self.dialect.layout.capture.as_ref().is_some_and(|capture| capture.extra_position.is_some()) {
+            self.line("out highp vec4 nc_capture_position;");
+        }
 
         for ty in &self.m.rows.types {
             let ProgramType::Struct { symbol_ordinal: i, .. } = ty.kind else {
@@ -443,6 +447,18 @@ impl Writer<'_, Glsl> {
         if stage == GpuShaderStage::Vertex {
             if !cfg!(feature = "extended-rendering") || !self.m.view.writes_builtin(ProgramBuiltinIo::PointSize) {
                 self.line("gl_PointSize = 1.0;");
+            }
+            // Transform feedback sees canonical clip values. Recovering z
+            // after 2*z-w loses low bits, even for a perfectly finite vertex.
+            #[cfg(feature = "extended-rendering")]
+            if let Some(capture) = &self.dialect.layout.capture {
+                if capture.only {
+                    self.line("}");
+                    return;
+                }
+                if capture.extra_position.is_some() {
+                    self.line("nc_capture_position = gl_Position;");
+                }
             }
             self.line("gl_Position.y = -gl_Position.y;\ngl_Position.z = 2.0 * gl_Position.z - gl_Position.w;");
         }

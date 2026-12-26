@@ -166,22 +166,33 @@ impl Layout {
                     CompileError::Invalid("interstage interface exceeds sixteen physical rows".into())
                 }
             })?;
-        Ok(Self::from_rows(stage, reflection, &map))
+        Ok(Self::from_rows(stage, reflection, &map, None))
     }
     /// An unchanged map needs no wrapper or extra stage metadata.
-    pub(super) fn from_rows(stage: GpuShaderStage, reflection: &Reflection, map: &[ShaderVaryingAssignment]) -> Self {
+    pub(super) fn from_rows(
+        stage: GpuShaderStage,
+        reflection: &Reflection,
+        map: &[ShaderVaryingAssignment],
+        _capture: Option<super::feedback::Capture>,
+    ) -> Self {
         let values = leaves(stage, reflection);
-        if !reflection.wrapper && map.len() == values.len() && map.iter().all(|a| a.location == a.row && a.component == 0) {
-            return Self::Direct;
+        let mapped = if !reflection.wrapper && map.len() == values.len() && map.iter().all(|a| a.location == a.row && a.component == 0) {
+            None
+        } else {
+            Some(
+                map.iter()
+                    .map(|&a| {
+                        let value = values.iter().find(|v| v.location == a.location).expect("validated raster assignment");
+                        (*value, a)
+                    })
+                    .collect(),
+            )
+        };
+        Self {
+            mapped,
+            #[cfg(any(feature = "glow", feature = "webgl", feature = "vulkan"))]
+            capture: _capture,
         }
-        Self::Mapped(
-            map.iter()
-                .map(|&a| {
-                    let value = values.iter().find(|v| v.location == a.location).expect("validated raster assignment");
-                    (*value, a)
-                })
-                .collect(),
-        )
     }
 }
 

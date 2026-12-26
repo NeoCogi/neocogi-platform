@@ -469,7 +469,12 @@ fn raster_variants_own_code_and_validate_the_entire_map() {
             kind: ShaderVariantKind::RasterAndCapture,
             feedback: ComOption::Some(GpuFeedbackMode::Interleaved),
         };
-        assert_eq!(link(capture, 0, &rows, 0, &[GpuFeedbackVarying::Position]).err(), Some(RENDER_E_UNSUPPORTED));
+        let captured = link(capture, 0, &rows, 0, &[GpuFeedbackVarying::Position]);
+        if target == ShaderTarget::Wgsl {
+            assert_eq!(captured.err(), Some(RENDER_E_UNSUPPORTED));
+        } else {
+            assert_eq!(captured.unwrap().status().into_result(), Ok(NC_OK.code()));
+        }
         // The linked consumer may read either, both or neither. An empty
         // map still emits position and does not suppress the entry call.
         for subset in [&[uv][..], &[tint], &[]] {
@@ -666,5 +671,130 @@ fn gl_import_rejects_a_singleton_aliasing_a_paired_array() {
             PreparedShader::new(report, GpuShaderStage::Vertex, target, b"vs", 4194304),
             Err(NC_E_INVALID_ARG)
         ));
+    }
+}
+
+#[cfg(feature = "extended-rendering")]
+#[path = "support/compilation.rs"]
+mod compilation;
+
+/// Reuse one retained entry for both capture modes and an ordinary raster
+/// draw. The second logical location lies beyond the physical row count.
+#[cfg(feature = "extended-rendering")]
+#[test]
+fn capture_specialization_preserves_canonical_position_and_stream_order() {
+    use GpuFeedbackVarying::{Location, PointSize, Position};
+    use neocogi_com_sdk::ComOption;
+    let source = r#"(module
+        (struct Surface (clip vec4 (builtin position)) (uv vec2 (location 0))
+                        (color vec3 (location 16)) (size f32 (builtin point_size)))
+        (vertex vs ((p vec2 (location 0))) (returns Surface)
+            (return (Surface (vec4 p 0.0000000037252902984619140625 1.0) p (vec3 p 1.0) 2.0))))"#;
+    let uv = ShaderVaryingAssignment { location: 0, row: 0, component: 0 };
+    let color = ShaderVaryingAssignment { location: 16, row: 1, component: 0 };
+    let wgsl = source
+        .replace(" (size f32 (builtin point_size))", "")
+        .replace("(vec3 p 1.0) 2.0", "(vec3 p 1.0)");
+    for target in compilation::targets() {
+        let source = if target == ShaderTarget::Wgsl { &wgsl } else { source };
+        let report = compile_source(target, source);
+        assert_eq!(
+            report.status().into_result(),
+            Ok(NC_OK.code()),
+            "{target:?} {}",
+            report.diagnostic().into_result().unwrap().to_string().unwrap()
+        );
+        let original = report.code().into_result().unwrap().to_vec().unwrap();
+        let emit = |kind, mode, rows: &[ShaderVaryingAssignment], outputs: &[GpuFeedbackVarying]| {
+            report
+                .specialize_result(
+                    ShaderVariantRequest { kind, feedback: mode },
+                    NcCopyFromBufferOffset::new(0, rows),
+                    NcCopyFromBufferOffset::new(0, outputs),
+                    u64::MAX,
+                )
+                .into_result()
+        };
+        let only = ShaderVariantKind::CaptureOnly;
+        let both = ShaderVariantKind::RasterAndCapture;
+        let packed = ComOption::Some(GpuFeedbackMode::Interleaved);
+        let separate = ComOption::Some(GpuFeedbackMode::Separate);
+        for bad in [
+            emit(only, packed, &[], &[]),
+            emit(only, packed, &[], &[Position, Position]),
+            emit(only, packed, &[uv], &[Position]),
+            emit(only, ComOption::None, &[], &[Position]),
+            emit(both, packed, &[uv], &[Location(16)]),
+            emit(both, packed, &[uv], &[Location(0), Location(0)]),
+            emit(only, packed, &[color], &[Location(2)]),
+        ] {
+            assert_eq!(bad.err(), Some(NC_E_INVALID_ARG));
+        }
+        if target == ShaderTarget::Wgsl {
+            assert_eq!(emit(only, packed, &[], &[Position]).err(), Some(RENDER_E_UNSUPPORTED));
+            continue;
+        }
+        let mut shader = compilation::compile(target, GpuShaderStage::Vertex, source, "vs");
+        for (kind, mode, rows, selectors) in [
+            (both, packed, &[uv, color][..], &[Location(16), Position, PointSize][..]),
+            (only, separate, &[color][..], &[PointSize, Position, Location(16)][..]),
+            (only, packed, &[][..], &[Position][..]),
+        ] {
+            let variant = emit(kind, mode, rows, selectors).unwrap();
+            assert_eq!(variant.status().into_result(), Ok(NC_OK.code()));
+            let bytes = variant.code().into_result().unwrap().to_vec().unwrap();
+            shader.code = match target {
+                ShaderTarget::GlslEs300 => {
+                    let text = String::from_utf8(bytes).unwrap();
+                    assert_eq!(text.contains("nc_varying_0"), kind == both);
+                    assert_eq!(text.contains("nc_varying_16"), rows.contains(&color));
+                    if kind == both {
+                        let save = text.find("nc_capture_position = gl_Position;").unwrap();
+                        assert!(save < text.find("gl_Position.y =").unwrap());
+                    } else {
+                        assert!(!text.contains("nc_capture_position") && !text.contains("gl_Position.z ="));
+                    }
+                    ShaderCode::GlslEs300(text)
+                }
+                ShaderTarget::SpirV => {
+                    assert!(bytes.as_chunks::<4>().1.is_empty());
+                    let words = bytes.as_chunks::<4>().0.iter().copied().map(u32::from_le_bytes).collect::<Vec<_>>();
+                    #[cfg(feature = "vulkan")]
+                    check_capture_decorations(&words, kind == both, selectors.len());
+                    ShaderCode::SpirV(words)
+                }
+                _ => unreachable!(),
+            };
+            compilation::validate(&shader);
+        }
+        assert_eq!(report.code().into_result().unwrap().to_vec().unwrap(), original);
+    }
+}
+
+/// Inspect actual stream decorations after importing the generated binary.
+#[cfg(all(feature = "extended-rendering", feature = "vulkan"))]
+fn check_capture_decorations(words: &[u32], combined: bool, count: usize) {
+    use spirv::{Decoration as D, Op};
+    let mut layout = std::collections::BTreeMap::<u32, [Option<u32>; 3]>::new();
+    let mut instructions = &words[5..];
+    while let Some(&word) = instructions.first() {
+        let (op, next) = instructions.split_at((word >> 16) as usize);
+        if word & 0xffff == Op::Decorate as u32 {
+            for (index, key) in [D::XfbBuffer, D::XfbStride, D::Offset].iter().enumerate() {
+                if op[2] == *key as u32 {
+                    layout.entry(op[1]).or_default()[index] = Some(op[3]);
+                }
+            }
+        }
+        instructions = next;
+    }
+    let mut records = layout.into_values().map(|r| r.map(Option::unwrap)).collect::<Vec<_>>();
+    records.sort_unstable();
+    if combined {
+        assert_eq!(records, [[0, 32, 0], [0, 32, 12], [0, 32, 28]]);
+    } else if count == 3 {
+        assert_eq!(records, [[0, 4, 0], [1, 16, 0], [2, 12, 0]]);
+    } else {
+        assert_eq!(records, [[0, 16, 0]]);
     }
 }

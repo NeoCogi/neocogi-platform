@@ -12,12 +12,12 @@ type Rows = [Option<IoLocation>; 64];
 impl Writer<'_, Wgsl> {
     /// Identity layouts retain the direct entry signature.
     pub(super) fn wrapped(&self) -> bool {
-        matches!(self.dialect.layout, crate::render::compiler::variant::Layout::Mapped(_))
+        self.dialect.layout.mapped.is_some()
     }
 
     /// A forced empty projection still emits a wrapper for built-ins.
     fn fields(&self) -> &[(IoLocation, crate::render::abi::ShaderVaryingAssignment)] {
-        let crate::render::compiler::variant::Layout::Mapped(fields) = &self.dialect.layout else {
+        let Some(fields) = &self.dialect.layout.mapped else {
             unreachable!("entry wrapper requires a projection")
         };
         fields

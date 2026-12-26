@@ -332,3 +332,59 @@ fn changed_profile_rejects_new_work_before_emission() {
     assert_eq!(calls.get().0, 1);
     assert!(!report.code().into_result().unwrap().is_empty().unwrap());
 }
+
+/// A caller can hold the raw writer interface without the compiler.
+/// At full occupancy it can still capture the original clip position
+/// through a second projection with no ordinary output rows.
+#[cfg(all(feature = "extended-rendering", any(feature = "vulkan", feature = "glow", feature = "webgl")))]
+#[test]
+fn writer_validates_feedback_before_emitting_at_the_varying_limit() {
+    use GpuFeedbackVarying::{Location, PointSize, Position};
+    use neocogi_com_sdk::ComOption;
+    let fields = (0..16).map(|i| format!("(v{i} vec4 (location {i}))")).collect::<String>();
+    let source = format!(
+        "(module (struct S (p vec4 (builtin position)) {fields})
+        (vertex vs () (returns S) (return (S (vec4 1.0) {}))))",
+        "(vec4 0.5) ".repeat(16)
+    );
+    let selected = super::super::prepare(GpuShaderStage::Vertex, &source, "vs", 65536).unwrap();
+    let program = ComArc::<IShaderProgramV2Abi>::new(selected.program);
+    let target = if cfg!(feature = "vulkan") {
+        ShaderTarget::SpirV
+    } else {
+        ShaderTarget::GlslEs300
+    };
+    let writer = crate::assembly::cpu_writer(target).unwrap();
+    let rows = (0..16)
+        .map(|row| ShaderVaryingAssignment { location: row, row, component: 0 })
+        .collect::<Vec<_>>();
+    let mut selectors = (0..16).map(Location).collect::<Vec<_>>();
+    let emit = |kind, mode, rows: &[ShaderVaryingAssignment], selectors: &[GpuFeedbackVarying], limit| {
+        let variant = writer
+            .emit_result(
+                program.as_com_ref(),
+                ShaderVariantRequest { kind, feedback: ComOption::Some(mode) },
+                NcCopyFromBufferOffset::new(0, rows),
+                NcCopyFromBufferOffset::new(0, selectors),
+                limit,
+            )
+            .into_result()
+            .unwrap();
+        variant.status().into_result().unwrap()
+    };
+    let only = ShaderVariantKind::CaptureOnly;
+    let both = ShaderVariantKind::RasterAndCapture;
+    let packed = GpuFeedbackMode::Interleaved;
+    let separate = GpuFeedbackMode::Separate;
+    assert_eq!(emit(both, packed, &rows, &[Position], 65536), NC_E_OUT_OF_RANGE.code());
+    assert_eq!(emit(both, packed, &rows[..15], &[Position], 65536), NC_OK.code());
+    assert_eq!(emit(only, packed, &[], &[Position], 65536), NC_OK.code());
+    assert_eq!(emit(only, packed, &[], &[PointSize], 65536), NC_E_INVALID_ARG.code());
+    assert_eq!(emit(only, packed, &[], &[Position, Position], 65536), NC_E_INVALID_ARG.code());
+    assert_ne!(emit(only, packed, &[], &[Position], 1), NC_OK.code());
+    assert_eq!(emit(only, separate, &rows[..4], &selectors[..4], 65536), NC_OK.code());
+    assert_eq!(emit(only, separate, &rows[..5], &selectors[..5], 65536), NC_E_OUT_OF_RANGE.code());
+    assert_eq!(emit(only, packed, &rows, &selectors, 65536), NC_OK.code());
+    selectors.push(Position);
+    assert_eq!(emit(only, packed, &rows, &selectors, 65536), NC_E_OUT_OF_RANGE.code());
+}

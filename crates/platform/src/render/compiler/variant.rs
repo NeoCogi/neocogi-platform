@@ -60,18 +60,25 @@ impl<'a> Request<'a> {
     /// Validate the complete logical sequence and each physical lane
     /// before offering this stage to a potentially foreign provider.
     #[cfg(feature = "extended-rendering")]
-    pub(super) fn raster(&self, target: ShaderTarget, stage: GpuShaderStage, reflection: &super::reflection::Reflection) -> Result<(), NcStatus> {
-        if self.info.kind != ShaderVariantKind::Raster {
-            return Err(if self.info.kind == ShaderVariantKind::Standalone || stage != GpuShaderStage::Vertex {
-                NC_E_INVALID_ARG
-            } else {
-                RENDER_E_UNSUPPORTED
-            });
+    pub(super) fn validate_link(
+        &self,
+        target: ShaderTarget,
+        stage: GpuShaderStage,
+        reflection: &super::reflection::Reflection,
+    ) -> Result<Option<feedback::Capture>, NcStatus> {
+        let capturing = match self.info.kind {
+            ShaderVariantKind::Raster => false,
+            ShaderVariantKind::CaptureOnly | ShaderVariantKind::RasterAndCapture if stage == GpuShaderStage::Vertex => true,
+            _ => return Err(NC_E_INVALID_ARG),
+        };
+        packing::validate(packing::leaves(stage, reflection), self.assignments, stage == GpuShaderStage::Vertex, target)?;
+        if capturing {
+            return self.capture(target, reflection).map(Some);
         }
         if !self.captures.is_empty() || !matches!(self.info.feedback, ComOption::None) {
             return Err(NC_E_INVALID_ARG);
         }
-        packing::validate(packing::leaves(stage, reflection), self.assignments, stage == GpuShaderStage::Vertex, target)
+        Ok(None)
     }
 
     /// A writer never trusts the compiler's copy of the reflected interface.
@@ -82,32 +89,34 @@ impl<'a> Request<'a> {
         if self.info.kind == ShaderVariantKind::Standalone {
             return Ok(Layout::standalone(target, stage, &reflection)?);
         }
-        self.raster(target, stage, &reflection)?;
-        Ok(Layout::from_rows(stage, &reflection, self.assignments))
+        let capture = self.validate_link(target, stage, &reflection)?;
+        Ok(Layout::from_rows(stage, &reflection, self.assignments, capture))
     }
 }
 
 /// A stage-local map passed to the encoder. With no rearrangement the
 /// original interface can be emitted directly, including in compact builds.
 #[derive(Default)]
-pub(crate) enum Layout {
-    /// Every declared field is active at its original location.
-    #[default]
-    Direct,
-    /// Only these fields cross the raster interface. An empty projection
-    /// still requires a wrapper when the source declares discarded values.
+pub(crate) struct Layout {
+    /// None preserves the original declarations. An empty projection omits all leaves.
     #[cfg(feature = "extended-rendering")]
-    Mapped(Vec<(crate::render::shader::IoLocation, ShaderVaryingAssignment)>),
+    pub(crate) mapped: Option<Vec<(crate::render::shader::IoLocation, ShaderVaryingAssignment)>>,
+    /// Only a validated vertex capture request can carry this payload.
+    #[cfg(all(feature = "extended-rendering", any(feature = "glow", feature = "webgl", feature = "vulkan")))]
+    pub(crate) capture: Option<feedback::Capture>,
 }
 
 #[cfg(feature = "extended-rendering")]
 impl Layout {
     /// A vertex attribute or color with the same ID remains independent.
     pub(crate) fn omits(&self, location: u32) -> bool {
-        matches!(self, Self::Mapped(fields) if !fields.iter().any(|(v, _)| v.location == location))
+        self.mapped.as_ref().is_some_and(|fields| !fields.iter().any(|(v, _)| v.location == location))
     }
 }
 
+#[cfg(feature = "extended-rendering")]
+#[path = "feedback.rs"]
+pub(crate) mod feedback;
 #[cfg(feature = "extended-rendering")]
 #[path = "packing.rs"]
 mod packing;

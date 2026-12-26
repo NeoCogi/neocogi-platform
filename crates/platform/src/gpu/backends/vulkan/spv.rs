@@ -480,6 +480,10 @@ impl Writer<'_> {
         let mut output = vec![0x07230203, 0x00010000, 0, self.next, 0];
         instruction(&mut output, Op::Capability, &[spirv::Capability::Shader as u32]);
         instruction(&mut output, Op::Capability, &[spirv::Capability::ImageQuery as u32]);
+        #[cfg(feature = "extended-rendering")]
+        if self.layout.capture.is_some() {
+            instruction(&mut output, Op::Capability, &[spirv::Capability::TransformFeedback as u32]);
+        }
         instruction(&mut output, Op::ExtInstImport, &imports);
         instruction(
             &mut output,
@@ -487,6 +491,10 @@ impl Writer<'_> {
             &[spirv::AddressingModel::Logical as u32, spirv::MemoryModel::GLSL450 as u32],
         );
         instruction(&mut output, Op::EntryPoint, &entry);
+        #[cfg(feature = "extended-rendering")]
+        if self.layout.capture.is_some() {
+            instruction(&mut output, Op::ExecutionMode, &[wrapper, spirv::ExecutionMode::Xfb as u32]);
+        }
         if self.stage == GpuShaderStage::Fragment {
             instruction(&mut output, Op::ExecutionMode, &[wrapper, spirv::ExecutionMode::OriginUpperLeft as u32]);
             #[cfg(feature = "extended-rendering")]
@@ -1668,7 +1676,7 @@ impl Writer<'_> {
             Binding::Location(value) => {
                 #[cfg(feature = "extended-rendering")]
                 let location = if (self.stage == GpuShaderStage::Fragment) == input
-                    && let crate::render::compiler::variant::Layout::Mapped(fields) = &self.layout
+                    && let Some(fields) = &self.layout.mapped
                 {
                     let (_, address) = *fields
                         .iter()
@@ -1756,6 +1764,39 @@ impl Writer<'_> {
             .collect::<Vec<_>>();
         self.value(b, Op::CompositeConstruct, &field.ty, &values)
     }
+    /// Store the unadapted value into the selected stream. A combined
+    /// invocation uses a spare user output for position so that raster
+    /// conversion affects only the real Position built-in.
+    #[cfg(feature = "extended-rendering")]
+    fn capture_output(&mut self, b: &mut Body, field: &Field, pointer: u32, value: u32) {
+        use crate::render::abi::GpuFeedbackVarying as V;
+        let Some(capture) = &self.layout.capture else { return };
+        let selector = match field.binding.as_ref() {
+            Some(Binding::Location(location)) => V::Location(location.location),
+            Some(Binding::Builtin(BuiltinIo::Position)) => V::Position,
+            Some(Binding::Builtin(BuiltinIo::PointSize)) => V::PointSize,
+            _ => return,
+        };
+        let Some(output) = capture.outputs.iter().find(|o| o.selector == selector).copied() else {
+            return;
+        };
+        let variable = if selector == V::Position
+            && let Some(row) = capture.extra_position
+        {
+            let ty = self.ty(&field.ty);
+            let extra = self.global(ty, Storage::Output);
+            self.entry.push(extra);
+            self.decorate(extra, Dec::Location, &[row]);
+            b.op(Op::Store, &[extra, value]);
+            extra
+        } else {
+            pointer
+        };
+        self.decorate(variable, Dec::XfbBuffer, &[output.buffer]);
+        self.decorate(variable, Dec::XfbStride, &[output.stride]);
+        self.decorate(variable, Dec::Offset, &[output.offset]);
+    }
+
     /// Extracts source results and applies canonical Vulkan clip-space Y conversion exactly once.
     fn output(&mut self, b: &mut Body, field: &Field, value: u32) {
         #[cfg(feature = "extended-rendering")]
@@ -1772,7 +1813,13 @@ impl Writer<'_> {
                 return;
             }
             let pointer = self.io_variable(field, false);
-            let value = if matches!(field.binding, Some(Binding::Builtin(BuiltinIo::Position))) {
+            #[cfg(feature = "extended-rendering")]
+            self.capture_output(b, field, pointer, value);
+            #[cfg(feature = "extended-rendering")]
+            let raster = !self.layout.capture.as_ref().is_some_and(|capture| capture.only);
+            #[cfg(not(feature = "extended-rendering"))]
+            let raster = true;
+            let value = if raster && matches!(field.binding, Some(Binding::Builtin(BuiltinIo::Position))) {
                 let y = self.value(b, Op::CompositeExtract, &Ty::Scalar(Scalar::Float), &[value, 1]);
                 let y = self.value(b, Op::FNegate, &Ty::Scalar(Scalar::Float), &[y]);
                 self.value(b, Op::CompositeInsert, &field.ty, &[y, value, 1])

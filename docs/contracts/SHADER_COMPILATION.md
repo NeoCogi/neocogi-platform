@@ -1266,6 +1266,54 @@ temporary charges are released. Otherwise the native pipeline uses the replaceme
 and keeps its receiving charge through retirement. Both code paths retain
 the original entry point and resource bindings.
 
+### Vertex outputs for transform feedback
+
+An extended GLSL ES or SPIR-V compiler can specialize a retained vertex
+entry for capture. A successful specialization proves the shader layout.
+Execution also requires the device's transform feedback capability.
+WGSL capture requests return `RENDER_E_UNSUPPORTED`.
+
+```rust
+let request = ShaderVariantRequest {
+    kind: ShaderVariantKind::CaptureOnly,
+    feedback: ComOption::Some(GpuFeedbackMode::Interleaved),
+};
+let rows = [ShaderVaryingAssignment { location: 16, row: 0, component: 0 }];
+let selectors = [GpuFeedbackVarying::Location(16), GpuFeedbackVarying::Position];
+let result = vertex.specialize_result(
+    request,
+    NcCopyFromBufferOffset::new(0, &rows),
+    NcCopyFromBufferOffset::new(0, &selectors),
+    available_code_bytes,
+).into_result()?;
+```
+
+Both compiler and writer check the selected outputs and their assignment
+map. The selectors are unique and ordered. A location selects a scalar or
+vector leaf, including a single matrix column or array element. Position
+selects four components. Point size requires an explicit shader output.
+An interleaved record has up to 64 components. Separate mode permits up to
+four streams with one leaf per stream. Every component occupies four bytes.
+For a vec3 at location 16 the example places position at byte 12 and the
+next vertex at byte 28. Separate mode would use strides 12 and 16.
+
+`CaptureOnly` has exactly the selected user locations. Its position
+built-in remains in canonical clip space. `RasterAndCapture` also admits
+the varying rows consumed by the fragment stage. Selecting position in
+that variant needs a spare vec4. If all rows are occupied, request the
+capture and raster variants separately. Trying to reconstruct canonical
+position from adjusted raster coordinates can lose small Z values.
+
+GLSL ES names a captured user output `nc_varying_<location>` and uses
+`gl_PointSize` for the explicit diameter. For position, select
+`gl_Position` in a capture-only program and `nc_capture_position` in a
+combined program. The combined program saves position before adapting
+Y and Z for rasterization. The SPIR-V writer emits `TransformFeedback`
+and `Xfb`, then decorates each selected output with `XfbBuffer`, `Offset`
+and `XfbStride`. A combined program stores canonical position in the
+spare location before adapting Y. Neither variant modifies the standalone
+artifact or its resource bindings.
+
 ## Renderer handoff and diagnostics
 
 Vulkan consumes aligned guarded SPIR-V and the selected source entry. WGPU selects
