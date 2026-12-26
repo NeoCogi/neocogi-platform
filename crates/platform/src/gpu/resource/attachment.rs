@@ -22,41 +22,125 @@ impl IRenderAttachment for Handle {}
 #[derive(Clone)]
 pub(crate) struct Attachment(Rc<Registration>);
 
-/// Mutable per-storage state. Only the latest stored revision is exportable.
+/// One physical D2 image per selected mip and slice. Every accepted
+/// render produces a fresh immutable image. A load reuses the previous
+/// image as a source, never as the destination of an in-place edit.
+pub(crate) struct Plane<I> {
+    /// Selected dimensions, including the reduced dimensions at this mip.
+    pub(crate) size: Size,
+    /// First byte of this plane in the tightly packed texture.
+    pub(crate) offset: usize,
+    /// None before initialization or after a discard.
+    pub(crate) image: Option<Rc<I>>,
+    /// Queued work and old exports can pin at most three physical versions.
+    slots: [Weak<I>; 3],
+}
+
+/// Canonical payload shared by all exports of a complete multi-plane revision.
+/// Single-level D2 continues to carry the native image without a download.
+pub(crate) struct Snapshot {
+    /// Storage identity and revision. A write to any plane advances this key.
+    pub(crate) key: ContentKey,
+    /// Logical descriptor with only the requested export usages.
+    pub(crate) desc: GpuTextureDesc,
+    /// Mips in ascending order, then slices in ascending layer or face order.
+    pub(crate) bytes: Vec<u8>,
+}
+
+/// The mutable head belongs only to the device. Disjoint writes into a
+/// storage share one revision and keep every unselected plane unchanged.
 pub(crate) struct Contents<B: NativeResources> {
     /// Immutable allocation and export contract.
     pub(crate) desc: GpuAttachmentDesc,
-    /// Monotonically advances even on a successful discard.
-    key: ContentKey,
-    /// None before initialization and after discard.
-    pub(crate) image: Option<Rc<B::Image>>,
-    /// Bound outstanding immutable images, including exports and submitted work.
-    slots: [Weak<B::Image>; 3],
+    /// Monotonically advances even if all written planes are discarded.
+    pub(crate) key: ContentKey,
+    /// Dense metadata only. Native allocation waits until the first write.
+    pub(crate) planes: Vec<Plane<B::Image>>,
+    /// Limit whole-texture copies, including older exports and sampled views.
+    pub(crate) snapshots: [Weak<Snapshot>; 3],
 }
-/// Preflight for a distinct unpublished destination. Hold the device borrow
-/// through issue so that slot selection and acceptance cannot be interleaved.
+
+/// A selected subresource can share its storage with another color.
+pub(crate) struct Selection {
+    /// Strong identity independent of the caller's attachment handle.
+    pub(crate) storage: Attachment,
+    /// Unique plane within that storage, checked at target creation.
+    pub(crate) plane: usize,
+}
+
+/// A preflight for one storage, indexed by logical color location.
 pub(crate) struct Write<'a, B: NativeResources> {
-    /// Exclusively borrowed head and selected destination slot.
+    /// Exclusive from admission to acceptance.
     contents: &'a mut Contents<B>,
-    /// Previously unoccupied position among the live versions.
-    slot: usize,
+    /// Each active entry contains a plane index and a free physical slot.
+    slots: [Option<(usize, usize)>; 4],
     /// Checked before any native command can run.
     revision: u64,
 }
 impl<B: NativeResources> Contents<B> {
-    /// Reserve capacity without changing readability on a failed submit.
-    pub(crate) fn write(&mut self) -> Result<Write<'_, B>, NcStatus> {
+    /// Allocate metadata only after descriptor admission bounds every axis.
+    fn new(desc: GpuAttachmentDesc, key: ContentKey) -> Result<Self, NcStatus> {
+        let mut planes = Vec::new();
+        for level in desc.texture.levels()? {
+            let [width, height, depth] = level.extent;
+            planes.try_reserve_exact(depth as usize).map_err(|_| NC_E_OUT_OF_MEMORY)?;
+            for z in 0..depth {
+                planes.push(Plane {
+                    size: Size {
+                        width: width as i32,
+                        height: height as i32,
+                    },
+                    offset: (level.offset + level.slice * u64::from(z)) as usize,
+                    image: None,
+                    slots: Default::default(),
+                });
+            }
+        }
+        Ok(Self {
+            desc,
+            key,
+            planes,
+            snapshots: Default::default(),
+        })
+    }
+
+    /// A volume shrinks in all three dimensions. Cubes and arrays keep
+    /// the same number of faces or layers at every mip.
+    fn plane(&self, mip: u32, layer: u32) -> Result<usize, NcStatus> {
+        let d = self.desc.texture;
+        if layer >= d.level_extent(mip)?[2] {
+            return Err(NC_E_OUT_OF_RANGE);
+        }
+        Ok(d.levels()?.take(mip as usize).map(|l| l.extent[2] as usize).sum::<usize>() + layer as usize)
+    }
+
+    /// No head changes until every participating storage has reserved
+    /// every selected plane and the renderer has accepted the whole pass.
+    fn write(&mut self, selected: [Option<usize>; 4]) -> Result<Write<'_, B>, NcStatus> {
         let revision = self.key.revision.checked_add(1).ok_or(NC_E_OUT_OF_RANGE)?;
-        let slot = self.slots.iter().position(|v| v.strong_count() == 0).ok_or(RENDER_E_BUSY)?;
-        Ok(Write { contents: self, slot, revision })
+        let mut slots = [None; 4];
+        for (i, plane) in selected.into_iter().enumerate() {
+            if let Some(index) = plane {
+                let slot = self.planes[index].slots.iter().position(|v| v.strong_count() == 0).ok_or(RENDER_E_BUSY)?;
+                slots[i] = Some((index, slot));
+            }
+        }
+        Ok(Write { contents: self, slots, revision })
     }
 }
+
 impl<B: NativeResources> Write<'_, B> {
-    /// Only called after the queue fence has been accepted. No allocation,
-    /// callback or fallible driver call remains before the new head is visible.
-    pub(crate) fn accept(self, image: &Rc<B::Image>, store: GpuStore) {
-        self.contents.slots[self.slot] = Rc::downgrade(image);
-        self.contents.image = (store == GpuStore::Store).then(|| image.clone());
+    /// Infallible after preflight. No intervening observer can see only
+    /// some of the writes to this revision.
+    pub(crate) fn accept(self, images: &crate::gpu::blit::Images<B::Image>, stores: [GpuStore; 4]) {
+        for (i, slot) in self.slots.into_iter().enumerate() {
+            if let Some((index, slot)) = slot {
+                let image = images[i].as_ref().expect("validated attachment set");
+                let plane = &mut self.contents.planes[index];
+                plane.slots[slot] = Rc::downgrade(image);
+                plane.image = (stores[i] == GpuStore::Store).then(|| image.clone());
+            }
+        }
         self.contents.key.revision = self.revision;
     }
 }
@@ -67,11 +151,11 @@ pub(crate) struct Target {
     /// Selected extent, occupied slots and physical attachment formats.
     pub(crate) info: GpuTargetInfo,
     /// Physical storages indexed by shader location, including holes.
-    pub(crate) colors: [Option<Attachment>; 4],
+    pub(crate) colors: [Option<Selection>; 4],
 }
 impl Target {
     /// Validate a transfer selector before touching any version or queue.
-    pub(crate) fn color(&self, point: GpuAttachmentPoint) -> Result<&Attachment, NcStatus> {
+    pub(crate) fn color(&self, point: GpuAttachmentPoint) -> Result<&Selection, NcStatus> {
         let GpuAttachmentPoint::Color(slot) = point else {
             return Err(NC_E_INVALID_ARG);
         };
@@ -89,18 +173,23 @@ pub(crate) fn validate(desc: GpuAttachmentDesc, limits: &GpuLimits, color: Optio
     if desc.samples == 0 || !d.usage.valid() || d.update != GpuBufferUpdate::Device || !d.usage.contains(GpuTextureUsage::RENDER_ATTACHMENT) {
         return Err(NC_E_INVALID_ARG);
     }
-    d.texture_bytes(limits.max_texture_bytes)?;
+    let bytes = d.texture_bytes(limits.max_texture_bytes)?;
     if d.width > limits.max_render_width
         || d.height > limits.max_render_height
         || d.width > limits.max_2d
         || d.height > limits.max_2d
-        || d.mip_count != 1
-        || d.dimension != GpuTextureDimension::D2
         || desc.samples != 1
         || color.is_none_or(|c| d.width > c.extent[0] || d.height > c.extent[1])
         || d.usage.contains(GpuTextureUsage::COPY_DST)
     {
         return Err(RENDER_E_UNSUPPORTED);
+    }
+    // Packed exports import through the ordinary texture uploader. RGB
+    // may fit the canonical limit yet exceed the expanded RGBA limit.
+    if (d.dimension != GpuTextureDimension::D2 || d.mip_count != 1)
+        && (d.usage.contains(GpuTextureUsage::SAMPLED) || d.usage.contains(GpuTextureUsage::COPY_SRC))
+    {
+        texture::slot_bytes(d, bytes as usize)?;
     }
     Ok(())
 }
@@ -133,16 +222,9 @@ pub(crate) fn color_info(size: Size) -> GpuTargetInfo {
 }
 
 impl<B: NativeResources> ResourceManager<B> {
-    /// Install both registrations only after validating the descriptor and
-    /// reserving both tables. The first render pass realizes native storage.
-    pub(crate) fn attachment(
-        &mut self,
-        identity: DriverIdentity,
-        desc: GpuAttachmentDesc,
-        limits: &GpuLimits,
-        color: Option<crate::gpu::native::ColorLimits>,
-    ) -> Result<ComArc<IRenderAttachmentAbi>, NcStatus> {
-        validate(desc, limits, color)?;
+    /// Install both registrations after the caller validates the descriptor.
+    /// Reserve both tables first. The first render pass realizes native storage.
+    pub(crate) fn attachment(&mut self, identity: DriverIdentity, desc: GpuAttachmentDesc) -> Result<ComArc<IRenderAttachmentAbi>, NcStatus> {
         let key = self.content_key()?;
         let lifetime = self.attachments.registration();
         let marker = Rc::downgrade(&lifetime);
@@ -150,12 +232,7 @@ impl<B: NativeResources> ResourceManager<B> {
         self.attachments.reserve()?;
         self.images.reserve()?;
         let storage = self.images.registration();
-        let state = Contents {
-            desc,
-            key,
-            image: None,
-            slots: Default::default(),
-        };
+        let state = Contents::new(desc, key)?;
         self.images.install(Rc::as_ptr(&storage) as usize, Rc::downgrade(&storage), state);
         self.attachments.install(handle.as_raw().object as usize, marker, Attachment(storage));
         Ok(handle)
@@ -201,13 +278,14 @@ impl<B: NativeResources> ResourceManager<B> {
         }
         let mut info = color_info(size.ok_or(NC_E_INVALID_ARG)?);
         info.colors = [ComOption::None; 4];
-        let mut colors: [Option<Attachment>; 4] = Default::default();
+        let mut colors: [Option<Selection>; 4] = Default::default();
         for (selection, id) in rows {
             let GpuAttachmentPoint::Color(n) = selection.point else {
                 return Err(NC_E_INVALID_ARG);
             };
             info.colors[n as usize] = ComOption::Some(GpuTargetFormat::Texture(self.images.contents(&id)?.desc.texture.format));
-            colors[n as usize] = Some(id);
+            let plane = self.images.contents(&id)?.plane(selection.mip, selection.layer)?;
+            colors[n as usize] = Some(Selection { storage: id, plane });
         }
         Ok(Target { colors, info })
     }
@@ -223,19 +301,36 @@ impl<B: NativeResources> Table<Attachment, Contents<B>> {
             .map(|(_, v)| v)
             .ok_or(RENDER_E_OWNER)
     }
-    /// Borrow the entire write set before issue. Selection rejected duplicate
-    /// storages and these D2 attachments have just one writable subresource.
-    /// The four distinct hole keys are null or unaligned, so none can
-    /// name a live Registration. They never enter the table.
+    /// Resolve one plane without changing the lifetime of the other planes.
+    pub(crate) fn image(&self, selection: &Selection) -> Result<Option<Rc<B::Image>>, NcStatus> {
+        Ok(self.contents(&selection.storage)?.planes[selection.plane].image.clone())
+    }
+
+    /// A private blit remaps its single destination to fragment location zero.
+    pub(crate) fn blit_write(&mut self, selection: &Selection) -> Result<Write<'_, B>, NcStatus> {
+        self.contents_mut(&selection.storage)?.write([Some(selection.plane), None, None, None])
+    }
+
+    /// Borrow each storage exactly once. Holes and repeated storage
+    /// references use distinct null or unaligned keys outside the table.
+    /// A repeated storage contributes another plane to its first entry.
     pub(crate) fn writes(&mut self, target: &Target) -> Result<[Option<Write<'_, B>>; 4], NcStatus> {
         const { assert!(std::mem::align_of::<Registration>() >= 4) };
-        let keys: [usize; 4] = std::array::from_fn(|i| target.colors[i].as_ref().map_or(i, |id| Rc::as_ptr(&id.0) as usize));
+        let mut keys = [0, 1, 2, 3];
+        let mut planes = [[None; 4]; 4];
+        for (i, selection) in target.colors.iter().enumerate() {
+            if let Some(selection) = selection {
+                let key = Rc::as_ptr(&selection.storage.0) as usize;
+                let first = keys[..i].iter().position(|&k| k == key).unwrap_or(i);
+                keys[first] = key;
+                planes[first][i] = Some(selection.plane);
+            }
+        }
         let mut writes: [Option<Write<'_, B>>; 4] = Default::default();
-        let entries = self.entries.get_disjoint_mut(keys.each_ref());
-        for (i, entry) in entries.into_iter().enumerate() {
-            if let Some(id) = &target.colors[i] {
-                let (_, contents) = entry.filter(|(m, _)| m.as_ptr() == Rc::as_ptr(&id.0)).ok_or(RENDER_E_OWNER)?;
-                writes[i] = Some(contents.write()?);
+        for (i, entry) in self.entries.get_disjoint_mut(keys.each_ref()).into_iter().enumerate() {
+            if keys[i] != i {
+                let (_, contents) = entry.filter(|(m, _)| m.as_ptr() as usize == keys[i]).ok_or(RENDER_E_OWNER)?;
+                writes[i] = Some(contents.write(planes[i])?);
             }
         }
         Ok(writes)
@@ -261,34 +356,36 @@ mod tests {
     #[test]
     fn held_exports_apply_backpressure_and_rejected_writes_keep_the_head() {
         let size = Size { width: 4, height: 2 };
-        let mut contents = Contents::<Backend> {
-            desc: GpuAttachmentDesc::color(size),
-            key: ContentKey { storage: 11, revision: 0 },
-            image: None,
-            slots: Default::default(),
-        };
+        let selected = [Some(0), None, None, None];
+        let mut contents = Contents::<Backend>::new(GpuAttachmentDesc::color(size), ContentKey { storage: 11, revision: 0 }).unwrap();
         let core = Core::new();
         let mut images = Vec::new();
         for index in 0..3 {
             let image = Image::ordinary(core.clone(), size, index);
-            contents.write().unwrap().accept(&image, GpuStore::Store);
+            contents
+                .write(selected)
+                .unwrap()
+                .accept(&[Some(image.clone()), None, None, None], [GpuStore::Store; 4]);
             images.push(image);
         }
-        assert_eq!(contents.write().err(), Some(RENDER_E_BUSY));
+        assert_eq!(contents.write(selected).err(), Some(RENDER_E_BUSY));
         assert_eq!(contents.key.revision, 3);
-        assert!(Rc::ptr_eq(contents.image.as_ref().unwrap(), &images[2]));
+        assert!(Rc::ptr_eq(contents.planes[0].image.as_ref().unwrap(), &images[2]));
         images.remove(0);
-        let rejected = contents.write().unwrap();
+        let rejected = contents.write(selected).unwrap();
         assert_eq!(rejected.revision, 4);
         assert_eq!(contents.key.revision, 3);
-        assert!(Rc::ptr_eq(contents.image.as_ref().unwrap(), &images[1]));
+        assert!(Rc::ptr_eq(contents.planes[0].image.as_ref().unwrap(), &images[1]));
         let image = Image::ordinary(core, size, 3);
-        contents.write().unwrap().accept(&image, GpuStore::Discard);
+        contents
+            .write(selected)
+            .unwrap()
+            .accept(&[Some(image.clone()), None, None, None], [GpuStore::Discard; 4]);
         assert_eq!(contents.key.revision, 4);
-        assert!(contents.image.is_none());
-        assert_eq!(contents.write().err(), Some(RENDER_E_BUSY));
+        assert!(contents.planes[0].image.is_none());
+        assert_eq!(contents.write(selected).err(), Some(RENDER_E_BUSY));
         drop(image);
         contents.key.revision = u64::MAX;
-        assert_eq!(contents.write().err(), Some(NC_E_OUT_OF_RANGE));
+        assert_eq!(contents.write(selected).err(), Some(NC_E_OUT_OF_RANGE));
     }
 }

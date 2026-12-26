@@ -113,7 +113,7 @@ impl<B: NativeResources> Version for TextureVersion<B> {
             TextureContents::Pixels(bytes) => bytes.writable(),
             TextureContents::Imported { .. } => Err(RENDER_E_PERMISSION),
             #[cfg(feature = "extended-rendering")]
-            TextureContents::Levels { .. } => Err(RENDER_E_PERMISSION),
+            TextureContents::Levels { .. } | TextureContents::Packed(_) => Err(RENDER_E_PERMISSION),
         }
     }
     fn spare(&self, charge: Rc<ByteCharge>) -> Result<Self, NcStatus> {

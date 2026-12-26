@@ -378,13 +378,55 @@ pub(crate) struct ResourceManager<B: NativeResources> {
 }
 
 /// Public texture registration has a lifetime independent of native image captures.
-pub(crate) struct TextureRecord<B: NativeResources> {
-    /// Export rights belong to the authenticated handle. They never follow
-    /// a physical image across host-only aliases or copies.
+pub(crate) enum TextureRecord<B: NativeResources> {
+    /// A native, single-level image. Keep permissions on this registration
+    /// independently of any internal use of the physical image.
+    Native {
+        /// Actual native allocation and physical lifetime.
+        image: Rc<B::Image>,
+        /// Only the usages explicitly authorized by the host.
+        #[cfg(feature = "extended-rendering")]
+        usage: GpuTextureUsage,
+    },
+    /// Canonical multi-plane payload, shared by imports of this revision.
     #[cfg(feature = "extended-rendering")]
-    pub(crate) usage: GpuTextureUsage,
-    /// Actual native allocation and physical lifetime.
-    pub(crate) image: Rc<B::Image>,
+    Packed(Rc<attachment::Snapshot>),
+}
+
+impl<B: NativeResources> TextureRecord<B> {
+    /// Exports are immutable and never include a writer usage.
+    pub(crate) fn desc(&self) -> GpuTextureDesc {
+        match self {
+            #[cfg(not(feature = "extended-rendering"))]
+            Self::Native { image } => GpuTextureDesc::sampled_2d(B::image_size(image), GpuTextureFormat::Rgba8Unorm, GpuBufferUpdate::Device),
+            #[cfg(feature = "extended-rendering")]
+            Self::Native { image, usage } => GpuTextureDesc {
+                usage: *usage,
+                ..GpuTextureDesc::sampled_2d(B::image_size(image), B::image_format(image), GpuBufferUpdate::Device)
+            },
+            #[cfg(feature = "extended-rendering")]
+            Self::Packed(snapshot) => snapshot.desc,
+        }
+    }
+    /// The device authenticated this registration before inspecting it.
+    /// Packed snapshots own only bytes. Native images also bind a physical core.
+    pub(crate) fn compatible(&self, core: &Rc<B::Core>) -> bool {
+        match self {
+            Self::Native { image, .. } => Rc::ptr_eq(core, B::image_core(image)),
+            #[cfg(feature = "extended-rendering")]
+            Self::Packed(_) => true,
+        }
+    }
+
+    /// A convenience image surface always holds one native D2 image.
+    #[cfg(any(feature = "extended-rendering", all(test, feature = "glow")))]
+    pub(crate) fn native(&self) -> Result<Rc<B::Image>, NcStatus> {
+        match self {
+            Self::Native { image, .. } => Ok(image.clone()),
+            #[cfg(feature = "extended-rendering")]
+            Self::Packed(_) => Err(RENDER_E_UNSUPPORTED),
+        }
+    }
 }
 
 /// Immutable objects have independently charged public ownership and data.
@@ -570,33 +612,37 @@ impl<B: NativeResources> ResourceManager<B> {
         if !domain.permissions.import_images {
             return Err(RENDER_E_PERMISSION);
         }
-        let image = record.image.clone();
-        let size = B::image_size(image.as_ref());
+        let desc = record.desc();
         #[cfg(feature = "extended-rendering")]
         let (desc, len) = {
-            let mut desc = GpuTextureDesc::sampled_2d(size, B::image_format(&image), GpuBufferUpdate::Device);
-            desc.usage = record.usage;
+            let mut desc = desc;
             if !domain.permissions.allow_transfers {
                 desc.usage.bits &= GpuTextureUsage::SAMPLED.bits;
             }
             if !desc.usage.valid() {
                 return Err(RENDER_E_PERMISSION);
             }
-            (desc, desc.texture_bytes(MAX_IMAGE_BYTES as u64)? as usize)
+            let len = desc.texture_bytes(MAX_IMAGE_BYTES as u64)? as usize;
+            let bytes = match record {
+                TextureRecord::Native { .. } => len,
+                TextureRecord::Packed(_) => texture::slot_bytes(desc, len)?,
+            };
+            (desc, bytes)
         };
         #[cfg(not(feature = "extended-rendering"))]
-        let (desc, len) = (
-            GpuTextureDesc::sampled_2d(size, GpuTextureFormat::Rgba8Unorm, GpuBufferUpdate::Device),
-            rgba_bytes(size)?,
-        );
-
+        let len = rgba_bytes(desc.size())?;
+        let contents = match record {
+            TextureRecord::Native { image, .. } => TextureContents::Imported { image: image.clone() },
+            #[cfg(feature = "extended-rendering")]
+            TextureRecord::Packed(snapshot) => TextureContents::Packed(snapshot.clone()),
+        };
         let owner = domain.account.resource()?;
         let current = Rc::new(TextureVersion::<B> {
             key: self.content_key()?,
             core: domain.target.core.clone(),
             native: NativeSlot::default(),
             desc,
-            contents: TextureContents::Imported { image },
+            contents,
             charge: Rc::new(domain.account.bytes(len)?),
             dirty: Cell::new(false),
         });
@@ -779,6 +825,9 @@ pub struct TextureVersion<B: NativeResources> {
 }
 /// Authoritative slot contents; captures freeze pixel storage and imports are always read-only.
 enum TextureContents<B: NativeResources> {
+    /// Immutable pixels assembled from separate attachment images.
+    #[cfg(feature = "extended-rendering")]
+    Packed(Rc<attachment::Snapshot>),
     /// Complete initialized pixels; writes require exclusive idle-slot ownership.
     Pixels(VersionBytes),
     /// A selected interval of a single authored revision. A view never
@@ -806,6 +855,8 @@ impl<B: NativeResources> TextureVersion<B> {
         match &self.contents {
             TextureContents::Pixels(bytes) => Some(bytes.as_slice()),
             #[cfg(feature = "extended-rendering")]
+            TextureContents::Packed(snapshot) => Some(&snapshot.bytes),
+            #[cfg(feature = "extended-rendering")]
             TextureContents::Levels { source, bytes, .. } => source.pixels()?.get(bytes.clone()),
             TextureContents::Imported { .. } => None,
         }
@@ -816,7 +867,7 @@ impl<B: NativeResources> TextureVersion<B> {
             TextureContents::Imported { image } => Some(image),
             TextureContents::Pixels(_) => None,
             #[cfg(feature = "extended-rendering")]
-            TextureContents::Levels { .. } => None,
+            TextureContents::Levels { .. } | TextureContents::Packed(_) => None,
         }
     }
     /// No passive source expiry or COM owner is retained in native work.

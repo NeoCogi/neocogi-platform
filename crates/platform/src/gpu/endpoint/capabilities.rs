@@ -179,6 +179,27 @@ impl SampledFormats {
         Ok(())
     }
 
+    /// Every selected plane renders as an ordinary D2 image. Multi-plane
+    /// storage also needs the complete logical shape for texture exports.
+    #[cfg(feature = "extended-rendering")]
+    pub(super) fn validate_attachment(&self, desc: GpuAttachmentDesc, limits: &GpuLimits) -> Result<GpuSupport, NcStatus> {
+        let texture = desc.texture;
+        crate::gpu::resource::attachment::validate(desc, limits, self.color(texture.format))?;
+        let layered = texture.dimension != GpuTextureDimension::D2 || texture.mip_count != 1;
+        if layered
+            && (check_texture_extent(limits, texture).is_err()
+                || !self.supports(texture)
+                || !crate::gpu::resource::sampled_format(texture.format, texture.dimension, 1))
+        {
+            return Err(RENDER_E_UNSUPPORTED);
+        }
+        Ok(if layered || texture.usage.contains(GpuTextureUsage::COPY_SRC) {
+            GpuSupport::Emulated
+        } else {
+            GpuSupport::Native
+        })
+    }
+
     /// A failed probe and an unrecognized tag never name a renderable format.
     #[cfg(feature = "extended-rendering")]
     pub(super) fn color(&self, format: GpuTextureFormat) -> Option<crate::gpu::native::ColorLimits> {
@@ -356,15 +377,11 @@ impl IGpuCapabilities for Capabilities {
         }
         #[cfg(feature = "extended-rendering")]
         if desc.usage.contains(GpuTextureUsage::RENDER_ATTACHMENT) {
-            return match crate::gpu::resource::attachment::validate(
-                GpuAttachmentDesc { texture: desc, samples },
-                &self.limits,
-                self.sampled_formats.color(desc.format),
-            ) {
-                // Storage is native. Exporting bytes also requests the
-                // staged copy path, which determines the combined result.
-                Ok(()) if desc.usage.contains(GpuTextureUsage::COPY_SRC) => ComResult::Ok(GpuSupport::Emulated),
-                Ok(()) => ComResult::Ok(GpuSupport::Native),
+            return match self
+                .sampled_formats
+                .validate_attachment(GpuAttachmentDesc { texture: desc, samples }, &self.limits)
+            {
+                Ok(support) => ComResult::Ok(support),
                 Err(RENDER_E_UNSUPPORTED) => ComResult::Ok(GpuSupport::Unsupported),
                 Err(err) => ComResult::Err(err),
             };
@@ -413,16 +430,12 @@ impl IGpuCapabilities for Capabilities {
         #[cfg(not(feature = "extended-rendering"))]
         let attachment = no;
         #[cfg(feature = "extended-rendering")]
-        let attachment = if self.limits.max_render_width > 0
-            && self.limits.max_render_height > 0
-            && dimension == GpuTextureDimension::D2
-            && samples == 1
-            && self.sampled_formats.color(format).is_some()
-        {
-            GpuSupport::Native
-        } else {
-            no
-        };
+        let attachment =
+            if self.limits.max_render_width > 0 && self.limits.max_render_height > 0 && samples == 1 && self.sampled_formats.color(format).is_some() {
+                if dimension == GpuTextureDimension::D2 { GpuSupport::Native } else { copy }
+            } else {
+                no
+            };
         #[cfg(feature = "extended-rendering")]
         let (color_bytes_per_sample, color_alignment, blend) = self
             .sampled_formats

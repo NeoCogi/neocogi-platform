@@ -26,7 +26,6 @@ fn attachment_usage_is_host_only_and_cannot_be_forged() {
         (GpuTextureDesc { update: GpuBufferUpdate::Streamed, ..d }, 1, NC_E_INVALID_ARG),
         (GpuTextureDesc { usage: GpuTextureUsage::SAMPLED, ..d }, 1, NC_E_INVALID_ARG),
         (GpuTextureDesc { width: 0, ..d }, 1, NC_E_INVALID_ARG),
-        (GpuTextureDesc { mip_count: 2, ..d }, 1, RENDER_E_UNSUPPORTED),
         (
             GpuTextureDesc {
                 usage: d.usage | GpuTextureUsage::COPY_DST,
@@ -268,4 +267,33 @@ fn integer_clears_reject_wrong_classes_and_out_of_range_components() {
     }
     let id = C::Uint([u32::MAX; 4]);
     assert_eq!(clear_color(F::R32Uint, ops(id)), Ok(id));
+}
+
+/// The public chain may fit while its expanded native import cannot.
+/// The four-layer neighbor exactly fills a 64 MiB RGBA allocation.
+#[test]
+fn layered_exports_require_room_for_the_physical_upload() {
+    let mut gpu = TestDevice::<testing::Backend>::new(testing::Core::new()).unwrap();
+    let caps = gpu.encoder().capabilities().into_result().unwrap();
+    let mut desc = GpuAttachmentDesc::color(Size { width: 2048, height: 2048 });
+    desc.texture.format = GpuTextureFormat::Rgb8Unorm;
+    desc.texture.dimension = GpuTextureDimension::D2Array;
+    for usage in [
+        GpuTextureUsage::SAMPLED,
+        GpuTextureUsage::COPY_SRC,
+        GpuTextureUsage::SAMPLED | GpuTextureUsage::COPY_SRC,
+    ] {
+        desc.texture.usage = GpuTextureUsage::RENDER_ATTACHMENT | usage;
+        desc.texture.depth_or_layers = 5;
+        assert_eq!(caps.texture_support(desc.texture, 1).into_result(), Err(NC_E_OUT_OF_RANGE));
+        assert_eq!(gpu.targets().create_attachment(desc).into_result().err(), Some(NC_E_OUT_OF_RANGE));
+        desc.texture.depth_or_layers = 4;
+        assert_eq!(caps.texture_support(desc.texture, 1).into_result(), Ok(GpuSupport::Emulated));
+        gpu.targets().create_attachment(desc).into_result().unwrap();
+    }
+    // A private render target never needs a packed texture upload.
+    desc.texture.usage = GpuTextureUsage::RENDER_ATTACHMENT;
+    desc.texture.depth_or_layers = 5;
+    assert_eq!(caps.texture_support(desc.texture, 1).into_result(), Ok(GpuSupport::Emulated));
+    gpu.targets().create_attachment(desc).into_result().unwrap();
 }

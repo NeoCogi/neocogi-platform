@@ -220,6 +220,8 @@ impl<B: NativeResources> TestDevice<B> {
             work: completion::Queue::new(),
             #[cfg(feature = "extended-rendering")]
             staging: None,
+            #[cfg(feature = "extended-rendering")]
+            export: None,
             alive: Rc::new(()),
             driver: Cpu {
                 core,
@@ -717,8 +719,16 @@ fn resource_capabilities_are_detached_and_bound_to_the_active_profile() {
                         GpuSupport::Unsupported
                     }
                 );
-                let color = cfg!(feature = "extended-rendering") && info.color_renderable && dimension == D::D2 && samples == 1 && (yes || expanded);
-                let supported = |active| if active { GpuSupport::Native } else { GpuSupport::Unsupported };
+                let color = cfg!(feature = "extended-rendering") && info.color_renderable && samples == 1 && (yes || expanded);
+                let supported = |active| {
+                    if !active {
+                        GpuSupport::Unsupported
+                    } else if dimension == D::D2 {
+                        GpuSupport::Native
+                    } else {
+                        GpuSupport::Emulated
+                    }
+                };
                 assert_eq!(row.attachment, supported(color));
                 let blit = if color { GpuSupport::Emulated } else { supported(color) };
                 assert_eq!([row.blit_src, row.blit_dst], [blit; 2]);
@@ -1216,4 +1226,83 @@ fn render_target_dimensions_are_distinct_from_texture_limits() {
     };
     assert_eq!(row(&reduced), GpuSupport::Unsupported);
     assert_eq!(row(&caps), GpuSupport::Native);
+}
+
+/// A call on a nonblocking driver can span event-loop turns. An intervening
+/// store changes the key, and a failed proof must never finish as a snapshot.
+#[cfg(all(test, feature = "extended-rendering"))]
+#[test]
+fn pending_layer_exports_recheck_the_revision_and_keep_failed_proofs() {
+    use crate::gpu::{
+        testing::{Backend, Core, Image},
+        resource::attachment::Selection,
+    };
+    let mut gpu = TestDevice::<Backend>::new(Core::new()).unwrap();
+    let mut desc = GpuAttachmentDesc::color(Size { width: 2, height: 1 });
+    desc.texture.mip_count = 2;
+    let handle = gpu.targets().create_attachment(desc).into_result().unwrap();
+    let write = |gpu: &mut TestDevice<Backend>, handle: &ComArc<IRenderAttachmentAbi>, plane: usize| {
+        let d = gpu.local().unwrap();
+        let storage = d.resources.attachments.get(handle.as_com_ref()).unwrap().clone();
+        let size = d.resources.images.contents(&storage).unwrap().planes[plane].size;
+        let image = Image::ordinary(d.driver.core.clone(), size, plane);
+        let images = [Some(image.clone()), None, None, None];
+        d.resources
+            .images
+            .blit_write(&Selection { storage, plane })
+            .unwrap()
+            .accept(&images, [GpuStore::Store; 4]);
+        Rc::downgrade(&image)
+    };
+    let first = write(&mut gpu, &handle, 0);
+    write(&mut gpu, &handle, 1);
+    let export = |gpu: &mut TestDevice<Backend>| gpu.targets().completed_attachment(handle.as_com_ref()).into_result();
+    assert_eq!(export(&mut gpu).err(), Some(RENDER_E_BUSY));
+    write(&mut gpu, &handle, 0);
+    assert_eq!(first.strong_count(), 1);
+    // Maintenance of the superseded mip must keep it while the poll
+    // remains inconclusive. The new export can then start afresh.
+    gpu.maintain_result().into_result().unwrap();
+    assert_eq!(first.strong_count(), 1);
+    gpu.maintain_result().into_result().unwrap();
+    assert_eq!(first.strong_count(), 0);
+    assert!(gpu.local().unwrap().export.is_none());
+    assert_eq!(export(&mut gpu).err(), Some(RENDER_E_BUSY));
+    assert_eq!(export(&mut gpu).err(), Some(RENDER_E_BUSY));
+    let old = export(&mut gpu).unwrap();
+    let repeated = export(&mut gpu).unwrap();
+    let old_record = gpu.tables().texture_record(old.as_com_ref()).unwrap();
+    let repeated_record = gpu.tables().texture_record(repeated.as_com_ref()).unwrap();
+    let (TextureRecord::Packed(a), TextureRecord::Packed(b)) = (&*old_record, &*repeated_record) else {
+        panic!("missing complete mip snapshot")
+    };
+    assert!(Rc::ptr_eq(a, b));
+    assert_eq!(a.key.revision, 3);
+    assert_eq!(a.bytes.len(), 12);
+
+    // A cached result, an incomplete target and a second ready target
+    // cannot cancel a pending read. The original finishes on schedule.
+    let second = gpu.targets().create_attachment(desc).into_result().unwrap();
+    let other = gpu.targets().create_attachment(desc).into_result().unwrap();
+    write(&mut gpu, &second, 0);
+    write(&mut gpu, &second, 1);
+    let next = |gpu: &mut TestDevice<Backend>| gpu.targets().completed_attachment(second.as_com_ref()).into_result();
+    assert_eq!(next(&mut gpu).err(), Some(RENDER_E_BUSY));
+    export(&mut gpu).unwrap();
+    assert_eq!(gpu.targets().completed_attachment(other.as_com_ref()).into_result().err(), Some(NC_E_NOT_FOUND));
+    write(&mut gpu, &other, 0);
+    write(&mut gpu, &other, 1);
+    assert_eq!(gpu.targets().completed_attachment(other.as_com_ref()).into_result().err(), Some(RENDER_E_BUSY));
+    assert_eq!(next(&mut gpu).err(), Some(RENDER_E_BUSY));
+    next(&mut gpu).unwrap();
+
+    write(&mut gpu, &handle, 0);
+    gpu.fail_next_read_wait();
+    assert_eq!(export(&mut gpu).err(), Some(RENDER_E_BUSY));
+    assert_eq!(export(&mut gpu).err(), Some(RENDER_E_BACKEND));
+    assert_eq!(export(&mut gpu).err(), Some(RENDER_E_BUSY));
+    assert!(gpu.local().unwrap().export.is_some());
+    drop(handle);
+    gpu.local().unwrap().collect();
+    assert!(gpu.local().unwrap().export.is_none());
 }

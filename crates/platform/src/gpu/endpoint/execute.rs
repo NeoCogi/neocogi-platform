@@ -132,6 +132,8 @@ impl NativeDevice {
             work: completion::Queue::new(),
             #[cfg(feature = "extended-rendering")]
             staging: None,
+            #[cfg(feature = "extended-rendering")]
+            export: None,
             #[cfg(any(test, feature = "test-support"))]
             alive: Rc::new(()),
             render: RenderState::new(),
@@ -183,6 +185,8 @@ impl NativeDevice {
             work: completion::Queue::new(),
             #[cfg(feature = "extended-rendering")]
             staging: None,
+            #[cfg(feature = "extended-rendering")]
+            export: None,
             #[cfg(any(test, feature = "test-support"))]
             alive: Rc::new(()),
             render: RenderState::new(),

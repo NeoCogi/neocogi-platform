@@ -11,7 +11,7 @@ struct Texture<B: NativeResources> {
 }
 impl<B: NativeResources> ITexture for Texture<B> {
     fn size(&self) -> ComResult<Size, NcStatus> {
-        ComResult::Ok(B::image_size(&self.record.image))
+        ComResult::Ok(self.record.desc().size())
     }
 }
 impl<B: NativeResources> IRenderDriverBound for Texture<B> {
@@ -24,7 +24,7 @@ impl<B: NativeResources> ResourceManager<B> {
     pub(super) fn register_texture(&mut self, identity: DriverIdentity, image: Rc<B::Image>) -> Result<ComArc<ITextureAbi>, NcStatus> {
         self.register_export(
             identity,
-            TextureRecord {
+            TextureRecord::Native {
                 image,
                 #[cfg(feature = "extended-rendering")]
                 usage: GpuTextureUsage::SAMPLED | GpuTextureUsage::COPY_SRC,

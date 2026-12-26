@@ -57,6 +57,7 @@ The reference is native ES 3.0. Each row identifies a minimum distinguishing tes
 | Cropped window capture retained past the next present, red/blue corners, midtone and alpha | Native RGBA, read and pack state restored | Native BGRA linear and sRGB, forced render-only rebuild | Native BGRA, verified RGBA result | Pending |
 | Explicit window pass, depth clear, format inspection and receipt exhaustion | Native pixels and swap count | Native, format change and pre-submit retry | Native | Pending |
 | Offscreen RGBA8 blits, both flips, scaling, partial writes and disjoint copies through aliased surfaces | Emulated, verified pixels | Emulated, verified pixels | Emulated, verified pixels | Pending |
+| Render and export array layers, cube faces and shrinking volume slices, sample old mip, discard and replace one layer | Pass | Pass | Pass on Vulkan | Pending |
 | Immutable image import, usage restrictions, pitched pack, array mip copy and read after overwrite | Pass | Pass | Pass on Vulkan | Pending |
 | Typed clear, load, export and pitched pixel reads for all advertised color formats | 27 formats | 27 formats | 24 formats on Vulkan | Pending |
 | Blend color at slot 0, write signed and unsigned IDs at slots 3 and 2 and sample a previous ID after replacement | Native pixels | Native pixels | Vulkan pixels | Pending |

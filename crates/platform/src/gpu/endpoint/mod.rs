@@ -138,6 +138,9 @@ pub(crate) struct Device<B: NativeResources, D: Driver<B>> {
     /// It cannot hold a destination borrow across a caller retry.
     #[cfg(feature = "extended-rendering")]
     staging: Option<transfer::Staging<B, D::Fence>>,
+    /// At most one in-progress multi-plane attachment export.
+    #[cfg(feature = "extended-rendering")]
+    export: Option<targets::Export<B, D::Fence>>,
     /// The concrete renderer, fixed for the lifetime of this object.
     driver: D,
     /// Stable child metadata, minted only by this device.
@@ -167,6 +170,8 @@ impl<B: NativeResources, D: Driver<B>> Drop for Device<B, D> {
         self.resources = ResourceManager::new();
         #[cfg(feature = "extended-rendering")]
         self.staging.take();
+        #[cfg(feature = "extended-rendering")]
+        self.export.take();
         let _ = self.driver.retire();
     }
 }
@@ -178,6 +183,8 @@ impl<B: NativeResources, D: Driver<B>> Device<B, D> {
         self.resources.remove_dropped_handles();
         #[cfg(feature = "extended-rendering")]
         transfer::Staging::collect(&mut self.staging);
+        #[cfg(feature = "extended-rendering")]
+        targets::Export::collect(&mut self.export, &self.resources);
         self.render.discard_dropped_frame();
     }
 
@@ -517,7 +524,7 @@ impl<B: NativeResources, D: Driver<B>> IRenderHost for Device<B, D> {
                 return Err(RENDER_E_PERMISSION.into());
             }
             let record = self.resources.texture_record(image)?;
-            if !Rc::ptr_eq(self.driver.core_ref(), B::image_core(&record.image)) {
+            if !record.compatible(self.driver.core_ref()) {
                 return Err(RENDER_E_OWNER.into());
             }
             self.select_resource_storage(&group)?;
@@ -605,7 +612,7 @@ impl NativeDevice {
     /// Inspect the completed physical image for a native pixel comparison.
     #[cfg(all(test, feature = "glow"))]
     pub(crate) fn image(&self, handle: ComRef<'_, ITextureAbi>) -> Result<Rc<<execute::Backend as NativeResources>::Image>, NcStatus> {
-        Ok(self.resources.texture_record(handle)?.image.clone())
+        self.resources.texture_record(handle)?.native()
     }
     /// Check whether this image registration is still live.
     pub(crate) fn contains_image(&self, key: usize) -> bool {

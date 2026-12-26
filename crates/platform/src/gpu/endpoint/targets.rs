@@ -4,6 +4,8 @@ use super::*;
 use crate::gpu::resource::attachment;
 use neocogi_com_sdk::ComOption;
 mod present;
+mod snapshot;
+pub(super) use snapshot::Export;
 
 /// All input images are snapshots. No head is overwritten while recording
 /// and load validity is checked before invoking any stream provider.
@@ -128,7 +130,7 @@ pub(super) fn window_pass(mut pass: GpuPassInfo) -> Result<(RenderInfo, FrameInf
 /// the surface as a transfer source until its new extent is initialized.
 fn stored<B: NativeResources>(resources: &ResourceManager<B>, record: &SurfaceRecord<B>, point: GpuAttachmentPoint) -> Result<Option<Rc<B::Image>>, NcStatus> {
     if let Some(target) = &record.target.selection {
-        return Ok(resources.images.contents(target.color(point)?)?.image.clone());
+        return resources.images.image(target.color(point)?);
     }
     if point != GpuAttachmentPoint::Color(0) {
         return Err(NC_E_INVALID_ARG);
@@ -137,7 +139,7 @@ fn stored<B: NativeResources>(resources: &ResourceManager<B>, record: &SurfaceRe
     let image = record
         .completed
         .as_ref()
-        .map(|handle| resources.texture_record(handle.as_com_ref()).map(|r| r.image.clone()))
+        .map(|handle| resources.texture_record(handle.as_com_ref())?.native())
         .transpose()?;
     if image.as_ref().is_some_and(|image| B::image_size(image) != size) {
         return Err(RENDER_E_STATE);
@@ -174,9 +176,10 @@ fn execute_offscreen<B: NativeResources, D: Driver<B>>(
 impl<B: NativeResources, D: Driver<B>> IRenderTargets for Device<B, D> {
     fn create_attachment(&mut self, desc: GpuAttachmentDesc) -> ComResult<ComArc<IRenderAttachmentAbi>, NcStatus> {
         self.collect();
-        self.resources
-            .attachment(self.identity.clone(), desc, &self.limits, self.sampled_formats.color(desc.texture.format))
-            .into()
+        ComResult::from_fn(|| {
+            self.sampled_formats.validate_attachment(desc, &self.limits)?;
+            self.resources.attachment(self.identity.clone(), desc)
+        })
     }
     fn create_target(&mut self, source: ComRef<'_, IRenderTargetSourceAbi>) -> ComResult<ComArc<IRenderSurfaceAbi>, NcStatus> {
         ComResult::from_fn(|| {
@@ -208,28 +211,35 @@ impl<B: NativeResources, D: Driver<B>> IRenderTargets for Device<B, D> {
     }
     fn completed_attachment(&mut self, attachment: ComRef<'_, IRenderAttachmentAbi>) -> ComResult<ComArc<ITextureAbi>, NcStatus> {
         ComResult::from_fn(|| {
+            Export::collect(&mut self.export, &self.resources);
             // An export can be repeated without submitting more frames.
             // Prune expired public registrations before allocating another.
             self.resources.textures.retain(|_, v| v.strong_count() != 0);
             let id = self.resources.attachments.get(attachment)?;
-            let contents = self.resources.images.contents(id)?;
+            let contents = self.resources.images.contents_mut(id)?;
             let usage = GpuTextureUsage {
                 bits: contents.desc.texture.usage.bits & (GpuTextureUsage::SAMPLED | GpuTextureUsage::COPY_SRC).bits,
             };
             if !usage.valid() {
                 return Err(RENDER_E_PERMISSION);
             }
-            let image = contents.image.clone().ok_or(NC_E_NOT_FOUND)?;
-            self.resources.register_export(self.identity.clone(), TextureRecord { image, usage })
+            let desc = GpuTextureDesc { usage, ..contents.desc.texture };
+            let record = if desc.dimension == GpuTextureDimension::D2 && desc.mip_count == 1 {
+                let image = contents.planes[0].image.clone().ok_or(NC_E_NOT_FOUND)?;
+                TextureRecord::Native { image, usage }
+            } else {
+                self.render.require_idle()?;
+                let owner = self.resources.attachments.binding(attachment)?;
+                self.driver.retire().map_err(|_| RENDER_E_BACKEND)?;
+                TextureRecord::Packed(Export::complete(&mut self.export, &mut self.driver, contents, owner, desc)?)
+            };
+            self.resources.register_export(self.identity.clone(), record)
         })
     }
     fn image_info(&mut self, image: ComRef<'_, ITextureAbi>) -> ComResult<GpuTextureDesc, NcStatus> {
         ComResult::from_fn(|| {
             let record = self.resources.texture_record(image)?;
-            Ok(GpuTextureDesc {
-                usage: record.usage,
-                ..GpuTextureDesc::sampled_2d(B::image_size(&record.image), B::image_format(&record.image), GpuBufferUpdate::Device)
-            })
+            Ok(record.desc())
         })
     }
     fn blit_result(
@@ -273,10 +283,10 @@ impl<B: NativeResources, D: Driver<B>> IRenderTargets for Device<B, D> {
             let write = surface
                 .selection
                 .as_ref()
-                .map(|target| self.resources.images.contents_mut(target.color(blit.dst)?)?.write())
+                .map(|target| self.resources.images.blit_write(target.color(blit.dst)?))
                 .transpose()?;
             let frame = FrameInfo::try_new_float(Dimensioni::new(size.width, size.height), [0.; 4]).map_err(|_| NC_E_INVALID_ARG)?;
-            let (mut images, fence) = execute_offscreen(
+            let (images, fence) = execute_offscreen(
                 &mut self.driver,
                 frame,
                 blocks,
@@ -286,9 +296,9 @@ impl<B: NativeResources, D: Driver<B>> IRenderTargets for Device<B, D> {
             )?;
             // A transfer writes just the chosen destination storage,
             // using location zero on its private single-color framebuffer.
-            let image = images[0].take().ok_or(RENDER_E_BACKEND)?;
+            let image = images[0].clone().ok_or(RENDER_E_BACKEND)?;
             if let Some(write) = write {
-                write.accept(&image, GpuStore::Store);
+                write.accept(&images, [GpuStore::Store; 4]);
             } else {
                 let handle = self.resources.register_texture(self.identity.clone(), image.clone())?;
                 self.resources.surfaces.get_mut(dst)?.completed = Some(handle);
@@ -336,7 +346,7 @@ impl<B: NativeResources, D: Driver<B>> IRenderTargets for Device<B, D> {
             let mut previous: Images<B::Image> = Default::default();
             for (i, color) in selection.colors.iter().enumerate() {
                 if let Some(id) = color {
-                    previous[i] = self.resources.images.contents(id)?.image.clone();
+                    previous[i] = self.resources.images.image(id)?;
                 }
             }
             let ColorPass { info, frame, init, stores } = color_pass(pass, selection.info, previous)?;
@@ -359,10 +369,8 @@ impl<B: NativeResources, D: Driver<B>> IRenderTargets for Device<B, D> {
             )?;
             // The set of private images was checked against the pass before
             // execution. No allocation, callback or failure can split commit.
-            for (i, write) in writes.into_iter().enumerate() {
-                if let Some(write) = write {
-                    write.accept(images[i].as_ref().expect("validated attachment set"), stores[i]);
-                }
+            for write in writes.into_iter().flatten() {
+                write.accept(&images, stores);
             }
             Ok(transfer::SubmissionFence::colors(fence, images))
         });

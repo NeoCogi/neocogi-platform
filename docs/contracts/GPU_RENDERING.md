@@ -651,15 +651,16 @@ or fence leaves the old contents and selected views intact.
 
 ### Copying an imported image
 
-The extended renderer keeps an imported image on the device. A shader
+The extended renderer retains the imported revision. A shader
 binding requires `SAMPLED`. A read or copy requires `COPY_SRC`, the
 group's `allow_transfers` permission and a positive `transfer_bytes`
 limit. A destination must belong to that same group and allow writes.
 The image always identifies the exact stored version, even if the host
 renders to the attachment again or drops the surface.
 
-`read_texture_result` stages the requested rectangle on the native
-queue. Poll or wait for its submission before asking for the bytes.
+For a single native image `read_texture_result` stages the requested
+rectangle on the native queue. A [multi-plane snapshot](#render-into-a-mip-or-layer)
+already has canonical bytes and follows the ordinary texture copy path. Poll or wait for its submission before asking for the bytes.
 A copy to a texture or buffer needs the source pixels to prepare the
 destination's canonical bytes. The renderer reads just that rectangle,
 charges its tightly packed size against both transfer and storage
@@ -806,8 +807,7 @@ Check `limits().max_render_width` and `max_render_height` as well as
 the byte limit. The framebuffer and viewport can be smaller than a
 sampled texture. Vulkan also checks the exact format and output usage.
 An attachment with neither `SAMPLED` nor `COPY_SRC` is private to the host.
-Select one or
-more distinct colors below `GpuLimits.max_color_targets`. GLES 3 exposes
+Select one or more distinct colors below `GpuLimits.max_color_targets`. GLES 3 exposes
 four. Vulkan and wgpu limit this count to one without independent write
 masks. Check `format(format, GpuTextureDimension::D2, 1).attachment`
 and `texture_support` for the exact request. The format query reports
@@ -824,14 +824,67 @@ targets so the read format and type work on ES contexts.
 Standalone GLES preserves the original indices. The wgpu DX12 backend converts clear values to
 `f32`. Its 32-bit signed and unsigned integer textures remain available
 for sampling, but cannot serve as attachments because a clear would
-round IDs such as `0x01000001`. Nonzero levels,
-`COPY_DST` and multisampling are unavailable.
+round IDs such as `0x01000001`. `COPY_DST` and multisampling are unavailable.
 The device rejects an invalid aspect, duplicate slot,
 duplicate writable subresource or different extent. It reads the
 source length once and authenticates each handle before requesting
 the next row. The source can drop immediately. Releasing the attachment
 handle relinquishes export access while the target retains the storage.
 Recreate the target to change its dimensions.
+
+### Render into a mip or layer
+
+Use `GpuAttachmentInfo::mip` for the level and `layer` for the array
+layer, cube face or volume slice at that level. Use zero for a 2D
+layer. The selected extent determines the pass and group dimensions.
+Array and cube layers keep their count. A volume with depth four has
+four slices at mip zero, two at mip one and one at mip two. The
+following example writes two layers of a single texture.
+
+```rust
+let mut desc = GpuAttachmentDesc::color(Size { width: 256, height: 128 });
+desc.texture.dimension = GpuTextureDimension::D2Array;
+desc.texture.depth_or_layers = 2;
+desc.texture.mip_count = 2;
+let array = targets.create_attachment(desc).into_result()?;
+let select = |slot, layer| GpuAttachmentInfo {
+    point: GpuAttachmentPoint::Color(slot), mip: 1, layer,
+};
+let source = TargetDesc {
+    attachments: vec![(select(0, 0), array.clone()), (select(1, 1), array.clone())],
+}.source()?;
+let target = targets.create_target(source.as_com_ref()).into_result()?;
+assert_eq!(targets.target_info(target.as_com_ref()).into_result()?.size,
+           Size { width: 128, height: 64 });
+```
+
+Each selected plane has its own native 2D images. The renderer reserves
+all writes before issue and advances the array revision once. A failed
+pass leaves both layers unchanged. `Load` and `Discard` apply separately
+to each plane. Unselected planes survive an edit. Reading or blitting a
+single stored plane does not require initializing the rest of the texture.
+
+`texture_support` reports `Emulated` for a multi-level or non-D2
+attachment. An exportable chain must fit both the canonical and the
+physical texture size limits. For example, a 60 MiB RGB8 array that
+would expand to 80 MiB exceeds the 64 MiB upload limit. A private
+render target avoids that upload. The single-level D2 export retains
+its native image. To
+export the complete array above, also store both layers of mip zero.
+`completed_attachment` returns `NC_E_NOT_FOUND` while any plane remains
+undefined. Export outside a recording frame. The first export of a
+multi-plane revision copies the planes into a canonical mip chain.
+The device reserves one pending export and up to sixteen 4 MiB native
+transfers. Finish one uncached export before starting another. A pending
+read or another uncached request returns `RENDER_E_BUSY`. Retry the
+original request after servicing completion, on a later event-loop turn
+in a browser. A newer store or releasing the attachment handle cancels
+the pending export. Device maintenance retires its in-flight copies. A repeated export shares the complete
+revision while any copy is held. Importing it supports ordinary mip
+views and authorized source transfers. All published snapshots remain
+immutable after subsequent writes.
+
+### Route color outputs
 
 A target can leave gaps, including at slot zero. Each location keeps
 its index in the shader, target, group permissions and pass, regardless
@@ -942,7 +995,8 @@ the source for shader reads and starts the destination pass with
 a draw may sample the previous version of its own attachment safely.
 The copy uses the entire image, even for a small regional update.
 
-The device retains at most three live versions per attachment.
+The device retains at most three live native versions of each plane
+and three distinct packed revisions of a multi-plane attachment.
 Exports, imports and pending work may hold earlier versions. When all
 slots are occupied, release unused snapshots and service completions
 before retrying `RENDER_E_BUSY`. A rejected submission leaves the
