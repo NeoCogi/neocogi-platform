@@ -808,6 +808,30 @@ fn pipeline_retains_shader_artifacts_after_exclusive_shader_owners_expire() {
     assert_eq!(captured.fragment.artifact.entry, "fs");
     assert_eq!(captured.attributes()[0].format, crate::gpu::vertex::Format::Float32x3);
     assert!(captured.vertex.artifact.code.wgsl().unwrap().contains("@vertex"));
+    #[cfg(feature = "extended-rendering")]
+    let reports = [&captured.vertex, &captured.fragment].map(|stage| {
+        use neocogi_com_sdk::{ComBytesExt, NC_OK};
+        // The pipeline can still ask both original writers to specialize
+        // after the application has released its two shader handles.
+        let report = &stage._compilation._report;
+        let variant = report
+            .specialize_result(
+                ShaderVariantRequest {
+                    kind: ShaderVariantKind::Raster,
+                    feedback: neocogi_com_sdk::ComOption::None,
+                },
+                NcCopyFromBufferOffset::new(0, &[]),
+                NcCopyFromBufferOffset::new(0, &[]),
+            )
+            .into_result()
+            .unwrap();
+        assert_eq!(variant.status().into_result(), Ok(NC_OK.code()));
+        assert_eq!(
+            variant.code().into_result().unwrap().to_vec().unwrap(),
+            stage.artifact.code.wgsl().unwrap().as_bytes()
+        );
+        report.downgrade()
+    });
     let core = device.core();
     let account = device.domain(factory.as_com_ref()).unwrap().account.clone();
     let first = captured.native(0, &mut crate::gpu::testing::Preparation::new(&core)).unwrap();
@@ -822,6 +846,11 @@ fn pipeline_retains_shader_artifacts_after_exclusive_shader_owners_expire() {
     drop((captured, pipeline));
     device.tables();
     assert!(weak_source.upgrade().is_none(), "native siblings never own their source");
+    #[cfg(feature = "extended-rendering")]
+    assert!(
+        reports.iter().all(|r| r.upgrade().unwrap().is_none()),
+        "native receipts cannot keep a writer alive"
+    );
     assert!(account.live_bytes() > 0);
     drop(first);
     assert!(account.live_bytes() > 0);
@@ -1362,6 +1391,8 @@ fn generated_wgsl_uses_the_artifact_budget_through_publication() {
         assert_eq!(report.status().into_result().unwrap(), NC_OK.code());
         let len = report.code().into_result().unwrap().len().unwrap();
         assert_eq!(len > 1024 * 1024, count == 3000);
+        let rows = u64::from(report.header().into_result().unwrap().program_bytes);
+        assert_eq!(rows != 0, cfg!(feature = "extended-rendering"));
         let payload = (len + report.entry_point().into_result().unwrap().byte_len().unwrap()) as usize;
         assert!(input.len() < payload);
         assert!(matches!(PreparedShader::new(report, stage, target, b"fs", payload - 1), Err(NC_E_OUT_OF_RANGE)));
@@ -1372,12 +1403,13 @@ fn generated_wgsl_uses_the_artifact_budget_through_publication() {
 
         let code = crate::render::source::Bytes::source(input.into_bytes());
         for enough in [false, true] {
-            let limit = (2 * payload) as u64 - u64::from(!enough);
+            let limit = (2 * payload) as u64 + rows - u64::from(!enough);
             let (_controller, factory) = resource_group(&mut device, RenderGroupLimits { live_bytes: limit, ..Default::default() });
             let result = device.create_shader(factory.as_com_ref(), stage, code.as_com_ref(), NcCopyFromBufferOffset::new(0, b"fs"));
             if enough {
                 let owner = result.unwrap();
-                assert_eq!(device.live_bytes(factory.as_com_ref()).unwrap(), payload as u64);
+                let retained = if cfg!(feature = "extended-rendering") { limit } else { payload as u64 };
+                assert_eq!(device.live_bytes(factory.as_com_ref()).unwrap(), retained);
                 drop(owner);
             } else {
                 assert_eq!(result.unwrap_err().status, NC_E_OUT_OF_RANGE);

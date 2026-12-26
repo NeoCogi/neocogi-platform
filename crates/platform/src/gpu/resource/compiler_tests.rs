@@ -186,11 +186,18 @@ enum Fault {
     OldRevision,
     /// Change revision after the importer has already copied the code.
     ChangedRevision,
+    /// Claim more decoded rows than a V2 program can contain.
+    HugeProgram,
+    /// Alter the retained size during the receiving copy.
+    ChangedProgram,
+    /// Supply a standalone-only provider to a linking device.
+    #[cfg(feature = "extended-rendering")]
+    MissingProgram,
     /// Closure during a getter.
     CloseGetter,
     /// Closure during final report Release.
     CloseRelease,
-    /// Closure during the last code-export Release, after report destruction.
+    /// Closure during release of the temporary code export.
     CloseExport,
     /// Oversized observed code length, with valid backing.
     HugeLength,
@@ -317,6 +324,10 @@ impl IShaderCompilation for ReportProxy {
             match self.probe.fault {
                 Fault::Stage => header.stage = GpuShaderStage::Fragment,
                 Fault::OldRevision => header.revision = 1,
+                Fault::HugeProgram => header.program_bytes = u32::MAX,
+                Fault::ChangedProgram if repeat => header.program_bytes += 1,
+                #[cfg(feature = "extended-rendering")]
+                Fault::MissingProgram => header.program_bytes = 0,
                 Fault::ChangedRevision if repeat => header.revision = 1,
                 Fault::Target => header.target = ShaderTarget::Wgsl,
                 Fault::HeaderError => return Err(RENDER_E_BUSY),
@@ -416,6 +427,11 @@ fn transfer_failures_reentry_and_release_close_are_atomic() {
         (Fault::ChangedStage, NC_E_INVALID_ARG),
         (Fault::ChangedTarget, NC_E_INVALID_ARG),
         (Fault::CloseGetter, NC_E_DROPPED),
+        (Fault::HugeProgram, NC_E_OUT_OF_RANGE),
+        (Fault::ChangedProgram, NC_E_INVALID_ARG),
+        #[cfg(feature = "extended-rendering")]
+        (Fault::MissingProgram, RENDER_E_UNSUPPORTED),
+        #[cfg(not(feature = "extended-rendering"))]
         (Fault::CloseRelease, NC_E_DROPPED),
         (Fault::CloseExport, NC_E_DROPPED),
         (Fault::HugeLength, NC_E_OUT_OF_RANGE),
@@ -471,15 +487,32 @@ fn receiving_copy_headroom_and_final_retention_are_exact() {
                 NcCopyFromBufferOffset::new(0, b"vs"),
             )
             .unwrap();
-        let p = device.live_bytes(factory.as_com_ref()).unwrap();
+        let group = device.domain(factory.as_com_ref()).unwrap();
+        let current = device.tables().shader(&group, shader.as_com_ref()).unwrap();
+        let p = current.artifact.byte_len() as u64;
         if target == ShaderTarget::Wgsl {
             assert!(p > 1024 * 1024);
         }
-        assert_eq!(probe.release_bytes.get(), p * 2);
+        #[cfg(feature = "extended-rendering")]
+        let rows = {
+            let rows = u64::from(current._compilation._report.header().into_result().unwrap().program_bytes);
+            assert!(rows > 0);
+            assert_eq!(probe.release_bytes.get(), 0);
+            assert_eq!(group.account.live_bytes(), 2 * p + rows);
+            rows
+        };
+        #[cfg(not(feature = "extended-rendering"))]
+        let rows = {
+            assert_eq!(group.account.live_bytes(), p);
+            assert_eq!(probe.release_bytes.get(), 2 * p);
+            0
+        };
+        drop(current);
         drop(shader);
         assert_eq!(device.live_bytes(factory.as_com_ref()).unwrap(), 0);
+        assert_eq!(probe.release_bytes.get(), 2 * p + rows);
         drop(probe);
-        let (mut device, factory, probe) = fixture(target, Fault::None, p * 2 - 1);
+        let (mut device, factory, probe) = fixture(target, Fault::None, p * 2 + rows - 1);
         assert_eq!(
             device
                 .create_shader(
@@ -492,7 +525,7 @@ fn receiving_copy_headroom_and_final_retention_are_exact() {
                 .err(),
             Some(NC_E_OUT_OF_RANGE)
         );
-        assert_eq!(probe.release_bytes.get(), p);
+        assert_eq!(probe.release_bytes.get(), p + rows);
         assert_eq!(device.live_bytes(factory.as_com_ref()).unwrap(), 0);
         assert!(device.tables().shaders.entries.is_empty());
     }
@@ -733,4 +766,37 @@ fn import_checks_each_location_qualifier() {
             assert_eq!(device.live_bytes(factory.as_com_ref()).unwrap(), 0);
         }
     }
+}
+
+/// The final compiler Release can close the group. No driver-only
+/// receipt may retain that report or observe a stale shader registration.
+#[cfg(feature = "extended-rendering")]
+#[test]
+fn extended_report_lives_until_the_last_shader_version_owner() {
+    let (mut device, factory, probe) = fixture(ShaderTarget::SpirV, Fault::CloseRelease, 8 * 1024 * 1024);
+    let group = device.domain(factory.as_com_ref()).unwrap();
+    let source = crate::gpu::source::Bytes::source(SOURCE.as_bytes().to_vec());
+    let shader = device
+        .create_shader(
+            factory.as_com_ref(),
+            GpuShaderStage::Vertex,
+            source.as_com_ref(),
+            NcCopyFromBufferOffset::new(0, b"vs"),
+        )
+        .unwrap();
+    let version = device.tables().shader(&group, shader.as_com_ref()).unwrap();
+    let retained = group.account.live_bytes();
+    let code = version.artifact.byte_len() as u64;
+    let receipt = version.receipt();
+    drop(shader);
+    assert!(device.tables().shaders.entries.is_empty());
+    assert_eq!(probe.release_bytes.get(), 0);
+    assert_eq!(group.account.live_bytes(), retained);
+    assert!(group.ensure_open().is_ok());
+    drop(version);
+    assert_eq!(probe.release_bytes.get(), retained);
+    assert_eq!(group.ensure_open(), Err(NC_E_DROPPED));
+    assert_eq!(group.account.live_bytes(), code);
+    drop(receipt);
+    assert_eq!(group.account.live_bytes(), 0);
 }

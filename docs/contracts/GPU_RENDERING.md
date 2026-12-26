@@ -794,14 +794,17 @@ identifiers containing the same text.
 
 S-expression input is limited to one MiB. The selected artifact plus entry name is
 limited to four MiB per shader and the domain's remaining live-byte quota.
-Unused formats are neither retained nor charged; each writer directly consumes the typed IR. During COM import the provider and receiving copy each retain a charge
-for their actual live code payload; receiving admission can therefore reject a
-compilation that succeeded before copying. Reflection is excluded from the byte
-charge but independently bounded to 16 input/output locations and four uniform/
-sampled slots per stage. Generated GLSL writes check that budget before growing their output
-allocation. Exhausted output quota returns `NC_E_OUT_OF_RANGE`; failed bounded
-output allocation returns `NC_E_OUT_OF_MEMORY`. These limits cover retained
-artifacts and generated text, rather than all compiler scratch memory or runtime.
+Each writer directly consumes the typed program. During COM import the
+provider and receiving copy each pay for their actual live code payload.
+Compact shaders keep the receiving copy. Extended shaders retain both
+copies and the decoded program for specialization. Every dependent pipeline
+shares those same reservations. The [shader import rules](SHADER_COMPILATION.md#typed-program-and-writer-bindings)
+describe when each allocation is released. A successful compilation can still
+exceed the group's remaining space during import. Reflection is independently
+bounded to 16 input/output locations and four uniform or sampled slots per
+stage. Generated GLSL checks the output budget before growing its storage.
+Exhausted quota returns `NC_E_OUT_OF_RANGE`. Failed bounded allocation
+returns `NC_E_OUT_OF_MEMORY`. Compiler scratch has separate structural limits.
 
 `GpuBlendState::Replace` carries no blend parameters. `Blend { color, alpha }`
 selects independent `GpuBlendEquation` values. `Add`, `Subtract` and

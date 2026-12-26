@@ -29,6 +29,11 @@ impl Retained {
         })
     }
 
+    /// Charge the logical decoded rows of this one immutable program.
+    pub(super) fn program_bytes(&self) -> u32 {
+        self.selected.program_bytes
+    }
+
     /// Validate before any further calls into a potentially foreign provider.
     /// Emitted bindings retain the exact names already exposed to the caller.
     pub(super) fn specialize(&self, target: ShaderTarget, request: Request<'_>) -> Result<ComArc<IShaderVariantAbi>, NcStatus> {

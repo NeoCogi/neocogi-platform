@@ -16,7 +16,7 @@ const DECLARATIONS: u32 = 256;
 const MAX_NODES: u32 = 1 << 20;
 /// Independent ceilings on total decoded rows, wire bytes, and one conversion
 /// scratch buffer. Each call drops its conversion buffer before the next call.
-const MAX_BYTES: u64 = 64 * 1024 * 1024;
+pub const MAX_PROGRAM_BYTES: u64 = 64 * 1024 * 1024;
 
 /// Malformed rows use INVALID_ARG. Limits and arithmetic overflow use
 /// OUT_OF_RANGE. A failed native allocation or COM getter keeps its own status.
@@ -53,7 +53,7 @@ impl ProgramStorage {
         self.wire_bytes = self.wire_bytes.checked_add(wire).ok_or(NC_E_OUT_OF_RANGE)?;
         self.decoded_bytes = self.decoded_bytes.checked_add(bytes(size_of::<T>())?).ok_or(NC_E_OUT_OF_RANGE)?;
         self.scratch_bytes = self.scratch_bytes.max(wire);
-        bound(self.wire_bytes <= MAX_BYTES && self.decoded_bytes <= MAX_BYTES && self.scratch_bytes <= MAX_BYTES)
+        bound(self.wire_bytes <= MAX_PROGRAM_BYTES && self.decoded_bytes <= MAX_PROGRAM_BYTES && self.scratch_bytes <= MAX_PROGRAM_BYTES)
     }
 }
 

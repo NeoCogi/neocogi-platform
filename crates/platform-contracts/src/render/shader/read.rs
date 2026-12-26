@@ -43,6 +43,9 @@ impl PreparedShader {
         if header.stage != stage || header.target != target || header.revision != ast::PROGRAM_REVISION {
             return Err(NC_E_INVALID_ARG);
         }
+        if u64::from(header.program_bytes) > ast::MAX_PROGRAM_BYTES {
+            return Err(NC_E_OUT_OF_RANGE);
+        }
         let entry_object = report.entry_point().into_result()?;
         let code = report.code().into_result()?;
         let entry_len = entry_object.byte_len()?;
@@ -74,6 +77,16 @@ impl PreparedShader {
     pub fn byte_len(&self) -> usize {
         self.expected_len + self.code_len
     }
+    /// Size of the decoded selected rows retained by the compiler for later
+    /// specialization. The receiving code copy has its own payload charge.
+    pub fn program_bytes(&self) -> usize {
+        self.header.program_bytes as usize
+    }
+    /// Release the temporary exports while transferring only the immutable
+    /// report. The caller keeps the provider receipt until report release.
+    pub fn into_compilation(self) -> ComArc<IShaderCompilationAbi> {
+        self.report
+    }
     /// Copies a complete plain snapshot. Foreign exports never enter native caches.
     /// The caller must drop this reader before refunding its provider reservation.
     pub fn copy(&self) -> Result<Shader, NcStatus> {
@@ -87,6 +100,7 @@ impl PreparedShader {
         if header.stage != self.header.stage
             || header.target != self.header.target
             || header.revision != self.header.revision
+            || header.program_bytes != self.header.program_bytes
             || metadata != self.metadata
             || self.entry.byte_len()? != self.expected_len as u64
             || self.code.len()? != self.code_len as u64

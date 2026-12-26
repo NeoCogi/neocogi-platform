@@ -258,6 +258,10 @@ impl<B: NativeResources, D: Driver<B>> IRenderEncoder for Device<B, D> {
                 domain.ensure_open()?;
                 let cap = (domain.account.remaining_bytes().min(shader::MAX_SHADER_ARTIFACT_BYTES as u64)) as usize;
                 let mut provider_charge = domain.account.bytes(cap)?;
+                // Declare both reservations before the report so failed
+                // imports release the provider before refunding its bytes.
+                #[cfg(feature = "extended-rendering")]
+                let program_charge;
                 let target = B::shader_target(&domain.target.core);
                 let result = self.compiler.compile_result(
                     neocogi_platform::render::abi::ShaderCompileRequest { stage, max_output_bytes: cap as u64 },
@@ -272,19 +276,39 @@ impl<B: NativeResources, D: Driver<B>> IRenderEncoder for Device<B, D> {
                 self.collect();
                 domain.ensure_open()?;
                 provider_charge.shrink(prepared.byte_len())?;
+                #[cfg(feature = "extended-rendering")]
+                {
+                    let bytes = prepared.program_bytes();
+                    if bytes == 0 {
+                        return Err(RENDER_E_UNSUPPORTED.into());
+                    }
+                    program_charge = domain.account.bytes(bytes)?;
+                }
                 let charge = domain.account.bytes(prepared.byte_len())?;
                 let artifact = prepared.copy()?;
-                drop(prepared);
-                drop(provider_charge);
+                #[cfg(feature = "extended-rendering")]
+                let compilation = ShaderCompilation {
+                    _report: prepared.into_compilation(),
+                    _payload: provider_charge,
+                    _program: program_charge,
+                };
+                #[cfg(not(feature = "extended-rendering"))]
+                {
+                    drop(prepared);
+                    drop(provider_charge);
+                }
+                // Releasing temporary exports may close the resource group.
                 domain.ensure_open()?;
-                Ok((owner, charge, artifact))
+                let current = Rc::new(ShaderVersion {
+                    core: domain.target.core.clone(),
+                    #[cfg(feature = "extended-rendering")]
+                    _compilation: compilation,
+                    artifact,
+                    _charge: Rc::new(charge),
+                });
+                Ok((owner, current))
             })();
-            let (owner, charge, artifact) = imported?;
-            let current = Rc::new(ShaderVersion {
-                core: domain.target.core.clone(),
-                artifact,
-                _charge: Rc::new(charge),
-            });
+            let (owner, current) = imported?;
             self.render.discard_dropped_frame();
             domain.ensure_open()?;
             self.resources

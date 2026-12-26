@@ -514,24 +514,34 @@ The device operation gate encloses the complete transaction. Input bytes are
 charged before counted-source callbacks. A provider reservation C is admitted
 from actual remaining bytes before compile and passed as the compiler cap. Input
 allocations are released before their receipt after compile returns. The importer
-checks the report status and compares both header fields with the request and
-device before requesting code. It bounds the checked sum of the entry and code
+checks the report status, stage, target, revision and retained program size
+before requesting code. It bounds the checked sum of the entry and code
 export lengths against both caps before narrowing it. It validates the collection
 bounds, stages, directions, qualifiers, unique locations and slots, and GL names,
 then shrinks C to actual code payload P.
 
-Receiving P is charged before code copying. If that admission fails, all foreign
-owners release before provider P is refunded; no resource is published. On success,
-the importer checks the entry bytes against the requested name and decodes
-according to the admitted header. Text must be valid UTF-8. SPIR-V must contain
-at least five complete little-endian words and have the correct magic. The
-importer compares the header, reflection and retained lengths again. It drops
-all report/export owners outside registry borrows while provider P and the busy
-gate remain live, refunds provider P, then checks domain openness after the last
-foreign Release. Only then does it publish one complete shader retaining receiving
-P. Pipeline versions retain that immutable shader snapshot; native executables and
-completion retain opaque shared definition/shader charges,
-with no foreign compiler calls during drawing or destruction.
+`ShaderHeader.program_bytes` is the checked sum of decoded row sizes for
+the nine selected program tables. It excludes allocator overhead, scratch
+and wire conversion buffers. Reports without a retained program return zero.
+The importer rejects values above 64 MiB. Extended devices require a retained
+program and reserve those bytes once against the resource group before
+admitting the receiving copy. The four MiB artifact ceiling still measures
+only the entry and code.
+
+Receiving P is charged before copying. The importer checks the entry bytes
+against the requested name and decodes according to the admitted header.
+Text must be valid UTF-8. SPIR-V must contain at least five complete
+little-endian words and have the correct magic. The importer compares the
+header, reflection and retained lengths again. On failure, provider objects
+release before their reservations. After releasing temporary exports the
+device checks that the group is still open before registering the shader.
+
+A compact shader refunds provider P after import and retains receiving P.
+An extended shader retains the compilation report and pays `2P + program_bytes`.
+Dependent pipelines share that version. The last version owner releases the
+report while both provider reservations are still live. A native executable
+can keep the receiving charge until GPU completion without keeping the writer
+or program alive.
 
 ## Renderer handoff and diagnostics
 

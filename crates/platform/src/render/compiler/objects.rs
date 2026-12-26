@@ -44,6 +44,9 @@ struct Selected {
     program: ComArc<IShaderProgramV2Abi>,
     /// Stage validated before the first writer call.
     stage: GpuShaderStage,
+    /// Exact logical storage of decoded rows, excluding compiler scratch.
+    #[cfg(feature = "extended-rendering")]
+    program_bytes: u32,
     /// Original code quota in bytes.
     available: usize,
 }
@@ -78,10 +81,19 @@ impl CompilerObject {
     fn lower(&self, request: ShaderCompileRequest, source: &str, entry: &str) -> Result<Exports, Failure> {
         let stage = request.stage;
         let prepared = super::prepare(stage, source, entry, usize::try_from(request.max_output_bytes).unwrap_or(usize::MAX))?;
-        let reflection = Reflection::read(prepared.view(stage, entry)?)?;
+        let view = prepared.view(stage, entry)?;
+        let reflection = Reflection::read(view)?;
+        #[cfg(feature = "extended-rendering")]
+        let program_bytes = u32::try_from(view.header().storage()?.decoded_bytes).map_err(|_| NC_E_OUT_OF_RANGE)?;
         let available = prepared.available;
         let program: ComArc<IShaderProgramV2Abi> = ComArc::try_new(prepared.program)?;
-        let selected = Selected { program, stage, available };
+        let selected = Selected {
+            program,
+            stage,
+            available,
+            #[cfg(feature = "extended-rendering")]
+            program_bytes,
+        };
         let shader = self.emit(&selected, reflection, entry, Request::standalone())?;
         #[cfg(feature = "extended-rendering")]
         let retained = Retained::new(selected, self.writer.clone(), &shader);
@@ -303,6 +315,10 @@ impl Exports {
         })?;
         let header = ShaderHeader {
             revision: PROGRAM_REVISION,
+            #[cfg(feature = "extended-rendering")]
+            program_bytes: retained.program_bytes(),
+            #[cfg(not(feature = "extended-rendering"))]
+            program_bytes: 0,
             stage: shader.stage,
             target: shader.code.target(),
         };

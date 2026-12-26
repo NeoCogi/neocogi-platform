@@ -717,10 +717,26 @@ pub struct SamplerVersion<B: NativeResources> {
     /// Descriptor reservation follows actual logical/native ownership.
     pub(crate) _charge: Rc<ByteCharge>,
 }
+/// One provider report per extended shader. Drop order keeps the provider's
+/// entry, code and decoded program charged through its final COM release.
+#[cfg(feature = "extended-rendering")]
+pub(crate) struct ShaderCompilation {
+    /// Retains the immutable program and writer for linked variants.
+    pub(crate) _report: ComArc<IShaderCompilationAbi>,
+    /// Provider-side standalone code plus entry.
+    pub(crate) _payload: ByteCharge,
+    /// Decoded program rows. Reflection has independent structural limits.
+    pub(crate) _program: ByteCharge,
+}
+
 /// Driver-bound validated shader artifacts; pipelines retain these exact immutable dependencies.
 pub struct ShaderVersion<B: NativeResources> {
     /// Fixes the resource's creating native instance even before pipeline realization.
     pub(crate) core: Rc<B::Core>,
+    /// The shader and every dependent pipeline share the same compilation.
+    /// The native receipt alone never retains a COM provider.
+    #[cfg(feature = "extended-rendering")]
+    pub(crate) _compilation: ShaderCompilation,
     /// Validated code and reflection copied from the renderer-owned compiler.
     pub(crate) artifact: Shader,
     /// Native pipelines retain only the opaque receipt, not this source version.

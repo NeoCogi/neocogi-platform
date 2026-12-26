@@ -100,6 +100,13 @@ fn profiled_writer_observes_each_selected_program_once() {
     let direct = super::super::Compiler::new(target).unwrap().compile(stage, SOURCE, "fs", 4096).unwrap();
     let size = direct.byte_len();
     let report = request(SOURCE, size as u64);
+    let expected = if cfg!(feature = "extended-rendering") {
+        let selected = super::super::prepare(stage, SOURCE, "fs", size).unwrap();
+        selected.view(stage, "fs").unwrap().header().storage().unwrap().decoded_bytes
+    } else {
+        0
+    };
+    assert_eq!(u64::from(report.header().into_result().unwrap().program_bytes), expected);
     assert_eq!(calls.get(), (1, (size - 2) as u64));
     let rejected = request(SOURCE, (size - 1) as u64);
     assert_eq!(calls.get(), (2, (size - 3) as u64));

@@ -53,6 +53,8 @@ struct ShaderHeader {
     target: ShaderTarget,
     /// Program and writer revision that produced the artifact.
     revision: u32,
+    /// Decoded table bytes retained for specialization, zero for a standalone-only report.
+    program_bytes: u32,
 }
 
 /// One context for a writer invocation. Capture variants apply to vertex stages only.
