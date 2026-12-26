@@ -406,6 +406,8 @@ fn every_variant_crosses_the_generated_method_buffers() {
         ProgramBuiltinIo::InstanceIndex,
         ProgramBuiltinIo::FrontFacing,
         ProgramBuiltinIo::FragDepth,
+        ProgramBuiltinIo::PointSize,
+        ProgramBuiltinIo::PointCoord,
     ]
     .map(|io| ProgramField {
         type_id,

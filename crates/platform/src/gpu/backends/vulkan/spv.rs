@@ -1385,6 +1385,10 @@ impl Writer<'_> {
                     BuiltinIo::FrontFacing => Io::FrontFacing,
                     #[cfg(feature = "extended-rendering")]
                     BuiltinIo::FragDepth => Io::FragDepth,
+                    #[cfg(feature = "extended-rendering")]
+                    BuiltinIo::PointSize => Io::PointSize,
+                    #[cfg(feature = "extended-rendering")]
+                    BuiltinIo::PointCoord => Io::PointCoord,
                 } as u32],
             ),
         };
@@ -1479,7 +1483,7 @@ impl Writer<'_> {
         }
         // One vertex module can serve multiple primitive pipelines. Vulkan
         // point lists require a defined PointSize even at the default width.
-        if self.stage == GpuShaderStage::Vertex {
+        if self.stage == GpuShaderStage::Vertex && (!cfg!(feature = "extended-rendering") || !self.m.view.writes_builtin(ProgramBuiltinIo::PointSize)) {
             let scalar = Ty::Scalar(Scalar::Float);
             let ty = self.ty(&scalar);
             let point = self.global(ty, Storage::Output);

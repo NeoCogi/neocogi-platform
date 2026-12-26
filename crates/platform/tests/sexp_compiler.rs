@@ -1973,3 +1973,49 @@ fn fragment_depth_is_a_typed_output_separate_from_color_locations() {
         }
     }
 }
+
+/// Point interfaces must be usable by the selected writer. An unselected
+/// entry with these interfaces cannot poison an ordinary shader in WGSL.
+#[test]
+fn programmable_point_builtins_have_typed_directions_and_target_limits() {
+    let source = "(module
+        (struct V (p vec4 (builtin position)) (d f32 (builtin point_size)))
+        (vertex vs () (returns V) (return (V (vec4 0.0) 4.0)))
+        (struct F (uv vec2 (builtin point_coord)))
+        (fragment fs ((f F)) (returns vec4 (location 0)) (return (vec4 (. f uv) 0.0 1.0)))
+        (fragment ordinary () (returns vec4 (location 0)) (return (vec4 1.0))))";
+    for target in targets() {
+        let compiler = Compiler::new(target).unwrap();
+        for (stage, name) in [(GpuShaderStage::Vertex, "vs"), (GpuShaderStage::Fragment, "fs")] {
+            if !cfg!(feature = "extended-rendering") || target == ShaderTarget::Wgsl {
+                assert!(compiler.compile(stage, source, name, MAX_SHADER_ARTIFACT_BYTES).is_err());
+            } else {
+                let shader = compile_report(target, stage, name, source);
+                assert_eq!(shader.writes_point_size, stage == GpuShaderStage::Vertex);
+                assert_eq!(shader.reads_point_coord, stage == GpuShaderStage::Fragment);
+                validate(&shader);
+                assert_eq!(shader.code, compile(target, stage, source, name).code);
+            }
+        }
+        if cfg!(feature = "extended-rendering") {
+            let ordinary = compile_report(target, GpuShaderStage::Fragment, "ordinary", source);
+            validate(&ordinary);
+            assert!(!ordinary.reads_point_coord);
+        }
+        for bad in [
+            source.replace("(d f32", "(d i32").replace("4.0", "4"),
+            source.replace("(d f32 (builtin point_size))", "(d f32 (builtin frag_depth))"),
+            source
+                .replace("(p vec4 (builtin position))", "(p f32 (builtin point_size))")
+                .replace("(vec4 0.0)", "1.0"),
+            source.replace("(uv vec2", "(uv vec3").replace("0.0 1.0", "1.0"),
+            source.replace("vs ()", "vs ((q vec2 (builtin point_coord)))"),
+            source.replace("fs ((f F))", "fs ((f F) (q vec2 (builtin point_coord)))"),
+        ] {
+            assert!(
+                compiler.compile(GpuShaderStage::Fragment, &bad, "ordinary", MAX_SHADER_ARTIFACT_BYTES).is_err(),
+                "{bad}"
+            );
+        }
+    }
+}

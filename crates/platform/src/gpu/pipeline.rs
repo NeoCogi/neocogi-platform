@@ -61,6 +61,16 @@ pub(crate) fn create<B: crate::gpu::native::NativeResources>(
     if vertex.artifact.stage != GpuShaderStage::Vertex || fragment.artifact.stage != GpuShaderStage::Fragment {
         return Err(NC_E_INVALID_ARG);
     }
+    #[cfg(feature = "extended-rendering")]
+    {
+        // Point coordinates are undefined on non-point primitives.
+        if fragment.artifact.reads_point_coord && info.primitive.topology != GpuPrimitiveTopology::Points {
+            return Err(NC_E_INVALID_ARG);
+        }
+        if vertex.artifact.writes_point_size && limits.max_point_size <= 1.0 {
+            return Err(RENDER_E_UNSUPPORTED);
+        }
+    }
     // Native pipeline validation requires an attachment for FragDepth
     // even if the fixed-function depth test and stores are disabled.
     #[cfg(feature = "extended-rendering")]

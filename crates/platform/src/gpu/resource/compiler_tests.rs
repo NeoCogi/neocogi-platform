@@ -193,6 +193,10 @@ enum Fault {
     Discard(bool),
     /// Reject a depth replacement flag on vertex imports, including late changes.
     Depth(bool),
+    /// A vertex module may never read point coordinates.
+    PointCoord(bool),
+    /// Even valid vertex flags must remain stable across report copies.
+    ChangedPointSize,
     /// Change revision after the importer has already copied the code.
     ChangedRevision,
     /// Claim more decoded rows than a V2 program can contain.
@@ -350,6 +354,8 @@ impl IShaderCompilation for ReportProxy {
                 Fault::FragmentFlag(true) if repeat => header.front_facing = true,
                 Fault::Discard(late) if !late || repeat => header.uses_discard = true,
                 Fault::Depth(late) if !late || repeat => header.writes_depth = true,
+                Fault::PointCoord(late) if !late || repeat => header.reads_point_coord = true,
+                Fault::ChangedPointSize if repeat => header.writes_point_size = true,
                 Fault::HugeProgram => header.program_bytes = u32::MAX,
                 Fault::ChangedProgram if repeat => header.program_bytes += 1,
                 #[cfg(feature = "extended-rendering")]
@@ -462,6 +468,9 @@ fn transfer_failures_reentry_and_release_close_are_atomic() {
         (Fault::Discard(true), NC_E_INVALID_ARG),
         (Fault::Depth(false), NC_E_INVALID_ARG),
         (Fault::Depth(true), NC_E_INVALID_ARG),
+        (Fault::PointCoord(true), NC_E_INVALID_ARG),
+        (Fault::PointCoord(false), NC_E_INVALID_ARG),
+        (Fault::ChangedPointSize, NC_E_INVALID_ARG),
         (Fault::ChangedRevision, NC_E_INVALID_ARG),
         (Fault::HeaderError, RENDER_E_BUSY),
         (Fault::HeaderTag, neocogi_com_sdk::NC_E_INVALID_TAG),

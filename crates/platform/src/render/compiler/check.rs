@@ -552,6 +552,10 @@ impl Module {
                         "instance_index" => BuiltinIo::InstanceIndex,
                         "front_facing" => BuiltinIo::FrontFacing,
                         #[cfg(feature = "extended-rendering")]
+                        "point_size" => BuiltinIo::PointSize,
+                        #[cfg(feature = "extended-rendering")]
+                        "point_coord" => BuiltinIo::PointCoord,
+                        #[cfg(feature = "extended-rendering")]
                         "frag_depth" => BuiltinIo::FragDepth,
                         _ => return Err(a[1].error("unsupported builtin")),
                     });
@@ -591,7 +595,9 @@ impl Module {
                     BuiltinIo::VertexIndex | BuiltinIo::InstanceIndex => Ty::Scalar(Scalar::Uint),
                     BuiltinIo::FrontFacing => Ty::Scalar(Scalar::Bool),
                     #[cfg(feature = "extended-rendering")]
-                    BuiltinIo::FragDepth => Ty::Scalar(Scalar::Float),
+                    BuiltinIo::FragDepth | BuiltinIo::PointSize => Ty::Scalar(Scalar::Float),
+                    #[cfg(feature = "extended-rendering")]
+                    BuiltinIo::PointCoord => Ty::Vector(Scalar::Float, 2),
                 };
                 if ty != expected {
                     return Err(node.error("builtin has an invalid type"));
@@ -671,6 +677,10 @@ impl Module {
                         }
                         BuiltinIo::VertexIndex | BuiltinIo::InstanceIndex => stage == GpuShaderStage::Vertex && input,
                         BuiltinIo::FrontFacing => stage == GpuShaderStage::Fragment && input,
+                        #[cfg(feature = "extended-rendering")]
+                        BuiltinIo::PointSize => stage == GpuShaderStage::Vertex && !input,
+                        #[cfg(feature = "extended-rendering")]
+                        BuiltinIo::PointCoord => stage == GpuShaderStage::Fragment && input,
                         #[cfg(feature = "extended-rendering")]
                         BuiltinIo::FragDepth => stage == GpuShaderStage::Fragment && !input,
                     };
@@ -900,8 +910,13 @@ impl<'a, 'b> Checker<'a, 'b> {
             .collect();
         #[cfg(feature = "extended-rendering")]
         let locals = f.outputs.reorder(locals);
-        let mut scope: Vec<_> = (0..locals.len()).collect();
-        scope.sort_unstable_by_key(|&i| locals[i].name.as_str());
+        // Signatures contain at most sixteen parameters. Build the
+        // name index in the same order as subsequent local insertions.
+        let mut scope: Vec<usize> = Vec::with_capacity(locals.len());
+        for (i, param) in locals.iter().enumerate() {
+            let at = scope.partition_point(|&j| locals[j].name < param.name);
+            scope.insert(at, i);
+        }
         Self {
             module,
             arena,

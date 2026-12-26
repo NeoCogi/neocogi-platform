@@ -44,6 +44,10 @@ enum ProgramBuiltinIo: u8 {
     FrontFacing,
     /// Fragment output f32 replacing interpolated window depth.
     FragDepth,
+    /// Vertex float output specifying a point diameter in pixels.
+    PointSize,
+    /// Fragment vec2 input with a top-left origin inside the current point.
+    PointCoord,
 }
 
 /// Binding of an entry parameter, result or interface member.

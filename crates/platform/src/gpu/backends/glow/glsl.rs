@@ -378,6 +378,10 @@ impl Writer<'_, Glsl> {
                 BuiltinIo::FrontFacing => "gl_FrontFacing".into(),
                 #[cfg(feature = "extended-rendering")]
                 BuiltinIo::FragDepth => "gl_FragDepth".into(),
+                #[cfg(feature = "extended-rendering")]
+                BuiltinIo::PointSize => "gl_PointSize".into(),
+                #[cfg(feature = "extended-rendering")]
+                BuiltinIo::PointCoord => "gl_PointCoord".into(),
             },
             Binding::Location(value) => {
                 let n = value.location;
@@ -424,7 +428,9 @@ impl Writer<'_, Glsl> {
             self.line(format!("{} = {path};", self.native_io(leaf.binding.as_ref().unwrap(), stage, false)));
         }
         if stage == GpuShaderStage::Vertex {
-            self.line("gl_PointSize = 1.0;");
+            if !cfg!(feature = "extended-rendering") || !self.m.view.writes_builtin(ProgramBuiltinIo::PointSize) {
+                self.line("gl_PointSize = 1.0;");
+            }
             self.line("gl_Position.y = -gl_Position.y;\ngl_Position.z = 2.0 * gl_Position.z - gl_Position.w;");
         }
         self.line("}");

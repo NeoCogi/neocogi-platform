@@ -24,12 +24,19 @@ fn core() -> Rc<Core> {
         })
         .expect("a graphics-capable Vulkan device is required");
     let queues = [vk::DeviceQueueCreateInfo::default().queue_family_index(family).queue_priorities(&[1.])];
+    let features = device_features(&instance, physical);
     // SAFETY: This queue family belongs to the selected physical device.
     // Use production dispatch even when no surface extension is requested.
-    let device =
-        unsafe { crate::gpu::backends::vulkan::dispatch::create(&entry, &instance, physical, &vk::DeviceCreateInfo::default().queue_create_infos(&queues)) }
-            .unwrap();
-    Core::new(entry, instance, physical, device, family)
+    let device = unsafe {
+        crate::gpu::backends::vulkan::dispatch::create(
+            &entry,
+            &instance,
+            physical,
+            &vk::DeviceCreateInfo::default().queue_create_infos(&queues).enabled_features(&features),
+        )
+    }
+    .unwrap();
+    Core::new(entry, instance, physical, device, family, &features)
 }
 
 /// Uncertain submit/wait observations keep the real transfer and accounting alive,

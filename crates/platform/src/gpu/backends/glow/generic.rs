@@ -69,6 +69,10 @@ impl NativeResources for Backend {
     fn binding_limits(core: &Self::Core) -> crate::render::shader::BindingLimits {
         core.bindings
     }
+    #[cfg(feature = "extended-rendering")]
+    fn point_sizes(core: &Self::Core) -> [f32; 2] {
+        core.point_sizes
+    }
     fn interstage_components(core: &Self::Core) -> (u32, u32) {
         core.interstage
     }

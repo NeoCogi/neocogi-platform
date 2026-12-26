@@ -193,6 +193,10 @@ impl NativeDevice {
         let core = self.driver.core_ref();
         let target = Backend::shader_target(core);
         validate_target(target, profile)?;
+        #[cfg(feature = "extended-rendering")]
+        {
+            [self.limits.min_point_size, self.limits.max_point_size] = Backend::point_sizes(core);
+        }
         let bindings = Backend::binding_limits(core);
         self.limits.textures_per_stage = bindings.textures;
         self.limits.uniform_blocks_per_stage = bindings.uniforms;

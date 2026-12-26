@@ -43,7 +43,9 @@ impl<const EXTENDED: bool> ShaderReader<EXTENDED> {
         }
         let header = report.header().into_result()?;
         if (stage == GpuShaderStage::Vertex && (header.fragment_position || header.front_facing))
-            || ((header.uses_discard || header.writes_depth) && (!EXTENDED || stage != GpuShaderStage::Fragment))
+            || ((header.uses_discard || header.writes_depth || header.reads_point_coord) && (!EXTENDED || stage != GpuShaderStage::Fragment))
+            || (header.writes_point_size && (!EXTENDED || stage != GpuShaderStage::Vertex))
+            || (EXTENDED && target == ShaderTarget::Wgsl && (header.writes_point_size || header.reads_point_coord))
             || header.stage != stage
             || header.target != target
             || header.revision != ast::PROGRAM_REVISION
@@ -119,6 +121,8 @@ impl<const EXTENDED: bool> ShaderReader<EXTENDED> {
             front_facing: header.front_facing,
             uses_discard: header.uses_discard,
             writes_depth: header.writes_depth,
+            writes_point_size: header.writes_point_size,
+            reads_point_coord: header.reads_point_coord,
             entry,
             code,
             inputs,
@@ -322,7 +326,7 @@ fn locations<const EXTENDED: bool>(list: ComArc<IShaderLocationsAbi>, stage: Gpu
     if list.len().into_result()? != count {
         return Err(NC_E_INVALID_ARG);
     }
-    values.sort_unstable_by_key(|v| v.location);
+    IoLocation::order(&mut values);
     if values.windows(2).any(|pair| pair[0].location == pair[1].location) {
         return Err(NC_E_INVALID_ARG);
     }

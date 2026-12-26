@@ -44,6 +44,15 @@ pub(crate) fn emit(
 }
 /// Encode only after the selected arena has passed structural and semantic checks.
 fn encode(view: ProgramView<'_>, limit: usize, _layout: crate::render::compiler::variant::Layout) -> Result<String, CompileError> {
+    #[cfg(feature = "extended-rendering")]
+    {
+        if view.writes_builtin(ProgramBuiltinIo::PointSize) {
+            return Err(CompileError::Invalid("WGSL vertex shaders cannot output point_size".into()));
+        }
+        if view.reads_builtin(ProgramBuiltinIo::PointCoord) {
+            return Err(CompileError::Invalid("WGSL fragment shaders cannot read point_coord".into()));
+        }
+    }
     let wgsl = Wgsl {
         #[cfg(feature = "extended-rendering")]
         layout: _layout,
@@ -333,6 +342,10 @@ impl Writer<'_, Wgsl> {
                     BuiltinIo::FrontFacing => "front_facing",
                     #[cfg(feature = "extended-rendering")]
                     BuiltinIo::FragDepth => "frag_depth",
+                    // Unused structure members can carry declarations for a
+                    // different entry. The selected entry was checked in encode.
+                    #[cfg(feature = "extended-rendering")]
+                    BuiltinIo::PointSize | BuiltinIo::PointCoord => return String::new(),
                 }
             ),
             Some(Binding::Location(value)) => {

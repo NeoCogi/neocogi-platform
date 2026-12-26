@@ -18,6 +18,10 @@ pub(super) struct Reflection {
     pub uses_discard: bool,
     /// The fragment shader supplies its own depth on surviving paths.
     pub writes_depth: bool,
+    /// Vertex output sets the rasterized point size in pixels.
+    pub writes_point_size: bool,
+    /// Fragment input uses the normalized top-left point coordinate.
+    pub reads_point_coord: bool,
     /// User entry outputs excluding builtins.
     pub outputs: Vec<IoLocation>,
     /// Slot and byte count. Only the selected GLSL writer adds a name.
@@ -61,6 +65,7 @@ impl Reflection {
         let f = view.function(view.header().entry).expect("validated entry");
         let mut result = Self {
             uses_discard: view.uses_discard(),
+            writes_point_size: cfg!(feature = "extended-rendering") && view.writes_builtin(ProgramBuiltinIo::PointSize),
             writes_depth: cfg!(feature = "extended-rendering") && view.writes_builtin(ProgramBuiltinIo::FragDepth),
             ..Self::default()
         };
@@ -71,6 +76,7 @@ impl Reflection {
         }
         if view.header().stage == crate::render::abi::GpuShaderStage::Fragment {
             result.fragment_position = builtins & (1 << ProgramBuiltinIo::Position.raw()) != 0;
+            result.reads_point_coord = cfg!(feature = "extended-rendering") && builtins & (1 << ProgramBuiltinIo::PointCoord.raw()) != 0;
             result.front_facing = builtins & (1 << ProgramBuiltinIo::FrontFacing.raw()) != 0;
         }
         #[cfg(feature = "extended-rendering")]
@@ -112,8 +118,8 @@ impl Reflection {
                 }
             }
         }
-        result.inputs.sort_unstable_by_key(|v| v.location);
-        result.outputs.sort_unstable_by_key(|v| v.location);
+        IoLocation::order(&mut result.inputs);
+        IoLocation::order(&mut result.outputs);
         Ok(result)
     }
 }
@@ -207,6 +213,8 @@ impl Reflection {
             front_facing: self.front_facing,
             uses_discard: self.uses_discard,
             writes_depth: self.writes_depth,
+            writes_point_size: self.writes_point_size,
+            reads_point_coord: self.reads_point_coord,
             entry: entry.into(),
             code: emitted.code,
             inputs: self.inputs,

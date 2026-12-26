@@ -31,6 +31,8 @@ impl Retained {
                 front_facing: shader.front_facing,
                 uses_discard: shader.uses_discard,
                 writes_depth: shader.writes_depth,
+                writes_point_size: shader.writes_point_size,
+                reads_point_coord: shader.reads_point_coord,
             },
         })
     }

@@ -279,6 +279,20 @@ impl<'a> ProgramView<'a> {
             matches(entry.result_binding)
         }
     }
+    /// Search only the selected entry's input declarations, including
+    /// one level of directly bound structure members. Other entries may
+    /// have different capabilities even in the same source module.
+    pub fn reads_builtin(self, builtin: ProgramBuiltinIo) -> bool {
+        let entry = self.tables.functions[self.header.entry.index as usize];
+        let matches = |binding| Option::<ProgramBinding>::from(binding) == Some(ProgramBinding::Builtin(builtin));
+        self.tables.declarations(entry.locals)[..entry.parameter_count as usize].iter().any(|param| {
+            if let ProgramType::Struct { fields, .. } = self.tables.kind(param.type_id) {
+                self.tables.members(fields).iter().any(|field| matches(field.binding))
+            } else {
+                matches(param.binding)
+            }
+        })
+    }
     /// Return reflection for an image declaration. No matching operation
     /// means the requested declaration does not belong to a reachable image.
     pub fn sampled_texture(&self, id: u32) -> Option<crate::render::abi::ShaderSampledTextureInfo> {

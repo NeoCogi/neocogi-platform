@@ -161,6 +161,22 @@ fn is_call(source: &str, mut end: usize) -> bool {
 /// emits dFdy. Keep fine/coarse for providers that retain those spellings.
 pub(super) fn fragment(source: &str, offscreen: bool) -> Result<(String, Option<String>), String> {
     if offscreen {
+        // GL point coordinates always start at the native upper left.
+        // Offscreen row zero is the native bottom row in our storage.
+        #[cfg(feature = "extended-rendering")]
+        if source.contains("gl_PointCoord") {
+            let mut result = String::with_capacity(source.len());
+            let mut first = 0;
+            for (start, end) in identifiers(source) {
+                if &source[start..end] == "gl_PointCoord" {
+                    result.push_str(&source[first..start]);
+                    result.push_str("vec2(gl_PointCoord.x, 1.0 - gl_PointCoord.y)");
+                    first = end;
+                }
+            }
+            result.push_str(&source[first..]);
+            return Ok((result, None));
+        }
         return Ok((source.into(), None));
     }
     let mut names = HashSet::new();

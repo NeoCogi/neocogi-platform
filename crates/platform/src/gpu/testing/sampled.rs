@@ -1059,3 +1059,72 @@ fn array_bindings(gpu: &mut IRenderDeviceWrapper, resources: &ComArc<IRenderReso
     gpu.draw(view.as_com_mut(), 3, 1, 0).into_result().unwrap();
     gpu.pop(view.as_com_mut()).into_result().unwrap();
 }
+
+/// A four-pixel point centered at (4,4). Each half of the sprite
+/// independently selects red or green, exposing both axis reversals.
+#[cfg(all(test, feature = "extended-rendering", any(feature = "glow", feature = "vulkan")))]
+pub(crate) fn point_block(gpu: &mut IRenderDeviceWrapper, resources: &ComArc<IRenderResourcesAbi>) -> Option<ComBox<IRenderViewBlockAbi>> {
+    let caps = gpu.capabilities().into_result().unwrap();
+    let limits = caps.limits().into_result().unwrap();
+    let supported = caps.feature(GpuFeature::PointSize).into_result().unwrap();
+    assert_eq!(supported == GpuSupport::Native, limits.max_point_size > 1.0);
+    eprintln!("Point sizes in pixels: {}..={}", limits.min_point_size, limits.max_point_size);
+    if limits.max_point_size < 4.0 || limits.min_point_size > 4.0 {
+        return None;
+    }
+    let code = Bytes::source(
+        br#"(module
+        (struct V (p vec4 (builtin position)) (d f32 (builtin point_size)))
+        (vertex vs () (returns V) (return (V (vec4 0.0 0.0 0.5 1.0) 4.0)))
+        (fragment fs ((uv vec2 (builtin point_coord))) (returns vec4 (location 0))
+            (return (vec4 (step (vec2 0.5) uv) 1.0 1.0))))"#
+            .to_vec(),
+    );
+    let mut shader = |stage, name: &[u8]| {
+        gpu.create_shader(resources.as_com_ref(), stage, code.as_com_ref(), NcCopyFromBufferOffset::new(0, name))
+            .unwrap()
+    };
+    let vs = shader(GpuShaderStage::Vertex, b"vs");
+    let fs = shader(GpuShaderStage::Fragment, b"fs");
+    let mut desc = PipelineDesc::default();
+    let invalid = PipelineDesc::default().source().unwrap();
+    assert!(matches!(
+        gpu.create_pipeline(resources.as_com_ref(), invalid.as_com_ref(), vs.as_com_ref(), fs.as_com_ref())
+            .into_result(),
+        Err(neocogi_com_sdk::NC_E_INVALID_ARG)
+    ));
+    desc.state.primitive.topology = GpuPrimitiveTopology::Points;
+    let desc = desc.source().unwrap();
+    let pipeline = gpu
+        .create_pipeline(resources.as_com_ref(), desc.as_com_ref(), vs.as_com_ref(), fs.as_com_ref())
+        .into_result()
+        .unwrap();
+    let root = Rect { x: 0, y: 0, width: 8, height: 8 };
+    let mut frame = gpu.begin_frame().into_result().unwrap();
+    let mut view = gpu
+        .begin_view(frame.as_com_mut(), RenderViewRoot { local: root, target: root }, resources.as_com_ref())
+        .into_result()
+        .unwrap();
+    gpu.bind_pipeline(view.as_com_mut(), pipeline.as_com_ref()).into_result().unwrap();
+    gpu.draw(view.as_com_mut(), 1, 1, 0).into_result().unwrap();
+    gpu.end_view(view.as_com_mut()).into_result().unwrap();
+    let block = gpu.take_block(frame.as_com_mut()).into_result().unwrap();
+    gpu.end_frame(frame.as_com_mut()).into_result().unwrap();
+    Some(block)
+}
+
+/// Check the four quadrants plus every pixel outside the sprite.
+#[cfg(all(test, feature = "extended-rendering", any(feature = "glow", feature = "vulkan")))]
+pub(crate) fn assert_point_pixels(pixels: &[u8], bottom_up: bool) {
+    assert_eq!(pixels.len(), 8 * 8 * 4);
+    for (i, &pixel) in pixels.as_chunks::<4>().0.iter().enumerate() {
+        let x = i % 8;
+        let y = if bottom_up { 7 - i / 8 } else { i / 8 };
+        let expected = if (2..6).contains(&x) && (2..6).contains(&y) {
+            [u8::from(x >= 4) * 255, u8::from(y >= 4) * 255, 255, 255]
+        } else {
+            [0, 0, 0, 255]
+        };
+        assert_eq!(pixel, expected, "({x},{y}) bottom_up={bottom_up}");
+    }
+}

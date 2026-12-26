@@ -21,6 +21,8 @@ pub(super) fn limits(max_2d: u32) -> GpuLimits {
         uniform_alignment: 256,
         // A 1-pixel high RGBA8 image must still fit the allocation policy.
         max_2d: max_2d.min((MAX_IMAGE_BYTES / 4) as u32),
+        min_point_size: 1.0,
+        max_point_size: 1.0,
         max_color_targets: 1,
         max_samples: 1,
         max_buffer_bytes: crate::gpu::resource::MAX_BUFFER_BYTES as u64,
@@ -72,6 +74,9 @@ impl IGpuCapabilities for Capabilities {
             )
         {
             return ComResult::Ok(GpuSupport::Emulated);
+        }
+        if cfg!(feature = "extended-rendering") && feature == GpuFeature::PointSize && self.limits.max_point_size > 1.0 {
+            return ComResult::Ok(GpuSupport::Native);
         }
         if cfg!(feature = "extended-rendering") && feature == GpuFeature::Divisor {
             return ComResult::Ok(if crate::gpu::vertex::DIRECT_INSTANCE {

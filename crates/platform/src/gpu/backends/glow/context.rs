@@ -30,6 +30,9 @@ pub struct Core {
     /// Public binding counts after checking stage and context limits.
     #[cfg(feature = "extended-rendering")]
     pub(super) bindings: crate::render::shader::BindingLimits,
+    /// Actual range of aliased point sizes for this context generation.
+    #[cfg(feature = "extended-rendering")]
+    pub(super) point_sizes: [f32; 2],
     /// Separate shader interface limits from this selected context.
     pub(super) interstage: (u32, u32),
     /// Dispatch is kept beside its real physical lifetime; it is not itself the lifetime guard.
@@ -165,6 +168,15 @@ impl Core {
         crate::render::shader::BindingLimits { textures, uniforms }
     }
 
+    /// GL exposes the aliased diameter interval as a pair of floats.
+    #[cfg(feature = "extended-rendering")]
+    fn point_sizes(gl: &glow::Context) -> [f32; 2] {
+        let mut sizes = [1.0; 2];
+        // SAFETY: this ES3 context is current. The query returns exactly two floats.
+        unsafe { gl.get_parameter_f32_slice(glow::ALIASED_POINT_SIZE_RANGE, &mut sizes) };
+        sizes
+    }
+
     /// Called only as the dedicated, current generation is adopted. Query
     /// once so later link preparation never touches a disowned context.
     fn interstage_limits(gl: &glow::Context) -> (u32, u32) {
@@ -209,6 +221,8 @@ impl Core {
             interstage: Self::interstage_limits(&gl),
             #[cfg(feature = "extended-rendering")]
             bindings: Self::binding_limits(&gl),
+            #[cfg(feature = "extended-rendering")]
+            point_sizes: Self::point_sizes(&gl),
             gl,
             state: RefCell::new(State::Live(Physical { context })),
         })
@@ -251,6 +265,8 @@ impl Core {
             ("glGetString", std::ptr::null()),
             ("glGetStringi", std::ptr::null()),
             ("glGetIntegerv", std::ptr::null()),
+            #[cfg(feature = "extended-rendering")]
+            ("glGetFloatv", std::ptr::null()),
         ];
         for (name, p) in &mut required {
             *p = resolve(&context, name)?;
@@ -376,6 +392,8 @@ impl Core {
             interstage: Self::interstage_limits(&gl),
             #[cfg(feature = "extended-rendering")]
             bindings: Self::binding_limits(&gl),
+            #[cfg(feature = "extended-rendering")]
+            point_sizes: Self::point_sizes(&gl),
             gl,
             state: RefCell::new(State::Live(Physical { context, loss })),
             _drawable: drawable,

@@ -104,7 +104,7 @@ the native entry.
 | `(fragment NAME (PARAMS...) (returns TYPE [ATTRS...]) BODY...)` | Fragment entry with one vec4 at location zero. Extended builds also allow depth, color with depth, or an unbound `void`. |
 
 STAGE is `vertex` or `fragment`. Parameters use `(NAME TYPE [ATTRS...])`. Interface attributes are `(location N)`,
-`(builtin position|vertex_index|instance_index|front_facing|frag_depth)`, and
+`(builtin position|vertex_index|instance_index|front_facing|frag_depth|point_size|point_coord)`, and
 `(interpolate perspective|flat [center|centroid])`. Builtin stage/direction/types
 are checked, including inactive entries. Integer varyings are flat. Linear
 interpolation and sample-frequency qualifiers reject because ES 3.00 cannot
@@ -133,6 +133,26 @@ writers use `gl_FragDepth`, WGSL `@builtin(frag_depth)` and SPIR-V
 `FragDepth` with `DepthReplacing`. Use `builtin[f32, frag_depth]` for
 the Python-like result annotation. Pipeline creation requires a depth
 attachment for either result shape, even with depth writes disabled.
+
+Extended ES and Vulkan shaders can write `point_size` on every vertex
+return and read `point_coord` as a fragment input for point lists.
+These are an `f32` diameter in pixels and a normalized `vec2` from the
+upper-left corner of the rasterized point. For example,
+
+```lisp
+(struct Point (p vec4 (builtin position)) (d f32 (builtin point_size)))
+(vertex vs () (returns Point) (return (Point (vec4 0.0 0.0 0.5 1.0) 4.0)))
+(fragment fs ((uv vec2 (builtin point_coord))) (returns vec4 (location 0))
+  (return (vec4 uv 0.0 1.0)))
+```
+
+`writes_point_size` distinguishes an explicit result from the one-pixel
+default emitted by the vertex writer. `reads_point_coord` reserves two
+fragment components. The [GL adapter](../../crates/platform/src/gpu/backends/glow/shader_adapter.rs)
+inverts the local Y component on offscreen targets. Vulkan uses the
+[native point origin](https://docs.vulkan.org/spec/latest/chapters/interfaces.html#interfaces-builtin-variables-pointcoord).
+The WGSL writer rejects either built-in on the selected entry. See
+[the device size limits](GPU_RENDERING.md#primitive-assembly).
 
 Entry structures use directly bound members. Nested IO structures and
 IO attributes on helper signatures reject.
@@ -1335,7 +1355,7 @@ pack wider values first, then increasing IDs within a width, using up to
 They must both be false for a vertex report. A change between reads rejects
 the artifact. The [Vulkan interface limits](https://docs.vulkan.org/spec/latest/chapters/interfaces.html#interfaces-iointerfaces-limits)
 count the user components plus five for vertex position and point size,
-four for fragment position and one for facing when declared. The wgpu
+four for fragment position, two for point coordinates and one for facing when declared. The wgpu
 30 device grants a variable count. Deduct one output for a point list
 and one input for front facing. The tighter stage determines available rows.
 

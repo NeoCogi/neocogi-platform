@@ -15,6 +15,12 @@ pub trait NativeResources: Sized + 'static {
     fn first_provoking(_core: &Self::Core) -> bool {
         false
     }
+    /// Rasterizer size range in pixels. A fixed-size backend accepts
+    /// point lists but cannot consume a shader-controlled diameter.
+    #[cfg(feature = "extended-rendering")]
+    fn point_sizes(_core: &Self::Core) -> [f32; 2] {
+        [1.0, 1.0]
+    }
     /// Physical vertex-output and fragment-input component limits. wgpu
     /// counts interface variables, represented here as four lanes each.
     fn interstage_components(_core: &Self::Core) -> (u32, u32) {

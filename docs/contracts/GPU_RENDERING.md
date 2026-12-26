@@ -506,10 +506,22 @@ until execution and retirement release them.
 ### Primitive assembly
 
 The drivers issue independent point, line and triangle lists with native
-restart disabled. The built-in vertex writers use one-pixel points. Custom writers
+restart disabled. The built-in vertex writers default to one-pixel points. Custom writers
 must produce the same default, including `PointSize` on Vulkan. A pipeline
 can be reused for direct and indexed draws of any width with matching
 primitive state. Native wgpu sees lists with no strip index format.
+
+In the extended profile, query `GpuFeature::PointSize` before supplying
+a `point_size` vertex result. `min_point_size` and `max_point_size` give
+the supported range in framebuffer pixels. GLES uses the current
+context's aliased range. Vulkan enables
+[largePoints](https://docs.vulkan.org/spec/latest/chapters/features.html#features-largePoints)
+when available and exposes the corresponding range. A one-pixel-only
+device rejects programmable sizes and reports both bounds as one.
+The fixed-size default still works on wgpu. WGSL rejects explicit
+point size and point coordinates. Only point-list pipelines may read
+`point_coord`. A point's upper-left corner always has coordinate (0, 0),
+including for an offscreen GL pass where the native Y axis is reversed.
 
 Extended builds compile the other modes to independent lists. For each
 range, start at its first element. With restart enabled, the maximum value

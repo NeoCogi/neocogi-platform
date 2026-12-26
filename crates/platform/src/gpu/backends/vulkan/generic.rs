@@ -57,10 +57,24 @@ fn descriptor_limits(l: &vk::PhysicalDeviceLimits) -> crate::render::shader::Bin
     crate::render::shader::BindingLimits { textures, uniforms }
 }
 
+/// Request only features used by the active rendering profile. Keep
+/// the selected bits with the device so limits reflect what was enabled.
+pub(super) fn device_features(_instance: &ash::Instance, _physical: vk::PhysicalDevice) -> vk::PhysicalDeviceFeatures {
+    let features = vk::PhysicalDeviceFeatures::default();
+    #[cfg(feature = "extended-rendering")]
+    // SAFETY: bootstrap selected this physical device on the live instance.
+    let features = features.large_points(unsafe { _instance.get_physical_device_features(_physical) }.large_points == vk::TRUE);
+    features
+}
+
 impl NativeResources for Backend {
     #[cfg(feature = "extended-rendering")]
     fn binding_limits(core: &Self::Core) -> crate::render::shader::BindingLimits {
         descriptor_limits(&core.limits)
+    }
+    #[cfg(feature = "extended-rendering")]
+    fn point_sizes(core: &Self::Core) -> [f32; 2] {
+        if core.large_points { core.limits.point_size_range } else { [1.0; 2] }
     }
     fn interstage_components(core: &Self::Core) -> (u32, u32) {
         (core.limits.max_vertex_output_components, core.limits.max_fragment_input_components)
@@ -202,6 +216,9 @@ pub struct Core {
     physical: vk::PhysicalDevice,
     /// Logical byte/resource budgets cannot replace Vulkan's per-device validity limits.
     limits: vk::PhysicalDeviceLimits,
+    /// Large points were explicitly enabled at logical device creation.
+    #[cfg(feature = "extended-rendering")]
+    large_points: bool,
     /// Counts every allocation on this device, including host UI and ordinary images.
     memory_count: Cell<u32>,
     /// Count is conservative if the driver interns identical sampler descriptors.
@@ -252,6 +269,7 @@ impl Core {
         physical: vk::PhysicalDevice,
         device: ash::Device,
         family: u32,
+        _features: &vk::PhysicalDeviceFeatures,
     ) -> Rc<Self> {
         // SAFETY: Bootstrap owns a live physical/logical device and requested queue zero.
         let memory = unsafe { instance.get_physical_device_memory_properties(physical) };
@@ -274,6 +292,8 @@ impl Core {
             device,
             physical,
             limits,
+            #[cfg(feature = "extended-rendering")]
+            large_points: _features.large_points == vk::TRUE,
             memory_count: Cell::new(0),
             sampler_count: Cell::new(0),
             memory,

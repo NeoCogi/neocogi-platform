@@ -120,9 +120,15 @@ impl<B: NativeResources> TestDevice<B> {
     pub(crate) fn with_compiler(core: Rc<B::Core>, compiler: ComArc<ShaderCompilerAbi>) -> Self {
         let identity = new_driver_identity();
         let extent = ComArc::new(TestExtent { identity: identity.clone() });
+        #[cfg(feature = "extended-rendering")]
+        let [min_point_size, max_point_size] = B::point_sizes(&core);
         let bindings = B::binding_limits(&core);
         let device = Device::<B, Cpu<B>> {
             limits: GpuLimits {
+                #[cfg(feature = "extended-rendering")]
+                min_point_size,
+                #[cfg(feature = "extended-rendering")]
+                max_point_size,
                 textures_per_stage: bindings.textures,
                 uniform_blocks_per_stage: bindings.uniforms,
                 total_bindings: 2 * bindings.total(),

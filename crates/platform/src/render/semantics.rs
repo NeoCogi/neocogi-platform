@@ -113,6 +113,12 @@ pub(crate) enum BuiltinIo {
     /// Fragment output replacing interpolated depth.
     #[cfg(feature = "extended-rendering")]
     FragDepth,
+    /// Vertex float output specifying a point diameter in pixels.
+    #[cfg(feature = "extended-rendering")]
+    PointSize,
+    /// Fragment vec2 input with a top-left origin inside the current point.
+    #[cfg(feature = "extended-rendering")]
+    PointCoord,
 }
 /// Literal bits avoid host Debug formatting and retain exact scalar type.
 #[derive(Clone, Copy, Debug)]
@@ -325,7 +331,17 @@ tags!(Scalar, ProgramScalar, Float, Sint, Uint, Bool);
 #[cfg(not(feature = "extended-rendering"))]
 tags!(BuiltinIo, ProgramBuiltinIo, Position, VertexIndex, InstanceIndex, FrontFacing);
 #[cfg(feature = "extended-rendering")]
-tags!(BuiltinIo, ProgramBuiltinIo, Position, VertexIndex, InstanceIndex, FrontFacing, FragDepth);
+tags!(
+    BuiltinIo,
+    ProgramBuiltinIo,
+    Position,
+    VertexIndex,
+    InstanceIndex,
+    FrontFacing,
+    FragDepth,
+    PointSize,
+    PointCoord
+);
 tags!(Unary, ProgramUnary, Negate, Not, Complement);
 tags!(
     Binary,

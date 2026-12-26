@@ -333,6 +333,11 @@ impl Interface {
                     ),
                     Io::VertexIndex | Io::InstanceIndex => (T::Scalar(S::Uint), direction.is_none_or(|pair| pair == (GpuShaderStage::Vertex, true))),
                     Io::FrontFacing => (T::Scalar(S::Bool), direction.is_none_or(|pair| pair == (GpuShaderStage::Fragment, true))),
+                    Io::PointSize if self.aggregates => (T::Scalar(S::Float), direction.is_none_or(|pair| pair == (GpuShaderStage::Vertex, false))),
+                    Io::PointCoord if self.aggregates => (
+                        T::Vector { scalar: S::Float, lanes: 2 },
+                        direction.is_none_or(|pair| pair == (GpuShaderStage::Fragment, true)),
+                    ),
                     Io::FragDepth if self.aggregates => (T::Scalar(S::Float), direction.is_none_or(|pair| pair == (GpuShaderStage::Fragment, false))),
                     _ => return Err(NC_E_INVALID_ARG),
                 };

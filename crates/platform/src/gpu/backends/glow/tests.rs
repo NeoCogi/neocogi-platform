@@ -1111,6 +1111,32 @@ fn exact_texel_reads_keep_coordinate_bounds_on_both_targets() {
         )
         .unwrap();
     let resources = domain.resources().into_result().unwrap();
+    #[cfg(feature = "extended-rendering")]
+    if let Some(owner) = sampled::point_block(&mut gpu, &resources) {
+        let snapshot = gpu.block_snapshot(owner.as_com_ref()).unwrap();
+        for offscreen in [false, true] {
+            let prepared = renderer.prepare_block(&snapshot, offscreen).unwrap();
+            let info = FrameInfo::try_new(Dimensioni::new(8, 8), color(0, 0, 0, 255)).unwrap();
+            let mut frame = if offscreen {
+                let output = renderer.create_render_texture(Size { width: 8, height: 8 }).unwrap();
+                renderer.texture_frame(info, output).unwrap()
+            } else {
+                renderer.frame(info).unwrap()
+            };
+            frame.execute_block(&prepared);
+            let mut pixels = [0; 8 * 8 * 4];
+            // SAFETY: both targets are current, 8x8 and the initialized
+            // tightly packed output holds one RGBA8 word per pixel.
+            unsafe {
+                let target = gl.get_parameter_framebuffer(glow::DRAW_FRAMEBUFFER_BINDING);
+                gl.bind_framebuffer(glow::READ_FRAMEBUFFER, target);
+                gl.read_pixels(0, 0, 8, 8, glow::RGBA, glow::UNSIGNED_BYTE, PixelPackData::Slice(Some(&mut pixels)));
+                assert_eq!(gl.get_error(), glow::NO_ERROR);
+            }
+            frame.finish().unwrap();
+            sampled::assert_point_pixels(&pixels, !offscreen);
+        }
+    }
     for case in sampled::load_cases() {
         let owner = sampled::load_block(&mut gpu, &resources, &case);
         let snapshot = gpu.block_snapshot(owner.as_com_ref()).unwrap();

@@ -58,7 +58,7 @@ pub(crate) fn raster_map(fragment: &crate::render::shader::Shader, physical: (u3
     // exceed the separately advertised component budget.
     if target != ShaderTarget::Wgsl {
         let components = leaves.iter().map(|l| u32::from(l.shape.components)).sum::<u32>();
-        if components > outputs || components + u32::from(front) + 4 * u32::from(position) > inputs {
+        if components > outputs || components + u32::from(front) + 4 * u32::from(position) + 2 * u32::from(fragment.reads_point_coord) > inputs {
             return Err(NC_E_OUT_OF_RANGE);
         }
     }
@@ -73,7 +73,7 @@ pub(crate) fn raster_map(fragment: &crate::render::shader::Shader, physical: (u3
         // Built-ins use components but no user Location slots.
         ShaderTarget::SpirV => physical.0.min(physical.1) / 4,
         ShaderTarget::GlslEs300 => {
-            return match super::es_layout::pack(leaves, outputs, inputs, position, front)? {
+            return match super::es_layout::pack(leaves, outputs, inputs, position, front, fragment.reads_point_coord)? {
                 Some(map) => Ok(map),
                 None => logical(leaves),
             };
@@ -292,6 +292,8 @@ mod tests {
             front_facing: false,
             uses_discard: false,
             writes_depth: false,
+            writes_point_size: false,
+            reads_point_coord: false,
             inputs: scalars(2),
             outputs: Vec::new(),
             uniforms: Vec::new(),
@@ -347,6 +349,8 @@ mod tests {
             front_facing: true,
             uses_discard: false,
             writes_depth: false,
+            writes_point_size: false,
+            reads_point_coord: false,
             inputs: scalars(17),
             outputs: Vec::new(),
             uniforms: Vec::new(),
@@ -367,6 +371,11 @@ mod tests {
             fragment.fragment_position = false;
             fragment.front_facing = false;
             assert!(raster_map(&fragment, (128, 128), false).is_ok());
+            if fragment.code.target() != ShaderTarget::Wgsl {
+                fragment.reads_point_coord = true;
+                assert_eq!(raster_map(&fragment, (128, 128), true).err(), Some(NC_E_OUT_OF_RANGE));
+                fragment.reads_point_coord = false;
+            }
             fragment.inputs.push(extra);
             assert_eq!(raster_map(&fragment, (128, 128), false).err(), Some(NC_E_OUT_OF_RANGE));
             fragment.fragment_position = true;

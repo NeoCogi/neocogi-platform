@@ -680,6 +680,16 @@ fn independent_texture_frames_preserve_pixels_and_native_surface_configuration()
         frame.execute_block(&prepared);
         let image = frame.finish().unwrap().unwrap();
         sampled::assert_primitive_pixels(&pixels(&renderer, &image), true);
+        if let Some(owner) = sampled::point_block(&mut gpu, &resources) {
+            let prepared = renderer.prepare_block(&gpu.block_snapshot(owner.as_com_ref()).unwrap(), true).unwrap();
+            let output = renderer.create_render_texture(Size { width: 8, height: 8 }).unwrap();
+            let mut frame = renderer
+                .texture_frame(FrameInfo::try_new(Dimensioni::new(8, 8), color(0, 0, 0, 255)).unwrap(), output)
+                .unwrap();
+            frame.execute_block(&prepared);
+            let image = frame.finish().unwrap().unwrap();
+            sampled::assert_point_pixels(&pixels(&renderer, &image), false);
+        }
     }
     let empty = sampled::block_initial(
         &mut gpu,

@@ -900,7 +900,8 @@ impl VulkanContext {
 
         let (physical_device, queue_indices) = Self::select_physical_device(bootstrap.instance(), bootstrap.surface_loader(), surface)?;
 
-        let device = Self::create_logical_device(&entry, bootstrap.instance(), physical_device, &queue_indices)?;
+        let features = generic::device_features(bootstrap.instance(), physical_device);
+        let device = Self::create_logical_device(&entry, bootstrap.instance(), physical_device, &queue_indices, &features)?;
         bootstrap.device = Some(device);
         let graphics_queue = unsafe { bootstrap.device().get_device_queue(queue_indices.graphics_family, 0) };
         let present_queue = unsafe { bootstrap.device().get_device_queue(queue_indices.present_family, 0) };
@@ -908,7 +909,14 @@ impl VulkanContext {
         let depth_format = Self::find_depth_format(bootstrap.instance(), physical_device)?;
         let (instance, surface_loader, surface, device) = bootstrap.commit();
         let swapchain_loader = Swapchain::new(&instance, &device);
-        let core = generic::Core::new(entry, instance.clone(), physical_device, device.clone(), queue_indices.graphics_family);
+        let core = generic::Core::new(
+            entry,
+            instance.clone(),
+            physical_device,
+            device.clone(),
+            queue_indices.graphics_family,
+            &features,
+        );
         let surface = Rc::new(SurfaceObserver {
             core: core.clone(),
             loader: surface_loader,
@@ -1017,6 +1025,7 @@ impl VulkanContext {
         instance: &ash::Instance,
         physical_device: vk::PhysicalDevice,
         indices: &QueueFamilyIndices,
+        device_features: &vk::PhysicalDeviceFeatures,
     ) -> Result<ash::Device> {
         let unique_indices = if indices.graphics_family == indices.present_family {
             vec![indices.graphics_family]
@@ -1036,11 +1045,10 @@ impl VulkanContext {
 
         let device_extensions = [khr::swapchain::NAME.as_ptr()];
 
-        let device_features = vk::PhysicalDeviceFeatures::default();
         let device_info = vk::DeviceCreateInfo::default()
             .queue_create_infos(&queue_infos)
             .enabled_extension_names(&device_extensions)
-            .enabled_features(&device_features);
+            .enabled_features(device_features);
 
         // SAFETY: The selected physical device and both queue families were
         // queried from this instance. Priorities and names outlive the call.

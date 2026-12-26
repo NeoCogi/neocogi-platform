@@ -113,9 +113,9 @@ fn place(rows: &[Row], item: Item) -> Option<(usize, u8)> {
 
 /// Test one stage against its own grid. A failed guarantee is not a
 /// resource-allocation error. The caller can still try the native linker.
-fn grid(leaves: &[IoLocation], components: u32, position: bool, front: bool) -> Result<Option<Vec<ShaderVaryingAssignment>>, NcStatus> {
+fn grid(leaves: &[IoLocation], components: u32, position: bool, front: bool, point: bool) -> Result<Option<Vec<ShaderVaryingAssignment>>, NcStatus> {
     let mut items = Vec::new();
-    items.try_reserve_exact(leaves.len() + 2).map_err(|_| NC_E_OUT_OF_MEMORY)?;
+    items.try_reserve_exact(leaves.len() + 3).map_err(|_| NC_E_OUT_OF_MEMORY)?;
     items.extend(leaves.iter().copied().filter(|v| v.location == v.first_location).map(Item::declaration));
     if position {
         items.push(Item {
@@ -124,6 +124,16 @@ fn grid(leaves: &[IoLocation], components: u32, position: bool, front: bool) -> 
             rows: 1,
             elements: 1,
             class: 2,
+            flat: false,
+        });
+    }
+    if point {
+        items.push(Item {
+            origin: None,
+            width: 2,
+            rows: 1,
+            elements: 1,
+            class: 5,
             flat: false,
         });
     }
@@ -166,11 +176,18 @@ fn grid(leaves: &[IoLocation], components: u32, position: bool, front: bool) -> 
 
 /// Use the producer's row numbers for the shared map if both grids fit.
 /// The fragment's own grid independently accounts for its built-ins.
-pub(super) fn pack(leaves: &[IoLocation], outputs: u32, inputs: u32, position: bool, front: bool) -> Result<Option<Vec<ShaderVaryingAssignment>>, NcStatus> {
-    if grid(leaves, inputs, position, front)?.is_none() {
+pub(super) fn pack(
+    leaves: &[IoLocation],
+    outputs: u32,
+    inputs: u32,
+    position: bool,
+    front: bool,
+    point: bool,
+) -> Result<Option<Vec<ShaderVaryingAssignment>>, NcStatus> {
+    if grid(leaves, inputs, position, front, point)?.is_none() {
         return Ok(None);
     }
-    grid(leaves, outputs, false, false)
+    grid(leaves, outputs, false, false, false)
 }
 
 #[cfg(test)]
@@ -212,7 +229,7 @@ mod tests {
             (1, 1, 2),
             (1, 1, 1),
         ]);
-        let map = pack(&v, 64, 64, false, false).unwrap().unwrap();
+        let map = pack(&v, 64, 64, false, false, false).unwrap().unwrap();
         assert_eq!(map.len(), 23);
         for (id, row, component) in [
             (0, 0, 0),
@@ -234,8 +251,8 @@ mod tests {
             assert_eq!((map[id].row, map[id].component), (row, component), "leaf {id}");
         }
         let m = values(&[(2, 2, 2), (1, 2, 1)]);
-        assert!(pack(&m, 16, 64, false, false).unwrap().is_none());
-        assert_eq!(pack(&m, 20, 64, false, false).unwrap().unwrap()[4].row, 4);
+        assert!(pack(&m, 16, 64, false, false, false).unwrap().is_none());
+        assert_eq!(pack(&m, 20, 64, false, false, false).unwrap().unwrap()[4].row, 4);
     }
 
     /// Built-ins only reduce the fragment input budget. The ES rules group
@@ -246,15 +263,21 @@ mod tests {
         for leaf in &mut v[16..] {
             leaf.qualifier = ShaderQualifier::PerspectiveCentroid;
         }
-        let map = pack(&v, 64, 64, false, false).unwrap().unwrap();
+        let map = pack(&v, 64, 64, false, false, false).unwrap().unwrap();
         assert_eq!(map[16].component, 1);
-        assert!(pack(&v, 64, 64, true, false).unwrap().is_none());
-        assert!(pack(&v, 64, 64, false, true).unwrap().is_none());
-        assert!(pack(&v, 60, 64, false, false).unwrap().is_none());
+        assert!(pack(&v, 64, 64, true, false, false).unwrap().is_none());
+        assert!(pack(&v, 64, 64, false, true, false).unwrap().is_none());
+        // PointCoord can share a row with two smooth scalar arrays,
+        // but a third full-height array would require a fifth lane.
+        assert!(pack(&v, 64, 64, false, false, true).unwrap().is_some());
+        let three = values(&[(1, 1, 16); 3]);
+        assert!(pack(&three, 64, 64, false, false, false).unwrap().is_some());
+        assert!(pack(&three, 64, 64, false, false, true).unwrap().is_none());
+        assert!(pack(&v, 60, 64, false, false, false).unwrap().is_none());
         for leaf in &mut v[16..] {
             leaf.qualifier = ShaderQualifier::Flat;
         }
-        assert!(pack(&v, 64, 64, false, false).unwrap().is_none());
-        assert!(pack(&values(&[(1, 1, 17)]), 64, 64, false, false).unwrap().is_none());
+        assert!(pack(&v, 64, 64, false, false, false).unwrap().is_none());
+        assert!(pack(&values(&[(1, 1, 17)]), 64, 64, false, false, false).unwrap().is_none());
     }
 }

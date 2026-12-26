@@ -40,6 +40,18 @@ pub struct IoLocation {
 }
 
 impl IoLocation {
+    /// Put a checked interface in ascending logical location order.
+    /// Both reflection paths have at most 64 leaves. Native compiler
+    /// output is usually already ordered and takes a single scan.
+    pub fn order(values: &mut [Self]) {
+        for i in 1..values.len() {
+            let mut j = i;
+            while j > 0 && values[j - 1].location > values[j].location {
+                values.swap(j - 1, j);
+                j -= 1;
+            }
+        }
+    }
     /// Exclusive user-location limit. Interstage IDs identify logical
     /// leaves. Physical rows are assigned only after stage matching.
     pub fn limit(stage: GpuShaderStage, input: bool) -> u32 {
@@ -180,6 +192,10 @@ pub struct Shader {
     pub uses_discard: bool,
     /// The fragment shader supplies its own depth on surviving paths.
     pub writes_depth: bool,
+    /// Vertex output sets the rasterized point size in pixels.
+    pub writes_point_size: bool,
+    /// Fragment input uses the normalized top-left point coordinate.
+    pub reads_point_coord: bool,
     /// Selected source entry used for report identity and emitted by SPIR-V.
     /// WGSL uses a generated symbol and supplies one entry for the selected stage.
     pub entry: String,

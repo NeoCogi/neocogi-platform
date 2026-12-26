@@ -59,6 +59,10 @@ struct ShaderHeader {
     uses_discard: bool,
     /// The fragment result provides a replacement depth on every surviving exit.
     writes_depth: bool,
+    /// Vertex output sets the rasterized point size in pixels.
+    writes_point_size: bool,
+    /// Fragment input uses the normalized top-left point coordinate.
+    reads_point_coord: bool,
     /// Program and writer revision that produced the artifact.
     revision: u32,
     /// Decoded table bytes retained for specialization, zero for a standalone-only report.
