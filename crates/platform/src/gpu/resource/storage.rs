@@ -35,6 +35,11 @@ pub(super) struct VersionedStorage<T> {
     slots: Vec<Rc<T>>,
     /// Index of the last successfully committed revision.
     current: usize,
+    /// A device-authored head can have at most two older revisions. A weak
+    /// receipt observes both logical captures and native retirement packets
+    /// without keeping either one alive or preventing storage reclamation.
+    #[cfg(feature = "extended-rendering")]
+    previous: [Weak<ByteCharge>; STREAM_SLOTS - 1],
 }
 
 /// Two queued frames and one writer. A streamed resource pays for all three up front.
@@ -54,6 +59,8 @@ impl<T: Version> VersionedStorage<T> {
             GpuBufferUpdate::Static => 1,
             GpuBufferUpdate::Dynamic => 2,
             GpuBufferUpdate::Streamed => STREAM_SLOTS,
+            #[cfg(feature = "extended-rendering")]
+            GpuBufferUpdate::Device => 1,
             _ => return Err(NC_E_INVALID_ARG),
         };
         let mut slots = Vec::new();
@@ -69,7 +76,13 @@ impl<T: Version> VersionedStorage<T> {
                 slots.push(Rc::new(slots[0].spare(charge)?));
             }
         }
-        Ok(Self { update, slots, current: 0 })
+        Ok(Self {
+            update,
+            slots,
+            current: 0,
+            #[cfg(feature = "extended-rendering")]
+            previous: Default::default(),
+        })
     }
 
     /// Imported native storage is read-only and needs no CPU backing.
@@ -78,12 +91,37 @@ impl<T: Version> VersionedStorage<T> {
             update: GpuBufferUpdate::Static,
             slots: vec![value],
             current: 0,
+            #[cfg(feature = "extended-rendering")]
+            previous: Default::default(),
         }
     }
 
     /// The immutable snapshot corresponding to the last successful edit.
     pub(super) fn capture(&self) -> &Rc<T> {
         &self.slots[self.current]
+    }
+
+    /// Select a free history slot before allocating the next version. An
+    /// independent native use can still hold its charge after CPU expiry.
+    #[cfg(feature = "extended-rendering")]
+    pub(super) fn reserve_device(&self) -> Result<(usize, ContentKey), NcStatus> {
+        if self.update != GpuBufferUpdate::Device {
+            return Err(RENDER_E_PERMISSION);
+        }
+        let mut key = self.capture().key();
+        key.revision = key.revision.checked_add(1).ok_or(NC_E_OUT_OF_RANGE)?;
+        let slot = self.previous.iter().position(|charge| charge.strong_count() == 0).ok_or(RENDER_E_BUSY)?;
+        Ok((slot, key))
+    }
+
+    /// Install the preallocated replacement only after acceptance. The queue
+    /// pins the old version independently until native completion.
+    #[cfg(feature = "extended-rendering")]
+    pub(super) fn install_device(&mut self, slot: usize, old: &Rc<ByteCharge>, version: Rc<T>) {
+        debug_assert_eq!(self.update, GpuBufferUpdate::Device);
+        debug_assert_eq!(self.previous[slot].strong_count(), 0);
+        self.previous[slot] = Rc::downgrade(old);
+        self.slots[0] = version;
     }
 
     /// Keep the fallible slot selection independent of the operation that writes the bytes.

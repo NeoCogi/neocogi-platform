@@ -659,6 +659,27 @@ interface IRenderEncoder: IRenderDriverBound {
     fn cancel_view(&mut self, view: &mut IRenderView) -> ComResult<(), Status>;
 }
 
+/// One exact, nonempty byte range from each linear buffer.
+struct GpuBufferCopy {
+    /// Byte offset into the submitted source revision.
+    src_offset: u64,
+    /// First byte changed in the destination.
+    dst_offset: u64,
+    /// Number of bytes to copy.
+    byte_len: u64,
+}
+
+/// Host-only transfers on the same exclusive device as recording and completion.
+/// Observe accepted work through IRenderCompletion on the issuing device.
+interface IRenderTransfer: IRenderDriverBound {
+    /// Copy between distinct buffers in the same group, preserving all other bytes.
+    fn copy_buffer_result(&mut self, src: &IGpuBuffer, dst: &mut IGpuBuffer, region: GpuBufferCopy) -> ComResult<ComBox<IGpuSubmission>, Status>;
+    /// Copy disjoint ranges of one buffer using the revision visible on entry.
+    fn copy_within_buffer_result(&mut self, buffer: &mut IGpuBuffer, region: GpuBufferCopy) -> ComResult<ComBox<IGpuSubmission>, Status>;
+    /// Retain the exact submitted interval for later reads through the completion interface.
+    fn read_buffer_result(&mut self, src: &IGpuBuffer, offset: u64, byte_len: u64) -> ComResult<ComBox<IGpuSubmission>, Status>;
+}
+
 /// Optional exclusive projection of the same device for ordering and observing queued work.
 interface IRenderCompletion: IRenderDriverBound {
     /// Insert an ordered completion point for all earlier work on this device.
@@ -669,6 +690,9 @@ interface IRenderCompletion: IRenderDriverBound {
     fn wait(&mut self, work: &IGpuSubmission, timeout_ns: u64) -> ComResult<GpuCompletion, Status>;
     /// Order later GPU commands after the selected work on this device.
     fn wait_gpu(&mut self, work: &IGpuSubmission) -> ComResult<(), Status>;
+    /// Read a bounded byte interval of an accepted, completed readback.
+    /// The output offset is relative to this result. Repeated reads are allowed.
+    fn readback(&mut self, work: &IGpuSubmission, output: &mut [u8]) -> ComResult<(), Status>;
     /// Retain the immutable final outcome. Pending work returns RENDER_E_BUSY.
     fn completion_result(&mut self, work: &IGpuSubmission) -> ComResult<ComArc<IRenderOutcome>, Status>;
 }

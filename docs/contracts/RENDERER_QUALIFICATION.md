@@ -32,7 +32,8 @@ The reference is native ES 3.0. Each row identifies a minimum distinguishing tes
 | Standalone fence, GPU wait, positive CPU wait and retirement after early release in `extended-rendering` | Native | Native | Native | Pending, polling only |
 | `rejected_and_failed_submissions_have_distinct_lifetimes` and `abandoned_fences_stay_charged_until_retirement` | CPU fixture | CPU fixture | CPU fixture | Pending |
 | Uncertain native submit and terminal window failure | Failed swap tested | Queue submit and presentation lifecycle tested | Pending | Pending |
-| Compact device rejects both optional projections and reports them unsupported | Native | Native | Native | Pending |
+| Ordered linear copy, disjoint self-copy and retained readback in `extended-rendering` | Emulated | Emulated | Emulated | Pending |
+| Compact device rejects the optional projections and reports them unsupported | Native | Native | Native | Pending |
 | CPU mapping, explicit flush and readback through the same device in `extended-rendering` | Emulated | Emulated | Emulated | Pending |
 | Pitched GPU transfers across three retained versions | Pending | Pending | Pending | Pending |
 | U8, U16 and U32 strips with restart and record 65535 | Pending | Pending | Pending | Pending |

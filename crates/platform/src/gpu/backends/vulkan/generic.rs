@@ -1173,6 +1173,17 @@ impl Executor {
             retired: self.retired_tx.clone(),
         }))
     }
+    /// A fresh copy destination follows the normal native upload path.
+    #[cfg(feature = "extended-rendering")]
+    pub(in crate::gpu::backends::vulkan) fn prepare_transfer_buffer(&mut self, source: &BufferVersion) -> Result<(), String> {
+        self.collect()?;
+        source
+            .native(&mut Preparation {
+                executor: self,
+                pass: vk::RenderPass::null(),
+            })
+            .map(|_| ())
+    }
     /// Private UI uploads share the exact same immutable version-owned slot and completion path.
     pub(in crate::gpu::backends::vulkan) fn prepare_texture(&mut self, source: Rc<TextureVersion>) -> Result<(), String> {
         self.collect()?;

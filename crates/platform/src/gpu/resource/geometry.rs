@@ -253,6 +253,11 @@ struct IndexBuffer<B: NativeResources> {
 impl<B: NativeResources> IndexBuffer<B> {
     /// A typed initial payload is mandatory. GPU writers cannot bypass index admission.
     fn new(domain: &ResourceGroup<B>, key: ContentKey, update: GpuBufferUpdate, vertices: Option<u32>, data: IndexData<'_>) -> Result<Self, NcStatus> {
+        // Device storage accepts host copies, which cannot establish the
+        // per-index bounds proof required by a geometry.
+        if update == GpuBufferUpdate::Device {
+            return Err(NC_E_INVALID_ARG);
+        }
         let capacity = data.capacity()?;
         let len = capacity as usize * data.width();
         let storage = VersionedStorage::new(

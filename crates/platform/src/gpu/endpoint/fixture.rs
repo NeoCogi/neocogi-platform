@@ -10,6 +10,9 @@ use std::marker::PhantomData;
 struct Cpu<B: NativeResources> {
     /// Used only to verify storage and physical identity in backend tests.
     core: Rc<B::Core>,
+    /// Simulate rejection after preparation and before the acceptance point.
+    #[cfg(all(test, feature = "extended-rendering"))]
+    reject_next: bool,
 }
 /// Deterministic stand-in for a device that needs one maintenance pass before signalling.
 #[cfg(feature = "extended-rendering")]
@@ -29,6 +32,10 @@ impl<B: NativeResources> Driver<B> for Cpu<B> {
     type Fence = CpuFence;
     #[cfg(feature = "extended-rendering")]
     fn fence(&mut self) -> Result<CpuFence, String> {
+        #[cfg(test)]
+        if std::mem::take(&mut self.reject_next) {
+            return Err("fixture rejected submission".into());
+        }
         Ok(CpuFence(false))
     }
     fn core_ref(&self) -> &Rc<B::Core> {
@@ -42,6 +49,10 @@ impl<B: NativeResources> Driver<B> for Cpu<B> {
     }
     fn upload_image(&mut self, _: Size, _: Option<&[u8]>) -> Result<Rc<B::Image>, String> {
         Err("CPU fixture".into())
+    }
+    #[cfg(feature = "extended-rendering")]
+    fn prepare_buffer(&mut self, _: &crate::gpu::resource::BufferVersion<B>) -> Result<(), String> {
+        B::storage_available(&self.core)
     }
     fn prepare_image(&mut self, _: Rc<TextureVersion<B>>) -> Result<(), String> {
         Err("CPU fixture".into())
@@ -114,7 +125,11 @@ impl<B: NativeResources> TestDevice<B> {
             #[cfg(feature = "extended-rendering")]
             work: completion::Queue::new(),
             alive: Rc::new(()),
-            driver: Cpu { core },
+            driver: Cpu {
+                core,
+                #[cfg(all(test, feature = "extended-rendering"))]
+                reject_next: false,
+            },
             compiler,
             extent,
             identity,
@@ -138,6 +153,16 @@ impl<B: NativeResources> TestDevice<B> {
 
     /// Lend the real generated encoder, including to independently generated callers.
     pub fn encoder(&mut self) -> ComMut<'_, IRenderEncoderAbi> {
+        self.owner.query_mut().unwrap()
+    }
+    /// Fail the next native issue after all logical preflight checks have succeeded.
+    #[cfg(all(test, feature = "extended-rendering"))]
+    pub(crate) fn reject_next_submission(&mut self) {
+        self.local().unwrap().driver.reject_next = true;
+    }
+    /// The test host borrows exactly the production transfer interface.
+    #[cfg(all(test, feature = "extended-rendering"))]
+    pub(crate) fn transfer(&mut self) -> ComMut<'_, IRenderTransferAbi> {
         self.owner.query_mut().unwrap()
     }
     /// Observe work through the same optional projection as a native caller.
@@ -364,7 +389,7 @@ fn initial_capabilities_distinguish_unsupported_operations_from_invalid_tags() {
     assert_eq!((limits.attributes, limits.streams, limits.max_stride), (16, 8, 252));
     assert_eq!(limits.total_bindings, 2 * (limits.textures_per_stage + limits.uniform_blocks_per_stage));
     for i in 0..=GpuFeature::BufferMapping.0 {
-        let expected = if cfg!(feature = "extended-rendering") && i == GpuFeature::BufferMapping.0 {
+        let expected = if cfg!(feature = "extended-rendering") && (i == GpuFeature::BufferMapping.0 || i == GpuFeature::BufferCopy.0) {
             GpuSupport::Emulated
         } else if cfg!(feature = "extended-rendering") && i == GpuFeature::Fence.0 {
             GpuSupport::Native

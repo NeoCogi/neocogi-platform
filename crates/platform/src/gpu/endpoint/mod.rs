@@ -21,6 +21,8 @@ pub(crate) mod execute;
 #[cfg(any(test, feature = "test-support"))]
 pub(crate) mod fixture;
 mod prepared;
+#[cfg(feature = "extended-rendering")]
+mod transfer;
 use prepared::{ValidatedBlocks, Submission};
 mod resources;
 mod surface;
@@ -47,6 +49,9 @@ pub(crate) trait Driver<B: NativeResources>: Sized + 'static {
     /// Record completion of all preceding work on this device.
     #[cfg(feature = "extended-rendering")]
     fn fence(&mut self) -> Result<Self::Fence, String>;
+    /// Initialize a new destination before accepting its copy.
+    #[cfg(feature = "extended-rendering")]
+    fn prepare_buffer(&mut self, buffer: &crate::gpu::resource::BufferVersion<B>) -> Result<(), String>;
     /// Borrow the real physical owner without caching a second core.
     fn core_ref(&self) -> &Rc<B::Core>;
     /// Select the owning context before destruction, including early failure.
@@ -76,7 +81,7 @@ pub(crate) trait Driver<B: NativeResources>: Sized + 'static {
     fn synchronize(&self, canvas: &web_sys::HtmlCanvasElement) -> Result<(), String>;
 }
 
-#[cfg_attr(feature = "extended-rendering",com_object(persist=false,interfaces(IRenderDevice,IRenderMapping,IRenderCompletion),ownership=exclusive))]
+#[cfg_attr(feature = "extended-rendering",com_object(persist=false,interfaces(IRenderDevice,IRenderMapping,IRenderCompletion,IRenderTransfer),ownership=exclusive))]
 #[cfg_attr(not(feature = "extended-rendering"),com_object(persist=false,interfaces(IRenderDevice),ownership=exclusive))]
 /// Own one renderer directly. Field order keeps the driver and extent alive
 /// until command payloads and resource tables have released their references.
@@ -89,7 +94,7 @@ pub(crate) struct Device<B: NativeResources, D: Driver<B>> {
     resources: ResourceManager<B>,
     /// Submitted operations outlive their public handles and retire before the driver.
     #[cfg(feature = "extended-rendering")]
-    work: completion::Queue<D::Fence>,
+    work: completion::Queue<transfer::SubmissionFence<B, D::Fence>>,
     /// The concrete renderer, fixed for the lifetime of this object.
     driver: D,
     /// Stable child metadata, minted only by this device.
@@ -278,6 +283,9 @@ impl<B: NativeResources, D: Driver<B>> IRenderCompletion for Device<B, D> {
     }
     fn wait_gpu(&mut self, work: ComRef<'_, IGpuSubmissionAbi>) -> ComResult<(), NcStatus> {
         self.work.wait_gpu(work).into()
+    }
+    fn readback(&mut self, work: ComRef<'_, IGpuSubmissionAbi>, output: neocogi_com_sdk::NcOutputWriter<'_, u8>) -> ComResult<(), NcStatus> {
+        self.work.readback(work, output).into()
     }
     fn completion_result(&mut self, work: ComRef<'_, IGpuSubmissionAbi>) -> ComResult<ComArc<IRenderOutcomeAbi>, NcStatus> {
         self.work.outcome(work, &self.success).into()

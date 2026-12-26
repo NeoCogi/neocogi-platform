@@ -44,6 +44,8 @@ fn buffer_layout(source: &BufferVersion) -> Result<(u32, u32, i32), String> {
         GpuBufferUpdate::Static => glow::STATIC_DRAW,
         GpuBufferUpdate::Dynamic => glow::DYNAMIC_DRAW,
         GpuBufferUpdate::Streamed => glow::STREAM_DRAW,
+        #[cfg(feature = "extended-rendering")]
+        GpuBufferUpdate::Device => glow::STATIC_DRAW,
         _ => return Err("invalid buffer usage".into()),
     };
     let len = source.bytes().as_slice().len();
@@ -615,6 +617,12 @@ impl Executor {
             viewport: draw.viewport,
             clip: draw.clip,
         })
+    }
+    /// A fresh copy destination follows the normal native upload path.
+    #[cfg(feature = "extended-rendering")]
+    pub(in crate::gpu::backends::glow) fn prepare_transfer_buffer(&mut self, source: &BufferVersion) -> Result<(), String> {
+        self.collect()?;
+        source.native(&mut Preparation { executor: self }).map(|_| ())
     }
     /// Common typed atlas preparation uses the exact version's own image slot without target work.
     pub(in crate::gpu::backends::glow) fn prepare_texture(&mut self, source: Rc<TextureVersion>) -> Result<(), String> {

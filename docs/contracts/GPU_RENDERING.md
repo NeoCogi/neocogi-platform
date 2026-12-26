@@ -101,8 +101,9 @@ on the device for an ordinary immutable `ITexture`.
 uses, such as `GpuBufferUsage::VERTEX | GpuBufferUsage::UNIFORM`. The driver
 allocates one storage version with both native binding flags. Empty and
 unknown masks are invalid. A copy destination or transform feedback
-destination requires `Device` updates. These GPU writers currently return
-`RENDER_E_UNSUPPORTED`. Index data belongs to geometry.
+destination requires `Device` updates. Extended providers support linear
+copy destinations. Transform feedback and texture destinations currently
+return `RENDER_E_UNSUPPORTED`. Index data belongs to geometry.
 
 The linear capacity must be positive and at most 64 MiB. At geometry
 creation and instance binding, `GpuVertexStreamInfo` supplies a byte offset,
@@ -237,6 +238,66 @@ admission fails. `cancel_map`, dropping either owner or closing the group
 abandons pending edits. Maintenance and subsequent resource allocation
 reclaim abandoned scratch. A second end or cancel returns `RENDER_E_EXPIRED`.
 Foreign handles return `RENDER_E_OWNER`.
+
+## Ordered buffer transfers
+
+The host queries `IRenderTransfer` and `IRenderCompletion` on the same
+exclusive device. Check `GpuFeature::BufferCopy` first. The compact
+provider reports `Unsupported` and exposes neither projection. The
+extended provider reports `Emulated` for linear transfers. Its exact
+staging data covers every supported writer, including earlier copies.
+Destination preparation uses a new native allocation and upload before
+issuing an ordered queue fence. This path can copy unaligned bytes on
+all three native drivers. It does a full destination upload even for
+a small patch. It makes no claim of native GPU-to-GPU copy speed.
+
+Set `allow_transfers` and a positive `transfer_bytes` limit when
+creating the group. Use `write_resources` for destinations. All transfers
+require an idle recorder. A dropped group, foreign device, active mapping
+or cross-group copy rejects the operation. Copy sources need `COPY_SRC`.
+Use `COPY_DST` and `GpuBufferUpdate::Device` for destinations. Device
+buffers start at zero, take no initial source and deny all direct CPU
+reads, uploads and mappings. They can also supply vertex and uniform
+data when their usage includes those bits.
+
+| Host method | Required byte ranges |
+|---|---|
+| `copy_buffer_result(src, dst, region)` | Distinct objects, positive length and both checked ends in bounds |
+| `copy_within_buffer_result(buffer, region)` | One exclusive root and disjoint ranges, including adjacent ranges |
+| `read_buffer_result(src, offset, byte_len)` | A positive bounded interval in the submitted revision |
+| `IRenderCompletion::readback(work, output)` | A completed read, with output offset relative to the result |
+
+For example, issue a copy from bytes 4 through 6 into bytes 1 through 3,
+then keep the submission until its final status is known.
+
+```rust
+let region = GpuBufferCopy { src_offset: 4, dst_offset: 1, byte_len: 3 };
+let work = device.query_mut::<IRenderTransferAbi>()?
+    .copy_buffer_result(src.as_com_ref(), dst.as_com_mut(), region)
+    .into_result()?;
+check_outcome(&work, "copy buffer")?;
+let state = device.query_mut::<IRenderCompletionAbi>()?
+    .poll(work.as_com_ref()).into_result()?;
+```
+
+The group pays for every retained version and readback under `live_bytes`.
+It also pays for the requested interval under `transfer_bytes` until copy
+completion or release of a retired readback. A device buffer reserves
+three slots. Two weak references to byte receipts track older allocations
+without keeping them alive. The driver drains retired storage before
+admission and rechecks the group after the last native callback. Each copy
+retains the old revision and prepares a complete replacement with untouched
+bytes preserved. Pinned slots return `RENDER_E_BUSY` when the ring is
+full. A quota failure returns `NC_E_OUT_OF_RANGE`. A rejected issue
+leaves the old version unchanged. The new revision becomes visible to
+later ordered commands when the submission succeeds.
+
+Readback snapshots the exact submitted range. Releasing the group or
+changing the source after acceptance cannot change it. Reading a pending
+result returns `RENDER_E_BUSY`. After completion the host can read the
+same bytes repeatedly without issuing new work. A future writer that
+modifies only native storage must either synchronize its exact bytes
+through a native readback path or reject this transfer.
 
 ## Device capabilities
 

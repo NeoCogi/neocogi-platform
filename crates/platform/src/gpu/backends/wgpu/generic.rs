@@ -404,6 +404,11 @@ impl Executor {
         block.admit_on(&self.core).map_err(|e| e.to_string())?;
         self.preflight(block.retain_capacity(), |executor| executor.prepare_inner(block, format, depth))
     }
+    /// A fresh copy destination follows the normal native upload path.
+    #[cfg(feature = "extended-rendering")]
+    pub(in crate::gpu::backends::wgpu) fn prepare_transfer_buffer(&mut self, source: &BufferVersion) -> Result<(), String> {
+        self.preflight(Vec::new(), |executor| source.native(&mut Preparation { executor }).map(|_| ()))
+    }
     /// Native slots resolve all constructor scopes before publishing Ready; no global rollback exists.
     pub(in crate::gpu::backends::wgpu) fn prepare_texture(&mut self, source: Rc<TextureVersion>) -> Result<(), String> {
         self.preflight(Vec::new(), |executor| source.native(&mut Preparation { executor }).map(|_| ()))

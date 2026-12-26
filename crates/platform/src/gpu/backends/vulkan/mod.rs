@@ -403,6 +403,13 @@ impl VulkanRenderer {
         self.generic.prepare(block, self.context.render_pass, self.context.signature())
     }
 
+    /// Prepare the exact destination version, retaining uploads under the
+    /// same completion rules as ordinary resource initialization.
+    #[cfg(feature = "extended-rendering")]
+    pub(crate) fn prepare_transfer_buffer(&mut self, source: &crate::gpu::resource::BufferVersion<Backend>) -> std::result::Result<(), String> {
+        self.ensure_usable()?;
+        self.generic.prepare_transfer_buffer(source)
+    }
     /// Trusted UI resource preparation never acquires or clears a rendering target.
     pub fn prepare_texture(&mut self, texture: Rc<crate::gpu::resource::TextureVersion<Backend>>) -> Result<()> {
         self.ensure_usable()?;

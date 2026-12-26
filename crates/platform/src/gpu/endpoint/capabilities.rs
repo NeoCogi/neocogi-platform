@@ -62,7 +62,7 @@ impl IGpuCapabilities for Capabilities {
     }
 
     fn feature(&self, feature: GpuFeature) -> ComResult<GpuSupport, NcStatus> {
-        if cfg!(feature = "extended-rendering") && feature == GpuFeature::BufferMapping {
+        if cfg!(feature = "extended-rendering") && matches!(feature, GpuFeature::BufferMapping | GpuFeature::BufferCopy) {
             return ComResult::Ok(GpuSupport::Emulated);
         }
         if cfg!(feature = "extended-rendering") && feature == GpuFeature::Fence {

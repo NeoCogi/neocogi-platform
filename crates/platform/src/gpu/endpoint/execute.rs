@@ -248,6 +248,10 @@ impl Driver<Backend> for Renderer {
         self.select()?;
         self.create_texture(size, pixels).map_err(|e| e.to_string())
     }
+    #[cfg(feature = "extended-rendering")]
+    fn prepare_buffer(&mut self, source: &crate::gpu::resource::BufferVersion<Backend>) -> Result<(), String> {
+        self.prepare_transfer_buffer(source)
+    }
     fn prepare_image(&mut self, texture: Rc<TextureVersion<Backend>>) -> Result<(), String> {
         // The caller just selected and rechecked this resource group.
         self.prepare_texture(texture)

@@ -205,7 +205,7 @@ fn linked_window_and_graphics_share_reservation_but_not_input() {
     assert!(side >= 2048);
     // Insert work through the linked COM entry point and keep an old receipt
     // alive while a second physical generation takes over the drawable.
-    use crate::render::abi::{GpuFeature, GpuSupport, IRenderCompletionAbi};
+    use crate::render::abi::{GpuFeature, GpuSupport, IRenderCompletionAbi, IRenderTransferAbi};
     #[cfg(feature = "extended-rendering")]
     use crate::render::abi::{GpuCompletion, RENDER_E_BUSY, RENDER_E_OWNER};
     let fence_support = report.feature(GpuFeature::Fence).into_result().unwrap();
@@ -214,6 +214,8 @@ fn linked_window_and_graphics_share_reservation_but_not_input() {
     let support = report.feature(GpuFeature::BufferMapping).into_result().unwrap();
     let extent = retained.extent().into_result().unwrap();
     assert!(extent.query::<IRenderMappingAbi>().is_err());
+    assert!(extent.query::<IRenderTransferAbi>().is_err());
+    assert_eq!(report.feature(GpuFeature::BufferCopy).into_result().unwrap(), support);
     drop(extent);
     if cfg!(feature = "extended-rendering") {
         assert_eq!(support, GpuSupport::Emulated);
@@ -225,7 +227,14 @@ fn linked_window_and_graphics_share_reservation_but_not_input() {
         use neocogi_com_sdk::{NcCopyFromBufferOffset, NcOutputBuffer};
         let target = retained.create_surface(RenderSurfaceDesc::Framebuffer).into_result().unwrap();
         let group = retained
-            .create_group(Default::default(), target.as_com_ref(), Default::default())
+            .create_group(
+                crate::render::abi::RenderGroupLimits { transfer_bytes: 64, ..Default::default() },
+                target.as_com_ref(),
+                crate::render::abi::RenderGroupPermissions {
+                    allow_transfers: true,
+                    ..Default::default()
+                },
+            )
             .into_result()
             .unwrap();
         let resources = group.resources().into_result().unwrap();
@@ -234,7 +243,7 @@ fn linked_window_and_graphics_share_reservation_but_not_input() {
                 resources.as_com_ref(),
                 GpuBufferDesc {
                     byte_len: 16,
-                    usage: GpuBufferUsage::UNIFORM,
+                    usage: GpuBufferUsage::UNIFORM | GpuBufferUsage::COPY_SRC,
                     update: GpuBufferUpdate::Dynamic,
                 },
                 neocogi_com_sdk::ComOption::None,
@@ -262,7 +271,97 @@ fn linked_window_and_graphics_share_reservation_but_not_input() {
             retained.read_buffer(buffer.as_com_ref(), bytes.output(5, 5)).into_result().unwrap();
             assert_eq!(bytes.as_slice(), &[0, value, value, value, 0]);
         }
+        // Submit an unaligned copy and a disjoint self-copy through the
+        // selected physical device. Retiring the input cannot affect the read.
+        use crate::render::abi::{GpuBufferCopy, GpuCompletion};
+        let desc = GpuBufferDesc {
+            byte_len: 13,
+            usage: GpuBufferUsage::COPY_DST | GpuBufferUsage::COPY_SRC | GpuBufferUsage::VERTEX | GpuBufferUsage::UNIFORM,
+            update: GpuBufferUpdate::Device,
+        };
+        let mut dst = retained
+            .create_buffer(resources.as_com_ref(), desc, neocogi_com_sdk::ComOption::None)
+            .into_result()
+            .unwrap();
+        let mut transfer = retained.query_mut::<IRenderTransferAbi>().unwrap();
+        assert_eq!(transfer.as_raw().object, address);
+        let first = transfer
+            .copy_buffer_result(
+                buffer.as_com_ref(),
+                dst.as_com_mut(),
+                GpuBufferCopy {
+                    src_offset: 6,
+                    dst_offset: 1,
+                    byte_len: 3,
+                },
+            )
+            .into_result()
+            .unwrap();
+        let second = transfer
+            .copy_within_buffer_result(
+                dst.as_com_mut(),
+                GpuBufferCopy {
+                    src_offset: 1,
+                    dst_offset: 9,
+                    byte_len: 3,
+                },
+            )
+            .into_result()
+            .unwrap();
+        let read = transfer.read_buffer_result(dst.as_com_ref(), 0, 13).into_result().unwrap();
+        drop((dst, buffer, group));
+        let mut completion = retained.query_mut::<IRenderCompletionAbi>().unwrap();
+        for work in [&first, &second, &read] {
+            check_outcome(work, "linear transfer").unwrap();
+            assert_eq!(completion.wait(work.as_com_ref(), 5_000_000_000).into_result(), Ok(GpuCompletion::Complete));
+        }
+        let mut bytes = NcOutputBuffer::new();
+        completion.readback(read.as_com_ref(), bytes.output(0, 13)).into_result().unwrap();
+        assert_eq!(bytes.as_slice(), &[0, 3, 3, 3, 0, 0, 0, 0, 0, 3, 3, 3, 0]);
+
+        // Only two versions fit. A retired native owner must refund its
+        // charge before the next copy, including after a full rotation.
+        let tight = retained
+            .create_group(
+                crate::render::abi::RenderGroupLimits {
+                    live_bytes: 16,
+                    transfer_bytes: 8,
+                    ..Default::default()
+                },
+                target.as_com_ref(),
+                crate::render::abi::RenderGroupPermissions {
+                    allow_transfers: true,
+                    ..Default::default()
+                },
+            )
+            .into_result()
+            .unwrap();
+        let factory = tight.resources().into_result().unwrap();
+        let mut small = retained
+            .create_buffer(factory.as_com_ref(), GpuBufferDesc { byte_len: 8, ..desc }, neocogi_com_sdk::ComOption::None)
+            .into_result()
+            .unwrap();
+        for _ in 0..9 {
+            let copy = retained
+                .query_mut::<IRenderTransferAbi>()
+                .unwrap()
+                .copy_within_buffer_result(
+                    small.as_com_mut(),
+                    GpuBufferCopy {
+                        src_offset: 0,
+                        dst_offset: 4,
+                        byte_len: 4,
+                    },
+                )
+                .into_result()
+                .unwrap();
+            check_outcome(&copy, "bounded self-copy").unwrap();
+            let mut queue = retained.query_mut::<IRenderCompletionAbi>().unwrap();
+            assert_eq!(queue.wait(copy.as_com_ref(), 5_000_000_000).into_result(), Ok(GpuCompletion::Complete));
+            check_outcome(&retained.maintain_result().into_result().unwrap(), "retire copy").unwrap();
+        }
     } else {
+        assert!(matches!(retained.query_mut::<IRenderTransferAbi>(), Err(neocogi_com_sdk::NC_E_NOINTERFACE)));
         assert_eq!(support, GpuSupport::Unsupported);
         assert!(matches!(retained.query_mut::<IRenderMappingAbi>(), Err(neocogi_com_sdk::NC_E_NOINTERFACE)));
     }

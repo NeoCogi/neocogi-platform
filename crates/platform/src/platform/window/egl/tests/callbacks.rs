@@ -582,3 +582,91 @@ fn failed_selection_preserves_the_first_draw_error() {
     device.abort_frame(f.as_com_mut()).into_result().unwrap();
     assert_eq!(counts.swaps.get(), 0);
 }
+
+/// Fence insertion selects the external context after all checked data is
+/// ready. Closing the group at that point must still prevent acceptance.
+#[cfg(feature = "extended-rendering")]
+#[test]
+#[ignore = "requires Mesa surfaceless EGL with ES3"]
+fn closing_group_during_fence_selection_rejects_transfers() {
+    let _session = native_session();
+    for copy in [false, true] {
+        // Measure the control call on a fresh queue so the test need not
+        // assume how many context selections preparation performs.
+        let mut selections = 0;
+        for revoke in [false, true] {
+            let (mut device, probe, counts) = fixture();
+            let target = device.create_surface(RenderSurfaceDesc::Framebuffer).into_result().unwrap();
+            let owner = device
+                .create_group(
+                    RenderGroupLimits { transfer_bytes: 8, ..Default::default() },
+                    target.as_com_ref(),
+                    RenderGroupPermissions {
+                        allow_transfers: true,
+                        ..Default::default()
+                    },
+                )
+                .into_result()
+                .unwrap();
+            let r = owner.resources().into_result().unwrap();
+            let desc = GpuBufferDesc {
+                byte_len: 4,
+                usage: GpuBufferUsage::COPY_SRC,
+                update: GpuBufferUpdate::Static,
+            };
+            let data = Bytes::source(vec![1, 2, 3, 4]);
+            let src = device
+                .create_buffer(r.as_com_ref(), desc, neocogi_com_sdk::ComOption::Some(data.as_com_ref()))
+                .into_result()
+                .unwrap();
+            let mut dst = device
+                .create_buffer(
+                    r.as_com_ref(),
+                    GpuBufferDesc {
+                        usage: GpuBufferUsage::COPY_DST,
+                        update: GpuBufferUpdate::Device,
+                        ..desc
+                    },
+                    neocogi_com_sdk::ComOption::None,
+                )
+                .into_result()
+                .unwrap();
+            let start = counts.selections.get();
+            if revoke {
+                counts.select.arm(selections, move || drop(owner));
+            }
+            let mut transfers = device.query_mut::<IRenderTransferAbi>().unwrap();
+            let result = if copy {
+                transfers.copy_buffer_result(
+                    src.as_com_ref(),
+                    dst.as_com_mut(),
+                    GpuBufferCopy {
+                        src_offset: 0,
+                        dst_offset: 0,
+                        byte_len: 4,
+                    },
+                )
+            } else {
+                transfers.read_buffer_result(src.as_com_ref(), 0, 4)
+            }
+            .into_result()
+            .unwrap();
+            if revoke {
+                assert_eq!(counts.select.remaining.get(), 0);
+                assert_eq!(result.status().into_result(), Ok(NC_E_DROPPED.code()));
+                assert_eq!(
+                    device.query_mut::<IRenderCompletionAbi>().unwrap().poll(result.as_com_ref()).into_result(),
+                    Err(RENDER_E_OWNER)
+                );
+                assert_eq!(probe.local(&mut device).unwrap().audit_buffer(dst.as_com_ref()).1, vec![0; 4]);
+            } else {
+                check_outcome(&result, "transfer control").unwrap();
+                selections = counts.selections.get() - start;
+                assert!(selections >= 2);
+                if copy {
+                    assert_eq!(probe.local(&mut device).unwrap().audit_buffer(dst.as_com_ref()).1, vec![1, 2, 3, 4]);
+                }
+            }
+        }
+    }
+}

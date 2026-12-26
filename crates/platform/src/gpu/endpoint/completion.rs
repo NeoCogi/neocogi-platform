@@ -80,6 +80,8 @@ struct Work<F> {
     lifetime: Weak<()>,
     /// Device-owned driver proof and terminal result.
     state: State<F>,
+    /// An immutable result remains available until the caller drops its receipt.
+    result: Option<transfer::Readback>,
 }
 
 /// Small bounded table. Entries remain here after early release until retirement.
@@ -92,6 +94,16 @@ impl<F: Fence> Queue<F> {
 
     /// Allocate the return object and table space before issuing any work.
     fn issue(&mut self, success: &ComArc<IRenderOutcomeAbi>, issue: impl FnOnce() -> Result<F, RenderError>) -> Result<ComBox<IGpuSubmissionAbi>, NcStatus> {
+        self.issue_result(success, || issue().map(|fence| (fence, None)))
+    }
+
+    /// All registration capacity and the success receipt exist before
+    /// issue. After acceptance only infallible moves remain.
+    pub(super) fn issue_result(
+        &mut self,
+        success: &ComArc<IRenderOutcomeAbi>,
+        issue: impl FnOnce() -> Result<(F, Option<transfer::Readback>), RenderError>,
+    ) -> Result<ComBox<IGpuSubmissionAbi>, NcStatus> {
         self.maintain();
         let lifetime = Rc::new(());
         let marker = Rc::downgrade(&lifetime);
@@ -106,11 +118,12 @@ impl<F: Fence> Queue<F> {
             issue()
         };
         match result {
-            Ok(fence) => {
+            Ok((fence, result)) => {
                 self.0.push(Work {
                     address: receipt.as_raw().object as usize,
                     lifetime: marker,
                     state: State::Pending(fence),
+                    result,
                 });
                 Ok(receipt)
             }
@@ -121,26 +134,25 @@ impl<F: Fence> Queue<F> {
         }
     }
     /// A foreign implementation cannot authorize itself via callback data.
-    fn lookup(&mut self, work: ComRef<'_, IGpuSubmissionAbi>) -> Result<&mut State<F>, NcStatus> {
+    fn lookup(&mut self, work: ComRef<'_, IGpuSubmissionAbi>) -> Result<&mut Work<F>, NcStatus> {
         let address = work.as_raw().object as usize;
         self.0
             .iter_mut()
             .find(|entry| entry.address == address && entry.lifetime.strong_count() != 0)
-            .map(|entry| &mut entry.state)
             .ok_or(RENDER_E_OWNER)
     }
     /// A zero timeout is valid on all targets, including a browser's main thread.
     pub(super) fn wait(&mut self, work: ComRef<'_, IGpuSubmissionAbi>, timeout_ns: u64) -> Result<GpuCompletion, NcStatus> {
-        let state = self.lookup(work)?;
+        let entry = self.lookup(work)?;
         #[cfg(target_arch = "wasm32")]
         if timeout_ns != 0 {
             return Err(RENDER_E_UNSUPPORTED);
         }
-        Ok(state.advance(timeout_ns))
+        Ok(entry.state.advance(timeout_ns))
     }
     /// Enqueue a dependency without a CPU wait or a change in observed status.
     pub(super) fn wait_gpu(&mut self, work: ComRef<'_, IGpuSubmissionAbi>) -> Result<(), NcStatus> {
-        match self.lookup(work)? {
+        match &self.lookup(work)?.state {
             State::Pending(fence) => fence.wait_gpu().map_err(|_| RENDER_E_BACKEND),
             State::Complete => Ok(()),
             State::Failed(..) => Err(RENDER_E_BACKEND),
@@ -148,10 +160,19 @@ impl<F: Fence> Queue<F> {
     }
     /// Read a previously observed result without polling the driver.
     pub(super) fn outcome(&mut self, work: ComRef<'_, IGpuSubmissionAbi>, success: &ComArc<IRenderOutcomeAbi>) -> Result<ComArc<IRenderOutcomeAbi>, NcStatus> {
-        match self.lookup(work)? {
+        match &self.lookup(work)?.state {
             State::Pending(_) => Err(RENDER_E_BUSY),
             State::Complete => Ok(success.clone()),
             State::Failed(result, _) => Ok(result.clone()),
+        }
+    }
+    /// Inspect a completed result without driving the native queue or revisiting the source.
+    pub(super) fn readback(&mut self, work: ComRef<'_, IGpuSubmissionAbi>, output: neocogi_com_sdk::NcOutputWriter<'_, u8>) -> Result<(), NcStatus> {
+        let entry = self.lookup(work)?;
+        match &entry.state {
+            State::Pending(_) => Err(RENDER_E_BUSY),
+            State::Failed(..) => Err(RENDER_E_BACKEND),
+            State::Complete => entry.result.as_ref().ok_or(RENDER_E_STATE)?.read(output),
         }
     }
     /// A live handle pins its outcome. An unfinished operation pins its proof.
@@ -165,7 +186,7 @@ impl<B: NativeResources, D: Driver<B>> Device<B, D> {
     pub(super) fn insert_fence(&mut self) -> Result<ComBox<IGpuSubmissionAbi>, NcStatus> {
         self.work.issue(&self.success, || {
             self.render.require_idle()?;
-            self.driver.fence().map_err(failure)
+            self.driver.fence().map(transfer::SubmissionFence::standalone).map_err(failure)
         })
     }
 }

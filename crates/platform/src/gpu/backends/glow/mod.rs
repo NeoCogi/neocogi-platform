@@ -209,6 +209,12 @@ impl GLRenderer {
     pub fn prepare_block(&mut self, block: &crate::gpu::record::Block<Backend>, offscreen: bool) -> Result<PreparedBlock, String> {
         self.generic.prepare(block, offscreen)
     }
+    /// Prepare the exact destination version, retaining uploads under the
+    /// same completion rules as ordinary resource initialization.
+    #[cfg(feature = "extended-rendering")]
+    pub(crate) fn prepare_transfer_buffer(&mut self, source: &crate::gpu::resource::BufferVersion<Backend>) -> std::result::Result<(), String> {
+        self.generic.prepare_transfer_buffer(source)
+    }
     /// Prepares an owned imported image without acquiring or clearing any target.
     pub fn prepare_texture(&mut self, source: Rc<crate::gpu::resource::TextureVersion<Backend>>) -> Result<(), String> {
         self.generic.prepare_texture(source)

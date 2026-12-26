@@ -11,6 +11,9 @@ pub(crate) struct Account {
     resources: Cell<u32>,
     /// Admitted immutable versions, including retained old versions.
     bytes: Cell<u64>,
+    /// Active copy intervals and retained readback payloads share this limit.
+    #[cfg(feature = "extended-rendering")]
+    transfers: Cell<u64>,
     /// Copied command/state storage retained by recording or sealed blocks.
     pending: Cell<u64>,
     /// Live view handles, including those whose sessions have expired.
@@ -41,6 +44,8 @@ impl Account {
             limits,
             resources: Cell::new(0),
             bytes: Cell::new(0),
+            #[cfg(feature = "extended-rendering")]
+            transfers: Cell::new(0),
             pending: Cell::new(0),
             views: Cell::new(0),
         }))
@@ -56,6 +61,22 @@ impl Account {
             .ok_or(NC_E_OUT_OF_RANGE)?;
         self.resources.set(next);
         Ok(ResourceCharge(self.clone()))
+    }
+
+    /// Reserve a bounded interval for a queued operation or retained result.
+    /// Actual allocations also need a byte charge, so this cannot increase
+    /// the group's overall storage limit.
+    #[cfg(feature = "extended-rendering")]
+    pub(crate) fn transfer(self: &Rc<Self>, count: usize) -> Result<TransferCharge, NcStatus> {
+        let count = u64::try_from(count).map_err(|_| NC_E_OUT_OF_RANGE)?;
+        let total = self
+            .transfers
+            .get()
+            .checked_add(count)
+            .filter(|n| *n <= self.limits.transfer_bytes)
+            .ok_or(NC_E_OUT_OF_RANGE)?;
+        self.transfers.set(total);
+        Ok(TransferCharge { account: self.clone(), count })
     }
 
     /// Reserves a complete immutable allocation before copying source bytes.
@@ -189,5 +210,20 @@ impl Drop for ViewCharge {
     /// Dropping the handle frees its slot even if the host still owns the session.
     fn drop(&mut self) {
         self.0.views.set(self.0.views.get() - 1);
+    }
+}
+
+#[cfg(feature = "extended-rendering")]
+/// Retained through completion for a copy or until release for readback.
+pub(crate) struct TransferCharge {
+    /// Detached resource budget, never an authority to issue further commands.
+    account: Rc<Account>,
+    /// Requested transfer length.
+    count: u64,
+}
+#[cfg(feature = "extended-rendering")]
+impl Drop for TransferCharge {
+    fn drop(&mut self) {
+        self.account.transfers.set(self.account.transfers.get() - self.count);
     }
 }

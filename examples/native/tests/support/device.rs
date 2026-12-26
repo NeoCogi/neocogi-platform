@@ -105,7 +105,7 @@ impl IGpuCapabilities for ObservedCapabilities {
         self.inner.limits()
     }
     fn feature(&self, feature: GpuFeature) -> ComResult<GpuSupport, NcStatus> {
-        if matches!(feature, GpuFeature::BufferMapping | GpuFeature::Fence) {
+        if matches!(feature, GpuFeature::BufferMapping | GpuFeature::BufferCopy | GpuFeature::Fence) {
             return ComResult::Ok(GpuSupport::Unsupported);
         }
         self.inner.feature(feature)
