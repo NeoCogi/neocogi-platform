@@ -120,13 +120,16 @@ pub(crate) fn texture_bytes(desc: GpuTextureDesc, supplied: bool) -> Result<usiz
 /// A specific device must also pass the native encoding probe. Multibyte
 /// and packed components require a little-endian host.
 pub(crate) fn sampled_format(format: GpuTextureFormat, dimension: GpuTextureDimension, samples: u32) -> bool {
-    if dimension != GpuTextureDimension::D2 || samples != 1 {
+    if samples != 1 || (!cfg!(feature = "extended-rendering") && dimension != GpuTextureDimension::D2) {
         return false;
     }
     if !cfg!(feature = "extended-rendering") {
         return matches!(format, GpuTextureFormat::Rgba8Unorm | GpuTextureFormat::Rgba8Srgb);
     }
     let Ok(info) = format.info() else { return false };
+    if dimension.0 > GpuTextureDimension::D2Array.0 || (dimension == GpuTextureDimension::D3 && info.compressed()) {
+        return false;
+    }
     let byte_channels = info.bytes == info.components && !matches!(format, GpuTextureFormat::Rgb10A2Unorm | GpuTextureFormat::Rgb10A2Uint);
     matches!(info.class, GpuTextureClass::Float | GpuTextureClass::Sint | GpuTextureClass::Uint)
         && (info.compressed() || cfg!(target_endian = "little") || byte_channels)

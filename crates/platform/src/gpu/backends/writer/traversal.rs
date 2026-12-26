@@ -665,12 +665,17 @@ where
             (op, a, None)
         };
         if !matches!(op, Load | Dimensions) {
-            // WGSL takes a separate integer layer. Preserve ES rounding
-            // at a half layer and clamp before conversion to signed i32.
+            // Some native GL samplers round half layers to even. Preserve
+            // ES rounding explicitly. WGSL takes a separate integer layer
+            // and needs clamping before conversion to signed i32.
             let coords;
-            let uv = if !Self::GLSL && array {
+            let uv = if array {
                 let p = self.snapshot(self.m.result(args[1]), &a[1]);
-                coords = format!("{p}.xy, i32(clamp(floor({p}.z + 0.5), 0.0, f32(textureNumLayers({image}) - 1u)))");
+                coords = if Self::GLSL {
+                    format!("vec3({p}.xy, floor({p}.z + 0.5))")
+                } else {
+                    format!("{p}.xy, i32(clamp(floor({p}.z + 0.5), 0.0, f32(textureNumLayers({image}) - 1u)))")
+                };
                 &coords
             } else {
                 &a[1]

@@ -263,7 +263,35 @@ positive number of levels up to the complete chain. Omitted initial
 data for writable storage zeroes the entire allocation.
 
 `desc.level_extent(mip)` validates dimensions and the mip chain.
+Extended images use `GpuTextureDimension::D2`, `D3`, `Cube` or `D2Array`.
+The [shader type](SHADER_COMPILATION.md#image-dimensions) must match.
 A cube has six square faces ordered +X, −X, +Y, −Y, +Z, −Z.
+Each face begins with its T=0 row. The dominant direction component
+selects the face. The table gives the face-local axes before dividing
+by the magnitude of that component and mapping [−1, 1] to [0, 1].
+
+| Face | S | T |
+| --- | --- | --- |
+| +X | −Z | −Y |
+| −X | Z | −Y |
+| +Y | X | Z |
+| −Y | X | −Z |
+| +Z | X | −Y |
+| −Z | −X | −Y |
+
+GLES allocates every mip with immutable storage. A cube upload addresses
+each face separately, while arrays and volumes use a single 3D upload
+per level. Vulkan and wgpu use 2D storage with a cube or array view.
+Their volume storage uses one layer with spatial depth.
+
+The wgpu GL adapter infers storage from the shape. It interprets
+a one-layer array as a 2D image and a square array with a multiple of
+six layers as cube storage. Its `texture_support` rejects these shapes,
+including a later square mip that could become the base of a selected
+interval. For example, an 8×4 array with six layers can have levels
+8×4, 4×2 and 2×1 on this adapter. Including the 1×1 level rejects
+the descriptor.
+
 At each mip halve each spatial axis with a minimum of one. Volume depth
 shrinks, array layer count and cube face count stay fixed. Texture
 storage excludes stencil-only renderbuffers and volumes with
@@ -593,8 +621,10 @@ let triangles = report.topology(GpuPrimitiveTopology::Triangles).into_result()?;
 let feedback = report.feature(GpuFeature::TransformFeedback).into_result()?;
 ```
 
-`limits` reports upper bounds. A valid image must fit both `max_2d` and
-`max_texture_bytes`. Group quotas, the selected format and native allocation
+`limits` reports upper bounds. Check `max_2d` for 2D images and array layer extents,
+`max_layers` for the number of array layers, `max_cube` for a cube face and
+`max_3d` for all three axes of a volume. Compact builds return zero for
+the last three limits. Every image must also fit `max_texture_bytes`. Group quotas, the selected format and native allocation
 can constrain it further. The dimension comes from the current ES context,
 Vulkan physical device or granted wgpu device. Check before data callbacks
 and on resize, including the nonzero side of a suspended surface.
@@ -1117,7 +1147,7 @@ backend target before requesting that artifact. See
 [shader compilation](SHADER_COMPILATION.md) for the complete boundary. No public native binary bypasses the
 profile. Vertex and fragment stages support read-only uniform blocks and paired
 non-comparison sampled 2D float textures/samplers. Extended rendering also
-supports signed and unsigned integer pairs. Storage, atomics, compute,
+supports signed and unsigned integer pairs, volumes, cube maps and 2D arrays. Storage, atomics, compute,
 and workgroup state are rejected, including
 unused declarations. Extended rendering supports statically indexed arrays
 of paired textures through individual bindings, reported as

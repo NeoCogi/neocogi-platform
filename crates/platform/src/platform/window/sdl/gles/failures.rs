@@ -129,8 +129,14 @@ fn import_binds_default_and_failed_swap_is_terminal() {
             "glGetFloatv",
             #[cfg(feature = "extended-rendering")]
             "glSamplerParameterf",
+            "glTexStorage2D",
+            "glTexSubImage2D",
             #[cfg(feature = "extended-rendering")]
-            "glCompressedTexImage2D",
+            "glTexStorage3D",
+            #[cfg(feature = "extended-rendering")]
+            "glTexSubImage3D",
+            #[cfg(feature = "extended-rendering")]
+            "glCompressedTexSubImage3D",
             #[cfg(feature = "extended-rendering")]
             "glCompressedTexSubImage2D",
             #[cfg(feature = "extended-rendering")]

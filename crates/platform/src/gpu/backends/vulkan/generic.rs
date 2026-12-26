@@ -172,9 +172,73 @@ pub(super) fn device_features(_instance: &ash::Instance, _physical: vk::Physical
     features
 }
 
+/// Vulkan addresses volume slices through depth and array or cube
+/// slices through layers. Derive both the view and allocation from the
+/// same shape used for probing and recording transitions.
+#[derive(Clone, Copy)]
+struct ImageShape {
+    /// Logical target selected by the declaration.
+    dimension: GpuTextureDimension,
+    /// Width, height and spatial depth at the base level.
+    extent: vk::Extent3D,
+    /// Physical layer count, including all six faces of a cube.
+    layers: u32,
+    /// Allocated levels, shared by the image and its full view.
+    mips: u32,
+}
+
+impl ImageShape {
+    /// Single-layer render targets, imported images and surface probes.
+    fn planar(width: u32, height: u32) -> Self {
+        Self {
+            dimension: GpuTextureDimension::D2,
+            extent: vk::Extent3D { width, height, depth: 1 },
+            layers: 1,
+            mips: 1,
+        }
+    }
+
+    /// Split spatial and array dimensions once for an entire chain.
+    fn from_desc(desc: GpuTextureDesc) -> Self {
+        let mut shape = Self::planar(desc.width, desc.height);
+        shape.mips = desc.mip_count;
+        if cfg!(feature = "extended-rendering") {
+            shape.dimension = desc.dimension;
+            if desc.dimension == GpuTextureDimension::D3 {
+                shape.extent.depth = desc.depth_or_layers;
+            } else {
+                shape.layers = desc.depth_or_layers;
+            }
+        }
+        shape
+    }
+
+    /// A cube is a 2D image with six layers and an explicit creation flag.
+    fn layout(dimension: GpuTextureDimension) -> (vk::ImageType, vk::ImageViewType, vk::ImageCreateFlags) {
+        use GpuTextureDimension as D;
+        use vk::{ImageType as Image, ImageViewType as View, ImageCreateFlags as Flags};
+        match dimension {
+            D::Cube => (Image::TYPE_2D, View::CUBE, Flags::CUBE_COMPATIBLE),
+            D::D2Array => (Image::TYPE_2D, View::TYPE_2D_ARRAY, Flags::empty()),
+            D::D3 => (Image::TYPE_3D, View::TYPE_3D, Flags::empty()),
+            _ => (Image::TYPE_2D, View::TYPE_2D, Flags::empty()),
+        }
+    }
+}
+
 impl NativeResources for Backend {
     #[cfg(feature = "extended-rendering")]
-    fn sampled_limits(core: &Self::Core, format: GpuTextureFormat) -> Option<[u32; 3]> {
+    fn texture_limits(core: &Self::Core) -> [u32; 3] {
+        [
+            core.limits.max_image_dimension_cube,
+            core.limits.max_image_dimension3_d,
+            core.limits.max_image_array_layers,
+        ]
+    }
+
+    #[cfg(feature = "extended-rendering")]
+    fn sampled_limits(core: &Self::Core, format: GpuTextureFormat, dimension: GpuTextureDimension) -> Option<[u32; 4]> {
+        let (image, _, create) = ImageShape::layout(dimension);
         let info = format.info().ok()?;
         if info.compressed() && !core.etc2 {
             return None;
@@ -191,14 +255,7 @@ impl NativeResources for Backend {
                 .optimal_tiling_features;
             let properties = core
                 .instance
-                .get_physical_device_image_format_properties(
-                    core.physical,
-                    format,
-                    vk::ImageType::TYPE_2D,
-                    vk::ImageTiling::OPTIMAL,
-                    usage,
-                    vk::ImageCreateFlags::empty(),
-                )
+                .get_physical_device_image_format_properties(core.physical, format, image, vk::ImageTiling::OPTIMAL, usage, create)
                 .ok()?;
             (flags, properties)
         };
@@ -208,7 +265,12 @@ impl NativeResources for Backend {
         {
             return None;
         }
-        Some([properties.max_extent.width, properties.max_extent.height, properties.max_mip_levels])
+        let slices = if dimension == GpuTextureDimension::D3 {
+            properties.max_extent.depth
+        } else {
+            properties.max_array_layers
+        };
+        Some([properties.max_extent.width, properties.max_extent.height, slices, properties.max_mip_levels])
     }
 
     #[cfg(feature = "extended-rendering")]
@@ -489,7 +551,19 @@ impl Core {
         height: u32,
         usage: vk::ImageUsageFlags,
     ) -> Result<u32, String> {
-        if width == 0 || height == 0 || width > self.limits.max_image_dimension2_d || height > self.limits.max_image_dimension2_d {
+        self.image_levels(format, ImageShape::planar(width, height), usage)
+    }
+
+    /// Recheck the exact image flags and extent at physical allocation.
+    fn image_levels(&self, format: vk::Format, shape: ImageShape, usage: vk::ImageUsageFlags) -> Result<u32, String> {
+        let (image, _, create) = ImageShape::layout(shape.dimension);
+        let vk::Extent3D { width, height, depth } = shape.extent;
+        let side = match shape.dimension {
+            GpuTextureDimension::D3 => self.limits.max_image_dimension3_d,
+            GpuTextureDimension::Cube => self.limits.max_image_dimension_cube,
+            _ => self.limits.max_image_dimension2_d,
+        };
+        if width == 0 || height == 0 || depth == 0 || width.max(height).max(depth) > side || shape.layers > self.limits.max_image_array_layers {
             return Err("Vulkan image dimensions exceed device limits".into());
         }
         if usage.intersects(vk::ImageUsageFlags::COLOR_ATTACHMENT | vk::ImageUsageFlags::DEPTH_STENCIL_ATTACHMENT)
@@ -504,17 +578,16 @@ impl Core {
         }
         // SAFETY: This is a read-only capability query for the physical device owning this core.
         let properties = unsafe {
-            self.instance.get_physical_device_image_format_properties(
-                self.physical,
-                format,
-                vk::ImageType::TYPE_2D,
-                vk::ImageTiling::OPTIMAL,
-                usage,
-                vk::ImageCreateFlags::empty(),
-            )
+            self.instance
+                .get_physical_device_image_format_properties(self.physical, format, image, vk::ImageTiling::OPTIMAL, usage, create)
         }
         .map_err(|error| self.failure("unsupported Vulkan image format/usage", error))?;
-        if width > properties.max_extent.width || height > properties.max_extent.height || !properties.sample_counts.contains(vk::SampleCountFlags::TYPE_1) {
+        if width > properties.max_extent.width
+            || height > properties.max_extent.height
+            || depth > properties.max_extent.depth
+            || shape.layers > properties.max_array_layers
+            || !properties.sample_counts.contains(vk::SampleCountFlags::TYPE_1)
+        {
             return Err("Vulkan image dimensions or samples exceed format capabilities".into());
         }
         Ok(properties.max_mip_levels)
@@ -728,38 +801,35 @@ impl Image {
         usage: vk::ImageUsageFlags,
         aspect: vk::ImageAspectFlags,
     ) -> Result<Rc<Self>, String> {
-        Self::allocate_levels(core, size, format, usage, aspect, 1)
+        Self::allocate_levels(core, ImageShape::planar(size.width as u32, size.height as u32), format, usage, aspect)
     }
 
     /// Publish one view of the entire allocation. No level can be
     /// sampled until its upload and the final layout transition finish.
     fn allocate_levels(
         core: &Rc<Core>,
-        size: Size,
+        shape: ImageShape,
         format: vk::Format,
         usage: vk::ImageUsageFlags,
         aspect: vk::ImageAspectFlags,
-        mips: u32,
     ) -> Result<Rc<Self>, String> {
         let core = core.clone();
         let device = &core.device;
-        let extent = vk::Extent3D {
-            width: size.width as u32,
-            height: size.height as u32,
-            depth: 1,
-        };
-        if mips == 0 || mips > core.image_extent(format, extent.width, extent.height, usage)? {
+        let ImageShape { dimension, extent, layers, mips } = shape;
+        let (kind, view_type, flags) = ImageShape::layout(dimension);
+        if mips == 0 || mips > core.image_levels(format, shape, usage)? {
             return Err("unsupported Vulkan mip count".into());
         }
         let image = ResourceGuard::new(
             unsafe {
                 device.create_image(
                     &vk::ImageCreateInfo::default()
-                        .image_type(vk::ImageType::TYPE_2D)
+                        .image_type(kind)
+                        .flags(flags)
                         .format(format)
                         .extent(extent)
                         .mip_levels(mips)
-                        .array_layers(1)
+                        .array_layers(layers)
                         .samples(vk::SampleCountFlags::TYPE_1)
                         .tiling(vk::ImageTiling::OPTIMAL)
                         .usage(usage)
@@ -777,13 +847,13 @@ impl Image {
             .or_else(|_| core.memory_type(requirements.memory_type_bits, vk::MemoryPropertyFlags::empty()))?;
         let memory = core.allocate(&vk::MemoryAllocateInfo::default().allocation_size(requirements.size).memory_type_index(kind))?;
         unsafe { device.bind_image_memory(*image.get(), memory.raw, 0) }.map_err(|error| core.failure("bind graphics image", error))?;
-        let range = vk::ImageSubresourceRange::default().aspect_mask(aspect).level_count(mips).layer_count(1);
+        let range = vk::ImageSubresourceRange::default().aspect_mask(aspect).level_count(mips).layer_count(layers);
         let view = ResourceGuard::new(
             unsafe {
                 device.create_image_view(
                     &vk::ImageViewCreateInfo::default()
                         .image(*image.get())
-                        .view_type(vk::ImageViewType::TYPE_2D)
+                        .view_type(view_type)
                         .format(format)
                         .subresource_range(range),
                     None,
@@ -1452,11 +1522,10 @@ impl Executor {
         let size = desc.size();
         let native = Image::allocate_levels(
             &self.core,
-            size,
+            ImageShape::from_desc(desc),
             format,
             vk::ImageUsageFlags::SAMPLED | vk::ImageUsageFlags::TRANSFER_DST,
             vk::ImageAspectFlags::COLOR,
-            desc.mip_count,
         )?;
         let staging = Rc::new(Allocation::new(
             &self.core,
@@ -1557,10 +1626,11 @@ impl Executor {
         let core = self.core.clone();
         let device = &core.device;
         let levels = desc.levels().map_err(|e| e.to_string())?;
+        let layers = ImageShape::from_desc(desc).layers;
         let range = vk::ImageSubresourceRange::default()
             .aspect_mask(vk::ImageAspectFlags::COLOR)
             .level_count(desc.mip_count)
-            .layer_count(1);
+            .layer_count(layers);
         let command = unsafe {
             device.allocate_command_buffers(
                 &vk::CommandBufferAllocateInfo::default()
@@ -1624,14 +1694,15 @@ impl Executor {
             // chain. Each level starts on a complete texel or block. This
             // command runs on the graphics queue, including subword formats.
             for (mip, level) in levels.enumerate() {
-                let [width, height, depth] = level.extent;
+                let [width, height, slices] = level.extent;
+                let depth = if desc.dimension == GpuTextureDimension::D3 { slices } else { 1 };
                 let region = vk::BufferImageCopy::default()
                     .buffer_offset(level.offset)
                     .image_subresource(
                         vk::ImageSubresourceLayers::default()
                             .aspect_mask(vk::ImageAspectFlags::COLOR)
                             .mip_level(mip as u32)
-                            .layer_count(1),
+                            .layer_count(layers),
                     )
                     .image_extent(vk::Extent3D { width, height, depth });
                 device.cmd_copy_buffer_to_image(*command.get(), staging.raw, native.raw, vk::ImageLayout::TRANSFER_DST_OPTIMAL, &[region]);

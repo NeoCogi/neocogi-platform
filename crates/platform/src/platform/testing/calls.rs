@@ -2,8 +2,8 @@
 use std::{cell::Cell, ffi::c_void};
 /// Exact system ABI supplied by SDL for glBufferData.
 type BufferData = unsafe extern "system" fn(u32, isize, *const c_void, u32);
-/// Exact system ABI supplied by SDL for glTexImage2D.
-type ImageData = unsafe extern "system" fn(u32, i32, i32, i32, i32, i32, u32, u32, *const c_void);
+/// Exact system ABI supplied by SDL for glTexStorage2D.
+type ImageData = unsafe extern "system" fn(u32, i32, u32, i32, i32);
 /// Exact system ABI supplied by SDL for glLinkProgram.
 type LinkProgram = unsafe extern "system" fn(u32);
 
@@ -39,16 +39,15 @@ unsafe extern "system" fn buffer(target: u32, size: isize, data: *const c_void, 
     // SAFETY: The loader installs the exact typed function for the live owning context.
     unsafe { BUFFER.with(|function| function.get().unwrap()(target, size, data, usage)) };
 }
-/// Count the actual image upload/allocation while preserving the native ABI.
-#[allow(clippy::too_many_arguments, reason = "exact native glTexImage2D ABI")]
-unsafe extern "system" fn image(target: u32, level: i32, internal: i32, width: i32, height: i32, border: i32, format: u32, kind: u32, data: *const c_void) {
+/// Count allocation of an entire immutable 2D chain once, independent of uploads.
+unsafe extern "system" fn image(target: u32, levels: i32, internal: u32, width: i32, height: i32) {
     COUNTS.with(|cell| {
         let mut value = cell.get();
         value.images += 1;
         cell.set(value);
     });
-    // SAFETY: SDL provided glTexImage2D for this exact current context.
-    unsafe { IMAGE.with(|function| function.get().unwrap()(target, level, internal, width, height, border, format, kind, data)) };
+    // SAFETY: SDL provided glTexStorage2D for this exact current context.
+    unsafe { IMAGE.with(|function| function.get().unwrap()(target, levels, internal, width, height)) };
 }
 /// Count actual native linkage separately from logical pipeline construction.
 unsafe extern "system" fn link(program: u32) {
@@ -72,7 +71,7 @@ pub(crate) fn load(name: &str, pointer: *const c_void) -> *const c_void {
                 BUFFER.with(|value| value.set(Some(std::mem::transmute::<*const c_void, BufferData>(pointer))));
                 buffer as *const c_void
             }
-            "glTexImage2D" => {
+            "glTexStorage2D" => {
                 IMAGE.with(|value| value.set(Some(std::mem::transmute::<*const c_void, ImageData>(pointer))));
                 image as *const c_void
             }

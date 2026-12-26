@@ -24,11 +24,22 @@ pub trait NativeResources: Sized + 'static {
     /// Whether a compressed allocation's base extent must consist of
     /// whole blocks. Other mips may still end in a partial block.
     const BLOCK_ALIGNED_TEXTURES: bool = false;
-    /// Maximum width, height and level count for sampled 2D storage,
-    /// its permitted filtering modes and uploads. The GL ES core and CPU fixtures
-    /// use the global device limit for the admitted core color formats.
-    fn sampled_limits(_core: &Self::Core, _format: crate::gpu::abi::GpuTextureFormat) -> Option<[u32; 3]> {
-        Some([u32::MAX; 3])
+    /// Maximum cube side, volume side and array layer count in that order.
+    /// CPU fixtures have no native constraint beyond the byte limits.
+    #[cfg(feature = "extended-rendering")]
+    fn texture_limits(_core: &Self::Core) -> [u32; 3] {
+        [16384, 2048, 2048]
+    }
+    /// Some wgpu GL devices infer the target from layer count and
+    /// dimensions. Reject shapes that would be bound to another target.
+    #[cfg(feature = "extended-rendering")]
+    fn inferred_array_target(_core: &Self::Core) -> bool {
+        false
+    }
+    /// Maximum width, height, slice count and level count for one image
+    /// encoding and target. Global device ceilings also apply.
+    fn sampled_limits(_core: &Self::Core, _format: crate::gpu::abi::GpuTextureFormat, _dimension: crate::gpu::abi::GpuTextureDimension) -> Option<[u32; 4]> {
+        Some([u32::MAX; 4])
     }
     /// Physical vertex-output and fragment-input component limits. wgpu
     /// counts interface variables, represented here as four lanes each.

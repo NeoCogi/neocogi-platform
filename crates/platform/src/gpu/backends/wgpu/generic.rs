@@ -180,11 +180,36 @@ impl PipelineKey {
     }
 }
 
+/// A cube and an array both use 2D storage. The view type must agree
+/// exactly with the pipeline, including for arrays with only one layer.
+fn view_dimension(dimension: GpuTextureDimension) -> wgpu::TextureViewDimension {
+    use wgpu::TextureViewDimension as V;
+    match dimension {
+        GpuTextureDimension::D3 => V::D3,
+        GpuTextureDimension::Cube => V::Cube,
+        GpuTextureDimension::D2Array => V::D2Array,
+        _ => V::D2,
+    }
+}
+
 impl NativeResources for Backend {
+    #[cfg(feature = "extended-rendering")]
+    fn texture_limits(core: &Self::Core) -> [u32; 3] {
+        let limits = core.device.limits();
+        [
+            limits.max_texture_dimension_2d,
+            limits.max_texture_dimension_3d,
+            limits.max_texture_array_layers,
+        ]
+    }
+    #[cfg(feature = "extended-rendering")]
+    fn inferred_array_target(core: &Self::Core) -> bool {
+        core.device.adapter_info().backend == wgpu::Backend::Gl
+    }
     #[cfg(feature = "extended-rendering")]
     const BLOCK_ALIGNED_TEXTURES: bool = true;
     #[cfg(feature = "extended-rendering")]
-    fn sampled_limits(core: &Self::Core, format: GpuTextureFormat) -> Option<[u32; 3]> {
+    fn sampled_limits(core: &Self::Core, format: GpuTextureFormat, dimension: GpuTextureDimension) -> Option<[u32; 4]> {
         // Use only guarantees enabled on the actual device. A stronger
         // adapter feature that was never requested cannot authorize a view.
         let native = sampled_format(format)?;
@@ -199,8 +224,13 @@ impl NativeResources for Backend {
         {
             return None;
         }
-        let side = core.device.limits().max_texture_dimension_2d;
-        Some([side, side, side.ilog2() + 1])
+        let [planar, spatial, layers] = Self::texture_limits(core);
+        let (side, slices) = if dimension == GpuTextureDimension::D3 {
+            (spatial, spatial)
+        } else {
+            (planar, layers)
+        };
+        Some([side, side, slices, side.checked_ilog2()? + 1])
     }
 
     #[cfg(feature = "extended-rendering")]
@@ -853,14 +883,18 @@ impl Executor {
             let extent = wgpu::Extent3d {
                 width: size.width as u32,
                 height: size.height as u32,
-                depth_or_array_layers: 1,
+                depth_or_array_layers: desc.depth_or_layers,
             };
             let raw = core.device.create_texture(&wgpu::TextureDescriptor {
                 label: Some("neocogi.image"),
                 size: extent,
                 mip_level_count: desc.mip_count,
                 sample_count: 1,
-                dimension: wgpu::TextureDimension::D2,
+                dimension: if desc.dimension == GpuTextureDimension::D3 {
+                    wgpu::TextureDimension::D3
+                } else {
+                    wgpu::TextureDimension::D2
+                },
                 format,
                 usage: wgpu::TextureUsages::TEXTURE_BINDING
                     | wgpu::TextureUsages::COPY_DST
@@ -874,6 +908,7 @@ impl Executor {
             });
             let view = raw.create_view(&wgpu::TextureViewDescriptor {
                 base_mip_level: base_mip,
+                dimension: Some(view_dimension(desc.dimension)),
                 ..Default::default()
             });
             let size = if base_mip == 0 {
@@ -1045,7 +1080,7 @@ impl Executor {
                                 GpuSampleType::Uint => wgpu::TextureSampleType::Uint,
                                 _ => wgpu::TextureSampleType::Float { filterable },
                             },
-                            view_dimension: wgpu::TextureViewDimension::D2,
+                            view_dimension: view_dimension(_sampled.dimension),
                             multisampled: false,
                         },
                     });

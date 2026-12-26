@@ -80,10 +80,16 @@ fn record_fragment(
     expression: &str,
 ) -> ComBox<IRenderViewBlockAbi> {
     let desc = gpu.texture_info(texture).into_result().unwrap();
-    let (word, sample) = match desc.format.info().unwrap().class {
-        GpuTextureClass::Uint => ("texture_u32", GpuSampleType::Uint),
-        GpuTextureClass::Sint => ("texture_i32", GpuSampleType::Sint),
-        _ => ("texture", GpuSampleType::Float),
+    let (suffix, sample) = match desc.format.info().unwrap().class {
+        GpuTextureClass::Uint => ("_u32", GpuSampleType::Uint),
+        GpuTextureClass::Sint => ("_i32", GpuSampleType::Sint),
+        _ => ("", GpuSampleType::Float),
+    };
+    let word = match desc.dimension {
+        GpuTextureDimension::D3 => "texture_3d",
+        GpuTextureDimension::Cube => "texture_cube",
+        GpuTextureDimension::D2Array => "texture_2d_array",
+        _ => "texture",
     };
     let second = if selections.len() == 2 { "(texture other fragment 1)" } else { "" };
     let source = r#"(module
@@ -95,7 +101,7 @@ fn record_fragment(
     (return (V (vec4 (index p i) 0.0 1.0) (+ (* (index p i) (vec2 0.5 (- 0.5))) (vec2 0.5)))))
   (fragment fs ((v V)) (returns vec4 (location 0)) (return REPLACEMENT)))"#
         .replace("OTHER", second)
-        .replace("(texture ", &format!("({word} "))
+        .replace("(texture ", &format!("({word}{suffix} "))
         .replace("REPLACEMENT", expression);
     let code = Bytes::source(source.into_bytes());
     let vs = gpu
@@ -177,9 +183,13 @@ enum Read {
     /// value is the quantized red expected on draws zero and two.
     #[cfg(feature = "extended-rendering")]
     Color(GpuTextureFormat, Option<ComBox<IGpuTextureAbi>>, u8),
+    /// A complete pitched stack at a nonzero mip. The final draw
+    /// rebases the shader-visible interval to that level.
+    #[cfg(feature = "extended-rendering")]
+    Stack(GpuTextureDimension, Option<ComBox<IGpuTextureAbi>>),
     /// Patch a partial compressed block in a mip with a short final row.
     #[cfg(feature = "extended-rendering")]
-    Compressed(GpuTextureFormat, Option<ComBox<IGpuTextureAbi>>),
+    Compressed(GpuTextureDesc, Option<ComBox<IGpuTextureAbi>>),
     /// Read a signed or unsigned texture without conversion to float.
     #[cfg(feature = "extended-rendering")]
     Integer(GpuTextureFormat),
@@ -199,7 +209,7 @@ impl LoadCase {
     /// Only the current block is retained while checking the sampled pixel.
     pub fn draws(&self) -> usize {
         #[cfg(feature = "extended-rendering")]
-        if matches!(self.operation, Read::Color(..) | Read::Compressed(..)) {
+        if matches!(self.operation, Read::Color(..) | Read::Compressed(..) | Read::Stack(..)) {
             return 3;
         }
         1
@@ -389,7 +399,10 @@ pub fn load_cases(_gpu: &mut IRenderDeviceWrapper) -> Vec<LoadCase> {
     ] {
         let caps = _gpu.capabilities().into_result().unwrap();
         let row = caps.format(format, GpuTextureDimension::D2, 1).into_result().unwrap();
-        let desc = GpuTextureDesc::sampled_2d(Size { width: 12, height: 8 }, format, GpuBufferUpdate::Dynamic);
+        let desc = GpuTextureDesc {
+            mip_count: 4,
+            ..GpuTextureDesc::sampled_2d(Size { width: 12, height: 8 }, format, GpuBufferUpdate::Dynamic)
+        };
         assert_eq!(caps.texture_support(desc, 1).into_result(), Ok(row.sampled));
         assert_eq!(row.linear_filter, row.sampled);
         if cfg!(feature = "glow") {
@@ -398,9 +411,31 @@ pub fn load_cases(_gpu: &mut IRenderDeviceWrapper) -> Vec<LoadCase> {
         if row.sampled == GpuSupport::Native {
             cases.push(LoadCase {
                 name,
-                operation: Read::Compressed(format, None),
+                operation: Read::Compressed(desc, None),
                 expected: [0; 4],
             });
+        }
+        if format == GpuTextureFormat::Etc2Rgb8Unorm {
+            for (name, dimension, depth_or_layers, height) in [
+                ("compressed array", GpuTextureDimension::D2Array, 3, 8),
+                ("compressed cube", GpuTextureDimension::Cube, 6, 12),
+            ] {
+                let desc = GpuTextureDesc {
+                    dimension,
+                    depth_or_layers,
+                    height,
+                    ..desc
+                };
+                let sampled = caps.format(format, dimension, 1).into_result().unwrap().sampled;
+                assert_eq!(caps.texture_support(desc, 1).into_result(), Ok(sampled));
+                if sampled == GpuSupport::Native {
+                    cases.push(LoadCase {
+                        name,
+                        operation: Read::Compressed(desc, None),
+                        expected: [0; 4],
+                    });
+                }
+            }
         }
     }
     for (min_filter, mag_filter) in [(GpuFilter::Nearest, GpuFilter::Linear), (GpuFilter::Linear, GpuFilter::Nearest)] {
@@ -602,6 +637,18 @@ pub fn load_cases(_gpu: &mut IRenderDeviceWrapper) -> Vec<LoadCase> {
             expected,
         });
     }
+    #[cfg(feature = "extended-rendering")]
+    for (dimension, name) in [
+        (GpuTextureDimension::D3, "volume depth and offset"),
+        (GpuTextureDimension::D2Array, "array layers and rounding"),
+        (GpuTextureDimension::Cube, "cube face order and orientation"),
+    ] {
+        cases.push(LoadCase {
+            name,
+            expected: [255; 4],
+            operation: Read::Stack(dimension, None),
+        });
+    }
     cases
 }
 
@@ -613,16 +660,13 @@ fn compressed_block(
     gpu: &mut IRenderDeviceWrapper,
     resources: &ComArc<IRenderResourcesAbi>,
     root: Rect,
-    format: GpuTextureFormat,
+    desc: GpuTextureDesc,
     retained: &mut Option<ComBox<IGpuTextureAbi>>,
     expected: &mut [u8; 4],
     draw: usize,
 ) -> Result<ComBox<IRenderViewBlockAbi>, neocogi_com_sdk::NcStatus> {
     use GpuTextureFormat as F;
-    let desc = GpuTextureDesc {
-        mip_count: 4,
-        ..GpuTextureDesc::sampled_2d(Size { width: 12, height: 8 }, format, GpuBufferUpdate::Dynamic)
-    };
+    let format = desc.format;
     let info = format.info().unwrap();
     let texture = retained.get_or_insert_with(|| {
         gpu.create_texture(resources.as_com_ref(), desc, neocogi_com_sdk::ComOption::None)
@@ -670,7 +714,7 @@ fn compressed_block(
             mip: 1,
             x: 4,
             y: 0,
-            z: 0,
+            z: desc.depth_or_layers - 1,
             width: 2,
             height: 4,
             depth: 1,
@@ -687,7 +731,20 @@ fn compressed_block(
     let mut views = vec![desc.view()];
     // The third draw binds two different partial-block mip intervals
     // at once. Both must see relative level zero with the correct size.
-    let mut read = if draw == 2 {
+    let mut read = if desc.dimension != GpuTextureDimension::D2 {
+        let lod = if draw == 2 {
+            views = vec![GpuTextureView::level(1)];
+            0
+        } else {
+            1
+        };
+        if desc.dimension == GpuTextureDimension::Cube {
+            // Rightmost column, second row on the negative Z face.
+            format!("(sample-level image (vec3 -0.8 0.5 -1.0) {lod}.0)")
+        } else {
+            format!("(load image (ivec3 5 2 2) {lod})")
+        }
+    } else if draw == 2 {
         views = vec![GpuTextureView::level(1), GpuTextureView::level(2)];
         "(select (vec4 0.0) (load image (ivec2 5 2))
           (&& (all (== (dimensions image) (uvec2 6u 4u))) (all (== (dimensions other) (uvec2 3u 2u)))))"
@@ -779,7 +836,9 @@ pub fn load_block(
     let root = Rect { x: 0, y: 0, width: 8, height: 8 };
     Ok(match case.operation {
         #[cfg(feature = "extended-rendering")]
-        Read::Compressed(format, ref mut retained) => return compressed_block(gpu, resources, root, format, retained, &mut case.expected, _draw),
+        Read::Stack(dimension, ref mut retained) => return stack_block(gpu, resources, root, dimension, retained, _draw),
+        #[cfg(feature = "extended-rendering")]
+        Read::Compressed(desc, ref mut retained) => return compressed_block(gpu, resources, root, desc, retained, &mut case.expected, _draw),
         #[cfg(feature = "extended-rendering")]
         Read::Integer(format) => integer_block(gpu, resources, root, format),
         #[cfg(feature = "extended-rendering")]
@@ -1980,4 +2039,123 @@ fn depth_range(gpu: &mut IRenderDeviceWrapper, resources: &ComArc<IRenderResourc
         gpu.draw(view.as_com_mut(), 3, 1, 0).into_result().unwrap();
         gpu.pop(view.as_com_mut()).into_result().unwrap();
     }
+}
+
+/// A different face color and a single opaque corner make rotations,
+/// flips and slice ordering visible independently of the render target.
+/// Draw one changes the colors. Draw two also changes the opaque corner.
+#[cfg(feature = "extended-rendering")]
+fn stack_block(
+    gpu: &mut IRenderDeviceWrapper,
+    resources: &ComArc<IRenderResourcesAbi>,
+    root: Rect,
+    dimension: GpuTextureDimension,
+    retained: &mut Option<ComBox<IGpuTextureAbi>>,
+    draw: usize,
+) -> Result<ComBox<IRenderViewBlockAbi>, neocogi_com_sdk::NcStatus> {
+    use GpuTextureDimension as D;
+    let desc = GpuTextureDesc {
+        dimension,
+        depth_or_layers: match dimension {
+            D::D3 => 4,
+            D::D2Array => 3,
+            D::Cube => 6,
+            _ => unreachable!(),
+        },
+        mip_count: 3,
+        ..GpuTextureDesc::sampled_2d(Size { width: 4, height: 4 }, GpuTextureFormat::Rgba8Unorm, GpuBufferUpdate::Dynamic)
+    };
+    let texture = retained.get_or_insert_with(|| {
+        let caps = gpu.capabilities().into_result().unwrap();
+        assert_eq!(caps.texture_support(desc, 1).into_result(), Ok(GpuSupport::Native));
+        gpu.create_texture(resources.as_com_ref(), desc, neocogi_com_sdk::ComOption::None)
+            .into_result()
+            .unwrap()
+    });
+    let depth = if dimension == D::D3 { 2 } else { desc.depth_or_layers };
+    let corner = draw;
+    let color = |z: usize| {
+        let code = (z + 1) ^ if draw == 1 { 7 } else { 0 };
+        [code & 1, (code >> 1) & 1, (code >> 2) & 1]
+    };
+    let mut data = vec![0xee; 3 + 32 * depth as usize];
+    for z in 0..depth as usize {
+        let [r, g, b] = color(z);
+        for i in 0..4 {
+            let p = 3 + z * 32 + (i / 2) * 12 + (i % 2) * 4;
+            data[p..p + 4].copy_from_slice(&[r, g, b, usize::from(i == corner)].map(|n| n as u8 * 255));
+        }
+    }
+    let source = Bytes::source(data);
+    gpu.upload_texture(
+        texture.as_com_mut(),
+        GpuTextureRegion {
+            mip: 1,
+            x: 0,
+            y: 0,
+            z: 0,
+            width: 2,
+            height: 2,
+            depth,
+        },
+        GpuImageLayout {
+            offset: 3,
+            row_bytes: 12,
+            slice_bytes: 32,
+        },
+        source.as_com_ref(),
+    )
+    .into_result()?;
+    let (selection, lod) = if draw == 2 { (GpuTextureView::level(1), 0) } else { (desc.view(), 1) };
+    let expected = |z| {
+        let [r, g, b] = color(z);
+        format!("(vec4 {r}.0 {g}.0 {b}.0 1.0)")
+    };
+    let x = corner % 2;
+    let y = corner / 2;
+    let u = 0.25 + 0.5 * x as f32;
+    let v = 0.25 + 0.5 * y as f32;
+    let mut checks = Vec::new();
+    if dimension == D::Cube {
+        checks.push(format!("(all (== (dimensions image {lod}) (uvec2 2u)))"));
+        // Invert the ES face-local basis at a texel center. The first
+        // uploaded row has T=0, independent of framebuffer orientation.
+        let s = 2.0 * u - 1.0;
+        let t = 2.0 * v - 1.0;
+        for (z, [a, b, c]) in [[1.0, -t, -s], [-1.0, -t, s], [s, 1.0, t], [s, -1.0, -t], [s, -t, 1.0], [-s, -t, -1.0]]
+            .into_iter()
+            .enumerate()
+        {
+            checks.push(format!("(all (== (sample-level image (vec3 {a:?} {b:?} {c:?}) {lod}.0) {}))", expected(z)));
+        }
+    } else {
+        checks.push(format!("(all (== (dimensions image {lod}) (uvec3 2u 2u {depth}u)))"));
+        checks.push(format!("(all (== (load image (uvec3 0u 0u {depth}u) {lod}) (vec4 0.0)))"));
+        let left = x as i32 - 1;
+        if dimension == D::D3 {
+            checks.push(format!(
+                "(all (== (load-offset image (ivec3 {left} {y} 0) {lod} (ivec3 1 0 1)) {}))",
+                expected(1)
+            ));
+            checks.push(format!("(all (== (sample-level image (vec3 {u} {v} 0.25) {lod}.0) {}))", expected(0)));
+        } else {
+            checks.push(format!("(all (== (load-offset image (ivec3 {left} {y} 2) {lod} (ivec2 1 0)) {}))", expected(2)));
+            for (layer, z) in [(-1.0, 0), (0.5, 1), (1.5, 2), (9.0, 2)] {
+                checks.push(format!("(all (== (sample-level image (vec3 {u} {v} {layer:?}) {lod}.0) {}))", expected(z)));
+            }
+        }
+    }
+    let condition = checks.into_iter().reduce(|a, b| format!("(&& {a} {b})")).unwrap();
+    Ok(record_fragment(
+        gpu,
+        resources,
+        root,
+        texture.as_com_ref(),
+        &[selection],
+        GpuSamplerDesc {
+            mipmap_filter: GpuMipmapFilter::Nearest,
+            ..Default::default()
+        },
+        &format!("(select (vec4 0.0) (vec4 1.0) {condition})"),
+    ))
 }

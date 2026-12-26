@@ -172,7 +172,7 @@ impl<B: NativeResources, D: Driver<B>> IRenderEncoder for Device<B, D> {
             let domain = self.resources.resource_group(resources)?;
             let source = Option::from(initial_data);
             let len = crate::gpu::resource::texture_bytes(desc, source.is_some())?;
-            self.check_texture_size(desc.size())?;
+            capabilities::check_texture_extent(&self.limits, desc)?;
             if !self.sampled_formats.supports(desc) {
                 return Err(RENDER_E_UNSUPPORTED);
             }

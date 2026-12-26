@@ -33,6 +33,9 @@ pub struct Core {
     /// Actual range of aliased point sizes for this context generation.
     #[cfg(feature = "extended-rendering")]
     pub(super) point_sizes: [f32; 2],
+    /// Cube, volume and layer limits for this generation only.
+    #[cfg(feature = "extended-rendering")]
+    pub(super) texture_limits: [u32; 3],
     /// WebGL requires explicit activation of the complete ETC2/EAC family.
     #[cfg(all(feature = "extended-rendering", target_arch = "wasm32"))]
     pub(super) etc2: bool,
@@ -196,6 +199,14 @@ impl Core {
             )
         }
     }
+    /// Read target-specific limits while adopting a current context.
+    #[cfg(feature = "extended-rendering")]
+    fn texture_limits(gl: &glow::Context) -> [u32; 3] {
+        [glow::MAX_CUBE_MAP_TEXTURE_SIZE, glow::MAX_3D_TEXTURE_SIZE, glow::MAX_ARRAY_TEXTURE_LAYERS].map(|name| {
+            // SAFETY: each query returns one integer on GLES 3 and WebGL 2.
+            unsafe { gl.get_parameter_i32(name).max(0) as u32 }
+        })
+    }
     /// Query once during acquisition without a second foreign context selection.
     ///
     /// # Safety
@@ -230,6 +241,8 @@ impl Core {
             bindings: Self::binding_limits(&gl),
             #[cfg(feature = "extended-rendering")]
             point_sizes: Self::point_sizes(&gl),
+            #[cfg(feature = "extended-rendering")]
+            texture_limits: Self::texture_limits(&gl),
             gl,
             state: RefCell::new(State::Live(Physical { context })),
         })
@@ -277,8 +290,14 @@ impl Core {
             ("glGetFloatv", std::ptr::null()),
             #[cfg(feature = "extended-rendering")]
             ("glSamplerParameterf", std::ptr::null()),
+            ("glTexStorage2D", std::ptr::null()),
+            ("glTexSubImage2D", std::ptr::null()),
             #[cfg(feature = "extended-rendering")]
-            ("glCompressedTexImage2D", std::ptr::null()),
+            ("glTexStorage3D", std::ptr::null()),
+            #[cfg(feature = "extended-rendering")]
+            ("glTexSubImage3D", std::ptr::null()),
+            #[cfg(feature = "extended-rendering")]
+            ("glCompressedTexSubImage3D", std::ptr::null()),
             #[cfg(feature = "extended-rendering")]
             ("glCompressedTexSubImage2D", std::ptr::null()),
             #[cfg(feature = "extended-rendering")]
@@ -412,6 +431,8 @@ impl Core {
             bindings: Self::binding_limits(&gl),
             #[cfg(feature = "extended-rendering")]
             point_sizes: Self::point_sizes(&gl),
+            #[cfg(feature = "extended-rendering")]
+            texture_limits: Self::texture_limits(&gl),
             gl,
             #[cfg(feature = "extended-rendering")]
             etc2: context.get_extension("WEBGL_compressed_texture_etc").ok().flatten().is_some(),

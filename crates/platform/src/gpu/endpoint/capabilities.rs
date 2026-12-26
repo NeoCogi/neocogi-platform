@@ -22,6 +22,9 @@ pub(super) fn limits(max_2d: u32) -> GpuLimits {
         uniform_alignment: 256,
         // A 1-pixel high RGBA8 image must still fit the allocation policy.
         max_2d: max_2d.min((MAX_IMAGE_BYTES / 4) as u32),
+        max_cube: 0,
+        max_3d: 0,
+        max_layers: 0,
         min_point_size: 1.0,
         max_point_size: 1.0,
         max_lod_bias: if cfg!(feature = "extended-rendering") { 2.0 } else { 0.0 },
@@ -53,6 +56,25 @@ impl<B: NativeResources, D: Driver<B>> Device<B, D> {
     }
 }
 
+/// Check logical device ceilings after validating the complete descriptor.
+/// Array depth counts layers. All three spatial axes shrink in a volume.
+pub(super) fn check_texture_extent(limits: &GpuLimits, desc: GpuTextureDesc) -> Result<(), NcStatus> {
+    use GpuTextureDimension as D;
+    let side = desc.width.max(desc.height);
+    let valid = match desc.dimension {
+        D::D2 => side <= limits.max_2d,
+        D::D2Array => side <= limits.max_2d && desc.depth_or_layers <= limits.max_layers,
+        D::D3 => side.max(desc.depth_or_layers) <= limits.max_3d,
+        D::Cube => side <= limits.max_cube,
+        _ => false,
+    };
+    valid.then_some(()).ok_or(NC_E_OUT_OF_RANGE)
+}
+
+/// One format has an independent physical shape for each target.
+#[cfg(feature = "extended-rendering")]
+type FormatLimits = [Option<[u32; 4]>; GpuTextureDimension::D2Array.0 as usize + 1];
+
 /// Frozen dimensions for sampled color images. The rows contain no
 /// dispatch or device references. Only the extended profile allocates the
 /// table, shared by the device and any detached capability reports.
@@ -62,30 +84,45 @@ pub(super) struct SampledFormats {
     /// the logical rules for partial blocks at lower mips.
     #[cfg(feature = "extended-rendering")]
     block_aligned: bool,
-    /// One exact 2D usage probe per admitted encoding. Each successful
-    /// row bounds width, height and mip count separately.
+    /// wgpu GL infers the target from the physical base dimensions.
     #[cfg(feature = "extended-rendering")]
-    rows: Rc<[Option<[u32; 3]>; GpuTextureFormat::Stencil8.0 as usize + 1]>,
+    inferred_array: bool,
+    /// Exact storage and upload probes per encoding and dimension. Each
+    /// result bounds width, height, slice count and mip count separately.
+    #[cfg(feature = "extended-rendering")]
+    rows: Rc<[FormatLimits; GpuTextureFormat::Stencil8.0 as usize + 1]>,
 }
 
 impl SampledFormats {
     /// Probe before exporting a device. This never calls application code.
     pub(super) fn probe<B: NativeResources>(_core: &B::Core) -> Self {
-        Self::new(B::BLOCK_ALIGNED_TEXTURES, |format| B::sampled_limits(_core, format))
+        #[cfg(feature = "extended-rendering")]
+        let inferred = B::inferred_array_target(_core);
+        #[cfg(not(feature = "extended-rendering"))]
+        let inferred = false;
+        Self::new(B::BLOCK_ALIGNED_TEXTURES, inferred, |format, dimension| {
+            B::sampled_limits(_core, format, dimension)
+        })
     }
 
     /// Keep test probes on the same logical admission path as real hardware.
-    pub(super) fn new(_block_aligned: bool, _query: impl Fn(GpuTextureFormat) -> Option<[u32; 3]>) -> Self {
+    pub(super) fn new(_block_aligned: bool, _inferred_array: bool, _query: impl Fn(GpuTextureFormat, GpuTextureDimension) -> Option<[u32; 4]>) -> Self {
         Self {
             #[cfg(feature = "extended-rendering")]
             block_aligned: _block_aligned,
             #[cfg(feature = "extended-rendering")]
+            inferred_array: _inferred_array,
+            #[cfg(feature = "extended-rendering")]
             rows: Rc::new(std::array::from_fn(|i| {
                 let format = GpuTextureFormat(i as u8);
-                if !crate::gpu::resource::sampled_format(format, GpuTextureDimension::D2, 1) {
-                    return None;
-                }
-                _query(crate::gpu::resource::physical_format(format)).filter(|limits| !limits.contains(&0))
+                std::array::from_fn(|d| {
+                    let dimension = GpuTextureDimension(d as u8);
+                    if !crate::gpu::resource::sampled_format(format, dimension, 1) {
+                        return None;
+                    }
+                    _query(crate::gpu::resource::physical_format(format), dimension)
+                        .filter(|limits| !limits.contains(&0) && (dimension != GpuTextureDimension::Cube || limits[2] >= 6))
+                })
             })),
         }
     }
@@ -97,24 +134,33 @@ impl SampledFormats {
             if self.block_aligned && crate::gpu::resource::partial_blocks(desc) {
                 return false;
             }
-            self.bounds(desc.format)
-                .is_some_and(|[w, h, n]| desc.width <= w && desc.height <= h && desc.mip_count <= n)
+            if self.inferred_array && desc.dimension == GpuTextureDimension::D2Array {
+                // wgpu-hal GL allocates a plain 2D target for one layer and
+                // cube storage for square multiples of six. A strict interval
+                // may start at any level, so include later square mip bases.
+                if desc.depth_or_layers == 1 || (desc.depth_or_layers.is_multiple_of(6) && desc.level_extent(desc.mip_count - 1).is_ok_and(|[w, h, _]| w == h))
+                {
+                    return false;
+                }
+            }
+            self.bounds(desc.format, desc.dimension)
+                .is_some_and(|[w, h, z, n]| desc.width <= w && desc.height <= h && desc.depth_or_layers <= z && desc.mip_count <= n)
         }
         #[cfg(not(feature = "extended-rendering"))]
         {
-            self.bounds(desc.format).is_some()
+            self.bounds(desc.format, desc.dimension).is_some()
         }
     }
 
     /// A compact device opens only under the baseline RGBA8 contract.
-    fn bounds(&self, format: GpuTextureFormat) -> Option<[u32; 3]> {
+    fn bounds(&self, format: GpuTextureFormat, dimension: GpuTextureDimension) -> Option<[u32; 4]> {
         #[cfg(feature = "extended-rendering")]
         {
-            self.rows.get(usize::from(format.0)).copied().flatten()
+            self.rows.get(usize::from(format.0))?.get(usize::from(dimension.0)).copied().flatten()
         }
         #[cfg(not(feature = "extended-rendering"))]
         {
-            crate::gpu::resource::sampled_format(format, GpuTextureDimension::D2, 1).then_some([u32::MAX; 3])
+            crate::gpu::resource::sampled_format(format, dimension, 1).then_some([u32::MAX; 4])
         }
     }
 }
@@ -220,7 +266,7 @@ impl IGpuCapabilities for Capabilities {
                 if self.sampled_formats.supports(desc)
                     && samples == 1
                     && bytes as u64 <= self.limits.max_texture_bytes
-                    && desc.width.max(desc.height) <= self.limits.max_2d =>
+                    && check_texture_extent(&self.limits, desc).is_ok() =>
             {
                 ComResult::Ok(crate::gpu::resource::sampled_support(desc.format))
             }
@@ -237,7 +283,7 @@ impl IGpuCapabilities for Capabilities {
             return ComResult::Err(NC_E_INVALID_ARG);
         }
         let no = GpuSupport::Unsupported;
-        let sampled = if crate::gpu::resource::sampled_format(format, dimension, samples) && self.sampled_formats.bounds(format).is_some() {
+        let sampled = if crate::gpu::resource::sampled_format(format, dimension, samples) && self.sampled_formats.bounds(format, dimension).is_some() {
             crate::gpu::resource::sampled_support(format)
         } else {
             no

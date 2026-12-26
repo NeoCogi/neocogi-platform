@@ -198,6 +198,7 @@ impl NativeDevice {
         #[cfg(feature = "extended-rendering")]
         {
             [self.limits.min_point_size, self.limits.max_point_size] = Backend::point_sizes(core);
+            [self.limits.max_cube, self.limits.max_3d, self.limits.max_layers] = Backend::texture_limits(core);
         }
         let bindings = Backend::binding_limits(core);
         self.limits.textures_per_stage = bindings.textures;

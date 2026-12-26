@@ -53,6 +53,72 @@ enum Encoding {
     Blocks(u32),
 }
 
+impl Encoding {
+    /// Upload one complete mip. GL addresses a cube face as a separate
+    /// 2D target and consumes a layer or volume stack with a single 3D call.
+    ///
+    /// # Safety
+    /// The owning context must be current and its unpack state reset.
+    /// The bound immutable image, level footprint and complete slice
+    /// must have the same admitted format and dimensions.
+    unsafe fn write_level(self, gl: &glow::Context, target: u32, mip: i32, level: GpuTextureLevel, data: &[u8]) -> Result<(), String> {
+        let [w, h, _z] = level.extent.map(|v| v as i32);
+        #[cfg(feature = "extended-rendering")]
+        if matches!(target, glow::TEXTURE_3D | glow::TEXTURE_2D_ARRAY) {
+            // SAFETY: the caller supplied the exact tightly packed layer
+            // stack. The descriptor excludes compressed volume textures.
+            unsafe {
+                match self {
+                    Self::Texels(_, channels, element) => gl.tex_sub_image_3d(
+                        target,
+                        mip,
+                        0,
+                        0,
+                        0,
+                        w,
+                        h,
+                        _z,
+                        channels,
+                        element,
+                        glow::PixelUnpackData::Slice(Some(unpack_slice(data, element)?)),
+                    ),
+                    Self::Blocks(format) => {
+                        gl.compressed_tex_sub_image_3d(target, mip, 0, 0, 0, w, h, _z, format, glow::CompressedPixelUnpackData::Slice(data))
+                    }
+                }
+            }
+            return Ok(());
+        }
+        for (index, bytes) in data.chunks_exact(level.slice as usize).enumerate() {
+            let face = if target == glow::TEXTURE_CUBE_MAP {
+                glow::TEXTURE_CUBE_MAP_POSITIVE_X + index as u32
+            } else {
+                target
+            };
+            // SAFETY: one complete face or one 2D level, with no row or
+            // slice padding. The six face enums follow canonical upload order.
+            unsafe {
+                match self {
+                    Self::Texels(_, channels, element) => gl.tex_sub_image_2d(
+                        face,
+                        mip,
+                        0,
+                        0,
+                        w,
+                        h,
+                        channels,
+                        element,
+                        glow::PixelUnpackData::Slice(Some(unpack_slice(bytes, element)?)),
+                    ),
+                    #[cfg(feature = "extended-rendering")]
+                    Self::Blocks(format) => gl.compressed_tex_sub_image_2d(face, mip, 0, 0, w, h, format, glow::CompressedPixelUnpackData::Slice(bytes)),
+                }
+            }
+        }
+        Ok(())
+    }
+}
+
 /// Exact native storage for a canonical color payload. The unpack
 /// format and element type apply to both creation and replacement.
 fn sampled_format(format: GpuTextureFormat) -> Option<Encoding> {
@@ -198,12 +264,16 @@ pub struct Preparation<'a> {
     executor: &'a mut Executor,
 }
 impl NativeResources for Backend {
+    #[cfg(feature = "extended-rendering")]
+    fn texture_limits(core: &Self::Core) -> [u32; 3] {
+        core.texture_limits
+    }
     #[cfg(all(feature = "extended-rendering", target_arch = "wasm32"))]
-    fn sampled_limits(core: &Self::Core, format: GpuTextureFormat) -> Option<[u32; 3]> {
+    fn sampled_limits(core: &Self::Core, format: GpuTextureFormat, _dimension: GpuTextureDimension) -> Option<[u32; 4]> {
         if format.info().ok()?.compressed() && !core.etc2 {
             return None;
         }
-        Some([u32::MAX; 3])
+        Some([u32::MAX; 4])
     }
     #[cfg(feature = "extended-rendering")]
     fn binding_limits(core: &Self::Core) -> crate::render::shader::BindingLimits {
@@ -280,35 +350,12 @@ impl NativeResources for Backend {
         // completion/capture ownership ended before slot reuse.
         unsafe {
             super::GLRenderer::prepare_upload(&executor.gl);
-            executor.gl.bind_texture(glow::TEXTURE_2D, Some(native.raw));
+            executor.gl.bind_texture(native.target, Some(native.raw));
             for (mip, level) in levels.enumerate() {
-                let [width, height, _] = level.extent;
                 let data = level.bytes(&bytes).map_err(|e| e.to_string())?;
-                match encoding {
-                    Encoding::Texels(_, channels, element) => executor.gl.tex_sub_image_2d(
-                        glow::TEXTURE_2D,
-                        mip as i32,
-                        0,
-                        0,
-                        width as i32,
-                        height as i32,
-                        channels,
-                        element,
-                        glow::PixelUnpackData::Slice(Some(unpack_slice(data, element)?)),
-                    ),
-                    #[cfg(feature = "extended-rendering")]
-                    Encoding::Blocks(format) => executor.gl.compressed_tex_sub_image_2d(
-                        glow::TEXTURE_2D,
-                        mip as i32,
-                        0,
-                        0,
-                        width as i32,
-                        height as i32,
-                        format,
-                        glow::CompressedPixelUnpackData::Slice(data),
-                    ),
-                }
+                encoding.write_level(&executor.gl, native.target, mip as i32, level, data)?;
             }
+            executor.gl.bind_texture(native.target, None);
         }
         executor.check()
     }
@@ -931,8 +978,17 @@ impl Executor {
         }
         self.core.current()?;
         self.check()?;
-        // SAFETY: Read an immutable limit on the actual current context before allocation.
-        let limit = unsafe { self.gl.get_parameter_i32(glow::MAX_TEXTURE_SIZE) };
+        let (target, parameter) = match desc.dimension {
+            #[cfg(feature = "extended-rendering")]
+            GpuTextureDimension::Cube => (glow::TEXTURE_CUBE_MAP, glow::MAX_CUBE_MAP_TEXTURE_SIZE),
+            #[cfg(feature = "extended-rendering")]
+            GpuTextureDimension::D3 => (glow::TEXTURE_3D, glow::MAX_3D_TEXTURE_SIZE),
+            #[cfg(feature = "extended-rendering")]
+            GpuTextureDimension::D2Array => (glow::TEXTURE_2D_ARRAY, glow::MAX_TEXTURE_SIZE),
+            _ => (glow::TEXTURE_2D, glow::MAX_TEXTURE_SIZE),
+        };
+        // SAFETY: the corresponding texture limit exists on the current context.
+        let limit = unsafe { self.gl.get_parameter_i32(parameter) };
         if size.width > limit || size.height > limit {
             return Err(format!("texture {}x{} exceeds native dimension limit {limit}", size.width, size.height));
         }
@@ -944,6 +1000,7 @@ impl Executor {
             let image = Rc::new(Image {
                 allocation: Rc::new(ImageAllocation {
                     core: self.core.clone(),
+                    target,
                     raw: self.gl.create_texture()?,
                     size,
                     _charge: charge,
@@ -954,44 +1011,31 @@ impl Executor {
                 self.uploads.push(Upload::Image { _image: image.clone(), _receipt: None });
             }
             super::GLRenderer::prepare_upload(&self.gl);
-            self.gl.bind_texture(glow::TEXTURE_2D, Some(image.raw));
-            self.gl.tex_parameter_i32(glow::TEXTURE_2D, glow::TEXTURE_BASE_LEVEL, 0);
-            self.gl.tex_parameter_i32(glow::TEXTURE_2D, glow::TEXTURE_MAX_LEVEL, desc.mip_count as i32 - 1);
-            self.gl.tex_parameter_i32(glow::TEXTURE_2D, glow::TEXTURE_MIN_FILTER, glow::NEAREST as i32);
-            self.gl.tex_parameter_i32(glow::TEXTURE_2D, glow::TEXTURE_MAG_FILTER, glow::NEAREST as i32);
-            self.gl.tex_parameter_i32(glow::TEXTURE_2D, glow::TEXTURE_WRAP_S, glow::CLAMP_TO_EDGE as i32);
-            self.gl.tex_parameter_i32(glow::TEXTURE_2D, glow::TEXTURE_WRAP_T, glow::CLAMP_TO_EDGE as i32);
-            for (mip, level) in levels.enumerate() {
-                let data = pixels.map(|p| level.bytes(p)).transpose().map_err(|e| e.to_string())?;
-                let [width, height, _] = level.extent;
-                match encoding {
-                    Encoding::Texels(format, channels, element) => self.gl.tex_image_2d(
-                        glow::TEXTURE_2D,
-                        mip as i32,
-                        format as i32,
-                        width as i32,
-                        height as i32,
-                        0,
-                        channels,
-                        element,
-                        glow::PixelUnpackData::Slice(data.map(|data| unpack_slice(data, element)).transpose()?),
-                    ),
-                    #[cfg(feature = "extended-rendering")]
-                    Encoding::Blocks(format) => {
-                        let data = data.ok_or("missing compressed texture pixels")?;
-                        self.gl.compressed_tex_image_2d(
-                            glow::TEXTURE_2D,
-                            mip as i32,
-                            format as i32,
-                            width as i32,
-                            height as i32,
-                            0,
-                            data.len() as i32,
-                            data,
-                        )
-                    }
+            self.gl.bind_texture(target, Some(image.raw));
+            self.gl.tex_parameter_i32(target, glow::TEXTURE_BASE_LEVEL, 0);
+            self.gl.tex_parameter_i32(target, glow::TEXTURE_MAX_LEVEL, desc.mip_count as i32 - 1);
+            self.gl.tex_parameter_i32(target, glow::TEXTURE_MIN_FILTER, glow::NEAREST as i32);
+            self.gl.tex_parameter_i32(target, glow::TEXTURE_MAG_FILTER, glow::NEAREST as i32);
+            self.gl.tex_parameter_i32(target, glow::TEXTURE_WRAP_S, glow::CLAMP_TO_EDGE as i32);
+            self.gl.tex_parameter_i32(target, glow::TEXTURE_WRAP_T, glow::CLAMP_TO_EDGE as i32);
+            let format = match encoding {
+                Encoding::Texels(format, _, _) => format,
+                #[cfg(feature = "extended-rendering")]
+                Encoding::Blocks(format) => format,
+            };
+            if matches!(target, glow::TEXTURE_3D | glow::TEXTURE_2D_ARRAY) {
+                self.gl
+                    .tex_storage_3d(target, desc.mip_count as i32, format, size.width, size.height, desc.depth_or_layers as i32);
+            } else {
+                self.gl.tex_storage_2d(target, desc.mip_count as i32, format, size.width, size.height);
+            }
+            self.check()?;
+            if let Some(pixels) = pixels {
+                for (mip, level) in levels.enumerate() {
+                    let data = level.bytes(pixels).map_err(|e| e.to_string())?;
+                    encoding.write_level(&self.gl, target, mip as i32, level, data)?;
+                    self.check()?;
                 }
-                self.check()?;
             }
             if initialize && pixels.is_none() {
                 let zero = &super::ZERO_BYTES;
@@ -1013,7 +1057,7 @@ impl Executor {
                 }
                 self.check()?;
             }
-            self.gl.bind_texture(glow::TEXTURE_2D, None);
+            self.gl.bind_texture(target, None);
             Ok(image)
         }
     }
@@ -1285,7 +1329,7 @@ impl Executor {
             }
             for (unit, texture, sampler, _) in &draw.textures {
                 gl.active_texture(glow::TEXTURE0 + unit);
-                gl.bind_texture(glow::TEXTURE_2D, Some(texture.raw));
+                gl.bind_texture(texture.target, Some(texture.raw));
                 gl.bind_sampler(*unit, Some(sampler.raw));
             }
             for (unit, uniform, offset, len) in &draw.uniforms {

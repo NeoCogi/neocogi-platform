@@ -58,6 +58,8 @@ static ZERO_BYTES: [u8; 64 * 1024] = [0; 64 * 1024];
 pub struct ImageAllocation {
     /// Actual compatible physical context lifetime.
     core: Rc<Core>,
+    /// Bind the same target during allocation, refresh and drawing.
+    target: u32,
     /// Exactly one native image name.
     raw: Texture,
     /// Immutable admitted extent of this same allocation.

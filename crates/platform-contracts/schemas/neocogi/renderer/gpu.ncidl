@@ -1215,6 +1215,12 @@ struct GpuLimits {
     uniform_alignment: u32,
     /// Maximum width or height of a sampled 2D texture.
     max_2d: u32,
+    /// Maximum side of one square cube face.
+    max_cube: u32,
+    /// Maximum extent on any spatial axis of a volume.
+    max_3d: u32,
+    /// Maximum number of layers in a 2D array, independent of its mip count.
+    max_layers: u32,
     /// Smallest rasterized point size in pixels. One for fixed-size points.
     min_point_size: f32,
     /// Largest rasterized point size in pixels. One for fixed-size points.
