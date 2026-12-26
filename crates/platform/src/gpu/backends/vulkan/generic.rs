@@ -222,7 +222,17 @@ impl Core {
     ) -> Rc<Self> {
         // SAFETY: Bootstrap owns a live physical/logical device and requested queue zero.
         let memory = unsafe { instance.get_physical_device_memory_properties(physical) };
-        let limits = unsafe { instance.get_physical_device_properties(physical) }.limits;
+        let properties = unsafe { instance.get_physical_device_properties(physical) };
+        // Identify the selected physical device, which may differ from the first enumerated GPU.
+        #[cfg(any(test, feature = "test-support"))]
+        if std::env::var_os("NEOCOGI_REPORT_GPU").is_some() {
+            let name = properties.device_name_as_c_str().unwrap_or_default().to_string_lossy();
+            eprintln!(
+                "Vulkan device={name} vendor={:#x} id={:#x} driver={:#x} api={:#x}",
+                properties.vendor_id, properties.device_id, properties.driver_version, properties.api_version
+            );
+        }
+        let limits = properties.limits;
         let queue = unsafe { device.get_device_queue(family, 0) };
         Rc::new(Self {
             lost: Cell::new(false),

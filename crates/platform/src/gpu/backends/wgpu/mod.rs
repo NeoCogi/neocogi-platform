@@ -59,6 +59,15 @@ pub struct Core {
 impl Core {
     /// Takes one compatible device/queue pair. The device-loss callback belongs exclusively to Core.
     pub(in crate::gpu::backends::wgpu) fn new(device: wgpu::Device, queue: wgpu::Queue) -> Rc<Self> {
+        // Record the granted device's backend and driver for native qualification runs.
+        #[cfg(any(test, feature = "test-support"))]
+        if std::env::var_os("NEOCOGI_REPORT_GPU").is_some() {
+            let info = device.adapter_info();
+            eprintln!(
+                "wgpu backend={:?} adapter={} driver={} {}",
+                info.backend, info.name, info.driver, info.driver_info
+            );
+        }
         let unavailable = Arc::new(AtomicBool::new(false));
         let signal = unavailable.clone();
         device.set_device_lost_callback(move |_, _| signal.store(true, Ordering::Release));

@@ -218,6 +218,20 @@ impl Core {
         if unsafe { gl.get_parameter_i32(glow::DEPTH_BITS) } < i32::from(depth_bits) {
             return Err("insufficient GLES depth buffer".into());
         }
+        // Keep identification in the verified acquisition path. Adopting an existing
+        // dispatch must remain free of GL calls, including in a diagnostic build.
+        #[cfg(any(test, feature = "test-support"))]
+        if std::env::var_os("NEOCOGI_REPORT_GPU").is_some() {
+            // SAFETY: the selected ES3 context provides glGetString for all three names.
+            unsafe {
+                eprintln!(
+                    "GLES vendor={} renderer={} version={}",
+                    gl.get_parameter_string(glow::VENDOR),
+                    gl.get_parameter_string(glow::RENDERER),
+                    gl.get_parameter_string(glow::VERSION)
+                );
+            }
+        }
         Ok(Self::from_current(Rc::new(gl), context))
     }
 

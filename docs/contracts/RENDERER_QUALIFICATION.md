@@ -1,0 +1,57 @@
+# Renderer qualification
+
+A successful build selects an implementation. A runtime result requires the selected device, the requested operation and the observable output. Record a path as native or emulated only after its device test passes. Record a rejected valid combination as unsupported, an advertised but incorrect result as failed, and missing evidence as pending. Pending and unsupported cases cannot count toward full ES coverage.
+
+## Native context identification
+
+Use `NEOCOGI_REPORT_GPU=1` with test builds or `test-support`. On native devices the linked window and graphics test logs the selected context after creation. Run from the workspace root with access to a native display.
+
+```sh
+for backend in glow vulkan wgpu
+do
+    NEOCOGI_REPORT_GPU=1 cargo test --locked -p neocogi-platform \
+        --no-default-features --features "$backend,test-support" \
+        --lib linked_window_and_graphics_share_reservation_but_not_input \
+        -- --ignored --nocapture --test-threads=1
+done
+```
+
+For GLSL use an actual ES context. A WebGL 2 pass requires its own browser test. Keep the frontend and backend selections in each report. Dynamic deployments must use the provider under the application's `lib/` directory. See [native selection](NATIVE_LAYOUT.md). The `extended-rendering` build switch alone implies no additional runtime support.
+
+## Acceptance matrix
+
+The reference is native ES 3.0. Each row identifies a minimum distinguishing test. Record exact device limits next to each result when testing a new backend or driver. Compiler tests include validation of the generated target language and are independent of device execution.
+
+| Test or required observable | GLES | Vulkan | Native wgpu | WebGL 2 |
+|---|---|---|---|---|
+| `linked_window_and_graphics_share_reservation_but_not_input` | Native | Native | Native | Pending browser test |
+| `compiler`, `sexp_compiler`, `compiler_plugin` and `shader_optimization` with validators | Passed | Passed | Passed | Pending |
+| `application_submits_layers_after_borrowed_widget_and_compositor_calls` with SDL offscreen | Native | Pending | Pending | Pending |
+| Uncapped dynamic glTF launch with NCB and runtime serialization | Pending | Native | Pending | Outside native deployment |
+| Granted limits, reduced device limits and group rights | Pending | Pending | Pending | Pending |
+| Before/after issue errors and retirement after dropping a submission | Pending | Pending | Pending | Pending |
+| Pitched transfers and maps across three retained versions | Pending | Pending | Pending | Pending |
+| U8, U16 and U32 strips with restart and record 65535 | Pending | Pending | Pending | Pending |
+| Discard through a void helper, 17 scalar varyings and a depth-only target | Pending | Pending | Pending | Pending |
+| Mip guards with distinct min and mag filters and integer loads | Pending | Pending | Pending | Pending |
+| Sparse color targets, mixed numeric attachments and stencil state | Pending | Pending | Pending | Pending |
+| Packed depth/stencil round trip and BGRA capture before one present | Pending | Pending | Pending | Pending |
+| Per-occurrence queries and ordered synchronization | Pending | Pending | Pending | Pending |
+| Separate feedback targets and canonical clip position under varying pressure | Pending | Pending | Unsupported | Pending |
+
+## Starting measurements
+
+Baseline `feb3eed` uses `rustc 1.102.0-nightly (0d885462f 2026-12-07)` on Linux x86-64. The renderer module fingerprint is `c3fb23b40441fe829f81ed9e61a2932ea669f723e9be26b03a9b91fabedf4a68`. See [the application contract checks](../../crates/platform-contracts/tests/application_identity.rs) for the related interface identities.
+
+Native window tests selected Intel Arc Graphics (MTL), Mesa 26.2.4. Glow reported OpenGL ES 3.2. Vulkan selected vendor `0x8086`, device `0x7d55`, driver `0x6802004` and API `0x404162`. Native wgpu used Vulkan on the same adapter. Record these again for comparisons. A Vulkan driver supporting newer API versions still runs the renderer's Vulkan 1.1 path.
+
+`cargo xtask build --dynamic --backend vulkan --profile min-size` produced a 478,328-byte `libnc_platform.so`, 152,344-byte `gltf_brainstem`, 152,360-byte `gltf_damaged_helmet` and 126,840-byte `gltf_to_ncb`. Both viewers loaded the staged `libnc_serialization.so`. The Python-enabled provider measured 515,776 bytes. With only provider selection enabled, the extended Vulkan library matched the compact 478,328-byte library. The compact Vulkan provider must stay below 524,288 bytes with each frontend selection.
+
+The AC-powered balanced profile used the default window and presentation settings with `--no-frame-cap --time 1 --frames 420 --ncb`. Four runs per model used the Mesa overlay layer with `no_display=1,frame_timing=1,fps_sampling_period=0` and a separate `output_file` per run. Each produced 419 intervals. Retain the final 360 per run, compute throughput from the mean interval and use the median across runs. These measure presentation intervals, including GPU waits and excluding startup. The numbers do not isolate the cost of any one renderer operation.
+
+| Model | Median FPS | Range across runs | Median p50 | Median p95 |
+|---|---:|---:|---:|---:|
+| BrainStem | 1,025 | 989–1,037 | 0.880 ms | 1.568 ms |
+| Damaged Helmet | 1,125 | 1,114–1,133 | 0.879 ms | 1.545 ms |
+
+Repeat baseline and candidate in alternating order for a release comparison. Keep the same power profile, GPU, presentation settings, workload and toolchain. Verify the actual loaded provider, separate initialization from steady state, and investigate changes with allocation and GPU wait measurements.

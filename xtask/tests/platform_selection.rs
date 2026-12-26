@@ -129,6 +129,20 @@ fn switches(split: bool) {
     app();
     assert!(staged.exists(), "compilation cannot retire a deployment");
     stage("glow");
+    // A full dynamic deployment and a standalone switch must agree even when
+    // Cargo reuses the requested provider from the other private profile.
+    let extended = profile_dir(&target.join(".neocogi-platform/extended-rendering")).join(provider);
+    for operation in ["build", "stage-platform"] {
+        let mut task = command(env!("CARGO_BIN_EXE_xtask"));
+        task.args([operation, "--extended-rendering", "--offline", "--backend", "glow"]);
+        if operation == "build" {
+            task.arg("--dynamic");
+        }
+        run(&mut for_target(task));
+        assert!(fs::read(&extended).unwrap() == fs::read(&staged).unwrap());
+        assert!(!direct.exists());
+        stage("glow");
+    }
     stage("vulkan");
     assert!(!direct.exists());
     // An independent Cargo invocation must still produce its normal output. Neither

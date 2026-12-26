@@ -40,7 +40,7 @@ impl Backend {
         }
     }
 
-    /// The only optional feature of the selected shim is the Python-like frontend.
+    /// Backend and language selection common to deployment and compact shader qualification.
     pub(crate) fn features(self, shader_python: bool) -> String {
         format!("{}{}", self.name(), if shader_python { ",shader-python" } else { "" })
     }
@@ -185,6 +185,9 @@ pub(crate) struct StagePlatform {
     /// Enable the Python-like frontend in addition to S-expressions.
     #[arg(long)]
     shader_python: bool,
+    /// Enable the optional rendering implementations in the linked or staged provider.
+    #[arg(long)]
+    extended_rendering: bool,
     /// Use only locally cached Cargo dependencies.
     #[arg(long)]
     offline: bool,
@@ -212,11 +215,7 @@ impl BuildExamples {
         let dirs = workspace.developer_directories()?;
         let (_lock, target) = selection_lock(&dirs.target)?;
         let examples = workspace.member(EXAMPLES, "examples/native/Cargo.toml")?;
-        let features = if self.dynamic {
-            if options.shader_python { "dynamic,shader-python" } else { "dynamic" }.to_owned()
-        } else {
-            format!("static,{}", options.backend.features(options.shader_python))
-        };
+        let features = options.application_features(self.dynamic);
         let mut command = options.command(workspace, EXAMPLES, &features);
         let records = crate::process::capture(command.arg("--bins"))?;
         let mut names = vec!["triangle", "gltf_to_ncb", "gltf_damaged_helmet", "gltf_brainstem"];
@@ -328,8 +327,8 @@ struct PlatformLibrary {
 impl PlatformLibrary {
     /// Preserve Cargo's exact target and profile suffix, including explicit targets
     /// and custom profiles. Standalone staging can precede the first application build.
-    fn new(target: &Path, source: PathBuf) -> Result<Self> {
-        let relative = source.parent().context("missing Platform profile")?.strip_prefix(target.join(PLATFORM_CACHE))?;
+    fn new(target: &Path, cache: &Path, source: PathBuf) -> Result<Self> {
+        let relative = source.parent().context("missing Platform profile")?.strip_prefix(cache)?;
         ensure!(!relative.as_os_str().is_empty(), "missing Platform profile");
         let application_profile = target.join(relative);
         ensure!(physical_path(&application_profile)? == application_profile, "redirected application profile");
@@ -338,6 +337,39 @@ impl PlatformLibrary {
 }
 
 impl StagePlatform {
+    /// Select exactly the features required of the provider's Cargo receipt.
+    fn provider_features(&self) -> String {
+        let mut features = self.backend.features(self.shader_python);
+        if self.extended_rendering {
+            features.push_str(",extended-rendering");
+        }
+        features
+    }
+
+    /// A dynamic client links the same contracts for both provider selections.
+    fn application_features(&self, dynamic: bool) -> String {
+        if dynamic {
+            if self.shader_python { "dynamic,shader-python" } else { "dynamic" }.to_owned()
+        } else {
+            format!("static,{}", self.provider_features())
+        }
+    }
+
+    /// Keep the compact artifact available across extended builds. Check each
+    /// parent before creating a child so a redirected cache cannot receive writes.
+    fn provider_cache(&self, target: &Path) -> Result<PathBuf> {
+        let mut path = target.to_owned();
+        for directory in [Some(PLATFORM_CACHE), self.extended_rendering.then_some("extended-rendering")]
+            .into_iter()
+            .flatten()
+        {
+            path.push(directory);
+            fs::create_dir_all(&path)?;
+            ensure!(path.canonicalize()? == path, "redirected Platform cache: {}", path.display());
+        }
+        Ok(path)
+    }
+
     /// Build and verify exactly one selected Platform even if no application is requested.
     pub(crate) fn run(self, workspace: &Workspace) -> Result<()> {
         let (_lock, target) = selection_lock(&workspace.developer_directories()?.target)?;
@@ -349,12 +381,7 @@ impl StagePlatform {
             std::env::var_os("NEOCOGI_NATIVE_OUTPUT_DIR").map(PathBuf::from),
         )?;
         let path = install(&library.source, &root)?;
-        println!(
-            "Staged {} from {} to {}",
-            self.backend.features(self.shader_python),
-            library.source.display(),
-            path.display()
-        );
+        println!("Staged {} from {} to {}", self.provider_features(), library.source.display(), path.display());
         Ok(())
     }
 
@@ -385,17 +412,15 @@ impl StagePlatform {
     /// directory. A direct Cargo build owns any library at the application root.
     fn build_platform(&self, workspace: &Workspace, target: &Path) -> Result<PlatformLibrary> {
         let member = workspace.member(SHIM, "crates/platform-dylib/Cargo.toml")?;
-        let features = self.backend.features(self.shader_python);
-        let cache = target.join(PLATFORM_CACHE);
-        fs::create_dir_all(&cache)?;
-        ensure!(cache.canonicalize()? == cache, "redirected Platform cache: {}", cache.display());
+        let features = self.provider_features();
+        let cache = self.provider_cache(target)?;
         let dirs = CargoDirectories { target: cache.clone(), build: cache };
         let mut command = dirs.command(self.command(workspace, SHIM, &features));
         let output = crate::process::capture(command.arg("--lib"))?;
         let artifact = select(&output, member, &features, Kind::Provider, &["nc_platform"], &dirs.target)?
             .remove("nc_platform")
             .expect("validated Platform receipt");
-        PlatformLibrary::new(target, artifact.path)
+        PlatformLibrary::new(target, &dirs.target, artifact.path)
     }
 }
 
@@ -448,6 +473,40 @@ fn install(source: &Path, root: &Path) -> Result<PathBuf> {
 mod tests {
     use super::*;
     use serde_json::json;
+
+    /// The optional provider changes only a static client's receipt. Preserve the
+    /// public profile path and keep the two cached providers independently usable.
+    #[test]
+    fn renderer_selection_owns_only_the_provider_and_static_application() {
+        let dir = tempfile::tempdir().unwrap();
+        let target = dir.path().canonicalize().unwrap();
+        for extended_rendering in [false, true] {
+            for shader_python in [false, true] {
+                let options = StagePlatform {
+                    backend: Backend::Vulkan,
+                    profile: "min-size".into(),
+                    target: None,
+                    shader_python,
+                    extended_rendering,
+                    offline: true,
+                };
+                let frontend = if shader_python { ",shader-python" } else { "" };
+                let extended = if extended_rendering { ",extended-rendering" } else { "" };
+                let expected = format!("vulkan{frontend}{extended}");
+                assert_eq!(options.provider_features(), expected);
+                assert_eq!(options.application_features(false), format!("static,{expected}"));
+                assert_eq!(options.application_features(true), format!("dynamic{frontend}"));
+                let cache = options.provider_cache(&target).unwrap();
+                let compact = target.join(PLATFORM_CACHE);
+                assert_eq!(cache, if extended_rendering { compact.join("extended-rendering") } else { compact });
+                let source = cache.join("min-size/libnc_platform.so");
+                assert_eq!(
+                    PlatformLibrary::new(&target, &cache, source).unwrap().application_profile,
+                    target.join("min-size")
+                );
+            }
+        }
+    }
 
     /// A similarly named library or a second receipt cannot substitute for the plugin Cargo built.
     #[test]
@@ -549,12 +608,12 @@ mod tests {
         let cache = target.join(PLATFORM_CACHE);
         for suffix in ["debug", "min-size", "aarch64-unknown-linux-gnu/release"] {
             let source = cache.join(suffix).join("libnc_platform.so");
-            let library = PlatformLibrary::new(&target, source).unwrap();
+            let library = PlatformLibrary::new(&target, &cache, source).unwrap();
             assert_eq!(library.application_profile, target.join(suffix));
             assert!(!library.application_profile.exists());
         }
-        assert!(PlatformLibrary::new(&target, cache.join("libnc_platform.so")).is_err());
-        assert!(PlatformLibrary::new(&target, target.join("debug/libnc_platform.so")).is_err());
+        assert!(PlatformLibrary::new(&target, &cache, cache.join("libnc_platform.so")).is_err());
+        assert!(PlatformLibrary::new(&target, &cache, target.join("debug/libnc_platform.so")).is_err());
     }
 
     /// Missing profile components are allowed. Existing directory links must
@@ -568,7 +627,7 @@ mod tests {
         fs::create_dir(&cache).unwrap();
         let redirected = target.join("triple");
         std::os::unix::fs::symlink(&cache, &redirected).unwrap();
-        assert!(PlatformLibrary::new(&target, cache.join("triple/debug/libnc_platform.so")).is_err());
+        assert!(PlatformLibrary::new(&target, &cache, cache.join("triple/debug/libnc_platform.so")).is_err());
         assert!(destination(&target, &target.join("debug"), None, Some(redirected.join("export"))).is_err());
         assert!(fs::read_dir(cache).unwrap().next().is_none());
     }
