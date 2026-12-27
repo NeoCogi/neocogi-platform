@@ -74,19 +74,30 @@ enter the native library.
 
 ## Build as a dependency
 
-Build the Platform `0.5.0-wip` deployment artifact from the same checkout as
-the application's contracts. Use a separate build package when the application
-should depend only on contracts and the host. Adjust the checkout path as needed.
+Use a separate build package with an empty `fn main() {}` in `src/main.rs`
+to keep the renderer out of the application dependency graph. Match the
+version of the application's contracts. Once the release is indexed, the
+build package can select the shared library directly from crates.io.
 
 ```toml
 [dependencies]
-neocogi-platform-dylib = { path = "../neocogi-platform/crates/platform-dylib", version = "=0.5.0-wip" }
+neocogi-platform-dylib = "=0.5.0-alpha.1"
 ```
 
-Then build the dependency's normal library and deploy it:
+For a local build, use this dependency with the same checkout as the
+application's contracts. Adjust the path as needed.
+
+```toml
+[dependencies]
+neocogi-platform-dylib = { path = "../neocogi-platform/crates/platform-dylib", version = "=0.5.0-alpha.1" }
+```
+
+Build the dependency's normal library from the build package directory.
+Use Cargo's `compiler-artifact` message for the `nc_platform` cdylib to
+locate the selected file when using a custom target or output directory.
 
 ```sh
-cargo build --release -p neocogi-platform-dylib --lib
+cargo build --release -p neocogi-platform-dylib --lib --message-format=json
 # Copy target/release/libnc_platform.so into the application's deployed lib directory.
 ```
 
@@ -97,11 +108,21 @@ with `-p` as above and choose the target and profile for your deployment.
 ## Load it from an application
 
 The dynamic host needs the shared contracts and COM host, with no renderer SDK
-dependency. For the default Glow library built above use these dependencies.
+dependency. For the default Glow library built above, use these dependencies
+with the indexed release.
 
 ```toml
 [dependencies]
-neocogi-platform-contracts = { path = "../neocogi-platform/crates/platform-contracts", version = "=0.5.0-wip", default-features = false }
+neocogi-platform-contracts = { version = "=0.5.0-alpha.1", default-features = false }
+neocogi-com-sdk = { version = "=0.5.0-alpha.1", default-features = false, features = ["std", "runtime"] }
+neocogi-com-host = { version = "=0.5.0-alpha.1", default-features = false }
+```
+
+For the matching local checkout, use the following block.
+
+```toml
+[dependencies]
+neocogi-platform-contracts = { path = "../neocogi-platform/crates/platform-contracts", version = "=0.5.0-alpha.1", default-features = false }
 neocogi-com-sdk = { version = "=0.5.0-alpha.1", default-features = false, features = ["std", "runtime"] }
 neocogi-com-host = { version = "=0.5.0-alpha.1", default-features = false }
 ```
@@ -171,9 +192,9 @@ Left-drag rotates, right/middle-drag pans and the wheel zooms. R resets, B toggl
 the skybox, Space pauses animation and Escape closes. Add `--frames 3 --time 1`
 to a glTF command for bounded execution at a fixed pose.
 
-See [the native example guide](https://github.com/NeoCogi/neocogi-platform/blob/master/examples/native/README.md),
-[shader contracts](https://github.com/NeoCogi/neocogi-platform/blob/master/docs/contracts/SHADER_COMPILATION.md)
-and [release qualification](https://github.com/NeoCogi/neocogi-platform/blob/master/docs/project/RELEASING.md)
+See [the native example guide](https://github.com/NeoCogi/neocogi-platform/blob/v0.5.0-alpha.1/examples/native/README.md),
+[shader contracts](https://github.com/NeoCogi/neocogi-platform/blob/v0.5.0-alpha.1/docs/contracts/SHADER_COMPILATION.md)
+and [release qualification](https://github.com/NeoCogi/neocogi-platform/blob/v0.5.0-alpha.1/docs/project/RELEASING.md)
 for the complete staging, ownership and verification workflow.
 
 ## Shader execution comparison: limited sample
@@ -212,5 +233,5 @@ each backend. Short Triangle runs and presentation pacing limit sensitivity to
 small differences. WGPU still uses Naga internally for native translation.
 
 [Saved measurements, individual samples and artifact hashes](docs/benchmarks/shader-examples-2026-11-12.json).
-See [shader qualification](https://github.com/NeoCogi/neocogi-platform/blob/master/docs/contracts/SHADER_COMPILATION.md#performance-qualification)
-and [the profiling tool](https://github.com/NeoCogi/neocogi-platform/blob/master/xtask/README.md) for the current measurement workflow.
+See [shader qualification](https://github.com/NeoCogi/neocogi-platform/blob/v0.5.0-alpha.1/docs/contracts/SHADER_COMPILATION.md#performance-qualification)
+and [the profiling tool](https://github.com/NeoCogi/neocogi-platform/blob/v0.5.0-alpha.1/xtask/README.md) for the current measurement workflow.

@@ -1,4 +1,9 @@
-# 0.5.0-wip (unreleased)
+# 0.5.0-alpha.1 (unreleased)
+
+This provisional candidate fixes Windows clipboard builds after the window
+and device split. Completed transform feedback now reserves vertex storage
+before returning a buffer. Package checks cover Windows path separators,
+stable SDK test compilation and versioned documentation links.
 
 All Platform packages use COM and NCIDL `0.5.0-alpha.1`. Regenerate bindings and
 rebuild hosts and providers together for ABI v4. Native plugins export

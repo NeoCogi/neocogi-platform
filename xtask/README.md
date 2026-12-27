@@ -108,6 +108,9 @@ Package inspection rejects paths outside the versioned root, links, duplicate
 members, missing regular manifests/notices, nonregistry dependencies and duplicate
 schema ownership before extraction. Only contracts, SDK and final shims are
 release packages; this tools package and application/test fixtures stay private.
+The SDK and shim READMEs must link to their version's repository guides.
+Qualification checks the extracted links, local files and contract headings
+offline. Verify the public tag separately before publishing.
 Qualification packages the complete release set together in each run's private
 Cargo target and build directories. It inspects and unpacks each archive using
 the same owned compressed bytes. Extracted builds use separate private Cargo

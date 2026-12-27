@@ -24,12 +24,21 @@ Images, credits and license notices are included in this crate archive.
 ## Static Rust integration
 
 Audio, window hosting and shader compilation are built in. **Glow is the default
-renderer**. This example uses a Platform `0.5.0-wip` checkout with published
-COM `0.5.0-alpha.1`. Adjust the checkout path as needed.
+renderer**. For the `0.5.0-alpha.1` release from crates.io, add these dependencies
+to the application once the packages are indexed.
 
 ```toml
 [dependencies]
-neocogi-platform = { path = "../neocogi-platform/crates/platform", version = "=0.5.0-wip" }
+neocogi-platform = "=0.5.0-alpha.1"
+neocogi-com-sdk = { version = "=0.5.0-alpha.1", default-features = false, features = ["std", "runtime"] }
+neocogi-com-host = { version = "=0.5.0-alpha.1", default-features = false }
+```
+
+For a local Platform checkout, use this block and adjust the path as needed.
+
+```toml
+[dependencies]
+neocogi-platform = { path = "../neocogi-platform/crates/platform", version = "=0.5.0-alpha.1" }
 neocogi-com-sdk = { version = "=0.5.0-alpha.1", default-features = false, features = ["std", "runtime"] }
 neocogi-com-host = { version = "=0.5.0-alpha.1", default-features = false }
 ```
@@ -67,13 +76,21 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
 }
 ```
 
-For Vulkan or WGPU, replace the SDK dependency with an explicit renderer selection:
+For Vulkan or WGPU, replace the SDK dependency with an explicit renderer
+selection. For example, use this Vulkan dependency from crates.io.
 
 ```toml
-neocogi-platform = { path = "../neocogi-platform/crates/platform", version = "=0.5.0-wip", default-features = false, features = ["vulkan"] }
+neocogi-platform = { version = "=0.5.0-alpha.1", default-features = false, features = ["vulkan"] }
 ```
 
-Use `ShaderTarget::SpirV` for Vulkan and `ShaderTarget::Wgsl` for WGPU.
+The corresponding local dependency keeps the checkout path.
+
+```toml
+neocogi-platform = { path = "../neocogi-platform/crates/platform", version = "=0.5.0-alpha.1", default-features = false, features = ["vulkan"] }
+```
+
+Use `ShaderTarget::SpirV` for Vulkan. For WGPU, replace `"vulkan"` with
+`"wgpu"` and use `ShaderTarget::Wgsl`.
 For drawing, `Platform::create_window` returns `WindowParts`. Keep its shared
 window for input and its exclusive device for surfaces, resource groups,
 recording and submission. The repository examples below provide
@@ -102,7 +119,7 @@ SDK accepts a dedicated EGL/GLES3 binding with Glow, a matching display and
 window with Vulkan or WGPU, or a WebGL2 canvas on Wasm. Native attachment
 requires a trusted owner on the calling thread. Keep the generation
 exclusive through the last dependent allocation. See the
-[attachment and lifetime contract](https://github.com/NeoCogi/neocogi-platform/blob/master/docs/contracts/RENDER_SURFACES.md#linked-host-attachment)
+[attachment and lifetime contract](https://github.com/NeoCogi/neocogi-platform/blob/v0.5.0-alpha.1/docs/contracts/RENDER_SURFACES.md#linked-host-attachment)
 before calling the unsafe native entry points.
 
 ## Built-in shader compiler
@@ -156,11 +173,11 @@ Exact derived interface identities and signatures still govern individual calls.
 
 Both Vulkan min-size builds must stay below 768 KiB (786,432 bytes),
 including builds with the optional `shader-python` frontend. The
-[shim guide](https://github.com/NeoCogi/neocogi-platform/blob/master/crates/platform-dylib/README.md)
+[shim guide](https://github.com/NeoCogi/neocogi-platform/blob/v0.5.0-alpha.1/crates/platform-dylib/README.md)
 reports historical shared-library sizes and the Linux `min-size` loader
-requirements. See [API documentation](https://docs.rs/neocogi-platform),
-[the shader contract](https://github.com/NeoCogi/neocogi-platform/blob/master/docs/contracts/SHADER_COMPILATION.md)
-and [the native example guide](https://github.com/NeoCogi/neocogi-platform/blob/master/examples/native/README.md)
+requirements. See [API documentation](https://docs.rs/neocogi-platform/0.5.0-alpha.1/),
+[the shader contract](https://github.com/NeoCogi/neocogi-platform/blob/v0.5.0-alpha.1/docs/contracts/SHADER_COMPILATION.md)
+and [the native example guide](https://github.com/NeoCogi/neocogi-platform/blob/v0.5.0-alpha.1/examples/native/README.md)
 for the full interfaces, grammar, limits, ownership and execution workflow.
 
 ## Shader execution comparison: limited sample
@@ -199,5 +216,5 @@ each backend. Short Triangle runs and presentation pacing limit sensitivity to
 small differences. WGPU still uses Naga internally for native translation.
 
 [Saved measurements, individual samples and artifact hashes](docs/benchmarks/shader-examples-2026-11-12.json).
-See [shader qualification](https://github.com/NeoCogi/neocogi-platform/blob/master/docs/contracts/SHADER_COMPILATION.md#performance-qualification)
-and [the profiling tool](https://github.com/NeoCogi/neocogi-platform/blob/master/xtask/README.md) for the current measurement workflow.
+See [shader qualification](https://github.com/NeoCogi/neocogi-platform/blob/v0.5.0-alpha.1/docs/contracts/SHADER_COMPILATION.md#performance-qualification)
+and [the profiling tool](https://github.com/NeoCogi/neocogi-platform/blob/v0.5.0-alpha.1/xtask/README.md) for the current measurement workflow.

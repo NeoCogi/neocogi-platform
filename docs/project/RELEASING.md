@@ -1,8 +1,8 @@
 # Preparing and publishing Platform packages
 
-The development version is **0.5.0-wip**. Choose a release version and update
-the workspace and standalone consumer pins before publication. The release set
-contains three publishable packages.
+The provisional Platform candidate is **0.5.0-alpha.1**. Confirm the version,
+registry availability and tag before release. A local version change does
+not publish a crate or create a tag. The release set contains three packages.
 
 1. `neocogi-platform-contracts`: schemas, generated bindings, shared types, limits, validation and build support.
 2. `neocogi-platform`: renderer SDK with optional backends, owned compiler and hosting.
@@ -14,7 +14,7 @@ modules belong to the SDK archive. There are no private path
 or Git dependencies hidden behind a facade. All internal registry requirements
 pin the same exact release version.
 
-Platform `0.5.0-wip` uses COM/IDL `0.5.0-alpha.1`. Upgrade contracts, SDK and
+Platform `0.5.0-alpha.1` uses COM/IDL `0.5.0-alpha.1`. Upgrade contracts, SDK and
 shims together, regenerate consumers against `neocogi-com-sdk` and rebuild all
 hosts and providers. The platform shim exports `nc_get_plugin_descriptor`.
 The host validates the ABI v4 descriptor and service tables before acquisition.
@@ -42,9 +42,13 @@ in the extracted SDK and shim byte for byte. If one differs, update the shim
 from the canonical SDK copy and rebuild both archives.
 The root README links directly to the SDK's images and measurement report.
 
-Other repository guides remain outside crate archives; each package's README is
-its packaged Markdown entry point. Keep links to those guides absolute in crate
-READMEs and use package-local paths for included assets.
+Each package ships its own README. Keep links to external repository guides
+absolute and use package-local paths for included assets. For a release,
+every repository link in the SDK and shim guides must use the exact
+`v<version>` tag. A development version ending in `-wip` uses its
+`<major>.<minor>-wip` branch. The checker verifies each required destination
+and heading against the local tree after inspecting the packaged READMEs.
+It performs no network lookup for these links.
 The [documentation index](../README.md) points to current contracts and
 architecture, examples, tools and maintainer release/history records in the
 repository. Git source archives include these tracked documents. Keep worked
@@ -148,11 +152,48 @@ the source file and glTF importer removed. Every crate under `examples/`
 remains private. The renderer owns
 compilation and has no external compiler plugin dependency. See [native staging](../contracts/NATIVE_LAYOUT.md).
 
-Run relevant native/browser acceptance and review the actual archives before
-publication. Publication remains a separate explicit action. Publish the contracts crate first, then the SDK, then the shim, waiting for each
+### Candidate and tag verification
+
+Update the workspace version, exact internal requirements, lockfile and the
+three manifests under `xtask/package-*` together. Update the root and packaged
+READMEs and the history entry. Keep the COM dependency versions independent.
+Qualify a clean commit including all native and browser checks. Verify the
+three archives together without uploading them.
+
+```sh
+cargo publish --dry-run --locked --registry crates-io \
+  -p neocogi-platform-contracts -p neocogi-platform -p neocogi-platform-dylib
+```
+
+For a pre-upload check, copy each registry example into its own workspace
+outside the checkout. Temporarily patch only the required Platform crates
+to the inspected, extracted archives. Check each manifest path and version
+with `cargo metadata`. Run the linked program and the contracts-only host
+with the library built by the deployment package. Both programs must emit
+nonempty GLSL ES3. Confirm the dynamic host graph excludes the renderer SDK.
+
+When the release owner makes the reviewed tag public, verify it before
+uploading. In a fresh clone, compare the peeled tag with the recorded
+candidate commit. A lightweight tag resolves directly to that commit.
+
+```sh
+tag=v0.5.0-alpha.1
+git ls-remote --tags origin "refs/tags/$tag" "refs/tags/$tag^{}"
+git fetch origin "refs/tags/$tag:refs/tags/$tag"
+git rev-parse "refs/tags/$tag^{commit}"
+```
+
+Stop on a missing or mismatched tag. Recheck the guide destinations on
+the tagged tree. Keep released tags immutable.
+
+### Publication order
+
+Publication remains a separate explicit action. Publish the contracts crate first, then the SDK, then the shim, waiting for each
 dependency version to appear in the crates.io index before publishing its consumer.
 COM, host, serialization and IDL dependencies pin the published `0.5.0-alpha.1`.
 A successful `--list` or `--no-verify` alone is insufficient release evidence.
+After indexing, run the README examples in fresh projects without patches
+or local paths and verify all Platform sources come from crates.io.
 
 Shader qualification includes isolated `wgpu`, `vulkan` and `glow` renderer
 builds. The compiler is builtin; renderer features select their output writers.

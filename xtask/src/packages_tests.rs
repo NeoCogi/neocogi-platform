@@ -279,6 +279,80 @@ fn extracted_documentation_requires_byte_identity() {
     compare_documentation(&manifests).unwrap();
 }
 
+/// Catch drift in the authored guides before running the full archive build.
+#[test]
+fn checkout_guides_match_the_workspace_version() {
+    let root = Path::new(env!("CARGO_MANIFEST_DIR")).parent().unwrap();
+    let manifests = BTreeMap::from([
+        (SDK, root.join("crates/platform/Cargo.toml")),
+        (SHIM, root.join("crates/platform-dylib/Cargo.toml")),
+    ]);
+    verify_guide_links(root, &manifests, env!("CARGO_PKG_VERSION")).unwrap();
+}
+
+/// A packaged guide must keep the complete release-specific set of links and
+/// both referenced headings. Checkout-only files are deliberately separate.
+#[test]
+fn packaged_guides_match_the_selected_release() {
+    let checkout = tempfile::tempdir().unwrap();
+    let root = checkout.path();
+    let packages = tempfile::tempdir().unwrap();
+    let mut manifests = BTreeMap::new();
+    let version = "0.5.0-alpha.2";
+    for (name, extras) in [
+        (
+            SDK,
+            &["docs/contracts/RENDER_SURFACES.md#linked-host-attachment", "crates/platform-dylib/README.md"][..],
+        ),
+        (SHIM, &["docs/project/RELEASING.md"][..]),
+    ] {
+        let dir = packages.path().join(name);
+        fs::create_dir(&dir).unwrap();
+        manifests.insert(name, dir.join("Cargo.toml"));
+        let mut readme = String::new();
+        for &destination in SHARED_GUIDES.iter().chain(extras) {
+            let file = root.join(destination.split('#').next().unwrap());
+            fs::create_dir_all(file.parent().unwrap()).unwrap();
+            fs::write(file, "## Linked host attachment\n## Performance qualification\n").unwrap();
+            readme.push_str(&format!("[guide]({REPOSITORY}blob/v{version}/{destination})\n"));
+        }
+        fs::write(dir.join("README.md"), readme).unwrap();
+    }
+    let check = || verify_guide_links(root, &manifests, version);
+    check().unwrap();
+    let sdk = packages.path().join(SDK).join("README.md");
+    let original = fs::read_to_string(&sdk).unwrap();
+    let first = original.lines().next().unwrap();
+    for changed in [
+        original.replace("v0.5.0-alpha.2", "master"),
+        original.replace("v0.5.0-alpha.2", "v0.5.0-alpha.1"),
+        original.replace(first, ""),
+        original.replace("examples/native/README.md", "xtask/README.md"),
+        format!("{original}[extra]({REPOSITORY}blob/v{version}/README.md)"),
+    ] {
+        fs::write(&sdk, changed).unwrap();
+        let message = check().unwrap_err().to_string();
+        assert!(message.contains(SDK) && message.contains(version) && message.contains("link"), "{message}");
+    }
+    fs::write(&sdk, &original).unwrap();
+    let development = original.replace("v0.5.0-alpha.2", "1.2-wip");
+    let sdk_links = ["docs/contracts/RENDER_SURFACES.md#linked-host-attachment", "crates/platform-dylib/README.md"];
+    verify_guide(root, SDK, &development, "1.2.0-wip", &sdk_links).unwrap();
+    assert!(verify_guide(root, SDK, &development, version, &sdk_links).is_err());
+    for text in ["## Renamed", "## Linked host attachment\n## Linked host attachment"] {
+        fs::write(root.join("docs/contracts/RENDER_SURFACES.md"), text).unwrap();
+        let message = check().unwrap_err().to_string();
+        assert!(message.contains("heading") && message.contains("#linked-host-attachment"), "{message}");
+    }
+    fs::write(root.join("docs/contracts/RENDER_SURFACES.md"), "## Linked host attachment\n").unwrap();
+    fs::remove_file(root.join("docs/project/RELEASING.md")).unwrap();
+    let message = check().unwrap_err().to_string();
+    assert!(
+        message.contains(SHIM) && message.contains("missing guide docs/project/RELEASING.md"),
+        "{message}"
+    );
+}
+
 /// Replacing the original path after intake cannot change the archive admitted or unpacked.
 #[test]
 fn qualification_uses_the_same_owned_bytes_for_admission_and_unpacking() {

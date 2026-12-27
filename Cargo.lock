@@ -1158,7 +1158,7 @@ dependencies = [
 
 [[package]]
 name = "neocogi-browser-tests"
-version = "0.5.0-wip"
+version = "0.5.0-alpha.1"
 dependencies = [
  "js-sys",
  "neocogi-com-host",
@@ -1216,7 +1216,7 @@ dependencies = [
 
 [[package]]
 name = "neocogi-example-plugins"
-version = "0.5.0-wip"
+version = "0.5.0-alpha.1"
 dependencies = [
  "neocogi-com-sdk",
  "neocogi-platform-contracts",
@@ -1225,7 +1225,7 @@ dependencies = [
 
 [[package]]
 name = "neocogi-gltf"
-version = "0.5.0-wip"
+version = "0.5.0-alpha.1"
 dependencies = [
  "base64 0.13.1",
  "gltf",
@@ -1239,7 +1239,7 @@ dependencies = [
 
 [[package]]
 name = "neocogi-gltf-dylib"
-version = "0.5.0-wip"
+version = "0.5.0-alpha.1"
 dependencies = [
  "neocogi-com",
  "neocogi-gltf",
@@ -1262,7 +1262,7 @@ dependencies = [
 
 [[package]]
 name = "neocogi-platform"
-version = "0.5.0-wip"
+version = "0.5.0-alpha.1"
 dependencies = [
  "ash",
  "ash-window",
@@ -1293,7 +1293,7 @@ dependencies = [
 
 [[package]]
 name = "neocogi-platform-contracts"
-version = "0.5.0-wip"
+version = "0.5.0-alpha.1"
 dependencies = [
  "neocogi-com-host",
  "neocogi-com-sdk",
@@ -1308,7 +1308,7 @@ dependencies = [
 
 [[package]]
 name = "neocogi-platform-dylib"
-version = "0.5.0-wip"
+version = "0.5.0-alpha.1"
 dependencies = [
  "neocogi-com",
  "neocogi-platform",
@@ -1316,7 +1316,7 @@ dependencies = [
 
 [[package]]
 name = "neocogi-platform-examples"
-version = "0.5.0-wip"
+version = "0.5.0-alpha.1"
 dependencies = [
  "image",
  "nc-serialization",
@@ -1340,7 +1340,7 @@ dependencies = [
 
 [[package]]
 name = "neocogi-render-gallery"
-version = "0.5.0-wip"
+version = "0.5.0-alpha.1"
 dependencies = [
  "image",
  "neocogi-com-sdk",
@@ -1349,7 +1349,7 @@ dependencies = [
 
 [[package]]
 name = "neocogi-render-gallery-web"
-version = "0.5.0-wip"
+version = "0.5.0-alpha.1"
 dependencies = [
  "neocogi-com-host",
  "neocogi-com-sdk",
@@ -1360,7 +1360,7 @@ dependencies = [
 
 [[package]]
 name = "neocogi-scene-contracts"
-version = "0.5.0-wip"
+version = "0.5.0-alpha.1"
 dependencies = [
  "neocogi-com-sdk",
  "neocogi-idl",
@@ -1368,7 +1368,7 @@ dependencies = [
 
 [[package]]
 name = "neocogi-scene-ncb"
-version = "0.5.0-wip"
+version = "0.5.0-alpha.1"
 dependencies = [
  "neocogi-com",
  "neocogi-com-sdk",
@@ -1378,7 +1378,7 @@ dependencies = [
 
 [[package]]
 name = "neocogi-scene-runtime"
-version = "0.5.0-wip"
+version = "0.5.0-alpha.1"
 dependencies = [
  "image",
  "neocogi-com-sdk",
@@ -1388,7 +1388,7 @@ dependencies = [
 
 [[package]]
 name = "neocogi-typed-buffer-tests"
-version = "0.5.0-wip"
+version = "0.5.0-alpha.1"
 dependencies = [
  "neocogi-com-host",
  "neocogi-com-sdk",
@@ -1399,7 +1399,7 @@ dependencies = [
 
 [[package]]
 name = "neocogi-viewer"
-version = "0.5.0-wip"
+version = "0.5.0-alpha.1"
 dependencies = [
  "image",
  "neocogi-com-sdk",
@@ -1413,7 +1413,7 @@ dependencies = [
 
 [[package]]
 name = "neocogi-viewer-contracts"
-version = "0.5.0-wip"
+version = "0.5.0-alpha.1"
 dependencies = [
  "neocogi-com-sdk",
  "neocogi-platform-contracts",
@@ -1422,7 +1422,7 @@ dependencies = [
 
 [[package]]
 name = "neocogi-viewer-dylib"
-version = "0.5.0-wip"
+version = "0.5.0-alpha.1"
 dependencies = [
  "neocogi-com",
  "neocogi-viewer",
@@ -2886,7 +2886,7 @@ checksum = "e450f9b2ed1dff33c94c12589a87338689467b9c4f5d8a5710bd09a847d2c8a7"
 
 [[package]]
 name = "xtask"
-version = "0.5.0-wip"
+version = "0.5.0-alpha.1"
 dependencies = [
  "anyhow",
  "clap",

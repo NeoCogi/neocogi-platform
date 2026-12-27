@@ -1,8 +1,8 @@
 [package]
 name = "xtask"
-version = "0.5.0-wip"
+version = "0.5.0-alpha.1"
 edition = "2024"
 publish = false
 
 [dependencies]
-neocogi-platform-contracts = { version = "=0.5.0-wip", default-features = false, features = ["build-support"] }
+neocogi-platform-contracts = { version = "=0.5.0-alpha.1", default-features = false, features = ["build-support"] }

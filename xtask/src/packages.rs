@@ -224,6 +224,66 @@ fn compare_documentation(manifests: &BTreeMap<&str, PathBuf>) -> Result<()> {
     Ok(())
 }
 
+/// Repository instructions intentionally omitted from the published crates.
+/// The two READMEs share four destinations and have different integration links.
+const SHARED_GUIDES: &[&str] = &[
+    "examples/native/README.md",
+    "docs/contracts/SHADER_COMPILATION.md",
+    "docs/contracts/SHADER_COMPILATION.md#performance-qualification",
+    "xtask/README.md",
+];
+/// Base used to detect additional repository links as well as moved or missing ones.
+const REPOSITORY: &str = "https://github.com/NeoCogi/neocogi-platform/";
+
+/// Check the packaged Markdown against the release tree without network access.
+/// Public tag identity is checked separately before upload.
+fn verify_guide_links(root: &Path, manifests: &BTreeMap<&str, PathBuf>, version: &str) -> Result<()> {
+    let sdk = ["docs/contracts/RENDER_SURFACES.md#linked-host-attachment", "crates/platform-dylib/README.md"];
+    let shim = ["docs/project/RELEASING.md"];
+    for (package, destinations) in [(SDK, sdk.as_slice()), (SHIM, shim.as_slice())] {
+        let path = manifests[package].with_file_name("README.md");
+        let readme = fs::read_to_string(&path).with_context(|| format!("read {}", path.display()))?;
+        verify_guide(root, package, &readme, version, destinations)?;
+    }
+    Ok(())
+}
+
+/// Validate the exact inline links authored for one guide. Each known fragment
+/// names a unique level-two heading in this revision of its contract.
+fn verify_guide(root: &Path, package: &str, readme: &str, version: &str, destinations: &[&str]) -> Result<()> {
+    let reference = match version.strip_suffix("-wip").and_then(|v| v.rsplit_once('.')) {
+        Some((series, _)) => format!("{series}-wip"),
+        None => format!("v{version}"),
+    };
+    for &destination in SHARED_GUIDES.iter().chain(destinations) {
+        let link = format!("]({REPOSITORY}blob/{reference}/{destination})");
+        ensure!(
+            readme.matches(&link).count() == 1,
+            "{package} {version} needs exactly one link to {reference}/{destination}"
+        );
+        let (file, fragment) = destination.split_once('#').unwrap_or((destination, ""));
+        let path = root.join(file);
+        ensure!(path.is_file(), "{package} {version} missing guide {destination}");
+        if !fragment.is_empty() {
+            let heading = match fragment {
+                "linked-host-attachment" => "## Linked host attachment",
+                "performance-qualification" => "## Performance qualification",
+                _ => anyhow::bail!("unrecognized guide fragment in {destination}"),
+            };
+            let text = fs::read_to_string(&path).with_context(|| format!("read {}", path.display()))?;
+            ensure!(
+                text.lines().filter(|line| *line == heading).count() == 1,
+                "{package} {version} missing or ambiguous heading for {destination}"
+            );
+        }
+    }
+    ensure!(
+        readme.matches(REPOSITORY).count() == SHARED_GUIDES.len() + destinations.len(),
+        "{package} {version} has an unexpected repository link"
+    );
+    Ok(())
+}
+
 /// Copy the authored consumer fixture without retaining a checkout dependency or target cache.
 fn copy_tree(source: &Path, destination: &Path) -> Result<()> {
     fs::create_dir_all(destination)?;
@@ -462,6 +522,7 @@ pub(crate) fn qualify(source: &Workspace, allow_dirty: bool, offline: bool, stab
         patches.insert((*name).to_owned(), toml::Value::Table(dependency));
     }
     compare_documentation(&expected)?;
+    verify_guide_links(root, &expected, &selected[SDK].version)?;
     manifest
         .get_mut("workspace")
         .and_then(toml::Value::as_table_mut)
