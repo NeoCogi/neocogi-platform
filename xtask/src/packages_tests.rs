@@ -1,4 +1,4 @@
-//! Adversarial archive and release metadata fixtures; no Cargo or network is required.
+//! Adversarial archive and release metadata fixtures; one offline Cargo resolution proves that a lock alone is insufficient.
 use super::*;
 use flate2::{Compression, write::GzEncoder};
 
@@ -197,6 +197,16 @@ fn package(name: &str) -> Package {
 fn archive(directory: &Path, owner: &str, omitted: &[&str], dependency: &str, extra: Option<(&str, tar::EntryType)>) -> Vec<u8> {
     let package = package(owner);
     let prefix = format!("{owner}-{}", package.version);
+    let required = match owner {
+        SDK => CONTRACTS,
+        SHIM => SDK,
+        _ => "",
+    };
+    let dependency = if dependency.is_empty() && !required.is_empty() {
+        format!("[dependencies.{required}]\nversion='={}'\n", package.version)
+    } else {
+        dependency.to_owned()
+    };
     let mut files = BTreeMap::from([
         (
             "Cargo.toml".to_owned(),
@@ -315,6 +325,16 @@ fn packaged_guides_match_the_selected_release() {
             fs::create_dir_all(file.parent().unwrap()).unwrap();
             fs::write(file, "## Linked host attachment\n## Performance qualification\n").unwrap();
             readme.push_str(&format!("[guide]({REPOSITORY}blob/v{version}/{destination})\n"));
+        }
+        let guide = if name == SDK {
+            include_str!("../../crates/platform/README.md")
+        } else {
+            include_str!("../../crates/platform-dylib/README.md")
+        };
+        // Use the real code fences with the synthetic version and fixture links.
+        for block in guide.replace("\r\n", "\n").split("<!-- example: ").skip(1) {
+            let example = block.split_once("\n```\n").unwrap().0;
+            readme.push_str(&format!("<!-- example: {}\n```\n", example.replace(env!("CARGO_PKG_VERSION"), version)));
         }
         fs::write(dir.join("README.md"), readme).unwrap();
     }
@@ -595,5 +615,115 @@ fn deployment_code_cannot_reenter_the_contracts_archive() {
                 .to_string()
                 .contains("application-owned")
         );
+    }
+}
+
+/// Pin every alias and target section, even if the SDK already has a valid edge.
+#[test]
+fn release_edges_reject_relaxed_versions_and_optional_substitutes() {
+    let sdk = package(SDK);
+    let version = sdk.version.as_str();
+    let check = |content: &str| pins::registry(&toml::from_str(content).unwrap(), SDK, version);
+    let valid = format!("[dependencies]\nother='1'\n[dependencies.bindings]\npackage='{CONTRACTS}'\nversion='={version}'\n");
+    check(&valid).unwrap();
+    for bad in [version, "=0.5.0-alpha.1", "^0.5.0-alpha.2", "*", ">=0.5.0-alpha.2", ""] {
+        assert!(check(&valid.replace(&format!("={version}"), bad)).is_err());
+    }
+    for prefix in ["", "target.'cfg(unix)'."] {
+        for group in ["dependencies", "build-dependencies", "dev-dependencies"] {
+            let section = format!("{prefix}{group}");
+            let declaration = format!("[{section}.alias]\npackage='{CONTRACTS}'\nversion='={version}'\n");
+            assert_eq!(check(&declaration).is_ok(), section == "dependencies");
+            assert!(check(&format!("{valid}{}", declaration.replace(&format!("={version}"), version))).is_err());
+        }
+    }
+    for extra in [
+        "optional=true",
+        "optional='yes'",
+        "registry='vendor'",
+        "workspace=true",
+        "git='local'",
+        "path='local'",
+    ] {
+        assert!(check(&format!("{valid}{extra}")).is_err());
+    }
+    for malformed in [
+        "",
+        "dependencies=1",
+        "target=[]",
+        "[target]\nwindows=1",
+        "[dependencies]\nx=1",
+        "[dependencies.x]\npackage=2\nversion='1'",
+    ] {
+        assert!(check(malformed).is_err());
+    }
+    let loose = valid.replace(&format!("={version}"), version);
+    let t = tempfile::tempdir().unwrap();
+    let bytes = archive(t.path(), SDK, &[], &loose, None);
+    assert!(inspect_archive(&bytes, &package(SDK)).unwrap_err().to_string().contains("requires ="));
+}
+
+/// Cargo can resolve a relaxed requirement to exactly the same path and version.
+/// Qualification must still reject the changed consumer declaration.
+#[test]
+fn local_resolution_is_not_a_pin() {
+    let t = tempfile::tempdir().unwrap();
+    let root = t.path();
+    let version = "0.5.0-alpha.2";
+    for dir in ["provider", "consumer"] {
+        fs::create_dir_all(root.join(dir).join("src")).unwrap();
+        fs::write(root.join(dir).join("src/lib.rs"), "").unwrap();
+    }
+    fs::write(
+        root.join("provider/Cargo.toml"),
+        format!("[package]\nname='{CONTRACTS}'\nversion='{version}'\nedition='2024'"),
+    )
+    .unwrap();
+    fs::write(
+        root.join("Cargo.toml"),
+        format!("[workspace]\nmembers=['consumer']\nresolver='3'\n[patch.crates-io]\n{CONTRACTS}={{path='provider'}}"),
+    )
+    .unwrap();
+    let mut ids = HashSet::new();
+    for sign in ["=", ""] {
+        let body = format!("[package]\nname='caller'\nversion='0.1.0'\nedition='2024'\n[dependencies]\n{CONTRACTS}='{sign}{version}'");
+        fs::write(root.join("consumer/Cargo.toml"), &body).unwrap();
+        let output = Command::new(env!("CARGO"))
+            .current_dir(root)
+            .args(["metadata", "--offline", "--format-version=1"])
+            .output()
+            .unwrap();
+        assert!(output.status.success(), "{}", String::from_utf8_lossy(&output.stderr));
+        let data: serde_json::Value = serde_json::from_slice(&output.stdout).unwrap();
+        let package = data["packages"].as_array().unwrap().iter().find(|p| p["name"] == CONTRACTS).unwrap();
+        ids.insert(package["id"].as_str().unwrap().to_owned());
+        assert_eq!(pins::registry(&toml::from_str(&body).unwrap(), "caller", version).is_ok(), sign == "=");
+    }
+    assert_eq!(ids.len(), 1);
+}
+
+/// Exercise packaged examples independently of link validation.
+#[test]
+fn exact_guides_check_sources_features_markers_and_complete_toml() {
+    let version = env!("CARGO_PKG_VERSION");
+    let original = include_str!("../../crates/platform/README.md");
+    pins::guide(SDK, original, version).unwrap();
+    let supplemental = format!("<!-- example: platform-registry -->\n```toml\n[build-dependencies]\n{CONTRACTS}='={version}'\n```");
+    pins::guide(CONTRACTS, &supplemental, version).unwrap();
+    assert!(pins::guide(CONTRACTS, &supplemental.replace("='=", "='"), version).is_err());
+    for changed in [
+        original.replacen(&format!("={version}"), version, 1),
+        original.replace("../neocogi-platform/crates/platform", "wrong"),
+        original.replace("sdk-vulkan-registry", "sdk-vulkan-checkout"),
+        original.replace("<!-- example: sdk-default-registry -->", ""),
+        original.replace("features = [\"vulkan\"]", "features = []"),
+        original.replace("default-features = false", "default-features = true"),
+        format!("{original}\n```toml\n[dependencies]\n{SDK}='={version}'\n```"),
+        format!("{original}\n```toml title=\"Cargo.toml\"\n[dependencies]\n{SDK}='{version}'\n```"),
+        format!("{original}\n`````toml\n[dependencies]\n{SDK}='{version}'\n`````"),
+        format!("{original}\n```toml\n???\n```"),
+        format!("{original}\n~~~toml\n[dependencies]"),
+    ] {
+        assert!(pins::guide(SDK, &changed, version).is_err());
     }
 }

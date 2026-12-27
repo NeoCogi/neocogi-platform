@@ -113,28 +113,7 @@ fn published_packages(metadata: &Metadata) -> Result<BTreeMap<&str, &Package>> {
     Ok(selected)
 }
 
-/// Validate normalized dependency tables, including target-specific normal/build/dev dependencies.
-fn registry_dependencies(manifest: &toml::Value) -> Result<()> {
-    let mut tables = vec![manifest];
-    if let Some(targets) = manifest.get("target").and_then(toml::Value::as_table) {
-        tables.extend(targets.values());
-    }
-    for table in tables {
-        for group in ["dependencies", "build-dependencies", "dev-dependencies"] {
-            if let Some(dependencies) = table.get(group).and_then(toml::Value::as_table) {
-                for (name, dependency) in dependencies {
-                    if let Some(fields) = dependency.as_table() {
-                        ensure!(
-                            !["path", "git", "workspace"].iter().any(|key| fields.contains_key(*key)),
-                            "nonregistry dependency: {name}"
-                        );
-                    }
-                }
-            }
-        }
-    }
-    Ok(())
-}
+mod pins;
 
 /// Inspect an owned archive snapshot for unique regular files and directories beneath one root.
 fn inspect_archive(bytes: &[u8], package: &Package) -> Result<String> {
@@ -194,7 +173,7 @@ fn inspect_archive(bytes: &[u8], package: &Package) -> Result<String> {
             && identity.get("version").and_then(toml::Value::as_str) == Some(&package.version),
         "archive package identity differs from selected metadata"
     );
-    registry_dependencies(&manifest)?;
+    pins::registry(&manifest, &package.name, &package.version)?;
     let schemas = files
         .iter()
         .filter(|path| path.file_name().and_then(|name| name.to_str()).is_some_and(|name| name.ends_with(".ncidl")))
@@ -248,6 +227,7 @@ fn verify_guide_links(root: &Path, manifests: &BTreeMap<&str, PathBuf>, version:
         let path = manifests[package].with_file_name("README.md");
         let readme = fs::read_to_string(&path).with_context(|| format!("read {}", path.display()))?;
         verify_guide(root, package, &readme, version, destinations)?;
+        pins::guide(package, &readme, version).with_context(|| format!("{package} {version} README.md examples"))?;
     }
     Ok(())
 }
@@ -475,6 +455,11 @@ pub(crate) fn qualify(source: &Workspace, allow_dirty: bool, offline: bool, stab
     }
     compare_documentation(&expected)?;
     verify_guide_links(root, &expected, &selected[SDK].version)?;
+    pins::guide(
+        CONTRACTS,
+        &fs::read_to_string(expected[CONTRACTS].with_file_name("README.md"))?,
+        &selected[SDK].version,
+    )?;
     manifest
         .get_mut("workspace")
         .and_then(toml::Value::as_table_mut)
@@ -491,6 +476,10 @@ pub(crate) fn qualify(source: &Workspace, allow_dirty: bool, offline: bool, stab
     fs::write(workspace.join("Cargo.toml"), toml::to_string(&manifest)?)?;
     copy_tree(&root.join("xtask/package-consumer"), &workspace.join("consumer"))?;
     copy_tree(&root.join("xtask/package-local-consumer"), &workspace.join("local-consumer"))?;
+    for caller in ["consumer", "local-consumer"] {
+        let text = fs::read_to_string(workspace.join(caller).join("Cargo.toml"))?;
+        pins::registry(&toml::from_str(&text)?, caller, &selected[SDK].version)?;
+    }
     fs::copy(root.join("Cargo.lock"), workspace.join("Cargo.lock"))?;
     let resolve = |toolchain: &str, lock: &[&str]| -> Result<String> {
         let metadata: Metadata = serde_json::from_slice(&capture(

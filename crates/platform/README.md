@@ -27,6 +27,7 @@ Audio, window hosting and shader compilation are built in. **Glow is the default
 renderer**. For the `0.5.0-alpha.1` release from crates.io, add these dependencies
 to the application once the packages are indexed.
 
+<!-- example: sdk-default-registry -->
 ```toml
 [dependencies]
 neocogi-platform = "=0.5.0-alpha.1"
@@ -36,6 +37,7 @@ neocogi-com-host = { version = "=0.5.0-alpha.1", default-features = false }
 
 For a local Platform checkout, use this block and adjust the path as needed.
 
+<!-- example: sdk-default-checkout -->
 ```toml
 [dependencies]
 neocogi-platform = { path = "../neocogi-platform/crates/platform", version = "=0.5.0-alpha.1" }
@@ -79,13 +81,17 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
 For Vulkan or WGPU, replace the SDK dependency with an explicit renderer
 selection. For example, use this Vulkan dependency from crates.io.
 
+<!-- example: sdk-vulkan-registry -->
 ```toml
+[dependencies]
 neocogi-platform = { version = "=0.5.0-alpha.1", default-features = false, features = ["vulkan"] }
 ```
 
 The corresponding local dependency keeps the checkout path.
 
+<!-- example: sdk-vulkan-checkout -->
 ```toml
+[dependencies]
 neocogi-platform = { path = "../neocogi-platform/crates/platform", version = "=0.5.0-alpha.1", default-features = false, features = ["vulkan"] }
 ```
 

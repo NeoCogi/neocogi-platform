@@ -14,6 +14,14 @@ modules belong to the SDK archive. There are no private path
 or Git dependencies hidden behind a facade. All internal registry requirements
 pin the same exact release version.
 
+`check-packages` verifies literal requirements before resolving the extracted
+manifests. It checks normal, build, dev and target dependencies by real package
+name, including aliases and both test consumers. Keep all eight marked README
+examples as complete TOML blocks. Registry examples have no source override.
+Checkout examples add the matching relative path while retaining the pin.
+The SDK and shim each need an unconditional normal dependency on the previous
+crate in release order. A matching Cargo.lock alone cannot prove these rules.
+
 Platform `0.5.0-alpha.1` uses COM/IDL `0.5.0-alpha.1`. Upgrade contracts, SDK and
 shims together, regenerate consumers against `neocogi-com-sdk` and rebuild all
 hosts and providers. The platform shim exports `nc_get_plugin_descriptor`.

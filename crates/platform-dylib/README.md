@@ -79,6 +79,7 @@ to keep the renderer out of the application dependency graph. Match the
 version of the application's contracts. Once the release is indexed, the
 build package can select the shared library directly from crates.io.
 
+<!-- example: shim-build-registry -->
 ```toml
 [dependencies]
 neocogi-platform-dylib = "=0.5.0-alpha.1"
@@ -87,6 +88,7 @@ neocogi-platform-dylib = "=0.5.0-alpha.1"
 For a local build, use this dependency with the same checkout as the
 application's contracts. Adjust the path as needed.
 
+<!-- example: shim-build-checkout -->
 ```toml
 [dependencies]
 neocogi-platform-dylib = { path = "../neocogi-platform/crates/platform-dylib", version = "=0.5.0-alpha.1" }
@@ -111,6 +113,7 @@ The dynamic host needs the shared contracts and COM host, with no renderer SDK
 dependency. For the default Glow library built above, use these dependencies
 with the indexed release.
 
+<!-- example: contracts-caller-registry -->
 ```toml
 [dependencies]
 neocogi-platform-contracts = { version = "=0.5.0-alpha.1", default-features = false }
@@ -120,6 +123,7 @@ neocogi-com-host = { version = "=0.5.0-alpha.1", default-features = false }
 
 For the matching local checkout, use the following block.
 
+<!-- example: contracts-caller-checkout -->
 ```toml
 [dependencies]
 neocogi-platform-contracts = { path = "../neocogi-platform/crates/platform-contracts", version = "=0.5.0-alpha.1", default-features = false }

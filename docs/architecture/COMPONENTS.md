@@ -9,6 +9,21 @@ Published crates must never claim, replace or prune application directories.
 Cargo produces artifacts. The consuming application decides which ones to
 install, where they belong and when it may remove them.
 
+### Release identity
+
+The three published crates form one release. The SDK always depends on
+contracts and the shim always depends on the SDK. Every dependency between
+them must declare the same exact `=version`, including renamed, build, dev
+and target-specific dependencies. The same rule applies to qualification
+consumers and published examples. COM and IDL have their own version policy.
+Private workspace paths are outside the registry contract.
+
+Check both declarations and resolution. A lockfile can select today's
+matching archives even when an unpinned requirement allows a later ABI.
+See [release qualification](../project/RELEASING.md).
+
+### Generated namespaces
+
 | Namespace under `neocogi` | Rust module in contracts | Responsibility |
 |---|---|---|
 | `renderer` | `render::abi` | Public renderer, compiler requests and results |
