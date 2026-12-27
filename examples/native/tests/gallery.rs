@@ -18,10 +18,10 @@ fn switch_with_pending_work_and_reopen_after_dropping_the_gallery() {
             .unwrap();
         Gallery::new(window, backend.name(), Scene::Glitter).unwrap()
     };
-    let present = |app: &mut Gallery, capture| {
+    let advance = |app: &mut Gallery, seconds, capture| {
         let start = Instant::now();
         loop {
-            match app.tick(1. / 60., capture).unwrap() {
+            match app.tick(seconds, capture).unwrap() {
                 Step::Presented => return,
                 Step::Idle => {
                     assert!(start.elapsed() < Duration::from_secs(10), "receipt did not retire");
@@ -31,6 +31,7 @@ fn switch_with_pending_work_and_reopen_after_dropping_the_gallery() {
             }
         }
     };
+    let present = |app: &mut Gallery, capture| advance(app, 1. / 60., capture);
     let mut app = open();
     assert!(app.tick(f32::NAN, false).is_err());
     assert!(app.tick(-1., false).is_err());
@@ -81,4 +82,50 @@ fn switch_with_pending_work_and_reopen_after_dropping_the_gallery() {
         pixels[1].iter().zip(&pixels[0]).filter(|(a, b)| a > b).count() > 50,
         "X-ray should expose particles behind the planet"
     );
+
+    // Four seconds puts the sun nearly parallel to the left faces of the
+    // orange trees. Use the largest allowed time step to reach that angle.
+    app.select(Scene::Garden);
+    for _ in 0..39 {
+        advance(&mut app, 0.1, false);
+    }
+    advance(&mut app, 0.1, true);
+    let (size, rgba) = app.finish().unwrap().unwrap();
+    if !app.detail().contains("UNAVAILABLE") {
+        check_garden_shadows(size.width as usize, size.height as usize, &rgba);
+    }
+}
+
+/// Restrict the check to the artwork. On an orange canopy, shadow acne
+/// creates repeated dark pixels flanked by much brighter pixels in a row.
+/// A few isolated hits at genuine facet boundaries are expected.
+fn check_garden_shadows(width: usize, height: usize, rgba: &[u8]) {
+    let mut orange = 0;
+    let mut stripes = 0;
+    let mut filtered = 0;
+    let mut shadowed = 0;
+    for y in height / 8..height * 4 / 5 {
+        let row = &rgba[y * width * 4..][..width * 4];
+        for x in width * 3 / 10..width * 9 / 10 {
+            let i = x * 4;
+            let (r, g, b) = (row[i], row[i + 1], row[i + 2]);
+            if r.saturating_sub(g) > 20 && g > b {
+                orange += 1;
+                if row[i - 4].min(row[i + 4]).saturating_sub(r) > 48 {
+                    stripes += 1;
+                }
+            }
+            // Grass ranges from dark blue-green under the trees to yellow
+            // green in sunlight. A hard threshold produces no intermediate band.
+            if g > r && (60..=102).contains(&b) {
+                if (80..120).contains(&r) {
+                    filtered += 1;
+                } else if (45..58).contains(&r) && (75..90).contains(&g) {
+                    shadowed += 1;
+                }
+            }
+        }
+    }
+    assert!(orange > 1000 && stripes * 1000 < orange, "{stripes} sharp dips in {orange} orange pixels");
+    assert!(shadowed > 1000 && filtered > 100, "grass shadow interior {shadowed}, softened edge {filtered}");
 }

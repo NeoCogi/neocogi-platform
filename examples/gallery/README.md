@@ -27,11 +27,13 @@ Click a row, use **1–8**, or press **↑** and **↓** to switch scenes. Drag 
 | 1 `orbit` | Drag the sculpture, change the twist, toggle wire outlines | 144 mapped instances, normalized colors, indexed strips and fixed-index restart |
 | 2 `coast` | Move the tide line, hide contours, drag to pan | Shader helpers, derivatives, discard, two depth ranges and depth bias |
 | 3 `materials` | Drag the lighting, change roughness and switch ceramic to marble | Cube reflections, array layers, 3D noise, swizzle, explicit mip level and filtering |
-| 4 `garden` | Steer the sun, then inspect the shadow map | Depth-only pass, immutable attachment import, projected comparison and raw D16 sampling |
+| 4 `garden` | Steer the sun, then inspect the shadow map | Depth-only pass, slope-scaled depth bias, immutable attachment import and filtered shadow comparison |
 | 5 `picking` | Click a flower, adjust spacing and switch to ID colors | RGBA8 and R32Uint outputs, stencil masking, asynchronous one-pixel readback and integer neighbor fetches |
 | 6 `print` | Zoom, tilt the sheet and mirror the output | Padded buffer-to-image transfer, generated mip levels, 4× multisample resolve, scaling and flipped blit |
 | 7 `trails` | Vary spread and switch from comets to sparks | Transform feedback, primitives-written query, interleaved vertex input replay and additive blending |
 | 8 `glitter` | Compare occluded and X-ray views at the same time | 1,360 instanced billboard quads, divisor two, vertex texture sampling, occlusion and additive glints |
+
+Sun Garden renders a 1024 × 1024 D16 shadow map. A slope-scaled bias in the light pass prevents steep faces from shadowing themselves. The camera pass uses the face normal to fade direct light at grazing angles and averages four linearly filtered depth comparisons for softer edges. Press **Enter** to inspect the same stored depth with a nearest sampler. D16 supports both paths across the gallery backends and uses 2 MiB per map.
 
 Ring Light takes inspiration from NVIDIA's [Shiny Sprites Using Quads](https://download.nvidia.com/developer/SDK/Individual_Samples/samples.html#cg_ShinySprite). The planet pass stores normalized distance alongside RGB. The vertex shader samples the center and four neighboring locations for each particle, fading the whole billboard as it passes behind the planet. Its orbit generator, shaders and images are original to this example. The header uses the complete [NeoCogi artwork](assets/neocogi.png). The build resamples it to a 216-pixel square and embeds the resulting texels.
 

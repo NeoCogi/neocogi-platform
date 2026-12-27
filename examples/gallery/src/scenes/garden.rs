@@ -3,7 +3,7 @@
 use super::*;
 use std::f32::consts::TAU;
 
-const SIZE: Size = Size { width: 512, height: 512 };
+const SIZE: Size = Size { width: 1024, height: 1024 };
 const COMMON: &str = r#"
   (struct Light (direction vec4))
   (uniform light Light vertex 0)
@@ -14,20 +14,28 @@ const DEPTH: &str = r#"
   (vertex vs ((p vec3 (location 0))) (returns vec4 (builtin position))
     (return (vec4 (projected p) 1.0)))
   (fragment fs () (returns void) (return))"#;
+// Four bilinear comparison samples soften the ground shadow. Fade direct
+// light at grazing angles so a depth bias cannot light a back-facing facet.
 const LIT: &str = r#"
   (texture_shadow shadow_map fragment 0)
-  (struct Surface (clip vec4 (builtin position)) (sun vec3 (location 0)) (tint vec3 (location 1)))
-  (vertex vs ((p vec3 (location 0)) (color vec4 (location 1))) (returns Surface)
+  (fn visibility ((sun vec3) (offset vec2)) (returns f32)
+    (return (sample-compare-proj-level shadow_map (vec3 (+ (. sun xy) offset) 1.0) (. sun z) 0.0)))
+  (struct Surface (clip vec4 (builtin position)) (sun vec3 (location 0)) (tint vec4 (location 1)))
+  (vertex vs ((p vec3 (location 0)) (color vec4 (location 1)) (normal vec3 (location 2))) (returns Surface)
     (let x (* (. p x) (. (. light direction) z)))
     (let y (- (+ -0.15 (* 1.12 (. p y))) (* 0.74 (. p z))))
     (let z (- (- 0.63 (* 0.23 (. p z))) (* 0.21 (. p y))))
     (let q (projected p))
     (let uv (+ (vec2 0.5) (* (. q xy) (vec2 0.5 -0.5))))
-    (return (Surface (vec4 x y z 1.0) (vec3 uv (. q z)) (. color rgb))))
-  (fragment fs ((sun vec3 (location 0)) (tint vec3 (location 1))) (returns vec4 (location 0))
-    (let visible (sample-compare-proj-level shadow_map (vec3 (. sun xy) 1.0) (- (. sun z) 0.012) 0.0))
-    (let sunlight (mix (vec3 0.35 0.42 0.57) (vec3 1.0 0.98 0.85) (vec3 visible)))
-    (return (vec4 (* tint sunlight) 1.0)))"#;
+    (let facing (- (. normal y) (dot (. normal xz) (. (. light direction) xy))))
+    (return (Surface (vec4 x y z 1.0) (vec3 uv (. q z)) (vec4 (. color rgb) (clamp facing 0.0 1.0)))))
+  (fragment fs ((sun vec3 (location 0)) (tint vec4 (location 1))) (returns vec4 (location 0))
+    (let offset (/ (vec2 0.65) (vec2 (dimensions shadow_map))))
+    (let other (* offset (vec2 1.0 -1.0)))
+    (let visible (* 0.25 (+ (+ (visibility sun offset) (visibility sun (- offset)))
+                            (+ (visibility sun other) (visibility sun (- other))))))
+    (let sunlight (mix (vec3 0.35 0.42 0.57) (vec3 1.0 0.98 0.85) (vec3 (* visible (. tint w)))))
+    (return (vec4 (* (. tint rgb) sunlight) 1.0)))"#;
 const RAW: &str = r#"
 (texture_depth depths fragment 0)
 (fragment fs ((uv vec2 (location 0))) (returns vec4 (location 0))
@@ -35,9 +43,15 @@ const RAW: &str = r#"
   (let z (sample-level depths coords 0.0))
   (return (vec4 (vec3 (- 1.0 z)) 1.0)))"#;
 
-/// Cylindrical strips with independent top and bottom radii. The reduced
-/// light on alternating sides makes the individual faces legible.
+/// Interleaved float position, normalized RGBA bytes and float face normal.
+const STRIDE: u32 = 28;
+
+/// Cylindrical strips with independent top and bottom radii. Each octagonal
+/// face keeps a constant normal across both triangles, including at a cone tip.
 fn ring(data: &mut Vec<u8>, center: [f32; 2], base: [f32; 2], top: [f32; 2], color: [u8; 3]) {
+    // The distance from the axis to a face is the ring radius times cos(π/8).
+    let slope = (base[1] - top[1]) * (TAU / 16.).cos() / (top[0] - base[0]);
+    let radial = 1. / (1. + slope * slope).sqrt();
     for i in 0..8 {
         let make = |k: f32, [height, r]: [f32; 2]| {
             let (s, c) = (k * TAU / 8.).sin_cos();
@@ -45,11 +59,14 @@ fn ring(data: &mut Vec<u8>, center: [f32; 2], base: [f32; 2], top: [f32; 2], col
         };
         let a = i as f32;
         let b = a + 1.;
-        let shade = 0.79 + 0.21 * ((a + 3.) * TAU / 8.).cos();
+        let (s, c) = ((a + 0.5) * TAU / 8.).sin_cos();
+        let normal = [radial * c, radial * slope, radial * s];
+        let shade = 0.9 + 0.1 * ((a + 3.) * TAU / 8.).cos();
         for p in [make(a, base), make(b, base), make(b, top), make(b, top), make(a, top), make(a, base)] {
             data.extend(gpu::floats(p));
             data.extend(color.map(|c| (c as f32 * shade) as u8));
             data.push(255);
+            data.extend(gpu::floats(normal));
         }
     }
 }
@@ -69,6 +86,7 @@ fn grove() -> Vec<u8> {
             for (a, b) in [(0, 0), (1, 0), (1, 1), (1, 1), (0, 1), (0, 0)] {
                 data.extend(gpu::floats([((x + a) as f32 - 18.) * 0.08, 0., ((y + b) as f32 - 12.) * 0.08]));
                 data.extend_from_slice(&tint);
+                data.extend(gpu::floats([0., 1., 0.]));
             }
         }
     }
@@ -105,16 +123,16 @@ struct Mesh {
 impl Mesh {
     /// Assemble the depth-only or shaded pass with its exact inputs.
     fn new(d: &mut Device, g: &Group, data: Vec<u8>, lit: bool) -> Result<Self> {
-        let count = (data.len() / 16) as u32;
+        let count = (data.len() / STRIDE as usize) as u32;
         let vertices = g.buffer(d, GpuBufferUsage::VERTEX, GpuBufferUpdate::Static, data.len(), Some(data))?;
-        let geometry = g.geometry(d, &vertices, 16, None, Default::default(), GpuDrawRange { first: 0, count })?;
+        let geometry = g.geometry(d, &vertices, STRIDE, None, Default::default(), GpuDrawRange { first: 0, count })?;
         let params = Params::new(d, g, GpuShaderStage::Vertex)?;
         let mut desc = PipelineDesc {
             bindings: vec![params.binding()],
             attributes: vec![gpu::attr(0, 0, 0, 3)],
             vertex_buffers: vec![GpuVertexBufferLayout {
                 slot: 0,
-                stride: 16,
+                stride: STRIDE,
                 step: GpuStepMode::Vertex,
             }],
             ..Default::default()
@@ -131,9 +149,13 @@ impl Mesh {
                 }),
             });
             desc.attributes.push(gpu::rgba(1, 0, 12));
+            desc.attributes.push(gpu::attr(2, 0, 16, 3));
             LIT
         } else {
             desc.state.blend = GpuBlendState::no_color();
+            // Cover the depth change across the comparison footprint on sloping
+            // faces. Flat ground needs only the small depth quantization offset.
+            desc.state.depth.bias = ComOption::Some(GpuDepthBias { factor: 2.25, units: 2. });
             DEPTH
         };
         let pipeline = g.pipeline(d, &format!("(module {COMMON} {code})"), desc)?;
@@ -167,7 +189,7 @@ pub(crate) struct Garden {
     lit: Mesh,
     /// Direct visualization.
     raw: Screen,
-    /// Projected comparison reads with a fixed bias in the shader.
+    /// Linear filtering averages the depth comparisons around each sample.
     compare: Sampler,
     /// Nearest raw reads.
     nearest: Sampler,
@@ -213,6 +235,8 @@ impl Garden {
         let compare = g.sampler(
             d,
             GpuSamplerDesc {
+                min_filter: GpuFilter::Linear,
+                mag_filter: GpuFilter::Linear,
                 compare: ComOption::Some(GpuCompare::LessEqual),
                 ..Default::default()
             },
