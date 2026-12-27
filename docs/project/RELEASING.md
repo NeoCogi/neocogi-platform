@@ -66,7 +66,13 @@ cargo xtask check-packages --offline --stable-toolchain stable --allow-dirty
 Omit `--allow-dirty` for release qualification. The checker constructs all three real
 archives together, rejects unexpected release packages and duplicate schema
 ownership, extracts them outside this checkout and uses only extracted contents
-for internal registry patches. The checker selects the source workspace from the
+for internal registry patches. Archive membership is checked by path component
+on Linux and Windows, including the manifest and nested documentation files.
+Only regular files satisfy required entries. Duplicate normalized names across
+files and directories are rejected. A literal backslash in a Unix file name
+stays part of that name.
+
+The checker selects the source workspace from the
 invocation directory and uses Cargo configuration from that directory. A direct
 tools executable can select the workspace and Cargo configuration directory with
 `--workspace PATH`. Qualification resolves the OS temporary parent and rejects

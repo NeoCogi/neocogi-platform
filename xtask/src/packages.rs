@@ -139,47 +139,48 @@ fn registry_dependencies(manifest: &toml::Value) -> Result<()> {
 /// Inspect an owned archive snapshot for unique regular files and directories beneath one root.
 fn inspect_archive(bytes: &[u8], package: &Package) -> Result<String> {
     let prefix = format!("{}-{}", package.name, package.version);
+    let root = PathBuf::from(&prefix);
+    let manifest_path = root.join("Cargo.toml");
     let mut archive = tar::Archive::new(GzDecoder::new(bytes));
-    let mut names = HashSet::new();
-    let mut files = HashSet::new();
+    // Rebuilding the components uses host separators. Compare paths throughout
+    // so slash-separated tar names and nested requirements agree on Windows.
+    let mut names = HashSet::<PathBuf>::new();
+    let mut files = HashSet::<PathBuf>::new();
     let mut manifest = None;
     for entry in archive.entries()? {
         let mut entry = entry?;
-        let path: PathBuf = entry.path()?.components().collect();
+        let member = entry.path()?;
+        ensure!(
+            member.components().next() == Some(Component::Normal(prefix.as_ref()))
+                && member.components().all(|component| matches!(component, Component::Normal(_))),
+            "invalid archive path: {}",
+            member.display()
+        );
+        let path: PathBuf = member.components().collect();
         let name = path.to_str().context("archive member path is not UTF-8")?;
-        ensure!(
-            path.components().next() == Some(Component::Normal(prefix.as_ref()))
-                && path.components().all(|component| matches!(component, Component::Normal(_))),
-            "invalid archive path: {name}"
-        );
-        ensure!(
-            entry.header().entry_type().is_file() || entry.header().entry_type().is_dir(),
-            "archive contains nonregular member: {name}"
-        );
+        let kind = entry.header().entry_type();
+        ensure!(kind.is_file() || kind.is_dir(), "archive contains nonregular member: {name}");
         ensure!(
             !name.contains("OPEN_ITEMS") && !name.contains("ADVERSARIAL"),
             "local review notes leaked into archive"
         );
-        ensure!(names.insert(name.to_owned()), "duplicate archive member: {name}");
-        if entry.header().entry_type().is_file() {
-            files.insert(name.to_owned());
-        }
-        if name == format!("{prefix}/Cargo.toml") {
-            ensure!(entry.header().entry_type().is_file(), "archive manifest must be a regular file");
+        ensure!(names.insert(path.clone()), "duplicate archive member: {name}");
+        if path == manifest_path {
+            ensure!(kind.is_file(), "archive manifest must be a regular file");
             let mut text = String::new();
             entry.read_to_string(&mut text)?;
             manifest = Some(toml::from_str::<toml::Value>(&text)?);
         }
+        if kind.is_file() {
+            files.insert(path);
+        }
     }
     for required in ["Cargo.toml", "README.md", "LICENSE"] {
-        ensure!(files.contains(&format!("{prefix}/{required}")), "missing regular {required} in {prefix}");
+        ensure!(files.contains(&root.join(required)), "missing regular {required} in {prefix}");
     }
     if matches!(package.name.as_str(), SDK | SHIM) {
-        for required in DOCUMENTATION_FILES {
-            ensure!(
-                files.contains(&format!("{prefix}/{required}")),
-                "missing packaged documentation {required} in {prefix}"
-            );
+        for &required in DOCUMENTATION_FILES {
+            ensure!(files.contains(&root.join(required)), "missing packaged documentation {required} in {prefix}");
         }
     }
     let manifest = manifest.context("missing Cargo.toml")?;
@@ -190,7 +191,10 @@ fn inspect_archive(bytes: &[u8], package: &Package) -> Result<String> {
         "archive package identity differs from selected metadata"
     );
     registry_dependencies(&manifest)?;
-    let schemas = files.iter().filter(|name| name.ends_with(".ncidl")).count();
+    let schemas = files
+        .iter()
+        .filter(|path| path.file_name().and_then(|name| name.to_str()).is_some_and(|name| name.ends_with(".ncidl")))
+        .count();
     ensure!(
         schemas == if package.name == CONTRACTS { SCHEMA_COUNT } else { 0 },
         "incorrect shared source ownership in {prefix}"

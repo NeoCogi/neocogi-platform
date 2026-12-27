@@ -17,6 +17,9 @@ jobs:
       - name: Owned process scopes and total output deadlines
         run: |
           cargo test --locked -p xtask process::tests::
+      - name: Archive membership and package qualification fixtures
+        if: runner.os == 'Windows'
+        run: cargo test --locked -p xtask packages::tests::
   windows-clipboard:
     runs-on: windows-2025
     env:

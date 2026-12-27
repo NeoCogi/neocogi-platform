@@ -303,7 +303,8 @@ fn missing_required_inputs() {
     let directory = tempfile::tempdir().unwrap();
     for missing in ["Cargo.toml", "README.md", "LICENSE"] {
         let archive = archive(directory.path(), "library", &[missing], "", None);
-        assert!(inspect_archive(&archive, &package("library")).unwrap_err().to_string().contains("missing"));
+        let error = inspect_archive(&archive, &package("library")).unwrap_err().to_string();
+        assert!(error.contains(&format!("missing regular {missing} in ")), "{error}");
     }
 }
 
@@ -320,6 +321,55 @@ fn implementation_packages_include_complete_readme_assets() {
             assert!(error.contains("missing packaged documentation") && error.contains(missing), "{error}");
         }
     }
+}
+
+/// Slash-separated nested requirements and archive keys have the same
+/// components even when the host rebuilds the path with backslashes.
+#[test]
+fn archive_members_match_by_component_and_kind() {
+    let directory = tempfile::tempdir().unwrap();
+    let owner = package(SDK);
+    let asset = "docs/images/brainstem.png";
+    let alternate = "docs//images/./brainstem.png";
+    let nested = archive(directory.path(), SDK, &[asset], "", Some((alternate, tar::EntryType::Regular)));
+    assert_eq!(inspect_archive(&nested, &owner).unwrap(), format!("{SDK}-{}", owner.version));
+
+    for (omit, name, kind, reason) in [
+        (None, alternate, tar::EntryType::Regular, "duplicate archive member"),
+        (None, asset, tar::EntryType::Directory, "duplicate archive member"),
+        (
+            Some(asset),
+            asset,
+            tar::EntryType::Directory,
+            "missing packaged documentation docs/images/brainstem.png",
+        ),
+        (
+            Some("Cargo.toml"),
+            "Cargo.toml",
+            tar::EntryType::Directory,
+            "archive manifest must be a regular file",
+        ),
+    ] {
+        let bytes = archive(directory.path(), SDK, omit.as_slice(), "", Some((name, kind)));
+        let error = inspect_archive(&bytes, &owner).unwrap_err().to_string();
+        assert!(error.contains(reason), "{error}");
+    }
+}
+
+/// A Unix member with literal backslashes cannot supply a nested document.
+#[cfg(unix)]
+#[test]
+fn archive_preserves_literal_backslashes() {
+    let directory = tempfile::tempdir().unwrap();
+    let bytes = archive(
+        directory.path(),
+        SHIM,
+        &["docs/images/brainstem.png"],
+        "",
+        Some((r"docs\images\brainstem.png", tar::EntryType::Regular)),
+    );
+    let error = inspect_archive(&bytes, &package(SHIM)).unwrap_err().to_string();
+    assert!(error.contains("missing packaged documentation docs/images/brainstem.png"), "{error}");
 }
 
 /// Paths, Git checkouts and workspace inheritance reject in all normal/build/dev target tables.
@@ -345,17 +395,18 @@ fn nonregistry_dependencies_in_all_tables() {
 #[test]
 fn unsafe_members_and_review_notes() {
     let directory = tempfile::tempdir().unwrap();
-    for (name, kind) in [
-        ("../../escape", tar::EntryType::Regular),
-        ("OPEN_ITEMS.md", tar::EntryType::Regular),
-        ("ADVERSARIAL_REVIEW.md", tar::EntryType::Regular),
-        ("link", tar::EntryType::Symlink),
-        ("link", tar::EntryType::Link),
-        ("LICENSE", tar::EntryType::Regular),
-        ("./LICENSE", tar::EntryType::Regular),
+    for (name, kind, reason) in [
+        ("../../escape", tar::EntryType::Regular, "invalid archive path"),
+        ("OPEN_ITEMS.md", tar::EntryType::Regular, "local review notes"),
+        ("ADVERSARIAL_REVIEW.md", tar::EntryType::Regular, "local review notes"),
+        ("link", tar::EntryType::Symlink, "nonregular member"),
+        ("link", tar::EntryType::Link, "nonregular member"),
+        ("LICENSE", tar::EntryType::Regular, "duplicate archive member"),
+        ("./LICENSE", tar::EntryType::Regular, "duplicate archive member"),
     ] {
         let archive = archive(directory.path(), "library", &[], "", Some((name, kind)));
-        assert!(inspect_archive(&archive, &package("library")).is_err(), "{name}");
+        let error = inspect_archive(&archive, &package("library")).unwrap_err().to_string();
+        assert!(error.contains(reason), "{name} yielded {error}");
         assert!(!directory.path().join("escape").exists());
     }
 }
@@ -364,13 +415,11 @@ fn unsafe_members_and_review_notes() {
 #[test]
 fn one_complete_schema_owner() {
     let directory = tempfile::tempdir().unwrap();
-    let duplicate = archive(directory.path(), "library", &[], "", Some(("copy.ncidl", tar::EntryType::Regular)));
-    assert!(
-        inspect_archive(&duplicate, &package("library"))
-            .unwrap_err()
-            .to_string()
-            .contains("source ownership")
-    );
+    for owner in [SDK, SHIM] {
+        let duplicate = archive(directory.path(), owner, &[], "", Some(("copy.ncidl", tar::EntryType::Regular)));
+        let error = inspect_archive(&duplicate, &package(owner)).unwrap_err().to_string();
+        assert!(error.contains("source ownership"), "{error}");
+    }
     let valid = archive(directory.path(), CONTRACTS, &[], "", None);
     inspect_archive(&valid, &package(CONTRACTS)).unwrap();
     let incomplete = archive(directory.path(), CONTRACTS, &["schemas/0.ncidl"], "", None);
@@ -387,14 +436,16 @@ fn one_complete_schema_owner() {
 fn identity_mismatch() {
     let directory = tempfile::tempdir().unwrap();
     let archive = archive(directory.path(), "library", &[], "", None);
-    assert!(inspect_archive(&archive, &package("other")).is_err());
+    let error = inspect_archive(&archive, &package("other")).unwrap_err().to_string();
+    assert!(error.contains("invalid archive path"), "{error}");
     let mut wrong_version = package("library");
     wrong_version.version = "0.1.0-alpha.1".into();
-    assert!(inspect_archive(&archive, &wrong_version).is_err());
-    for manifest in [
-        "",
-        "[package]\nname='other'\nversion='0.1.0-alpha.2'\n",
-        "[package]\nname='library'\nversion='wrong'\n",
+    let error = inspect_archive(&archive, &wrong_version).unwrap_err().to_string();
+    assert!(error.contains("invalid archive path"), "{error}");
+    for (manifest, reason) in [
+        ("", "missing its package identity"),
+        ("[package]\nname='other'\nversion='0.1.0-alpha.2'\n", "identity differs"),
+        ("[package]\nname='library'\nversion='wrong'\n", "identity differs"),
     ] {
         let path = directory.path().join("identity.crate");
         let mut writer = tar::Builder::new(GzEncoder::new(fs::File::create(&path).unwrap(), Compression::fast()));
@@ -407,7 +458,8 @@ fn identity_mismatch() {
             );
         }
         writer.into_inner().unwrap().finish().unwrap();
-        assert!(inspect_archive(&fs::read(path).unwrap(), &package("library")).is_err());
+        let error = inspect_archive(&fs::read(path).unwrap(), &package("library")).unwrap_err().to_string();
+        assert!(error.contains(reason), "{error}");
     }
 }
 
