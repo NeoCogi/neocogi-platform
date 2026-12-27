@@ -212,7 +212,7 @@ struct Change {
     /// Exact name selected by the current invocation.
     name: String,
     /// Temporary file is removed automatically on preflight failure.
-    candidate: Option<tempfile::NamedTempFile>,
+    candidate: Option<tempfile::TempPath>,
 }
 
 /// Inspect one file without conflating a directory or failed stat with absence.
@@ -306,8 +306,8 @@ pub(crate) fn install(root: &Path, output: Output, files: &[FileSlot]) -> Result
                 continue;
             }
             let candidate = copy_candidate(&source, &path)?;
-            ensure!(files_equal(&source, candidate.path())?, "copy differs from {}", source.display());
-            let next = observed(candidate.path())?.context("missing candidate")?;
+            ensure!(files_equal(&source, &candidate)?, "copy differs from {}", source.display());
+            let next = observed(&candidate)?.context("missing candidate")?;
             (Some(candidate), Some(next))
         } else if old.is_some() {
             ensure!(output == Output::Profile, "withdrawal requires a fresh detached export");
@@ -346,15 +346,21 @@ pub(crate) fn install(root: &Path, output: Output, files: &[FileSlot]) -> Result
 }
 
 /// Copies complete contents into an unpublished sibling on the destination filesystem.
-fn copy_candidate(source: &Path, destination: &Path) -> io::Result<tempfile::NamedTempFile> {
+fn copy_candidate(source: &Path, destination: &Path) -> io::Result<tempfile::TempPath> {
     let directory = destination.parent().ok_or_else(|| io::Error::other("staged file has no directory"))?;
     fs::create_dir_all(directory)?;
     let temporary = tempfile::NamedTempFile::new_in(directory)?;
+    // A Windows copy must remain writable for persistence and later withdrawal.
+    // CopyFile can import the source's read-only or hidden attributes.
+    #[cfg(windows)]
+    io::copy(&mut fs::File::open(source)?, &mut temporary.as_file())?;
+    #[cfg(not(windows))]
     fs::copy(source, temporary.path())?;
     // Preserve the authored timestamp on deployment. A copy time would
     // change the file identity recorded for otherwise identical content.
     temporary.as_file().set_modified(fs::metadata(source)?.modified()?)?;
-    Ok(temporary)
+    // Close the writer before sampling the timestamp used for interrupted installs.
+    Ok(temporary.into_temp_path())
 }
 
 /// Identifies an installed regular file and its exact contents and mode.
@@ -402,9 +408,9 @@ impl Stamp {
 /// Fixed scratch per comparison, independent of library or asset size.
 const COMPARE_CHUNK: usize = 8 * 1024;
 
-/// Compares regular-file shape, permissions, length and bytes under the staging
-/// contract's no-concurrent-source-mutation assumption. Missing destinations differ;
-/// actual I/O failures propagate instead of silently certifying equality.
+/// Compare contents and the permissions copied from the source. Windows attributes
+/// include incidental archive and temporary flags. The installed stamp still checks
+/// for manual changes to the destination's read-only bit on every platform.
 fn files_equal(a: &Path, b: &Path) -> io::Result<bool> {
     let left = fs::symlink_metadata(a)?;
     let right = match fs::symlink_metadata(b) {
@@ -412,7 +418,11 @@ fn files_equal(a: &Path, b: &Path) -> io::Result<bool> {
         Err(error) if error.kind() == io::ErrorKind::NotFound => return Ok(false),
         Err(error) => return Err(error),
     };
-    if !left.is_file() || !right.is_file() || left.len() != right.len() || left.permissions() != right.permissions() {
+    if !left.is_file() || !right.is_file() || left.len() != right.len() {
+        return Ok(false);
+    }
+    #[cfg(not(windows))]
+    if left.permissions() != right.permissions() {
         return Ok(false);
     }
     equal_readers(fs::File::open(a)?, fs::File::open(b)?, left.len())
@@ -526,6 +536,89 @@ mod tests {
         }
     }
 
+    #[cfg(unix)]
+    #[test]
+    fn unix_example_modes_follow_the_source_but_respect_manual_changes() {
+        use std::os::unix::fs::PermissionsExt;
+
+        let t = tempfile::tempdir().unwrap();
+        let root = t.path().join("output");
+        let source = t.path().join("application");
+        fs::write(&source, "exe").unwrap();
+        let target = root.join("triangle");
+        let stage = || install(&root, Output::Export, &[slot("triangle", Some(&source))]);
+        for mode in [0o755, 0o750] {
+            fs::set_permissions(&source, fs::Permissions::from_mode(mode)).unwrap();
+            stage().unwrap();
+            assert_eq!(fs::metadata(&target).unwrap().permissions().mode() & 0o777, mode);
+        }
+        fs::set_permissions(&target, fs::Permissions::from_mode(0o600)).unwrap();
+        assert!(stage().is_err());
+        assert_eq!(fs::metadata(&target).unwrap().permissions().mode() & 0o777, 0o600);
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn windows_source_attributes_do_not_replace_or_protect_example_copies() {
+        let t = tempfile::tempdir().unwrap();
+        let root = t.path().join("output");
+        let source = t.path().join("model");
+        fs::write(&source, "asset").unwrap();
+        let writable = fs::metadata(&source).unwrap().permissions();
+        let mut readonly = writable.clone();
+        readonly.set_readonly(true);
+        fs::set_permissions(&source, readonly).unwrap();
+        let stage = || install(&root, Output::Profile, &[slot(ART, Some(&source))]);
+        let first = stage();
+        fs::set_permissions(&source, writable).unwrap();
+        first.unwrap();
+        let target = root.join(ART);
+        assert!(!fs::metadata(&target).unwrap().permissions().readonly());
+        let stamp = observed(&target).unwrap();
+        stage().unwrap();
+        assert!(stamp == observed(&target).unwrap());
+        let original = fs::metadata(&target).unwrap().permissions();
+        let mut edited = original.clone();
+        edited.set_readonly(true);
+        fs::set_permissions(&target, edited).unwrap();
+        let refused = stage();
+        fs::set_permissions(&target, original).unwrap();
+        assert!(refused.is_err());
+        install(&root, Output::Profile, &[slot(ART, None)]).unwrap();
+        assert!(!target.exists());
+    }
+
+    #[test]
+    fn a_case_only_rename_prevents_replacement_and_withdrawal() {
+        let t = tempfile::tempdir().unwrap();
+        let root = t.path().join("output");
+        let source = t.path().join("source");
+        fs::write(&source, "first").unwrap();
+        let stage = || install(&root, Output::Profile, &[slot(ART, Some(&source))]);
+        stage().unwrap();
+        let record = fs::read(root.join(RECORD)).unwrap();
+        let target = root.join(ART);
+        let alias = target.with_file_name("brainstem.ncb");
+        // A distinct intermediate name also changes the stored spelling on Windows.
+        let temporary = target.with_file_name("moving.ncb");
+        fs::rename(&target, &temporary).unwrap();
+        fs::rename(&temporary, &alias).unwrap();
+        if std::env::var_os("NEOCOGI_TEST_CASE_INSENSITIVE").is_some() {
+            assert!(target.try_exists().unwrap(), "CI requires case-insensitive lookup in this directory");
+        }
+
+        fs::write(&source, "second").unwrap();
+        assert!(stage().is_err());
+        assert!(install(&root, Output::Profile, &[slot(ART, None)]).is_err());
+        assert_eq!(fs::read(&alias).unwrap(), b"first");
+        assert_eq!(fs::read(root.join(RECORD)).unwrap(), record);
+        let names = fs::read_dir(target.parent().unwrap())
+            .unwrap()
+            .map(|e| e.unwrap().file_name())
+            .collect::<Vec<_>>();
+        assert_eq!(names, ["brainstem.ncb"]);
+    }
+
     #[test]
     fn refresh_and_withdrawal_leave_an_independent_tree_intact() {
         let t = tempfile::tempdir().unwrap();
@@ -564,7 +657,8 @@ mod tests {
         fs::write(&src, "lib").unwrap();
         let stage = || install(&root, Output::Profile, &[slot(LIB, Some(&src))]);
         stage().unwrap();
-        let mut state = Installed::read(&root, Output::Profile).unwrap();
+        // install fingerprints the canonical path, including the Windows verbatim prefix.
+        let mut state = Installed::read(&root.canonicalize().unwrap(), Output::Profile).unwrap();
         let stamp = observed(&root.join(LIB)).unwrap();
         for pending in [State::Pending(stamp.clone(), None), State::Pending(None, stamp.clone())] {
             state.files[0].1 = pending;

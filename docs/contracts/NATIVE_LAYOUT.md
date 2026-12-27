@@ -153,6 +153,10 @@ for this physical root. An unrecognized or edited file stops installation.
 Move manual files aside first. Use a clean profile or a fresh export for
 earlier layout or mirror records. Runtime loading needs no installation state.
 
+Unix copies preserve the source mode, including executable bits. On Windows,
+example copies stay writable even when the source is read-only. Changing an
+installed file's read-only flag counts as a manual edit.
+
 The task prepares complete temporary siblings and records the allowed old
 and new versions before renaming. Unchanged files retain timestamps. Missing
 inputs or invalid mappings fail preparation. A late I/O error can leave earlier

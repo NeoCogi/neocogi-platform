@@ -81,6 +81,12 @@ jobs:
         if: runner.os == 'Windows'
         run: |
           cargo test --locked -p xtask packages::tests::
+      - name: Example installer on a case-insensitive Windows volume
+        if: runner.os == 'Windows'
+        env:
+          NEOCOGI_TEST_CASE_INSENSITIVE: '1'
+        run: |
+          cargo test --locked -p xtask --bin xtask -- deployment::tests::
       - name: Extracted SDK tests and independent COM consumers
         run: cargo xtask check-packages --stable-toolchain stable
   shader:
