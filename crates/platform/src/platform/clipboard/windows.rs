@@ -1,6 +1,6 @@
 //! Checked Win32 clipboard operations on the SDL thread.
 
-use super::{MAX_CLIPBOARD_BYTES, PLATFORM_E_BACKEND, gpu};
+use super::{MAX_CLIPBOARD_BYTES, PLATFORM_E_BACKEND};
 use neocogi_com_sdk::{NC_E_OUT_OF_RANGE, NcStatus};
 use sdl2::sys;
 use std::{ffi::c_void, ptr::NonNull, rc::Rc, time::Duration};

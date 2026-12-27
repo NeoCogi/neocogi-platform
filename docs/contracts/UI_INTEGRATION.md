@@ -169,14 +169,23 @@ the clipboard empty after `EmptyClipboard`. The editor keeps its cut source
 on failure. Both operations release native locks and close the clipboard before
 invoking completion.
 
-Run the independent-process receipt and publication checks on an isolated,
-interactive Windows desktop with SDL2 development and runtime libraries. Use a
-working Platform renderer for the application window. For example, with WGPU
-and `SDL_VIDEODRIVER=windows`, run the following from the workspace.
+The private owner remains valid after releasing both the public input window
+and its exclusive render device. A device alone can keep the original drawable
+alive. The receipt test releases both before checking that only the private
+window remains.
+
+Run the independent-process checks on an isolated interactive Windows desktop
+with SDL2 development and runtime libraries and a working renderer. The tests
+change clipboard contents. Preserve and restore the prior contents even on
+failure. With WGPU, run the following from the workspace.
 
 ```powershell
-cargo test --locked -p neocogi-platform --no-default-features --features wgpu --lib windows_clipboard_native -- --include-ignored --test-threads=1
+$env:SDL_VIDEODRIVER = "windows"
+cargo test --locked -p neocogi-platform --no-default-features --features wgpu --lib -- windows_text_conversion_boundaries windows_clipboard_native --include-ignored --test-threads=1
 ```
+
+Verify that the conversion, native receipts and native write failures tests
+all ran. The independent Win32 peer prints a separate test result.
 
 On Linux with SDL's X11 driver, a successful write confirms X11 selection
 ownership and a live responder holding the complete text on SDL's actual

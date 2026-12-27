@@ -31,10 +31,33 @@ jobs:
           $sdl = Join-Path $env:VCPKG_INSTALLATION_ROOT 'installed/x64-windows'
           "CARGO_TARGET_X86_64_PC_WINDOWS_MSVC_RUSTFLAGS=-Lnative=$(Join-Path $sdl 'lib')" >> $env:GITHUB_ENV
           (Join-Path $sdl 'bin') >> $env:GITHUB_PATH
-      - name: Win32 text conversion boundaries
-        run: cargo test --locked --target x86_64-pc-windows-msvc -p neocogi-platform --no-default-features --features wgpu --lib windows_text_conversion_boundaries -- --test-threads=1
-      - name: Native Win32 clipboard receipts and independent peer
-        run: cargo test --locked --target x86_64-pc-windows-msvc -p neocogi-platform --no-default-features --features wgpu --lib windows_clipboard_native -- --include-ignored --test-threads=1
+      - name: Windows SDK backend selections and default platform library
+        shell: pwsh
+        run: |
+          foreach ($backend in "glow", "vulkan", "wgpu") {
+            cargo check --locked --target x86_64-pc-windows-msvc -p neocogi-platform --lib --no-default-features --features $backend
+            if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          }
+          cargo check --locked --target x86_64-pc-windows-msvc -p neocogi-platform-dylib --lib
+      - name: Win32 conversion, clipboard receipts and write ownership
+        shell: pwsh
+        run: |
+          # The independent peer also prints a successful test summary. Require
+          # the named parent and its final result, including on a stale filter.
+          $cases = "windows_text_conversion_boundaries",
+                   "windows_clipboard_native_receipts",
+                   "windows_clipboard_native_write_failures"
+          foreach ($name in $cases) {
+            $case = "platform::clipboard::windows::tests::$name"
+            $lines = @(cargo test --locked --target x86_64-pc-windows-msvc -p neocogi-platform --lib --no-default-features --features wgpu $case -- --exact --include-ignored --test-threads=1 --format pretty --color never)
+            $code = $LASTEXITCODE
+            $lines | Write-Output
+            $summary = $lines | Where-Object { $_ -match '^test result:' } | Select-Object -Last 1
+            if ($code -ne 0 -or -not ($lines -like "*test $case *") -or
+                $summary -notmatch '^test result: ok\. 1 passed; 0 failed; 0 ignored;') {
+              throw "Missing or failed Windows parent test $case"
+            }
+          }
   packages:
     runs-on: ubuntu-latest
     steps:

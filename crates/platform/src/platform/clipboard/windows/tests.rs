@@ -291,7 +291,7 @@ impl IClipboardCompletion for Reenter {
 fn windows_clipboard_native_receipts() {
     let _session = crate::platform::tests::native_session();
     let platform = PlatformObject::new();
-    let native = platform.window("Win32 clipboard qualification", Size { width: 64, height: 64 }).unwrap();
+    let (native, device) = platform.window("Win32 clipboard qualification", Size { width: 64, height: 64 }).unwrap();
     let host = Rc::downgrade(&native.sdl().host);
     let public_id = native.sdl().window.id();
     assert_eq!(native.sdl().host.video.current_video_driver(), "windows");
@@ -306,8 +306,9 @@ fn windows_clipboard_native_receipts() {
         let private = Win32Clipboard::new(owner.clone()).unwrap();
         (owner.id(), private.hwnd, host.video.clone())
     };
+    // The render device can retain the public drawable independently of input.
     drop(window);
-    drop(platform);
+    drop((platform, device));
     assert!(host.upgrade().is_none());
     // SAFETY: These lookups query the live video subsystem and the native window table.
     unsafe {
@@ -464,11 +465,13 @@ unsafe extern "system" fn bad_publish(_: u32, _: HGLOBAL) -> HANDLE {
 fn windows_clipboard_native_write_failures() {
     let _session = crate::platform::tests::native_session();
     let platform = PlatformObject::new();
-    let window = platform.window("Win32 clipboard write ownership", Size { width: 64, height: 64 }).unwrap();
-    assert_eq!(window.sdl().host.video.current_video_driver(), "windows");
-    let owner = window.sdl().host.clipboard_window().unwrap();
-    let window = ComArc::<IPlatformWindowAbi>::new(window);
+    let (native, device) = platform.window("Win32 clipboard write ownership", Size { width: 64, height: 64 }).unwrap();
+    assert_eq!(native.sdl().host.video.current_video_driver(), "windows");
+    let owner = native.sdl().host.clipboard_window().unwrap();
+    let window = ComArc::<IPlatformWindowAbi>::new(native);
     let normal = window.clipboard().into_result().unwrap();
+    drop(window);
+    drop((platform, device));
     let tracked = WriteCalls {
         allocate: alloc,
         lock,
