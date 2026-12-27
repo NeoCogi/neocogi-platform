@@ -8,7 +8,6 @@ use super::writer::Field;
 /// GLSL uses logical names. Only the active subset of the link map matters.
 struct Glsl {
     /// Selection never changes attributes, colors or built-ins.
-    #[cfg(feature = "extended-rendering")]
     layout: crate::render::compiler::variant::Layout,
 }
 
@@ -28,14 +27,7 @@ pub(crate) fn emit(
     _layout: crate::render::compiler::variant::Layout,
 ) -> Result<crate::render::compiler::Emission, CompileError> {
     let context = super::writer::Context::new(view)?;
-    let code = neocogi_platform_contracts::render::shader::ShaderCode::GlslEs300(Writer::emit(
-        &context,
-        limit,
-        Glsl {
-            #[cfg(feature = "extended-rendering")]
-            layout: _layout,
-        },
-    )?);
+    let code = neocogi_platform_contracts::render::shader::ShaderCode::GlslEs300(Writer::emit(&context, limit, Glsl { layout: _layout })?);
     let mut names = Vec::new();
     names.try_reserve_exact(context.bindings().len()).map_err(|_| CompileError::Allocation)?;
     for r in context.bindings() {
@@ -142,7 +134,6 @@ impl Dialect for Writer<'_, Glsl> {
     }
     fn preamble(&mut self, entry: ProgramFunction) {
         self.line("#version 300 es\nprecision highp float;\nprecision highp int;");
-        #[cfg(feature = "extended-rendering")]
         if self.dialect.layout.capture.as_ref().is_some_and(|capture| capture.extra_position.is_some()) {
             self.line("out highp vec4 nc_capture_position;");
         }
@@ -158,7 +149,6 @@ impl Dialect for Writer<'_, Glsl> {
             }
             self.line("};");
         }
-        #[cfg(feature = "extended-rendering")]
         if self.m.has_textures() {
             for row in 0..8 {
                 let name = crate::gpu::resource::metadata::gl_name(self.m.view.header().stage, row);
@@ -175,8 +165,8 @@ impl Dialect for Writer<'_, Glsl> {
                     Scalar::Uint => "u",
                     _ => "",
                 };
-                let precision = if cfg!(feature = "extended-rendering") { "highp " } else { "" };
-                let dimension = if cfg!(feature = "extended-rendering") {
+                let precision = "highp ";
+                let dimension = {
                     use crate::render::abi::GpuTextureDimension as D;
                     match sampled.dimension {
                         D::D3 => "3D",
@@ -184,8 +174,6 @@ impl Dialect for Writer<'_, Glsl> {
                         D::Cube => "Cube",
                         _ => "2D",
                     }
-                } else {
-                    "2D"
                 };
                 let shadow = if sampled.sample == crate::render::abi::GpuSampleType::Shadow {
                     "Shadow"
@@ -255,9 +243,7 @@ impl Dialect for Writer<'_, Glsl> {
             return format!("{}({})", self.ty(ty), lanes.join(", "));
         }
         let name = match op {
-            #[cfg(feature = "extended-rendering")]
             Math(op) => op.name(),
-            #[cfg(feature = "extended-rendering")]
             Modf => {
                 // Finish the native out write before reading the whole part.
                 let input = self.m.result(args[0]);
@@ -308,7 +294,6 @@ impl Dialect for Writer<'_, Glsl> {
 impl Writer<'_, Glsl> {
     /// Select before emitting either declarations or the matching stores.
     fn omitted(&self, _field: &Field, _input: bool) -> bool {
-        #[cfg(feature = "extended-rendering")]
         if (self.m.view.header().stage == GpuShaderStage::Fragment) == _input
             && let Some(Binding::Location(v)) = &_field.binding
         {
@@ -318,7 +303,6 @@ impl Writer<'_, Glsl> {
     }
     /// Recursively flattens structures to bound IO leaves, retaining their member path.
     fn leaves(&self, field: &Field, path: String, out: &mut Vec<(Field, String)>) {
-        #[cfg(feature = "extended-rendering")]
         if let Some(children) = field.split() {
             for (j, child) in children.enumerate() {
                 self.leaves(&child, format!("{path}[{j}]"), out);
@@ -391,13 +375,9 @@ impl Writer<'_, Glsl> {
                 BuiltinIo::VertexIndex => "uint(gl_VertexID)".into(),
                 BuiltinIo::InstanceIndex => "uint(gl_InstanceID)".into(),
                 BuiltinIo::FrontFacing => "gl_FrontFacing".into(),
-                #[cfg(feature = "extended-rendering")]
                 BuiltinIo::FragDepth => "gl_FragDepth".into(),
-                #[cfg(feature = "extended-rendering")]
                 BuiltinIo::PointSize => "gl_PointSize".into(),
-                #[cfg(feature = "extended-rendering")]
                 BuiltinIo::PointCoord => "gl_PointCoord".into(),
-                #[cfg(feature = "extended-rendering")]
                 BuiltinIo::DepthRange => "vec3(gl_DepthRange.near, gl_DepthRange.far, gl_DepthRange.diff)".into(),
             },
             Binding::Location(value) => {
@@ -445,12 +425,11 @@ impl Writer<'_, Glsl> {
             self.line(format!("{} = {path};", self.native_io(leaf.binding.as_ref().unwrap(), stage, false)));
         }
         if stage == GpuShaderStage::Vertex {
-            if !cfg!(feature = "extended-rendering") || !self.m.view.writes_builtin(ProgramBuiltinIo::PointSize) {
+            if !self.m.view.writes_builtin(ProgramBuiltinIo::PointSize) {
                 self.line("gl_PointSize = 1.0;");
             }
             // Transform feedback sees canonical clip values. Recovering z
             // after 2*z-w loses low bits, even for a perfectly finite vertex.
-            #[cfg(feature = "extended-rendering")]
             if let Some(capture) = &self.dialect.layout.capture {
                 if capture.only {
                     self.line("}");

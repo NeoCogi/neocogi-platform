@@ -236,7 +236,7 @@ The host can reserve ceilings for later use even on a device without those
 features. Quotas authorize no access and allocate no backing on their own.
 
 `initialize_depth` requires `clear_depth`. Depth operations require a local
-depth attachment. An extended group with `import_images` can also request
+depth attachment. A group with `import_images` can also request
 `read_depth` on a color-only target to sample a stored depth image.
 This still forbids testing against local depth. Inconsistent permissions
 return `NC_E_INVALID_ARG` at construction.
@@ -279,7 +279,7 @@ After success it returns an ordinary immutable `ITexture`, with top-left UVs and
 nearest filtering. Retained outputs remain unchanged after later frames, resize
 or surface release. Failed rendering preserves the previous completed image.
 Sampling an output requires a same-device import into a group with `import_images`
-enabled. An extended group with `allow_transfers` can also copy or read
+enabled. A group with `allow_transfers` can also copy or read
 the image within its transfer budget. An explicit attachment exports
 only the usages selected by the host. Imported images remain immutable.
 See [copying an imported image](GPU_RENDERING.md#copying-an-imported-image).

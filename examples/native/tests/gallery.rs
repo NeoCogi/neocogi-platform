@@ -5,20 +5,6 @@ use neocogi_platform_examples::{Application, Assembly};
 use neocogi_render_gallery::Gallery;
 use neocogi_com_sdk::NcCopyFromBufferOffset;
 
-#[cfg(not(feature = "extended-rendering"))]
-#[test]
-#[ignore = "requires a native display and graphics adapter"]
-fn compact_explains_how_to_enable_the_gallery() {
-    let mut assembly = Assembly::installed().unwrap();
-    let (platform, backend) = assembly.platform_with_backend(None, Application::Standalone).unwrap();
-    let window = platform
-        .create_window(NcCopyFromBufferOffset::new(0, b"Compact gallery diagnostic"), Gallery::SIZE)
-        .unwrap();
-    let error = Gallery::new(window, backend.name(), neocogi_render_gallery::Scene::Orbit).err().unwrap();
-    assert!(error.message.contains("--extended-rendering"), "{error:?}");
-}
-
-#[cfg(feature = "extended-rendering")]
 #[test]
 #[ignore = "requires a native display and graphics adapter"]
 fn switch_with_pending_work_and_reopen_after_dropping_the_gallery() {

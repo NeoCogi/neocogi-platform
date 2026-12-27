@@ -1,8 +1,6 @@
 //! A texture owns formatted storage. Linear transfers cannot acquire its registration.
 use super::*;
-#[cfg(feature = "extended-rendering")]
 pub(crate) mod depth;
-#[cfg(feature = "extended-rendering")]
 pub(crate) mod mip;
 
 /// One independently registered texture. Imports are immutable device images.
@@ -13,7 +11,6 @@ pub(crate) struct TextureObject<B: NativeResources> {
     storage: VersionedStorage<TextureVersion<B>>,
     /// Non-owning lookup for simultaneously captured intervals of
     /// this exact head. Never pins a slot or retains a quota charge.
-    #[cfg(feature = "extended-rendering")]
     views: Vec<LevelSelection<B>>,
     /// Public registration quota independent of retained physical contents.
     _owner: ResourceCharge,
@@ -22,7 +19,6 @@ pub(crate) struct TextureObject<B: NativeResources> {
 /// Three-component arrays use four native lanes on every backend.
 /// The suffix is the exact encoded value of one, including for sRGB
 /// (where alpha is linear). Packed color already has a native layout.
-#[cfg(feature = "extended-rendering")]
 fn expanded(format: GpuTextureFormat) -> Option<(GpuTextureFormat, &'static [u8])> {
     use GpuTextureFormat as F;
     Some(match format {
@@ -42,7 +38,6 @@ fn expanded(format: GpuTextureFormat) -> Option<(GpuTextureFormat, &'static [u8]
 }
 
 /// The device probes the physical encoding used by the upload path.
-#[cfg(feature = "extended-rendering")]
 pub(crate) fn physical_format(format: GpuTextureFormat) -> GpuTextureFormat {
     expanded(format).map_or(format, |(physical, _)| physical)
 }
@@ -50,7 +45,6 @@ pub(crate) fn physical_format(format: GpuTextureFormat) -> GpuTextureFormat {
 /// Report expansion even when the device also supports an RGB format
 /// directly. The group pays for the selected implementation.
 pub(crate) fn sampled_support(_format: GpuTextureFormat) -> GpuSupport {
-    #[cfg(feature = "extended-rendering")]
     if expanded(_format).is_some() {
         return GpuSupport::Emulated;
     }
@@ -61,14 +55,12 @@ pub(crate) fn sampled_support(_format: GpuTextureFormat) -> GpuSupport {
 /// cover the canonical payload and the complete expanded upload in one
 /// receipt, pinned through physical retirement. Each has its own limit.
 pub(super) fn slot_bytes(_desc: GpuTextureDesc, len: usize) -> Result<usize, NcStatus> {
-    #[cfg(feature = "extended-rendering")]
     if expanded(_desc.format).is_some() {
         // The canonical length is a whole number of RGB texels, each
         // containing three equally sized components.
         let physical = len.checked_add(len / 3).filter(|&n| n <= MAX_IMAGE_BYTES).ok_or(NC_E_OUT_OF_RANGE)?;
         return len.checked_add(physical).ok_or(NC_E_OUT_OF_RANGE);
     }
-    #[cfg(feature = "extended-rendering")]
     let len = len.checked_add(depth::extra(_desc, len)?).ok_or(NC_E_OUT_OF_RANGE)?;
     Ok(len)
 }
@@ -80,7 +72,6 @@ impl<B: NativeResources> TextureVersion<B> {
     pub(crate) fn upload_pixels(&self) -> Result<(GpuTextureDesc, std::borrow::Cow<'_, [u8]>), String> {
         use std::borrow::Cow;
         let pixels = self.pixels().ok_or("imported image has no upload bytes")?;
-        #[cfg(feature = "extended-rendering")]
         if let Some((format, alpha)) = expanded(self.desc.format) {
             let desc = GpuTextureDesc { format, ..self.desc };
             let width = 3 * alpha.len();
@@ -94,11 +85,11 @@ impl<B: NativeResources> TextureVersion<B> {
             debug_assert_eq!(bytes.len(), size);
             return Ok((desc, Cow::Owned(bytes)));
         }
-        #[cfg(all(feature = "extended-rendering", any(feature = "glow", feature = "webgl")))]
+        #[cfg(any(feature = "glow", feature = "webgl"))]
         if self.desc.format == GpuTextureFormat::Depth24Unorm {
             return Ok((self.desc, Cow::Owned(depth::normalized_words(pixels)?)));
         }
-        #[cfg(all(feature = "extended-rendering", feature = "vulkan"))]
+        #[cfg(feature = "vulkan")]
         {
             let size = depth::extra(self.desc, pixels.len()).map_err(|e| e.to_string())?;
             if size > 0 {
@@ -120,14 +111,11 @@ pub(crate) fn texture_bytes(desc: GpuTextureDesc, supplied: bool) -> Result<usiz
     let bytes = desc.texture_bytes(MAX_IMAGE_BYTES as u64)?;
     // Wider encodings and shapes have a checked CPU representation,
     // but need matching storage and shader support before sampling.
-    if !sampled_format(desc.format, desc.dimension, 1)
-        || (!cfg!(feature = "extended-rendering") && desc.usage != GpuTextureUsage::SAMPLED)
-        || (!cfg!(feature = "extended-rendering") && desc.mip_count != 1)
-    {
+    if !sampled_format(desc.format, desc.dimension, 1) {
         return Err(RENDER_E_UNSUPPORTED);
     }
     slot_bytes(desc, bytes as usize)?;
-    if cfg!(feature = "extended-rendering") && desc.update == GpuBufferUpdate::Device {
+    if desc.update == GpuBufferUpdate::Device {
         if supplied {
             return Err(NC_E_INVALID_ARG);
         }
@@ -143,12 +131,10 @@ pub(crate) fn texture_bytes(desc: GpuTextureDesc, supplied: bool) -> Result<usiz
 /// A specific device must also pass the native encoding probe. Multibyte
 /// and packed components require a little-endian host.
 pub(crate) fn sampled_format(format: GpuTextureFormat, dimension: GpuTextureDimension, samples: u32) -> bool {
-    if samples != 1 || (!cfg!(feature = "extended-rendering") && dimension != GpuTextureDimension::D2) {
+    if samples != 1 {
         return false;
     }
-    if !cfg!(feature = "extended-rendering") {
-        return matches!(format, GpuTextureFormat::Rgba8Unorm | GpuTextureFormat::Rgba8Srgb);
-    }
+
     let Ok(info) = format.info() else { return false };
     if dimension.0 > GpuTextureDimension::D2Array.0 || (dimension == GpuTextureDimension::D3 && info.compressed()) {
         return false;
@@ -162,14 +148,13 @@ pub(crate) fn sampled_format(format: GpuTextureFormat, dimension: GpuTextureDime
 }
 /// True only for a valid compressed image whose last block is partial.
 /// Such extents can occur at any mip, including a strict subrange base.
-#[cfg(feature = "extended-rendering")]
 pub(crate) fn partial_blocks(desc: GpuTextureDesc) -> bool {
     desc.format
         .info()
         .is_ok_and(|info| !desc.width.is_multiple_of(info.block[0]) || !desc.height.is_multiple_of(info.block[1]))
 }
 
-#[cfg(all(feature = "extended-rendering", feature = "wgpu"))]
+#[cfg(feature = "wgpu")]
 impl<B: NativeResources> TextureVersion<B> {
     /// A restricted interval starting on a partial block cannot become
     /// its own wgpu allocation. Upload the original aligned prefix through
@@ -197,13 +182,7 @@ impl<B: NativeResources> TextureVersion<B> {
 /// of the eventual pipeline and its stage-local expected type.
 pub(crate) fn sampled_type(desc: GpuTextureDesc, view: GpuTextureView, state: GpuSamplerDesc) -> Result<GpuSampledType, NcStatus> {
     let compare = matches!(state.compare, neocogi_com_sdk::ComOption::Some(_));
-    if !cfg!(feature = "extended-rendering") {
-        // Creation and import only admit RGBA8 2D color in this profile.
-        if compare {
-            return Err(NC_E_INVALID_ARG);
-        }
-        return Ok(GpuSampledType::FLOAT_2D);
-    }
+
     use GpuTextureClass as Class;
     let info = desc.format.info()?;
     let sample = match (info.class, compare) {
@@ -245,7 +224,6 @@ impl<B: NativeResources> TextureObject<B> {
             reservation,
             || {
                 let (bytes, charge) = buffer::initial_bytes(domain, len, reservation, desc.update, source)?;
-                #[cfg(feature = "extended-rendering")]
                 depth::validate(desc.format, bytes.as_slice())?;
                 Ok(TextureVersion {
                     core: domain.target.core.clone(),
@@ -262,7 +240,6 @@ impl<B: NativeResources> TextureObject<B> {
         Ok(Self {
             domain: domain.clone(),
             storage,
-            #[cfg(feature = "extended-rendering")]
             views: Vec::new(),
             _owner: owner,
         })
@@ -273,7 +250,6 @@ impl<B: NativeResources> TextureObject<B> {
         Self {
             domain,
             storage: VersionedStorage::immutable(value),
-            #[cfg(feature = "extended-rendering")]
             views: Vec::new(),
             _owner: owner,
         }
@@ -285,7 +261,6 @@ impl<B: NativeResources> TextureObject<B> {
     }
     /// A device write builds an isolated canonical version first. Only
     /// storage whose complete contents are known can use this path.
-    #[cfg(feature = "extended-rendering")]
     pub(crate) fn copy_candidate(&self, write: impl FnOnce(&mut [u8]) -> Result<(), NcStatus>) -> Result<(usize, Rc<TextureVersion<B>>), NcStatus> {
         let (slot, key) = self.storage.reserve_device()?;
         let previous = self.texture()?;
@@ -310,7 +285,6 @@ impl<B: NativeResources> TextureObject<B> {
 
     /// Change the visible revision only after queue acceptance. Existing
     /// views still pin the old charge independently of this weak lookup.
-    #[cfg(feature = "extended-rendering")]
     pub(crate) fn install_copy(&mut self, slot: usize, previous: &TextureVersion<B>, value: Rc<TextureVersion<B>>) {
         self.storage.install_device(slot, &previous.charge, value);
         self.views.clear();
@@ -320,10 +294,7 @@ impl<B: NativeResources> TextureObject<B> {
     pub(crate) fn upload(&mut self, upload: TextureUpload) -> Result<(), NcStatus> {
         self.domain.ensure_open()?;
         self.storage.patch(&self.domain.account, |dest| {
-            #[cfg(feature = "extended-rendering")]
             let slices = upload.slices;
-            #[cfg(not(feature = "extended-rendering"))]
-            let slices = 1;
             for z in 0..slices {
                 let (first, target) = upload.offsets(z);
                 for row in 0..upload.rows {
@@ -335,7 +306,6 @@ impl<B: NativeResources> TextureObject<B> {
         })?;
         // Only a successful mutation replaces the head. Live recorded
         // selections still own their original version and its charge.
-        #[cfg(feature = "extended-rendering")]
         self.views.clear();
         Ok(())
     }
@@ -360,20 +330,15 @@ pub(crate) struct TextureUpload {
     /// Number of block rows per slice.
     rows: usize,
     /// Number of adjacent volume slices or image layers.
-    #[cfg(feature = "extended-rendering")]
     slices: usize,
     /// Strides between consecutive slices in the source and destination.
-    #[cfg(feature = "extended-rendering")]
     slice_pitches: (usize, usize),
 }
 impl TextureUpload {
     /// Both spans fit checked allocations. A row or slice pitch can
     /// exceed usize only when there is no advance along that axis.
     fn offsets(&self, _z: usize) -> (usize, usize) {
-        #[cfg(feature = "extended-rendering")]
-        return (self.first + _z * self.slice_pitches.0, self.target + _z * self.slice_pitches.1);
-        #[cfg(not(feature = "extended-rendering"))]
-        (self.first, self.target)
+        (self.first + _z * self.slice_pitches.0, self.target + _z * self.slice_pitches.1)
     }
 
     /// Check complete rectangular extents and pitches in constant time. The
@@ -389,9 +354,7 @@ impl TextureUpload {
         if !domain.permissions.write_resources || !matches!(desc.update, GpuBufferUpdate::Dynamic | GpuBufferUpdate::Streamed) {
             return Err(RENDER_E_PERMISSION);
         }
-        #[cfg(feature = "extended-rendering")]
         let footprint = desc.footprint(region, layout)?;
-        #[cfg(feature = "extended-rendering")]
         let (width, rows, end, target, target_pitch) = (
             footprint.row_data,
             u64::from(footprint.rows),
@@ -399,31 +362,6 @@ impl TextureUpload {
             footprint.texture_offset as usize,
             footprint.texture_row_bytes as usize,
         );
-        // The compact provider admits one uncompressed two-dimensional
-        // RGBA8 level. Keep the full format table out of this build.
-        #[cfg(not(feature = "extended-rendering"))]
-        let (width, rows, end, target, target_pitch) = {
-            if region.mip != 0 || region.z != 0 || region.depth != 1 || region.width == 0 || region.height == 0 {
-                return Err(NC_E_INVALID_ARG);
-            }
-            if region.x.checked_add(region.width).is_none_or(|end| end > desc.width) || region.y.checked_add(region.height).is_none_or(|end| end > desc.height)
-            {
-                return Err(NC_E_OUT_OF_RANGE);
-            }
-            let width = u64::from(region.width) * 4;
-            let rows = u64::from(region.height);
-            let full = layout.row_bytes.checked_mul(rows).ok_or(NC_E_OUT_OF_RANGE)?;
-            if layout.row_bytes < width || layout.slice_bytes < full {
-                return Err(NC_E_INVALID_ARG);
-            }
-            let end = layout
-                .offset
-                .checked_add(full - layout.row_bytes)
-                .and_then(|n| n.checked_add(width))
-                .ok_or(NC_E_OUT_OF_RANGE)?;
-            let pitch = desc.width as usize * 4;
-            (width, rows, end, region.y as usize * pitch + region.x as usize * 4, pitch)
-        };
         if end > MAX_BUFFER_BYTES as u64 {
             return Err(NC_E_OUT_OF_RANGE);
         }
@@ -437,7 +375,6 @@ impl TextureUpload {
         let charge = domain.account.bytes(size as usize)?;
         let mut bytes = zeroed(size as usize)?;
         read_bytes(Some(domain), source, &mut bytes)?;
-        #[cfg(feature = "extended-rendering")]
         if matches!(desc.format.info()?.class, GpuTextureClass::Depth | GpuTextureClass::DepthStencil) {
             // Pitched padding belongs to the source, not to the image.
             // Validate all active texels before storage selection.
@@ -454,9 +391,7 @@ impl TextureUpload {
             first: layout.offset as usize,
             pitch: layout.row_bytes as usize,
             target,
-            #[cfg(feature = "extended-rendering")]
             slices: region.depth as usize,
-            #[cfg(feature = "extended-rendering")]
             slice_pitches: (layout.slice_bytes as usize, footprint.texture_slice_bytes as usize),
             target_pitch,
             width: width as usize,
@@ -467,7 +402,6 @@ impl TextureUpload {
 
 /// Weak cache entry for a subrange. Its native allocation is shared
 /// across slots, stages and blocks while any capture is still live.
-#[cfg(feature = "extended-rendering")]
 struct LevelSelection<B: NativeResources> {
     /// First logical storage level. Combined with the selected count
     /// this uniquely identifies the contiguous mip payload.
@@ -477,7 +411,6 @@ struct LevelSelection<B: NativeResources> {
     version: Weak<TextureVersion<B>>,
 }
 
-#[cfg(feature = "extended-rendering")]
 impl<B: NativeResources> ResourceManager<B> {
     /// Capture the exact current revision with levels relative to a new
     /// base. Native drivers reupload only this interval from the shared

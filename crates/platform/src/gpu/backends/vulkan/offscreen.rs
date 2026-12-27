@@ -97,13 +97,8 @@ impl Offscreen {
             return Err("offscreen Vulkan submission is unavailable after an unfinished frame".into());
         }
         let signature = generic::Signature::single(vk::Format::R8G8B8A8_UNORM, None);
-        #[cfg(feature = "extended-rendering")]
         let signature = output.colors.as_ref().map_or(signature, generic::Signature::colors);
-        #[cfg(not(feature = "extended-rendering"))]
-        let clears = [clear];
-        #[cfg(feature = "extended-rendering")]
         let mut clears = [clear; 5];
-        #[cfg(feature = "extended-rendering")]
         if let Some(colors) = &output.colors {
             // Clear values are indexed by dense framebuffer attachment, not
             // by fragment location. Load slots still occupy one entry each.
@@ -128,7 +123,6 @@ impl Offscreen {
         let mut pending = Vec::new();
         pending.try_reserve_exact(blocks.len()).map_err(|error| error.to_string())?;
         pending.extend(blocks.iter().cloned());
-        #[cfg(feature = "extended-rendering")]
         let blit = output
             .colors
             .as_ref()
@@ -156,7 +150,6 @@ impl Offscreen {
                 )
                 .map_err(|e| format!("begin offscreen commands: {e:?}"))?;
             let pass = self.render_pass;
-            #[cfg(feature = "extended-rendering")]
             let pass = if let Some(colors) = &output.colors {
                 for (image, init) in colors.images.iter().zip(&colors.init) {
                     if let (Some(image), Some(init)) = (image, init)
@@ -181,7 +174,6 @@ impl Offscreen {
             } else {
                 pass
             };
-            #[cfg(feature = "extended-rendering")]
             if let Some(pool) = blocks.iter().find_map(PreparedBlock::query_pool) {
                 pool.reset(self.command_buffer);
             }
@@ -216,11 +208,9 @@ impl Offscreen {
         // SAFETY: Recording began above and every admitted block left this render pass active.
         unsafe {
             device.cmd_end_render_pass(self.command_buffer);
-            #[cfg(feature = "extended-rendering")]
             if let Some(pool) = blocks.iter().find_map(PreparedBlock::query_pool) {
                 pool.feedback.finish(self.command_buffer);
             }
-            #[cfg(feature = "extended-rendering")]
             if let Some((depth, transfer, regions)) = blit {
                 blit_depth(device, self.command_buffer, depth, transfer, &regions);
             }
@@ -283,7 +273,6 @@ impl Drop for Offscreen {
 /// These images must belong to the recording command buffer's device.
 /// The destination is unpublished. All inputs are in shader-read layout
 /// and retained by the submitted OutputState. Bounds were checked at issue.
-#[cfg(feature = "extended-rendering")]
 unsafe fn initialize(device: &ash::Device, command: vk::CommandBuffer, image: &Image, previous: &Image, size: vk::Extent2D, aspect: vk::ImageAspectFlags) {
     use vk::{PipelineStageFlags as Stage, AccessFlags as Access, ImageLayout as Layout};
     let range = vk::ImageSubresourceRange::default().aspect_mask(aspect).level_count(1).layer_count(1);
@@ -344,7 +333,6 @@ unsafe fn initialize(device: &ash::Device, command: vk::CommandBuffer, image: &I
 
 /// Convert each bounded rectangle before beginning native recording.
 /// Source endpoints encode both flips. All tiles refer to the same plane.
-#[cfg(feature = "extended-rendering")]
 fn depth_regions(depth: &crate::gpu::blit::DepthTarget<Image>, transfer: &crate::gpu::blit::DepthBlit<Image>) -> Result<Vec<vk::ImageBlit>> {
     let mut result = Vec::new();
     let tiles = transfer.regions();
@@ -375,7 +363,6 @@ fn depth_regions(depth: &crate::gpu::blit::DepthTarget<Image>, transfer: &crate:
 /// The command buffer belongs to this device, outside a render pass.
 /// Both images are distinct, format-compatible and retained by the
 /// submitted output. Both are in shader-read layout on this queue.
-#[cfg(feature = "extended-rendering")]
 unsafe fn blit_depth(
     device: &ash::Device,
     command: vk::CommandBuffer,

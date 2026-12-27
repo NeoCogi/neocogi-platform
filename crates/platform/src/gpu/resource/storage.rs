@@ -47,7 +47,6 @@ pub(super) struct VersionedStorage<T> {
     /// A device-authored head can have at most two older revisions. A weak
     /// receipt observes both logical captures and native retirement packets
     /// without keeping either one alive or preventing storage reclamation.
-    #[cfg(feature = "extended-rendering")]
     previous: [Weak<ByteCharge>; STREAM_SLOTS - 1],
 }
 
@@ -69,7 +68,6 @@ impl<T: Version> VersionedStorage<T> {
             GpuBufferUpdate::Dynamic if T::LINEAR => STREAM_SLOTS,
             GpuBufferUpdate::Dynamic => 2,
             GpuBufferUpdate::Streamed => STREAM_SLOTS,
-            #[cfg(feature = "extended-rendering")]
             GpuBufferUpdate::Device => 1,
             _ => return Err(NC_E_INVALID_ARG),
         };
@@ -90,7 +88,6 @@ impl<T: Version> VersionedStorage<T> {
             update,
             slots,
             current: 0,
-            #[cfg(feature = "extended-rendering")]
             previous: Default::default(),
         })
     }
@@ -101,7 +98,6 @@ impl<T: Version> VersionedStorage<T> {
             update: GpuBufferUpdate::Static,
             slots: vec![value],
             current: 0,
-            #[cfg(feature = "extended-rendering")]
             previous: Default::default(),
         }
     }
@@ -118,7 +114,6 @@ impl<T: Version> VersionedStorage<T> {
 
     /// Select a free history slot before allocating the next version. An
     /// independent native use can still hold its charge after CPU expiry.
-    #[cfg(feature = "extended-rendering")]
     pub(super) fn reserve_device(&self) -> Result<(usize, ContentKey), NcStatus> {
         if self.update != GpuBufferUpdate::Device {
             return Err(RENDER_E_PERMISSION);
@@ -131,7 +126,6 @@ impl<T: Version> VersionedStorage<T> {
 
     /// Install the preallocated replacement only after acceptance. The queue
     /// pins the old version independently until native completion.
-    #[cfg(feature = "extended-rendering")]
     pub(super) fn install_device(&mut self, slot: usize, old: &Rc<ByteCharge>, version: Rc<T>) {
         debug_assert_eq!(self.update, GpuBufferUpdate::Device);
         debug_assert_eq!(self.previous[slot].strong_count(), 0);
@@ -235,7 +229,6 @@ impl Shadow {
     }
 
     /// Conversion caches follow the current edit independently of draw captures.
-    #[cfg(feature = "extended-rendering")]
     pub(super) fn key(&self) -> ContentKey {
         self.key
     }

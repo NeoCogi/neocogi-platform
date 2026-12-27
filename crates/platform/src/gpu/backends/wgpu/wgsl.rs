@@ -7,10 +7,8 @@ use neocogi_platform_contracts::render::abi::GpuShaderStage;
 
 use std::collections::BTreeSet;
 
-#[cfg(feature = "extended-rendering")]
 #[path = "interstage.rs"]
 mod interstage;
-#[cfg(feature = "extended-rendering")]
 #[path = "math.rs"]
 mod math;
 /// Native helpers must be ordered by semantic type, independently of
@@ -18,17 +16,14 @@ mod math;
 #[derive(Default)]
 struct Wgsl {
     /// Empty for the ordinary direct stage signature.
-    #[cfg(feature = "extended-rendering")]
     layout: crate::render::compiler::variant::Layout,
     /// WGSL shift operators and types used by the selected functions, in deterministic order.
     shift_helpers: BTreeSet<(Binary, Ty)>,
     /// Typed WGSL identities required after expansion of selected functions.
     runtime_helpers: BTreeSet<Ty>,
     /// Emit each binary16 helper once, only for programs which use it.
-    #[cfg(feature = "extended-rendering")]
     pack_half: bool,
     /// Unpack works independently of pack on downlevel adapters.
-    #[cfg(feature = "extended-rendering")]
     unpack_half: bool,
 }
 
@@ -44,7 +39,6 @@ pub(crate) fn emit(
 }
 /// Encode only after the selected arena has passed structural and semantic checks.
 fn encode(view: ProgramView<'_>, limit: usize, _layout: crate::render::compiler::variant::Layout) -> Result<String, CompileError> {
-    #[cfg(feature = "extended-rendering")]
     {
         // WGSL supports integer loads and size queries. It has no
         // sampler overload for a signed or unsigned color texture.
@@ -67,11 +61,7 @@ fn encode(view: ProgramView<'_>, limit: usize, _layout: crate::render::compiler:
             return Err(CompileError::Invalid("WGSL fragment shaders cannot read point_coord".into()));
         }
     }
-    let wgsl = Wgsl {
-        #[cfg(feature = "extended-rendering")]
-        layout: _layout,
-        ..Default::default()
-    };
+    let wgsl = Wgsl { layout: _layout, ..Default::default() };
     Writer::emit(&super::writer::Context::new(view)?, limit, wgsl)
 }
 impl Dialect for Writer<'_, Wgsl> {
@@ -141,20 +131,17 @@ impl Dialect for Writer<'_, Wgsl> {
             for (j, field) in self.m.members(i as usize).iter().enumerate() {
                 let declaration = self.decl(self.m.ty(field.type_id), &format!("m{j}"));
                 let binding = self.m.field(field.type_id, field.binding.into()).binding;
-                #[cfg(feature = "extended-rendering")]
                 let binding = if self.wrapped() { None } else { binding };
                 self.line(format!("{}{declaration},", Self::attribute(&binding)));
             }
             self.line("}");
         }
-        #[cfg(feature = "extended-rendering")]
         if self.m.has_textures() || self.m.view.reads_builtin(ProgramBuiltinIo::DepthRange) {
             let group = if self.m.view.header().stage == GpuShaderStage::Vertex { 1 } else { 3 };
             let slot = crate::gpu::resource::metadata::SLOT;
             self.line("struct NcMetadata { levels: array<vec4<u32>,4>, swizzle: array<vec4<u32>,4>, depth: vec4<f32>, }");
             self.line(format!("@group({group}) @binding({slot}) var<uniform> nc_meta: NcMetadata;"));
         }
-        #[cfg(feature = "extended-rendering")]
         if self.m.has_textures() {
             self.channel_functions();
         }
@@ -165,7 +152,7 @@ impl Dialect for Writer<'_, Wgsl> {
             let group = if r.stage == GpuShaderStage::Vertex { 0 } else { 2 };
             if let Ty::Texture(sampled, _) = ty {
                 let scalar = self.scalar(super::writer::sample_scalar(*sampled));
-                let dimension = if cfg!(feature = "extended-rendering") {
+                let dimension = {
                     use crate::render::abi::GpuTextureDimension as D;
                     match sampled.dimension {
                         D::D3 => "3d",
@@ -173,8 +160,6 @@ impl Dialect for Writer<'_, Wgsl> {
                         D::Cube => "cube",
                         _ => "2d",
                     }
-                } else {
-                    "2d"
                 };
                 use crate::render::abi::GpuSampleType as S;
                 let texture = match sampled.sample {
@@ -193,15 +178,12 @@ impl Dialect for Writer<'_, Wgsl> {
         }
     }
     fn finish(&mut self, _entry: ProgramFunction) {
-        #[cfg(feature = "extended-rendering")]
         if self.wrapped() {
             self.entry_wrapper(_entry);
         }
-        #[cfg(feature = "extended-rendering")]
         if self.dialect.pack_half {
             self.line(include_str!("pack_half.wgsl"));
         }
-        #[cfg(feature = "extended-rendering")]
         if self.dialect.unpack_half {
             self.line(include_str!("unpack_half.wgsl"));
         }
@@ -227,7 +209,6 @@ impl Dialect for Writer<'_, Wgsl> {
         }
     }
     fn signature(&mut self, f: ProgramFunction, entry: bool) {
-        #[cfg(feature = "extended-rendering")]
         let entry = entry && !self.wrapped();
         let index = f.symbol_ordinal;
         let attr = |binding: &Option<Binding>| if entry { Self::attribute(binding) } else { String::new() };
@@ -275,9 +256,7 @@ impl Dialect for Writer<'_, Wgsl> {
         if let Texture(op) = op {
             return self.texture(op, args, ty, &a);
         }
-        #[cfg(feature = "extended-rendering")]
         let mut a = a;
-        #[cfg(feature = "extended-rendering")]
         {
             if op == Mix && self.m.result(args[2]).scalar() == Some(Scalar::Bool) {
                 return format!("select({}, {}, {})", a[0], a[1], a[2]);
@@ -304,9 +283,7 @@ impl Dialect for Writer<'_, Wgsl> {
             return format!("select({}, {}, {})", a[0], a[1], a[2]);
         }
         let name = match op {
-            #[cfg(feature = "extended-rendering")]
             Math(op) => return self.math(op, args, ty, a),
-            #[cfg(feature = "extended-rendering")]
             Modf => {
                 let value = self.inferred(format!("modf({})", a[0]));
                 return format!("{}({value}.fract, {value}.whole)", self.ty(ty));
@@ -362,11 +339,9 @@ impl Writer<'_, Wgsl> {
                     BuiltinIo::VertexIndex => "vertex_index",
                     BuiltinIo::InstanceIndex => "instance_index",
                     BuiltinIo::FrontFacing => "front_facing",
-                    #[cfg(feature = "extended-rendering")]
                     BuiltinIo::FragDepth => "frag_depth",
                     // Unused structure members can carry declarations for a
                     // different entry. The selected entry was checked in encode.
-                    #[cfg(feature = "extended-rendering")]
                     BuiltinIo::PointSize | BuiltinIo::PointCoord | BuiltinIo::DepthRange => return String::new(),
                 }
             ),
@@ -398,7 +373,6 @@ impl Writer<'_, Wgsl> {
 /// WGSL has no depth gradient or bias overload. Its explicit comparison
 /// level is fixed to zero and raw depth takes an integer level. Keep an
 /// exact subset without silently changing the source's LOD calculation.
-#[cfg(feature = "extended-rendering")]
 fn validate_depth_reads(rows: &neocogi_platform_contracts::render::shader::ast::ProgramTables) -> Result<(), CompileError> {
     use crate::render::abi::GpuSampleType as S;
     for expr in &rows.expressions {

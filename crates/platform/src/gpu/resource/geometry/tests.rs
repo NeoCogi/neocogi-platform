@@ -898,7 +898,6 @@ fn maximum_disabled_restart_index_survives_physical_conversion() {
 }
 
 /// Decode just the submitted slice. Prefix and tail capacity stay private.
-#[cfg(feature = "extended-rendering")]
 fn physical(gpu: &mut Fixture, mesh: &ComBox<IGpuGeometryAbi>, ordinal: u32) -> Vec<u32> {
     let (range, binding) = gpu.tables().geometries.get(mesh.as_com_ref()).unwrap().capture(ordinal, 1).unwrap();
     let DrawRange::Indices { first, count, .. } = range else {
@@ -923,7 +922,6 @@ fn physical(gpu: &mut Fixture, mesh: &ComBox<IGpuGeometryAbi>, ordinal: u32) -> 
 
 /// Use the real encoder thunks over all source widths, with and without
 /// splitting. The odd strip triangle must keep its winding and last vertex.
-#[cfg(feature = "extended-rendering")]
 #[test]
 fn declared_widths_and_modes_assemble_the_same_primitives() {
     use GpuPrimitiveTopology as T;
@@ -979,7 +977,6 @@ fn declared_widths_and_modes_assemble_the_same_primitives() {
 
 /// Joining overlapping strips changes counts and parity. Earlier recordings
 /// retain the old bytes, while failed or busy patches keep the active table.
-#[cfg(feature = "extended-rendering")]
 #[test]
 fn restart_patches_preserve_prior_versions_and_recompile_intersections() {
     use crate::render::geometry::update_indices;
@@ -1055,7 +1052,6 @@ fn restart_patches_preserve_prior_versions_and_recompile_intersections() {
 
 /// Implicit vertex numbers must survive lowering. Bound total expansion
 /// across overlapping ranges before any native storage is reserved.
-#[cfg(feature = "extended-rendering")]
 #[test]
 fn direct_loops_use_original_numbers_and_sum_overlapping_ranges() {
     let (mut gpu, _owner, r) = setup(true);

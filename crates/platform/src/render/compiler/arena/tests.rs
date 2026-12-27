@@ -227,7 +227,6 @@ fn array_interning_preserves_element_identity() {
 /// Program tables carry an array declaration and constant references.
 /// The writer must reject out-of-range elements even when their resource
 /// IDs, expression result types and all bulk transfer lengths are valid.
-#[cfg(feature = "extended-rendering")]
 #[test]
 fn texture_array_admission_checks_declarations_and_every_element() {
     let source = crate::render::shader::testing::array_source(13);
@@ -239,7 +238,6 @@ fn texture_array_admission_checks_declarations_and_every_element() {
     drop(program);
     assert_eq!(header.resource_count, 3);
     assert!(ProgramView::new(header, &t).is_ok());
-    assert!(ProgramView::for_writer(header, &t, false).is_err());
     let kind = t.resources[0].type_id.index as usize;
     assert_eq!(
         t.types[kind].kind,
@@ -319,7 +317,6 @@ fn texture_array_admission_checks_declarations_and_every_element() {
 /// The sixteenth parameter and locals past it must retain their ranks
 /// across a mix of texture and non-texture parameters. Unused image
 /// arguments have no value reads, but unused numeric arguments still do.
-#[cfg(feature = "extended-rendering")]
 #[test]
 fn opaque_formals_leave_only_concrete_references_in_program_tables() {
     let s = "(module (texture unused fragment 0) (texture images fragment 1 3)
@@ -357,7 +354,6 @@ fn opaque_formals_leave_only_concrete_references_in_program_tables() {
 
 /// Foreign program rows must retain the literal offset representation
 /// even if the source compiler's lexical constant proof was skipped.
-#[cfg(feature = "extended-rendering")]
 #[test]
 fn texture_offset_cannot_be_replaced_by_a_dynamic_or_out_of_bounds_lane() {
     let source = "(module (texture image fragment 0)
@@ -369,7 +365,6 @@ fn texture_offset_cannot_be_replaced_by_a_dynamic_or_out_of_bounds_lane() {
     let program: ComArc<IShaderProgramV2Abi> = ComArc::new(selected);
     let (header, mut t) = ProgramTables::read(&program).unwrap();
     ProgramView::new(header, &t).unwrap();
-    assert!(ProgramView::for_writer(header, &t, false).is_err());
     let args = t
         .expressions
         .iter()
@@ -396,7 +391,6 @@ fn texture_offset_cannot_be_replaced_by_a_dynamic_or_out_of_bounds_lane() {
 
 /// A separately supplied V2 table cannot enable implicit LOD in a
 /// divergent branch, fabricate gradient types or bypass profile checks.
-#[cfg(feature = "extended-rendering")]
 #[test]
 fn texture_operands_and_fragment_control_are_rechecked_at_import() {
     let source = "(module (texture image fragment 0)
@@ -408,7 +402,6 @@ fn texture_operands_and_fragment_control_are_rechecked_at_import() {
     let program: ComArc<IShaderProgramV2Abi> = ComArc::new(selected);
     let (header, mut t) = ProgramTables::read(&program).unwrap();
     ProgramView::new(header, &t).unwrap();
-    assert!(ProgramView::for_writer(header, &t, false).is_err());
     let mut probes = 0;
     for (i, e) in t.expressions.clone().iter().enumerate() {
         match e.kind {
@@ -487,8 +480,6 @@ fn checked_and_imported_operation_signatures_agree() {
         ("(A p)", "(B p)"),
         ("(A p)", "(A q)"),
         ("choice 0.0", "choice 1u"),
-        #[cfg(not(feature = "extended-rendering"))]
-        ("choice 0.0", "choice 1.0"),
     ] {
         let text = s.replace(old, invalid);
         assert!(Module::validate(&syntax::parse(&text).unwrap()).is_err(), "{invalid}");
@@ -497,7 +488,6 @@ fn checked_and_imported_operation_signatures_agree() {
 
 /// Statement calls own their argument occurrences and may reach only
 /// preceding, void, type-compatible helpers. Check the bulk ABI first.
-#[cfg(feature = "extended-rendering")]
 #[test]
 fn void_statement_calls_check_each_structural_and_type_edge() {
     let s = "(module
@@ -511,7 +501,6 @@ fn void_statement_calls_check_each_structural_and_type_edge() {
     let program: ComArc<IShaderProgramV2Abi> = ComArc::new(program);
     let (header, mut t) = ProgramTables::read(&program).unwrap();
     ProgramView::new(header, &t).unwrap();
-    assert!(ProgramView::for_writer(header, &t, false).is_err());
     let entry = t.functions[header.entry.index as usize];
     assert_eq!(t.kind(entry.result_type), ProgramType::Void);
     assert_eq!(entry.body.count, 4);
@@ -565,7 +554,6 @@ fn void_statement_calls_check_each_structural_and_type_edge() {
 
 /// An imported call may hide a newly introduced discard. Recompute
 /// control effects from the rows even when every type and edge still fits.
-#[cfg(feature = "extended-rendering")]
 #[test]
 fn imported_discard_changes_control_after_the_call() {
     for (stage, body, admitted) in [
@@ -604,7 +592,6 @@ fn imported_discard_changes_control_after_the_call() {
 
 /// A forged argument preserves the expression types, row counts and
 /// declared resources but changes the predicate inside a void helper.
-#[cfg(feature = "extended-rendering")]
 #[test]
 fn imported_uniform_control_depends_on_actual_arguments() {
     let source = "(module
@@ -627,7 +614,6 @@ fn imported_uniform_control_depends_on_actual_arguments() {
 
 /// Rechecking the imported rows also enforces single ownership of every
 /// operand and statement added by structured control lowering.
-#[cfg(feature = "extended-rendering")]
 #[test]
 fn switch_selector_and_iteration_actions_have_one_occurrence() {
     let source = "(module
@@ -657,7 +643,6 @@ fn switch_selector_and_iteration_actions_have_one_occurrence() {
 /// Check the generated COM program after normalization, optimization and
 /// selection. No writable path crosses the call and the nested index helper
 /// must occur only once despite input and output uses of its result.
-#[cfg(feature = "extended-rendering")]
 #[test]
 fn output_arguments_are_snapshots_and_ordered_stores() {
     let source = "(module
@@ -726,7 +711,6 @@ fn output_arguments_are_snapshots_and_ordered_stores() {
 
 /// The generated ordinal range is private even at the top of the type
 /// table. A helper can disappear after expansion while its record survives.
-#[cfg(feature = "extended-rendering")]
 #[test]
 fn output_arguments_use_only_their_owners_reserved_structure() {
     let source = "(module
@@ -755,7 +739,6 @@ fn output_arguments_use_only_their_owners_reserved_structure() {
 
 /// Admission must reject an unsupported tag, incorrect result or missing
 /// runtime marker even when every other transferred row is well-formed.
-#[cfg(feature = "extended-rendering")]
 #[test]
 fn extended_math_rechecks_the_wire_contract() {
     let source = "(module (fragment fs () (returns vec4 (location 0)) (return (sinh (vec4 1.0)))))";
@@ -763,7 +746,6 @@ fn extended_math_rechecks_the_wire_contract() {
     let selected = select::freeze(&optimize::run(&checked.rows).unwrap(), 0, GpuShaderStage::Fragment, "fs").unwrap();
     let (header, mut t) = ProgramTables::read(&ComArc::<IShaderProgramV2Abi>::new(selected)).unwrap();
     ProgramView::new(header, &t).unwrap();
-    assert_eq!(ProgramView::for_writer(header, &t, false).err(), Some(NC_E_INVALID_ARG));
     let i = t.expressions.iter().position(|e| matches!(e.kind, ProgramExprKind::Builtin { .. })).unwrap();
     let ProgramExprKind::Builtin { args, .. } = t.expressions[i].kind else {
         unreachable!()
@@ -780,7 +762,6 @@ fn extended_math_rechecks_the_wire_contract() {
 /// Private modf records occupy their own domain, independent of helper
 /// and source declarations. Mutating a same-shaped ordinary result into
 /// an intrinsic result must fail before writer dispatch.
-#[cfg(feature = "extended-rendering")]
 #[test]
 fn modf_result_requires_the_exact_private_type() {
     let source = "(module
@@ -793,7 +774,6 @@ fn modf_result_requires_the_exact_private_type() {
     let selected = select::freeze(&optimize::run(&checked.rows).unwrap(), 0, GpuShaderStage::Fragment, "fs").unwrap();
     let (header, mut t) = ProgramTables::read(&ComArc::<IShaderProgramV2Abi>::new(selected)).unwrap();
     ProgramView::new(header, &t).unwrap();
-    assert_eq!(ProgramView::for_writer(header, &t, false).err(), Some(NC_E_INVALID_ARG));
     let i = t
         .expressions
         .iter()
@@ -816,8 +796,7 @@ fn modf_result_requires_the_exact_private_type() {
 }
 
 /// An imported scalar depth is only legal on a fragment result. Reject
-/// wrong directions and compact profiles before writer dispatch.
-#[cfg(feature = "extended-rendering")]
+/// wrong directions before writer dispatch.
 #[test]
 fn fragment_depth_is_recomputed_from_selected_bindings() {
     let source = "(module (fragment fs ((x f32 (location 0))) (returns f32 (builtin frag_depth)) (return x)))";
@@ -827,7 +806,6 @@ fn fragment_depth_is_recomputed_from_selected_bindings() {
     let view = ProgramView::new(header, &t).unwrap();
     assert!(view.writes_builtin(ProgramBuiltinIo::FragDepth));
     assert!(!view.writes_builtin(ProgramBuiltinIo::Position));
-    assert_eq!(ProgramView::for_writer(header, &t, false).err(), Some(NC_E_INVALID_ARG));
     let input = t.locals[0].binding;
     t.locals[0].binding = t.functions[0].result_binding;
     assert_eq!(ProgramView::new(header, &t).err(), Some(NC_E_INVALID_ARG));
@@ -842,7 +820,6 @@ fn fragment_depth_is_recomputed_from_selected_bindings() {
 
 /// Recheck occupied output spans on the independent V2 reader. The
 /// tag and type are valid, only the end of the range is out of bounds.
-#[cfg(feature = "extended-rendering")]
 #[test]
 fn sparse_fragment_colors_reject_an_array_past_the_last_attachment() {
     let source = "(module
@@ -852,7 +829,6 @@ fn sparse_fragment_colors_reject_an_array_past_the_last_attachment() {
     let selected = select::freeze(&optimize::run(&checked.rows).unwrap(), 0, GpuShaderStage::Fragment, "fs").unwrap();
     let (header, mut t) = ProgramTables::read(&ComArc::<IShaderProgramV2Abi>::new(selected)).unwrap();
     ProgramView::new(header, &t).unwrap();
-    assert_eq!(ProgramView::for_writer(header, &t, false).err(), Some(NC_E_INVALID_ARG));
     let mut binding = Option::<ProgramBinding>::from(t.functions[0].result_binding).unwrap();
     let ProgramBinding::Location { ref mut location, .. } = binding else {
         panic!()

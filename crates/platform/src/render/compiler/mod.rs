@@ -105,10 +105,7 @@ impl Compiler {
         let prepared = prepare(stage, source, entry, budget)?;
         let view = prepared.view(stage, entry)?;
         let reflection = reflection::Reflection::read(view)?;
-        #[cfg(feature = "extended-rendering")]
         let layout = variant::Layout::standalone(self.target, stage, &reflection)?;
-        #[cfg(not(feature = "extended-rendering"))]
-        let layout = variant::Layout::default();
         let emitted = (self.writer)(view, prepared.available, layout)?;
         reflection.finish(stage, entry, self.target, prepared.available, emitted)
     }
@@ -163,19 +160,12 @@ fn prepare(stage: GpuShaderStage, source: &str, entry: &str, budget: usize) -> R
                 .render(source),
             )
         })?;
-    #[cfg(not(feature = "extended-rendering"))]
-    let resources = checked.module.functions[index].resources;
-    #[cfg(feature = "extended-rendering")]
     let resources = select::active_resources(&checked.rows, index)?;
-    #[cfg(feature = "extended-rendering")]
     let offset = checked.module.functions[index].offset;
     drop(checked.module);
     let rewritten = optimize::run(&checked.rows)?;
-    #[cfg(not(feature = "extended-rendering"))]
-    drop(checked.rows);
     let program = select::freeze(&rewritten, index, stage, entry)?;
     drop(rewritten);
-    #[cfg(feature = "extended-rendering")]
     let program = if program.uniform_control()? {
         program
     } else {

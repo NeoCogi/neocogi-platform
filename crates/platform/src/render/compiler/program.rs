@@ -36,7 +36,6 @@ impl Program {
     /// Check the compiler's own selected rows before giving up the source
     /// generation. An optional expansion can introduce additional mutable
     /// dependencies. Writer admission still checks all incoming rows afresh.
-    #[cfg(feature = "extended-rendering")]
     pub(super) fn uniform_control(&self) -> Result<bool, CompileError> {
         use neocogi_platform_contracts::render::shader::ast::{UniformControl, requires_uniform_control};
         if !self
@@ -83,7 +82,7 @@ impl Program {
 
     /// A direct emitter borrows the same records a remote writer imports.
     pub(super) fn view(&self) -> Result<ProgramView<'_>, CompileError> {
-        ProgramView::for_writer(self.header, &self.rows, cfg!(feature = "extended-rendering")).map_err(error)
+        ProgramView::new(self.header, &self.rows).map_err(error)
     }
 }
 

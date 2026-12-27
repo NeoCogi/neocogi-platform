@@ -116,15 +116,10 @@ fn import_binds_default_and_failed_swap_is_terminal() {
         }
         for symbol in [
             "glDepthRangef",
-            #[cfg(feature = "extended-rendering")]
             "glStencilMask",
-            #[cfg(feature = "extended-rendering")]
             "glClearStencil",
-            #[cfg(feature = "extended-rendering")]
             "glStencilFuncSeparate",
-            #[cfg(feature = "extended-rendering")]
             "glStencilOpSeparate",
-            #[cfg(feature = "extended-rendering")]
             "glStencilMaskSeparate",
             "glDepthMask",
             "glDepthFunc",
@@ -133,110 +128,64 @@ fn import_binds_default_and_failed_swap_is_terminal() {
             "glVertexAttribDivisor",
             "glVertexAttribPointer",
             "glVertexAttribIPointer",
-            #[cfg(feature = "extended-rendering")]
             "glVertexAttrib4f",
-            #[cfg(feature = "extended-rendering")]
             "glVertexAttribI4i",
-            #[cfg(feature = "extended-rendering")]
             "glVertexAttribI4ui",
-            #[cfg(feature = "extended-rendering")]
             "glGetFloatv",
-            #[cfg(feature = "extended-rendering")]
             "glSamplerParameterf",
-            #[cfg(feature = "extended-rendering")]
             "glGetInternalformativ",
-            #[cfg(feature = "extended-rendering")]
             "glGenRenderbuffers",
-            #[cfg(feature = "extended-rendering")]
             "glBindRenderbuffer",
-            #[cfg(feature = "extended-rendering")]
             "glRenderbufferStorageMultisample",
-            #[cfg(feature = "extended-rendering")]
             "glFramebufferRenderbuffer",
-            #[cfg(feature = "extended-rendering")]
             "glDeleteRenderbuffers",
-            #[cfg(feature = "extended-rendering")]
             "glSampleCoverage",
-            #[cfg(feature = "extended-rendering")]
             "glGenQueries",
-            #[cfg(feature = "extended-rendering")]
             "glDeleteQueries",
-            #[cfg(feature = "extended-rendering")]
             "glBeginQuery",
-            #[cfg(feature = "extended-rendering")]
             "glEndQuery",
-            #[cfg(feature = "extended-rendering")]
             "glGetQueryObjectuiv",
-            #[cfg(feature = "extended-rendering")]
             "glGenTransformFeedbacks",
-            #[cfg(feature = "extended-rendering")]
             "glBindTransformFeedback",
-            #[cfg(feature = "extended-rendering")]
             "glDeleteTransformFeedbacks",
-            #[cfg(feature = "extended-rendering")]
             "glBeginTransformFeedback",
-            #[cfg(feature = "extended-rendering")]
             "glEndTransformFeedback",
-            #[cfg(feature = "extended-rendering")]
             "glTransformFeedbackVaryings",
-            #[cfg(feature = "extended-rendering")]
             "glGetTransformFeedbackVarying",
-            #[cfg(feature = "extended-rendering")]
             "glGetProgramiv",
-            #[cfg(feature = "extended-rendering")]
             "glBindBufferRange",
-            #[cfg(feature = "extended-rendering")]
             "glBindBufferBase",
-            #[cfg(feature = "extended-rendering")]
             "glDrawArraysInstanced",
             "glDrawBuffers",
             "glFramebufferTexture2D",
             "glTexStorage2D",
             "glTexSubImage2D",
-            #[cfg(feature = "extended-rendering")]
             "glTexStorage3D",
-            #[cfg(feature = "extended-rendering")]
             "glTexSubImage3D",
-            #[cfg(feature = "extended-rendering")]
             "glCompressedTexSubImage3D",
-            #[cfg(feature = "extended-rendering")]
             "glCompressedTexSubImage2D",
-            #[cfg(feature = "extended-rendering")]
             "glUniform4ui",
-            #[cfg(feature = "extended-rendering")]
             "glPolygonOffset",
-            #[cfg(feature = "extended-rendering")]
             "glBlendColor",
-            #[cfg(feature = "extended-rendering")]
             "glLineWidth",
-            #[cfg(feature = "extended-rendering")]
             "glBlitFramebuffer",
-            #[cfg(feature = "extended-rendering")]
             "glClearBufferfv",
-            #[cfg(feature = "extended-rendering")]
             "glClearBufferiv",
-            #[cfg(feature = "extended-rendering")]
             "glClearBufferuiv",
-            #[cfg(any(feature = "extended-rendering", test, feature = "test-support"))]
             "glReadBuffer",
             "glBindBuffer",
             "glBindVertexArray",
             "glBufferSubData",
-            #[cfg(any(feature = "extended-rendering", test, feature = "test-support"))]
             "glPixelStorei",
             "glGenFramebuffers",
             "glDeleteFramebuffers",
             "glCheckFramebufferStatus",
-            #[cfg(feature = "extended-rendering")]
             "glGetFramebufferAttachmentParameteriv",
-            #[cfg(any(feature = "extended-rendering", test, feature = "test-support"))]
             "glReadPixels",
             "glBufferData",
             "glGenBuffers",
             "glDeleteBuffers",
-            #[cfg(feature = "extended-rendering")]
             "glMapBufferRange",
-            #[cfg(feature = "extended-rendering")]
             "glUnmapBuffer",
         ] {
             hooks.fault.set(Fault::Missing(symbol));

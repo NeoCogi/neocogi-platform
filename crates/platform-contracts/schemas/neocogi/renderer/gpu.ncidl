@@ -1386,7 +1386,7 @@ struct GpuPassInfo {
     stencil: ComOption<GpuStencilOps>,
 }
 
-/// Extended host projection on the exclusive rendering device.
+/// Host projection on the exclusive rendering device.
 interface IRenderTargets: IRenderDriverBound {
     /// Reserve a distinct uninitialized attachment.
     fn create_attachment(&mut self, desc: GpuAttachmentDesc) -> ComResult<ComArc<IRenderAttachment>, Status>;

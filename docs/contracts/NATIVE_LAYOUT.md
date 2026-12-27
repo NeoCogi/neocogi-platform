@@ -27,12 +27,11 @@ This command can also prepare the library before the application exists.
 
 Both tasks build Platform with Cargo's target and build directories set to
 `.neocogi-platform/` under the active target directory. This cache is shared
-across task invocations. With `--extended-rendering` both commands instead
-select `.neocogi-platform/extended-rendering/`. The selected root is stripped
+across task invocations. The task strips the private root
 before mapping Cargo's target and profile suffix to the public application.
-The option applies to the provider and to static examples. Dynamic examples
+The optional `--shader-python` switch applies to the provider and to static examples. Dynamic examples
 use the same interfaces and do not need to be rebuilt to switch providers.
-Each cache's first build can recompile dependencies already
+The first private build can recompile dependencies already
 present in the application's cache. Cargo reports the selected library path.
 The task preserves the target and profile directories relative to the cache
 when locating the application. A full build also checks that location against

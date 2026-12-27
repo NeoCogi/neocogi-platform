@@ -82,13 +82,6 @@ fn check(name: &str, source: &str, stage: GpuShaderStage, entry: &str) {
             ShaderTarget::Wgsl => "wgsl",
             _ => unreachable!(),
         };
-        // Native Vulkan view mapping restores byte-for-byte agreement
-        // with the compact shader for this level-zero texture program.
-        let name = if cfg!(feature = "extended-rendering") && target != ShaderTarget::SpirV && name == "fragment" {
-            "fragment_extended"
-        } else {
-            name
-        };
         let path = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join(format!("tests/support/baseline/{name}.{extension}.txt"));
         let reference = std::fs::read_to_string(&path).unwrap().replace("\r\n", "\n");
         let cap: usize = reference.lines().next().unwrap().parse().unwrap();

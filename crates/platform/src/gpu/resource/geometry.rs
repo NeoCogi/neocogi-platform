@@ -4,9 +4,7 @@ use super::*;
 use crate::gpu::command::{DrawRange, IndexBinding, IndexFormat, VertexBinding};
 use buffer::UploadBytes;
 
-#[cfg(feature = "extended-rendering")]
 mod assembly;
-#[cfg(feature = "extended-rendering")]
 pub(crate) use assembly::{list as primitive_list, Ramp};
 
 /// Accept only recognized modes, even when called by an in-process producer.
@@ -14,9 +12,7 @@ pub(crate) fn validate_primitive(primitive: GpuPrimitiveState) -> Result<(), NcS
     if primitive.topology.0 > GpuPrimitiveTopology::TriangleFan.0 {
         return Err(neocogi_com_sdk::NC_E_INVALID_TAG);
     }
-    if !cfg!(feature = "extended-rendering") && (primitive.restart || primitive.topology != GpuPrimitiveTopology::Triangles) {
-        return Err(RENDER_E_UNSUPPORTED);
-    }
+
     Ok(())
 }
 
@@ -112,7 +108,6 @@ impl<B: NativeResources> Geometry<B> {
             data.map(|(update, input)| IndexBuffer::new(&domain, resources.content_key()?, update, capacity, input))
                 .transpose()
         };
-        #[cfg(feature = "extended-rendering")]
         let indices = if primitive.restart
             || primitive_list(primitive.topology) != primitive.topology
             || (B::first_provoking(&domain.target.core) && primitive.topology == GpuPrimitiveTopology::Triangles)
@@ -121,8 +116,6 @@ impl<B: NativeResources> Geometry<B> {
         } else {
             direct(resources, data)?
         };
-        #[cfg(not(feature = "extended-rendering"))]
-        let indices = direct(resources, data)?;
         saved.extend_from_slice(ranges);
         Ok(Self {
             domain,
@@ -207,7 +200,6 @@ impl<B: NativeResources> Geometry<B> {
         let GpuDrawRange { first, count } = self.range(ordinal)?;
         Ok(match &self.indices {
             Some(indices) => {
-                #[cfg(feature = "extended-rendering")]
                 if let Some(expanded) = &indices.expanded {
                     let GpuDrawRange { first, count } = expanded.ranges[ordinal as usize];
                     return Ok((DrawRange::Indices { first, count, instances }, Some(indices.capture())));
@@ -252,7 +244,6 @@ impl<B: NativeResources> Geometry<B> {
             slot,
             buffer: object.linear()?.clone(),
             offset: stream.span.offset,
-            #[cfg(feature = "extended-rendering")]
             records: stream.span.element_count,
         }))
     }
@@ -318,7 +309,6 @@ impl IndexData<'_> {
         Ok(self.len() as u32)
     }
     /// Restart uses the exact source width, even when physical indices widen.
-    #[cfg(feature = "extended-rendering")]
     fn maximum(&self) -> u32 {
         match self {
             Self::U8(_) => 255,
@@ -382,7 +372,6 @@ struct IndexBuffer<B: NativeResources> {
     /// Absent for an internal ramp on nonindexed geometry.
     source: Option<GpuIndexFormat>,
     /// Only expanded geometry pays for an editable source and physical ranges.
-    #[cfg(feature = "extended-rendering")]
     expanded: Option<assembly::Expansion>,
     /// Native binding width selected once.
     format: IndexFormat,
@@ -429,7 +418,6 @@ impl<B: NativeResources> IndexBuffer<B> {
         )?;
         Ok(Self {
             source: Some(data.format()),
-            #[cfg(feature = "extended-rendering")]
             expanded: None,
             format,
             capacity,
@@ -448,7 +436,6 @@ impl<B: NativeResources> IndexBuffer<B> {
         if data.len() == 0 {
             return Ok(());
         }
-        #[cfg(feature = "extended-rendering")]
         if let Some(expanded) = &mut self.expanded {
             data.validate_with_marker(vertices, expanded.marker)?;
             let streamed = self.update == GpuBufferUpdate::Streamed;

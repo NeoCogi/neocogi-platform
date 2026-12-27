@@ -473,7 +473,6 @@ mod spv {
 
     /// The descriptor view bounds exact loads even for a disabled mip
     /// filter. Only depth_range still needs a private SPIR-V uniform.
-    #[cfg(feature = "extended-rendering")]
     #[test]
     fn texture_levels_come_from_the_view_and_depth_keeps_its_own_binding() {
         for (input, contribution, depth) in [("", "(vec4 0.0)", false), ("(d vec3 (builtin depth_range))", "(vec4 d 0.0)", true)] {

@@ -179,7 +179,7 @@ where
     }
     /// WGSL's predeclared modf result has no spellable type. Inference
     /// keeps the call single-evaluation before projecting both fields.
-    #[cfg(all(feature = "extended-rendering", any(feature = "wgpu", feature = "test-support", test)))]
+    #[cfg(any(feature = "wgpu", feature = "test-support", test))]
     pub(in crate::gpu::backends) fn inferred(&mut self, value: String) -> String {
         let id = format!("nc_t{}", self.temp);
         self.temp += 1;
@@ -578,7 +578,6 @@ where
 {
     /// One word per slot in each four-vector table. Bindings and
     /// selectors are constant even when the queried level is dynamic.
-    #[cfg(feature = "extended-rendering")]
     fn texture_word(&self, slot: u32, swizzle: bool) -> String {
         let row = slot / 4;
         let column = slot % 4;
@@ -593,7 +592,6 @@ where
 
     /// Emit one swizzle overload per used scalar family. Integer inputs,
     /// including values above 2^24, never pass through floating point.
-    #[cfg(feature = "extended-rendering")]
     pub(in crate::gpu::backends) fn channel_functions(&mut self) {
         for (scalar, suffix) in [(Scalar::Float, ""), (Scalar::Sint, "_i"), (Scalar::Uint, "_u")] {
             if !self
@@ -624,7 +622,6 @@ where
     /// Sampling and successful fetches apply the same channel mapping.
     /// Only the valid branch passes its native read to this helper.
     fn channels(&self, _slot: u32, _ty: &Ty, read: String) -> String {
-        #[cfg(feature = "extended-rendering")]
         {
             // A raw depth read is scalar in WGSL and occupies the
             // red component in ES. Neither form has channel selection.
@@ -638,8 +635,6 @@ where
             };
             format!("nc_channels{suffix}({read}, {})", self.texture_word(_slot, true))
         }
-        #[cfg(not(feature = "extended-rendering"))]
-        read
     }
 
     /// Lower paired reads in source order. The optional integer level
@@ -653,15 +648,12 @@ where
         let binding = self.m.binding(id);
         let i = binding.symbol_ordinal;
         let image = &a[0];
-        #[cfg(feature = "extended-rendering")]
         let (width, array) = {
             let Ty::Texture(s, _) = self.m.result(args[0]) else {
                 unreachable!("validated image")
             };
             (s.extent_width(), s.dimension == crate::render::abi::GpuTextureDimension::D2Array)
         };
-        #[cfg(not(feature = "extended-rendering"))]
-        let (width, array) = (2, false);
         let (a, _offset) = if op.has_offset() {
             let (offset, args) = a.split_last().expect("checked offset");
             (args, Some(offset.as_str()))
@@ -756,13 +748,10 @@ where
         }
         let op = if op == LoadOffset { Load } else { op };
         let coordinate = (op == Load).then(|| self.snapshot(self.m.result(args[1]), &a[1]));
-        #[cfg(feature = "extended-rendering")]
         let lod = {
             let index = if op == Load { 2 } else { 1 };
             a.get(index).map(|v| self.temporary(self.m.result(args[index]), Some(v)))
         };
-        #[cfg(not(feature = "extended-rendering"))]
-        let lod: Option<String> = None;
         let level = match lod.as_ref() {
             Some(value) if Self::GLSL => format!("int({value})"),
             Some(value) => format!("i32({value})"),
@@ -779,7 +768,6 @@ where
             return size;
         }
         let result = self.temporary(ty, None);
-        #[cfg(feature = "extended-rendering")]
         if let Some(value) = &lod {
             let count = self.texture_word(binding.slot, false);
             let cast = if Self::GLSL { "uint" } else { "u32" };
@@ -799,7 +787,6 @@ where
                 };
                 (valid, format!("{s}({coordinate})"))
             };
-            #[cfg(feature = "extended-rendering")]
             let (all, position) = if let Some(offset) = _offset {
                 // Shift the small bounds, never an unchecked coordinate.
                 // Keep the layer in the comparison but leave it unshifted.
@@ -831,8 +818,6 @@ where
             } else {
                 unshifted()
             };
-            #[cfg(not(feature = "extended-rendering"))]
-            let (all, position) = unshifted();
             let load = if Self::GLSL {
                 format!("texelFetch({image}, {position}, {level})")
             } else if array {

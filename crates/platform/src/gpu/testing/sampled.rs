@@ -188,30 +188,22 @@ enum Read {
     /// Nontrivial transfer encoding and a non-four-byte-aligned mip
     /// position for the single and dual channel formats. The last
     /// value is the quantized red expected on draws zero and two.
-    #[cfg(feature = "extended-rendering")]
     Color(GpuTextureFormat, Option<ComBox<IGpuTextureAbi>>, u8),
     /// A complete pitched stack at a nonzero mip. The final draw
     /// rebases the shader-visible interval to that level.
-    #[cfg(feature = "extended-rendering")]
     Stack(GpuTextureDimension, Option<ComBox<IGpuTextureAbi>>),
     /// Check raw and comparison reads after replacing depth and stencil.
-    #[cfg(feature = "extended-rendering")]
     Depth(GpuTextureDesc, Option<ComBox<IGpuTextureAbi>>),
     /// Patch a partial compressed block in a mip with a short final row.
-    #[cfg(feature = "extended-rendering")]
     Compressed(GpuTextureDesc, Option<ComBox<IGpuTextureAbi>>),
     /// Read a signed or unsigned texture without conversion to float.
-    #[cfg(feature = "extended-rendering")]
     Integer(GpuTextureFormat),
     /// Three distinguishable NPOT levels including one pitched patch.
-    #[cfg(feature = "extended-rendering")]
     Mip(GpuMipmapFilter, &'static str),
     /// Swizzled read of the two-level tail. The test must distinguish
     /// a zero returned by the guard from a swizzled zero texel.
-    #[cfg(feature = "extended-rendering")]
     Selected(GpuMipmapFilter, &'static str),
     /// Test rasterization against a known destination on every native path.
-    #[cfg(feature = "extended-rendering")]
     Raster {
         /// State for the second draw.
         state: GpuRasterizationState,
@@ -221,7 +213,6 @@ enum Read {
         reject: bool,
     },
     /// Restore a different blend constant before the second draw.
-    #[cfg(feature = "extended-rendering")]
     Blend {
         /// Requested state on the second draw.
         state: GpuBlendState,
@@ -229,14 +220,12 @@ enum Read {
         reject: bool,
     },
     /// Read two distinct subranges of one texture in the same shader.
-    #[cfg(feature = "extended-rendering")]
     Pair,
 }
 impl LoadCase {
     /// Repeat encoded color probes on one live texture across three draws.
     /// Only the current block is retained while checking the sampled pixel.
     pub fn draws(&self) -> usize {
-        #[cfg(feature = "extended-rendering")]
         if matches!(self.operation, Read::Color(..) | Read::Compressed(..) | Read::Stack(..) | Read::Depth(..)) {
             return 3;
         }
@@ -280,7 +269,6 @@ pub fn load_cases(_gpu: &mut IRenderDeviceWrapper) -> Vec<LoadCase> {
         expected: if outside { [0; 4] } else { [191, 63, 127, 255] },
     })
     .collect::<Vec<_>>();
-    #[cfg(feature = "extended-rendering")]
     for (name, expression) in [
         ("projected 2D", "(sample-proj image (vec3 1.5 0.5 2.0))"),
         ("projected explicit", "(sample-proj-level image (vec4 0.5 1.5 0.1 2.0) 0.0)"),
@@ -301,7 +289,6 @@ pub fn load_cases(_gpu: &mut IRenderDeviceWrapper) -> Vec<LoadCase> {
             expected: [255; 4],
         });
     }
-    #[cfg(feature = "extended-rendering")]
     for (format, name, expected) in [
         (GpuTextureFormat::Rgb8Unorm, "Rgb8Unorm", [128, 64, 191, 255]),
         (GpuTextureFormat::Rgb8Srgb, "Rgb8Srgb", [128, 64, 191, 255]),
@@ -367,7 +354,6 @@ pub fn load_cases(_gpu: &mut IRenderDeviceWrapper) -> Vec<LoadCase> {
             expected,
         });
     }
-    #[cfg(feature = "extended-rendering")]
     for (format, name) in [
         #[cfg(target_endian = "little")]
         (GpuTextureFormat::Rgb10A2Uint, "Rgb10A2Uint"),
@@ -418,7 +404,6 @@ pub fn load_cases(_gpu: &mut IRenderDeviceWrapper) -> Vec<LoadCase> {
             expected: [255; 4],
         });
     }
-    #[cfg(feature = "extended-rendering")]
     for (format, name) in [
         (GpuTextureFormat::EacR11Unorm, "EacR11Unorm"),
         (GpuTextureFormat::EacR11Snorm, "EacR11Snorm"),
@@ -489,7 +474,6 @@ pub fn load_cases(_gpu: &mut IRenderDeviceWrapper) -> Vec<LoadCase> {
         for (name, sampler, expression, chosen) in [
             ("implicit minification", repeat, "(sample image (+ (vec2 0.375) (* (. v uv) 16.0)))", min_filter),
             ("implicit magnification", plain, "(sample image (vec2 0.375))", mag_filter),
-            #[cfg(feature = "extended-rendering")]
             (
                 "nearest mip",
                 GpuSamplerDesc {
@@ -499,7 +483,6 @@ pub fn load_cases(_gpu: &mut IRenderDeviceWrapper) -> Vec<LoadCase> {
                 "(sample image (+ (vec2 0.375) (* (. v uv) 16.0)))",
                 min_filter,
             ),
-            #[cfg(feature = "extended-rendering")]
             (
                 "linear mip",
                 GpuSamplerDesc {
@@ -509,18 +492,14 @@ pub fn load_cases(_gpu: &mut IRenderDeviceWrapper) -> Vec<LoadCase> {
                 "(sample image (+ (vec2 0.375) (* (. v uv) 16.0)))",
                 min_filter,
             ),
-            #[cfg(feature = "extended-rendering")]
             ("minify", plain, "(sample-level image (vec2 0.375) (+ 2.0 (. (. v uv) x)))", min_filter),
-            #[cfg(feature = "extended-rendering")]
             ("magnify", plain, "(sample-level image (vec2 0.375) (- (. (. v uv) x) 3.0))", mag_filter),
-            #[cfg(feature = "extended-rendering")]
             (
                 "force minification",
                 GpuSamplerDesc { min_lod: 2., ..plain },
                 "(sample-level image (vec2 0.375) (- 2.0))",
                 min_filter,
             ),
-            #[cfg(feature = "extended-rendering")]
             (
                 "force magnification",
                 GpuSamplerDesc { max_lod: -1., ..plain },
@@ -538,7 +517,6 @@ pub fn load_cases(_gpu: &mut IRenderDeviceWrapper) -> Vec<LoadCase> {
             });
         }
     }
-    #[cfg(feature = "extended-rendering")]
     for (name, filter, lod, expected) in [
         ("disabled mip filter", GpuMipmapFilter::None, "2.0", [255, 0, 0, 255]),
         ("second level", GpuMipmapFilter::Nearest, "1.0", [0, 255, 0, 255]),
@@ -552,13 +530,11 @@ pub fn load_cases(_gpu: &mut IRenderDeviceWrapper) -> Vec<LoadCase> {
             expected,
         });
     }
-    #[cfg(feature = "extended-rendering")]
     cases.push(LoadCase {
         name: "two views of one image",
         operation: Read::Pair,
         expected: [0, 128, 128, 255],
     });
-    #[cfg(feature = "extended-rendering")]
     for (name, filter, expression, expected) in [
         (
             "signed dynamic level",
@@ -671,7 +647,6 @@ pub fn load_cases(_gpu: &mut IRenderDeviceWrapper) -> Vec<LoadCase> {
             expected,
         });
     }
-    #[cfg(feature = "extended-rendering")]
     for (dimension, name) in [
         (GpuTextureDimension::D3, "volume depth and offset"),
         (GpuTextureDimension::D2Array, "array layers and rounding"),
@@ -683,7 +658,7 @@ pub fn load_cases(_gpu: &mut IRenderDeviceWrapper) -> Vec<LoadCase> {
             operation: Read::Stack(dimension, None),
         });
     }
-    #[cfg(all(feature = "extended-rendering", target_endian = "little"))]
+    #[cfg(target_endian = "little")]
     {
         use GpuTextureFormat as F;
         use GpuTextureDimension as D;
@@ -732,7 +707,6 @@ pub fn load_cases(_gpu: &mut IRenderDeviceWrapper) -> Vec<LoadCase> {
             }
         }
     }
-    #[cfg(feature = "extended-rendering")]
     {
         use GpuBlendFactor as F;
         let report = _gpu.capabilities().into_result().unwrap();
@@ -867,7 +841,6 @@ pub fn load_cases(_gpu: &mut IRenderDeviceWrapper) -> Vec<LoadCase> {
 /// Draw white then overwrite with a blended triangle or solid green
 /// primitive. The vertical lines lie at x=4.5 and x=3 in an 8x8 target.
 /// Only a wide second line covers the sampled pixel center at x=4.5.
-#[cfg(feature = "extended-rendering")]
 fn fixed_state_block(
     gpu: &mut IRenderDeviceWrapper,
     resources: &ComArc<IRenderResourcesAbi>,
@@ -940,7 +913,6 @@ fn fixed_state_block(
 /// Start at one half, then change the last layer of a short mip.
 /// Compare the selected level with two references on opposite sides.
 /// For projected reads the first test only passes after dividing by q.
-#[cfg(feature = "extended-rendering")]
 fn depth_block(
     gpu: &mut IRenderDeviceWrapper,
     resources: &ComArc<IRenderResourcesAbi>,
@@ -1028,7 +1000,6 @@ fn depth_block(
 /// The first mip of 12 by 8 is 6 by 4. Replace only its rightmost
 /// (partial) block, including a one-byte source prefix. Reuse the same
 /// texture for all three uploads to exercise creation and refresh.
-#[cfg(feature = "extended-rendering")]
 fn compressed_block(
     gpu: &mut IRenderDeviceWrapper,
     resources: &ComArc<IRenderResourcesAbi>,
@@ -1145,7 +1116,6 @@ fn compressed_block(
 /// Compare in the integer domain, including values that would be
 /// rounded through binary32. Inspect missing lanes and the native
 /// alpha of expanded RGB through a reversed view.
-#[cfg(feature = "extended-rendering")]
 fn integer_block(gpu: &mut IRenderDeviceWrapper, resources: &ComArc<IRenderResourcesAbi>, root: Rect, format: GpuTextureFormat) -> ComBox<IRenderViewBlockAbi> {
     let info = format.info().unwrap();
     let desc = GpuTextureDesc::sampled_2d(Size { width: 1, height: 1 }, format, GpuBufferUpdate::Static);
@@ -1223,9 +1193,7 @@ pub fn load_block(
 ) -> Result<ComBox<IRenderViewBlockAbi>, neocogi_com_sdk::NcStatus> {
     let root = Rect { x: 0, y: 0, width: 8, height: 8 };
     Ok(match case.operation {
-        #[cfg(feature = "extended-rendering")]
         Read::Blend { state, reject } => fixed_state_block(gpu, resources, root, GpuPipelineInfo { blend: state, ..Default::default() }, None, reject),
-        #[cfg(feature = "extended-rendering")]
         Read::Raster { state, start, reject } => {
             let mut info = GpuPipelineInfo {
                 rasterization: state,
@@ -1236,15 +1204,10 @@ pub fn load_block(
             }
             fixed_state_block(gpu, resources, root, info, Some(start), reject)
         }
-        #[cfg(feature = "extended-rendering")]
         Read::Depth(desc, ref mut retained) => return depth_block(gpu, resources, root, desc, retained, &mut case.expected, _draw),
-        #[cfg(feature = "extended-rendering")]
         Read::Stack(dimension, ref mut retained) => return stack_block(gpu, resources, root, dimension, retained, _draw),
-        #[cfg(feature = "extended-rendering")]
         Read::Compressed(desc, ref mut retained) => return compressed_block(gpu, resources, root, desc, retained, &mut case.expected, _draw),
-        #[cfg(feature = "extended-rendering")]
         Read::Integer(format) => integer_block(gpu, resources, root, format),
-        #[cfg(feature = "extended-rendering")]
         Read::Color(format, ref mut retained, red_half) => {
             let info = format.info().unwrap();
             let desc = GpuTextureDesc {
@@ -1319,7 +1282,6 @@ pub fn load_block(
             Some(&[191, 63, 127, 255]),
             &format!("(load image {coordinate})"),
         ),
-        #[cfg(feature = "extended-rendering")]
         Read::Mip(..) | Read::Pair | Read::Selected(..) => {
             let desc = GpuTextureDesc {
                 mip_count: 3,
@@ -1694,7 +1656,7 @@ pub fn assert_zero_storage_pixels(pixels: &[u8]) {
 /// verifies the endpoints were reconstructed in logical location order.
 /// A standalone vertex stage also declares seventeen unused vec3 values.
 /// The raster link must drop them before asking the GPU for a pipeline.
-#[cfg(all(feature = "extended-rendering", any(test, all(target_arch = "wasm32", feature = "test-support"))))]
+#[cfg(any(test, all(target_arch = "wasm32", feature = "test-support")))]
 pub(crate) fn primitive_block(gpu: &mut IRenderDeviceWrapper, resources: &ComArc<IRenderResourcesAbi>, first_provoking: bool) -> ComBox<IRenderViewBlockAbi> {
     use GpuPrimitiveTopology as T;
     let source = Bytes::source(
@@ -1971,7 +1933,7 @@ pub(crate) fn primitive_block(gpu: &mut IRenderDeviceWrapper, resources: &ComArc
 }
 
 /// Check exact coverage at pixel centers in the canonical top-left orientation.
-#[cfg(all(feature = "extended-rendering", any(test, all(target_arch = "wasm32", feature = "test-support"))))]
+#[cfg(any(test, all(target_arch = "wasm32", feature = "test-support")))]
 pub(crate) fn assert_primitive_pixels(pixels: &[u8], first_provoking: bool) {
     assert_eq!(pixels.len(), 256);
     for (i, pixel) in pixels.as_chunks::<4>().0.iter().enumerate() {
@@ -2001,7 +1963,7 @@ pub(crate) fn assert_primitive_pixels(pixels: &[u8], first_provoking: bool) {
 
 /// Draw five points from three records. A second pipeline changes both
 /// constant attributes and overwrites only the sixth pixel of the stretch.
-#[cfg(all(feature = "extended-rendering", any(test, all(target_arch = "wasm32", feature = "test-support"))))]
+#[cfg(any(test, all(target_arch = "wasm32", feature = "test-support")))]
 fn fetch_points(gpu: &mut IRenderDeviceWrapper, resources: &ComArc<IRenderResourcesAbi>, view: &mut ComBox<IRenderViewAbi>) {
     use neocogi_com_sdk::ComOption::{None as Empty, Some as Stream};
     let code = Bytes::source(
@@ -2141,7 +2103,7 @@ fn fetch_points(gpu: &mut IRenderDeviceWrapper, resources: &ComArc<IRenderResour
 /// Fill the full granted layout. Each stage samples its own color and
 /// consumes a distinct uniform component. If the fragment base aliases
 /// the vertex range or a descriptor is missing the resulting pixel differs.
-#[cfg(all(feature = "extended-rendering", any(test, all(target_arch = "wasm32", feature = "test-support"))))]
+#[cfg(any(test, all(target_arch = "wasm32", feature = "test-support")))]
 fn all_bindings(gpu: &mut IRenderDeviceWrapper, resources: &ComArc<IRenderResourcesAbi>, view: &mut ComBox<IRenderViewAbi>) {
     use neocogi_com_sdk::ComOption;
     let limits = gpu.capabilities().into_result().unwrap().limits().into_result().unwrap();
@@ -2151,7 +2113,7 @@ fn all_bindings(gpu: &mut IRenderDeviceWrapper, resources: &ComArc<IRenderResour
     assert!((11..=12).contains(&uniforms));
     assert_eq!(limits.total_bindings, 2 * (textures + uniforms));
     eprintln!("granted bindings per stage: {textures} textures and {uniforms} public blocks");
-    let code = Bytes::source(crate::render::shader::testing::binding_source(textures, uniforms, true).into_bytes());
+    let code = Bytes::source(crate::render::shader::testing::binding_source(textures, uniforms).into_bytes());
     let vs = gpu
         .create_shader(
             resources.as_com_ref(),
@@ -2239,7 +2201,7 @@ fn all_bindings(gpu: &mut IRenderDeviceWrapper, resources: &ComArc<IRenderResour
 /// The first and last array elements, an independent texture and a block
 /// each supply a channel. The inactive middle image would saturate every
 /// channel if the native writer compacted the bindings incorrectly.
-#[cfg(all(feature = "extended-rendering", any(test, all(target_arch = "wasm32", feature = "test-support"))))]
+#[cfg(any(test, all(target_arch = "wasm32", feature = "test-support")))]
 fn array_bindings(gpu: &mut IRenderDeviceWrapper, resources: &ComArc<IRenderResourcesAbi>, view: &mut ComBox<IRenderViewAbi>) {
     let first = gpu.capabilities().into_result().unwrap().limits().into_result().unwrap().textures_per_stage - 3;
     let source = crate::render::shader::testing::array_source(first);
@@ -2313,12 +2275,9 @@ fn array_bindings(gpu: &mut IRenderDeviceWrapper, resources: &ComArc<IRenderReso
 
 /// A four-pixel point centered at (4,4). Each half of the sprite
 /// independently selects red or green, exposing both axis reversals.
-#[cfg(all(
-    feature = "extended-rendering",
-    any(
-        all(test, any(feature = "glow", feature = "vulkan")),
-        all(target_arch = "wasm32", feature = "test-support", feature = "webgl")
-    )
+#[cfg(any(
+    all(test, any(feature = "glow", feature = "vulkan")),
+    all(target_arch = "wasm32", feature = "test-support", feature = "webgl")
 ))]
 pub(crate) fn point_block(gpu: &mut IRenderDeviceWrapper, resources: &ComArc<IRenderResourcesAbi>) -> Option<ComBox<IRenderViewBlockAbi>> {
     let caps = gpu.capabilities().into_result().unwrap();
@@ -2371,12 +2330,9 @@ pub(crate) fn point_block(gpu: &mut IRenderDeviceWrapper, resources: &ComArc<IRe
 }
 
 /// Check the four quadrants plus every pixel outside the sprite.
-#[cfg(all(
-    feature = "extended-rendering",
-    any(
-        all(test, any(feature = "glow", feature = "vulkan")),
-        all(target_arch = "wasm32", feature = "test-support", feature = "webgl")
-    )
+#[cfg(any(
+    all(test, any(feature = "glow", feature = "vulkan")),
+    all(target_arch = "wasm32", feature = "test-support", feature = "webgl")
 ))]
 pub(crate) fn assert_point_pixels(pixels: &[u8], bottom_up: bool) {
     assert_eq!(pixels.len(), 8 * 8 * 4);
@@ -2395,7 +2351,7 @@ pub(crate) fn assert_point_pixels(pixels: &[u8], bottom_up: bool) {
 /// Both stages consume the viewport range without a texture. A
 /// reversed viewport uses the complementary clip depth to produce
 /// the same fragment position. A missing range yields a different blue.
-#[cfg(all(feature = "extended-rendering", any(test, all(target_arch = "wasm32", feature = "test-support"))))]
+#[cfg(any(test, all(target_arch = "wasm32", feature = "test-support")))]
 fn depth_range(gpu: &mut IRenderDeviceWrapper, resources: &ComArc<IRenderResourcesAbi>, view: &mut ComBox<IRenderViewAbi>) {
     let reversed = gpu
         .capabilities()
@@ -2462,7 +2418,6 @@ fn depth_range(gpu: &mut IRenderDeviceWrapper, resources: &ComArc<IRenderResourc
 /// A different face color and a single opaque corner make rotations,
 /// flips and slice ordering visible independently of the render target.
 /// Draw one changes the colors. Draw two also changes the opaque corner.
-#[cfg(feature = "extended-rendering")]
 fn stack_block(
     gpu: &mut IRenderDeviceWrapper,
     resources: &ComArc<IRenderResourcesAbi>,

@@ -158,7 +158,6 @@ pub(super) fn intrinsic(op: Builtin, ty: &Ty, inputs: &[Facts; 4]) -> Option<u8>
     use Builtin::*;
     match op {
         Sqrt | InverseSqrt | Tan | Asin | Acos | Atan2 | Exp | Exp2 | Log | Log2 | Pow | Dot | Cross | Normalize | Length | Distance | Reflect => Some(0),
-        #[cfg(feature = "extended-rendering")]
         Math(_) | Modf => Some(0),
         Clamp => Some(1),
         Mix => inputs[..3]

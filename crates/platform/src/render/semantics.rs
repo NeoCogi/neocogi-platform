@@ -55,14 +55,12 @@ impl Ty {
     /// leaves. Source checking and native lowering use the same column order.
     pub(crate) fn location(&self, location: u32, qualifier: Option<ShaderQualifier>) -> Option<IoLocation> {
         let (element, elements) = match self {
-            #[cfg(feature = "extended-rendering")]
             Self::Array(element, count) => (element.as_ref(), u8::try_from(*count).ok()?),
             _ => (self, 1),
         };
         let (scalar, components, columns) = match element {
             Self::Scalar(s) => (*s, 1, 1),
             Self::Vector(s, n) => (*s, *n, 1),
-            #[cfg(feature = "extended-rendering")]
             Self::Matrix(c, r) => (Scalar::Float, *r, *c),
             _ => return None,
         };
@@ -112,16 +110,12 @@ pub(crate) enum BuiltinIo {
     /// Fragment input bool with the renderer's canonical winding.
     FrontFacing,
     /// Fragment output replacing interpolated depth.
-    #[cfg(feature = "extended-rendering")]
     FragDepth,
     /// Vertex float output specifying a point diameter in pixels.
-    #[cfg(feature = "extended-rendering")]
     PointSize,
     /// Fragment vec2 input with a top-left origin inside the current point.
-    #[cfg(feature = "extended-rendering")]
     PointCoord,
     /// Both stages can read the effective near, far and far minus near.
-    #[cfg(feature = "extended-rendering")]
     DepthRange,
 }
 /// Literal bits avoid host Debug formatting and retain exact scalar type.
@@ -201,10 +195,8 @@ macro_rules! builtins {
             /// Paired image operation with its own operand and effect rules.
             Texture(TextureOp),
             /// A checked extended arithmetic operation.
-            #[cfg(feature = "extended-rendering")]
             Math(neocogi_platform_contracts::render::shader::ast::Math),
             /// The only arithmetic intrinsic with an aggregate result.
-            #[cfg(feature = "extended-rendering")]
             Modf,
         }
         impl From<Builtin> for ProgramBuiltin {
@@ -212,9 +204,7 @@ macro_rules! builtins {
                 match op {
                     Builtin::Texture(op) => op.tag(),
                     $(Builtin::$op => Self::$op,)*
-                    #[cfg(feature = "extended-rendering")]
                     Builtin::Math(math) => math.tag(),
-                    #[cfg(feature = "extended-rendering")]
                     Builtin::Modf => Self::Modf,
                 }
             }
@@ -227,12 +217,8 @@ macro_rules! builtins {
                 }
                 match tag {
                     $(ProgramBuiltin::$op => Self::$op,)*
-                    #[cfg(feature = "extended-rendering")]
                     ProgramBuiltin::Modf => Self::Modf,
-                    #[cfg(feature = "extended-rendering")]
                     _ => Self::Math(neocogi_platform_contracts::render::shader::ast::Math::from_tag(tag).expect("checked arithmetic")),
-                    #[cfg(not(feature = "extended-rendering"))]
-                    _ => unreachable!("checked operation"),
                 }
             }
         }
@@ -330,9 +316,6 @@ macro_rules! tags {
     }
 }
 tags!(Scalar, ProgramScalar, Float, Sint, Uint, Bool);
-#[cfg(not(feature = "extended-rendering"))]
-tags!(BuiltinIo, ProgramBuiltinIo, Position, VertexIndex, InstanceIndex, FrontFacing);
-#[cfg(feature = "extended-rendering")]
 tags!(
     BuiltinIo,
     ProgramBuiltinIo,

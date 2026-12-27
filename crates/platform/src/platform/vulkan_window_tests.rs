@@ -165,7 +165,6 @@ fn vulkan_com_window_prepares_the_selected_generation_and_retries_only_before_is
         (probe.acquires, *probe.formats.last().unwrap())
     });
 
-    #[cfg(feature = "extended-rendering")]
     let presentation = |device: &mut ComBox<IRenderDeviceAbi>| {
         use crate::render::abi::IRenderTargetsAbi;
         let mut targets = device.query_mut::<IRenderTargetsAbi>().unwrap();
@@ -175,7 +174,6 @@ fn vulkan_com_window_prepares_the_selected_generation_and_retries_only_before_is
         };
         format
     };
-    #[cfg(feature = "extended-rendering")]
     let first_format = presentation(&mut device);
     let resize = Rc::new(Resize {
         native: RefCell::new(native.clone()),
@@ -208,7 +206,6 @@ fn vulkan_com_window_prepares_the_selected_generation_and_retries_only_before_is
         probe.reject_present = true;
     });
 
-    #[cfg(feature = "extended-rendering")]
     assert_ne!(presentation(&mut device), first_format);
 
     let rejected = device.render_window(RenderInfo { invocation: 4, ..info }, next.as_com_ref()).unwrap_err();

@@ -16,8 +16,6 @@ crate-type = ["cdylib"]
 
 # The selected backend is part of this one normal Cargo library target.
 [features]
-# Optional renderer implementations share the compact provider's public contracts.
-extended-rendering = ["neocogi-platform/extended-rendering"]
 default = ["glow"]
 glow = ["neocogi-platform/glow"]
 vulkan = ["neocogi-platform/vulkan"]

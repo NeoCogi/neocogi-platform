@@ -784,7 +784,7 @@ fn lexical_visibility_is_independent_of_storage_order() {
     });
     rejects(&rows, |t| t.functions[0].body = first(0, 3));
     rejects(&rows, |t| t.locals[1].symbol_ordinal = 3);
-    // A literal branch is uniform. Only the extended checker proves this.
+    // A literal branch is uniform. The uniformity checker accepts it.
     rows.operands.push(ExprId { index: 7 });
     rows.expressions.push(ProgramExpression {
         kind: ProgramExprKind::Builtin {
@@ -799,8 +799,7 @@ fn lexical_visibility_is_independent_of_storage_order() {
         local,
         initializer: Some(ExprId { index: 8 }).into(),
     };
-    let header = view(&rows).unwrap().header();
-    assert_eq!(ProgramView::for_writer(header, &rows, false).err(), Some(NC_E_INVALID_ARG));
+    view(&rows).unwrap();
     rows.statements.remove(1);
     rows.functions[0].body = first(0, 2);
     rows.functions[0].statements.count = 2;

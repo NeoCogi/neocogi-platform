@@ -47,7 +47,7 @@ impl<'a, B: NativeResources> Submission<'a, B> {
     }
     /// Preparing a second internal draw can run the shader writer.
     /// Retain the original groups for a final revocation check afterwards.
-    #[cfg(all(feature = "extended-rendering", any(feature = "vulkan", feature = "wgpu")))]
+    #[cfg(any(feature = "vulkan", feature = "wgpu"))]
     pub(super) fn retain_blocks(&self) -> Result<Vec<Rc<Block<B>>>, NcStatus> {
         let mut blocks = Vec::new();
         blocks.try_reserve_exact(self.0.len()).map_err(|_| NC_E_OUT_OF_MEMORY)?;
@@ -72,7 +72,7 @@ pub(super) enum Destination {
     /// An image or explicit set of attachments.
     Offscreen,
     /// The physical swapchain itself, bypassing intermediate selection.
-    #[cfg(all(feature = "extended-rendering", any(feature = "vulkan", feature = "wgpu")))]
+    #[cfg(any(feature = "vulkan", feature = "wgpu"))]
     Present,
 }
 
@@ -95,7 +95,6 @@ impl<'a, B: NativeResources> ValidatedBlocks<'a, B> {
             block.admit_on(core)?;
             target.check(block.target())?;
         }
-        #[cfg(feature = "extended-rendering")]
         {
             crate::gpu::record::FrameCounters::validate_stream(blocks)?;
             for block in blocks {
@@ -118,14 +117,12 @@ impl<'a, B: NativeResources> ValidatedBlocks<'a, B> {
     }
     /// Only passes admitting new query results need to reclaim the last
     /// native query allocations before preparation.
-    #[cfg(feature = "extended-rendering")]
     pub(super) fn has_queries(&self) -> bool {
         self.blocks.iter().any(|block| !block.operations.is_empty())
     }
 
     /// The final drawable callback follows the writer calls and can still
     /// revoke any earlier block before driver work begins.
-    #[cfg(feature = "extended-rendering")]
     pub(super) fn recheck(&self) -> Result<(), RenderError> {
         for block in self.blocks {
             block.admit().map_err(preparation_error)?;
@@ -134,7 +131,7 @@ impl<'a, B: NativeResources> ValidatedBlocks<'a, B> {
     }
 
     /// Only trusted window blocks can draw to the physical presentation image.
-    #[cfg(all(feature = "extended-rendering", any(feature = "vulkan", feature = "wgpu")))]
+    #[cfg(any(feature = "vulkan", feature = "wgpu"))]
     pub(super) fn present(blocks: &'a [Rc<Block<B>>], core: &Rc<B::Core>) -> Result<Self, RenderError> {
         let mut validated = Self::new(blocks, core, SubmissionTarget::Framebuffer)?;
         validated.destination = Destination::Present;

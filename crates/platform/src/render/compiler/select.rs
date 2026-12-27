@@ -30,7 +30,6 @@ fn visit(t: &ProgramTables, index: usize, seen: &mut [bool; MAX_DECLARATIONS], o
             calls[function.index as usize] = true;
         }
     }
-    #[cfg(feature = "extended-rendering")]
     for &s in t.block(t.functions[index].statements) {
         if let ProgramStatement::Call { function, .. } = s {
             calls[function.index as usize] = true;
@@ -48,7 +47,6 @@ fn visit(t: &ProgramTables, index: usize, seen: &mut [bool; MAX_DECLARATIONS], o
 /// Stage validation includes every argument. For reflection, forwarding an
 /// unused texture never evaluates a read. Process each reachable body once in
 /// callee-first order so its callers know which parameters reach an image op.
-#[cfg(feature = "extended-rendering")]
 pub(super) fn active_resources(t: &ProgramTables, index: usize) -> Result<super::ir::Declarations> {
     use ProgramExprKind as E;
     let mut order = Vec::new();
@@ -179,7 +177,7 @@ fn mapped<T: Copy>(map: &[Option<T>], index: u32) -> Result<T> {
 
 /// Resources from both stages share one declaration ordinal space before
 /// selecting the entry and removing unreachable rows.
-const MODULE_RESOURCES: usize = 2 * crate::render::shader::BindingLimits::profile(cfg!(feature = "extended-rendering")).total() as usize;
+const MODULE_RESOURCES: usize = 2 * crate::render::shader::BindingLimits::MAX.total() as usize;
 
 /// Map from each complete module declaration to its retained ID if reachable.
 struct Selection<'a> {

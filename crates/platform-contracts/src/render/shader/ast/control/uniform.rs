@@ -1,4 +1,4 @@
-//! Extended fragment uniformity. Summarize a helper once in terms of
+//! Fragment uniformity. Summarize a helper once in terms of
 //! its formal arguments. A caller substitutes its own dependency sets,
 //! including any local loop-carried writes, without expanding the callee.
 use super::*;

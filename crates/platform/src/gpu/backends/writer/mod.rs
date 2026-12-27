@@ -6,10 +6,8 @@ use neocogi_platform_contracts::render::shader::{
     ir::*,
 };
 
-/// Scalar of a previously validated native image type. Compact
-/// programs admit only float, with the same untyped sampler object.
+/// Scalar of a previously validated native image type.
 pub(super) fn sample_scalar(_sampled: crate::render::abi::GpuSampledType) -> Scalar {
-    #[cfg(feature = "extended-rendering")]
     match _sampled.sample {
         crate::render::abi::GpuSampleType::Sint => return Scalar::Sint,
         crate::render::abi::GpuSampleType::Uint => return Scalar::Uint,
@@ -27,7 +25,6 @@ pub(super) struct Field {
     pub binding: Option<Binding>,
 }
 
-#[cfg(feature = "extended-rendering")]
 impl Field {
     /// One array element or matrix column per child. Keep the original
     /// declaration shape on each child, advancing only its logical ID.
@@ -52,11 +49,10 @@ impl Field {
 }
 
 /// At most one declaration per stage-local slot after expansion.
-#[cfg(feature = "extended-rendering")]
-const MAX_BINDINGS: usize = crate::render::shader::BindingLimits::profile(true).total() as usize;
+const MAX_BINDINGS: usize = crate::render::shader::BindingLimits::MAX.total() as usize;
 
 /// Profile-dependent index includes reserved arithmetic result records.
-const STRUCTURES: usize = neocogi_platform_contracts::render::shader::ast::structure_limit(cfg!(feature = "extended-rendering"));
+const STRUCTURES: usize = neocogi_platform_contracts::render::shader::ast::STRUCTURE_LIMIT;
 
 /// Index support shared by text and binary emission.
 pub(super) struct Context<'a> {
@@ -66,10 +62,8 @@ pub(super) struct Context<'a> {
     pub rows: &'a ProgramTables,
     /// Expanded rows for the native binding tables. Scalar-only writers
     /// can borrow the original rows directly.
-    #[cfg(feature = "extended-rendering")]
     bindings: Vec<ProgramResource>,
     /// Index of the first native row for each logical declaration.
-    #[cfg(feature = "extended-rendering")]
     first_binding: [u8; MAX_BINDINGS],
     /// One native cache key per type. Ordering never depends on the row ID.
     keys: Vec<Ty>,
@@ -90,7 +84,6 @@ impl<'a> Context<'a> {
             }
             keys.push(semantic(rows, id));
         }
-        #[cfg(feature = "extended-rendering")]
         let (bindings, first_binding) = {
             let mut first = [0u8; MAX_BINDINGS];
             let mut expanded = Vec::new();
@@ -118,41 +111,22 @@ impl<'a> Context<'a> {
             rows,
             keys,
             structures,
-            #[cfg(feature = "extended-rendering")]
             bindings,
-            #[cfg(feature = "extended-rendering")]
             first_binding,
         })
     }
     /// Text writers need private state for stages with sampled resources.
-    #[cfg(all(
-        feature = "extended-rendering",
-        any(feature = "wgpu", feature = "glow", feature = "webgl", feature = "test-support", test)
-    ))]
+    #[cfg(any(feature = "wgpu", feature = "glow", feature = "webgl", feature = "test-support", test))]
     pub fn has_textures(&self) -> bool {
         self.bindings().iter().any(|r| matches!(self.ty(r.type_id), Ty::Texture(..)))
     }
     /// Bindings in stable declaration order, then increasing element index.
     pub fn bindings(&self) -> &[ProgramResource] {
-        #[cfg(feature = "extended-rendering")]
-        {
-            &self.bindings
-        }
-        #[cfg(not(feature = "extended-rendering"))]
-        {
-            &self.rows.resources
-        }
+        &self.bindings
     }
     /// Resolve one validated reference after expansion of all preceding arrays.
     pub fn binding_index(&self, id: ResourceId) -> usize {
-        #[cfg(feature = "extended-rendering")]
-        {
-            usize::from(self.first_binding[id.index as usize]) + id.element as usize
-        }
-        #[cfg(not(feature = "extended-rendering"))]
-        {
-            id.index as usize
-        }
+        usize::from(self.first_binding[id.index as usize]) + id.element as usize
     }
     /// Native slot and symbol assigned to a single constant element.
     #[cfg(any(test, feature = "test-support", feature = "wgpu", feature = "glow", feature = "webgl"))]

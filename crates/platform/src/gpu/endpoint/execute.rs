@@ -1,30 +1,26 @@
 //! Native GPU execution remains local to this plugin; only construction differs between selected backends.
 use super::*;
 use neocogi_platform::render::{FrameError, RendererBackend};
-#[cfg(not(all(feature = "extended-rendering", any(feature = "wgpu", feature = "vulkan"))))]
+#[cfg(not(any(feature = "wgpu", feature = "vulkan")))]
 use neocogi_platform::render::RendererFrame;
 
 #[cfg(feature = "glow")]
 pub(crate) use neocogi_platform::gpu::backends::glow::{Backend, Core, GLRenderer as Renderer, Output, PreparedBlock};
 #[cfg(feature = "glow")]
-#[cfg(feature = "extended-rendering")]
 pub(crate) use neocogi_platform::gpu::backends::glow::{CompletionFence, QueryPool};
 #[cfg(feature = "vulkan")]
 pub(crate) use neocogi_platform::gpu::backends::vulkan::{Backend, VulkanRenderer as Renderer, Output, PreparedBlock};
 #[cfg(feature = "vulkan")]
-#[cfg(feature = "extended-rendering")]
 pub(crate) use neocogi_platform::gpu::backends::vulkan::{CompletionFence, QueryPool};
 #[cfg(feature = "vulkan")]
 pub(crate) use neocogi_platform::gpu::backends::vulkan::SurfaceObserver as Drawable;
 #[cfg(feature = "wgpu")]
 pub(crate) use neocogi_platform::gpu::backends::wgpu::{Backend, WgpuRenderer as Renderer, Output, PreparedBlock};
 #[cfg(feature = "wgpu")]
-#[cfg(feature = "extended-rendering")]
 pub(crate) use neocogi_platform::gpu::backends::wgpu::{CompletionFence, QueryPool};
 #[cfg(feature = "webgl")]
 pub(crate) use neocogi_platform::gpu::backends::glow::{Backend, Core, GLRenderer as Renderer, Output, PreparedBlock};
 #[cfg(feature = "webgl")]
-#[cfg(feature = "extended-rendering")]
 pub(crate) use neocogi_platform::gpu::backends::glow::{CompletionFence, QueryPool};
 
 use crate::gpu::attachment::OpenError;
@@ -128,11 +124,8 @@ impl NativeDevice {
             },
             #[cfg(not(feature = "wgpu"))]
             limits: capabilities::limits(max_side),
-            #[cfg(feature = "extended-rendering")]
             work: completion::Queue::new(),
-            #[cfg(feature = "extended-rendering")]
             staging: None,
-            #[cfg(feature = "extended-rendering")]
             export: None,
             #[cfg(any(test, feature = "test-support"))]
             alive: Rc::new(()),
@@ -181,11 +174,8 @@ impl NativeDevice {
         let device = Self {
             sampled_formats: capabilities::SampledFormats::probe::<Backend>(driver.core_ref()),
             limits: capabilities::limits(max_side),
-            #[cfg(feature = "extended-rendering")]
             work: completion::Queue::new(),
-            #[cfg(feature = "extended-rendering")]
             staging: None,
-            #[cfg(feature = "extended-rendering")]
             export: None,
             #[cfg(any(test, feature = "test-support"))]
             alive: Rc::new(()),
@@ -205,7 +195,6 @@ impl NativeDevice {
         let core = self.driver.core_ref();
         let target = Backend::shader_target(core);
         validate_target(target, profile)?;
-        #[cfg(feature = "extended-rendering")]
         {
             self.limits.max_color_targets = Backend::color_targets(core).min(4);
             self.limits.max_samples = self.sampled_formats.max_samples();
@@ -215,7 +204,6 @@ impl NativeDevice {
             [self.limits.min_point_size, self.limits.max_point_size] = Backend::point_sizes(core);
             [self.limits.max_cube, self.limits.max_3d, self.limits.max_layers] = Backend::texture_limits(core);
         }
-        #[cfg(feature = "extended-rendering")]
         if Backend::transform_feedback(core) {
             self.limits.feedback_buffers = 4;
             self.limits.feedback_components = 64;
@@ -250,20 +238,17 @@ pub(crate) struct Prepared {
 
 impl Driver<Backend> for Renderer {
     type Prepared = Prepared;
-    #[cfg(feature = "extended-rendering")]
     type Fence = CompletionFence;
-    #[cfg(feature = "extended-rendering")]
     fn fence(&mut self) -> Result<Self::Fence, String> {
         #[cfg(feature = "vulkan")]
         return self.insert_fence();
         #[cfg(not(feature = "vulkan"))]
         CompletionFence::insert(self.core_ref().clone())
     }
-    #[cfg(all(feature = "extended-rendering", any(feature = "glow", feature = "webgl", feature = "wgpu")))]
+    #[cfg(any(feature = "glow", feature = "webgl", feature = "wgpu"))]
     fn readback_bytes(read: crate::gpu::readback::PixelRead) -> Result<usize, NcStatus> {
         read.staging_bytes()
     }
-    #[cfg(feature = "extended-rendering")]
     fn read_pixels(&mut self, image: &Rc<<Backend as NativeResources>::Image>, read: crate::gpu::readback::PixelRead) -> Result<Self::Fence, String> {
         #[cfg(feature = "vulkan")]
         self.ensure_usable()?;
@@ -292,7 +277,6 @@ impl Driver<Backend> for Renderer {
         let size = self.core_ref().drawable_size();
         size.map_err(|e| failure(e.to_string()))
     }
-    #[cfg(feature = "extended-rendering")]
     fn window_info(&self, size: Size) -> Result<GpuTargetInfo, NcStatus> {
         self.presentation_info(size)
     }
@@ -310,7 +294,6 @@ impl Driver<Backend> for Renderer {
         self.select()?;
         self.create_texture(size, pixels).map_err(|e| e.to_string())
     }
-    #[cfg(feature = "extended-rendering")]
     fn prepare_buffer(&mut self, source: &crate::gpu::resource::BufferVersion<Backend>) -> Result<(), String> {
         self.prepare_transfer_buffer(source)
     }
@@ -322,8 +305,8 @@ impl Driver<Backend> for Renderer {
         &mut self,
         frame_info: FrameInfo,
         batch: ValidatedBlocks<'_, Backend>,
-        #[cfg(feature = "extended-rendering")] init: Option<PassInit<<Backend as NativeResources>::Image>>,
-        #[cfg(feature = "extended-rendering")] queries: Option<&mut query::Results>,
+        init: Option<PassInit<<Backend as NativeResources>::Image>>,
+        queries: Option<&mut query::Results>,
     ) -> Result<Prepared, RenderError> {
         let dimensions = frame_info.dimensions();
         let size = Size {
@@ -331,7 +314,6 @@ impl Driver<Backend> for Renderer {
             height: dimensions.height,
         };
         let (prepared, destination) = batch.into_parts();
-        #[cfg(feature = "extended-rendering")]
         let bindings = query::Results::prepare(queries, prepared, size, |count, storage, batch| {
             QueryPool::new(self.core_ref().clone(), count, storage, batch)
         })?;
@@ -343,7 +325,7 @@ impl Driver<Backend> for Renderer {
         }
         // The surface generation has been selected, but no image has
         // been acquired. Choose the same attachment as target_info.
-        #[cfg(all(feature = "extended-rendering", any(feature = "wgpu", feature = "vulkan")))]
+        #[cfg(any(feature = "wgpu", feature = "vulkan"))]
         let intermediate = if destination == prepared::Destination::Window {
             let info = self.presentation_info(size)?;
             if info.window_capture == GpuSupport::Emulated {
@@ -357,17 +339,12 @@ impl Driver<Backend> for Renderer {
         } else {
             None
         };
-        #[cfg(not(all(feature = "extended-rendering", any(feature = "wgpu", feature = "vulkan"))))]
+        #[cfg(not(any(feature = "wgpu", feature = "vulkan")))]
         let intermediate = None;
         let target = if offscreen {
-            #[cfg(feature = "extended-rendering")]
             match init {
                 Some(attachments) => Some(self.create_attachments(size, attachments).map_err(FrameError::new)?),
                 None => Some(self.create_render_texture(size).map_err(|e| FrameError::new(e.to_string()))?),
-            }
-            #[cfg(not(feature = "extended-rendering"))]
-            {
-                Some(self.create_render_texture(size).map_err(|e| FrameError::new(e.to_string()))?)
             }
         } else {
             intermediate
@@ -376,14 +353,13 @@ impl Driver<Backend> for Renderer {
         let mut blocks = Vec::new();
         blocks.try_reserve_exact(prepared.len()).map_err(|_| NC_E_OUT_OF_MEMORY)?;
         for block in prepared.iter() {
-            #[cfg(all(feature = "extended-rendering", any(feature = "vulkan", feature = "wgpu")))]
+            #[cfg(any(feature = "vulkan", feature = "wgpu"))]
             if let Some(output) = &target {
                 blocks.push(self.prepare_output_block(block, output).map_err(FrameError::new)?);
                 continue;
             }
             blocks.push(self.prepare_block(block, offscreen).map_err(FrameError::new)?);
         }
-        #[cfg(feature = "extended-rendering")]
         for binding in bindings {
             blocks[binding.block].bind_queries(binding)?;
         }
@@ -395,24 +371,23 @@ impl Driver<Backend> for Renderer {
             target,
         })
     }
-    #[cfg(feature = "extended-rendering")]
     fn prepared_images(prepared: &Prepared) -> PassImages<<Backend as NativeResources>::Image> {
         prepared.target.as_ref().map(Output::images).unwrap_or_default()
     }
     fn execute(
         &mut self,
         prepared: Prepared,
-        #[cfg(feature = "extended-rendering")] capture: Option<&mut WindowCapture<Self::Fence>>,
+        capture: Option<&mut WindowCapture<Self::Fence>>,
         #[cfg(all(feature = "glow", any(test, feature = "test-support")))] last_pixels: &mut Vec<u8>,
     ) -> Result<Option<Rc<<Backend as NativeResources>::Image>>, RenderError> {
         let Prepared { frame_info, blocks, target, .. } = prepared;
-        #[cfg(all(feature = "extended-rendering", any(feature = "glow", feature = "webgl")))]
+        #[cfg(any(feature = "glow", feature = "webgl"))]
         if let Some(output) = target {
             return self.render_offscreen(frame_info, output, &blocks).map_err(Into::into);
         }
         #[cfg(feature = "glow")]
         let offscreen = target.is_some();
-        #[cfg(all(feature = "extended-rendering", any(feature = "glow", feature = "webgl")))]
+        #[cfg(any(feature = "glow", feature = "webgl"))]
         let capture = capture
             .map(|out| {
                 let read = out.read.bottom_left(frame_info.dimensions().height);
@@ -424,7 +399,7 @@ impl Driver<Backend> for Renderer {
                 Ok::<_, FrameError>((out, copy))
             })
             .transpose()?;
-        #[cfg(all(feature = "extended-rendering", any(feature = "wgpu", feature = "vulkan")))]
+        #[cfg(any(feature = "wgpu", feature = "vulkan"))]
         let capture = capture.map(|out| self.prepare_capture(out)).transpose().map_err(FrameError::new)?;
         let mut frame = match target {
             #[cfg(feature = "vulkan")]
@@ -437,13 +412,12 @@ impl Driver<Backend> for Renderer {
             frame.execute_block(block);
         }
         // Drop abandons; consuming finish alone submits. Vulkan/WGPU also present inside their finish.
-        #[cfg(all(feature = "extended-rendering", any(feature = "wgpu", feature = "vulkan")))]
+        #[cfg(any(feature = "wgpu", feature = "vulkan"))]
         let completed = frame.finish_frame(capture)?;
-        #[cfg(not(all(feature = "extended-rendering", any(feature = "wgpu", feature = "vulkan"))))]
+        #[cfg(not(any(feature = "wgpu", feature = "vulkan")))]
         let completed = frame.finish()?;
         #[cfg(any(feature = "glow", feature = "webgl"))]
         {
-            #[cfg(feature = "extended-rendering")]
             if let Some((out, copy)) = capture {
                 out.fence = Some(copy().map_err(FrameError::new)?);
             }
@@ -564,7 +538,7 @@ impl NativeDevice {
     }
 }
 
-#[cfg(all(test, feature = "extended-rendering", feature = "wgpu"))]
+#[cfg(all(test, feature = "wgpu"))]
 impl NativeDevice {
     /// Exercise a real render-only wgpu surface.
     pub(crate) fn force_render_only(&mut self) {
@@ -573,7 +547,7 @@ impl NativeDevice {
 }
 
 /// Simulate the last failure of native staging before entering a frame.
-#[cfg(all(test, feature = "extended-rendering", feature = "glow"))]
+#[cfg(all(test, feature = "glow"))]
 impl NativeDevice {
     /// Fail maintenance once so tests can observe its order relative to imports.
     pub(crate) fn reject_next_retirement(&mut self) {

@@ -12,7 +12,7 @@ crate-type = ["cdylib"]
 
 [target.'cfg(target_arch = "wasm32")'.dependencies]
 neocogi-render-gallery = { path = ".." }
-neocogi-platform = { workspace = true, features = ["webgl", "extended-rendering"] }
+neocogi-platform = { workspace = true, features = ["webgl"] }
 neocogi-com-host.workspace = true
 neocogi-com-sdk = { workspace = true, features = ["std", "runtime"] }
 wasm-bindgen.workspace = true

@@ -15,17 +15,14 @@ use std::rc::{Rc, Weak};
 use crate::render::{FrameInfo, Color, prelude::Dimensioni};
 
 mod capabilities;
-#[cfg(feature = "extended-rendering")]
 mod completion;
 mod encoder;
 pub(crate) mod execute;
 #[cfg(any(test, feature = "test-support"))]
 pub(crate) mod fixture;
 mod prepared;
-#[cfg(feature = "extended-rendering")]
 mod transfer;
 use prepared::{ValidatedBlocks, Submission};
-#[cfg(feature = "extended-rendering")]
 use crate::gpu::{
     blit::{ColorInit, Colors, Images, PassInit, PassImages, DepthInit},
     readback::WindowCapture,
@@ -33,7 +30,6 @@ use crate::gpu::{
 };
 mod resources;
 mod surface;
-#[cfg(feature = "extended-rendering")]
 mod targets;
 pub(crate) use execute::NativeDevice;
 
@@ -53,26 +49,20 @@ pub(crate) trait Driver<B: NativeResources>: Sized + 'static {
     /// Prepared native resources own everything needed for issue.
     type Prepared;
     /// A point in the execution order of this exact device.
-    #[cfg(feature = "extended-rendering")]
     type Fence: crate::gpu::native::Fence;
     /// Record completion of all preceding work on this device.
-    #[cfg(feature = "extended-rendering")]
     fn fence(&mut self) -> Result<Self::Fence, String>;
     /// A staged native copy may briefly wait for the source pixels.
     /// Browser calls must yield to the event loop before polling again.
-    #[cfg(feature = "extended-rendering")]
     const COPY_WAIT_NS: u64 = if cfg!(target_arch = "wasm32") { 0 } else { 5_000_000_000 };
     /// Additional storage beyond the canonical result. Charge physical
     /// copy pitches and any extra scratch before issuing the native read.
-    #[cfg(feature = "extended-rendering")]
     fn readback_bytes(read: crate::gpu::readback::PixelRead) -> Result<usize, NcStatus> {
         Ok(read.packed_len())
     }
     /// Copy a stored image rectangle into private native staging.
-    #[cfg(feature = "extended-rendering")]
     fn read_pixels(&mut self, image: &Rc<B::Image>, read: crate::gpu::readback::PixelRead) -> Result<Self::Fence, String>;
     /// Initialize a new destination before accepting its copy.
-    #[cfg(feature = "extended-rendering")]
     fn prepare_buffer(&mut self, buffer: &crate::gpu::resource::BufferVersion<B>) -> Result<(), String>;
     /// Borrow the real physical owner without caching a second core.
     fn core_ref(&self) -> &Rc<B::Core>;
@@ -86,7 +76,6 @@ pub(crate) trait Driver<B: NativeResources>: Sized + 'static {
     }
     /// Report the active presentation format and logical renderable aspects
     /// without acquiring, clearing or resizing the window.
-    #[cfg(feature = "extended-rendering")]
     fn window_info(&self, size: Size) -> Result<GpuTargetInfo, NcStatus>;
     /// Reserve a fresh, fixed native allocation without pinning its first
     /// writer behind a pending queue upload. No handle has been published.
@@ -107,18 +96,17 @@ pub(crate) trait Driver<B: NativeResources>: Sized + 'static {
         &mut self,
         frame: FrameInfo,
         blocks: ValidatedBlocks<'_, B>,
-        #[cfg(feature = "extended-rendering")] init: Option<PassInit<B::Image>>,
-        #[cfg(feature = "extended-rendering")] queries: Option<&mut query::Results>,
+        init: Option<PassInit<B::Image>>,
+        queries: Option<&mut query::Results>,
     ) -> Result<Self::Prepared, RenderError>;
     /// Snapshot the private destinations. Only the caller accepting the
     /// entire pass after execution can make their contents visible.
-    #[cfg(feature = "extended-rendering")]
     fn prepared_images(prepared: &Self::Prepared) -> PassImages<B::Image>;
     /// Consume a fully prepared list without borrowing the stream or resource table.
     fn execute(
         &mut self,
         prepared: Self::Prepared,
-        #[cfg(feature = "extended-rendering")] capture: Option<&mut WindowCapture<Self::Fence>>,
+        capture: Option<&mut WindowCapture<Self::Fence>>,
         #[cfg(all(feature = "glow", any(test, feature = "test-support")))] pixels: &mut Vec<u8>,
     ) -> Result<Option<Rc<B::Image>>, RenderError>;
     /// Check the canvas generation before a backing resize.
@@ -126,8 +114,7 @@ pub(crate) trait Driver<B: NativeResources>: Sized + 'static {
     fn synchronize(&self, canvas: &web_sys::HtmlCanvasElement) -> Result<(), String>;
 }
 
-#[cfg_attr(feature = "extended-rendering",com_object(persist=false,interfaces(IRenderDevice,IRenderCompletion,IRenderTransfer,IRenderTargets),ownership=exclusive))]
-#[cfg_attr(not(feature = "extended-rendering"),com_object(persist=false,interfaces(IRenderDevice),ownership=exclusive))]
+#[com_object(persist=false,interfaces(IRenderDevice,IRenderCompletion,IRenderTransfer,IRenderTargets),ownership=exclusive)]
 /// Own one renderer directly. Field order keeps the driver and extent alive
 /// until command payloads and resource tables have released their references.
 pub(crate) struct Device<B: NativeResources, D: Driver<B>> {
@@ -140,14 +127,11 @@ pub(crate) struct Device<B: NativeResources, D: Driver<B>> {
     /// All mutable resource storage and handle registrations.
     resources: ResourceManager<B>,
     /// Submitted operations outlive their public handles and retire before the driver.
-    #[cfg(feature = "extended-rendering")]
     work: completion::Queue<transfer::SubmissionFence<B, D::Fence>>,
     /// At most one pending import read for copies into device storage.
     /// It cannot hold a destination borrow across a caller retry.
-    #[cfg(feature = "extended-rendering")]
     staging: Option<transfer::Staging<B, D::Fence>>,
     /// At most one in-progress multi-plane attachment export.
-    #[cfg(feature = "extended-rendering")]
     export: Option<targets::Export<B, D::Fence>>,
     /// The concrete renderer, fixed for the lifetime of this object.
     driver: D,
@@ -176,9 +160,7 @@ impl<B: NativeResources, D: Driver<B>> Drop for Device<B, D> {
         let _ = self.driver.select();
         self.render = RenderState::new();
         self.resources = ResourceManager::new();
-        #[cfg(feature = "extended-rendering")]
         self.staging.take();
-        #[cfg(feature = "extended-rendering")]
         self.export.take();
         let _ = self.driver.retire();
     }
@@ -203,9 +185,7 @@ impl<B: NativeResources, D: Driver<B>> Device<B, D> {
     /// must save a failed selection before observing any concurrent closure.
     fn reclaim_recording(&mut self) -> Result<(), RenderError> {
         self.render.discard_dropped_frame();
-        #[cfg(feature = "extended-rendering")]
         transfer::Staging::collect(&mut self.staging);
-        #[cfg(feature = "extended-rendering")]
         targets::Export::collect(&mut self.export, &self.resources);
         Self::reclaim(&mut self.resources, &mut self.driver)
     }
@@ -278,7 +258,6 @@ impl<B: NativeResources, D: Driver<B>> Device<B, D> {
     /// A real failure wins over cleanup. Retry is legal only after successful cleanup.
     fn cleanup<T>(&mut self, result: Result<T, RenderError>) -> Result<T, RenderError> {
         self.collect_submitted();
-        #[cfg(feature = "extended-rendering")]
         self.work.maintain();
         let cleanup = self.driver.retire().map_err(failure);
         self.render.discard_dropped_frame();
@@ -295,9 +274,9 @@ impl<B: NativeResources, D: Driver<B>> Device<B, D> {
         target: SubmissionTarget<'_, B>,
         info: RenderInfo,
         stream: ComRef<'_, IRenderStreamAbi>,
-        #[cfg(feature = "extended-rendering")] explicit: Option<FrameInfo>,
-        #[cfg(feature = "extended-rendering")] queries: Option<&mut query::Results>,
-        #[cfg(feature = "extended-rendering")] capture: Option<&mut WindowCapture<D::Fence>>,
+        explicit: Option<FrameInfo>,
+        queries: Option<&mut query::Results>,
+        capture: Option<&mut WindowCapture<D::Fence>>,
     ) -> Result<Option<Rc<B::Image>>, RenderError> {
         self.render.require_idle()?;
         prepared::validate_info(info)?;
@@ -310,15 +289,12 @@ impl<B: NativeResources, D: Driver<B>> Device<B, D> {
             submission.read(info, stream, &self.resources)?;
             // The stream may have dropped unrelated resources, including
             // the last owner of storage needed for variant admission.
-            #[cfg(feature = "extended-rendering")]
             Self::reclaim(&mut self.resources, &mut self.driver)?;
-            #[cfg(feature = "extended-rendering")]
             let batch = submission.validate(self.driver.core_ref(), target)?;
             // Vulkan validates authoritative swapchain dimensions during prepare_window.
             if window && !D::VALIDATES_WINDOW_SIZE && self.driver.window_size(&self.extent)? != info.size {
                 return Err(RenderError::new(NC_E_INVALID_ARG, "window drawable size changed during frame preparation"));
             }
-            #[cfg(feature = "extended-rendering")]
             if queries.is_some() && batch.has_queries() {
                 // Waiting on an earlier receipt proves completion but the
                 // native commands can still hold the slot map and pool.
@@ -329,37 +305,24 @@ impl<B: NativeResources, D: Driver<B>> Device<B, D> {
             } else if window && !D::VALIDATES_WINDOW_SIZE {
                 batch.recheck()?;
             }
-            #[cfg(not(feature = "extended-rendering"))]
-            let batch = submission.validate(self.driver.core_ref(), target)?;
             let packed = || {
                 let [r, g, b, a] = info.clear.to_le_bytes();
                 FrameInfo::try_new(Dimensioni::new(info.size.width, info.size.height), Color { r, g, b, a }).map_err(|_| NC_E_INVALID_ARG)
             };
-            #[cfg(feature = "extended-rendering")]
             let frame = match explicit {
                 Some(frame) => frame,
                 None => packed()?,
             };
-            #[cfg(not(feature = "extended-rendering"))]
-            let frame = packed()?;
-            let prepared = self.driver.prepare(
-                frame,
-                batch,
-                #[cfg(feature = "extended-rendering")]
-                None,
-                #[cfg(feature = "extended-rendering")]
-                queries,
-            )?;
+            let prepared = self.driver.prepare(frame, batch, None, queries)?;
             // Vulkan may replace the swapchain during preparation. Validate
             // against that generation before acquiring or executing anything.
-            #[cfg(feature = "extended-rendering")]
             if explicit.is_some() {
                 let current = self.driver.window_info(info.size)?;
                 if capture.is_some() && current.window_capture == GpuSupport::Unsupported {
                     return Err(RENDER_E_UNSUPPORTED.into());
                 }
             }
-            #[cfg(all(feature = "extended-rendering", any(feature = "vulkan", feature = "wgpu")))]
+            #[cfg(any(feature = "vulkan", feature = "wgpu"))]
             if window && let Some(image) = D::prepared_images(&prepared).colors[0].clone() {
                 let originals = submission.retain_blocks()?;
                 drop(submission);
@@ -369,7 +332,6 @@ impl<B: NativeResources, D: Driver<B>> Device<B, D> {
             }
             self.driver.execute(
                 prepared,
-                #[cfg(feature = "extended-rendering")]
                 capture,
                 #[cfg(all(feature = "glow", any(test, feature = "test-support")))]
                 &mut self.last_pixels,
@@ -405,13 +367,7 @@ impl<B: NativeResources, D: Driver<B>> IRenderDevice for Device<B, D> {
         self.synchronize().map_err(|e| e.status).into()
     }
     fn blit_window_result(&mut self, src: ComRef<'_, IRenderSurfaceAbi>, blit: GpuBlit) -> ComResult<ComBox<IGpuSubmissionAbi>, NcStatus> {
-        #[cfg(feature = "extended-rendering")]
-        return self.submit_window(completion::Window::Blit(src, blit), neocogi_com_sdk::ComOption::None).into();
-        #[cfg(not(feature = "extended-rendering"))]
-        {
-            let _ = (src, blit);
-            ComResult::Err(RENDER_E_UNSUPPORTED)
-        }
+        self.submit_window(completion::Window::Blit(src, blit), neocogi_com_sdk::ComOption::None).into()
     }
     fn submit_window_result(
         &mut self,
@@ -419,28 +375,10 @@ impl<B: NativeResources, D: Driver<B>> IRenderDevice for Device<B, D> {
         stream: ComRef<'_, IRenderStreamAbi>,
         capture: neocogi_com_sdk::ComOption<Rect>,
     ) -> ComResult<ComBox<IGpuSubmissionAbi>, NcStatus> {
-        #[cfg(feature = "extended-rendering")]
-        return self.submit_window(completion::Window::Draw(pass, stream), capture).into();
-        #[cfg(not(feature = "extended-rendering"))]
-        {
-            let _ = (pass, stream, capture);
-            ComResult::Err(RENDER_E_UNSUPPORTED)
-        }
+        self.submit_window(completion::Window::Draw(pass, stream), capture).into()
     }
     fn render_window_result(&mut self, info: RenderInfo, stream: ComRef<'_, IRenderStreamAbi>) -> ComResult<ComArc<IRenderOutcomeAbi>, NcStatus> {
-        let result = self
-            .submit(
-                SubmissionTarget::Framebuffer,
-                info,
-                stream,
-                #[cfg(feature = "extended-rendering")]
-                None,
-                #[cfg(feature = "extended-rendering")]
-                None,
-                #[cfg(feature = "extended-rendering")]
-                None,
-            )
-            .map(|_| ());
+        let result = self.submit(SubmissionTarget::Framebuffer, info, stream, None, None, None).map(|_| ());
         ComResult::Ok(self.complete(result, "render window"))
     }
     fn create_image_result(&mut self, size: Size, pixels: InitialGpuData<'_>) -> ComResult<ComBox<ITextureCreationResultAbi>, NcStatus> {
@@ -469,7 +407,6 @@ impl<B: NativeResources, D: Driver<B>> IRenderDevice for Device<B, D> {
         ComResult::Ok(texture_creation_result(result.map_err(|e| e.context("create native texture"))))
     }
 }
-#[cfg(feature = "extended-rendering")]
 impl<B: NativeResources, D: Driver<B>> IRenderCompletion for Device<B, D> {
     fn fence_result(&mut self) -> ComResult<ComBox<IGpuSubmissionAbi>, NcStatus> {
         self.insert_fence().into()
@@ -578,17 +515,7 @@ impl<B: NativeResources, D: Driver<B>> IRenderHost for Device<B, D> {
             }
             let target = record.target.clone();
             let image = self
-                .submit(
-                    SubmissionTarget::Exact(&target),
-                    info,
-                    stream,
-                    #[cfg(feature = "extended-rendering")]
-                    None,
-                    #[cfg(feature = "extended-rendering")]
-                    None,
-                    #[cfg(feature = "extended-rendering")]
-                    None,
-                )?
+                .submit(SubmissionTarget::Exact(&target), info, stream, None, None, None)?
                 .ok_or(RENDER_E_BACKEND)?;
             let image = self.resources.register_texture(self.identity.clone(), image)?;
             self.resources.surfaces.get_mut(surface)?.completed = Some(image);

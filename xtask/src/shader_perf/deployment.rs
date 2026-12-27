@@ -108,11 +108,8 @@ fn compiler_version(command: &mut Command, logs: &Path) -> Result<String> {
     Ok(version.trim_end().to_owned())
 }
 
-/// Exclusive size bounds for the complete compact Vulkan provider.
-/// Opting into Python changes only that provider's allowance.
-fn vulkan_size_limit(shader_python: bool) -> u64 {
-    if shader_python { 600_000 } else { 524_288 }
-}
+/// Both Vulkan compiler configurations must fit strictly below 768 KiB.
+const VULKAN_SIZE_LIMIT: u64 = 768 * 1024;
 
 /// Build every input in one isolated Cargo phase and publish only the fully checked candidate.
 pub(super) fn prepare(workspace: &Workspace, options: &Options, output: &Path, logs: &Path) -> Result<Prepared> {
@@ -218,7 +215,7 @@ pub(super) fn prepare(workspace: &Workspace, options: &Options, output: &Path, l
     let library_relative = Path::new("lib").join(library.path.file_name().context("library filename")?);
     let provider = library.verify(draft.path(), &library_relative)?;
     if matches!(options.backend, Backend::Vulkan) {
-        let limit = vulkan_size_limit(options.shader_python);
+        let limit = VULKAN_SIZE_LIMIT;
         ensure!(
             provider.file.bytes < limit,
             "complete Vulkan platform is {} bytes, expected less than {limit}",
@@ -274,14 +271,6 @@ mod tests {
     use crate::workspace::Member;
     use super::*;
     use serde_json::{Value, json};
-
-    /// A Python provider may exceed the default allocation. Its
-    /// independent ceiling must match the CI dynamic library check.
-    #[test]
-    fn vulkan_provider_size_limit_depends_on_the_frontend() {
-        assert_eq!(vulkan_size_limit(false), 524_288);
-        assert_eq!(vulkan_size_limit(true), 600_000);
-    }
 
     /// The fixture includes actual files so receipt paths pass the same physical checks as production.
     fn binary_receipt(member: &Member, target: &Path, name: &str) -> Value {

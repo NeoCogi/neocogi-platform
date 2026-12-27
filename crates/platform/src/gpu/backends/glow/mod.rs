@@ -30,19 +30,12 @@
 //! Current-thread execution of typed resource-owned GL/WebGL graphics objects.
 mod context;
 pub use context::Core;
-#[cfg(feature = "extended-rendering")]
 mod bindings;
-#[cfg(feature = "extended-rendering")]
 mod completion;
-#[cfg(feature = "extended-rendering")]
 mod multisample;
-#[cfg(feature = "extended-rendering")]
 pub(crate) use completion::CompletionFence;
-#[cfg(feature = "extended-rendering")]
 mod feedback;
-#[cfg(feature = "extended-rendering")]
 mod queries;
-#[cfg(feature = "extended-rendering")]
 pub(crate) use queries::QueryPool;
 mod generic;
 pub use generic::{Backend, PreparedBlock};
@@ -69,7 +62,6 @@ pub struct ImageAllocation {
     /// Actual compatible physical context lifetime.
     core: Rc<Core>,
     /// Keep the host's canonical format with the immutable native storage.
-    #[cfg(feature = "extended-rendering")]
     format: crate::gpu::abi::GpuTextureFormat,
     /// Bind the same target during allocation, refresh and drawing.
     target: u32,
@@ -118,13 +110,10 @@ pub(in crate::gpu::backends::glow) struct FramebufferAllocation {
     /// Pixels outlive attachment destruction even when sampling/retirement owners overlap.
     _image: Rc<ImageAllocation>,
     /// Additional raw image owners outlive deletion of a sparse framebuffer.
-    #[cfg(feature = "extended-rendering")]
     _colors: crate::gpu::blit::Images<ImageAllocation>,
     /// Keep the raw depth allocation until its FBO is destroyed.
-    #[cfg(feature = "extended-rendering")]
     _depth: Option<Rc<ImageAllocation>>,
     /// Optional renderbuffers and their separate draw framebuffer.
-    #[cfg(feature = "extended-rendering")]
     multisample: Option<Box<multisample::Raster>>,
 }
 impl Drop for FramebufferAllocation {
@@ -140,7 +129,6 @@ struct OutputState {
     /// Immutable image can be published only by successful frame finish.
     image: Rc<Image>,
     /// Sparse outputs and the individual read framebuffers for Load.
-    #[cfg(feature = "extended-rendering")]
     colors: Option<MultiColor>,
     /// Taken exactly once by final target destruction; packet owns real allocation dependencies.
     allocation: Option<FramebufferAllocation>,
@@ -149,7 +137,6 @@ struct OutputState {
 }
 /// GLES blits to every enabled draw buffer. Per-slot preservation therefore
 /// uses a separate source FBO and temporarily enables exactly one destination.
-#[cfg(feature = "extended-rendering")]
 struct MultiColor {
     /// The pass retains the old and new image owners until retirement.
     set: crate::gpu::blit::AttachmentSet<Image>,
@@ -162,7 +149,6 @@ struct MultiColor {
 }
 
 /// GL draw-buffer index i must name COLOR_ATTACHMENTi or NONE.
-#[cfg(feature = "extended-rendering")]
 fn draw_buffers(mask: u8) -> [u32; 4] {
     std::array::from_fn(|i| {
         if mask & (1 << i) == 0 {
@@ -177,7 +163,6 @@ impl OutputState {
     /// An active shared target always owns its attachment; only final Drop can take it.
     fn framebuffer(&self) -> Framebuffer {
         let allocation = self.allocation.as_ref().expect("live output attachment");
-        #[cfg(feature = "extended-rendering")]
         if let Some(raster) = &allocation.multisample {
             return raster.raw;
         }
@@ -186,7 +171,6 @@ impl OutputState {
 }
 impl Drop for OutputState {
     fn drop(&mut self) {
-        #[cfg(feature = "extended-rendering")]
         for read in self
             .colors
             .take()
@@ -210,7 +194,6 @@ pub struct Output {
     state: Rc<OutputState>,
 }
 /// Packed depth/stencil storage must bind both aspects at the same time.
-#[cfg(feature = "extended-rendering")]
 fn attachment_point(image: &Image) -> u32 {
     use crate::gpu::abi::GpuTextureClass;
     match image.format.info().expect("validated attachment").class {
@@ -219,7 +202,6 @@ fn attachment_point(image: &Image) -> u32 {
         _ => glow::COLOR_ATTACHMENT0,
     }
 }
-#[cfg(feature = "extended-rendering")]
 impl Output {
     /// Return all private candidates to the device without publishing them.
     pub(crate) fn images(&self) -> crate::gpu::blit::PassImages<Image> {
@@ -239,9 +221,7 @@ impl Output {
                 raw: gl.create_framebuffer().map_err(FrameError::new)?,
                 _image: previous.allocation.clone(),
                 _colors: Default::default(),
-                #[cfg(feature = "extended-rendering")]
                 _depth: None,
-                #[cfg(feature = "extended-rendering")]
                 multisample: None,
             };
             let restore = bindings::Framebuffer::Read.save(&core).map_err(FrameError::new)?;
@@ -285,10 +265,10 @@ pub struct GLRenderer {
     #[cfg(test)]
     fail_begin: bool,
     /// Fail after reserving the PBO and before any drawing or swap.
-    #[cfg(all(test, feature = "extended-rendering", feature = "glow"))]
+    #[cfg(all(test, feature = "glow"))]
     pub(crate) reject_capture: bool,
     /// Test admission ordering before the private blit group takes any charges.
-    #[cfg(all(test, feature = "extended-rendering", feature = "glow"))]
+    #[cfg(all(test, feature = "glow"))]
     pub(crate) reject_retirement: bool,
     /// Exclusive current target; only this native implementation constructs it.
     target: DrawTarget,
@@ -299,7 +279,6 @@ impl GLRenderer {
     /// An offscreen transfer may now draw as well as copy. Restore the
     /// host's draw framebuffer after the last command even if setup or
     /// finish fails. The read framebuffer is restored by each Load.
-    #[cfg(feature = "extended-rendering")]
     pub(crate) fn render_offscreen(&mut self, info: FrameInfo, output: Output, blocks: &[PreparedBlock]) -> Result<Option<Rc<Image>>, FrameError> {
         let core = self.core.clone();
         core.current().map_err(FrameError::new)?;
@@ -338,9 +317,9 @@ impl GLRenderer {
             incomplete_output: false,
             #[cfg(test)]
             fail_begin: false,
-            #[cfg(all(test, feature = "extended-rendering", feature = "glow"))]
+            #[cfg(all(test, feature = "glow"))]
             reject_capture: false,
-            #[cfg(all(test, feature = "extended-rendering", feature = "glow"))]
+            #[cfg(all(test, feature = "glow"))]
             reject_retirement: false,
             target: DrawTarget::Window,
             generic,
@@ -360,7 +339,6 @@ impl GLRenderer {
     }
     /// Query the default framebuffer rather than any previously bound FBO.
     /// The browser may select multisampling independently of the window size.
-    #[cfg(feature = "extended-rendering")]
     pub(crate) fn presentation_info(&self, size: Size) -> Result<crate::gpu::abi::GpuTargetInfo, neocogi_com_sdk::NcStatus> {
         use crate::gpu::abi::{GpuTargetFormat as T, GpuTextureFormat as F, RENDER_E_UNSUPPORTED, RENDER_E_BACKEND};
         self.core.current().map_err(|_| RENDER_E_BACKEND)?;
@@ -427,7 +405,6 @@ impl GLRenderer {
     }
     /// Prepare the exact destination version, retaining uploads under the
     /// same completion rules as ordinary resource initialization.
-    #[cfg(feature = "extended-rendering")]
     pub(crate) fn prepare_transfer_buffer(&mut self, source: &crate::gpu::resource::BufferVersion<Backend>) -> std::result::Result<(), String> {
         self.generic.prepare_transfer_buffer(source)
     }
@@ -436,7 +413,6 @@ impl GLRenderer {
         self.generic.prepare_texture(source)
     }
     /// Build the complete sparse framebuffer before issuing clears or draws.
-    #[cfg(feature = "extended-rendering")]
     pub(crate) fn create_attachments(&mut self, size: Size, init: crate::gpu::blit::PassInit<Image>) -> Result<Output, String> {
         self.generic.maintain()?;
         let (image, set) = crate::gpu::blit::AttachmentSet::new(init, |format, _| self.generic.color_image(size, format))?;
@@ -529,14 +505,11 @@ impl GLRenderer {
                 }
                 DrawTarget::Texture(output) => {
                     self.gl.bind_framebuffer(glow::DRAW_FRAMEBUFFER, Some(output.framebuffer()));
-                    #[cfg(feature = "extended-rendering")]
                     if let Some(colors) = &output.colors {
                         self.gl.draw_buffers(&draw_buffers(colors.set.mask()));
                     } else {
                         self.gl.draw_buffers(&[glow::COLOR_ATTACHMENT0]);
                     }
-                    #[cfg(not(feature = "extended-rendering"))]
-                    self.gl.draw_buffers(&[glow::COLOR_ATTACHMENT0]);
                 }
             }
             self.gl.viewport(0, 0, self.width as i32, self.height as i32);
@@ -606,7 +579,6 @@ impl GLRenderer {
         let [r, g, b, a] = info.clear();
         // SAFETY: The selected live target and full clip belong to this exclusively borrowed driver.
         unsafe {
-            #[cfg(feature = "extended-rendering")]
             if let DrawTarget::Texture(output) = &self.target
                 && let Some(colors) = &output.colors
             {
@@ -732,10 +704,7 @@ impl RendererFrame for GlFrame<'_> {
             (Some(error), _) => Err(error),
             (None, DrawTarget::Window) => Ok(None),
             (None, DrawTarget::Texture(output)) => {
-                #[cfg(feature = "extended-rendering")]
                 let resolved = multisample::resolve(&output).map_err(FrameError::new);
-                #[cfg(not(feature = "extended-rendering"))]
-                let resolved: Result<(), FrameError> = Ok(());
                 resolved.map(|()| Some(output.image.clone()))
             }
         };
@@ -782,7 +751,6 @@ impl RendererBackend for GLRenderer {
                     cleanup.dispatch().delete_framebuffer(raw);
                 }
             });
-            #[cfg(feature = "extended-rendering")]
             let restore = bindings::Framebuffer::Draw.save(&core).map_err(TextureError::backend)?;
             gl.bind_framebuffer(glow::DRAW_FRAMEBUFFER, Some(*framebuffer.get()));
             gl.framebuffer_texture_2d(glow::DRAW_FRAMEBUFFER, glow::COLOR_ATTACHMENT0, glow::TEXTURE_2D, Some(image.raw), 0);
@@ -792,10 +760,7 @@ impl RendererBackend for GLRenderer {
             }
             gl.draw_buffers(&[glow::COLOR_ATTACHMENT0]);
             let status = gl.check_framebuffer_status(glow::DRAW_FRAMEBUFFER);
-            #[cfg(feature = "extended-rendering")]
             restore();
-            #[cfg(not(feature = "extended-rendering"))]
-            gl.bind_framebuffer(glow::DRAW_FRAMEBUFFER, None);
             if status != glow::FRAMEBUFFER_COMPLETE {
                 return Err(TextureError::backend(format!("incomplete output framebuffer: 0x{status:04x}")));
             }
@@ -803,17 +768,13 @@ impl RendererBackend for GLRenderer {
         };
         Ok(Output {
             state: Rc::new(OutputState {
-                #[cfg(feature = "extended-rendering")]
                 colors: None,
                 allocation: Some(FramebufferAllocation {
                     core,
                     raw: framebuffer,
                     _image: image.allocation.clone(),
-                    #[cfg(feature = "extended-rendering")]
                     _colors: Default::default(),
-                    #[cfg(feature = "extended-rendering")]
                     _depth: None,
-                    #[cfg(feature = "extended-rendering")]
                     multisample: None,
                 }),
                 image,
@@ -843,7 +804,7 @@ impl RendererBackend for GLRenderer {
         Ok(GlFrame { backend: Some(self), error: None })
     }
     fn maintain(&mut self) -> Result<(), FrameError> {
-        #[cfg(all(test, feature = "extended-rendering", feature = "glow"))]
+        #[cfg(all(test, feature = "glow"))]
         if std::mem::take(&mut self.reject_retirement) {
             return Err(FrameError::new("injected retirement failure"));
         }
@@ -872,7 +833,7 @@ fn create_program(
     gl: &glow::Context,
     vertex_shader_source: &str,
     fragment_shader_source: &str,
-    #[cfg(feature = "extended-rendering")] capture: Option<&feedback::Varyings>,
+    capture: Option<&feedback::Varyings>,
 ) -> Result<Program, io::Error> {
     unsafe {
         // Program and shader guards cover allocation errors, compile/link errors, and unwinding.
@@ -896,7 +857,6 @@ fn create_program(
         }
 
         // Link once both stages compiled successfully.
-        #[cfg(feature = "extended-rendering")]
         if let Some(link) = capture {
             link.bind(gl, *program.get());
         }
@@ -905,7 +865,6 @@ fn create_program(
             return Err(io::Error::other(gl.get_program_info_log(*program.get())));
         }
 
-        #[cfg(feature = "extended-rendering")]
         if let Some(link) = capture {
             link.verify(gl, *program.get())?;
         }

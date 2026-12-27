@@ -14,8 +14,6 @@ include = ["Cargo.toml", "README.md", "LICENSE", "src/**", "tests/**", "examples
 crate-type = ["rlib"]
 
 [features]
-# Optional renderer implementations share the compact provider's public contracts.
-extended-rendering = ["dep:half"]
 default = ["glow"]
 # Audio/window hosting is builtin; select exactly one renderer for this platform.
 glow = ["dep:glow"]
@@ -27,7 +25,7 @@ shader-python = []
 test-support = ["neocogi-platform-contracts/test-support", "wgpu?/counters"]
 
 [dependencies]
-half = { version = "2.7.1", default-features = false, optional = true }
+half = { version = "2.7.1", default-features = false }
 neocogi-platform-contracts.workspace = true
 neocogi-com-sdk = { workspace = true, features = ["alloc", "std", "macros", "runtime"] }
 rs-math3d.workspace = true

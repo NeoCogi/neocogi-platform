@@ -100,11 +100,9 @@ fn profiled_writer_observes_each_selected_program_once() {
     let direct = super::super::Compiler::new(target).unwrap().compile(stage, SOURCE, "fs", 4096).unwrap();
     let size = direct.byte_len();
     let report = request(SOURCE, size as u64);
-    let expected = if cfg!(feature = "extended-rendering") {
+    let expected = {
         let selected = super::super::prepare(stage, SOURCE, "fs", size).unwrap();
         selected.view(stage, "fs").unwrap().header().storage().unwrap().decoded_bytes
-    } else {
-        0
     };
     assert_eq!(u64::from(report.header().into_result().unwrap().program_bytes), expected);
     assert_eq!(calls.get(), (1, (size - 2) as u64));
@@ -126,7 +124,6 @@ fn profiled_writer_observes_each_selected_program_once() {
     };
     assert_eq!(specialize(&rejected, ShaderVariantKind::Raster).err(), Some(NC_E_OUT_OF_RANGE));
     let linked = specialize(&report, ShaderVariantKind::Raster);
-    #[cfg(feature = "extended-rendering")]
     let artifact = {
         assert_eq!(Rc::strong_count(&calls), 2);
         assert_eq!(specialize(&report, ShaderVariantKind::Standalone).err(), Some(NC_E_INVALID_ARG));
@@ -152,11 +149,6 @@ fn profiled_writer_observes_each_selected_program_once() {
         assert_eq!(variant.status().into_result(), Ok(NC_OK.code()));
         variant.code().into_result().unwrap()
     };
-    #[cfg(not(feature = "extended-rendering"))]
-    {
-        assert_eq!(linked.err(), Some(RENDER_E_UNSUPPORTED));
-        assert_eq!(Rc::strong_count(&calls), 1);
-    }
     assert_eq!(rejected.status().into_result().unwrap(), NC_E_OUT_OF_RANGE.code());
     assert_eq!(
         rejected.diagnostic().into_result().unwrap().to_string_bounded(4096).unwrap(),
@@ -164,7 +156,6 @@ fn profiled_writer_observes_each_selected_program_once() {
     );
     let imported = PreparedShader::new(report, stage, target, b"fs", size).unwrap().copy().unwrap();
     assert_eq!(Rc::strong_count(&calls), 1);
-    #[cfg(feature = "extended-rendering")]
     {
         assert_eq!(artifact.len().unwrap(), (size - 2) as u64);
         let mut bytes = vec![0; size - 2];
@@ -264,11 +255,7 @@ fn writer_checks_requests_against_imported_programs() {
     let assignment = ShaderVaryingAssignment { location: 0, row: 0, component: 0 };
     assert_eq!(emit(ShaderVariantKind::Standalone, 1, &[], &[]).err(), Some(NC_E_INVALID_ARG));
     assert_eq!(emit(ShaderVariantKind::Standalone, 0, &[assignment; 65], &[]).err(), Some(NC_E_OUT_OF_RANGE));
-    let linked_error = if cfg!(feature = "extended-rendering") {
-        NC_E_INVALID_ARG
-    } else {
-        RENDER_E_UNSUPPORTED
-    };
+    let linked_error = NC_E_INVALID_ARG;
     for (result, reason) in [
         (emit(ShaderVariantKind::Standalone, 0, &[assignment], &[]), NC_E_INVALID_ARG),
         (emit(ShaderVariantKind::Standalone, 0, &[], &[GpuFeedbackVarying::PointSize]), NC_E_INVALID_ARG),
@@ -323,11 +310,7 @@ fn changed_profile_rejects_new_work_before_emission() {
         NcCopyFromBufferOffset::new(0, &[]),
         u64::MAX,
     );
-    let expected = if cfg!(feature = "extended-rendering") {
-        NC_E_INVALID_ARG
-    } else {
-        RENDER_E_UNSUPPORTED
-    };
+    let expected = NC_E_INVALID_ARG;
     assert_eq!(result.into_result().err(), Some(expected));
     assert_eq!(calls.get().0, 1);
     assert!(!report.code().into_result().unwrap().is_empty().unwrap());
@@ -336,7 +319,7 @@ fn changed_profile_rejects_new_work_before_emission() {
 /// A caller can hold the raw writer interface without the compiler.
 /// At full occupancy it can still capture the original clip position
 /// through a second projection with no ordinary output rows.
-#[cfg(all(feature = "extended-rendering", any(feature = "vulkan", feature = "glow", feature = "webgl")))]
+#[cfg(any(feature = "vulkan", feature = "glow", feature = "webgl"))]
 #[test]
 fn writer_validates_feedback_before_emitting_at_the_varying_limit() {
     use GpuFeedbackVarying::{Location, PointSize, Position};

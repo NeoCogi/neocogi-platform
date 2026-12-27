@@ -15,11 +15,9 @@ const DECLARATIONS: u32 = 256;
 /// and generated helper ordinals. These can never be declared by name.
 pub const MODF_BASE: u32 = DECLARATIONS;
 /// Size of the nominal structure index used by writers in this profile.
-pub const fn structure_limit(extended: bool) -> usize {
-    if extended { (MODF_BASE + 4) as usize } else { DECLARATIONS as usize }
-}
+pub const STRUCTURE_LIMIT: usize = (MODF_BASE + 4) as usize;
 
-/// Extended V2 reserves the top nominal structure ordinals for helper
+/// V2 reserves the top nominal structure ordinals for helper
 /// result types in source function order. Every such structure replaces
 /// the declaration slot of its helper in this namespace.
 pub fn output_structure_base(original_function_count: u32) -> Option<u32> {
@@ -107,7 +105,7 @@ impl ProgramHeader {
         let mut size = ProgramStorage::default();
         size.charge::<ProgramTypeInfo>(self.type_count, 100_000)?;
         size.charge::<ProgramField>(self.field_count, DECLARATIONS * 64)?;
-        size.charge::<ProgramResource>(self.resource_count, super::BindingLimits::profile(true).total())?;
+        size.charge::<ProgramResource>(self.resource_count, super::BindingLimits::MAX.total())?;
         size.charge::<ProgramFunction>(self.function_count, DECLARATIONS)?;
         size.charge::<ProgramLocal>(self.local_count, MAX_NODES)?;
         size.charge::<ProgramStatement>(self.statement_count, MAX_NODES)?;
@@ -199,7 +197,7 @@ fn filled<T: Copy>(len: usize, value: T) -> Result<Vec<T>> {
 }
 
 mod control;
-pub use control::{ControlFlow, FunctionEffects, UniformControl, requires_uniform_control};
+pub use control::{FunctionEffects, UniformControl, requires_uniform_control};
 mod expression;
 mod scope;
 mod shape;
@@ -239,30 +237,19 @@ struct ImageUses {
 impl<'a> ProgramView<'a> {
     /// Validate the complete program before handing out any checked references.
     pub fn new(header: ProgramHeader, tables: &'a ProgramTables) -> Result<Self> {
-        Self::for_writer(header, tables, true)
-    }
-
-    /// Admit a program for a specific writer. A standalone-only writer
-    /// needs a directly addressable row for each declared varying.
-    pub fn for_writer(header: ProgramHeader, tables: &'a ProgramTables, extended: bool) -> Result<Self> {
         require(header == tables.header(header.stage, header.entry, header.original_function_count)?)?;
         let name = std::str::from_utf8(&tables.strings).map_err(|_| NC_E_INVALID_ARG)?;
         require(!name.as_bytes()[0].is_ascii_digit() && name.bytes().all(|b| b.is_ascii_alphanumeric() || b == b'_'))?;
-        shape::validate(tables, &header, extended)?;
-        layout::validate(tables, &header, extended)?;
+        shape::validate(tables, &header)?;
+        layout::validate(tables, &header)?;
         for &expression in &tables.expressions {
-            expression::validate(tables, expression, extended)?;
+            expression::validate(tables, expression)?;
         }
         let images = scope::validate(tables)?;
-        let mut compact = ControlFlow::default();
         let mut uniform = UniformControl::default();
         let mut discard = false;
         for i in 0..tables.functions.len() {
-            let effects = if extended {
-                uniform.function(tables, i, i == header.entry.index as usize)?
-            } else {
-                compact.function(tables, i)?
-            };
+            let effects = uniform.function(tables, i, i == header.entry.index as usize)?;
             require(header.stage == GpuShaderStage::Fragment || !(effects.derivatives || effects.uses_discard))?;
             discard |= effects.uses_discard;
         }

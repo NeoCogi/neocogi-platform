@@ -65,11 +65,11 @@ jobs:
           cargo build --locked -p neocogi-platform-dylib --no-default-features --features vulkan --profile min-size
           readelf -d target/min-size/libnc_platform.so | grep '(RELR)'
           readelf -V target/min-size/libnc_platform.so | grep 'GLIBC_ABI_DT_RELR'
-          NEOCOGI_PLATFORM_DYLIB="$PWD/target/min-size/libnc_platform.so" NEOCOGI_TEST_BACKEND=vulkan NEOCOGI_PLATFORM_SIZE_LIMIT=524288 cargo test --locked -p neocogi-platform --no-default-features --features vulkan,test-support --test compiler_plugin -- --ignored --exact dynamic_platform_plugin_exposes_its_builtin_compiler
+          NEOCOGI_PLATFORM_DYLIB="$PWD/target/min-size/libnc_platform.so" NEOCOGI_TEST_BACKEND=vulkan NEOCOGI_PLATFORM_SIZE_LIMIT=786432 cargo test --locked -p neocogi-platform --no-default-features --features vulkan,test-support --test compiler_plugin -- --ignored --exact dynamic_platform_plugin_exposes_its_builtin_compiler
           cargo build --locked -p neocogi-platform-dylib --no-default-features --features vulkan,shader-python --profile min-size
           readelf -d target/min-size/libnc_platform.so | grep '(RELR)'
           readelf -V target/min-size/libnc_platform.so | grep 'GLIBC_ABI_DT_RELR'
-          NEOCOGI_PLATFORM_DYLIB="$PWD/target/min-size/libnc_platform.so" NEOCOGI_TEST_BACKEND=vulkan NEOCOGI_TEST_SHADER_PYTHON=1 NEOCOGI_PLATFORM_SIZE_LIMIT=600000 cargo test --locked -p neocogi-platform --no-default-features --features vulkan,test-support --test compiler_plugin -- --ignored --exact dynamic_platform_plugin_exposes_its_builtin_compiler
+          NEOCOGI_PLATFORM_DYLIB="$PWD/target/min-size/libnc_platform.so" NEOCOGI_TEST_BACKEND=vulkan NEOCOGI_TEST_SHADER_PYTHON=1 NEOCOGI_PLATFORM_SIZE_LIMIT=786432 cargo test --locked -p neocogi-platform --no-default-features --features vulkan,test-support --test compiler_plugin -- --ignored --exact dynamic_platform_plugin_exposes_its_builtin_compiler
   native-platform-selection:
     runs-on: ubuntu-latest
     steps:
@@ -124,11 +124,11 @@ jobs:
           xvfb-run -a cargo run --locked -p neocogi-platform-examples --bin triangle --no-default-features --features static,${{ matrix.backend }} -- 3
           xvfb-run -a cargo test --locked -p neocogi-platform-examples --test triangle --no-default-features --features static,${{ matrix.backend }} -- --include-ignored --test-threads=1
           xvfb-run -a cargo test --locked -p neocogi-platform-examples --test triangle --no-default-features --features static,${{ matrix.backend }},shader-python -- --include-ignored --test-threads=1
-      - name: Extended rendering and interactive gallery
+      - name: Rendering and interactive gallery
         run: |
           cargo test --locked -p neocogi-render-gallery
-          cargo test --locked -p neocogi-platform --no-default-features --features ${{ matrix.backend }},test-support,extended-rendering,shader-python --lib --test compiler --test sexp_compiler --test python_compiler --test shader_targets --test shader_optimization
-          xvfb-run -a cargo test --locked -p neocogi-platform --no-default-features --features ${{ matrix.backend }},test-support,extended-rendering,shader-python --lib \
+          cargo test --locked -p neocogi-platform --no-default-features --features ${{ matrix.backend }},test-support,shader-python --lib --test compiler --test sexp_compiler --test python_compiler --test shader_targets --test shader_optimization
+          xvfb-run -a cargo test --locked -p neocogi-platform --no-default-features --features ${{ matrix.backend }},test-support,shader-python --lib \
             surface_targets \
             unsubmitted_target_variants_release_the_source_and_all_charges \
             unsubmitted_variants_reuse_native_objects_and_reject_other_cores \
@@ -136,7 +136,7 @@ jobs:
             indexed_textures_and_uniform_versions_execute_without_public_owners \
             indexed_texture_versions_and_unscaled_min_max_blending_reach_native_pixels \
             -- --include-ignored --test-threads=1
-          xvfb-run -a cargo test --locked -p neocogi-platform-examples --no-default-features --features static,${{ matrix.backend }},extended-rendering --test gallery -- --include-ignored --test-threads=1
+          xvfb-run -a cargo test --locked -p neocogi-platform-examples --no-default-features --features static,${{ matrix.backend }} --test gallery -- --include-ignored --test-threads=1
       - name: Pinned glTF example assets
         run: |
           cargo test --locked -p xtask assets::

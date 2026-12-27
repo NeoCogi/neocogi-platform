@@ -9,14 +9,14 @@ Eight interactive scenes use the same public rendering contracts, shaders, contr
 From the repository root, build a linked provider or deploy a shared library. Choose `glow` for GLES 3, `vulkan` for Vulkan or `wgpu` for native wgpu.
 
 ```sh
-cargo xtask build --backend glow --extended-rendering
+cargo xtask build --backend glow
 target/debug/gallery --scene glitter
 
-cargo xtask build --dynamic --backend vulkan --extended-rendering --profile release
+cargo xtask build --dynamic --backend vulkan --profile release
 target/release/gallery --backend vulkan
 ```
 
-The dynamic launch checks the installed provider's descriptor. The executable can switch providers by staging another extended build into the same profile. Keep `lib/nc_serialization` and `lib/nc_platform` with the application, using the platform's shared-library prefixes and extensions. An ordinary compact deployment omits the gallery. A previously built gallery detects a compact provider and explains how to enable the features it needs.
+The dynamic launch checks the installed provider's descriptor. The executable can switch providers by staging another build into the same profile. Keep `lib/nc_serialization` and `lib/nc_platform` with the application, using the platform's shared-library prefixes and extensions. Every native build includes the gallery.
 
 ## Controls and techniques
 
@@ -47,7 +47,7 @@ A scene without its required capabilities stays in the list with a reason. Star 
 target/debug/gallery --tour --frames 5 --capture-dir tmp/gallery
 target/debug/gallery --tour --alternate --frames 5 --capture-dir tmp/gallery-alt
 cargo test -p neocogi-render-gallery
-cargo test -p neocogi-platform-examples --no-default-features --features static,glow,extended-rendering --test gallery -- --ignored --test-threads=1
+cargo test -p neocogi-platform-examples --no-default-features --features static,glow --test gallery -- --ignored --test-threads=1
 ```
 
 `--frames N` advances by 1/60 second for each accepted frame and drains outstanding work between frames. `--tour` visits all scenes and requests flower 15 after the first Picking frame. Allow at least three frames to see the completed selection and the captured particle replay. `--capture-dir` writes the last frame of each scene as a top-left RGB PPM. Both the tour and capture options default to 60 frames per scene. A single scene accepts `--alternate` too.

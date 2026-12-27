@@ -122,9 +122,9 @@ pub fn valid_mixed_module() -> String {
 
 /// Fill both stage-local namespaces, including the last original resource
 /// ordinal. The vertex contribution and the fragment contribution reach
-/// separate pixel channels in the shared hardware test. In the extended
-/// variant the fragment tint enables all implicit samples at draw time.
-pub fn binding_source(textures: u32, uniforms: u32, extended: bool) -> String {
+/// separate pixel channels in the shared hardware test. The
+/// fragment tint enables all implicit samples at draw time.
+pub fn binding_source(textures: u32, uniforms: u32) -> String {
     use std::fmt::Write;
     let mut source = String::from("(module (struct U (value vec4)) (struct V (p vec4 (builtin position)) (c vec4 (location 0)))");
     for stage in ["vertex", "fragment"] {
@@ -132,14 +132,14 @@ pub fn binding_source(textures: u32, uniforms: u32, extended: bool) -> String {
             write!(source, " (texture {stage}tex{i} {stage} {i})").unwrap();
         }
         for i in (0..uniforms).rev() {
-            if extended && i == 2 {
+            if i == 2 {
                 // One stage-local slot, physical offsets 0, 8 and 12.
                 write!(
                     source,
                     " (uniform {stage}rg vec2 {stage} 2) (uniform {stage}b f32 {stage} 2) (uniform {stage}a bool {stage} 2)"
                 )
                 .unwrap();
-            } else if extended && i == 3 {
+            } else if i == 3 {
                 write!(source, " (uniform {stage}basis mat2 {stage} 3)").unwrap();
             } else {
                 write!(source, " (uniform {stage}block{i} U {stage} {i})").unwrap();
@@ -156,7 +156,7 @@ pub fn binding_source(textures: u32, uniforms: u32, extended: bool) -> String {
             source.push_str(" (fragment fs ((v V)) (returns vec4 (location 0))");
         }
         source.push_str(" (var colors vec4 (vec4 0.0)) (var tints vec4 (vec4 0.0))");
-        if extended && stage == "fragment" {
+        if stage == "fragment" {
             source.push_str(" (if (> (. (. fragmentblock0 value) w) 0.5) (then");
             for i in 0..textures {
                 write!(source, " (set colors (+ colors (sample fragmenttex{i} (vec2 0.5))))").unwrap();
@@ -168,9 +168,9 @@ pub fn binding_source(textures: u32, uniforms: u32, extended: bool) -> String {
             }
         }
         for i in 0..uniforms {
-            if extended && i == 2 {
+            if i == 2 {
                 write!(source, " (set tints (+ tints (vec4 {stage}rg {stage}b (select 0.0 1.0 {stage}a))))").unwrap();
-            } else if extended && i == 3 {
+            } else if i == 3 {
                 write!(source, " (set tints (+ tints (vec4 (index {stage}basis 0) (index {stage}basis 1))))").unwrap();
             } else {
                 write!(source, " (set tints (+ tints (. {stage}block{i} value)))").unwrap();

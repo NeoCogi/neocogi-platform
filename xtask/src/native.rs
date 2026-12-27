@@ -40,7 +40,7 @@ impl Backend {
         }
     }
 
-    /// Backend and language selection common to deployment and compact shader qualification.
+    /// Backend and language selection common to deployment and shader qualification.
     pub(crate) fn features(self, shader_python: bool) -> String {
         format!("{}{}", self.name(), if shader_python { ",shader-python" } else { "" })
     }
@@ -185,9 +185,6 @@ pub(crate) struct StagePlatform {
     /// Enable the Python-like frontend in addition to S-expressions.
     #[arg(long)]
     shader_python: bool,
-    /// Enable the optional rendering implementations in the linked or staged provider.
-    #[arg(long)]
-    extended_rendering: bool,
     /// Use only locally cached Cargo dependencies.
     #[arg(long)]
     offline: bool,
@@ -217,12 +214,7 @@ impl BuildExamples {
         let examples = workspace.member(EXAMPLES, "examples/native/Cargo.toml")?;
         let features = options.application_features(self.dynamic);
         let mut command = options.command(workspace, EXAMPLES, &features);
-        let mut names = vec!["triangle", "gltf_to_ncb", "gltf_damaged_helmet", "gltf_brainstem"];
-        // The gallery exercises extended-only APIs. Keep it out of compact
-        // deployments without changing the dynamic client's feature selection.
-        if options.extended_rendering {
-            names.push("gallery");
-        }
+        let mut names = vec!["triangle", "gltf_to_ncb", "gltf_damaged_helmet", "gltf_brainstem", "gallery"];
         if self.dynamic {
             names.push("deployment_probe");
         }
@@ -347,11 +339,7 @@ impl PlatformLibrary {
 impl StagePlatform {
     /// Select exactly the features required of the provider's Cargo receipt.
     fn provider_features(&self) -> String {
-        let mut features = self.backend.features(self.shader_python);
-        if self.extended_rendering {
-            features.push_str(",extended-rendering");
-        }
-        features
+        self.backend.features(self.shader_python)
     }
 
     /// A dynamic client links the same contracts for both provider selections.
@@ -363,18 +351,12 @@ impl StagePlatform {
         }
     }
 
-    /// Keep the compact artifact available across extended builds. Check each
-    /// parent before creating a child so a redirected cache cannot receive writes.
+    /// Isolate the staged provider from normal Cargo artifacts. Reject
+    /// redirected caches before building a library into this directory.
     fn provider_cache(&self, target: &Path) -> Result<PathBuf> {
-        let mut path = target.to_owned();
-        for directory in [Some(PLATFORM_CACHE), self.extended_rendering.then_some("extended-rendering")]
-            .into_iter()
-            .flatten()
-        {
-            path.push(directory);
-            fs::create_dir_all(&path)?;
-            ensure!(path.canonicalize()? == path, "redirected Platform cache: {}", path.display());
-        }
+        let path = target.join(PLATFORM_CACHE);
+        fs::create_dir_all(&path)?;
+        ensure!(path.canonicalize()? == path, "redirected Platform cache: {}", path.display());
         Ok(path)
     }
 
@@ -482,37 +464,31 @@ mod tests {
     use super::*;
     use serde_json::json;
 
-    /// The optional provider changes only a static client's receipt. Preserve the
-    /// public profile path and keep the two cached providers independently usable.
+    /// A shared client selects the frontend independently of the backend.
     #[test]
     fn renderer_selection_owns_only_the_provider_and_static_application() {
         let dir = tempfile::tempdir().unwrap();
         let target = dir.path().canonicalize().unwrap();
-        for extended_rendering in [false, true] {
-            for shader_python in [false, true] {
-                let options = StagePlatform {
-                    backend: Backend::Vulkan,
-                    profile: "min-size".into(),
-                    target: None,
-                    shader_python,
-                    extended_rendering,
-                    offline: true,
-                };
-                let frontend = if shader_python { ",shader-python" } else { "" };
-                let extended = if extended_rendering { ",extended-rendering" } else { "" };
-                let expected = format!("vulkan{frontend}{extended}");
-                assert_eq!(options.provider_features(), expected);
-                assert_eq!(options.application_features(false), format!("static,{expected}"));
-                assert_eq!(options.application_features(true), format!("dynamic{frontend}"));
-                let cache = options.provider_cache(&target).unwrap();
-                let compact = target.join(PLATFORM_CACHE);
-                assert_eq!(cache, if extended_rendering { compact.join("extended-rendering") } else { compact });
-                let source = cache.join("min-size/libnc_platform.so");
-                assert_eq!(
-                    PlatformLibrary::new(&target, &cache, source).unwrap().application_profile,
-                    target.join("min-size")
-                );
-            }
+        for shader_python in [false, true] {
+            let options = StagePlatform {
+                backend: Backend::Vulkan,
+                profile: "min-size".into(),
+                target: None,
+                shader_python,
+                offline: true,
+            };
+            let frontend = if shader_python { ",shader-python" } else { "" };
+            let expected = format!("vulkan{frontend}");
+            assert_eq!(options.provider_features(), expected);
+            assert_eq!(options.application_features(false), format!("static,{expected}"));
+            assert_eq!(options.application_features(true), format!("dynamic{frontend}"));
+            let cache = options.provider_cache(&target).unwrap();
+            assert_eq!(cache, target.join(PLATFORM_CACHE));
+            let source = cache.join("min-size/libnc_platform.so");
+            assert_eq!(
+                PlatformLibrary::new(&target, &cache, source).unwrap().application_profile,
+                target.join("min-size")
+            );
         }
     }
 

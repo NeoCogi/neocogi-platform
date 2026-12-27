@@ -97,12 +97,12 @@ the native entry.
 | Form | Meaning |
 | --- | --- |
 | `(struct NAME (FIELD TYPE [ATTRS...])...)` | Ordered value structure; referenced types are declared first. |
-| `(uniform NAME TYPE STAGE SLOT)` | Named uniform block, or an ordinary value in the extended profile. The resulting block must fit 16 KiB. |
-| `(texture NAME STAGE SLOT [COUNT])` | Read-only float 2D texture with a paired sampler. Extended rendering accepts an optional count of consecutive pairs. |
-| `(texture_i32 NAME STAGE SLOT [COUNT])`, `(texture_u32 NAME STAGE SLOT [COUNT])` | Extended signed and unsigned 2D textures. The suffix denotes the shader component type for all integer storage widths. |
-| `(fn NAME (PARAMS...) (returns TYPE) BODY...)` | Helper with forward calls and no recursion. Extended builds permit calls to `void` helpers. |
+| `(uniform NAME TYPE STAGE SLOT)` | Named uniform block or ordinary value. The resulting block must fit 16 KiB. |
+| `(texture NAME STAGE SLOT [COUNT])` | Read-only float 2D texture with a paired sampler. The optional count reserves consecutive pairs. |
+| `(texture_i32 NAME STAGE SLOT [COUNT])`, `(texture_u32 NAME STAGE SLOT [COUNT])` | Signed and unsigned 2D textures. The suffix denotes the shader component type for all integer storage widths. |
+| `(fn NAME (PARAMS...) (returns TYPE) BODY...)` | Helper with forward calls and no recursion. Helpers can return `void`. |
 | `(vertex NAME (PARAMS...) (returns TYPE [ATTRS...]) BODY...)` | Vertex entry requiring exactly one position builtin. |
-| `(fragment NAME (PARAMS...) (returns TYPE [ATTRS...]) BODY...)` | Compact fragment entries return one vec4 at location zero. Extended builds allow sparse color outputs, depth, both, or an unbound `void`. |
+| `(fragment NAME (PARAMS...) (returns TYPE [ATTRS...]) BODY...)` | Fragment entries allow sparse color outputs, depth, both, or an unbound `void`. |
 
 STAGE is `vertex` or `fragment`. Parameters use `(NAME TYPE [ATTRS...])`. Interface attributes are `(location N)`,
 `(builtin position|vertex_index|instance_index|front_facing|frag_depth|point_size|point_coord|depth_range)`, and
@@ -111,9 +111,9 @@ are checked, including inactive entries. Integer varyings are flat. Linear
 interpolation and sample-frequency qualifiers reject because ES 3.00 cannot
 represent the complete requested portable contract. User locations admit `f32`, `i32` and `u32`
 scalars or vectors, with no duplicate IDs in one stage and direction.
-Vertex attributes use locations 0–15. Extended vertex outputs and fragment
-inputs use logical IDs 0–63. Compact stages keep direct varyings 0–15.
-Extended fragment colors use independent locations 0–3. Float, signed
+Vertex attributes use locations 0–15. Vertex outputs and fragment
+inputs use logical IDs 0–63.
+Fragment colors use independent locations 0–3. Float, signed
 and unsigned scalars and vectors each consume one location. Arrays of
 these types consume consecutive locations, one per element. Matrices
 and booleans are invalid as colors. Declarations can leave holes between
@@ -130,7 +130,7 @@ checks the result against the target before any native calls.
 
 An output-free fragment has no output locations. Its pipeline must disable
 color writes. It still runs per fragment and can affect fixed-function depth.
-An extended fragment can return `f32` with `(builtin frag_depth)`, or
+A fragment can return `f32` with `(builtin frag_depth)`, or
 include one such field in its result alongside color.
 
 ```lisp
@@ -150,7 +150,7 @@ writers use `gl_FragDepth`, WGSL `@builtin(frag_depth)` and SPIR-V
 the Python-like result annotation. Pipeline creation requires a depth
 attachment for either result shape, even with depth writes disabled.
 
-Both extended stages accept a `vec3` input bound to `depth_range`.
+Both stages accept a `vec3` input bound to `depth_range`.
 The components are the clamped near and far values followed by far
 minus near. The value comes from the [pipeline depth state](GPU_RENDERING.md#depth-state)
 and is uniform throughout the draw.
@@ -167,7 +167,7 @@ A direct input or its member in an entry record consumes no varying
 location or public uniform slot. A shader may use it to guard a
 derivative without making control flow nonuniform.
 
-Extended ES and Vulkan shaders can write `point_size` on every vertex
+ES and Vulkan shaders can write `point_size` on every vertex
 return and read `point_coord` as a fragment input for point lists.
 These are an `f32` diameter in pixels and a normalized `vec2` from the
 upper-left corner of the rasterized point. For example,
@@ -190,7 +190,7 @@ The WGSL writer rejects either built-in on the selected entry. See
 Entry structures use directly bound members. Nested IO structures and
 IO attributes on helper signatures reject.
 
-Extended locations also admit floating-point matrices and one-dimensional
+Locations also admit floating-point matrices and one-dimensional
 arrays of numeric scalars, vectors and matrices. A declaration reserves one
 consecutive interval starting at the specified ID. A matrix uses one ID per
 column. Arrays use index order, then column order within each element. For
@@ -206,8 +206,7 @@ A static read of any column or element keeps the full declaration live.
 Both stages must agree on the interval and shape even when different types
 would occupy the same physical lanes. For instance, a `mat2x3` cannot
 link to two individual `vec3` inputs. `PreparedShader` reads the full
-interface for inspection. The compact device uses `ShaderReader<false>`
-to restrict imported programs to direct scalar and vector locations.
+interface for inspection.
 
 Every declared structure checks the shape of each bound member and rejects
 duplicate locations or builtins, even when no entry uses that structure.
@@ -238,8 +237,7 @@ to the backend.
 
 ### Packed uniform values
 
-A named structure reserves its entire stage-local uniform slot. In the
-extended profile, ordinary declarations with the same stage and slot
+A named structure reserves its entire stage-local uniform slot. Ordinary declarations with the same stage and slot
 pack into one buffer. The following fragment values all use slot 2.
 
 ```lisp
@@ -310,7 +308,7 @@ member selection and can use those names. Assignment requires a mutable local or
 single component, or indexed element. Resource writes and mutable globals are
 absent. Conditions are bool; every path of a value-returning function must return.
 
-The extended S-expression frontend also accepts these structured statements.
+The S-expression frontend also accepts these structured statements.
 
 ```lisp
 (var total i32 0)
@@ -356,7 +354,7 @@ assignment in the text writers and branch with `OpPhi` in SPIR-V. When
 expansion introduces work before the right operand, the optimizer moves
 that work and its result assignment together inside a guarded block.
 
-With `extended-rendering` a statement can call a void helper. The Python-like
+A statement can call a void helper. The Python-like
 form is a bare invocation such as `consume(p)`.
 
 ```lisp
@@ -378,7 +376,7 @@ or non-void for a value. An unbound void result never creates a local,
 output variable or empty result structure. SPIR-V still requires a result
 ID on the void `OpFunctionCall` instruction.
 
-With `extended-rendering`, S-expression helpers can declare writable value
+S-expression helpers can declare writable value
 parameters. An entry or texture parameter cannot use these qualifiers.
 
 ```lisp
@@ -420,18 +418,18 @@ overlap. A single destination swizzle must have distinct lanes.
    The writer receives immutable inputs, captures and typed stores.
    Writable caller storage never crosses the boundary as a borrowed path.
 
-In extended V2, let `base = 256 - original_function_count`. Source
+In V2, let `base = 256 - original_function_count`. Source
 structures occupy the low ordinals. The return structure of a writable
 helper uses `base + original_function_ordinal`. This charges each
-source declaration once within the first 256 ordinals. Extended writers
+source declaration once within the first 256 ordinals. Writers
 also reserve four entries at ordinals 256–259 for the private `modf`
-result types. Compact writers keep their 256-entry table.
+result types.
 A retained helper must own its result type. An expanded helper can leave
 its private result in the selected program after the call has disappeared.
 These structures cannot be nested, serve as parameters or uniforms,
 carry interface bindings or be returned by the graphics entry.
 
-Extended fragments can terminate an invocation with `(discard)`, spelled
+Fragments can terminate an invocation with `(discard)`, spelled
 `discard` in the Python-like frontend. A discard inside a helper terminates
 the calling fragment too. A normal `return` in a void helper returns to its
 caller. Each surviving path in a value function still requires a return
@@ -448,9 +446,9 @@ below 0.5.
 ```
 
 `ShaderHeader.uses_discard` and `Shader.uses_discard` describe reachable
-code in the selected entry. Compact artifacts and vertex shaders reject
+code in the selected entry. Vertex shaders reject
 the flag. The compiler and V2 reader compute effects independently with
-`shader::ast::UniformControl` in extended builds. Callee summaries precede
+`shader::ast::UniformControl`. Callee summaries precede
 callers. An ordinary return rejoins the caller, while discard also removes
 the invocation from the caller's subsequent operations. Ordered evaluation
 distinguishes a derivative before a possible discard from one after it.
@@ -504,7 +502,7 @@ boundary in WGSL so out-of-domain literals follow runtime shader rules.
 | `floatBitsToInt`, `floatBitsToUint`, `intBitsToFloat`, `uintBitsToFloat` | Reinterpret 32-bit components, preserving lane count. |
 | `packSnorm2x16`, `packUnorm2x16`, `packHalf2x16` and corresponding `unpack` operations | Pack a `vec2` into `u32` with X in the low 16 bits. Unpack in the same order. |
 
-The extended profile also accepts `atan(y,x)` as the two-argument
+The compiler also accepts `atan(y,x)` as the two-argument
 form of `atan`, with the same operation as `atan2(y,x)`. For `min` and
 `max` the second operand can be a matching scalar. For `clamp` both
 bounds must match the input shape or both must be matching scalars.
@@ -543,8 +541,7 @@ implementation-dependent cases.
 ### Uniform control
 
 Selection is eager in every writer. Derivatives and implicit `sample` operations
-require uniform fragment control. The compact `ControlFlow` checker requires
-unconditional execution, including through calls. The extended checker also
+require uniform fragment control. The checker
 accepts conditions it can prove uniform, for example the following branch.
 
 ```lisp
@@ -605,12 +602,12 @@ remainder carries the dividend's sign. A zero divisor yields zero, as does
 in both frontends, including scalar broadcasts and eager selections.
 
 `(sample IMAGE UV)` and `(sample-level IMAGE UV LOD)` use the declaration's
-paired sampler. With `extended-rendering` the last operand is an arbitrary
+paired sampler. The last operand is an arbitrary
 `f32` expression, including a varying such as `(+ (. uv x) 1.0)`.
 Python uses `sample_level(image, uv, uv.x + 1.0)`. Explicit levels need
-no implicit derivatives. Compact shaders require literal `0.0`.
+no implicit derivatives.
 
-Extended shaders have two more ways to choose the mip level.
+Shaders have two more ways to choose the mip level.
 
 | S-expression | Python | Rule for a 2D texture |
 | --- | --- | --- |
@@ -618,15 +615,14 @@ Extended shaders have two more ways to choose the mip level.
 | `(sample-grad image uv dx dy)` | `sample_grad(image, uv, dx, dy)` | Supply two `vec2` gradients of the normalized coordinates, one per screen axis. Both shader stages can use them. |
 
 The writer clamps the bias to `[-2.0, 2.0]` before sampling. The device
-reports this magnitude as `GpuLimits.max_lod_bias`, or zero for compact
-shaders. Positive bias favors coarser mips. A gradient of `(vec2 0.5 0.0)`
+reports this magnitude as `GpuLimits.max_lod_bias`. Positive bias favors coarser mips. A gradient of `(vec2 0.5 0.0)`
 on a four-texel-wide image spans two texels per pixel along X. With zero
 gradient along Y, a nearest mip filter selects relative level one when
 that level is available. The gradients already follow the canonical
 texture axes and pixel directions used by the shader.
 
 `(load IMAGE INTEGER_VEC2)` and `(dimensions IMAGE)` operate at relative
-level zero. Extended shaders may append an `i32` or `u32` level to either
+level zero. Shaders may append an `i32` or `u32` level to either
 operation, including an expression computed per fragment.
 
 ```lisp
@@ -643,15 +639,14 @@ The image swizzle applies only to successful color reads. Exact queries
 ignore filtering LOD clamps. A disabled mip filter limits exact reads to
 the first selected level. Count queries reject.
 
-Extended shaders may append a constant `ivec2` offset to a 2D read.
+Shaders may append a constant `ivec2` offset to a 2D read.
 Use `sample-offset`, `sample-bias-offset`, `sample-level-offset`,
 `sample-grad-offset` or `load-offset`. The offset is always last,
 after the optional level for a load. Python uses underscores. Both
 frontends fold pure integer expressions into signed literal components.
 Imported V2 programs must provide the resulting vector constructor.
 `GpuLimits.min_texel_offset` and `max_texel_offset` report the inclusive
-range from −8 through 7 on each axis, or both zero in compact builds
-where offset operations are unavailable.
+range from −8 through 7 on each axis.
 
 ```lisp
 (let shift (ivec2 (+ 1 1) 0))
@@ -688,14 +683,14 @@ Binding groups follow the renderer contract:
 vertex texture/sampler pairs use group 0, vertex uniforms 1, fragment pairs 2,
 fragment uniforms 3. Pair bindings are `2*slot` and `2*slot+1`.
 Uniform bindings use `slot`. `BindingLimits::profile` defines independent
-zero-based counts per stage and class. The compact profile has four
-pairs and four blocks. Extended rendering has 16 pairs and 12 blocks.
+zero-based counts per stage and class. The compiler allows
+16 pairs and 12 blocks.
 Check the device's [binding limits](GPU_RENDERING.md) at import.
 Stage-crossing resource use rejects.
 
 ### Image dimensions
 
-Extended declarations, opaque parameters, and Python annotations use the
+Declarations, opaque parameters, and Python annotations use the
 same type names. Append `_i32` or `_u32` to any base name for integer
 components. Access to native images depends on `IGpuCapabilities::format`
 and `texture_support` for that dimension and encoding.
@@ -800,7 +795,7 @@ the view forces an alpha of one. This keeps IDs above 16,777,216 exact.
 
 ### Arrays of paired textures
 
-With `extended-rendering`, `(texture images fragment 13 3)` reserves
+`(texture images fragment 13 3)` reserves
 pairs 13, 14 and 15. A count of one is equivalent to a single declaration.
 Both source validation and table import check the entire nonempty interval
 before shifting a slot mask. A declaration starting at 14 with count three
@@ -820,7 +815,7 @@ integer constant within the array. Reading an entire multi-element
 declaration as a scalar image, using a dynamic index or attempting to
 store a sampler in a value array fails before native compilation.
 
-An extended helper can take an immutable parameter of any
+A helper can take an immutable parameter of any
 [image type](#image-dimensions). Supply a
 single declaration, a constant array element or a texture parameter of
 the calling helper. The same function can read different slots at different
@@ -912,7 +907,7 @@ helper; `@vertex` and `@fragment` select entry stages. Parameters require types;
 omitted return annotations or `None` mean void. `builtin[T, NAME]` and
 `location[T, SLOT, MODE?, SAMPLING?]` apply the same IO rules as the S-expression
 attributes. Uniforms use `NAME: uniform[TYPE, STAGE, SLOT]`, and paired textures
-use `NAME: texture[STAGE, SLOT]` or, in extended builds, `NAME: texture[STAGE, SLOT, COUNT]`.
+use `NAME: texture[STAGE, SLOT]` or `NAME: texture[STAGE, SLOT, COUNT]`.
 Graphics annotations are absent from helper
 signatures. Record layout, resource bounds and stage restrictions are unchanged.
 
@@ -960,7 +955,7 @@ Writing an ordinary input creates a private mutable value copy at function
 entry, including when an aggregate member is modified. Caller storage stays
 unchanged unless the signature explicitly declares a writable parameter.
 
-With `extended-rendering`, `out[T]` and `inout[T]` use the same copy rules
+`out[T]` and `inout[T]` use the same copy rules
 as their S-expression equivalents. A helper can be declared after its callers.
 
 ```python
@@ -1010,7 +1005,7 @@ Chromium WebGL/DOM/audio, Clippy and rustfmt passed. Extracted archives and thei
 independent nightly/stable COM consumers passed. Logs and the qualified library
 are retained locally in `/tmp/neocogi-python-frontend/`, outside Cargo targets.
 
-The subsequent optional-frontend qualification on the same nightly produced
+The historical optional-frontend qualification on the same nightly produced
 418,104 bytes with `--features vulkan` and 459,424 bytes with
 `--features vulkan,shader-python`. Both are complete normal platform libraries
 below 524,288 bytes. The loaded COM probe checks Python rejection in the default
@@ -1123,7 +1118,7 @@ also skips helpers costing more than 512 units. Those calls retain value
 semantics. Texture parameters require expansion, including in larger
 helpers. Each read becomes a reference to the caller's concrete declaration
 and element before selection. Exceeding the shared limits in a required
-expansion fails compilation. In extended builds, at most 64 nested
+expansion fails compilation. At most 64 nested
 early-return guards may enclose any statement across expanded helpers.
 Each guard keeps the suffix in scope for earlier declarations. The compiler
 checks this bound before entering a suffix and allocates its rows as needed.
@@ -1132,7 +1127,7 @@ ordinary aggregate call when the callee has more return sites than
 available guards or directly calls a texture helper.
 
 Introducing mutable temporaries during expansion can make a previously
-proven predicate unknown. For extended entries using derivatives or implicit
+proven predicate unknown. For entries using derivatives or implicit
 sampling the compiler checks the selected generation while the checked
 source rows are still available. If proof fails, it drops that generation
 and retries once with optional aggregate expansion disabled. Required
@@ -1160,16 +1155,17 @@ the provider. Build and qualify this single library with the repository's
 cargo build --locked -p neocogi-platform-dylib --no-default-features \
   --features vulkan --profile min-size
 NEOCOGI_PLATFORM_DYLIB="$PWD/target/min-size/libnc_platform.so" \
-NEOCOGI_TEST_BACKEND=vulkan NEOCOGI_PLATFORM_SIZE_LIMIT=524288 \
+NEOCOGI_TEST_BACKEND=vulkan NEOCOGI_PLATFORM_SIZE_LIMIT=786432 \
   cargo test --locked -p neocogi-platform --features test-support,glow \
   --test compiler_plugin -- --ignored --exact dynamic_platform_plugin_exposes_its_builtin_compiler
 NEOCOGI_SHADER_VALIDATORS=1 cargo test --locked -p neocogi-platform \
   --features test-support,glow --test sexp_compiler
 ```
 
-For a compact Vulkan provider built with `--features vulkan,shader-python`,
-set `NEOCOGI_TEST_SHADER_PYTHON=1` and `NEOCOGI_PLATFORM_SIZE_LIMIT=600000`.
-Keep the default provider's exclusive limit at 524288 bytes.
+For a Vulkan provider built with `--features vulkan,shader-python`,
+also set `NEOCOGI_TEST_SHADER_PYTHON=1` when running the probe.
+Both configurations must stay strictly below 768 KiB (786,432 bytes).
+The renderer is the same in both. Python syntax is opt-in.
 
 The dynamic probe loads the actual platform library, checks its requested size
 limit, queries the built-in COM factory, compiles its native output, and checks
@@ -1195,8 +1191,7 @@ not a total compiler scratch/RSS, shader-time or native-device fault guarantee.
 Reflection has independent bounds of 16 attribute locations, 64 logical
 interstage leaves and one stage's binding counts from the compiler
 profile. The admitted GLSL length bounds each GL-only native name.
-The checked aggregate covers at most eight names in compact builds
-and 28 in extended builds.
+The checked aggregate covers at most 28 names.
 Both emission and import require the canonical name for every stage,
 class and slot. This keeps a singleton in one stage from aliasing an
 independently compiled array in the other stage.
@@ -1214,7 +1209,7 @@ then shrinks C to actual code payload P.
 `ShaderHeader.program_bytes` is the checked sum of decoded row sizes for
 the nine selected program tables. It excludes allocator overhead, scratch
 and wire conversion buffers. Reports without a retained program return zero.
-The importer rejects values above 64 MiB. Extended devices require a retained
+The importer rejects values above 64 MiB. Devices require a retained
 program and reserve those bytes once against the resource group before
 admitting the receiving copy. The four MiB artifact ceiling still measures
 only the entry and code.
@@ -1227,8 +1222,7 @@ header, reflection and retained lengths again. On failure, provider objects
 release before their reservations. After releasing temporary exports the
 device checks that the group is still open before registering the shader.
 
-A compact shader refunds provider P after import and retains receiving P.
-An extended shader retains the compilation report and pays `2P + program_bytes`.
+A shader retains the compilation report and pays `2P + program_bytes`.
 Dependent pipelines share that version. The last version owner releases the
 report while both provider reservations are still live. A native executable
 can keep the receiving charge until GPU completion without keeping the writer
@@ -1236,7 +1230,7 @@ or program alive.
 
 ### Linked raster stages
 
-Before native preparation an extended device specializes stages with
+Before native preparation a device specializes stages with
 interstage varyings through the two retained compilation reports. The
 pipeline assigns physical locations from the vertex outputs. It passes the
 matching subset to the fragment writer. Stages without any linkage use
@@ -1268,7 +1262,7 @@ the original entry point and resource bindings.
 
 ### Vertex outputs for transform feedback
 
-An extended GLSL ES or SPIR-V compiler can specialize a retained vertex
+A GLSL ES or SPIR-V compiler can specialize a retained vertex
 entry for capture. A successful specialization proves the shader layout.
 Execution also requires the device's [transform feedback capability](GPU_RENDERING.md#transform-feedback).
 The recorder uses a capture-only invocation and a separate raster invocation
@@ -1336,7 +1330,7 @@ COM/IDL toolchain. Rebuild generated consumers and providers together after upgr
 The factory interface and source-language replacement intentionally supersede the
 previous WGSL/Naga contract without a compatibility parser.
 
-## Qualification baseline
+## Historical qualification baseline
 
 On 2026-11-12, Linux x86_64 with rustc 1.102.0-nightly
 (`3ef0c22cd`, 2026-11-11) produced a **399,720-byte complete Vulkan platform
@@ -1447,8 +1441,8 @@ command regenerates this evidence; these temporary paths are not SDK inputs.
 
 The fixtures in [tests/support/baseline](../../crates/platform/tests/support/baseline)
 originate at `d3cf102`. The ES and Vulkan vertex snapshots include the
-subsequent explicit one-pixel point size, shared by compact and extended
-providers so their vertex modules can serve point-list pipelines.
+subsequent explicit one-pixel point size for point-list pipelines.
+The ES and WGSL fragment snapshots include the full texture view mapping.
 The first line is the exact byte
 budget including the UTF-8 entry point. The remaining header records the entry,
 stage, target, ordered locations, uniforms and samplers using the renderer's
@@ -1583,15 +1577,13 @@ revision, stage and target before reading code. The first emission uses
 The writer imports every nonempty table, validates the received generation
 and invokes the same CPU emitter as the Rust compiler.
 
-Compact builds release the program at the end of compilation. A successful
-extended report keeps the immutable selected program, the profiled CPU writer,
+A successful report keeps the immutable selected program, the profiled CPU writer,
 the validated reflection and the original output limit. It holds no device,
 frontend session or input source. `specialize_result` can therefore emit
 another owned result after the compiler is released. Rejected compilations
-propagate their original error. Compact successful reports return
-`RENDER_E_UNSUPPORTED` for specialization.
+propagate their original error.
 
-The extended compiler checks all declarations before selecting active
+The compiler checks all declarations before selecting active
 fragment inputs. A direct read of a structure member keeps that member.
 A use of the whole value, including a helper argument, keeps all its members.
 The compiler reflects those inputs and the writer repeats the selection
@@ -1607,9 +1599,7 @@ outputs consume no rows. The two stages use the same assignments.
 A standalone vertex report precedes the choice of consumer. When its outputs
 would need more than 16 rows, the inspection artifact preserves all logical
 IDs. Device preparation must derive the live map before creating any native
-pipeline. A compact pipeline checks its complete standalone interface
-when the application creates the pipeline. It rejects excess physical use even if standalone compilation
-succeeded.
+pipeline.
 
 WGSL and SPIR-V keep direct locations when all fit. Otherwise the writers
 pack wider values first, then increasing IDs within a width, using up to
@@ -1680,7 +1670,7 @@ Wire bytes and decoded rows are each limited to 64 MiB. Conversion scratch
 is bounded separately by the largest table's ABI payload. These limits
 exclude allocator overhead, validation workspace and emitted code. V2 accepts
 at most 100,000 types, 256 original declarations, 64 fields per structure,
-eight selected resources in compact builds or 28 in extended builds,
+28 selected resources,
 and 128 entry bytes. Selection remaps up to 56 module resources before
 building a stage-local use mask. The lowered local, expression
 and statement tables each admit up to 1,048,576 rows subject to the byte
@@ -1782,8 +1772,8 @@ a linker supporting `-z pack-relative-relocs` and glibc 2.36 or later.
 Check for `DT_RELR` and the `GLIBC_ABI_DT_RELR` version dependency before
 shipping. Use the regular release profile for older glibc deployments.
 The workspace sets neither flag for normal builds or static applications.
-After toolchain changes, recheck both compact min-size Vulkan builds against
-their limits of 524,288 bytes by default and 600,000 bytes with `shader-python`.
+After toolchain changes, check both min-size Vulkan builds against the
+exclusive 768 KiB limit, including the optional `shader-python` frontend.
 
 ### Arena allocation sample
 

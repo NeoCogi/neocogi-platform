@@ -39,12 +39,11 @@ fn scalar(value: S) -> Result<()> {
 
 /// Verify interned type identity, byte offsets, strides, ordered declarations,
 /// stage-local storage and all direct bindings before checking expressions.
-pub(super) fn validate(t: &ProgramTables, h: &ProgramHeader, extended: bool) -> Result<()> {
+pub(super) fn validate(t: &ProgramTables, h: &ProgramHeader) -> Result<()> {
     let mut eligible = filled(t.types.len(), Uniform::default())?;
     let mut keys = Vec::new();
     keys.try_reserve_exact(t.types.len()).map_err(|_| NC_E_OUT_OF_MEMORY)?;
     let mut fields = 0usize;
-    let mut structures = 0u32;
     let mut previous = None;
     for (i, ty) in t.types.iter().enumerate() {
         let (align, size, nested, key) = match ty.kind {
@@ -80,18 +79,14 @@ pub(super) fn validate(t: &ProgramTables, h: &ProgramHeader, extended: bool) -> 
                 )
             }
             T::Struct { fields: members, symbol_ordinal } => {
-                require((symbol_ordinal as usize) < structure_limit(extended) && previous.is_none_or(|old| old < symbol_ordinal))?;
+                require((symbol_ordinal as usize) < STRUCTURE_LIMIT && previous.is_none_or(|old| old < symbol_ordinal))?;
                 previous = Some(symbol_ordinal);
-                structures = symbol_ordinal + 1;
                 require(members.first as usize == fields && (1..=64).contains(&members.count))?;
                 let end = fields + members.count as usize;
                 let mut align = 1;
                 let mut offset = 0;
                 let mut uniform = true;
-                let mut bindings = Interface {
-                    aggregates: extended,
-                    ..Default::default()
-                };
+                let mut bindings = Interface::default();
                 for field in t.fields.get(fields..end).ok_or(NC_E_INVALID_ARG)? {
                     let child = earlier(t, field.type_id, i)?;
                     let pos = round(offset, child.alignment);
@@ -116,8 +111,8 @@ pub(super) fn validate(t: &ProgramTables, h: &ProgramHeader, extended: bool) -> 
             }
             T::Void => (1, 0, false, (5, 0, 0)),
             T::Texture { sampled, count } => {
-                require(sampled.valid_shader_type(extended))?;
-                require(count != 0 && count <= if extended { 16 } else { 1 })?;
+                require(sampled.valid_shader_type())?;
+                require(count != 0 && count <= 16)?;
                 (1, 0, false, (6, count, (u32::from(sampled.dimension.0) << 8) | u32::from(sampled.sample.0)))
             }
         };
@@ -129,7 +124,7 @@ pub(super) fn validate(t: &ProgramTables, h: &ProgramHeader, extended: bool) -> 
     require(fields == t.fields.len())?;
     keys.sort_unstable();
     require(!keys.windows(2).any(|pair| pair[0] == pair[1]))?;
-    let limits = crate::render::shader::BindingLimits::profile(extended);
+    let limits = crate::render::shader::BindingLimits::MAX;
     let mut slots = [0u16; 2];
     let mut previous = None;
     for r in &t.resources {
@@ -152,19 +147,14 @@ pub(super) fn validate(t: &ProgramTables, h: &ProgramHeader, extended: bool) -> 
     }
     // Original ordinals include declarations removed by reachability.
     let resources = previous.map_or(0, |last| last + 1);
-    if !extended {
-        require(h.original_function_count + structures + resources <= DECLARATIONS)?;
-    }
+
     for local in &t.locals {
         require(!matches!(t.kind(local.type_id), T::Void | T::Texture { .. }))?;
     }
     for (i, f) in t.functions.iter().enumerate() {
         let entry = i == h.entry.index as usize;
         require(!matches!(t.kind(f.result_type), T::Texture { .. }))?;
-        let mut input = Interface {
-            aggregates: extended,
-            ..Default::default()
-        };
+        let mut input = Interface::default();
         let mut previous = None;
         for (index, local) in t.declarations(f.locals).iter().enumerate() {
             require(local.symbol_ordinal < MAX_NODES && previous.is_none_or(|old| old < local.symbol_ordinal))?;
@@ -178,36 +168,27 @@ pub(super) fn validate(t: &ProgramTables, h: &ProgramHeader, extended: bool) -> 
             }
         }
         if entry {
-            let mut output = Interface {
-                aggregates: extended,
-                ..Default::default()
-            };
-            if extended && h.stage == GpuShaderStage::Fragment && t.kind(f.result_type) == T::Void {
+            let mut output = Interface::default();
+            if h.stage == GpuShaderStage::Fragment && t.kind(f.result_type) == T::Void {
                 require(Option::<ProgramBinding>::from(f.result_binding).is_none())?;
                 continue;
             }
             output.field(t, f.result_type, f.result_binding.into(), h.stage, false)?;
-            if !extended {
-                require((input.locations | output.locations) <= u64::from(u16::MAX))?;
-            }
+
             if h.stage == GpuShaderStage::Vertex {
                 require(input.locations <= u64::from(u16::MAX))?;
                 require(output.builtins & (1 << Io::Position.raw()) != 0)?;
-            } else if extended {
+            } else {
                 // Holes between declarations are legal. Each array occupies
                 // a consecutive interval entirely inside the color domain.
                 require(output.locations < (1 << IoLocation::limit(h.stage, false)))?;
                 require(output.locations != 0 || output.builtins & (1 << Io::FragDepth.raw()) != 0)?;
-            } else {
-                require(output.locations == 1 && output.color)?;
             }
         } else {
             require(Option::<ProgramBinding>::from(f.result_binding).is_none())?;
         }
     }
-    if extended {
-        output_records(t, h, resources)?;
-    }
+    output_records(t, h, resources)?;
     Ok(())
 }
 
@@ -267,14 +248,10 @@ fn output_records(t: &ProgramTables, h: &ProgramHeader, resources: u32) -> Resul
 /// Distinct locations and builtins for one structure or entry direction.
 #[derive(Default)]
 struct Interface {
-    /// Compact writers require direct scalar and vector locations.
-    aggregates: bool,
     /// One bit per logical user location. Check the domain before shifting.
     locations: u64,
     /// One bit per admitted builtin.
     builtins: u8,
-    /// Compact color requires four floating point lanes at location zero.
-    color: bool,
 }
 impl Interface {
     /// An unbound parameter or return value must be a flat, bound structure.
@@ -302,13 +279,13 @@ impl Interface {
         match binding {
             ProgramBinding::Location { location, qualifier } => {
                 let (element, elements) = match ty {
-                    T::Array { element_type, count, .. } if self.aggregates => (t.kind(element_type), u8::try_from(count).map_err(|_| NC_E_INVALID_ARG)?),
+                    T::Array { element_type, count, .. } => (t.kind(element_type), u8::try_from(count).map_err(|_| NC_E_INVALID_ARG)?),
                     _ => (ty, 1),
                 };
                 let (scalar, components, columns) = match element {
                     T::Scalar(s) => (s, 1, 1),
                     T::Vector { scalar, lanes } => (scalar, lanes, 1),
-                    T::Matrix { columns, rows, .. } if self.aggregates => (S::Float, rows, columns),
+                    T::Matrix { columns, rows, .. } => (S::Float, rows, columns),
                     _ => return Err(NC_E_INVALID_ARG),
                 };
                 let kind = match scalar {
@@ -331,7 +308,6 @@ impl Interface {
                 let mask = io.mask().ok_or(NC_E_INVALID_ARG)?;
                 require(self.locations & mask == 0)?;
                 self.locations |= mask;
-                self.color |= location == 0 && scalar == S::Float && components == 4;
             }
             ProgramBinding::Builtin(b) => {
                 let (expected, allowed) = match b {
@@ -341,13 +317,13 @@ impl Interface {
                     ),
                     Io::VertexIndex | Io::InstanceIndex => (T::Scalar(S::Uint), direction.is_none_or(|pair| pair == (GpuShaderStage::Vertex, true))),
                     Io::FrontFacing => (T::Scalar(S::Bool), direction.is_none_or(|pair| pair == (GpuShaderStage::Fragment, true))),
-                    Io::PointSize if self.aggregates => (T::Scalar(S::Float), direction.is_none_or(|pair| pair == (GpuShaderStage::Vertex, false))),
-                    Io::DepthRange if self.aggregates => (T::Vector { scalar: S::Float, lanes: 3 }, direction.is_none_or(|(_, input)| input)),
-                    Io::PointCoord if self.aggregates => (
+                    Io::PointSize => (T::Scalar(S::Float), direction.is_none_or(|pair| pair == (GpuShaderStage::Vertex, false))),
+                    Io::DepthRange => (T::Vector { scalar: S::Float, lanes: 3 }, direction.is_none_or(|(_, input)| input)),
+                    Io::PointCoord => (
                         T::Vector { scalar: S::Float, lanes: 2 },
                         direction.is_none_or(|pair| pair == (GpuShaderStage::Fragment, true)),
                     ),
-                    Io::FragDepth if self.aggregates => (T::Scalar(S::Float), direction.is_none_or(|pair| pair == (GpuShaderStage::Fragment, false))),
+                    Io::FragDepth => (T::Scalar(S::Float), direction.is_none_or(|pair| pair == (GpuShaderStage::Fragment, false))),
                     _ => return Err(NC_E_INVALID_ARG),
                 };
                 require(expected == ty && allowed && self.builtins & (1 << b.raw()) == 0)?;

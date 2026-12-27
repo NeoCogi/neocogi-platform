@@ -101,11 +101,6 @@ pub fn valid_constructor(t: &ProgramTables, ty: T, ids: &[ExprId]) -> bool {
     }
 }
 
-/// Compact programs admit only the literal 0.0, including signed zero.
-fn zero(t: &ProgramTables, id: ExprId) -> bool {
-    matches!(t.expression(id).kind,ProgramExprKind::Literal(ProgramLiteral::Float(bits)) if f32::from_bits(bits)==0.)
-}
-
 /// Resolve the aggregate result of `modf`. The private structure's
 /// exact field layout is independently checked during type admission.
 pub fn modf_ordinal(t: &ProgramTables, ids: &[ExprId]) -> Option<u32> {
@@ -120,9 +115,9 @@ pub fn modf_ordinal(t: &ProgramTables, ids: &[ExprId]) -> Option<u32> {
 /// provenance, uniform control and the selected stage.
 /// The operands are existing expression IDs in this table, in evaluation
 /// order. A literal constraint uses the expression row as well as its type.
-pub fn builtin_type(t: &ProgramTables, op: I, ids: &[ExprId], extended: bool) -> Option<T> {
+pub fn builtin_type(t: &ProgramTables, op: I, ids: &[ExprId]) -> Option<T> {
     if let Some(op) = TextureOp::from_tag(op) {
-        return op.result(t, ids, extended);
+        return op.result(t, ids);
     }
     let a = t.result(*ids.first()?);
     let width = a.width();
@@ -133,8 +128,8 @@ pub fn builtin_type(t: &ProgramTables, op: I, ids: &[ExprId], extended: bool) ->
     let bounds = |n| ids.len() == n && a.component().is_some_and(|s| ids[1..].iter().all(|&id| t.result(id) == T::Scalar(s)));
     let valid = match op {
         I::Abs => same(1) && numeric && a.component() != Some(S::Uint),
-        I::Min | I::Max => (same(2) || (extended && bounds(2))) && numeric,
-        I::Clamp => (same(3) || (extended && bounds(3))) && numeric,
+        I::Min | I::Max => (same(2) || bounds(2)) && numeric,
+        I::Clamp => (same(3) || bounds(3)) && numeric,
         I::Floor
         | I::Ceil
         | I::Fract
@@ -157,22 +152,18 @@ pub fn builtin_type(t: &ProgramTables, op: I, ids: &[ExprId], extended: bool) ->
         | I::Fwidth
         | I::Length => same(1) && float,
         I::Atan2 | I::Pow => same(2) && float,
-        I::Normalize => same(1) && (vector || (extended && float)),
-        I::Dot | I::Distance | I::Reflect => same(2) && (vector || (extended && float)),
+        I::Normalize => same(1) && (vector || float),
+        I::Dot | I::Distance | I::Reflect => same(2) && (vector || float),
         I::Cross => same(2) && a == lanes(S::Float, 3),
         I::Mix => {
-            (same(3)
-                || (extended
-                    && ids.len() == 3
-                    && t.result(ids[1]) == a
-                    && (t.result(ids[2]) == T::Scalar(S::Float) || t.result(ids[2]) == lanes(S::Bool, width?))))
+            (same(3) || (ids.len() == 3 && t.result(ids[1]) == a && (t.result(ids[2]) == T::Scalar(S::Float) || t.result(ids[2]) == lanes(S::Bool, width?))))
                 && float
         }
         I::Select => {
             ids.len() == 3 && t.result(ids[1]) == a && width.is_some() && (t.result(ids[2]) == T::Scalar(S::Bool) || t.result(ids[2]) == lanes(S::Bool, width?))
         }
         I::All | I::Any => same(1) && matches!(a, T::Vector { scalar: S::Bool, .. }),
-        _ if extended => {
+        _ => {
             let op = math::Math::from_tag(op)?;
             let mut types = [T::Void; 3];
             let args = types.get_mut(..ids.len())?;
@@ -181,7 +172,6 @@ pub fn builtin_type(t: &ProgramTables, op: I, ids: &[ExprId], extended: bool) ->
             }
             return op.result(args);
         }
-        _ => false,
     };
     valid.then_some(match op {
         I::Dot | I::Distance | I::Length => T::Scalar(S::Float),
@@ -192,7 +182,7 @@ pub fn builtin_type(t: &ProgramTables, op: I, ids: &[ExprId], extended: bool) ->
 
 /// A marker is allowed only on an operand the corresponding arithmetic
 /// operation can require at runtime. Constant facts stay with the frontend.
-fn runtime(t: &ProgramTables, e: ProgramExpression, ty: T, extended: bool) -> bool {
+fn runtime(t: &ProgramTables, e: ProgramExpression, ty: T) -> bool {
     let marker = Option::<u8>::from(e.runtime_operand);
     if let ProgramExprKind::Builtin { op, .. } = e.kind {
         return match op {
@@ -215,7 +205,7 @@ fn runtime(t: &ProgramTables, e: ProgramExpression, ty: T, extended: bool) -> bo
             | I::Reflect => marker == Some(0),
             I::Clamp => marker == Some(1),
             I::Mix => marker.is_none_or(|index| index == 0),
-            _ if extended && (op == I::Modf || math::Math::from_tag(op).is_some()) => marker == Some(0),
+            _ if op == I::Modf || math::Math::from_tag(op).is_some() => marker == Some(0),
             _ => marker.is_none(),
         };
     }
@@ -245,7 +235,7 @@ pub(super) fn call_arguments(t: &ProgramTables, f: &ProgramFunction, args: Opera
 
 /// Check one bottom-up row after structural and type admission. Never follow
 /// a member, lane or intrinsic argument before validating its relative index.
-pub(super) fn validate(t: &ProgramTables, e: ProgramExpression, extended: bool) -> Result<()> {
+pub(super) fn validate(t: &ProgramTables, e: ProgramExpression) -> Result<()> {
     use ProgramExprKind::*;
     use ProgramLiteral as L;
     let ty = t.kind(e.type_id);
@@ -300,10 +290,10 @@ pub(super) fn validate(t: &ProgramTables, e: ProgramExpression, extended: bool) 
             let f = t.functions[function.index as usize];
             f.result_type == e.type_id && call_arguments(t, &f, args)
         }
-        Builtin { op: I::Modf, args } if extended => {
+        Builtin { op: I::Modf, args } => {
             matches!(ty, T::Struct { symbol_ordinal, .. } if modf_ordinal(t, t.arguments(args)) == Some(symbol_ordinal))
         }
-        Builtin { op, args } => builtin_type(t, op, t.arguments(args), extended) == Some(ty),
+        Builtin { op, args } => builtin_type(t, op, t.arguments(args)) == Some(ty),
     };
-    require(valid && ty != T::Void && runtime(t, e, ty, extended))
+    require(valid && ty != T::Void && runtime(t, e, ty))
 }

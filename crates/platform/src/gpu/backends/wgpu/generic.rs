@@ -26,7 +26,6 @@ use super::{Core, Image, ImageAllocation};
 /// contexts a reduced channel count or narrow integer read depends on
 /// implementation-specific support. Only admit portable RGBA reads.
 /// This restricts framebuffer attachment only. Texture loads remain exact.
-#[cfg(feature = "extended-rendering")]
 fn exact_color_io(backend: wgpu::Backend, format: wgpu::TextureFormat) -> bool {
     use wgpu::TextureFormat as F;
     match backend {
@@ -37,7 +36,7 @@ fn exact_color_io(backend: wgpu::Backend, format: wgpu::TextureFormat) -> bool {
 }
 
 /// Check the backend restriction independently of the installed adapter.
-#[cfg(all(test, feature = "extended-rendering"))]
+#[cfg(test)]
 #[test]
 fn integer_attachments_require_exact_clears() {
     use wgpu::{Backend as B, TextureFormat as F};
@@ -63,93 +62,49 @@ fn sampled_format(format: GpuTextureFormat) -> Option<wgpu::TextureFormat> {
     Some(match format {
         GpuTextureFormat::Rgba8Unorm => wgpu::TextureFormat::Rgba8Unorm,
         GpuTextureFormat::Rgba8Srgb => wgpu::TextureFormat::Rgba8UnormSrgb,
-        #[cfg(feature = "extended-rendering")]
         GpuTextureFormat::EacR11Unorm => wgpu::TextureFormat::EacR11Unorm,
-        #[cfg(feature = "extended-rendering")]
         GpuTextureFormat::EacR11Snorm => wgpu::TextureFormat::EacR11Snorm,
-        #[cfg(feature = "extended-rendering")]
         GpuTextureFormat::EacRg11Unorm => wgpu::TextureFormat::EacRg11Unorm,
-        #[cfg(feature = "extended-rendering")]
         GpuTextureFormat::EacRg11Snorm => wgpu::TextureFormat::EacRg11Snorm,
-        #[cfg(feature = "extended-rendering")]
         GpuTextureFormat::Etc2Rgb8Unorm => wgpu::TextureFormat::Etc2Rgb8Unorm,
-        #[cfg(feature = "extended-rendering")]
         GpuTextureFormat::Etc2Rgb8Srgb => wgpu::TextureFormat::Etc2Rgb8UnormSrgb,
-        #[cfg(feature = "extended-rendering")]
         GpuTextureFormat::Etc2Rgb8A1Unorm => wgpu::TextureFormat::Etc2Rgb8A1Unorm,
-        #[cfg(feature = "extended-rendering")]
         GpuTextureFormat::Etc2Rgb8A1Srgb => wgpu::TextureFormat::Etc2Rgb8A1UnormSrgb,
-        #[cfg(feature = "extended-rendering")]
         GpuTextureFormat::Etc2Rgba8Unorm => wgpu::TextureFormat::Etc2Rgba8Unorm,
-        #[cfg(feature = "extended-rendering")]
         GpuTextureFormat::Etc2Rgba8Srgb => wgpu::TextureFormat::Etc2Rgba8UnormSrgb,
-        #[cfg(feature = "extended-rendering")]
         GpuTextureFormat::R8Sint => wgpu::TextureFormat::R8Sint,
-        #[cfg(feature = "extended-rendering")]
         GpuTextureFormat::R8Uint => wgpu::TextureFormat::R8Uint,
-        #[cfg(feature = "extended-rendering")]
         GpuTextureFormat::R16Sint => wgpu::TextureFormat::R16Sint,
-        #[cfg(feature = "extended-rendering")]
         GpuTextureFormat::R16Uint => wgpu::TextureFormat::R16Uint,
-        #[cfg(feature = "extended-rendering")]
         GpuTextureFormat::R32Sint => wgpu::TextureFormat::R32Sint,
-        #[cfg(feature = "extended-rendering")]
         GpuTextureFormat::R32Uint => wgpu::TextureFormat::R32Uint,
-        #[cfg(feature = "extended-rendering")]
         GpuTextureFormat::Rg8Sint => wgpu::TextureFormat::Rg8Sint,
-        #[cfg(feature = "extended-rendering")]
         GpuTextureFormat::Rg8Uint => wgpu::TextureFormat::Rg8Uint,
-        #[cfg(feature = "extended-rendering")]
         GpuTextureFormat::Rg16Sint => wgpu::TextureFormat::Rg16Sint,
-        #[cfg(feature = "extended-rendering")]
         GpuTextureFormat::Rg16Uint => wgpu::TextureFormat::Rg16Uint,
-        #[cfg(feature = "extended-rendering")]
         GpuTextureFormat::Rg32Sint => wgpu::TextureFormat::Rg32Sint,
-        #[cfg(feature = "extended-rendering")]
         GpuTextureFormat::Rg32Uint => wgpu::TextureFormat::Rg32Uint,
-        #[cfg(feature = "extended-rendering")]
         GpuTextureFormat::Rgba8Sint => wgpu::TextureFormat::Rgba8Sint,
-        #[cfg(feature = "extended-rendering")]
         GpuTextureFormat::Rgba8Uint => wgpu::TextureFormat::Rgba8Uint,
-        #[cfg(feature = "extended-rendering")]
         GpuTextureFormat::Rgba16Sint => wgpu::TextureFormat::Rgba16Sint,
-        #[cfg(feature = "extended-rendering")]
         GpuTextureFormat::Rgba16Uint => wgpu::TextureFormat::Rgba16Uint,
-        #[cfg(feature = "extended-rendering")]
         GpuTextureFormat::Rgba32Sint => wgpu::TextureFormat::Rgba32Sint,
-        #[cfg(feature = "extended-rendering")]
         GpuTextureFormat::Rgba32Uint => wgpu::TextureFormat::Rgba32Uint,
-        #[cfg(feature = "extended-rendering")]
         GpuTextureFormat::Rgb10A2Uint => wgpu::TextureFormat::Rgb10a2Uint,
-        #[cfg(feature = "extended-rendering")]
         GpuTextureFormat::Depth16Unorm => wgpu::TextureFormat::Depth16Unorm,
-        #[cfg(feature = "extended-rendering")]
         GpuTextureFormat::R8Unorm => wgpu::TextureFormat::R8Unorm,
-        #[cfg(feature = "extended-rendering")]
         GpuTextureFormat::Rg8Unorm => wgpu::TextureFormat::Rg8Unorm,
-        #[cfg(feature = "extended-rendering")]
         GpuTextureFormat::R8Snorm => wgpu::TextureFormat::R8Snorm,
-        #[cfg(feature = "extended-rendering")]
         GpuTextureFormat::Rg8Snorm => wgpu::TextureFormat::Rg8Snorm,
-        #[cfg(feature = "extended-rendering")]
         GpuTextureFormat::Rgba8Snorm => wgpu::TextureFormat::Rgba8Snorm,
-        #[cfg(feature = "extended-rendering")]
         GpuTextureFormat::R16Float => wgpu::TextureFormat::R16Float,
-        #[cfg(feature = "extended-rendering")]
         GpuTextureFormat::Rg16Float => wgpu::TextureFormat::Rg16Float,
-        #[cfg(feature = "extended-rendering")]
         GpuTextureFormat::Rgba16Float => wgpu::TextureFormat::Rgba16Float,
-        #[cfg(feature = "extended-rendering")]
         GpuTextureFormat::R32Float => wgpu::TextureFormat::R32Float,
-        #[cfg(feature = "extended-rendering")]
         GpuTextureFormat::Rg32Float => wgpu::TextureFormat::Rg32Float,
-        #[cfg(feature = "extended-rendering")]
         GpuTextureFormat::Rgba32Float => wgpu::TextureFormat::Rgba32Float,
-        #[cfg(feature = "extended-rendering")]
         GpuTextureFormat::Rgb10A2Unorm => wgpu::TextureFormat::Rgb10a2Unorm,
-        #[cfg(feature = "extended-rendering")]
         GpuTextureFormat::R11G11B10Float => wgpu::TextureFormat::Rg11b10Ufloat,
-        #[cfg(feature = "extended-rendering")]
         GpuTextureFormat::Rgb9E5Float => wgpu::TextureFormat::Rgb9e5Ufloat,
         _ => return None,
     })
@@ -222,18 +177,15 @@ pub struct PipelineKey {
     /// One bit per paired binding requiring nonfiltering access. A
     /// texture revision or a change to another filterable format does
     /// not require a different physical layout.
-    #[cfg(feature = "extended-rendering")]
     nonfiltering: u32,
 }
 impl PipelineKey {
     /// Stage-separated logical slots have already been checked at draw.
-    #[cfg(feature = "extended-rendering")]
     fn bit(stage: GpuShaderStage, slot: u32) -> u32 {
         1u32 << (slot + if stage == GpuShaderStage::Vertex { 0 } else { 16 })
     }
     /// Resolve actual image formats before probing the pipeline cache.
     fn new(signature: Signature, _draw: &Draw) -> Self {
-        #[cfg(feature = "extended-rendering")]
         let nonfiltering = _draw.textures.iter().fold(0, |mask, pair| {
             if pair.texture.desc().format.info().expect("admitted format").filterable {
                 mask
@@ -241,22 +193,11 @@ impl PipelineKey {
                 mask | Self::bit(pair.stage, pair.slot)
             }
         });
-        Self {
-            signature,
-            #[cfg(feature = "extended-rendering")]
-            nonfiltering,
-        }
+        Self { signature, nonfiltering }
     }
     /// Select both halves of the layout from the same bit.
     fn filterable(&self, _stage: GpuShaderStage, _slot: u32) -> bool {
-        #[cfg(feature = "extended-rendering")]
-        {
-            self.nonfiltering & Self::bit(_stage, _slot) == 0
-        }
-        #[cfg(not(feature = "extended-rendering"))]
-        {
-            true
-        }
+        self.nonfiltering & Self::bit(_stage, _slot) == 0
     }
 }
 
@@ -273,7 +214,6 @@ fn view_dimension(dimension: GpuTextureDimension) -> wgpu::TextureViewDimension 
 }
 
 impl NativeResources for Backend {
-    #[cfg(feature = "extended-rendering")]
     fn color_targets(core: &Self::Core) -> u32 {
         let limits = core.device.limits();
         // wgpu-hal 30 GLES attaches by location but compacts the list
@@ -285,22 +225,18 @@ impl NativeResources for Backend {
             1
         }
     }
-    #[cfg(feature = "extended-rendering")]
     fn color_byte_limit(core: &Self::Core) -> u32 {
         core.device.limits().max_color_attachment_bytes_per_sample
     }
-    #[cfg(feature = "extended-rendering")]
     fn exact_occlusion(core: &Self::Core) -> bool {
         // wgpu-hal's GL query set uses ANY_SAMPLES_PASSED_CONSERVATIVE.
         core.device.adapter_info().backend != wgpu::Backend::Gl
     }
-    #[cfg(feature = "extended-rendering")]
     fn sample_coverage(core: &Self::Core) -> bool {
         // In wgpu-hal 30 the GL and Metal implementations apply alpha
         // coverage but ignore MultisampleState.mask.
         matches!(core.device.adapter_info().backend, wgpu::Backend::Vulkan | wgpu::Backend::Dx12)
     }
-    #[cfg(feature = "extended-rendering")]
     fn attachment_limits(core: &Self::Core, format: GpuTextureFormat) -> Option<crate::gpu::native::AttachmentLimits> {
         let mut limits = crate::gpu::native::AttachmentLimits::new(format, Self::render_extent(core))?;
         let native = attachment_format(format)?;
@@ -331,11 +267,9 @@ impl NativeResources for Backend {
         limits.alignment = native.target_component_alignment()?;
         Some(limits)
     }
-    #[cfg(feature = "extended-rendering")]
     fn render_extent(core: &Self::Core) -> [u32; 2] {
         [core.device.limits().max_texture_dimension_2d; 2]
     }
-    #[cfg(feature = "extended-rendering")]
     fn texture_limits(core: &Self::Core) -> [u32; 3] {
         let limits = core.device.limits();
         [
@@ -344,13 +278,10 @@ impl NativeResources for Backend {
             limits.max_texture_array_layers,
         ]
     }
-    #[cfg(feature = "extended-rendering")]
     fn inferred_array_target(core: &Self::Core) -> bool {
         core.device.adapter_info().backend == wgpu::Backend::Gl
     }
-    #[cfg(feature = "extended-rendering")]
     const BLOCK_ALIGNED_TEXTURES: bool = true;
-    #[cfg(feature = "extended-rendering")]
     fn sampled_limits(core: &Self::Core, format: GpuTextureFormat, dimension: GpuTextureDimension) -> Option<[u32; 4]> {
         // Use only guarantees enabled on the actual device. A stronger
         // adapter feature that was never requested cannot authorize a view.
@@ -378,7 +309,6 @@ impl NativeResources for Backend {
         Some([side, side, slices, side.checked_ilog2()? + 1])
     }
 
-    #[cfg(feature = "extended-rendering")]
     fn binding_limits(core: &Self::Core) -> crate::render::shader::BindingLimits {
         core.bindings
     }
@@ -386,7 +316,6 @@ impl NativeResources for Backend {
         let n = core.device.limits().max_inter_stage_shader_variables.saturating_mul(4);
         (n, n)
     }
-    #[cfg(feature = "extended-rendering")]
     fn first_provoking(core: &Self::Core) -> bool {
         core.first_provoking
     }
@@ -412,7 +341,6 @@ impl NativeResources for Backend {
     fn image_core(image: &Image) -> &Rc<Core> {
         &image.core
     }
-    #[cfg(feature = "extended-rendering")]
     fn image_format(image: &Image) -> GpuTextureFormat {
         image.format
     }
@@ -465,7 +393,6 @@ impl NativeResources for Backend {
             });
             return Ok(image.clone());
         }
-        #[cfg(feature = "extended-rendering")]
         if let Some((desc, base, pixels)) = source.prefixed_upload() {
             return executor.create_image(
                 desc,
@@ -497,7 +424,7 @@ fn write_levels(queue: &wgpu::Queue, texture: &wgpu::Texture, desc: GpuTextureDe
                 texture,
                 mip_level: index as u32,
                 origin: wgpu::Origin3d::ZERO,
-                aspect: if cfg!(feature = "extended-rendering") && desc.format == GpuTextureFormat::Depth16Unorm {
+                aspect: if desc.format == GpuTextureFormat::Depth16Unorm {
                     wgpu::TextureAspect::DepthOnly
                 } else {
                     wgpu::TextureAspect::All
@@ -583,13 +510,10 @@ pub struct PipelineAllocation {
     /// Clamped post-clip range used with each dynamic viewport.
     range: [f32; 2],
     /// An empty scissor preserves vertex work while suppressing fragments.
-    #[cfg(feature = "extended-rendering")]
     discard: bool,
     /// Dynamic constant restored for every use of this executable.
-    #[cfg(feature = "extended-rendering")]
     constant: wgpu::Color,
     /// wgpu sets the shared face reference dynamically at draw time.
-    #[cfg(feature = "extended-rendering")]
     reference: Option<u32>,
     /// Complete target-compatible native executable.
     raw: wgpu::RenderPipeline,
@@ -629,7 +553,6 @@ enum ClearKind {
     /// Replace depth without color writes.
     Depth,
     /// Replace the selected stencil bits without color or depth writes.
-    #[cfg(feature = "extended-rendering")]
     Stencil(u8),
 }
 
@@ -680,7 +603,6 @@ impl PreparedBlock {
 /// Concrete native lowering and original metadata receipts share one completion lifetime.
 struct PreparedData {
     /// Pass-specific query storage, retained as long as the submitted commands.
-    #[cfg(feature = "extended-rendering")]
     queries: Option<crate::gpu::query::Binding<super::QueryPool>>,
     /// Exact physical device and target signature are checked before replay.
     core: Rc<Core>,
@@ -811,7 +733,6 @@ impl Executor {
         self.preflight(block.retain_capacity(), |executor| executor.prepare_inner(block, signature))
     }
     /// A fresh copy destination follows the normal native upload path.
-    #[cfg(feature = "extended-rendering")]
     pub(in crate::gpu::backends::wgpu) fn prepare_transfer_buffer(&mut self, source: &BufferVersion) -> Result<(), String> {
         self.preflight(Vec::new(), |executor| source.native(&mut Preparation { executor }).map(|_| ()))
     }
@@ -943,7 +864,6 @@ impl Executor {
                     }
                     self.clear(signature, ClearKind::Depth, [0.; 4], *value, None, *clip)?
                 }
-                #[cfg(feature = "extended-rendering")]
                 Command::ClearStencil { value, mask, clip, .. } => {
                     if !signature.depth.is_some_and(|f| f.has_stencil_aspect()) {
                         return Err("missing stencil attachment".into());
@@ -953,7 +873,6 @@ impl Executor {
             });
         }
         Ok(PreparedBlock(Rc::new(PreparedData {
-            #[cfg(feature = "extended-rendering")]
             queries: None,
             core: self.core.clone(),
             signature,
@@ -1041,7 +960,6 @@ impl Executor {
             lod_max_clamp: max_lod,
             mag_filter: filter(source.desc().mag_filter),
             min_filter: filter(source.desc().min_filter),
-            #[cfg(feature = "extended-rendering")]
             compare: match source.desc().compare {
                 neocogi_com_sdk::ComOption::Some(function) => Some(compare(function)),
                 neocogi_com_sdk::ComOption::None => None,
@@ -1058,7 +976,6 @@ impl Executor {
         }))
     }
     /// Use the same validated format for the native view and later exports.
-    #[cfg(feature = "extended-rendering")]
     pub(super) fn color_image(&mut self, size: Size, format: GpuTextureFormat, samples: u32) -> Result<Rc<Image>, String> {
         let desc = GpuTextureDesc::sampled_2d(size, format, GpuBufferUpdate::Device);
         let native = attachment_format(format).ok_or("unsupported wgpu attachment format")?;
@@ -1147,7 +1064,6 @@ impl Executor {
                 allocation: Some(ImageAllocation {
                     core: core.clone(),
                     _texture: raw,
-                    #[cfg(feature = "extended-rendering")]
                     format: desc.format,
                     view,
                     size,
@@ -1301,11 +1217,8 @@ impl Executor {
                         count: None,
                         ty: wgpu::BindingType::Texture {
                             sample_type: match _sampled.sample {
-                                #[cfg(feature = "extended-rendering")]
                                 GpuSampleType::Sint => wgpu::TextureSampleType::Sint,
-                                #[cfg(feature = "extended-rendering")]
                                 GpuSampleType::Uint => wgpu::TextureSampleType::Uint,
-                                #[cfg(feature = "extended-rendering")]
                                 GpuSampleType::Depth | GpuSampleType::Shadow => wgpu::TextureSampleType::Depth,
                                 _ => wgpu::TextureSampleType::Float { filterable },
                             },
@@ -1317,7 +1230,7 @@ impl Executor {
                         binding: binding.slot * 2 + 1,
                         visibility,
                         count: None,
-                        ty: wgpu::BindingType::Sampler(if cfg!(feature = "extended-rendering") && _sampled.sample == GpuSampleType::Shadow {
+                        ty: wgpu::BindingType::Sampler(if _sampled.sample == GpuSampleType::Shadow {
                             wgpu::SamplerBindingType::Comparison
                         } else if filterable {
                             wgpu::SamplerBindingType::Filtering
@@ -1412,12 +1325,10 @@ impl Executor {
                 depth_write_enabled: Some(state.depth.write),
                 depth_compare: Some(compare(state.depth.compare)),
                 stencil: match state.stencil {
-                    #[cfg(feature = "extended-rendering")]
                     neocogi_com_sdk::ComOption::Some(stencil) => stencil_state(stencil),
                     _ => Default::default(),
                 },
                 bias: match state.depth.bias {
-                    #[cfg(feature = "extended-rendering")]
                     neocogi_com_sdk::ComOption::Some(offset) => wgpu::DepthBiasState {
                         constant: offset.units as i32,
                         slope_scale: offset.factor,
@@ -1446,17 +1357,14 @@ impl Executor {
         });
         let value = Rc::new(Pipeline {
             allocation: Some(PipelineAllocation {
-                #[cfg(feature = "extended-rendering")]
                 discard: state.rasterization.discard
                     || (state.rasterization.cull == GpuCullMode::FrontAndBack
                         && crate::gpu::resource::primitive_list(state.primitive.topology) == GpuPrimitiveTopology::Triangles),
                 range: [state.depth.near, state.depth.far],
-                #[cfg(feature = "extended-rendering")]
                 reference: match state.stencil {
                     neocogi_com_sdk::ComOption::Some(stencil) => Some(stencil.front.reference),
                     _ => None,
                 },
-                #[cfg(feature = "extended-rendering")]
                 constant: {
                     let [r, g, b, a] = crate::gpu::pipeline::wgpu_constant(state.blend).map(f64::from);
                     wgpu::Color { r, g, b, a }
@@ -1523,7 +1431,6 @@ impl Executor {
                         depth_write_enabled: Some(kind == ClearKind::Depth),
                         depth_compare: Some(wgpu::CompareFunction::Always),
                         stencil: match kind {
-                            #[cfg(feature = "extended-rendering")]
                             ClearKind::Stencil(mask) => {
                                 let face = GpuStencilFace {
                                     write_mask: u32::from(mask),
@@ -1590,10 +1497,6 @@ impl Executor {
         logical: Size,
         physical: Size,
     ) -> Result<(), String> {
-        #[cfg_attr(
-            not(feature = "extended-rendering"),
-            expect(clippy::unused_enumerate_index, reason = "only query slots use command positions")
-        )]
         for (_position, command) in block.0.commands.iter().enumerate() {
             let clip = match command {
                 PreparedCommand::Draw(draw) => draw.clip,
@@ -1619,13 +1522,10 @@ impl Executor {
                     };
                     pass.set_pipeline(&draw.pipeline.raw);
                     // The next draw or clear restores its own accepted clip.
-                    #[cfg(feature = "extended-rendering")]
                     if draw.pipeline.discard {
                         pass.set_scissor_rect(0, 0, 0, 0);
                     }
-                    #[cfg(feature = "extended-rendering")]
                     pass.set_blend_constant(draw.pipeline.constant);
-                    #[cfg(feature = "extended-rendering")]
                     if let Some(value) = draw.pipeline.reference {
                         pass.set_stencil_reference(value);
                     }
@@ -1643,9 +1543,7 @@ impl Executor {
                     for (slot, buffer, offset) in &draw.vertices {
                         pass.set_vertex_buffer(*slot, buffer.raw.slice(*offset..));
                     }
-                    #[cfg(feature = "extended-rendering")]
                     let query = block.0.queries.as_ref().and_then(|q| q.slots.index(_position));
-                    #[cfg(feature = "extended-rendering")]
                     if let Some(slot) = query {
                         pass.begin_occlusion_query(slot);
                     }
@@ -1657,7 +1555,6 @@ impl Executor {
                             pass.draw_indexed(first..first + count, 0, 0..instances);
                         }
                     }
-                    #[cfg(feature = "extended-rendering")]
                     if query.is_some() {
                         pass.end_occlusion_query();
                     }
@@ -1784,15 +1681,10 @@ fn factor(value: GpuBlendFactor) -> wgpu::BlendFactor {
         GpuBlendFactor::SrcAlpha => wgpu::BlendFactor::SrcAlpha,
         GpuBlendFactor::OneMinusSrcAlpha => wgpu::BlendFactor::OneMinusSrcAlpha,
         GpuBlendFactor::DstAlpha => wgpu::BlendFactor::DstAlpha,
-        #[cfg(feature = "extended-rendering")]
         GpuBlendFactor::ConstantColor => wgpu::BlendFactor::Constant,
-        #[cfg(feature = "extended-rendering")]
         GpuBlendFactor::OneMinusConstantColor => wgpu::BlendFactor::OneMinusConstant,
-        #[cfg(feature = "extended-rendering")]
         GpuBlendFactor::ConstantAlpha => wgpu::BlendFactor::Constant,
-        #[cfg(feature = "extended-rendering")]
         GpuBlendFactor::OneMinusConstantAlpha => wgpu::BlendFactor::OneMinusConstant,
-        #[cfg(feature = "extended-rendering")]
         GpuBlendFactor::SrcAlphaSaturate => wgpu::BlendFactor::SrcAlphaSaturated,
         _ => wgpu::BlendFactor::OneMinusDstAlpha,
     }
@@ -1811,7 +1703,6 @@ fn component(value: GpuBlendEquation) -> wgpu::BlendComponent {
 
 /// Expose only formats the device can represent exactly. For a stencil-only
 /// target the physical depth precision is private and never observed.
-#[cfg(feature = "extended-rendering")]
 fn attachment_format(format: GpuTextureFormat) -> Option<wgpu::TextureFormat> {
     match format {
         GpuTextureFormat::Stencil8 => Some(wgpu::TextureFormat::Depth24PlusStencil8),
@@ -1821,7 +1712,6 @@ fn attachment_format(format: GpuTextureFormat) -> Option<wgpu::TextureFormat> {
 }
 
 /// Map the validated eight stencil operations without changing saturation or wrap semantics.
-#[cfg(feature = "extended-rendering")]
 fn stencil_op(op: GpuStencilOp) -> wgpu::StencilOperation {
     use GpuStencilOp as Op;
     match op {
@@ -1838,7 +1728,6 @@ fn stencil_op(op: GpuStencilOp) -> wgpu::StencilOperation {
 }
 
 /// Only the equivalent effective masks reach wgpu pipeline creation.
-#[cfg(feature = "extended-rendering")]
 fn stencil_state(state: GpuStencilState) -> wgpu::StencilState {
     // wgpu disables stencil testing when both masks vanish. The
     // comparison still matters in ES. With both operands masked to zero
@@ -1865,7 +1754,6 @@ fn stencil_state(state: GpuStencilState) -> wgpu::StencilState {
     }
 }
 
-#[cfg(feature = "extended-rendering")]
 impl PreparedBlock {
     /// Attach this occurrence's indices once, before any command owner is cloned.
     pub(crate) fn bind_queries(&mut self, binding: crate::gpu::query::Binding<super::QueryPool>) -> Result<(), crate::gpu::abi::RenderError> {
@@ -1901,7 +1789,7 @@ fn write_aligned(bytes: &[u8], dirty: std::ops::Range<usize>, mut write: impl Fn
 /// Every misaligned prefix and suffix must preserve neighboring logical bytes.
 #[test]
 fn aligned_updates_preserve_neighbors_and_only_pad_the_last_word() {
-    for len in 1..=17 {
+    for len in 1usize..=17 {
         let bytes: Vec<u8> = (1..=len as u8).collect();
         for start in 0..=len {
             for end in start..=len {
@@ -1909,7 +1797,7 @@ fn aligned_updates_preserve_neighbors_and_only_pad_the_last_word() {
                 let mut expected = actual;
                 if start < end {
                     let low = start & !3;
-                    let high = (end as usize).next_multiple_of(4);
+                    let high = end.next_multiple_of(4);
                     expected[low..high].fill(0);
                     expected[low..high.min(len)].copy_from_slice(&bytes[low..high.min(len)]);
                 }

@@ -26,7 +26,6 @@ impl<B: NativeResources> ResourceManager<B> {
             identity,
             TextureRecord::Native {
                 image,
-                #[cfg(feature = "extended-rendering")]
                 usage: GpuTextureUsage::SAMPLED | GpuTextureUsage::COPY_SRC,
             },
         )

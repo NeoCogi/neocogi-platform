@@ -13,7 +13,6 @@ pub struct VertexBinding<B: crate::gpu::native::NativeResources> {
     /// Exact admitted immutable bytes.
     pub buffer: Rc<BufferVersion<B>>,
     /// Complete records proved by the logical binding, used when repacking.
-    #[cfg(feature = "extended-rendering")]
     pub(crate) records: u32,
     /// Byte base inside that version, aligned before the draw is sealed.
     pub offset: u64,
@@ -57,7 +56,6 @@ pub struct SampledBinding<B: crate::gpu::native::NativeResources> {
     /// Exact texture version, independent of public owner liveness after admission.
     pub texture: Rc<TextureVersion<B>>,
     /// Validated output lanes for the native image view or shader tables.
-    #[cfg(feature = "extended-rendering")]
     pub(crate) swizzle: [GpuSwizzle; 4],
     /// Immutable filtering/addressing snapshot.
     pub sampler: Rc<SamplerVersion<B>>,
@@ -111,7 +109,6 @@ pub struct Draw<B: crate::gpu::native::NativeResources> {
     /// Captured logical pipeline and shader dependencies.
     pub pipeline: Rc<PipelineVersion<B>>,
     /// Only a discard-only capture command writes a subrange of a result.
-    #[cfg(feature = "extended-rendering")]
     pub(crate) feedback: Option<crate::gpu::feedback::Segment>,
     /// Only streams consumed by this pipeline, not stale unrelated binding state.
     pub vertex_buffers: Vec<VertexBinding<B>>,
@@ -145,7 +142,6 @@ pub enum Command<B: crate::gpu::native::NativeResources> {
         charge: CommandCharge,
     },
     /// Masked replacement inside the effective clip, independent of draw state.
-    #[cfg(feature = "extended-rendering")]
     ClearStencil {
         /// Replacement bits.
         value: u8,
@@ -179,7 +175,6 @@ impl<B: crate::gpu::native::NativeResources> Command<B> {
     pub fn retain_capacity(&self) -> CommandCharge {
         match self {
             Self::Draw(draw) => CommandCharge { _charge: draw._charge.clone() },
-            #[cfg(feature = "extended-rendering")]
             Self::ClearStencil { charge, .. } => charge.clone(),
             Self::ClearColor { charge, .. } | Self::ClearDepth { charge, .. } => charge.clone(),
         }

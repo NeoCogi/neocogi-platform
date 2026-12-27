@@ -28,6 +28,9 @@ rustflags = [
     "-Cforce-unwind-tables=no",
     "-Zlocation-detail=none",
     "-Zfmt-debug=none",
+    # Inline small Rust wrappers before LTO across the rebuilt standard
+    # library and renderer. This reduces the min-size Vulkan library.
+    "-Zinline-mir=yes",
 ]
 
 # Build scripts and procedural macros must retain normal host panic/diagnostic
@@ -36,8 +39,8 @@ rustflags = [
 rustflags = []
 
 # Outline repeated instruction sequences in the final platform library
-# during fat LTO. This keeps the checked shader reader in the Vulkan size
-# budget. The build script also packs Linux x86-64 GNU relocations
+# during fat LTO and use branches for small switches. The latter saves
+# about 1 KiB on x86-64. The build script also packs Linux x86-64 GNU relocations
 # for glibc 2.36+ in this profile only. Package flags
 # replace the profile's flags, so retain its deployment settings here.
 [profile.min-size.package.neocogi-platform-dylib]
@@ -46,6 +49,7 @@ rustflags = [
     "-Zlocation-detail=none",
     "-Zfmt-debug=none",
     "-Cllvm-args=-enable-machine-outliner=always",
+    "-Cllvm-args=-min-jump-table-entries=8",
     "--cfg=nc_pack_relative_relocs",
 ]
 

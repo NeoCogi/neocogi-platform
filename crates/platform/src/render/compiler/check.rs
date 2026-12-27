@@ -1,10 +1,7 @@
 //! Resolve source declarations and build one typed generation in source order.
 //! Validation finishes for every declaration before optimization or selection.
-#[cfg(feature = "extended-rendering")]
 mod control;
-#[cfg(feature = "extended-rendering")]
 mod outputs;
-#[cfg(feature = "extended-rendering")]
 mod uniforms;
 use super::ir::*;
 use crate::render::abi::GpuSampledType;
@@ -26,7 +23,6 @@ pub(super) fn texture_type(word: &str) -> Option<GpuSampledType> {
     if word == "texture" {
         return Some(GpuSampledType::FLOAT_2D);
     }
-    #[cfg(feature = "extended-rendering")]
     {
         use crate::render::abi::{GpuSampleType as S, GpuTextureDimension as D};
         let (base, sample) = if let Some(base) = word.strip_suffix("_depth") {
@@ -52,8 +48,6 @@ pub(super) fn texture_type(word: &str) -> Option<GpuSampledType> {
         }
         Some(GpuSampledType { sample, dimension })
     }
-    #[cfg(not(feature = "extended-rendering"))]
-    None
 }
 
 /// Reject nonportable or colliding source names before backend-specific escaping.
@@ -227,7 +221,6 @@ impl Module {
     }
     /// Declare nominal result types after all source structures and
     /// helper outputs. The selector retains only widths that are used.
-    #[cfg(feature = "extended-rendering")]
     fn modf_structures(&mut self, root: &Node<'_>) {
         fn uses_modf(node: &Node<'_>) -> bool {
             match &node.value {
@@ -263,11 +256,9 @@ impl Module {
         let mut module = Self::default();
 
         let mut bodies = Vec::new();
-        #[cfg(feature = "extended-rendering")]
         let mut blocks = uniforms::Blocks::default();
-        let limits = crate::render::shader::BindingLimits::profile(cfg!(feature = "extended-rendering"));
+        let limits = crate::render::shader::BindingLimits::MAX;
         let mut slots = [[0u16; 2]; 2];
-        #[cfg(feature = "extended-rendering")]
         if root.list()?.len() > MAX_DECLARATIONS + 1 {
             return Err(root.error("module declaration limit is 256").into());
         }
@@ -286,7 +277,6 @@ impl Module {
             {
                 return Err(values[1].error("duplicate or reserved declaration name").into());
             }
-            #[cfg(feature = "extended-rendering")]
             if blocks.contains(&id) {
                 return Err(values[1].error("duplicate uniform value name").into());
             }
@@ -294,7 +284,7 @@ impl Module {
                 "struct" => {
                     // Otherwise (var copied true) would resolve the type
                     // ahead of the boolean initializer.
-                    if matches!(id.as_str(), "true" | "false") || (cfg!(feature = "extended-rendering") && texture_type(&id).is_some()) {
+                    if matches!(id.as_str(), "true" | "false") || texture_type(&id).is_some() {
                         return Err(values[1].error("reserved value name").into());
                     }
                     if values.len() < 3 || values.len() > 66 {
@@ -329,7 +319,7 @@ impl Module {
                 _ if kind == "uniform" || texture_type(kind).is_some() => {
                     module.check_value_name(&values[1])?;
                     let uniform = kind == "uniform";
-                    let count = if cfg!(feature = "extended-rendering") && !uniform && values.len() == 5 {
+                    let count = if !uniform && values.len() == 5 {
                         values[4].number()?
                     } else {
                         arity(node, values, if uniform { 5 } else { 4 })?;
@@ -346,8 +336,7 @@ impl Module {
                     let limit = if uniform { limits.uniforms } else { limits.textures };
                     let bits =
                         crate::render::shader::BindingLimits::mask(slot, count, limit).ok_or_else(|| node.error("binding range outside the stage limit"))?;
-                    if cfg!(feature = "extended-rendering") && uniform && !matches!(ty, Ty::Struct(_)) {
-                        #[cfg(feature = "extended-rendering")]
+                    if uniform && !matches!(ty, Ty::Struct(_)) {
                         blocks.add(
                             Field {
                                 name: id,
@@ -383,18 +372,14 @@ impl Module {
                         return Err(node.error("expected (fn NAME (PARAMETERS) (returns TYPE [BINDING]) BODY...)").into());
                     }
                     let mut params = Vec::new();
-                    #[cfg(feature = "extended-rendering")]
                     let mut outputs = Outputs::default();
                     for parameter in values[2].list()? {
                         let p = parameter.list()?;
                         if p.len() < 2 {
                             return Err(parameter.error("expected (PARAMETER TYPE [BINDING])").into());
                         }
-                        #[cfg(feature = "extended-rendering")]
                         let p = outputs.parameter(kind, params.len(), p)?;
-                        let field = if cfg!(feature = "extended-rendering")
-                            && let Some(sampled) = p[1].atom().ok().and_then(texture_type)
-                        {
+                        let field = if let Some(sampled) = p[1].atom().ok().and_then(texture_type) {
                             // A helper takes one statically resolved element. The length
                             // on a resource occurrence belongs to its declaration.
                             if kind != "fn" || p.len() != 2 {
@@ -427,7 +412,6 @@ impl Module {
                         return Err(node.error("helper signatures cannot declare graphics IO bindings").into());
                     }
                     module.functions.push(Function {
-                        #[cfg(feature = "extended-rendering")]
                         outputs,
                         name: id,
                         params,
@@ -446,11 +430,8 @@ impl Module {
                 return Err(node.error("module declaration limit is 256").into());
             }
         }
-        #[cfg(feature = "extended-rendering")]
         blocks.finish(&mut module, root)?;
-        #[cfg(feature = "extended-rendering")]
         module.output_structures()?;
-        #[cfg(feature = "extended-rendering")]
         module.modf_structures(root);
         let mut arena = arena::Builder::all(&module)?;
         let mut metadata = Vec::new();
@@ -462,7 +443,6 @@ impl Module {
             }
             let start = arena.start()?;
             let mut checker = Checker::new(&module, i, &mut arena, start.base);
-            #[cfg(feature = "extended-rendering")]
             let prelude = checker.output_locals()?;
             #[cfg(feature = "shader-python")]
             let (statements, returned) = checker.function_body(body)?;
@@ -475,7 +455,6 @@ impl Module {
                 }
                 .into());
             }
-            #[cfg(feature = "extended-rendering")]
             let statements = {
                 let mut body = if prelude.is_empty() {
                     statements
@@ -497,7 +476,6 @@ impl Module {
         // Release the interner and the immutable signature borrow before
         // propagating transitive effects through the completed call graph.
         let rows = arena.into_rows();
-        #[cfg(feature = "extended-rendering")]
         let rows = if module.functions.iter().any(|f| f.outputs.writable != 0) {
             let normalized = super::optimize::normalize_outputs(&rows, &module.functions)?;
             outputs::validate_assignments(&normalized, &module)?;
@@ -516,28 +494,17 @@ impl Module {
         for i in 0..module.functions.len() {
             module.resolve_calls(i, &mut state, &mut order)?;
         }
-        #[cfg(feature = "extended-rendering")]
         let mut control = ast::UniformControl::default();
-        #[cfg(not(feature = "extended-rendering"))]
-        let mut control = ast::ControlFlow::default();
         for index in order {
             let function = &module.functions[index];
-            #[cfg(feature = "extended-rendering")]
             let effects = control.function(&rows, index, function.stage.is_some());
-            #[cfg(not(feature = "extended-rendering"))]
-            let effects = control.function(&rows, index);
             let effects = effects.map_err(|status| {
                 if status == neocogi_com_sdk::NC_E_OUT_OF_MEMORY {
                     CheckError::Build(CompileError::Allocation)
                 } else {
                     CheckError::Source(Diagnostic {
                         offset: function.offset,
-                        message: if cfg!(feature = "extended-rendering") {
-                            "derivatives and implicit samples require uniform control flow, including after discard"
-                        } else {
-                            "derivatives and implicit samples require unconditional control flow, including after discard"
-                        }
-                        .into(),
+                        message: "derivatives and implicit samples require uniform control flow, including after discard".into(),
                     })
                 }
             })?;
@@ -594,13 +561,9 @@ impl Module {
                         "vertex_index" => BuiltinIo::VertexIndex,
                         "instance_index" => BuiltinIo::InstanceIndex,
                         "front_facing" => BuiltinIo::FrontFacing,
-                        #[cfg(feature = "extended-rendering")]
                         "point_size" => BuiltinIo::PointSize,
-                        #[cfg(feature = "extended-rendering")]
                         "point_coord" => BuiltinIo::PointCoord,
-                        #[cfg(feature = "extended-rendering")]
                         "depth_range" => BuiltinIo::DepthRange,
-                        #[cfg(feature = "extended-rendering")]
                         "frag_depth" => BuiltinIo::FragDepth,
                         _ => return Err(a[1].error("unsupported builtin")),
                     });
@@ -626,7 +589,7 @@ impl Module {
             let value = ty
                 .location(location, qualifier)
                 .ok_or_else(|| node.error("unsupported graphics location type"))?;
-            if !value.is_valid() || (!cfg!(feature = "extended-rendering") && location >= 16) {
+            if !value.is_valid() {
                 return Err(node.error("invalid location or integer interpolation"));
             }
             Some(Binding::Location(value))
@@ -639,11 +602,8 @@ impl Module {
                     BuiltinIo::Position => Ty::Vector(Scalar::Float, 4),
                     BuiltinIo::VertexIndex | BuiltinIo::InstanceIndex => Ty::Scalar(Scalar::Uint),
                     BuiltinIo::FrontFacing => Ty::Scalar(Scalar::Bool),
-                    #[cfg(feature = "extended-rendering")]
                     BuiltinIo::FragDepth | BuiltinIo::PointSize => Ty::Scalar(Scalar::Float),
-                    #[cfg(feature = "extended-rendering")]
                     BuiltinIo::PointCoord => Ty::Vector(Scalar::Float, 2),
-                    #[cfg(feature = "extended-rendering")]
                     BuiltinIo::DepthRange => Ty::Vector(Scalar::Float, 3),
                 };
                 if ty != expected {
@@ -699,14 +659,14 @@ impl Module {
             let error = |m: &str| Diagnostic { offset: field.offset, message: m.into() };
             match &field.binding {
                 Some(Binding::Location(value)) => {
-                    if cfg!(feature = "extended-rendering") && value.location + value.count() > IoLocation::limit(stage, input) {
+                    if value.location + value.count() > IoLocation::limit(stage, input) {
                         return Err(error("location exceeds stage limit"));
                     }
                     let mask = value.mask().ok_or_else(|| error("invalid location"))?;
                     if locations & mask != 0 {
                         return Err(error("duplicate entry location"));
                     }
-                    if cfg!(feature = "extended-rendering") && stage == GpuShaderStage::Fragment && !input && value.columns != 1 {
+                    if stage == GpuShaderStage::Fragment && !input && value.columns != 1 {
                         return Err(error("fragment colors must be scalars, vectors or arrays of either"));
                     }
                     locations |= mask;
@@ -727,13 +687,9 @@ impl Module {
                         }
                         BuiltinIo::VertexIndex | BuiltinIo::InstanceIndex => stage == GpuShaderStage::Vertex && input,
                         BuiltinIo::FrontFacing => stage == GpuShaderStage::Fragment && input,
-                        #[cfg(feature = "extended-rendering")]
                         BuiltinIo::PointSize => stage == GpuShaderStage::Vertex && !input,
-                        #[cfg(feature = "extended-rendering")]
                         BuiltinIo::PointCoord => stage == GpuShaderStage::Fragment && input,
-                        #[cfg(feature = "extended-rendering")]
                         BuiltinIo::DepthRange => input,
-                        #[cfg(feature = "extended-rendering")]
                         BuiltinIo::FragDepth => stage == GpuShaderStage::Fragment && !input,
                     };
                     if !valid {
@@ -759,7 +715,6 @@ impl Module {
             || if stage == GpuShaderStage::Vertex {
                 position
             } else {
-                #[cfg(feature = "extended-rendering")]
                 if locations != 0 || builtins[BuiltinIo::FragDepth as usize] {
                     return Ok(true);
                 }
@@ -770,7 +725,7 @@ impl Module {
     /// Require vertex position and a supported fragment result.
     fn interface(&self, f: &Function, stage: GpuShaderStage) -> Result<(), Diagnostic> {
         self.io(&f.params, stage, true)?;
-        if cfg!(feature = "extended-rendering") && stage == GpuShaderStage::Fragment && f.result.ty == Ty::Void && f.result.binding.is_none() {
+        if stage == GpuShaderStage::Fragment && f.result.ty == Ty::Void && f.result.binding.is_none() {
             return Ok(());
         }
         if !self.io(std::slice::from_ref(&f.result), stage, false)? {
@@ -862,7 +817,6 @@ struct Checker<'a, 'b> {
     /// Number of surrounding source loops, excluding synthetic switches.
     loops: usize,
     /// Switch-local breaks and continues propagated to a source loop.
-    #[cfg(feature = "extended-rendering")]
     switches: Vec<control::Switch>,
 }
 /// Only the Python resolver may generate these prefix forms.
@@ -896,9 +850,7 @@ impl<'a, 'b> Checker<'a, 'b> {
         let f = &self.module.functions[i];
         if args.len() != f.params.len()
             || args.iter().zip(&f.params).any(|(a, p)| {
-                if cfg!(feature = "extended-rendering")
-                    && let Ty::Texture(expected, _) = p.ty
-                {
+                if let Ty::Texture(expected, _) = p.ty {
                     !matches!(a.ty, Ty::Texture(actual,_) if actual==expected)
                         || !matches!(self.arena.rows.expression(a.id).kind, ProgramExprKind::Resource(_) | ProgramExprKind::Local(_))
                 } else {
@@ -917,7 +869,6 @@ impl<'a, 'b> Checker<'a, 'b> {
                 })
                 .into());
         }
-        #[cfg(feature = "extended-rendering")]
         for (slot, arg) in args.iter().enumerate() {
             if f.outputs.writes(slot) && !self.destination(arg)? {
                 return Err(node.error("out and inout require a mutable destination with distinct components").into());
@@ -962,7 +913,6 @@ impl<'a, 'b> Checker<'a, 'b> {
                 mutable: false,
             })
             .collect();
-        #[cfg(feature = "extended-rendering")]
         let locals = f.outputs.reorder(locals);
         // Signatures contain at most sixteen parameters. Build the
         // name index in the same order as subsequent local insertions.
@@ -983,7 +933,6 @@ impl<'a, 'b> Checker<'a, 'b> {
             calls: Declarations::default(),
 
             loops: 0,
-            #[cfg(feature = "extended-rendering")]
             switches: Vec::new(),
         }
     }
@@ -1004,10 +953,9 @@ impl<'a, 'b> Checker<'a, 'b> {
                     .params
                     .get(index)
                     .ok_or_else(|| node.error("invalid parameter copy"))?;
-                if cfg!(feature = "extended-rendering") && matches!(param.ty, Ty::Texture(..)) {
+                if matches!(param.ty, Ty::Texture(..)) {
                     return Err(node.error("a texture parameter cannot be assigned").into());
                 }
-                #[cfg(feature = "extended-rendering")]
                 let index = self.module.functions[self.function].outputs.input(index);
                 let value = self.emit(param.ty.clone(), ProgramExprKind::Local(self.local(index)), None)?;
                 let local = self.declare(&copy[1], param.name.clone(), param.ty.clone(), true, UNKNOWN)?;
@@ -1028,7 +976,6 @@ impl<'a, 'b> Checker<'a, 'b> {
     fn declare(&mut self, node: &Node<'_>, id: String, ty: Ty, mutable: bool, facts: Facts) -> Result<usize, CheckError> {
         let scope = self.scopes.last_mut().unwrap();
         let position = scope.binary_search_by(|&i| self.locals[i].name.cmp(&id));
-        #[cfg(feature = "extended-rendering")]
         if self.module.value_uniform(&id).is_some() {
             return Err(node.error("duplicate local or resource name").into());
         }
@@ -1062,7 +1009,6 @@ impl<'a, 'b> Checker<'a, 'b> {
                 return Err(node.error("empty statement").into());
             }
             let statement = match v[0].atom()? {
-                #[cfg(feature = "extended-rendering")]
                 "discard" => {
                     arity(node, v, 1)?;
                     returned = true;
@@ -1125,11 +1071,8 @@ impl<'a, 'b> Checker<'a, 'b> {
                         return Err(node.error("return type differs from function result").into());
                     }
                     returned = true;
-                    #[cfg(feature = "extended-rendering")]
-                    let result = self.return_statement(value.map(|v| v.id))?;
-                    #[cfg(not(feature = "extended-rendering"))]
-                    let result = ProgramStatement::Return(value.map(|v| v.id).into());
-                    result
+
+                    self.return_statement(value.map(|v| v.id))?
                 }
                 "if" => {
                     if v.len() < 3 || v.len() > 4 {
@@ -1157,12 +1100,10 @@ impl<'a, 'b> Checker<'a, 'b> {
                         else_block: self.arena.statements(no)?,
                     }
                 }
-                #[cfg(feature = "extended-rendering")]
                 "for" | "do-while" => {
                     self.iteration(node, v, &mut body)?;
                     continue;
                 }
-                #[cfg(feature = "extended-rendering")]
                 "switch" => {
                     returned = self.switch(node, v, &mut body)?;
                     continue;
@@ -1180,7 +1121,6 @@ impl<'a, 'b> Checker<'a, 'b> {
                         body: self.arena.statements(body)?,
                     }
                 }
-                #[cfg(feature = "extended-rendering")]
                 "call" | "$call" => {
                     let name = v.get(1).ok_or_else(|| node.error("expected a void helper name"))?.atom()?;
                     let i = self
@@ -1199,27 +1139,13 @@ impl<'a, 'b> Checker<'a, 'b> {
                         args: self.call(node, i, &args, true)?,
                     }
                 }
-                #[cfg(feature = "extended-rendering")]
                 "break" | "continue" => {
                     arity(node, v, 1)?;
                     self.jump(node, v[0].atom()? == "continue", &mut body)?;
                     continue;
                 }
-                #[cfg(not(feature = "extended-rendering"))]
-                "break" | "continue" => {
-                    arity(node, v, 1)?;
-                    if self.loops == 0 {
-                        return Err(node.error("loop control outside while").into());
-                    }
-                    if v[0].atom()? == "break" {
-                        ProgramStatement::Break
-                    } else {
-                        ProgramStatement::Continue
-                    }
-                }
                 other => return Err(v[0].error(format!("unsupported statement '{other:.80}'")).into()),
             };
-            #[cfg(feature = "extended-rendering")]
             arena::reserve(&mut body, 1)?;
             body.push(statement);
         }
@@ -1253,7 +1179,6 @@ impl<'a, 'b> Checker<'a, 'b> {
     /// Fold a pure scalar or vector expression in lexical scope. Only
     /// the folded integer survives. Drop temporary expression and operand
     /// rows together so the frozen generation has no unused occurrences.
-    #[cfg(feature = "extended-rendering")]
     fn constant_facts(&mut self, node: &Node<'_>, message: &str) -> Result<(Ty, Facts), CheckError> {
         let expressions = self.arena.rows.expressions.len();
         let operands = self.arena.rows.operands.len();
@@ -1286,7 +1211,6 @@ impl<'a, 'b> Checker<'a, 'b> {
     }
 
     /// Resolve a case label or sampler index in its lexical scope.
-    #[cfg(feature = "extended-rendering")]
     fn integer_constant(&mut self, node: &Node<'_>, message: &str) -> Result<Literal, CheckError> {
         let (ty, facts) = self.constant_facts(node, message)?;
         match (ty, facts[0]) {
@@ -1298,7 +1222,6 @@ impl<'a, 'b> Checker<'a, 'b> {
     /// Preserve the offset as a constructor with signed literal children.
     /// The shared operation checker verifies spatial rank and each component's
     /// range independently, including for programs received over COM.
-    #[cfg(feature = "extended-rendering")]
     fn texel_offset(&mut self, node: &Node<'_>) -> Result<(Operand, Facts), CheckError> {
         const MESSAGE: &str = "texture offset must be a constant signed integer vector";
         let (ty, facts) = self.constant_facts(node, MESSAGE)?;
@@ -1358,7 +1281,6 @@ impl<'a, 'b> Checker<'a, 'b> {
                     ));
                 }
             }
-            #[cfg(feature = "extended-rendering")]
             if let Some(uniform) = self.module.value_uniform(value) {
                 return Ok((self.uniform_value(uniform)?, UNKNOWN));
             }
@@ -1448,7 +1370,6 @@ impl<'a, 'b> Checker<'a, 'b> {
         }
         if !explicit_call && op == Some(SUBSCRIPT) {
             arity(node, v, 3)?;
-            #[cfg(feature = "extended-rendering")]
             if let Ok(name) = v[1].atom()
                 && let Some((i, resource)) = self.module.resources.iter().enumerate().find(|(_, r)| r.name == name)
                 && let Ty::Texture(sampled, count) = resource.ty
@@ -1487,17 +1408,13 @@ impl<'a, 'b> Checker<'a, 'b> {
         let mut inputs = [UNKNOWN; 4];
         let mut args = Vec::new();
         arena::reserve(&mut args, v.len() - 1)?;
-        #[cfg(feature = "extended-rendering")]
         let offset = matches!(op.and_then(builtin),Some(Builtin::Texture(op)) if op.has_offset());
         for (i, arg) in v[1..].iter().enumerate() {
-            #[cfg(feature = "extended-rendering")]
             let (expr, facts) = if offset && i + 2 == v.len() {
                 self.texel_offset(arg)?
             } else {
                 self.checked(arg)?
             };
-            #[cfg(not(feature = "extended-rendering"))]
-            let (expr, facts) = self.checked(arg)?;
             if let Some(input) = inputs.get_mut(i) {
                 *input = facts;
             }
@@ -1577,7 +1494,6 @@ impl<'a, 'b> Checker<'a, 'b> {
         }
         if let Some(intrinsic) = op.and_then(builtin) {
             // The two-argument GLSL overload and atan2 share one wire operation.
-            #[cfg(feature = "extended-rendering")]
             let intrinsic = if intrinsic == Builtin::Atan && args.len() == 2 {
                 Builtin::Atan2
             } else {
@@ -1586,12 +1502,11 @@ impl<'a, 'b> Checker<'a, 'b> {
             let span = self.arguments(&args)?;
             let rows = &self.arena.rows;
             let ty = match intrinsic {
-                #[cfg(feature = "extended-rendering")]
                 Builtin::Modf => ast::modf_ordinal(rows, rows.arguments(span)).map(|ordinal| {
                     let base = self.module.modf_base.expect("reserved modf result records");
                     Ty::Struct(base + (ordinal - ast::MODF_BASE) as usize)
                 }),
-                _ => ast::builtin_type(rows, intrinsic.into(), rows.arguments(span), cfg!(feature = "extended-rendering")).map(operation_type),
+                _ => ast::builtin_type(rows, intrinsic.into(), rows.arguments(span)).map(operation_type),
             }
             .ok_or_else(|| node.error(format!("invalid arguments to '{}'", op.unwrap())))?;
             if matches!(intrinsic, Builtin::Texture(_))
@@ -1705,83 +1620,48 @@ fn builtin(value: &str) -> Option<Builtin> {
         "fwidth" | "fwidthFine" | "fwidthCoarse" => Fwidth,
         "sample" => Texture(ast::TextureOp::from_tag(ProgramBuiltin::Sample)?),
         "sample-level" | "sample_level" => Texture(ast::TextureOp::from_tag(ProgramBuiltin::SampleLevel)?),
-        #[cfg(feature = "extended-rendering")]
         "sample-bias" | "sample_bias" => Texture(ast::TextureOp::from_tag(ProgramBuiltin::SampleBias)?),
-        #[cfg(feature = "extended-rendering")]
         "sample-grad" | "sample_grad" => Texture(ast::TextureOp::from_tag(ProgramBuiltin::SampleGrad)?),
-        #[cfg(feature = "extended-rendering")]
         "sample-offset" | "sample_offset" => Texture(ast::TextureOp::from_tag(ProgramBuiltin::SampleOffset)?),
-        #[cfg(feature = "extended-rendering")]
         "sample-level-offset" | "sample_level_offset" => Texture(ast::TextureOp::from_tag(ProgramBuiltin::SampleLevelOffset)?),
-        #[cfg(feature = "extended-rendering")]
         "sample-bias-offset" | "sample_bias_offset" => Texture(ast::TextureOp::from_tag(ProgramBuiltin::SampleBiasOffset)?),
-        #[cfg(feature = "extended-rendering")]
         "sample-grad-offset" | "sample_grad_offset" => Texture(ast::TextureOp::from_tag(ProgramBuiltin::SampleGradOffset)?),
-        #[cfg(feature = "extended-rendering")]
         "sample-proj" | "sample_proj" => Texture(ast::TextureOp::from_tag(ProgramBuiltin::SampleProj)?),
-        #[cfg(feature = "extended-rendering")]
         "sample-proj-level" | "sample_proj_level" => Texture(ast::TextureOp::from_tag(ProgramBuiltin::SampleProjLevel)?),
-        #[cfg(feature = "extended-rendering")]
         "sample-proj-bias" | "sample_proj_bias" => Texture(ast::TextureOp::from_tag(ProgramBuiltin::SampleProjBias)?),
-        #[cfg(feature = "extended-rendering")]
         "sample-proj-grad" | "sample_proj_grad" => Texture(ast::TextureOp::from_tag(ProgramBuiltin::SampleProjGrad)?),
-        #[cfg(feature = "extended-rendering")]
         "sample-proj-offset" | "sample_proj_offset" => Texture(ast::TextureOp::from_tag(ProgramBuiltin::SampleProjOffset)?),
-        #[cfg(feature = "extended-rendering")]
         "sample-proj-level-offset" | "sample_proj_level_offset" => Texture(ast::TextureOp::from_tag(ProgramBuiltin::SampleProjLevelOffset)?),
-        #[cfg(feature = "extended-rendering")]
         "sample-proj-bias-offset" | "sample_proj_bias_offset" => Texture(ast::TextureOp::from_tag(ProgramBuiltin::SampleProjBiasOffset)?),
-        #[cfg(feature = "extended-rendering")]
         "sample-proj-grad-offset" | "sample_proj_grad_offset" => Texture(ast::TextureOp::from_tag(ProgramBuiltin::SampleProjGradOffset)?),
-        #[cfg(feature = "extended-rendering")]
         "sample-compare" | "sample_compare" => Texture(ast::TextureOp::from_tag(ProgramBuiltin::SampleCompare)?),
-        #[cfg(feature = "extended-rendering")]
         "sample-compare-level" | "sample_compare_level" => Texture(ast::TextureOp::from_tag(ProgramBuiltin::SampleCompareLevel)?),
-        #[cfg(feature = "extended-rendering")]
         "sample-compare-bias" | "sample_compare_bias" => Texture(ast::TextureOp::from_tag(ProgramBuiltin::SampleCompareBias)?),
-        #[cfg(feature = "extended-rendering")]
         "sample-compare-grad" | "sample_compare_grad" => Texture(ast::TextureOp::from_tag(ProgramBuiltin::SampleCompareGrad)?),
-        #[cfg(feature = "extended-rendering")]
         "sample-compare-offset" | "sample_compare_offset" => Texture(ast::TextureOp::from_tag(ProgramBuiltin::SampleCompareOffset)?),
-        #[cfg(feature = "extended-rendering")]
         "sample-compare-level-offset" | "sample_compare_level_offset" => Texture(ast::TextureOp::from_tag(ProgramBuiltin::SampleCompareLevelOffset)?),
-        #[cfg(feature = "extended-rendering")]
         "sample-compare-bias-offset" | "sample_compare_bias_offset" => Texture(ast::TextureOp::from_tag(ProgramBuiltin::SampleCompareBiasOffset)?),
-        #[cfg(feature = "extended-rendering")]
         "sample-compare-grad-offset" | "sample_compare_grad_offset" => Texture(ast::TextureOp::from_tag(ProgramBuiltin::SampleCompareGradOffset)?),
-        #[cfg(feature = "extended-rendering")]
         "sample-compare-proj" | "sample_compare_proj" => Texture(ast::TextureOp::from_tag(ProgramBuiltin::SampleCompareProj)?),
-        #[cfg(feature = "extended-rendering")]
         "sample-compare-proj-level" | "sample_compare_proj_level" => Texture(ast::TextureOp::from_tag(ProgramBuiltin::SampleCompareProjLevel)?),
-        #[cfg(feature = "extended-rendering")]
         "sample-compare-proj-bias" | "sample_compare_proj_bias" => Texture(ast::TextureOp::from_tag(ProgramBuiltin::SampleCompareProjBias)?),
-        #[cfg(feature = "extended-rendering")]
         "sample-compare-proj-grad" | "sample_compare_proj_grad" => Texture(ast::TextureOp::from_tag(ProgramBuiltin::SampleCompareProjGrad)?),
-        #[cfg(feature = "extended-rendering")]
         "sample-compare-proj-offset" | "sample_compare_proj_offset" => Texture(ast::TextureOp::from_tag(ProgramBuiltin::SampleCompareProjOffset)?),
-        #[cfg(feature = "extended-rendering")]
         "sample-compare-proj-level-offset" | "sample_compare_proj_level_offset" => {
             Texture(ast::TextureOp::from_tag(ProgramBuiltin::SampleCompareProjLevelOffset)?)
         }
-        #[cfg(feature = "extended-rendering")]
         "sample-compare-proj-bias-offset" | "sample_compare_proj_bias_offset" => {
             Texture(ast::TextureOp::from_tag(ProgramBuiltin::SampleCompareProjBiasOffset)?)
         }
-        #[cfg(feature = "extended-rendering")]
         "sample-compare-proj-grad-offset" | "sample_compare_proj_grad_offset" => {
             Texture(ast::TextureOp::from_tag(ProgramBuiltin::SampleCompareProjGradOffset)?)
         }
         "load" => Texture(ast::TextureOp::Load),
-        #[cfg(feature = "extended-rendering")]
         "load-offset" | "load_offset" => Texture(ast::TextureOp::LoadOffset),
         "dimensions" => Texture(ast::TextureOp::Dimensions),
         "all" => All,
         "any" => Any,
-        #[cfg(feature = "extended-rendering")]
         "modf" => Modf,
-        #[cfg(feature = "extended-rendering")]
         name => Math(ast::Math::parse(name)?),
-        #[cfg(not(feature = "extended-rendering"))]
-        _ => return None,
     })
 }

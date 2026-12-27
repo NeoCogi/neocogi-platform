@@ -21,19 +21,15 @@ pub mod backends;
 pub(crate) mod endpoint;
 
 pub(crate) mod attachment;
-#[cfg(feature = "extended-rendering")]
 mod blit;
 mod budget;
 pub mod command;
-#[cfg(feature = "extended-rendering")]
 mod feedback;
 pub mod native;
 #[cfg(all(not(target_arch = "wasm32"), any(feature = "vulkan", feature = "wgpu")))]
 pub(crate) mod native_window;
 mod pipeline;
-#[cfg(feature = "extended-rendering")]
 mod query;
-#[cfg(feature = "extended-rendering")]
 mod readback;
 mod vertex;
 // Native construction cleanup is crate-private; callers receive concrete completed resources.

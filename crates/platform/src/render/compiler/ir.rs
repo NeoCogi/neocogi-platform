@@ -72,7 +72,6 @@ pub(crate) struct Resource {
 }
 /// Lookup information for a single declared value. Both indices refer to
 /// the original module, before selection renumbers the reachable resources.
-#[cfg(feature = "extended-rendering")]
 #[derive(Clone, Debug)]
 pub(super) struct ValueUniform {
     /// Physical block in the resource list.
@@ -96,7 +95,6 @@ pub(crate) struct Local {
 /// Source-only helper parameter qualifiers. Each bit denotes one of
 /// sixteen source arguments. V2 receives only immutable inputs and
 /// returns one value containing the result and all output members.
-#[cfg(feature = "extended-rendering")]
 #[derive(Clone, Copy, Debug, Default)]
 pub(crate) struct Outputs {
     /// Both output modes write into the caller at completion.
@@ -107,7 +105,6 @@ pub(crate) struct Outputs {
     /// need an extra type.
     pub structure: Option<usize>,
 }
-#[cfg(feature = "extended-rendering")]
 impl Outputs {
     /// Does argument i need a destination?
     pub fn writes(self, i: usize) -> bool {
@@ -136,7 +133,6 @@ pub(crate) struct Function {
     /// Unique source helper or entry name.
     pub name: String,
     /// Source signature in call argument order.
-    #[cfg(feature = "extended-rendering")]
     pub outputs: Outputs,
     /// Input and output parameters as written, before normalization.
     pub params: Vec<Field>,
@@ -157,12 +153,10 @@ pub(crate) struct Module {
     /// Declaration-ordered, nonrecursive value structures.
     pub structures: Vec<Structure>,
     /// First of four private `modf` records when the source needs them.
-    #[cfg(feature = "extended-rendering")]
     pub modf_base: Option<usize>,
     /// Read-only stage/slot bindings, independent of selected output.
     pub resources: Vec<Resource>,
     /// Names of fields in stage-local packed uniform blocks.
-    #[cfg(feature = "extended-rendering")]
     pub(super) values: Vec<ValueUniform>,
     /// All validated helpers and entries, including inactive declarations.
     pub functions: Vec<Function>,

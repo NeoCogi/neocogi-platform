@@ -150,11 +150,11 @@ impl TextureOp {
 
     /// Validate the complete operand span. Writers see only well-typed
     /// instructions even when the tables came from another compiler.
-    pub(super) fn result(self, t: &ProgramTables, ids: &[ExprId], extended: bool) -> Option<T> {
+    pub(super) fn result(self, t: &ProgramTables, ids: &[ExprId]) -> Option<T> {
         use crate::render::abi::{GpuSampleType as C, GpuTextureDimension as D};
         let (&first, args) = ids.split_first()?;
         let T::Texture { sampled, .. } = t.result(first) else { return None };
-        if !sampled.valid_shader_type(extended) {
+        if !sampled.valid_shader_type() {
             return None;
         }
         let result = match sampled.sample {
@@ -172,7 +172,7 @@ impl TextureOp {
         let spatial = if matches!(sampled.dimension, D::D3 | D::Cube) { 3 } else { 2 };
         let args = if self.has_offset() {
             let (&offset, rest) = args.split_last()?;
-            if !extended || cube || !Self::valid_offset(t, offset, spatial) {
+            if cube || !Self::valid_offset(t, offset, spatial) {
                 return None;
             }
             rest
@@ -183,8 +183,7 @@ impl TextureOp {
             Self::Load | Self::LoadOffset | Self::Dimensions => {
                 let load = self != Self::Dimensions;
                 let required = usize::from(load);
-                let level_ok =
-                    args.len() == required || (extended && args.len() == required + 1 && matches!(t.result(args[required]), T::Scalar(S::Sint | S::Uint)));
+                let level_ok = args.len() == required || (args.len() == required + 1 && matches!(t.result(args[required]), T::Scalar(S::Sint | S::Uint)));
                 if !level_ok {
                     return None;
                 }
@@ -194,7 +193,7 @@ impl TextureOp {
                 (!cube && !shadow && matches!(t.result(args[0]), T::Vector { scalar: S::Sint | S::Uint, lanes } if lanes == extent)).then_some(result)
             }
             Self::Sample { lod, projected, comparison, offset } => {
-                if shadow != comparison || (projected && (!extended || cube || array)) {
+                if shadow != comparison || (projected && (cube || array)) {
                     return None;
                 }
                 // ES lacks array shadow bias, implicit offset and LOD
@@ -223,15 +222,9 @@ impl TextureOp {
                 };
                 let valid = match (lod, rest) {
                     (TextureLod::Implicit, []) => true,
-                    (TextureLod::Level, &[level]) => {
-                        if extended {
-                            t.result(level) == T::Scalar(S::Float)
-                        } else {
-                            zero(t, level)
-                        }
-                    }
-                    (TextureLod::Bias, &[bias]) => extended && t.result(bias) == T::Scalar(S::Float),
-                    (TextureLod::Grad, [_, _]) => extended && rest.iter().all(|&id| t.result(id) == lanes(S::Float, spatial)),
+                    (TextureLod::Level, &[level]) => t.result(level) == T::Scalar(S::Float),
+                    (TextureLod::Bias, &[bias]) => t.result(bias) == T::Scalar(S::Float),
+                    (TextureLod::Grad, [_, _]) => rest.iter().all(|&id| t.result(id) == lanes(S::Float, spatial)),
                     _ => false,
                 };
                 valid.then_some(result)

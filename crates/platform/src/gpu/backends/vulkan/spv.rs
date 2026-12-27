@@ -111,7 +111,6 @@ enum Declaration {
 struct Writer<'a> {
     /// Interstage decorations apply only to user varyings. Attribute and
     /// color attachment indices are independent location domains.
-    #[cfg(feature = "extended-rendering")]
     layout: crate::render::compiler::variant::Layout,
     /// Validated module borrowed for this one compilation.
     m: &'a Context<'a>,
@@ -138,11 +137,9 @@ struct Writer<'a> {
     /// Selected execution stage determines legal native IO decorations.
     stage: GpuShaderStage,
     /// Private nine-vector block. Zero means the selected stage needs none.
-    #[cfg(feature = "extended-rendering")]
     metadata: u32,
     /// Additional native image and combined sampler types. A module
     /// may mix several classes at the same declaration length.
-    #[cfg(feature = "extended-rendering")]
     images: Vec<(crate::render::abi::GpuSampledType, u32, u32)>,
     /// Native ordinary sampler type ID.
     sampler: u32,
@@ -198,7 +195,6 @@ fn encode(view: ProgramView<'_>, limit: usize, _layout: crate::render::compiler:
     let m = &Context::new(view)?;
     let index = view.header().entry.index as usize;
     let mut w = Writer {
-        #[cfg(feature = "extended-rendering")]
         layout: _layout,
         m,
         base: 0,
@@ -212,9 +208,7 @@ fn encode(view: ProgramView<'_>, limit: usize, _layout: crate::render::compiler:
         resources: Vec::new(),
         function_ids: Vec::new(),
         stage: view.header().stage,
-        #[cfg(feature = "extended-rendering")]
         metadata: 0,
-        #[cfg(feature = "extended-rendering")]
         images: Vec::new(),
         sampler: 0,
         ext: 0,
@@ -398,7 +392,6 @@ impl Writer<'_> {
             let pair = if let ProgramType::Texture { sampled: _sampled, .. } = self.m.rows.kind(r.type_id) {
                 // A raw depth read has the same OpTypeImage as a floating
                 // color read. Avoid duplicate non-aggregate types.
-                #[cfg(feature = "extended-rendering")]
                 let _sampled = if _sampled.sample == crate::render::abi::GpuSampleType::Depth {
                     crate::render::abi::GpuSampledType {
                         sample: crate::render::abi::GpuSampleType::Float,
@@ -408,7 +401,6 @@ impl Writer<'_> {
                     _sampled
                 };
                 let (image_type, sampled_type) = (float_image, float_sampled);
-                #[cfg(feature = "extended-rendering")]
                 let (image_type, sampled_type) = if _sampled == crate::render::abi::GpuSampledType::FLOAT_2D {
                     (image_type, sampled_type)
                 } else if let Some(&(_, image, combined)) = self.images.iter().find(|e| e.0 == _sampled) {
@@ -439,7 +431,6 @@ impl Writer<'_> {
             };
             self.resources.push(pair);
         }
-        #[cfg(feature = "extended-rendering")]
         if self.m.view.reads_builtin(ProgramBuiltinIo::DepthRange) {
             let block = self.id();
             let uint = self.ty(&Ty::Vector(Scalar::Uint, 4));
@@ -480,7 +471,6 @@ impl Writer<'_> {
         let mut output = vec![0x07230203, 0x00010000, 0, self.next, 0];
         instruction(&mut output, Op::Capability, &[spirv::Capability::Shader as u32]);
         instruction(&mut output, Op::Capability, &[spirv::Capability::ImageQuery as u32]);
-        #[cfg(feature = "extended-rendering")]
         if self.layout.capture.is_some() {
             instruction(&mut output, Op::Capability, &[spirv::Capability::TransformFeedback as u32]);
         }
@@ -491,13 +481,11 @@ impl Writer<'_> {
             &[spirv::AddressingModel::Logical as u32, spirv::MemoryModel::GLSL450 as u32],
         );
         instruction(&mut output, Op::EntryPoint, &entry);
-        #[cfg(feature = "extended-rendering")]
         if self.layout.capture.is_some() {
             instruction(&mut output, Op::ExecutionMode, &[wrapper, spirv::ExecutionMode::Xfb as u32]);
         }
         if self.stage == GpuShaderStage::Fragment {
             instruction(&mut output, Op::ExecutionMode, &[wrapper, spirv::ExecutionMode::OriginUpperLeft as u32]);
-            #[cfg(feature = "extended-rendering")]
             if self.m.view.writes_builtin(ProgramBuiltinIo::FragDepth) {
                 instruction(&mut output, Op::ExecutionMode, &[wrapper, spirv::ExecutionMode::DepthReplacing as u32]);
             }
@@ -1215,7 +1203,6 @@ impl Writer<'_> {
 
     /// The wire validator requires an explicit constructor of signed
     /// literals. A normal runtime CompositeConstruct is not a ConstOffset.
-    #[cfg(feature = "extended-rendering")]
     fn image_offset(&mut self, id: ExprId, append_layer: bool) -> u32 {
         let E::Construct(args) = self.m.rows.expression(id).kind else {
             unreachable!("validated offset")
@@ -1245,7 +1232,6 @@ impl Writer<'_> {
     /// Compare against [-offset, size - offset) before adding. Native
     /// extents and constant offsets fit comfortably within signed i32.
     /// Reject unsigned high bits that could alias negative coordinates.
-    #[cfg(feature = "extended-rendering")]
     fn offset_bounds(&mut self, b: &mut Body, coord: u32, unsigned: bool, dimensions: u32, offset: u32, width: u8) -> (u32, u32) {
         let signed = Ty::Vector(Scalar::Sint, width);
         let bits = Ty::Vector(Scalar::Bool, width);
@@ -1267,7 +1253,6 @@ impl Writer<'_> {
     /// The raw depth component occupies lane zero in a vector result.
     /// Native view mapping has already selected the output color lanes.
     fn color_or_depth(&mut self, b: &mut Body, op: Op, t: &Ty, args: &[u32]) -> u32 {
-        #[cfg(feature = "extended-rendering")]
         if t.lanes() == 1 {
             let read = self.value(b, op, &Ty::Vector(Scalar::Float, 4), args);
             return self.value(b, Op::CompositeExtract, t, &[read, 0]);
@@ -1278,7 +1263,6 @@ impl Writer<'_> {
     /// Emits portable intrinsics or their explicit image guards.
     fn intrinsic(&mut self, b: &mut Body, op: Builtin, t: &Ty, args: &[ExprId]) -> u32 {
         use Builtin::*;
-        #[cfg(feature = "extended-rendering")]
         let (args, offset) = if let Texture(image) = op
             && image.has_offset()
         {
@@ -1297,7 +1281,6 @@ impl Writer<'_> {
                 _ => unreachable!(),
             };
             let image = values[0];
-            #[cfg(feature = "extended-rendering")]
             let Ty::Texture(kind, _) = *self.m.result(args[0]) else {
                 unreachable!("validated image")
             };
@@ -1305,7 +1288,6 @@ impl Writer<'_> {
                 lod, projected: _projected, comparison, ..
             } = op
             {
-                #[cfg(feature = "extended-rendering")]
                 if _projected {
                     // Split a single evaluated position into spatial axes
                     // and Q. Explicit gradients already describe the result.
@@ -1322,7 +1304,6 @@ impl Writer<'_> {
                         values[2] = self.value(b, Op::FDiv, &float, &[values[2], q]);
                     }
                 }
-                #[cfg(feature = "extended-rendering")]
                 if kind.dimension == crate::render::abi::GpuTextureDimension::D2Array {
                     // Vulkan may round half layers to even. Apply ES rounding
                     // explicitly and let the sampler clamp to available layers.
@@ -1354,7 +1335,6 @@ impl Writer<'_> {
                         operands[count] = values[mask];
                         count += 1;
                     }
-                    #[cfg(feature = "extended-rendering")]
                     TextureLod::Bias => {
                         let float = Ty::Scalar(Scalar::Float);
                         let lo = self.constant(&float, (-2.0f32).to_bits());
@@ -1363,16 +1343,12 @@ impl Writer<'_> {
                         operands[count] = self.value(b, Op::ExtInst, &float, &[self.ext, Glsl::FClamp as u32, values[mask], lo, hi]);
                         count += 1;
                     }
-                    #[cfg(feature = "extended-rendering")]
                     TextureLod::Grad => {
                         operands[mask] = Flags::GRAD.bits();
                         operands[count..count + 2].copy_from_slice(&values[mask..mask + 2]);
                         count += 2;
                     }
-                    #[cfg(not(feature = "extended-rendering"))]
-                    _ => unreachable!("extended sample"),
                 }
-                #[cfg(feature = "extended-rendering")]
                 if let Some(offset) = offset {
                     operands[mask] |= Flags::CONST_OFFSET.bits();
                     operands[count] = offset;
@@ -1391,11 +1367,8 @@ impl Writer<'_> {
                 let read = self.color_or_depth(b, instruction, t, &operands[..count]);
                 return read;
             }
-            #[cfg(not(feature = "extended-rendering"))]
-            let level = self.constant(&Ty::Scalar(Scalar::Sint), 0);
             // A signed negative level is out of range under unsigned
             // comparison. Its bits are never used in a native query.
-            #[cfg(feature = "extended-rendering")]
             let (level, guard) = {
                 let pos = if op == Dimensions { 1 } else { 2 };
                 if let Some(&lod) = values.get(pos) {
@@ -1413,19 +1386,13 @@ impl Writer<'_> {
                     (self.constant(&Ty::Scalar(Scalar::Sint), 0), None)
                 }
             };
-            #[cfg(feature = "extended-rendering")]
             let width = kind.extent_width();
-            #[cfg(not(feature = "extended-rendering"))]
-            let width = 2;
             let dimensions = self.value(b, Op::ImageQuerySizeLod, &Ty::Vector(Scalar::Uint, width), &[image, level]);
             let result = if op == Dimensions {
                 dimensions
             } else {
                 let unsigned = *self.m.result(args[1]) == Ty::Vector(Scalar::Uint, width);
-                #[cfg(not(feature = "extended-rendering"))]
-                let offset: Option<u32> = None;
                 let (coordinate, compare) = match offset {
-                    #[cfg(feature = "extended-rendering")]
                     Some(shift) => self.offset_bounds(b, values[1], unsigned, dimensions, shift, width),
                     _ => {
                         let coord = if unsigned {
@@ -1440,7 +1407,6 @@ impl Writer<'_> {
                 let empty = self.zero(t);
                 let before = b.label;
                 let merge = self.begin_guard(b, valid);
-                #[cfg(feature = "extended-rendering")]
                 let coordinate = if let Some(shift) = offset {
                     self.value(b, Op::IAdd, &Ty::Vector(Scalar::Sint, width), &[coordinate, shift])
                 } else {
@@ -1449,21 +1415,18 @@ impl Writer<'_> {
                 let read = self.color_or_depth(b, Op::ImageFetch, t, &[image, coordinate, spirv::ImageOperands::LOD.bits(), level]);
                 self.end_image_guard(b, t, before, merge, read, empty)
             };
-            #[cfg(feature = "extended-rendering")]
             if let Some((before, merge)) = guard {
                 let empty = self.zero(t);
                 return self.end_image_guard(b, t, before, merge, result, empty);
             }
             return result;
         }
-        #[cfg(feature = "extended-rendering")]
         let op = if op == Mix && self.m.result(args[2]).scalar() == Some(Scalar::Bool) {
             // Boolean mix chooses components without touching unselected bits.
             Select
         } else {
             op
         };
-        #[cfg(feature = "extended-rendering")]
         if t.lanes() > 1 && matches!(op, Min | Max | Clamp | Mix) {
             for (value, id) in values.iter_mut().zip(args).skip(1) {
                 if self.m.result(*id).lanes() == 1 {
@@ -1478,7 +1441,6 @@ impl Writer<'_> {
             }
             return self.value(b, Op::Select, t, &[cond, values[1], values[0]]);
         }
-        #[cfg(feature = "extended-rendering")]
         if let Math(math) = op {
             return self.math_instruction(b, math, t, args, values);
         }
@@ -1486,7 +1448,6 @@ impl Writer<'_> {
             Dpdx => Some(Op::DPdx),
             Dpdy => Some(Op::DPdy),
             Fwidth => Some(Op::Fwidth),
-            #[cfg(feature = "extended-rendering")]
             Dot if self.m.result(args[0]).lanes() == 1 => Some(Op::FMul),
             Dot => Some(Op::Dot),
             All => Some(Op::All),
@@ -1520,7 +1481,6 @@ impl Writer<'_> {
                 Scalar::Sint => Glsl::SClamp,
                 _ => Glsl::UClamp,
             },
-            #[cfg(feature = "extended-rendering")]
             Modf => Glsl::ModfStruct,
             Floor => Glsl::Floor,
             Ceil => Glsl::Ceil,
@@ -1542,7 +1502,6 @@ impl Writer<'_> {
             Log2 => Glsl::Log2,
             Pow => Glsl::Pow,
             Cross => Glsl::Cross,
-            #[cfg(feature = "extended-rendering")]
             Normalize if t.lanes() == 1 => Glsl::FSign,
             Normalize => Glsl::Normalize,
             Length => Glsl::Length,
@@ -1557,7 +1516,6 @@ impl Writer<'_> {
     }
     /// Emit a checked extended operation. Evaluate operands once in source
     /// order before expanding scalar edges and matrix column products.
-    #[cfg(feature = "extended-rendering")]
     fn math_instruction(
         &mut self,
         b: &mut Body,
@@ -1631,7 +1589,6 @@ impl Writer<'_> {
         self.entry.push(variable);
         match field.binding.as_ref().unwrap() {
             Binding::Location(value) => {
-                #[cfg(feature = "extended-rendering")]
                 let location = if (self.stage == GpuShaderStage::Fragment) == input
                     && let Some(fields) = &self.layout.mapped
                 {
@@ -1646,8 +1603,6 @@ impl Writer<'_> {
                 } else {
                     value.location
                 };
-                #[cfg(not(feature = "extended-rendering"))]
-                let location = value.location;
                 self.decorate(variable, Dec::Location, &[location]);
                 if (self.stage == GpuShaderStage::Vertex && !input) || (self.stage == GpuShaderStage::Fragment && input) {
                     match value.qualifier {
@@ -1672,13 +1627,9 @@ impl Writer<'_> {
                     BuiltinIo::VertexIndex => Io::VertexIndex,
                     BuiltinIo::InstanceIndex => Io::InstanceIndex,
                     BuiltinIo::FrontFacing => Io::FrontFacing,
-                    #[cfg(feature = "extended-rendering")]
                     BuiltinIo::FragDepth => Io::FragDepth,
-                    #[cfg(feature = "extended-rendering")]
                     BuiltinIo::PointSize => Io::PointSize,
-                    #[cfg(feature = "extended-rendering")]
                     BuiltinIo::PointCoord => Io::PointCoord,
-                    #[cfg(feature = "extended-rendering")]
                     BuiltinIo::DepthRange => unreachable!("viewport state is a uniform"),
                 } as u32],
             ),
@@ -1689,7 +1640,6 @@ impl Writer<'_> {
     fn input(&mut self, b: &mut Body, field: &Field) -> u32 {
         // Depth range is uniform for the whole draw. It never consumes
         // a user location or an entry interface variable.
-        #[cfg(feature = "extended-rendering")]
         if matches!(field.binding, Some(Binding::Builtin(BuiltinIo::DepthRange))) {
             let vector = Ty::Vector(Scalar::Float, 4);
             let ty = self.ty(&vector);
@@ -1699,13 +1649,11 @@ impl Writer<'_> {
             let value = self.value(b, Op::Load, &vector, &[address]);
             return self.value(b, Op::VectorShuffle, &field.ty, &[value, value, 0, 1, 2]);
         }
-        #[cfg(feature = "extended-rendering")]
         if let Some(children) = field.split() {
             let values = children.map(|child| self.input(b, &child)).collect::<Vec<_>>();
             return self.value(b, Op::CompositeConstruct, &field.ty, &values);
         }
         if field.binding.is_some() {
-            #[cfg(feature = "extended-rendering")]
             if self.stage == GpuShaderStage::Fragment && matches!(&field.binding,Some(Binding::Location(v)) if self.layout.omits(v.location)) {
                 return self.zero(&field.ty);
             }
@@ -1724,7 +1672,6 @@ impl Writer<'_> {
     /// Store the unadapted value into the selected stream. A combined
     /// invocation uses a spare user output for position so that raster
     /// conversion affects only the real Position built-in.
-    #[cfg(feature = "extended-rendering")]
     fn capture_output(&mut self, b: &mut Body, field: &Field, pointer: u32, value: u32) {
         use crate::render::abi::GpuFeedbackVarying as V;
         let Some(capture) = &self.layout.capture else { return };
@@ -1756,7 +1703,6 @@ impl Writer<'_> {
 
     /// Extracts source results and applies canonical Vulkan clip-space Y conversion exactly once.
     fn output(&mut self, b: &mut Body, field: &Field, value: u32) {
-        #[cfg(feature = "extended-rendering")]
         if let Some(children) = field.split() {
             for (j, child) in children.enumerate() {
                 let member = self.value(b, Op::CompositeExtract, &child.ty, &[value, j as u32]);
@@ -1765,17 +1711,12 @@ impl Writer<'_> {
             return;
         }
         if field.binding.is_some() {
-            #[cfg(feature = "extended-rendering")]
             if self.stage == GpuShaderStage::Vertex && matches!(&field.binding,Some(Binding::Location(v)) if self.layout.omits(v.location)) {
                 return;
             }
             let pointer = self.io_variable(field, false);
-            #[cfg(feature = "extended-rendering")]
             self.capture_output(b, field, pointer, value);
-            #[cfg(feature = "extended-rendering")]
             let raster = !self.layout.capture.as_ref().is_some_and(|capture| capture.only);
-            #[cfg(not(feature = "extended-rendering"))]
-            let raster = true;
             let value = if raster && matches!(field.binding, Some(Binding::Builtin(BuiltinIo::Position))) {
                 let y = self.value(b, Op::CompositeExtract, &Ty::Scalar(Scalar::Float), &[value, 1]);
                 let y = self.value(b, Op::FNegate, &Ty::Scalar(Scalar::Float), &[y]);
@@ -1820,12 +1761,12 @@ impl Writer<'_> {
         }
         let output = self.m.field(f.result_type, f.result_binding.into());
         let result = self.value(&mut b, Op::FunctionCall, &output.ty, &args);
-        if !cfg!(feature = "extended-rendering") || output.ty != Ty::Void {
+        if output.ty != Ty::Void {
             self.output(&mut b, &output, result);
         }
         // One vertex module can serve multiple primitive pipelines. Vulkan
         // point lists require a defined PointSize even at the default width.
-        if self.stage == GpuShaderStage::Vertex && (!cfg!(feature = "extended-rendering") || !self.m.view.writes_builtin(ProgramBuiltinIo::PointSize)) {
+        if self.stage == GpuShaderStage::Vertex && !self.m.view.writes_builtin(ProgramBuiltinIo::PointSize) {
             let scalar = Ty::Scalar(Scalar::Float);
             let ty = self.ty(&scalar);
             let point = self.global(ty, Storage::Output);

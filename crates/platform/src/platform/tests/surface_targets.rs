@@ -2,7 +2,6 @@
 use neocogi_com_sdk::ComResult;
 use super::*;
 
-#[cfg(feature = "extended-rendering")]
 mod colors;
 
 #[com_object(persist = false, interfaces(IRenderStream))]
@@ -288,7 +287,6 @@ fn framebuffer_views_and_image_targets_select_actual_surfaces_without_ui_roles()
     assert_eq!(device.surface_size(image.as_com_ref(),).into_result().unwrap(), extent);
     assert_eq!(identity(&device.completed_image(image.as_com_ref(),).into_result().unwrap()), identity(&old));
 
-    #[cfg(feature = "extended-rendering")]
     let capture = |device: &mut ComBox<IRenderDeviceAbi>| {
         use crate::render::abi::*;
         device
@@ -303,7 +301,6 @@ fn framebuffer_views_and_image_targets_select_actual_surfaces_without_ui_roles()
             .into_result()
             .unwrap()
     };
-    #[cfg(feature = "extended-rendering")]
     let original = capture(&mut device);
     let old_identity = identity(&old);
     // A group cannot substitute another image merely because its size and device match.
@@ -384,7 +381,6 @@ fn framebuffer_views_and_image_targets_select_actual_surfaces_without_ui_roles()
         );
     }
     device.resize(image.as_com_ref(), Size { width: 16, height: 16 }).into_result().unwrap();
-    #[cfg(feature = "extended-rendering")]
     {
         use crate::render::abi::*;
         assert_eq!(capture(&mut device).status().into_result(), Ok(RENDER_E_STATE.code()));
@@ -463,8 +459,6 @@ fn group_creation_authenticates_surface_ownership_and_attachment_permissions() {
             import_images: false,
             ..color_permissions()
         },
-        #[cfg(not(feature = "extended-rendering"))]
-        RenderGroupPermissions { read_depth: true, ..color_permissions() },
         RenderGroupPermissions { write_depth: true, ..color_permissions() },
         RenderGroupPermissions { clear_depth: true, ..color_permissions() },
         RenderGroupPermissions {
@@ -620,7 +614,6 @@ fn glow_image_publication_requires_successful_finish_retirement() {
 /// Exercise the public target, storage and completion projections on one device.
 /// The second surface shares storage, but groups may only submit to the surface
 /// used during registration. Retain the first image through discard and reuse.
-#[cfg(feature = "extended-rendering")]
 #[test]
 #[ignore = "requires a native display and graphics adapter"]
 fn explicit_passes_keep_their_last_stored_attachment_and_export_snapshots() {
@@ -878,7 +871,6 @@ fn explicit_passes_keep_their_last_stored_attachment_and_export_snapshots() {
 
 /// Host readback does not grant export rights. Keep one result unobserved
 /// through a replacement pass and the release of every public source handle.
-#[cfg(feature = "extended-rendering")]
 #[test]
 #[ignore = "requires a native display and graphics adapter"]
 fn pixel_readback_preserves_the_submitted_rectangle_on_every_backend() {
@@ -1028,7 +1020,6 @@ fn pixel_readback_preserves_the_submitted_rectangle_on_every_backend() {
 
 /// Test directed source edges, partial initialization, disjoint copies
 /// through aliased surfaces and linear interpolation using real pixels.
-#[cfg(feature = "extended-rendering")]
 #[test]
 #[ignore = "requires a native display and graphics adapter"]
 fn offscreen_blits_preserve_prior_pixels_and_flip_either_axis() {
@@ -1348,7 +1339,6 @@ fn offscreen_blits_preserve_prior_pixels_and_flip_either_axis() {
 }
 
 /// Include the owned shader or driver diagnostic if a valid blit fails.
-#[cfg(feature = "extended-rendering")]
 fn check_window_blit(work: &crate::render::abi::IGpuSubmissionWrapper, expected: NcStatus) {
     use crate::render::abi::*;
     if expected == neocogi_com_sdk::NC_OK {
@@ -1368,31 +1358,6 @@ fn explicit_window_pass_validates_before_presenting_once() {
     let native = window();
     let mut device = native.device;
     let pass = GpuPassInfo::window(SIZE, 8, 1, [1., 0., 0., 1.]);
-    #[cfg(not(feature = "extended-rendering"))]
-    {
-        let empty = stream(vec![]);
-        let window = device.create_surface(RenderSurfaceDesc::Framebuffer).into_result().unwrap();
-        let rect = Rect { x: 0, y: 0, width: 1, height: 1 };
-        let point = GpuAttachmentPoint::Color(0);
-        let blit = GpuBlit {
-            src: point,
-            dst: point,
-            src_rect: rect,
-            dst_rect: rect,
-            flip_x: false,
-            flip_y: false,
-            filter: GpuFilter::Nearest,
-        };
-        assert_eq!(
-            device.blit_window_result(window.as_com_ref(), blit).into_result().err(),
-            Some(RENDER_E_UNSUPPORTED)
-        );
-        assert_eq!(
-            device.submit_window_result(pass, empty.as_com_ref(), ComOption::None).into_result().err(),
-            Some(RENDER_E_UNSUPPORTED)
-        );
-    }
-    #[cfg(feature = "extended-rendering")]
     {
         use neocogi_com_sdk::NC_OK;
         #[cfg(feature = "glow")]
@@ -1486,21 +1451,19 @@ fn explicit_window_pass_validates_before_presenting_once() {
 
 /// Read the cropped rectangle after another swap, preserving channel order,
 /// encoded midtones, alpha and the frame's original top-left coordinates.
-#[cfg(feature = "extended-rendering")]
 #[test]
 #[ignore = "requires a native display and graphics adapter"]
 fn captured_window_pixels_belong_to_one_presentation() {
     capture_window_pixels(false);
 }
 
-#[cfg(all(feature = "extended-rendering", any(feature = "wgpu", feature = "vulkan")))]
+#[cfg(any(feature = "wgpu", feature = "vulkan"))]
 #[test]
 #[ignore = "requires a native display and graphics adapter"]
 fn render_only_window_captures_the_intermediate_before_one_presentation() {
     capture_window_pixels(true);
 }
 
-#[cfg(feature = "extended-rendering")]
 fn capture_window_pixels(render_only: bool) {
     use crate::render::abi::*;
     use neocogi_com_sdk::{ComOption, NcOutputBuffer, NC_E_OUT_OF_RANGE, NC_OK};
@@ -1675,7 +1638,7 @@ fn capture_window_pixels(render_only: bool) {
 /// Clear-only captures have no draw snapshots to keep their staging alive.
 /// Force presentation rejection after a real submit and exercise a rebuilt
 /// surface which permits drawing but no longer permits direct transfers.
-#[cfg(all(feature = "vulkan", feature = "extended-rendering"))]
+#[cfg(feature = "vulkan")]
 #[test]
 #[ignore = "requires a native display with Vulkan swapchain transfer support"]
 fn vulkan_capture_tracks_the_selected_generation_and_clear_only_ownership() {

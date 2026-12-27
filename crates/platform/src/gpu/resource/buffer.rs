@@ -121,7 +121,6 @@ impl<B: NativeResources> Version for TextureVersion<B> {
         match &mut self.contents {
             TextureContents::Pixels(bytes) => bytes.writable(),
             TextureContents::Imported { .. } => Err(RENDER_E_PERMISSION),
-            #[cfg(feature = "extended-rendering")]
             TextureContents::Levels { .. } | TextureContents::Packed(_) => Err(RENDER_E_PERMISSION),
         }
     }
@@ -163,7 +162,7 @@ pub(super) fn initial_bytes<B: NativeResources>(
         }
         read_bytes(Some(domain), source, data.bytes_mut())?;
     }
-    let bytes = if update == GpuBufferUpdate::Static || (cfg!(feature = "extended-rendering") && update == GpuBufferUpdate::Device) {
+    let bytes = if matches!(update, GpuBufferUpdate::Static | GpuBufferUpdate::Device) {
         VersionBytes::Owned(data.bytes)
     } else {
         VersionBytes::Upload(data)
@@ -187,7 +186,6 @@ pub(crate) struct BufferObject<B: NativeResources> {
     /// Immutable shape and creation/update policy.
     info: GpuBufferDesc,
     /// A weak transaction link blocks new uses until end, cancellation or drop.
-    #[cfg(feature = "extended-rendering")]
     pub(super) mapping: Weak<mapping::Link>,
     /// Dynamic edits have one authoritative image independent of pinned snapshots.
     shadow: Option<Shadow>,
@@ -212,7 +210,6 @@ impl<B: NativeResources> BufferObject<B> {
     ) -> Result<Self, NcStatus> {
         domain.ensure_open()?;
         let len = desc.checked_len()?;
-        #[cfg(feature = "extended-rendering")]
         if desc.update == GpuBufferUpdate::Device {
             if source.is_some() {
                 return Err(NC_E_INVALID_ARG);
@@ -228,8 +225,6 @@ impl<B: NativeResources> BufferObject<B> {
         } else {
             check_initial(desc.update, source.is_some())?;
         }
-        #[cfg(not(feature = "extended-rendering"))]
-        check_initial(desc.update, source.is_some())?;
         let owner = domain.account.resource()?;
         let mut shadow = if desc.update == GpuBufferUpdate::Dynamic {
             Some(Shadow::new(&domain.account, key, len, source.is_some())?)
@@ -253,14 +248,12 @@ impl<B: NativeResources> BufferObject<B> {
             info: desc,
             shadow,
             storage,
-            #[cfg(feature = "extended-rendering")]
             mapping: Weak::new(),
             _owner: owner,
         })
     }
     /// A completed capture is immutable Device storage. Only the explicit
     /// transfer permission can make these bytes available for a later read.
-    #[cfg(feature = "extended-rendering")]
     pub(crate) fn feedback(domain: &Rc<ResourceGroup<B>>, key: ContentKey, data: &crate::gpu::feedback::Data) -> Result<Self, NcStatus> {
         data.authorize(domain)?;
         let len = data.bytes.len();
@@ -289,7 +282,6 @@ impl<B: NativeResources> BufferObject<B> {
     }
     /// Old captures stay valid. New uses must wait for an outstanding map.
     pub(super) fn ensure_unmapped(&self) -> Result<(), NcStatus> {
-        #[cfg(feature = "extended-rendering")]
         if self.mapping.upgrade().is_some_and(|link| link.active()) {
             self.domain.ensure_open()?;
             return Err(RENDER_E_BUSY);
@@ -298,13 +290,11 @@ impl<B: NativeResources> BufferObject<B> {
     }
 
     /// Copy only the revision identity, even during a map commit or teardown.
-    #[cfg(feature = "extended-rendering")]
     pub(crate) fn content_key(&self) -> ContentKey {
         self.shadow.as_ref().map_or_else(|| self.storage.capture().key, Shadow::key)
     }
 
     /// Commit the mapped interval and any whole-buffer invalidation as one revision.
-    #[cfg(feature = "extended-rendering")]
     pub(super) fn commit_map(&mut self, info: GpuMapInfo, edited: bool, data: &[u8]) -> Result<(), NcStatus> {
         let range = self.range(info.offset, data.len())?;
         let changed = if info.invalidate == GpuInvalidate::Buffer {
@@ -366,7 +356,6 @@ impl<B: NativeResources> BufferObject<B> {
     /// Build an isolated, complete replacement. The staged copy is exact
     /// even when a native transfer would require aligned ends. Never hand
     /// this private data to encoder reads, maps or uploads.
-    #[cfg(feature = "extended-rendering")]
     pub(crate) fn copy_candidate(
         &self,
         written: usize,
@@ -393,17 +382,13 @@ impl<B: NativeResources> BufferObject<B> {
         ))
     }
     /// A successful ordered submission is the sole commit point.
-    #[cfg(feature = "extended-rendering")]
     pub(crate) fn install_copy(&mut self, slot: usize, previous: &BufferVersion<B>, value: Rc<BufferVersion<B>>) {
         self.storage.install_device(slot, &previous._charge, value);
     }
 
     /// Write only an idle CPU version. The next native use refreshes it.
     pub(crate) fn write_bytes(&mut self, offset: u64, data: &[u8]) -> Result<(), NcStatus> {
-        if self.info.update == GpuBufferUpdate::Static
-            || (cfg!(feature = "extended-rendering") && self.info.update == GpuBufferUpdate::Device)
-            || !self.domain.permissions.write_resources
-        {
+        if matches!(self.info.update, GpuBufferUpdate::Static | GpuBufferUpdate::Device) || !self.domain.permissions.write_resources {
             return Err(RENDER_E_PERMISSION);
         }
         let range = self.range(offset, data.len())?;
@@ -419,7 +404,6 @@ impl<B: NativeResources> BufferObject<B> {
     }
     /// Copy CPU bytes synchronously with all validation before the first output write.
     pub(crate) fn read_bytes(&self, mut output: NcOutputWriter<'_, u8>) -> Result<(), NcStatus> {
-        #[cfg(feature = "extended-rendering")]
         if self.info.update == GpuBufferUpdate::Device {
             return Err(RENDER_E_PERMISSION);
         }

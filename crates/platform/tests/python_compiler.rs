@@ -305,7 +305,7 @@ def fs() -> location[vec4, 0]:
         let compiler = Compiler::new(target).unwrap();
         let fragment = GpuShaderStage::Fragment;
         let invalid = |text: &str| assert!(compiler.compile(fragment, text, "fs", MAX_SHADER_ARTIFACT_BYTES).is_err());
-        if cfg!(feature = "extended-rendering") {
+        {
             let a = compile(target, fragment, python, "fs");
             let b = compile(target, fragment, sexp, "fs");
             assert_eq!(a.code, b.code);
@@ -336,8 +336,6 @@ def fs() -> location[vec4, 0]:
                 invalid(&python.replace(&format!("img: {name}"), "img: texture"));
                 invalid(&python.replace("fetch(images[1 + 1])", "fetch(images)"));
             }
-        } else {
-            invalid(&python.replace("13, 3", "1, 3"));
         }
         invalid(&python.replace("    return load", "    img = images[0]\n    return load"));
         invalid(&python.replace("    return load", "    other = img\n    return load"));
@@ -357,14 +355,12 @@ fn void_statement_calls_share_the_checked_representation() {
     for target in targets() {
         let compiler = Compiler::new(target).unwrap();
         let stage = GpuShaderStage::Fragment;
-        if cfg!(feature = "extended-rendering") {
+        {
             let a = compile(target, stage, s, "fs");
             let b = compile(target, stage, sexp, "fs");
             assert!(a.outputs.is_empty());
             assert_eq!(a.code, b.code);
             validate(&a);
-        } else {
-            assert!(compiler.compile(stage, s, "fs", MAX_SHADER_ARTIFACT_BYTES).is_err());
         }
         for bad in ["q", "abs(q)", "consume()", "value = consume(q)", "consume(q) = q"] {
             assert!(
@@ -384,14 +380,12 @@ fn discard_propagates_from_a_statement_helper() {
     let stage = GpuShaderStage::Fragment;
     for target in targets() {
         let compiler = Compiler::new(target).unwrap();
-        if cfg!(feature = "extended-rendering") {
+        {
             let shader = compile(target, stage, source, "fs");
             assert!(shader.uses_discard);
             validate(&shader);
             let returns = compile(target, stage, &source.replace("discard", "return"), "fs");
             assert!(!returns.uses_discard);
-        } else {
-            assert!(compiler.compile(stage, source, "fs", MAX_SHADER_ARTIFACT_BYTES).is_err());
         }
         for invalid in ["discard x", "value = discard", "discard()", "discard\n        return"] {
             assert!(
@@ -440,10 +434,7 @@ def swap(a: out[vec2], b: inout[vec2]) -> f32:
     for target in targets() {
         let compiler = Compiler::new(target).unwrap();
         let reject = |s: &str| assert!(compiler.compile(stage, s, "fs", MAX_SHADER_ARTIFACT_BYTES).is_err(), "{s}");
-        if !cfg!(feature = "extended-rendering") {
-            reject(source);
-            continue;
-        }
+
         let shader = compile(target, stage, source, "fs");
         validate(&shader);
         assert_eq!(shader.code, compile(target, stage, sexp, "fs").code);
@@ -462,7 +453,6 @@ def swap(a: out[vec2], b: inout[vec2]) -> f32:
 
 /// A forwarded output is initialized by the inner helper. A typed shadow
 /// uses a separate lexical binding and cannot initialize its parent.
-#[cfg(feature = "extended-rendering")]
 #[test]
 fn writable_arguments_follow_scope_and_expression_order() {
     let source = r#"
@@ -498,7 +488,6 @@ def bump(n: inout[i32]) -> i32:
 
 /// Unary plus returns a value even when the operand has writable storage.
 /// Neither direct nor projected uses may gain an implicit copy-out.
-#[cfg(feature = "extended-rendering")]
 #[test]
 fn writable_arguments_require_a_path_before_simplification() {
     let stage = GpuShaderStage::Fragment;
@@ -544,12 +533,10 @@ def fs() -> location[vec4, 0]:
         (let v (index (transpose m) 0))
         (return (vec4 (roundEven v) (uintBitsToFloat (floatBitsToUint 1.0))))))";
     for target in targets() {
-        if cfg!(feature = "extended-rendering") {
+        {
             let shader = compile(target, stage, source, "fs");
             validate(&shader);
             assert_eq!(shader.code, compile(target, stage, sexp, "fs").code);
-        } else {
-            assert!(Compiler::new(target).unwrap().compile(stage, source, "fs", MAX_SHADER_ARTIFACT_BYTES).is_err());
         }
     }
 }
@@ -562,12 +549,10 @@ fn modf_result_fields_are_available_in_both_frontends() {
     let sexp = "(module (fragment fs () (returns vec4 (location 0))
         (let p (modf (vec2 -1.25 2.5))) (return (vec4 (. p fraction) (. p whole)))))";
     for target in targets() {
-        if cfg!(feature = "extended-rendering") {
+        {
             let shader = compile(target, stage, py, "fs");
             validate(&shader);
             assert_eq!(shader.code, compile(target, stage, sexp, "fs").code);
-        } else {
-            assert!(Compiler::new(target).unwrap().compile(stage, py, "fs", MAX_SHADER_ARTIFACT_BYTES).is_err());
         }
     }
 }
@@ -594,19 +579,12 @@ def fs() -> location[vec4, 0]:
             (return (vec4 uv (select (vec2 0.0) (vec2 1.0) flags)))))";
     for target in targets() {
         let stage = GpuShaderStage::Fragment;
-        if cfg!(feature = "extended-rendering") {
+        {
             let shader = compile(target, stage, py, "fs");
             validate(&shader);
             assert_eq!(shader.uniforms.len(), 1);
             assert_eq!((shader.uniforms[0].slot, shader.uniforms[0].byte_len), (4, 48));
             assert_eq!(shader.code, compile(target, stage, sexp, "fs").code);
-        } else {
-            assert!(
-                Compiler::new(target)
-                    .unwrap()
-                    .compile(stage, &py.replace(", 4]", ", 1]"), "fs", MAX_SHADER_ARTIFACT_BYTES)
-                    .is_err()
-            );
         }
     }
 }
@@ -617,12 +595,10 @@ fn fragment_depth_annotation_selects_a_depth_only_entry() {
     let source = "@fragment\ndef fs() -> builtin[f32, frag_depth]:\n    return 0.5\n";
     for target in targets() {
         let stage = GpuShaderStage::Fragment;
-        if cfg!(feature = "extended-rendering") {
+        {
             let shader = compile(target, stage, source, "fs");
             validate(&shader);
             assert!(shader.writes_depth && shader.outputs.is_empty());
-        } else {
-            assert!(Compiler::new(target).unwrap().compile(stage, source, "fs", MAX_SHADER_ARTIFACT_BYTES).is_err());
         }
     }
 }
@@ -633,13 +609,11 @@ fn sparse_fragment_colors_preserve_python_member_locations() {
     let source = "class Out:\n    color: location[vec4, 0]\n    id: location[i32, 2]\n\n@fragment\ndef fs() -> Out:\n    return Out(vec4(1.0), -4)\n";
     for target in targets() {
         let stage = GpuShaderStage::Fragment;
-        if cfg!(feature = "extended-rendering") {
+        {
             let shader = compile(target, stage, source, "fs");
             validate(&shader);
             assert_eq!(shader.outputs.iter().map(|v| v.location).collect::<Vec<_>>(), [0, 2]);
             assert_eq!(shader.outputs[1].shape.kind, neocogi_platform_contracts::render::abi::ShaderScalar::Sint32);
-        } else {
-            assert!(Compiler::new(target).unwrap().compile(stage, source, "fs", MAX_SHADER_ARTIFACT_BYTES).is_err());
         }
     }
 }
@@ -665,7 +639,7 @@ fn texture_bias_and_gradients_use_the_selected_stage() {
             ] {
                 let python = format!("image: texture[{name}, 0]\n@{name}\ndef main_entry(uv: location[vec2, 0]) -> {output}:\n    return {py}\n");
                 let sexp = format!("(module (texture image {name} 0) ({name} main_entry ((uv vec2 (location 0))) (returns vec4 {result}) (return {sx})))");
-                if valid && cfg!(feature = "extended-rendering") {
+                if valid {
                     let a = compile(target, stage, &python, "main_entry");
                     let b = compile(target, stage, &sexp, "main_entry");
                     assert_eq!(a.code, b.code);
@@ -714,7 +688,7 @@ fn constant_texture_offsets_are_checked_and_folded_before_selection() {
             ] {
                 let a = python.replace('O', py_arg);
                 let b = sexp.replace('O', sx_arg);
-                if cfg!(feature = "extended-rendering") && valid {
+                if valid {
                     let actual = compile(target, stage, &a, "fs");
                     let expected = compile(target, stage, &b, "fs");
                     assert_eq!(actual.code, expected.code);
@@ -733,7 +707,6 @@ fn constant_texture_offsets_are_checked_and_folded_before_selection() {
 }
 
 /// The explicit LOD survives source resolution and V2 projection.
-/// Compact writers still require the literal zero in both syntaxes.
 #[test]
 fn explicit_sample_level_uses_the_float_expression() {
     let python = r#"image: texture[fragment, 0]
@@ -747,16 +720,12 @@ def fs(uv: location[vec2, 0]) -> location[vec4, 0]:
     for target in targets() {
         let stage = GpuShaderStage::Fragment;
         let compiler = Compiler::new(target).unwrap();
-        if cfg!(feature = "extended-rendering") {
+        {
             let actual = compile(target, stage, python, "fs");
             let expected = compile(target, stage, sexp, "fs");
             assert_eq!(actual.code, expected.code);
             assert_eq!(actual.textures, expected.textures);
             validate(&actual);
-        } else {
-            for source in [python, sexp] {
-                assert!(compiler.compile(stage, source, "fs", MAX_SHADER_ARTIFACT_BYTES).is_err());
-            }
         }
         assert!(
             compiler
@@ -766,7 +735,7 @@ def fs(uv: location[vec2, 0]) -> location[vec4, 0]:
     }
 }
 
-/// Explicit integer levels are an extended-only overload in both
+/// Explicit integer levels are an overload in both
 /// frontends. The V2 schema uses the existing Load and Dimensions tags.
 #[test]
 fn explicit_fetch_levels_match_across_frontends() {
@@ -778,24 +747,14 @@ def fs() -> location[vec4, 0]:
     let sexp = "(module (texture img fragment 0)
         (fragment fs () (returns vec4 (location 0)) (return (load img (ivec2 0) (. (dimensions img 1) y)))))";
     for target in targets() {
-        let compiler = Compiler::new(target).unwrap();
         let fragment = GpuShaderStage::Fragment;
-        if cfg!(feature = "extended-rendering") {
+        {
             let a = compile(target, fragment, python, "fs");
             let b = compile(target, fragment, sexp, "fs");
             assert_eq!(a.code, b.code);
             assert!(a.textures[0].info.uses_load && a.textures[0].info.uses_dimensions);
             assert!(a.uniforms.is_empty());
             validate(&a);
-        } else {
-            for source in [
-                python,
-                sexp,
-                &python.replace("dimensions(img, 1).y", "0"),
-                &python.replace("dimensions(img, 1).y", "1"),
-            ] {
-                assert!(compiler.compile(fragment, source, "fs", MAX_SHADER_ARTIFACT_BYTES).is_err());
-            }
         }
     }
 }
@@ -823,7 +782,7 @@ def fs(p: location[vec3, 0]) -> location[vec4, 0]:
         let fragment = GpuShaderStage::Fragment;
         let compiler = Compiler::new(target).unwrap();
         let reject = |s: &str| assert!(compiler.compile(fragment, s, "fs", MAX_SHADER_ARTIFACT_BYTES).is_err());
-        if cfg!(feature = "extended-rendering") {
+        {
             let a = compile(target, fragment, python, "fs");
             let b = compile(target, fragment, sexp, "fs");
             assert_eq!(a.code, b.code);
@@ -831,8 +790,6 @@ def fs(p: location[vec3, 0]) -> location[vec4, 0]:
             validate(&a);
             reject(&python.replace("texture_shadow", "texture_depth"));
             reject(&python.replace("shadow, p, z,", "shadow, p,"));
-        } else {
-            reject(python);
         }
     }
 }

@@ -4,9 +4,9 @@ use super::abi::*;
 use crate::render::shader::{IoLocation, IoShape};
 use neocogi_com_sdk::{NcStatus, NC_E_INVALID_ARG, NC_E_INVALID_TAG};
 
-/// Maximum logical record length. Extended providers can pack wide records
+/// Maximum logical record length. Providers can pack wide records
 /// down to just the fields consumed by the shader.
-pub(crate) const MAX_STRIDE: u32 = if cfg!(feature = "extended-rendering") { 2048 } else { 252 };
+pub(crate) const MAX_STRIDE: u32 = 2048;
 
 /// Native four-byte aligned formats shared by all driver families.
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
@@ -110,41 +110,29 @@ impl Field {
 
     /// Matching width and aligned offsets are assumed by format queries.
     pub(crate) fn support(&self) -> GpuSupport {
-        if self.native.is_some() {
-            GpuSupport::Native
-        } else if cfg!(feature = "extended-rendering") {
-            GpuSupport::Emulated
-        } else {
-            GpuSupport::Unsupported
-        }
+        if self.native.is_some() { GpuSupport::Native } else { GpuSupport::Emulated }
     }
 }
 
-/// Immutable pipeline fetch rules. Compact builds keep just the direct layouts.
-#[cfg_attr(feature = "extended-rendering", derive(Clone))]
+/// Immutable pipeline fetch rules.
+#[derive(Clone)]
 pub(crate) struct Input {
     /// Shader-facing records in the same order as the logical declarations.
     pub(crate) layouts: Vec<GpuVertexBufferLayout>,
     /// Driver-visible locations only.
     pub(crate) attributes: Vec<Attribute>,
     /// Original byte offsets and scalar encodings for converted records.
-    #[cfg(feature = "extended-rendering")]
     pub(crate) sources: Vec<GpuVertexAttribute>,
     /// Logical strides and divisors, independent of any physical repacking.
-    #[cfg(feature = "extended-rendering")]
     pub(crate) logical: Vec<GpuVertexBufferLayout>,
     /// One bit per logical slot requiring dense converted words.
-    #[cfg(feature = "extended-rendering")]
     pub(crate) packed: u32,
 }
 
 impl Input {
     /// A private physical stream used for constants has no caller binding.
     pub(crate) fn bindings(&self) -> &[GpuVertexBufferLayout] {
-        #[cfg(feature = "extended-rendering")]
-        return &self.logical;
-        #[cfg(not(feature = "extended-rendering"))]
-        &self.layouts
+        &self.logical
     }
 
     /// Reject duplicate slots, missing locations and field overflows before
@@ -173,9 +161,6 @@ impl Input {
             if !layout.stride.is_multiple_of(4) || layout.stride > 252 {
                 packed |= 1 << layout.slot;
             }
-            if !cfg!(feature = "extended-rendering") && matches!(layout.step, GpuStepMode::Instance { divisor: 2.. }) {
-                return Err(RENDER_E_UNSUPPORTED);
-            }
         }
         let mut attributes = Vec::with_capacity(sources.len());
         let mut locations = 0u32;
@@ -194,9 +179,6 @@ impl Input {
                 conversion,
             } = attr.source
             else {
-                if !cfg!(feature = "extended-rendering") {
-                    return Err(RENDER_E_UNSUPPORTED);
-                }
                 match (attr.source, shape.kind) {
                     (GpuVertexSource::ConstantFloat(_), ShaderScalar::Float32)
                     | (GpuVertexSource::ConstantUint(_), ShaderScalar::Uint32)
@@ -226,23 +208,13 @@ impl Input {
         if slots != used {
             return Err(NC_E_INVALID_ARG);
         }
-        #[cfg(not(feature = "extended-rendering"))]
-        if packed != 0 {
-            return Err(RENDER_E_UNSUPPORTED);
-        }
-        #[cfg(not(feature = "extended-rendering"))]
-        return Ok(Self { layouts, attributes });
-        #[cfg(feature = "extended-rendering")]
         Self::lower(layouts, sources, inputs, attributes, packed, limits.streams)
     }
 }
 
 /// The shared byte-span check is independent of the provider's ability to
-/// repair unaligned data. Compact builds can only issue direct bindings.
+/// repair unaligned data.
 pub(crate) fn validate_span(span: GpuVertexStreamInfo, buffer: GpuBufferDesc) -> Result<(), NcStatus> {
-    if !cfg!(feature = "extended-rendering") && (!span.offset.is_multiple_of(4) || !span.stride.is_multiple_of(4)) {
-        return Err(NC_E_INVALID_ARG);
-    }
     span.checked_end(buffer, MAX_STRIDE).map(|_| ())
 }
 
@@ -250,7 +222,6 @@ pub(crate) fn validate_span(span: GpuVertexStreamInfo, buffer: GpuBufferDesc) ->
 /// wgpu instead see ordinary per-instance records.
 pub(crate) const DIRECT_INSTANCE: bool = cfg!(any(feature = "glow", feature = "webgl"));
 
-#[cfg(feature = "extended-rendering")]
 impl Input {
     /// Rewrite each affected slot as a dense record in shader component order.
     /// Other slots keep their original offset, stride and typed native formats.
@@ -317,7 +288,6 @@ impl Input {
 
 /// Decode one component of a validated source into a canonical shader word.
 /// Packed integers have independent sign bits and normalization denominators.
-#[cfg(feature = "extended-rendering")]
 fn component(bytes: &[u8], format: GpuVertexFormat, conversion: GpuVertexConversion, lane: usize) -> u32 {
     use GpuVertexFormat as F;
     let halfword = || u16::from_le_bytes(bytes[2 * lane..2 * lane + 2].try_into().unwrap());
@@ -351,7 +321,6 @@ fn component(bytes: &[u8], format: GpuVertexFormat, conversion: GpuVertexConvers
     }
 }
 
-#[cfg(feature = "extended-rendering")]
 impl Input {
     /// Write one record into zero-initialized dense storage. Compute the
     /// source/target correspondence once per field outside the record loop.
@@ -395,7 +364,7 @@ impl Input {
     }
 }
 
-#[cfg(all(test, feature = "extended-rendering"))]
+#[cfg(test)]
 mod tests {
     use super::*;
     use GpuVertexConversion as C;

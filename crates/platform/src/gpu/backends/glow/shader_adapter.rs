@@ -163,7 +163,6 @@ pub(super) fn fragment(source: &str, offscreen: bool) -> Result<(String, Option<
     if offscreen {
         // GL point coordinates always start at the native upper left.
         // Offscreen row zero is the native bottom row in our storage.
-        #[cfg(feature = "extended-rendering")]
         if source.contains("gl_PointCoord") {
             let mut result = String::with_capacity(source.len());
             let mut first = 0;

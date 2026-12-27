@@ -415,7 +415,6 @@ fn additional_group_rights_and_resource_limits_are_bounded_at_creation() {
 
 /// A shader result needs a depth attachment even when fixed-function depth
 /// writes and comparisons are disabled. The color mask is independent.
-#[cfg(feature = "extended-rendering")]
 #[test]
 fn fragment_depth_requires_an_attachment_even_with_depth_writes_disabled() {
     let mut device = device();
@@ -481,9 +480,8 @@ fn fragment_depth_requires_an_attachment_even_with_depth_writes_disabled() {
     }
 }
 
-/// Extended shaders may address more attachment families than the
+/// Shaders may address more attachment families than the
 /// host window and image targets expose. Reject before native creation.
-#[cfg(feature = "extended-rendering")]
 #[test]
 fn sparse_fragment_colors_require_matching_target_attachments() {
     let mut device = device();

@@ -14,14 +14,13 @@ struct Cpu<B: NativeResources> {
     #[cfg(test)]
     remaining_slots: Option<usize>,
     /// Simulate rejection after preparation and before the acceptance point.
-    #[cfg(all(test, feature = "extended-rendering"))]
+    #[cfg(test)]
     reject_next: bool,
     /// One observation error before an otherwise ordinary readback.
-    #[cfg(all(test, feature = "extended-rendering"))]
+    #[cfg(test)]
     fail_read_wait: bool,
 }
 /// Deterministic stand-in for a device that needs one maintenance pass before signalling.
-#[cfg(feature = "extended-rendering")]
 struct CpuFence {
     /// The second poll always succeeds.
     signaled: bool,
@@ -31,7 +30,6 @@ struct CpuFence {
     #[cfg(test)]
     fail_wait: bool,
 }
-#[cfg(feature = "extended-rendering")]
 impl crate::gpu::native::Fence for CpuFence {
     fn wait(&mut self, timeout_ns: u64) -> Result<bool, String> {
         #[cfg(test)]
@@ -51,11 +49,8 @@ impl crate::gpu::native::Fence for CpuFence {
 }
 impl<B: NativeResources> Driver<B> for Cpu<B> {
     type Prepared = ();
-    #[cfg(feature = "extended-rendering")]
     type Fence = CpuFence;
-    #[cfg(feature = "extended-rendering")]
     const COPY_WAIT_NS: u64 = 0;
-    #[cfg(feature = "extended-rendering")]
     fn read_pixels(&mut self, _: &Rc<B::Image>, read: crate::gpu::readback::PixelRead) -> Result<Self::Fence, String> {
         Ok(CpuFence {
             signaled: false,
@@ -64,7 +59,6 @@ impl<B: NativeResources> Driver<B> for Cpu<B> {
             fail_wait: std::mem::take(&mut self.fail_read_wait),
         })
     }
-    #[cfg(feature = "extended-rendering")]
     fn fence(&mut self) -> Result<CpuFence, String> {
         #[cfg(test)]
         if std::mem::take(&mut self.reject_next) {
@@ -83,7 +77,6 @@ impl<B: NativeResources> Driver<B> for Cpu<B> {
     fn select(&self) -> Result<(), String> {
         Ok(())
     }
-    #[cfg(feature = "extended-rendering")]
     fn window_info(&self, _: Size) -> Result<GpuTargetInfo, NcStatus> {
         Err(RENDER_E_UNSUPPORTED)
     }
@@ -108,33 +101,25 @@ impl<B: NativeResources> Driver<B> for Cpu<B> {
     fn upload_image(&mut self, _: Size, _: Option<&[u8]>) -> Result<Rc<B::Image>, String> {
         Err("CPU fixture".into())
     }
-    #[cfg(feature = "extended-rendering")]
     fn prepare_buffer(&mut self, _: &crate::gpu::resource::BufferVersion<B>) -> Result<(), String> {
         B::storage_available(&self.core)
     }
     fn prepare_image(&mut self, texture: Rc<TextureVersion<B>>) -> Result<(), String> {
-        if cfg!(feature = "extended-rendering") && texture.desc.update == GpuBufferUpdate::Device {
+        if texture.desc.update == GpuBufferUpdate::Device {
             return B::storage_available(&self.core);
         }
         Err("CPU fixture".into())
     }
-    fn prepare(
-        &mut self,
-        _: FrameInfo,
-        _: ValidatedBlocks<'_, B>,
-        #[cfg(feature = "extended-rendering")] _: Option<PassInit<B::Image>>,
-        #[cfg(feature = "extended-rendering")] _: Option<&mut query::Results>,
-    ) -> Result<(), RenderError> {
+    fn prepare(&mut self, _: FrameInfo, _: ValidatedBlocks<'_, B>, _: Option<PassInit<B::Image>>, _: Option<&mut query::Results>) -> Result<(), RenderError> {
         Err(RENDER_E_BACKEND.into())
     }
-    #[cfg(feature = "extended-rendering")]
     fn prepared_images(_: &()) -> PassImages<B::Image> {
         Default::default()
     }
     fn execute(
         &mut self,
         _: (),
-        #[cfg(feature = "extended-rendering")] _: Option<&mut WindowCapture<Self::Fence>>,
+        _: Option<&mut WindowCapture<Self::Fence>>,
         #[cfg(feature = "glow")] _: &mut Vec<u8>,
     ) -> Result<Option<Rc<B::Image>>, RenderError> {
         Err(RENDER_E_BACKEND.into())
@@ -196,62 +181,43 @@ impl<B: NativeResources> TestDevice<B> {
     pub(crate) fn with_compiler(core: Rc<B::Core>, compiler: ComArc<ShaderCompilerAbi>) -> Self {
         let identity = new_driver_identity();
         let extent = ComArc::new(TestExtent { identity: identity.clone() });
-        #[cfg(feature = "extended-rendering")]
         let [max_render_width, max_render_height] = B::render_extent(&core).map(|n| n.min(16384));
-        #[cfg(feature = "extended-rendering")]
         let [min_line_width, max_line_width] = B::line_widths(&core);
-        #[cfg(feature = "extended-rendering")]
         let [min_point_size, max_point_size] = B::point_sizes(&core);
-        #[cfg(feature = "extended-rendering")]
         let [max_cube, max_3d, max_layers] = B::texture_limits(&core);
         let bindings = B::binding_limits(&core);
         let sampled_formats = capabilities::SampledFormats::probe::<B>(&core);
         let device = Device::<B, Cpu<B>> {
             limits: GpuLimits {
-                #[cfg(feature = "extended-rendering")]
                 max_samples: sampled_formats.max_samples(),
-                #[cfg(feature = "extended-rendering")]
                 max_color_targets: B::color_targets(&core).min(4),
-                #[cfg(feature = "extended-rendering")]
                 max_color_attachment_bytes_per_sample: B::color_byte_limit(&core),
-                #[cfg(feature = "extended-rendering")]
                 max_render_width,
-                #[cfg(feature = "extended-rendering")]
                 max_render_height,
-                #[cfg(feature = "extended-rendering")]
                 min_line_width,
-                #[cfg(feature = "extended-rendering")]
                 max_line_width,
-                #[cfg(feature = "extended-rendering")]
                 min_point_size,
-                #[cfg(feature = "extended-rendering")]
                 max_cube,
-                #[cfg(feature = "extended-rendering")]
                 max_3d,
-                #[cfg(feature = "extended-rendering")]
                 max_layers,
-                #[cfg(feature = "extended-rendering")]
                 max_point_size,
                 textures_per_stage: bindings.textures,
                 uniform_blocks_per_stage: bindings.uniforms,
                 total_bindings: 2 * bindings.total(),
                 ..capabilities::limits(16_384)
             },
-            #[cfg(feature = "extended-rendering")]
             work: completion::Queue::new(),
-            #[cfg(feature = "extended-rendering")]
             staging: None,
-            #[cfg(feature = "extended-rendering")]
             export: None,
             alive: Rc::new(()),
             sampled_formats,
             driver: Cpu {
                 core,
-                #[cfg(all(test, feature = "extended-rendering"))]
+                #[cfg(test)]
                 reject_next: false,
                 #[cfg(test)]
                 remaining_slots: None,
-                #[cfg(all(test, feature = "extended-rendering"))]
+                #[cfg(test)]
                 fail_read_wait: false,
             },
             compiler,
@@ -286,27 +252,27 @@ impl<B: NativeResources> TestDevice<B> {
         self.owner.query_mut().unwrap()
     }
     /// Fail the next native issue after all logical preflight checks have succeeded.
-    #[cfg(all(test, feature = "extended-rendering"))]
+    #[cfg(test)]
     pub(crate) fn reject_next_submission(&mut self) {
         self.local().unwrap().driver.reject_next = true;
     }
     /// Simulate a wait failure that cannot prove retirement.
-    #[cfg(all(test, feature = "extended-rendering"))]
+    #[cfg(test)]
     pub(crate) fn fail_next_read_wait(&mut self) {
         self.local().unwrap().driver.fail_read_wait = true;
     }
     /// Test target setup through the same exclusive COM projection as a host.
-    #[cfg(all(test, feature = "extended-rendering"))]
+    #[cfg(test)]
     pub(crate) fn targets(&mut self) -> ComMut<'_, IRenderTargetsAbi> {
         self.owner.query_mut().unwrap()
     }
     /// The test host borrows exactly the production transfer interface.
-    #[cfg(all(test, feature = "extended-rendering"))]
+    #[cfg(test)]
     pub(crate) fn transfer(&mut self) -> ComMut<'_, IRenderTransferAbi> {
         self.owner.query_mut().unwrap()
     }
     /// Observe work through the same optional projection as a native caller.
-    #[cfg(all(test, feature = "extended-rendering"))]
+    #[cfg(test)]
     pub(crate) fn completion(&mut self) -> ComMut<'_, IRenderCompletionAbi> {
         self.owner.query_mut().unwrap()
     }
@@ -396,7 +362,6 @@ impl<B: NativeResources> TestDevice<B> {
         let snapshot = self.local()?.resources.block_snapshot(block)?;
         // Direct native tests prepare this snapshot without passing through
         // the production stream. Do the same CPU linking before driver use.
-        #[cfg(feature = "extended-rendering")]
         snapshot.prepare_links().map_err(|error| error.status)?;
         Ok(snapshot)
     }
@@ -434,7 +399,7 @@ impl<B: NativeResources> TestDevice<B> {
         value.texture().cloned()
     }
     /// Exercise the same selected-range admission used by a recorded draw.
-    #[cfg(all(test, feature = "extended-rendering", feature = "wgpu"))]
+    #[cfg(all(test, feature = "wgpu"))]
     pub(crate) fn selected_texture_snapshot(&mut self, texture: ComRef<'_, IGpuTextureAbi>, view: GpuTextureView) -> Result<Rc<TextureVersion<B>>, NcStatus> {
         let handle = self.tables().gpu_textures.binding(texture)?;
         self.local()?.resources.select_mips(&handle, view)
@@ -547,44 +512,42 @@ fn initial_capabilities_distinguish_unsupported_operations_from_invalid_tags() {
     assert_eq!((limits.attributes, limits.streams, limits.max_stride), (16, 16, crate::gpu::vertex::MAX_STRIDE));
     assert_eq!(limits.total_bindings, 2 * (limits.textures_per_stage + limits.uniform_blocks_per_stage));
     let sampling = (limits.max_lod_bias, limits.min_texel_offset, limits.max_texel_offset);
-    assert_eq!(sampling, if cfg!(feature = "extended-rendering") { (2.0, -8, 7) } else { (0.0, 0, 0) });
+    assert_eq!(sampling, (2.0, -8, 7));
     for i in 0..=GpuFeature::BufferMapping.0 {
-        let expected = if cfg!(feature = "extended-rendering") && i == GpuFeature::Divisor.0 {
+        let expected = if i == GpuFeature::Divisor.0 {
             if crate::gpu::vertex::DIRECT_INSTANCE {
                 GpuSupport::Native
             } else {
                 GpuSupport::Emulated
             }
-        } else if cfg!(feature = "extended-rendering")
-            && (i == GpuFeature::BufferMapping.0
-                || (cfg!(feature = "wgpu") && i == GpuFeature::RasterizerDiscard.0)
-                || i == GpuFeature::Blit.0
-                || i == GpuFeature::PrimitiveQuery.0
-                || i == GpuFeature::BufferCopy.0
-                || i == GpuFeature::TextureCopy.0
-                || i == GpuFeature::PrimitiveRestart.0
-                || i == GpuFeature::SamplerArray.0
-                || (!cfg!(feature = "vulkan") && i == GpuFeature::TextureSwizzle.0))
+        } else if i == GpuFeature::BufferMapping.0
+            || (cfg!(feature = "wgpu") && i == GpuFeature::RasterizerDiscard.0)
+            || i == GpuFeature::Blit.0
+            || i == GpuFeature::PrimitiveQuery.0
+            || i == GpuFeature::BufferCopy.0
+            || i == GpuFeature::TextureCopy.0
+            || i == GpuFeature::PrimitiveRestart.0
+            || i == GpuFeature::SamplerArray.0
+            || (!cfg!(feature = "vulkan") && i == GpuFeature::TextureSwizzle.0)
         {
             GpuSupport::Emulated
-        } else if cfg!(feature = "extended-rendering")
-            && (i == GpuFeature::Fence.0
-                || (cfg!(feature = "vulkan") && i == GpuFeature::TextureSwizzle.0)
-                || i == GpuFeature::Occlusion.0
-                || i == GpuFeature::ConservativeOcclusion.0
-                || i == GpuFeature::PixelReadback.0
-                || (cfg!(any(feature = "glow", feature = "webgl")) && i == GpuFeature::Dither.0)
-                || (!cfg!(feature = "wgpu") && (i == GpuFeature::IntegerTextureSampling.0 || i == GpuFeature::RasterizerDiscard.0))
-                || i == GpuFeature::BlendConstant.0
-                || i == GpuFeature::MixedAttachmentBlend.0
-                || i == GpuFeature::SeparateStencil.0
-                || (crate::gpu::pipeline::SEPARATE_STENCIL_VALUES && i == GpuFeature::SeparateStencilReferenceAndMasks.0)
-                || i == GpuFeature::Discard.0
-                || i == GpuFeature::FragmentDepth.0
-                || i == GpuFeature::DepthRange.0
-                || i == GpuFeature::DepthBias.0
-                || (crate::gpu::pipeline::MIXED_CONSTANT_RGB && i == GpuFeature::MixedConstantRgbFactors.0)
-                || (crate::gpu::pipeline::REVERSED_DEPTH && i == GpuFeature::ReversedDepthRange.0))
+        } else if i == GpuFeature::Fence.0
+            || (cfg!(feature = "vulkan") && i == GpuFeature::TextureSwizzle.0)
+            || i == GpuFeature::Occlusion.0
+            || i == GpuFeature::ConservativeOcclusion.0
+            || i == GpuFeature::PixelReadback.0
+            || (cfg!(any(feature = "glow", feature = "webgl")) && i == GpuFeature::Dither.0)
+            || (!cfg!(feature = "wgpu") && (i == GpuFeature::IntegerTextureSampling.0 || i == GpuFeature::RasterizerDiscard.0))
+            || i == GpuFeature::BlendConstant.0
+            || i == GpuFeature::MixedAttachmentBlend.0
+            || i == GpuFeature::SeparateStencil.0
+            || (crate::gpu::pipeline::SEPARATE_STENCIL_VALUES && i == GpuFeature::SeparateStencilReferenceAndMasks.0)
+            || i == GpuFeature::Discard.0
+            || i == GpuFeature::FragmentDepth.0
+            || i == GpuFeature::DepthRange.0
+            || i == GpuFeature::DepthBias.0
+            || (crate::gpu::pipeline::MIXED_CONSTANT_RGB && i == GpuFeature::MixedConstantRgbFactors.0)
+            || (crate::gpu::pipeline::REVERSED_DEPTH && i == GpuFeature::ReversedDepthRange.0)
         {
             GpuSupport::Native
         } else {
@@ -594,14 +557,10 @@ fn initial_capabilities_distinguish_unsupported_operations_from_invalid_tags() {
     }
     for i in 0..=GpuPrimitiveTopology::TriangleFan.0 {
         let mode = GpuPrimitiveTopology(i);
-        let expected = if mode == GpuPrimitiveTopology::Triangles
-            || cfg!(feature = "extended-rendering") && matches!(mode, GpuPrimitiveTopology::Points | GpuPrimitiveTopology::Lines)
-        {
+        let expected = if mode == GpuPrimitiveTopology::Triangles || matches!(mode, GpuPrimitiveTopology::Points | GpuPrimitiveTopology::Lines) {
             GpuSupport::Native
-        } else if cfg!(feature = "extended-rendering") {
-            GpuSupport::Emulated
         } else {
-            GpuSupport::Unsupported
+            GpuSupport::Emulated
         };
         assert_eq!(report.topology(mode).into_result(), Ok(expected));
     }
@@ -620,11 +579,7 @@ fn vertex_format_capabilities_cover_every_encoding_and_conversion() {
         capabilities::SampledFormats::new(false, false, |_, _| Some([u32::MAX; 4])),
     )
     .unwrap();
-    let emulated = if cfg!(feature = "extended-rendering") {
-        GpuSupport::Emulated
-    } else {
-        GpuSupport::Unsupported
-    };
+    let emulated = GpuSupport::Emulated;
     for (format, width, integer, packed) in [
         (F::Float32, 4, false, false),
         (F::Float16, 2, false, false),
@@ -689,16 +644,15 @@ fn resource_capabilities_are_detached_and_bound_to_the_active_profile() {
             for samples in [1, 2, 4, u32::MAX] {
                 let row = report.format(format, dimension, samples).into_result().unwrap();
                 let info = format.info().unwrap();
-                let integer = cfg!(feature = "extended-rendering")
-                    && matches!(info.class, GpuTextureClass::Uint | GpuTextureClass::Sint)
+                let integer = matches!(info.class, GpuTextureClass::Uint | GpuTextureClass::Sint)
                     && (cfg!(target_endian = "little") || (info.bytes == info.components && format != F::Rgb10A2Uint));
                 let depth = matches!(info.class, GpuTextureClass::Depth | GpuTextureClass::DepthStencil);
-                let yes = ((cfg!(feature = "extended-rendering") && info.compressed())
-                    || (cfg!(all(feature = "extended-rendering", target_endian = "little")) && depth && dimension != D::D3)
+                let yes = ((info.compressed())
+                    || (cfg!(target_endian = "little") && depth && dimension != D::D3)
                     || (integer && info.components != 3)
                     || matches!(format, F::Rgba8Unorm | F::Rgba8Srgb)
-                    || cfg!(feature = "extended-rendering") && matches!(format, F::R8Unorm | F::Rg8Unorm | F::R8Snorm | F::Rg8Snorm | F::Rgba8Snorm)
-                    || cfg!(all(feature = "extended-rendering", target_endian = "little"))
+                    || matches!(format, F::R8Unorm | F::Rg8Unorm | F::R8Snorm | F::Rg8Snorm | F::Rgba8Snorm)
+                    || cfg!(target_endian = "little")
                         && matches!(
                             format,
                             F::R16Float
@@ -714,10 +668,9 @@ fn resource_capabilities_are_detached_and_bound_to_the_active_profile() {
                                 | F::R11G11B10Float
                                 | F::Rgb9E5Float
                         ))
-                    && (dimension == D::D2 || cfg!(feature = "extended-rendering") && !(dimension == D::D3 && info.compressed()))
+                    && (dimension == D::D2 || !(dimension == D::D3 && info.compressed()))
                     && samples == 1;
-                let expanded = cfg!(feature = "extended-rendering")
-                    && samples == 1
+                let expanded = samples == 1
                     && ((integer && info.components == 3)
                         || matches!(format, F::Rgb8Unorm | F::Rgb8Srgb | F::Rgb8Snorm)
                         || cfg!(target_endian = "little") && matches!(format, F::Rgb16Float | F::Rgb32Float));
@@ -741,7 +694,7 @@ fn resource_capabilities_are_detached_and_bound_to_the_active_profile() {
                 );
                 assert_eq!(row.comparison, if depth { row.sampled } else { GpuSupport::Unsupported });
                 assert_eq!((row.color_bytes_per_sample, row.color_alignment), (0, 1));
-                let copy = if cfg!(feature = "extended-rendering") && row.sampled != GpuSupport::Unsupported {
+                let copy = if row.sampled != GpuSupport::Unsupported {
                     GpuSupport::Emulated
                 } else {
                     GpuSupport::Unsupported
@@ -755,7 +708,7 @@ fn resource_capabilities_are_detached_and_bound_to_the_active_profile() {
                         GpuSupport::Unsupported
                     }
                 );
-                let color = cfg!(feature = "extended-rendering") && info.color_renderable && samples == 1 && (yes || expanded);
+                let color = info.color_renderable && samples == 1 && (yes || expanded);
                 let supported = |active| {
                     if !active {
                         GpuSupport::Unsupported
@@ -765,8 +718,8 @@ fn resource_capabilities_are_detached_and_bound_to_the_active_profile() {
                         GpuSupport::Emulated
                     }
                 };
-                let depth_target = cfg!(feature = "extended-rendering") && dimension == D::D2 && depth && yes;
-                let stencil_target = cfg!(feature = "extended-rendering") && dimension == D::D2 && samples == 1 && info.class == GpuTextureClass::Stencil;
+                let depth_target = dimension == D::D2 && depth && yes;
+                let stencil_target = dimension == D::D2 && samples == 1 && info.class == GpuTextureClass::Stencil;
                 assert_eq!(
                     row.attachment,
                     if stencil_target {
@@ -788,11 +741,7 @@ fn resource_capabilities_are_detached_and_bound_to_the_active_profile() {
     let d = GpuTextureDesc::sampled_2d(Size { width: 4, height: 2 }, F::Rgba8Srgb, GpuBufferUpdate::Dynamic);
     assert_eq!(report.texture_support(d, 1).into_result(), Ok(GpuSupport::Native));
     let chain = GpuTextureDesc { mip_count: 3, ..d };
-    let expected = if cfg!(feature = "extended-rendering") {
-        GpuSupport::Native
-    } else {
-        GpuSupport::Unsupported
-    };
+    let expected = GpuSupport::Native;
     assert_eq!(report.texture_support(chain, 1).into_result(), Ok(expected));
     assert_eq!(report.texture_support(d, 2).into_result(), Ok(GpuSupport::Unsupported));
     assert_eq!(report.texture_support(d, 0).into_result(), Err(NC_E_INVALID_ARG));
@@ -848,7 +797,6 @@ fn resource_capabilities_match_all_group_usage_masks() {
                 ..GpuTextureDesc::sampled_2d(Size { width: 1, height: 1 }, GpuTextureFormat::Rgba8Unorm, update)
             };
             let group = device.create_texture(resources.as_com_ref(), desc, initial).into_result().map(drop);
-            #[cfg(feature = "extended-rendering")]
             if desc.usage.contains(GpuTextureUsage::RENDER_ATTACHMENT) {
                 assert_eq!(group, Err(NC_E_INVALID_ARG));
                 let host = device
@@ -888,16 +836,6 @@ fn texture_capabilities_reject_malformed_storage_before_profile_checks() {
         ),
         (GpuTextureDesc { format: GpuTextureFormat::Stencil8, ..d }, NC_E_INVALID_ARG),
         (GpuTextureDesc { mip_count: 2, ..d }, NC_E_OUT_OF_RANGE),
-        #[cfg(not(feature = "extended-rendering"))]
-        (
-            GpuTextureDesc {
-                width: 2,
-                mip_count: 2,
-                dimension: GpuTextureDimension::D2Array,
-                ..d
-            },
-            RENDER_E_UNSUPPORTED,
-        ),
     ] {
         let expected = if error == RENDER_E_UNSUPPORTED {
             Ok(GpuSupport::Unsupported)
@@ -910,61 +848,6 @@ fn texture_capabilities_reject_malformed_storage_before_profile_checks() {
             Some(error)
         );
     }
-}
-
-/// Compact encoders reject all operations before consulting a token.
-/// A legal foreign COM object makes each method independently testable.
-#[cfg(not(feature = "extended-rendering"))]
-#[test]
-fn compact_encoder_reports_mapping_unsupported_without_side_effects() {
-    use neocogi_com_sdk::{ComResult, NcCopyFromBufferOffset, NcOutputBuffer};
-    #[com_object(persist = false, interfaces(IGpuMapping), ownership = exclusive)]
-    /// No real map can originate on this profile.
-    struct ForeignMap;
-    impl IRenderDriverBound for ForeignMap {
-        fn driver_identity(&self) -> ComResult<DriverIdentity, NcStatus> {
-            ComResult::Err(RENDER_E_OWNER)
-        }
-    }
-    impl IGpuMapping for ForeignMap {}
-    let mut device = TestDevice::<crate::gpu::testing::Backend>::new(crate::gpu::testing::Core::new()).unwrap();
-    let owner = device.group(Default::default(), Default::default()).unwrap();
-    let resources = owner.resources().into_result().unwrap();
-    let mut encoder = device.encoder();
-    let mut buffer = encoder
-        .create_buffer(
-            resources.as_com_ref(),
-            GpuBufferDesc {
-                byte_len: 4,
-                usage: GpuBufferUsage::UNIFORM,
-                update: GpuBufferUpdate::Dynamic,
-            },
-            neocogi_com_sdk::ComOption::None,
-        )
-        .into_result()
-        .unwrap();
-    let info = GpuMapInfo {
-        offset: 0,
-        byte_len: 4,
-        mode: GpuMapMode::Write,
-        invalidate: GpuInvalidate::Preserve,
-        explicit_flush: false,
-        unsynchronized: false,
-    };
-    assert_eq!(encoder.begin_map(buffer.as_com_mut(), info).into_result().err(), Some(RENDER_E_UNSUPPORTED));
-    let mut token: ComBox<IGpuMappingAbi> = ComBox::new(ForeignMap);
-    let mut output = NcOutputBuffer::new();
-    let input = NcCopyFromBufferOffset::new(0, &[1, 2, 3, 4]);
-    let disabled = ComResult::Err(RENDER_E_UNSUPPORTED);
-    assert_eq!(encoder.read_map(token.as_com_ref(), output.output(0, 4)), disabled);
-    assert_eq!(encoder.write_map(token.as_com_mut(), input), disabled);
-    assert_eq!(encoder.flush_map(token.as_com_mut(), 0, 4), disabled);
-    assert_eq!(encoder.end_map(token.as_com_mut()), disabled);
-    assert_eq!(encoder.cancel_map(token.as_com_mut()), disabled);
-    encoder
-        .upload_buffer(buffer.as_com_mut(), NcCopyFromBufferOffset::new(0, &[4; 4]))
-        .into_result()
-        .unwrap();
 }
 
 /// The chain is one charged allocation. Validate exact constructor
@@ -982,15 +865,12 @@ fn static_texture_data_covers_exactly_the_declared_levels() {
                 mip_count,
                 ..GpuTextureDesc::sampled_2d(Size { width: 5, height: 3 }, format, GpuBufferUpdate::Static)
             };
-            let enabled = cfg!(feature = "extended-rendering") || mip_count == 1;
             for n in [59, 60, 67, 68, 71, 72, 73] {
                 let data = crate::gpu::source::Bytes::source(vec![5; n]);
                 let result = device
                     .create_texture(group.as_com_ref(), desc, ComOption::Some(data.as_com_ref()))
                     .into_result();
-                if !enabled {
-                    assert_eq!(result.err(), Some(RENDER_E_UNSUPPORTED));
-                } else if n != len {
+                if n != len {
                     assert_eq!(result.err(), Some(NC_E_INVALID_ARG));
                 } else {
                     let texture = result.unwrap();
@@ -1005,7 +885,6 @@ fn static_texture_data_covers_exactly_the_declared_levels() {
 
 /// A capture shares its source's CPU payload. Matching selections use
 /// one charged native backing. Updates publish a distinct version.
-#[cfg(feature = "extended-rendering")]
 #[test]
 fn mip_captures_share_live_views_and_survive_replacement() {
     use crate::gpu::testing;
@@ -1055,7 +934,6 @@ fn mip_captures_share_live_views_and_survive_replacement() {
 
 /// A failed selection consumes no storage. The cache cannot keep an
 /// expired view charged or suppress reuse of an idle source slot.
-#[cfg(feature = "extended-rendering")]
 #[test]
 fn mip_view_admission_is_bounded_by_live_bytes() {
     use crate::gpu::testing;
@@ -1086,7 +964,6 @@ fn mip_view_admission_is_bounded_by_live_bytes() {
 
 /// The detached report and the allocator apply identical per-format
 /// limits, even when the general texture side would allow a larger image.
-#[cfg(feature = "extended-rendering")]
 #[test]
 fn sampled_format_probes_constrain_creation_and_detached_reports() {
     use crate::gpu::testing;
@@ -1156,7 +1033,6 @@ fn sampled_format_probes_constrain_creation_and_detached_reports() {
 
 /// Check public limits separately from format support. The four targets
 /// deliberately have distinct ceilings so a common 2D check would fail.
-#[cfg(feature = "extended-rendering")]
 #[test]
 fn texture_extent_checks_each_target_before_allocation() {
     use crate::gpu::testing;
@@ -1205,7 +1081,6 @@ fn texture_extent_checks_each_target_before_allocation() {
 
 /// Include every selectable mip in the wgpu GL target check. A
 /// rectangular root can become square after spatial dimensions shrink.
-#[cfg(feature = "extended-rendering")]
 #[test]
 fn array_mip_selection_cannot_change_an_inferred_gl_target() {
     use crate::gpu::testing;
@@ -1245,7 +1120,7 @@ fn array_mip_selection_cannot_change_an_inferred_gl_target() {
 }
 
 /// A sampled texture may fit even when the framebuffer or full viewport does not.
-#[cfg(all(test, feature = "extended-rendering"))]
+#[cfg(test)]
 #[test]
 fn render_target_dimensions_are_distinct_from_texture_limits() {
     use crate::gpu::testing;
@@ -1279,7 +1154,7 @@ fn render_target_dimensions_are_distinct_from_texture_limits() {
 
 /// A call on a nonblocking driver can span event-loop turns. An intervening
 /// store changes the key, and a failed proof must never finish as a snapshot.
-#[cfg(all(test, feature = "extended-rendering"))]
+#[cfg(test)]
 #[test]
 fn pending_layer_exports_recheck_the_revision_and_keep_failed_proofs() {
     use crate::gpu::{

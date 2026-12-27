@@ -171,7 +171,6 @@ impl<B: NativeResources, D: Driver<B>> Device<B, D> {
         // Storage selection can release handles. Run destructors before
         // the final frame, permission and binding checks. A destructor
         // can also release a resource from a table already visited.
-        #[cfg(feature = "extended-rendering")]
         while self.resources.has_dropped_resources() {
             if let Err(error) = self.reclaim_recording() {
                 self.render.reject_draw(view, error.status);
@@ -306,7 +305,6 @@ impl<B: NativeResources, D: Driver<B>> IRenderEncoder for Device<B, D> {
                 let mut provider_charge = domain.account.bytes(cap)?;
                 // Declare both reservations before the report so failed
                 // imports release the provider before refunding its bytes.
-                #[cfg(feature = "extended-rendering")]
                 let program_charge;
                 let target = B::shader_target(&domain.target.core);
                 let result = self.compiler.compile_result(
@@ -318,11 +316,10 @@ impl<B: NativeResources, D: Driver<B>> IRenderEncoder for Device<B, D> {
                 drop(input_charge);
                 let report = result.into_result()?;
                 shader::check_compilation(&report)?;
-                let prepared = shader::ShaderReader::<{ cfg!(feature = "extended-rendering") }>::new(report, stage, target, &expected[..entry.len()], cap)?;
+                let prepared = shader::PreparedShader::new(report, stage, target, &expected[..entry.len()], cap)?;
                 self.collect_storage()?;
                 domain.ensure_open()?;
                 provider_charge.shrink(prepared.byte_len())?;
-                #[cfg(feature = "extended-rendering")]
                 {
                     let bytes = prepared.program_bytes();
                     if bytes == 0 {
@@ -334,14 +331,12 @@ impl<B: NativeResources, D: Driver<B>> IRenderEncoder for Device<B, D> {
                 let artifact = prepared.copy()?;
                 // An offline compiler can accept more slots than the
                 // physical device grants after private reservations.
-                #[cfg(feature = "extended-rendering")]
                 {
                     let limits = B::binding_limits(&domain.target.core);
                     if artifact.uniforms.iter().any(|u| u.slot >= limits.uniforms) || artifact.textures.iter().any(|t| t.slots().end > limits.textures) {
                         return Err(NC_E_OUT_OF_RANGE.into());
                     }
                 }
-                #[cfg(feature = "extended-rendering")]
                 let compilation = ShaderCompilation {
                     header: prepared.header(),
                     report: prepared.into_compilation(),
@@ -350,16 +345,10 @@ impl<B: NativeResources, D: Driver<B>> IRenderEncoder for Device<B, D> {
                     _payload: provider_charge,
                     _program: program_charge,
                 };
-                #[cfg(not(feature = "extended-rendering"))]
-                {
-                    drop(prepared);
-                    drop(provider_charge);
-                }
                 // Releasing temporary exports may close the resource group.
                 domain.ensure_open()?;
                 let current = Rc::new(ShaderVersion {
                     core: domain.target.core.clone(),
-                    #[cfg(feature = "extended-rendering")]
                     compilation,
                     artifact,
                     _charge: Rc::new(charge),
@@ -410,10 +399,8 @@ impl<B: NativeResources, D: Driver<B>> IRenderEncoder for Device<B, D> {
             self.check_buffer(buffer.as_com_ref())?;
             let storage = self.resources.buffer_mut(buffer.as_com_ref())?;
             storage.domain.ensure_open()?;
-            #[cfg(feature = "extended-rendering")]
             let old = storage.content_key();
             storage.write_bytes(data.offset(), data.as_slice())?;
-            #[cfg(feature = "extended-rendering")]
             if storage.content_key() != old {
                 self.resources.invalidate_vertices(old);
             }
@@ -713,31 +700,13 @@ impl<B: NativeResources, D: Driver<B>> IRenderEncoder for Device<B, D> {
         self.command(view, |_, work, r| r.clear_depth(work, depth))
     }
     fn clear_stencil(&mut self, view: ComMut<'_, IRenderViewAbi>, value: u32, mask: u32) -> ComResult<(), NcStatus> {
-        #[cfg(feature = "extended-rendering")]
-        return self.command(view, |_, work, r| r.clear_stencil(work, value, mask));
-        #[cfg(not(feature = "extended-rendering"))]
-        {
-            let _ = (value, mask);
-            self.command(view, |_, _, _| Err(RENDER_E_UNSUPPORTED))
-        }
+        self.command(view, |_, work, r| r.clear_stencil(work, value, mask))
     }
     fn begin_query(&mut self, view: ComMut<'_, IRenderViewAbi>, kind: GpuQuery) -> ComResult<u32, NcStatus> {
-        #[cfg(feature = "extended-rendering")]
-        return self.command(view, |_, _, r| r.begin_query(kind));
-        #[cfg(not(feature = "extended-rendering"))]
-        {
-            let _ = kind;
-            self.command(view, |_, _, _| Err(RENDER_E_UNSUPPORTED))
-        }
+        self.command(view, |_, _, r| r.begin_query(kind))
     }
     fn end_query(&mut self, view: ComMut<'_, IRenderViewAbi>, operation: u32) -> ComResult<(), NcStatus> {
-        #[cfg(feature = "extended-rendering")]
-        return self.command(view, |_, _, r| r.end_query(operation));
-        #[cfg(not(feature = "extended-rendering"))]
-        {
-            let _ = operation;
-            self.command(view, |_, _, _| Err(RENDER_E_UNSUPPORTED))
-        }
+        self.command(view, |_, _, r| r.end_query(operation))
     }
     fn begin_transform_feedback(
         &mut self,
@@ -745,43 +714,21 @@ impl<B: NativeResources, D: Driver<B>> IRenderEncoder for Device<B, D> {
         primitive: GpuFeedbackPrimitive,
         capacities: NcCopyFromBufferOffset<'_, u64>,
     ) -> ComResult<u32, NcStatus> {
-        #[cfg(feature = "extended-rendering")]
-        return self.command(view, |resources, _, r| {
+        self.command(view, |resources, _, r| {
             if capacities.offset() != 0 {
                 return Err(NC_E_INVALID_ARG);
             }
             r.begin_capture(resources, primitive, capacities.as_slice())
-        });
-        #[cfg(not(feature = "extended-rendering"))]
-        {
-            let _ = (primitive, capacities);
-            self.command(view, |_, _, _| Err(RENDER_E_UNSUPPORTED))
-        }
+        })
     }
     fn pause_transform_feedback(&mut self, view: ComMut<'_, IRenderViewAbi>) -> ComResult<(), NcStatus> {
-        #[cfg(feature = "extended-rendering")]
-        return self.command(view, |_, _, r| r.pause_capture());
-        #[cfg(not(feature = "extended-rendering"))]
-        {
-            self.command(view, |_, _, _| Err(RENDER_E_UNSUPPORTED))
-        }
+        self.command(view, |_, _, r| r.pause_capture())
     }
     fn resume_transform_feedback(&mut self, view: ComMut<'_, IRenderViewAbi>) -> ComResult<(), NcStatus> {
-        #[cfg(feature = "extended-rendering")]
-        return self.command(view, |_, _, r| r.resume_capture());
-        #[cfg(not(feature = "extended-rendering"))]
-        {
-            self.command(view, |_, _, _| Err(RENDER_E_UNSUPPORTED))
-        }
+        self.command(view, |_, _, r| r.resume_capture())
     }
     fn end_transform_feedback(&mut self, view: ComMut<'_, IRenderViewAbi>, operation: u32) -> ComResult<(), NcStatus> {
-        #[cfg(feature = "extended-rendering")]
-        return self.command(view, |_, _, r| r.end_capture(operation));
-        #[cfg(not(feature = "extended-rendering"))]
-        {
-            let _ = operation;
-            self.command(view, |_, _, _| Err(RENDER_E_UNSUPPORTED))
-        }
+        self.command(view, |_, _, r| r.end_capture(operation))
     }
     fn end_view(&mut self, view: ComMut<'_, IRenderViewAbi>) -> ComResult<(), NcStatus> {
         ComResult::from_fn(|| {
@@ -798,12 +745,6 @@ impl<B: NativeResources, D: Driver<B>> IRenderEncoder for Device<B, D> {
         })
     }
     fn begin_map(&mut self, buffer: ComMut<'_, IGpuBufferAbi>, info: GpuMapInfo) -> ComResult<ComBox<IGpuMappingAbi>, NcStatus> {
-        #[cfg(not(feature = "extended-rendering"))]
-        {
-            let _ = (buffer, info);
-            ComResult::Err(RENDER_E_UNSUPPORTED)
-        }
-        #[cfg(feature = "extended-rendering")]
         ComResult::from_fn(|| {
             let source = buffer.as_com_ref();
             self.check_buffer(source)?;
@@ -812,39 +753,15 @@ impl<B: NativeResources, D: Driver<B>> IRenderEncoder for Device<B, D> {
         })
     }
     fn read_map(&mut self, map: ComRef<'_, IGpuMappingAbi>, output: NcOutputWriter<'_, u8>) -> ComResult<(), NcStatus> {
-        #[cfg(not(feature = "extended-rendering"))]
-        {
-            let _ = (map, output);
-            ComResult::Err(RENDER_E_UNSUPPORTED)
-        }
-        #[cfg(feature = "extended-rendering")]
         ComResult::from_fn(|| self.resources.mapping(map)?.read(output))
     }
     fn write_map(&mut self, map: ComMut<'_, IGpuMappingAbi>, input: NcCopyFromBufferOffset<'_, u8>) -> ComResult<(), NcStatus> {
-        #[cfg(not(feature = "extended-rendering"))]
-        {
-            let _ = (map, input);
-            ComResult::Err(RENDER_E_UNSUPPORTED)
-        }
-        #[cfg(feature = "extended-rendering")]
         ComResult::from_fn(|| self.resources.mapping(map.as_com_ref())?.write(input))
     }
     fn flush_map(&mut self, map: ComMut<'_, IGpuMappingAbi>, offset: u64, byte_len: u64) -> ComResult<(), NcStatus> {
-        #[cfg(not(feature = "extended-rendering"))]
-        {
-            let _ = (map, offset, byte_len);
-            ComResult::Err(RENDER_E_UNSUPPORTED)
-        }
-        #[cfg(feature = "extended-rendering")]
         ComResult::from_fn(|| self.resources.mapping(map.as_com_ref())?.flush(offset, byte_len))
     }
     fn end_map(&mut self, map: ComMut<'_, IGpuMappingAbi>) -> ComResult<(), NcStatus> {
-        #[cfg(not(feature = "extended-rendering"))]
-        {
-            let _ = (map,);
-            ComResult::Err(RENDER_E_UNSUPPORTED)
-        }
-        #[cfg(feature = "extended-rendering")]
         ComResult::from_fn(|| {
             // Expire the token before any fallible selection or version admission.
             let mapping = self.resources.take_mapping(map.as_com_ref())?;
@@ -853,12 +770,6 @@ impl<B: NativeResources, D: Driver<B>> IRenderEncoder for Device<B, D> {
         })
     }
     fn cancel_map(&mut self, map: ComMut<'_, IGpuMappingAbi>) -> ComResult<(), NcStatus> {
-        #[cfg(not(feature = "extended-rendering"))]
-        {
-            let _ = (map,);
-            ComResult::Err(RENDER_E_UNSUPPORTED)
-        }
-        #[cfg(feature = "extended-rendering")]
         ComResult::from_fn(|| self.resources.take_mapping(map.as_com_ref()).map(drop))
     }
 }

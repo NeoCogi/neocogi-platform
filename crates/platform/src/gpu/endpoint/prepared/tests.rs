@@ -198,7 +198,6 @@ fn closure_precedes_target_mismatch_in_either_order() {
 
 /// Frame counters are local to recording. Replaying the same sealed block on
 /// a submission consumes its full share of both limits on every occurrence.
-#[cfg(feature = "extended-rendering")]
 #[test]
 fn replay_counts_draws_and_elements_including_implicit_clears() {
     let mut device = fixture();

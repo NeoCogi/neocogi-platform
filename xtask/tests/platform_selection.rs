@@ -66,6 +66,7 @@ fn switches(split: bool) {
         task.args(["build", "--dynamic", "--offline", "--backend", backend]);
         run(&mut for_target(task));
         assert!(fs::read(&source).unwrap() == fs::read(&staged).unwrap(), "wrong deployment for {backend}");
+        assert!(profile.join("gallery").is_file(), "the gallery ships in every deployment");
         for provider in ["nc_serialization", "nc_viewer", "nc_gltf", "nc_scene_ncb"] {
             assert!(profile.join(format!("lib/lib{provider}.so")).is_file());
         }
@@ -129,20 +130,6 @@ fn switches(split: bool) {
     app();
     assert!(staged.exists(), "compilation cannot retire a deployment");
     stage("glow");
-    // A full dynamic deployment and a standalone switch must agree even when
-    // Cargo reuses the requested provider from the other private profile.
-    let extended = profile_dir(&target.join(".neocogi-platform/extended-rendering")).join(provider);
-    for operation in ["build", "stage-platform"] {
-        let mut task = command(env!("CARGO_BIN_EXE_xtask"));
-        task.args([operation, "--extended-rendering", "--offline", "--backend", "glow"]);
-        if operation == "build" {
-            task.arg("--dynamic");
-        }
-        run(&mut for_target(task));
-        assert!(fs::read(&extended).unwrap() == fs::read(&staged).unwrap());
-        assert!(!direct.exists());
-        stage("glow");
-    }
     stage("vulkan");
     assert!(!direct.exists());
     // An independent Cargo invocation must still produce its normal output. Neither

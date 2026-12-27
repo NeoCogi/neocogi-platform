@@ -16,8 +16,8 @@ work outside a workspace without Cargo discovery.
 
 | Command | Behavior |
 | --- | --- |
-| `cargo xtask build --backend glow [--dynamic] [--profile dev] [--target TRIPLE] [--shader-python] [--extended-rendering] [--offline]` | Build all native applications, then deploy their target plugins, local artwork and optional shared Platform. Repeats deployment on cached builds. [Output selection](../docs/contracts/NATIVE_LAYOUT.md#output-selection) includes detached exports. |
-| `cargo xtask stage-platform --backend glow [--profile dev] [--target TRIPLE] [--shader-python] [--extended-rendering] [--offline]` | Build and install the selected Glow, Vulkan or WGPU Platform from Cargo's reported shared library. Use the application's profile and target. Repeat to switch backends or restore a missing library. See [deployment and output selection](../docs/contracts/NATIVE_LAYOUT.md). |
+| `cargo xtask build --backend glow [--dynamic] [--profile dev] [--target TRIPLE] [--shader-python] [--offline]` | Build all native applications, then deploy their target plugins, local artwork and optional shared Platform. Repeats deployment on cached builds. [Output selection](../docs/contracts/NATIVE_LAYOUT.md#output-selection) includes detached exports. |
+| `cargo xtask stage-platform --backend glow [--profile dev] [--target TRIPLE] [--shader-python] [--offline]` | Build and install the selected Glow, Vulkan or WGPU Platform from Cargo's reported shared library. Use the application's profile and target. Repeat to switch backends or restore a missing library. See [deployment and output selection](../docs/contracts/NATIVE_LAYOUT.md). |
 | `cargo xtask profile-shaders --backend vulkan --output DIR [--reference DIR] [--perf] [--intel-stats]` | Validate every production shader and aggregate workload, build the normal min-size library and applications, then measure repeated fixed-frame native runs. Retains artifacts, raw logs and a JSON report outside Cargo's build directories. |
 | `cargo xtask fetch-gltf-examples [--output DIR]` | Download the pinned models/HDR over Rust HTTPS, verify SHA-256, then atomically install each file. All three destinations must be missing or regular files before fetching. Move links and other entries aside first. Verified regular files need no network. |
 | `cargo xtask check-packages [--offline] [--allow-dirty] [--stable-toolchain stable]` | Construct and inspect the three release archives, extract outside the checkout, and test them with an independent deployment task, two generated COM consumers and a dynamically loaded platform library. Never publishes. |
@@ -27,10 +27,8 @@ work outside a workspace without Cargo discovery.
 | `cargo xtask local-sources --platform CHECKOUT` | Print a temporary Cargo patch overlay for published libraries without modifying manifests, lockfiles or global configuration. |
 
 The two native deployment commands share a private Platform build cache in
-`<target-dir>/.neocogi-platform/`. With `--extended-rendering`, they select the
-`extended-rendering/` subdirectory and enable the feature on Platform. A static
-application forwards the feature. A dynamic application retains its normal feature
-set and discovers support at runtime. Use the library under the application's
+`<target-dir>/.neocogi-platform/`. All backends include the full renderer and gallery.
+The Python shader frontend remains optional via `--shader-python`. Use the library under the application's
 `lib/` directory for launch and packaging. A direct Cargo build of
 `neocogi-platform-dylib` still produces its usual profile-level library.
 
@@ -102,7 +100,7 @@ record. Each `SIMD… shader:` summary must give unsigned 32-bit width,
 instruction count and `spills:fills` values. Incomplete summaries fail with
 application, stage, raw log path and line, even alongside valid records. These are qualification gates for the shipped
 workloads, not universal limits on accepted user shaders. The complete Vulkan
-library must remain below 524,288 bytes by default or 600,000 bytes with
+library must remain below 768 KiB (786,432 bytes) with or without
 `shader-python`. Other vendors should use their native
 shader profiler and retain equivalent evidence.
 

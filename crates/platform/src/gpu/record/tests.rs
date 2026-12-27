@@ -1066,7 +1066,6 @@ fn sampled_and_uniform_versions_are_captured_per_draw() {
     device.draw_geometry(view.as_com_mut(), geometry.as_com_ref(), 0, 1).into_result().unwrap();
     device.draw_geometry(view.as_com_mut(), geometry.as_com_ref(), 0, 1).into_result().unwrap();
     crate::gpu::testing::write_pixels(&mut device, texture.as_com_mut(), Rect { x: 0, y: 0, width: 1, height: 1 }, &[0; 4]).unwrap();
-    #[cfg(feature = "extended-rendering")]
     device
         .bind_texture(
             view.as_com_mut(),
@@ -1093,7 +1092,6 @@ fn sampled_and_uniform_versions_are_captured_per_draw() {
     let [Command::Draw(first), Command::Draw(repeat), Command::Draw(last)] = &block.commands()[1..] else {
         panic!("expected three sampled draws after depth initialization")
     };
-    #[cfg(feature = "extended-rendering")]
     {
         let blocks = [first, repeat, last].map(|draw| {
             assert_eq!(draw.uniforms.len(), 2);
@@ -1159,7 +1157,7 @@ fn pending_draw_capacity_tracks_the_selected_binding_kinds() {
             + size_of::<VertexBinding<Backend>>()
             + usize::from(uniform) * size_of::<UniformBinding<Backend>>()
             + usize::from(sampled) * size_of::<SampledBinding<Backend>>()
-            + usize::from(sampled && cfg!(feature = "extended-rendering")) * size_of::<UniformBinding<Backend>>();
+            + usize::from(sampled) * size_of::<UniformBinding<Backend>>();
         let exact = baseline + draw as u64;
         for short in [false, true] {
             let (_controller, factory) = resource_group(
@@ -1802,7 +1800,6 @@ impl<B: NativeResources> RenderState<B> {
 /// The recording did not retain the public handles. A map created after binding
 /// must block draws through both retained geometry and weak instance slots.
 #[test]
-#[cfg(feature = "extended-rendering")]
 fn map_after_binding_excludes_geometry_and_instances() {
     for map_instance in [false, true] {
         let mut device = new_device(ComArc::new(
@@ -1858,7 +1855,6 @@ fn map_after_binding_excludes_geometry_and_instances() {
 
 /// Ten thousand draws reuse one compiled strip. Its command keeps its old
 /// count even when a later edit joins the segments of the same geometry.
-#[cfg(feature = "extended-rendering")]
 #[test]
 fn strip_admission_charges_input_and_never_rechecks_indices() {
     let mut device = Fixture::new(crate::gpu::testing::Core::new()).unwrap();
@@ -1918,7 +1914,6 @@ fn strip_admission_charges_input_and_never_rechecks_indices() {
 
 /// Reuse the ramp by complete input range. Changing first must also change
 /// the generated vertex IDs. Direct draws reject a restart-enabled pipeline.
-#[cfg(feature = "extended-rendering")]
 #[test]
 fn procedural_fans_preserve_first_and_reject_mismatched_assembly() {
     let mut device = Fixture::new(crate::gpu::testing::Core::new()).unwrap();
@@ -1996,7 +1991,6 @@ fn procedural_fans_preserve_first_and_reject_mismatched_assembly() {
 
 /// Native list assembly and CPU expansion must reject the same instance
 /// overrun, including when no primitive survives the segment boundary.
-#[cfg(feature = "extended-rendering")]
 #[test]
 fn all_marker_and_incomplete_ranges_still_require_instance_capacity() {
     let mut device = Fixture::new(crate::gpu::testing::Core::new()).unwrap();
@@ -2065,7 +2059,6 @@ fn all_marker_and_incomplete_ranges_still_require_instance_capacity() {
 
 /// Exercise prefix growth, byte offsets, aliased slots and a same-address
 /// dynamic edit. A previous draw must retain its exact converted records.
-#[cfg(feature = "extended-rendering")]
 #[test]
 fn converted_instance_streams_cache_only_matching_revisions_and_spans() {
     use crate::gpu::vertex::DIRECT_INSTANCE;
@@ -2198,7 +2191,6 @@ fn converted_instance_streams_cache_only_matching_revisions_and_spans() {
 
 /// Keep the pipeline and mesh live. Retiring a converted draw must leave
 /// room for unrelated bytes immediately after each successful source edit.
-#[cfg(feature = "extended-rendering")]
 #[test]
 fn failed_conversion_and_replaced_revisions_release_the_cache_budget() {
     use GpuBufferUpdate as U;
@@ -2403,11 +2395,6 @@ fn sampler_state_validation_precedes_registration() {
     let (_controller, factory) = resource_group(&mut device, RenderGroupLimits::default());
     let default = GpuSamplerDesc::default();
     let mut create = |desc| device.create_sampler(factory.as_com_ref(), desc).into_result().map(drop);
-    let extended = if cfg!(feature = "extended-rendering") {
-        Ok(())
-    } else {
-        Err(RENDER_E_UNSUPPORTED)
-    };
     for min_filter in [GpuFilter::Nearest, GpuFilter::Linear] {
         for mag_filter in [GpuFilter::Nearest, GpuFilter::Linear] {
             for mipmap_filter in [GpuMipmapFilter::None, GpuMipmapFilter::Nearest, GpuMipmapFilter::Linear] {
@@ -2417,7 +2404,7 @@ fn sampler_state_validation_precedes_registration() {
                     mipmap_filter,
                     ..default
                 };
-                assert_eq!(create(d), if mipmap_filter == GpuMipmapFilter::None { Ok(()) } else { extended });
+                assert_eq!(create(d), Ok(()));
                 for address_w in [GpuAddressMode::Clamp, GpuAddressMode::Repeat, GpuAddressMode::Mirror] {
                     assert_eq!(
                         create(GpuSamplerDesc {
@@ -2426,7 +2413,7 @@ fn sampler_state_validation_precedes_registration() {
                             max_lod: -1.,
                             ..d
                         }),
-                        extended
+                        Ok(())
                     );
                 }
             }
@@ -2438,7 +2425,7 @@ fn sampler_state_validation_precedes_registration() {
                 compare: ComOption::Some(GpuCompare(op)),
                 ..default
             }),
-            extended
+            Ok(())
         );
     }
     for malformed in [
@@ -2468,7 +2455,6 @@ fn sampler_state_validation_precedes_registration() {
 
 /// Valid sampler state can still conflict with the bound color format.
 /// The COM call rejects the view immediately, even if no draw follows.
-#[cfg(feature = "extended-rendering")]
 #[test]
 fn color_texture_rejects_incompatible_sampler() {
     let default = GpuSamplerDesc::default();
@@ -2495,7 +2481,6 @@ fn color_texture_rejects_incompatible_sampler() {
 }
 
 /// Give each invalid pair a fresh view and check its terminal state.
-#[cfg(feature = "extended-rendering")]
 fn rejects_sampler(format: GpuTextureFormat, state: GpuSamplerDesc) {
     let mut device = new_device(ComArc::new(
         neocogi_platform::render::compiler::CompilerObject::new(neocogi_platform::render::shader::ShaderTarget::Wgsl).unwrap(),
@@ -2553,8 +2538,6 @@ fn texture_view_validation_at_bind() {
         (GpuTextureView::level(1), NC_E_OUT_OF_RANGE),
         (GpuTextureView::level(u32::MAX), NC_E_OUT_OF_RANGE),
         (GpuTextureView { swizzle: [GpuSwizzle(6); 4], ..default }, NC_E_INVALID_TAG),
-        #[cfg(not(feature = "extended-rendering"))]
-        (GpuTextureView { swizzle: [GpuSwizzle::One; 4], ..default }, RENDER_E_UNSUPPORTED),
     ] {
         if error != RENDER_E_UNSUPPORTED {
             assert_eq!(selection.validate(desc), Err(error));
@@ -2584,7 +2567,6 @@ fn texture_view_validation_at_bind() {
 
 /// No intervening resource call should be needed to collect a dropped
 /// registration before a selected backing can reserve its bytes.
-#[cfg(feature = "extended-rendering")]
 #[test]
 fn mip_selection_reclaims_dropped_registrations_on_draw() {
     check_selection_charge(GpuTextureFormat::Rgba8Unorm, 4);
@@ -2592,7 +2574,6 @@ fn mip_selection_reclaims_dropped_registrations_on_draw() {
 }
 
 /// Test one direct or expanded view with exactly one texel.
-#[cfg(feature = "extended-rendering")]
 fn check_selection_charge(format: GpuTextureFormat, reservation: u64) {
     let mut device = Fixture::new(crate::gpu::testing::Core::new()).unwrap();
     let limits = RenderGroupLimits {
@@ -2650,7 +2631,6 @@ fn check_selection_charge(format: GpuTextureFormat, reservation: u64) {
 
 /// Bind once, then change only the pipeline. A previously valid integer
 /// binding cannot satisfy the other signedness, even with zero instances.
-#[cfg(feature = "extended-rendering")]
 #[test]
 fn integer_texture_bindings_follow_pipeline_switches() {
     let mut device = Fixture::new(crate::gpu::testing::Core::new()).unwrap();
@@ -2734,8 +2714,6 @@ fn query_scopes_check_authority_balance_and_cleanup() {
             .into_result();
         if case == 2 {
             assert_eq!(first, Err(neocogi_com_sdk::NC_E_INVALID_TAG));
-        } else if !cfg!(feature = "extended-rendering") {
-            assert_eq!(first, Err(RENDER_E_UNSUPPORTED));
         } else if case < 2 {
             assert_eq!(first, Err([RENDER_E_PERMISSION, NC_E_OUT_OF_RANGE][case]));
         } else {

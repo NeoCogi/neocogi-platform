@@ -76,12 +76,12 @@ const KEYWORDS: &[&str] = &[
 fn keywords_are_sorted_and_unique() {
     assert!(KEYWORDS.windows(2).all(|w| w[0] < w[1]));
     assert!(KEYWORDS.iter().all(|word| reserved(word)));
-    assert_eq!(reserved("discard"), cfg!(feature = "extended-rendering"));
+    assert!(reserved("discard"));
 }
 
 /// Reject reserved words when parsing user identifiers.
 fn reserved(word: &str) -> bool {
-    if cfg!(feature = "extended-rendering") && word == "discard" {
+    if word == "discard" {
         return true;
     }
     KEYWORDS.binary_search(&word).is_ok()
@@ -209,7 +209,6 @@ impl<'a> Parser<'a> {
     /// builtin[T, NAME] and location[T, N, MODE?, SAMPLING?] are Python-style annotations.
     fn annotation(&mut self) -> Result<Vec<Node<'a>>, Diagnostic> {
         let token = self.token();
-        #[cfg(feature = "extended-rendering")]
         if let Kind::Word(mode @ ("out" | "inout")) = token.kind
             && self.tokens.get(self.cursor + 1).is_some_and(|t| t.kind == Kind::Symbol("["))
         {
@@ -274,7 +273,6 @@ impl<'a> Parser<'a> {
             declarations.push(declaration);
             self.lines();
         }
-        #[cfg(feature = "extended-rendering")]
         locals::module(&mut declarations[1..])?;
         Node::form(0, declarations)
     }
@@ -328,7 +326,7 @@ impl<'a> Parser<'a> {
         values.push(self.attribute_argument()?);
         self.expect(Kind::Symbol(","), "expected ',' before resource slot")?;
         values.push(self.attribute_argument()?);
-        if cfg!(feature = "extended-rendering") && kind != "uniform" && self.take(Kind::Symbol(",")) {
+        if kind != "uniform" && self.take(Kind::Symbol(",")) {
             values.push(self.attribute_argument()?);
         }
         self.expect(Kind::Symbol("]"), "expected ']' after resource annotation")?;
@@ -359,12 +357,6 @@ impl<'a> Parser<'a> {
             vec![Node::word(offset, "void")]
         };
         let body = self.suite()?;
-        #[cfg(not(feature = "extended-rendering"))]
-        let body = {
-            let mut body = body;
-            locals::resolve(&mut body, &parameters)?;
-            body
-        };
         let mut values = vec![name, Node::form(offset, parameters)?, form(offset, "returns", result)?];
         values.extend(body);
         form(offset, stage, values)
@@ -402,7 +394,6 @@ impl<'a> Parser<'a> {
                 values.extend(self.suite()?);
                 Ok(vec![form(token.offset, "while", values)?])
             }
-            #[cfg(feature = "extended-rendering")]
             Kind::Word("discard") => {
                 self.next();
                 self.expect(Kind::Newline, "discard takes no operands")?;
@@ -421,7 +412,6 @@ impl<'a> Parser<'a> {
             }
             _ => {
                 let target = self.expression(0)?;
-                #[cfg(feature = "extended-rendering")]
                 if self.token().kind == Kind::Newline && target.list().ok().and_then(|v| v.first()).and_then(|n| n.atom().ok()) == Some("$call") {
                     self.next();
                     return Ok(vec![target]);

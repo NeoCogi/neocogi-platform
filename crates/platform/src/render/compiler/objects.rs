@@ -45,7 +45,6 @@ struct Selected {
     /// Stage validated before the first writer call.
     stage: GpuShaderStage,
     /// Exact logical storage of decoded rows, excluding compiler scratch.
-    #[cfg(feature = "extended-rendering")]
     program_bytes: u32,
     /// Original code quota in bytes.
     available: usize,
@@ -97,25 +96,13 @@ impl CompilerObject {
         let prepared = super::prepare(stage, source, entry, usize::try_from(request.max_output_bytes).unwrap_or(usize::MAX))?;
         let view = prepared.view(stage, entry)?;
         let reflection = Reflection::read(view)?;
-        #[cfg(feature = "extended-rendering")]
         let program_bytes = u32::try_from(view.header().storage()?.decoded_bytes).map_err(|_| NC_E_OUT_OF_RANGE)?;
         let available = prepared.available;
         let program: ComArc<IShaderProgramV2Abi> = ComArc::try_new(prepared.program)?;
-        let selected = Selected {
-            program,
-            stage,
-            available,
-            #[cfg(feature = "extended-rendering")]
-            program_bytes,
-        };
+        let selected = Selected { program, stage, available, program_bytes };
         let shader = self.emit(&selected, reflection, entry, Request::standalone(), available)?;
-        #[cfg(feature = "extended-rendering")]
         let retained = Retained::new(selected, self.writer.clone(), &shader);
-        Ok(Exports::new(
-            shader,
-            #[cfg(feature = "extended-rendering")]
-            retained,
-        )?)
+        Ok(Exports::new(shader, retained)?)
     }
 
     /// The first emission and every specialization cross the same bounded
@@ -254,7 +241,6 @@ enum Outcome {
 /// Independent immutable code exports and typed collections, each stored once.
 struct Exports {
     /// Original checked program and writer, only for builds that support linking.
-    #[cfg(feature = "extended-rendering")]
     retained: Box<Retained>,
     /// Required identity derived from the selected typed artifact.
     header: ShaderHeader,
@@ -275,7 +261,7 @@ struct Exports {
 }
 impl Exports {
     /// Moves plain outputs into independent SDK-owned exports before publishing the report.
-    fn new(shader: Shader, #[cfg(feature = "extended-rendering")] retained: Box<Retained>) -> Result<Self, NcStatus> {
+    fn new(shader: Shader, retained: Box<Retained>) -> Result<Self, NcStatus> {
         let locations = |values: Vec<neocogi_platform_contracts::render::shader::IoLocation>, direction| -> Result<ComArc<IShaderLocationsAbi>, NcStatus> {
             let items = values
                 .into_iter()
@@ -336,16 +322,13 @@ impl Exports {
             reads_point_coord: shader.reads_point_coord,
             reads_depth_range: shader.reads_depth_range,
             revision: PROGRAM_REVISION,
-            #[cfg(feature = "extended-rendering")]
             program_bytes: retained.program_bytes(),
-            #[cfg(not(feature = "extended-rendering"))]
-            program_bytes: 0,
+
             stage: shader.stage,
             target: shader.code.target(),
         };
         Ok(Self {
             header,
-            #[cfg(feature = "extended-rendering")]
             retained,
             entry: NcString::from_string(shader.entry),
             code: export_code(shader.code)?,
@@ -372,9 +355,7 @@ impl Report {
         }
     }
 }
-#[cfg(feature = "extended-rendering")]
 mod specialization;
-#[cfg(feature = "extended-rendering")]
 use specialization::Retained;
 
 impl IShaderCompilation for Report {
@@ -387,17 +368,11 @@ impl IShaderCompilation for Report {
     ) -> ComResult<ComArc<IShaderVariantAbi>, NcStatus> {
         ComResult::from_fn(|| {
             let exports = self.exports()?;
-            #[cfg(feature = "extended-rendering")]
-            return exports.retained.specialize(
+            exports.retained.specialize(
                 exports.header.target,
                 Request::read(request, &assignments, &captures)?,
                 usize::try_from(max_code_bytes).unwrap_or(usize::MAX),
-            );
-            #[cfg(not(feature = "extended-rendering"))]
-            {
-                let _ = (exports, request, assignments, captures, max_code_bytes);
-                Err(RENDER_E_UNSUPPORTED)
-            }
+            )
         })
     }
     fn status(&self) -> ComResult<i32, NcStatus> {

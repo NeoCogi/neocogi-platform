@@ -22,7 +22,6 @@ struct Resolver {
 
 /// Collect helper write positions before resolving any local. Callers can
 /// precede definitions, so a single source-order pass would miss writes.
-#[cfg(feature = "extended-rendering")]
 pub(super) fn module(declarations: &mut [Node<'_>]) -> Result<(), Diagnostic> {
     let mut outputs = HashMap::new();
     for declaration in declarations.iter() {
@@ -53,7 +52,6 @@ pub(super) fn module(declarations: &mut [Node<'_>]) -> Result<(), Diagnostic> {
 
 /// Qualified parameters already have private mutable storage when the
 /// checker opens the helper. Ordinary Python parameter writes need a copy.
-#[cfg(feature = "extended-rendering")]
 fn writable(parameter: &Node<'_>) -> bool {
     parameter
         .list()
@@ -64,11 +62,7 @@ fn writable(parameter: &Node<'_>) -> bool {
 }
 
 /// Lower ordinary assignments to declarations or stores, then mark only written locals mutable.
-pub(super) fn resolve<'a>(
-    body: &mut Vec<Node<'a>>,
-    parameters: &[Node<'a>],
-    #[cfg(feature = "extended-rendering")] outputs: &HashMap<String, u16>,
-) -> Result<(), Diagnostic> {
+pub(super) fn resolve<'a>(body: &mut Vec<Node<'a>>, parameters: &[Node<'a>], outputs: &HashMap<String, u16>) -> Result<(), Diagnostic> {
     let mut resolver = Resolver {
         scopes: vec![
             parameters
@@ -78,11 +72,7 @@ pub(super) fn resolve<'a>(
         ],
         written: Vec::new(),
     };
-    resolver.block(
-        body,
-        #[cfg(feature = "extended-rendering")]
-        outputs,
-    )?;
+    resolver.block(body, outputs)?;
     // Marking is a single read-only pass after resolution. Sort once to
     // retain logarithmic membership checks without a second name map.
     resolver.written.sort_unstable();
@@ -90,7 +80,6 @@ pub(super) fn resolve<'a>(
     mark(body, &resolver.written)?;
     let mut copies = Vec::new();
     for (index, parameter) in parameters.iter().enumerate() {
-        #[cfg(feature = "extended-rendering")]
         if writable(parameter) {
             continue;
         }
@@ -132,7 +121,6 @@ impl Resolver {
     }
     /// Subscripts, eager operands and nested calls may all write through
     /// arguments. Inspect only expressions owned by the current scope.
-    #[cfg(feature = "extended-rendering")]
     fn calls(&mut self, nodes: &[Node<'_>], outputs: &HashMap<String, u16>) -> Result<(), Diagnostic> {
         if nodes.first().and_then(|n| n.atom().ok()) == Some("$call")
             && let Some(name) = nodes.get(1).and_then(|n| n.atom().ok())
@@ -165,14 +153,13 @@ impl Resolver {
         Ok(())
     }
     /// Every nested branch/loop owns a new scope, matching the existing typed IR contract.
-    fn block(&mut self, statements: &mut [Node<'_>], #[cfg(feature = "extended-rendering")] outputs: &HashMap<String, u16>) -> Result<(), Diagnostic> {
+    fn block(&mut self, statements: &mut [Node<'_>], outputs: &HashMap<String, u16>) -> Result<(), Diagnostic> {
         self.scopes.push(HashMap::new());
         for statement in statements {
             let offset = statement.offset;
             let Value::List(values) = &mut statement.value else {
                 unreachable!("parser emits statement forms")
             };
-            #[cfg(feature = "extended-rendering")]
             if !outputs.is_empty() {
                 // Only the condition is in this lexical scope. Resolve
                 // nested statements when their own block is entered.
@@ -211,18 +198,10 @@ impl Resolver {
                 "if" => {
                     for branch in &mut values[2..] {
                         let Value::List(block) = &mut branch.value else { unreachable!() };
-                        self.block(
-                            &mut block[1..],
-                            #[cfg(feature = "extended-rendering")]
-                            outputs,
-                        )?;
+                        self.block(&mut block[1..], outputs)?;
                     }
                 }
-                "while" => self.block(
-                    &mut values[2..],
-                    #[cfg(feature = "extended-rendering")]
-                    outputs,
-                )?,
+                "while" => self.block(&mut values[2..], outputs)?,
                 _ => {}
             }
         }
@@ -257,13 +236,7 @@ fn mark(statements: &mut [Node<'_>], written: &[usize]) -> Result<(), Diagnostic
 fn generated_copies_count_before_duplicate_parameter_diagnostics() {
     let parameter = Node::form(0, vec![Node::word(0, "x"), Node::word(2, "f32")]).unwrap();
     let mut body = vec![form(8, "$assign", vec![Node::word(8, "x"), Node::word(12, "1.0")]).unwrap()];
-    resolve(
-        &mut body,
-        &[parameter.clone(), parameter],
-        #[cfg(feature = "extended-rendering")]
-        &HashMap::new(),
-    )
-    .unwrap();
+    resolve(&mut body, &[parameter.clone(), parameter], &HashMap::new()).unwrap();
     assert_eq!(body.len(), 3);
     for (i, copy) in body[..2].iter().enumerate() {
         let nodes = copy.list().unwrap();

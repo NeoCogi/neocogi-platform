@@ -41,13 +41,9 @@ use neocogi_platform::render::{abi::Size};
 use crate::gpu::resource::BackingCharge;
 use neocogi_platform::render::prelude::*;
 use crate::gpu::native_window::NativeWindow;
-#[cfg(feature = "extended-rendering")]
 mod completion;
-#[cfg(feature = "extended-rendering")]
 pub(crate) use completion::CompletionFence;
-#[cfg(feature = "extended-rendering")]
 mod queries;
-#[cfg(feature = "extended-rendering")]
 pub(crate) use queries::QueryPool;
 mod generic;
 pub use generic::{Backend, PreparedBlock};
@@ -62,32 +58,26 @@ pub struct Core {
     /// Native submission queue belongs to the same compatible device instance.
     queue: wgpu::Queue,
     /// Public shader slots from the granted device descriptor.
-    #[cfg(feature = "extended-rendering")]
     bindings: crate::render::shader::BindingLimits,
     /// The chosen HAL determines which vertex supplies a flat varying.
-    #[cfg(feature = "extended-rendering")]
     first_provoking: bool,
     /// Distinct color write masks require independent blend support.
-    #[cfg(feature = "extended-rendering")]
     independent_blend: bool,
     /// CPU-authored depth needs a legal upload and both sampling modes.
-    #[cfg(feature = "extended-rendering")]
     depth_copies: bool,
     /// Native loss or uncertain initialization submission permanently invalidates this compatible core.
     unavailable: Arc<AtomicBool>,
 }
 /// The GL adapter uses its native last vertex. Other native wgpu backends
 /// take the first vertex of a list. Freeze this with the actual device.
-#[cfg(feature = "extended-rendering")]
 fn first_provoking(backend: wgpu::Backend) -> bool {
     backend != wgpu::Backend::Gl
 }
 
 /// Reserve binding 12 and its buffer budget in both stage-local uniform
 /// groups. Texture pairs occupy two successive binding indices.
-#[cfg(feature = "extended-rendering")]
 fn binding_limits(l: &wgpu::Limits, backend: wgpu::Backend) -> crate::render::shader::BindingLimits {
-    let profile = crate::render::shader::BindingLimits::profile(true);
+    let profile = crate::render::shader::BindingLimits::MAX;
     // wgpu-hal 30's GLES binding map and command state each have sixteen
     // combined texture and sampler slots. They use linear pipeline indices
     // even when both stages declare disjoint bind groups. The advertised
@@ -137,13 +127,9 @@ impl Core {
         let signal = unavailable.clone();
         device.set_device_lost_callback(move |_, _| signal.store(true, Ordering::Release));
         Rc::new(Self {
-            #[cfg(feature = "extended-rendering")]
             first_provoking: first_provoking(device.adapter_info().backend),
-            #[cfg(feature = "extended-rendering")]
             independent_blend: _flags.contains(wgpu::DownlevelFlags::INDEPENDENT_BLEND),
-            #[cfg(feature = "extended-rendering")]
             depth_copies: _flags.contains(wgpu::DownlevelFlags::DEPTH_TEXTURE_AND_BUFFER_COPIES | wgpu::DownlevelFlags::COMPARISON_SAMPLERS),
-            #[cfg(feature = "extended-rendering")]
             bindings: binding_limits(&device.limits(), device.adapter_info().backend),
             device,
             queue,
@@ -195,7 +181,6 @@ impl Core {
 /// Sender-free owned retirement packet; no logical source, public COM image or driver back-edge.
 pub struct ImageAllocation {
     /// Preserve the storage encoding when the host exports a rendered image.
-    #[cfg(feature = "extended-rendering")]
     format: crate::gpu::abi::GpuTextureFormat,
     /// Actual compatible native device lifetime.
     core: Rc<Core>,
@@ -235,13 +220,10 @@ pub struct Output {
     /// Exact native pixels, retained independently of any public image or driver facade.
     image: Rc<Image>,
     /// An explicit non-default selection includes all occupied images.
-    #[cfg(feature = "extended-rendering")]
     colors: Option<Box<crate::gpu::blit::AttachmentSet<Image>>>,
     /// Only a presentation intermediate uses the configured depth view.
-    #[cfg(feature = "extended-rendering")]
     window_depth: bool,
 }
-#[cfg(feature = "extended-rendering")]
 impl Output {
     /// Snapshot private candidates in fragment location order.
     pub(crate) fn images(&self) -> crate::gpu::blit::PassImages<Image> {
@@ -251,13 +233,11 @@ impl Output {
 impl Output {
     /// The signature must agree during both pipeline preparation and replay.
     fn signature(&self) -> generic::Signature {
-        #[cfg(feature = "extended-rendering")]
         if let Some(set) = &self.colors {
             let colors = set.images.each_ref().map(|image| image.as_ref().map(|image| image._texture.format()));
             let depth = set.depth.as_ref().map(|d| d.image._texture.format());
             return generic::Signature { colors, depth, samples: set.samples };
         }
-        #[cfg(feature = "extended-rendering")]
         if self.window_depth {
             return generic::Signature::single(self.image._texture.format(), true);
         }
@@ -341,7 +321,6 @@ pub struct WgpuRenderer {
     _window: NativeWindow,
 }
 /// The same format table controls admission and public presentation metadata.
-#[cfg(feature = "extended-rendering")]
 fn presentation_color(format: wgpu::TextureFormat) -> Option<crate::gpu::abi::GpuTargetFormat> {
     use crate::gpu::abi::{GpuTargetFormat as T, GpuTextureFormat as F};
     Some(match format {
@@ -356,7 +335,6 @@ fn presentation_color(format: wgpu::TextureFormat) -> Option<crate::gpu::abi::Gp
 }
 
 /// Direct copies need configured surface usage and an exact four-byte format.
-#[cfg(feature = "extended-rendering")]
 fn direct_capture(format: wgpu::TextureFormat, usage: wgpu::TextureUsages) -> bool {
     use wgpu::TextureFormat::*;
     usage.contains(wgpu::TextureUsages::COPY_SRC) && matches!(format, Bgra8Unorm | Bgra8UnormSrgb | Rgba8Unorm | Rgba8UnormSrgb)
@@ -368,7 +346,6 @@ fn surface_format(formats: &[wgpu::TextureFormat]) -> Result<wgpu::TextureFormat
     let preferred = formats.first().copied().ok_or("surface advertises no color formats")?;
     let partner = preferred.remove_srgb_suffix();
     let mut compatible = formats.iter().copied().filter(|format| {
-        #[cfg(feature = "extended-rendering")]
         if presentation_color(*format).is_none() {
             return false;
         }
@@ -384,7 +361,6 @@ fn surface_format(formats: &[wgpu::TextureFormat]) -> Result<wgpu::TextureFormat
 impl WgpuRenderer {
     /// Report exactly the configured surface format. The depth allocation
     /// uses wgpu's opaque Depth24Plus contract.
-    #[cfg(feature = "extended-rendering")]
     pub(crate) fn presentation_info(&self, size: Size) -> Result<crate::gpu::abi::GpuTargetInfo, neocogi_com_sdk::NcStatus> {
         use crate::gpu::abi::{GpuTargetFormat as T, RENDER_E_UNSUPPORTED, RENDER_E_BACKEND};
         self.core.check().map_err(|_| RENDER_E_BACKEND)?;
@@ -508,14 +484,9 @@ impl WgpuRenderer {
 
         let (device, queue) = pollster::block_on(adapter.request_device(&wgpu::DeviceDescriptor {
             label: Some("neocogi.wgpu.device"),
-            required_features: if cfg!(feature = "extended-rendering") {
-                adapter.features() & (wgpu::Features::TEXTURE_COMPRESSION_ETC2 | wgpu::Features::DEPTH32FLOAT_STENCIL8)
-            } else {
-                wgpu::Features::empty()
-            },
+            required_features: adapter.features() & (wgpu::Features::TEXTURE_COMPRESSION_ETC2 | wgpu::Features::DEPTH32FLOAT_STENCIL8),
             required_limits: wgpu::Limits {
                 max_vertex_buffers: adapter.limits().max_vertex_buffers.min(16),
-                #[cfg(feature = "extended-rendering")]
                 max_uniform_buffers_per_shader_stage: adapter.limits().max_uniform_buffers_per_shader_stage.min(13),
                 ..wgpu::Limits::default()
             },
@@ -534,7 +505,6 @@ impl WgpuRenderer {
         // Retain the output transfer policy using a format the surface actually offers.
         let capabilities = surface.get_capabilities(&adapter);
         config.format = surface_format(&capabilities.formats)?;
-        #[cfg(feature = "extended-rendering")]
         if direct_capture(config.format, capabilities.usages) {
             config.usage |= wgpu::TextureUsages::COPY_SRC;
         }
@@ -570,7 +540,7 @@ impl WgpuRenderer {
         &self.core
     }
     /// Reconfigure the physical surface without a transfer source usage.
-    #[cfg(all(test, feature = "extended-rendering"))]
+    #[cfg(test)]
     pub(crate) fn force_render_only(&mut self) {
         let mut config = self.presentation.config().clone();
         config.usage = wgpu::TextureUsages::RENDER_ATTACHMENT;
@@ -581,7 +551,6 @@ impl WgpuRenderer {
 
     /// Keep the configured opaque depth view even when rendering color
     /// into a readable texture. Configuration never acquires a surface image.
-    #[cfg(feature = "extended-rendering")]
     pub(crate) fn create_window_target(&mut self, frame: FrameInfo, format: crate::gpu::abi::GpuTextureFormat) -> Result<Output, String> {
         let size = frame.dimensions();
         self.configure_surface(size.width as u32, size.height as u32).map_err(|e| e.to_string())?;
@@ -590,7 +559,6 @@ impl WgpuRenderer {
     }
 
     /// Prepare one native image in each selected format before submission.
-    #[cfg(feature = "extended-rendering")]
     pub(crate) fn create_attachments(&mut self, size: Size, init: crate::gpu::blit::PassInit<Image>) -> Result<Output, String> {
         let (image, set) = crate::gpu::blit::AttachmentSet::new(init, |format, samples| self.generic.color_image(size, format, samples))?;
         Ok(Output {
@@ -601,7 +569,6 @@ impl WgpuRenderer {
     }
 
     /// Pipeline cache keys include every active and missing location.
-    #[cfg(feature = "extended-rendering")]
     pub(crate) fn prepare_output_block(&mut self, block: &crate::gpu::record::Block<Backend>, output: &Output) -> Result<PreparedBlock, String> {
         self.generic.prepare_for(block, output.signature())
     }
@@ -627,7 +594,6 @@ impl WgpuRenderer {
     }
     /// Prepare the exact destination version, retaining uploads under the
     /// same completion rules as ordinary resource initialization.
-    #[cfg(feature = "extended-rendering")]
     pub(crate) fn prepare_transfer_buffer(&mut self, source: &crate::gpu::resource::BufferVersion<Backend>) -> std::result::Result<(), String> {
         self.generic.prepare_transfer_buffer(source)
     }
@@ -644,24 +610,12 @@ impl WgpuRenderer {
         self.commands.clear();
     }
     /// Owns WGPU diagnostics before publishing an output or presenting a native frame.
-    fn finish(
-        &mut self,
-        target: FrameTarget,
-        #[cfg(feature = "extended-rendering")] capture: Option<completion::Capture<'_>>,
-    ) -> Result<Option<Rc<Image>>, FrameError> {
+    fn finish(&mut self, target: FrameTarget, capture: Option<completion::Capture<'_>>) -> Result<Option<Rc<Image>>, FrameError> {
         self.core.check().map_err(FrameError::new)?;
         let core = self.core.clone();
         let mut present = None;
         let result = core
-            .scoped(|| {
-                self.finish_target(
-                    target,
-                    &mut present,
-                    #[cfg(feature = "extended-rendering")]
-                    capture,
-                )
-                .map_err(|error| error.to_string())
-            })
+            .scoped(|| self.finish_target(target, &mut present, capture).map_err(|error| error.to_string()))
             .map_err(FrameError::new)?;
         if let Some(frame) = present {
             self.present(frame)?;
@@ -697,7 +651,7 @@ impl WgpuRenderer {
         &mut self,
         target: FrameTarget,
         present: &mut Option<wgpu::SurfaceTexture>,
-        #[cfg(feature = "extended-rendering")] capture: Option<completion::Capture<'_>>,
+        capture: Option<completion::Capture<'_>>,
     ) -> Result<Option<Rc<Image>>, FrameError> {
         let view = match &target {
             FrameTarget::Window(frame) => frame.texture.create_view(&Default::default()),
@@ -713,12 +667,8 @@ impl WgpuRenderer {
         // Keep source copies and destination views aligned by location.
         // The render pass and every pipeline must have identical holes.
         let mut colors: [Option<wgpu::RenderPassColorAttachment<'_>>; 4] = Default::default();
-        #[cfg(feature = "extended-rendering")]
         let mut span = 1;
-        #[cfg(not(feature = "extended-rendering"))]
-        let span = 1;
         match &target {
-            #[cfg(feature = "extended-rendering")]
             FrameTarget::Texture(Output { colors: Some(set), .. }) => {
                 span = 0;
                 depth = set.depth.as_ref().map(|d| {
@@ -766,17 +716,12 @@ impl WgpuRenderer {
                 }
             }
             FrameTarget::Texture(output) => {
-                #[cfg(feature = "extended-rendering")]
                 {
                     depth = if output.window_depth {
                         Some((self.presentation.depth()?.view.clone(), wgpu::LoadOp::Clear(self.clear_depth), None))
                     } else {
                         None
                     };
-                }
-                #[cfg(not(feature = "extended-rendering"))]
-                {
-                    depth = None;
                 }
                 attachments.push(output.image.clone());
                 colors[0] = Some(color_attachment(&view, self.clear_color.map(f64::from), false));
@@ -787,7 +732,6 @@ impl WgpuRenderer {
             }
         }
         Self::record_commands(&self.generic, &self.commands, [self.width, self.height], &mut encoder, &colors[..span], depth)?;
-        #[cfg(feature = "extended-rendering")]
         if let Some(request) = &capture {
             let FrameTarget::Window(frame) = &target else {
                 return Err(FrameError::new("window capture requires a surface"));
@@ -799,12 +743,9 @@ impl WgpuRenderer {
             .generic
             .submit(Some(encoder.finish()), blocks, attachments, Vec::new())
             .map_err(FrameError::new)?;
-        #[cfg(feature = "extended-rendering")]
         if let Some(request) = capture {
             *request.output = Some(request.staging.map(self.core.clone(), index));
         }
-        #[cfg(not(feature = "extended-rendering"))]
-        let _ = index;
         match target {
             FrameTarget::Window(frame) => {
                 *present = Some(frame);
@@ -823,7 +764,6 @@ impl WgpuRenderer {
         colors: &[Option<wgpu::RenderPassColorAttachment<'_>>],
         depth: Option<PassDepth>,
     ) -> Result<(), FrameError> {
-        #[cfg(feature = "extended-rendering")]
         let queries = commands.iter().find_map(PreparedBlock::query_pool);
         // One pass preserves depth between draws and ordered views. Client regional clears
         // initialize only their own roots; they never become attachment-wide load operations.
@@ -845,10 +785,8 @@ impl WgpuRenderer {
                     None
                 },
                 timestamp_writes: None,
-                #[cfg(feature = "extended-rendering")]
                 occlusion_query_set: queries.map(|pool| &pool.set),
-                #[cfg(not(feature = "extended-rendering"))]
-                occlusion_query_set: None,
+
                 multiview_mask: None,
             });
             pass.set_scissor_rect(0, 0, width, height);
@@ -862,12 +800,10 @@ impl WgpuRenderer {
             // The GL backend can use a framebuffer blit at end of pass.
             // Neither a clipped final draw nor rasterizer discard may
             // restrict that resolve to the last command's scissor.
-            #[cfg(feature = "extended-rendering")]
             if colors.iter().flatten().any(|color| color.resolve_target.is_some()) {
                 pass.set_scissor_rect(0, 0, width, height);
             }
         }
-        #[cfg(feature = "extended-rendering")]
         if let Some(pool) = queries {
             pool.resolve(encoder);
         }
@@ -906,19 +842,12 @@ pub struct WgpuFrame<'a> {
 }
 impl WgpuFrame<'_> {
     /// Transfer an optional capture to the same terminal path as ordinary draws.
-    pub(crate) fn finish_frame(
-        mut self,
-        #[cfg(feature = "extended-rendering")] capture: Option<completion::Capture<'_>>,
-    ) -> Result<Option<Rc<Image>>, FrameError> {
+    pub(crate) fn finish_frame(mut self, capture: Option<completion::Capture<'_>>) -> Result<Option<Rc<Image>>, FrameError> {
         if let Some(error) = self.error.take() {
             return Err(error);
         }
         let target = self.target.take().expect("active frame has an explicit target");
-        self.backend.finish(
-            target,
-            #[cfg(feature = "extended-rendering")]
-            capture,
-        )
+        self.backend.finish(target, capture)
     }
 
     /// Retains realized blocks at their original painter positions without UI-specific batching.
@@ -940,10 +869,7 @@ impl RendererFrame for WgpuFrame<'_> {
     type Image = Rc<Image>;
     /// Submit the whole selected target and observe all native error scopes before presentation.
     fn finish(self) -> Result<Option<Rc<Image>>, FrameError> {
-        self.finish_frame(
-            #[cfg(feature = "extended-rendering")]
-            None,
-        )
+        self.finish_frame(None)
     }
 }
 impl Drop for WgpuFrame<'_> {
@@ -977,13 +903,7 @@ impl RendererBackend for WgpuRenderer {
         neocogi_platform::render::checked_rgba_len(size.width, size.height)?;
         self.generic
             .image(size, wgpu::TextureFormat::Rgba8Unorm, None, None, true)
-            .map(|image| Output {
-                image,
-                #[cfg(feature = "extended-rendering")]
-                colors: None,
-                #[cfg(feature = "extended-rendering")]
-                window_depth: false,
-            })
+            .map(|image| Output { image, colors: None, window_depth: false })
             .map_err(TextureError::backend)
     }
     /// Consumes only a compatible destination; a completed image cannot be passed here again.

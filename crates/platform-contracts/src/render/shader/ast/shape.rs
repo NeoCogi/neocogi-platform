@@ -62,7 +62,7 @@ impl Parents {
 }
 
 /// Check complete ownership before the type checker can index a child directly.
-pub(super) fn validate(t: &ProgramTables, h: &ProgramHeader, extended: bool) -> Result<()> {
+pub(super) fn validate(t: &ProgramTables, h: &ProgramHeader) -> Result<()> {
     let mut cursor = Cursor::default();
     let mut statements = Parents::new(t.statements.len())?;
     let mut expressions = Parents::new(t.expressions.len())?;
@@ -117,7 +117,7 @@ pub(super) fn validate(t: &ProgramTables, h: &ProgramHeader, extended: bool) -> 
                     block(else_block)?;
                 }
                 Call { function, args: list } => {
-                    require(extended && (function.index as usize) < index)?;
+                    require((function.index as usize) < index)?;
                     called[function.index as usize] = true;
                     for slot in span(list.first, list.count, args.clone())? {
                         operands.attach(slot, 1)?;
@@ -133,7 +133,7 @@ pub(super) fn validate(t: &ProgramTables, h: &ProgramHeader, extended: bool) -> 
                     root(condition)?;
                     block(body)?;
                 }
-                Discard => require(extended && h.stage == GpuShaderStage::Fragment)?,
+                Discard => require(h.stage == GpuShaderStage::Fragment)?,
                 Break | Continue => {}
             }
         }

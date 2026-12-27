@@ -26,7 +26,6 @@ pub(crate) fn create<B: crate::gpu::native::NativeResources>(
         if !value.value.is_finite() {
             return Err(NC_E_INVALID_ARG);
         }
-        #[cfg(feature = "extended-rendering")]
         if !B::sample_coverage(&domain.target.core) {
             return Err(RENDER_E_UNSUPPORTED);
         }
@@ -36,17 +35,11 @@ pub(crate) fn create<B: crate::gpu::native::NativeResources>(
         return Err(RENDER_E_UNSUPPORTED);
     }
     if let neocogi_com_sdk::ComOption::Some(stencil) = &mut info.stencil {
-        #[cfg(not(feature = "extended-rendering"))]
-        {
-            let _ = stencil;
-            return Err(RENDER_E_UNSUPPORTED);
-        }
-        #[cfg(feature = "extended-rendering")]
         checked_stencil(stencil, domain.target.has_stencil(), domain.permissions)?;
     }
     info.blend = checked_blend(info.blend)?;
     info.depth = checked_depth(info.depth, info.primitive.topology)?;
-    if cfg!(feature = "extended-rendering") && matches!(info.depth.bias, neocogi_com_sdk::ComOption::Some(_)) && !domain.target.has_depth() {
+    if matches!(info.depth.bias, neocogi_com_sdk::ComOption::Some(_)) && !domain.target.has_depth() {
         return Err(NC_E_INVALID_ARG);
     }
     // Validate syntax first, then authorization. A zero color mask and Always/no-write depth state
@@ -60,17 +53,10 @@ pub(crate) fn create<B: crate::gpu::native::NativeResources>(
     }
     // Reading an imported shadow map is independent of testing the
     // local depth buffer. The latter still needs an attached plane.
-    #[cfg(feature = "extended-rendering")]
     if (info.depth.compare != GpuCompare::Always || info.depth.write) && !domain.target.has_depth() {
         return Err(NC_E_INVALID_ARG);
     }
     if let neocogi_com_sdk::ComOption::Some(feedback) = info.feedback {
-        #[cfg(not(feature = "extended-rendering"))]
-        {
-            let _ = feedback;
-            return Err(RENDER_E_UNSUPPORTED);
-        }
-        #[cfg(feature = "extended-rendering")]
         crate::gpu::feedback::Layout::count(feedback, limits, permissions)?;
     }
     let owner = domain.account.resource()?;
@@ -78,9 +64,8 @@ pub(crate) fn create<B: crate::gpu::native::NativeResources>(
         + info.vertex_buffer_count as usize * std::mem::size_of::<GpuVertexBufferLayout>()
         + info.attribute_count as usize * (std::mem::size_of::<GpuVertexAttribute>() + std::mem::size_of::<Attribute>())
         + info.binding_count as usize * std::mem::size_of::<GpuShaderBinding>();
-    // Extended lowering retains the logical declarations and the physical
+    // Lowering retains the logical declarations and the physical
     // layouts. At most one extra stream holds non-GL constants.
-    #[cfg(feature = "extended-rendering")]
     let byte_len = byte_len
         + (info.vertex_buffer_count as usize + usize::from(!crate::gpu::vertex::DIRECT_INSTANCE && info.attribute_count > 0))
             * std::mem::size_of::<GpuVertexBufferLayout>();
@@ -103,7 +88,6 @@ pub(crate) fn create<B: crate::gpu::native::NativeResources>(
     if vertex.artifact.stage != GpuShaderStage::Vertex || fragment.artifact.stage != GpuShaderStage::Fragment {
         return Err(NC_E_INVALID_ARG);
     }
-    #[cfg(feature = "extended-rendering")]
     {
         // Point coordinates are undefined on non-point primitives.
         if fragment.artifact.reads_point_coord && info.primitive.topology != GpuPrimitiveTopology::Points {
@@ -115,11 +99,9 @@ pub(crate) fn create<B: crate::gpu::native::NativeResources>(
     }
     // Native pipeline validation requires an attachment for FragDepth
     // even if the fixed-function depth test and stores are disabled.
-    #[cfg(feature = "extended-rendering")]
     if fragment.artifact.writes_depth && !domain.target.has_depth() {
         return Err(NC_E_INVALID_ARG);
     }
-    #[cfg(feature = "extended-rendering")]
     if info.multisample.alpha_to_coverage
         && !fragment
             .artifact
@@ -131,7 +113,6 @@ pub(crate) fn create<B: crate::gpu::native::NativeResources>(
     }
     // Check the numeric family and every stored component, including when
     // the global write mask is zero. Extra shader lanes are discarded.
-    #[cfg(feature = "extended-rendering")]
     for output in &fragment.artifact.outputs {
         let slot = GpuAttachmentPoint::Color(output.location);
         let format = domain.target.color_format(slot)?.info()?;
@@ -147,30 +128,10 @@ pub(crate) fn create<B: crate::gpu::native::NativeResources>(
     }
     // Output routing describes shader locations independently of the
     // component mask. A depth-only shader routes no colors.
-    #[cfg(feature = "extended-rendering")]
     if info.blend.color_outputs != fragment.artifact.outputs.iter().fold(0u8, |mask, v| mask | (1 << v.location))
         || info.blend.color_outputs & !domain.target.color_mask() != 0
     {
         return Err(NC_E_INVALID_ARG);
-    }
-    // A compact pipeline consumes the entire standalone interface. It
-    // has no later projection step at which to enforce the device limits.
-    #[cfg(not(feature = "extended-rendering"))]
-    {
-        let vs = &vertex.artifact.outputs;
-        let fs = &fragment.artifact;
-        let (outputs, inputs) = if B::shader_target(&domain.target.core) == crate::render::shader::ShaderTarget::Wgsl {
-            (
-                4 * (vs.len() as u32 + u32::from(info.primitive.topology == GpuPrimitiveTopology::Points)),
-                4 * (fs.inputs.len() as u32 + u32::from(fs.front_facing)),
-            )
-        } else {
-            let count = |v: &[crate::render::shader::IoLocation]| v.iter().map(|l| u32::from(l.shape.components)).sum::<u32>();
-            (count(vs), count(&fs.inputs) + 4 * u32::from(fs.fragment_position) + u32::from(fs.front_facing))
-        };
-        if outputs > limits.vertex_output_components || inputs > limits.fragment_input_components {
-            return Err(NC_E_OUT_OF_RANGE);
-        }
     }
     let layouts = layouts.into_vec();
     let attributes = attributes.into_vec();
@@ -186,14 +147,12 @@ pub(crate) fn create<B: crate::gpu::native::NativeResources>(
     // Reversing a directed line can change endpoint coverage. Until a
     // last-provoking native mode is available, reject only the combination
     // that actually consumes a flat varying.
-    #[cfg(feature = "extended-rendering")]
     let first_flat = B::first_provoking(&domain.target.core)
         && fragment
             .artifact
             .inputs
             .iter()
             .any(|v| v.qualifier == crate::render::shader::ShaderQualifier::Flat);
-    #[cfg(feature = "extended-rendering")]
     if first_flat && resource::primitive_list(info.primitive.topology) == GpuPrimitiveTopology::Lines {
         return Err(RENDER_E_UNSUPPORTED);
     }
@@ -227,12 +186,9 @@ pub(crate) fn create<B: crate::gpu::native::NativeResources>(
     let version = resource::PipelineVersion {
         core: domain.target.core.clone(),
         variants: std::cell::RefCell::new(Vec::new()),
-        #[cfg(feature = "extended-rendering")]
         raster: std::cell::OnceCell::new(),
-        #[cfg(feature = "extended-rendering")]
         feedback: crate::gpu::feedback::Pipeline::Ordinary,
         info,
-        #[cfg(feature = "extended-rendering")]
         procedural_indices: resource::primitive_list(info.primitive.topology) != info.primitive.topology
             || (first_flat && info.primitive.topology == GpuPrimitiveTopology::Triangles),
         input,
@@ -241,7 +197,6 @@ pub(crate) fn create<B: crate::gpu::native::NativeResources>(
         fragment,
         _charge: Rc::new(charge),
     };
-    #[cfg(feature = "extended-rendering")]
     let version = resource::PipelineVersion {
         feedback: crate::gpu::feedback::pipeline(&version, domain, limits, source, byte_len)?,
         ..version
@@ -255,16 +210,10 @@ pub(crate) fn create<B: crate::gpu::native::NativeResources>(
 
 /// WebGL and wgpu expose one reference and one pair of masks per draw.
 /// Native Vulkan and ES allow those values to differ between faces.
-#[cfg(any(feature = "extended-rendering", test))]
-pub(crate) const SEPARATE_STENCIL_VALUES: bool = cfg!(all(
-    feature = "extended-rendering",
-    any(feature = "glow", feature = "vulkan"),
-    not(target_arch = "wasm32")
-));
+pub(crate) const SEPARATE_STENCIL_VALUES: bool = cfg!(all(any(feature = "glow", feature = "vulkan"), not(target_arch = "wasm32")));
 
 /// Reject invalid tags before lowering. Compare the effective values
 /// after converting to the precision shared by all stencil targets.
-#[cfg(feature = "extended-rendering")]
 fn checked_stencil(state: &mut GpuStencilState, attached: bool, permissions: RenderGroupPermissions) -> Result<(), NcStatus> {
     use GpuStencilOp as Op;
     if !attached {
@@ -293,11 +242,7 @@ fn checked_stencil(state: &mut GpuStencilState, attached: bool, permissions: Ren
 
 /// Native GLES and Vulkan accept decreasing viewport depth. WebGL
 /// and wgpu validate the ordering before executing render commands.
-pub(crate) const REVERSED_DEPTH: bool = cfg!(all(
-    feature = "extended-rendering",
-    any(feature = "glow", feature = "vulkan"),
-    not(target_arch = "wasm32")
-));
+pub(crate) const REVERSED_DEPTH: bool = cfg!(all(any(feature = "glow", feature = "vulkan"), not(target_arch = "wasm32")));
 
 /// Canonicalize before reserving any driver state. Clipping stays in
 /// homogeneous coordinates. Only the viewport maps the final interval.
@@ -308,16 +253,14 @@ fn checked_depth(mut depth: GpuDepthState, topology: GpuPrimitiveTopology) -> Re
     }
     depth.near = depth.near.clamp(0., 1.);
     depth.far = depth.far.clamp(0., 1.);
-    if (!cfg!(feature = "extended-rendering") && (depth.near != 0. || depth.far != 1.)) || (depth.near > depth.far && !REVERSED_DEPTH) {
+    if depth.near > depth.far && !REVERSED_DEPTH {
         return Err(RENDER_E_UNSUPPORTED);
     }
     if let ComOption::Some(bias) = depth.bias {
         if !bias.factor.is_finite() || !bias.units.is_finite() {
             return Err(NC_E_INVALID_ARG);
         }
-        if !cfg!(feature = "extended-rendering") {
-            return Err(RENDER_E_UNSUPPORTED);
-        }
+
         // Polygon offset has no effect on non-polygon topologies.
         if resource::primitive_list(topology) != GpuPrimitiveTopology::Triangles {
             depth.bias = ComOption::None;
@@ -331,7 +274,7 @@ fn checked_depth(mut depth: GpuDepthState, topology: GpuPrimitiveTopology) -> Re
 }
 
 /// Only the GLES family exposes a switch for color dithering.
-pub(crate) const DITHER: bool = cfg!(all(feature = "extended-rendering", any(feature = "glow", feature = "webgl")));
+pub(crate) const DITHER: bool = cfg!(any(feature = "glow", feature = "webgl"));
 
 /// Keep width validation independent of topology so that a descriptor
 /// can be checked before recording any primitives.
@@ -345,10 +288,7 @@ fn validate_rasterization(state: GpuRasterizationState, min: f32, max: f32) -> R
     {
         return Err(NC_E_INVALID_ARG);
     }
-    if !(min..=max).contains(&state.line_width)
-        || (state.dither && !DITHER)
-        || (!cfg!(feature = "extended-rendering") && (state.discard || state.cull == GpuCullMode::FrontAndBack))
-    {
+    if !(min..=max).contains(&state.line_width) || (state.dither && !DITHER) {
         return Err(RENDER_E_UNSUPPORTED);
     }
     Ok(())
@@ -379,11 +319,7 @@ fn validate_state(info: GpuPipelineInfo, limits: &GpuLimits) -> Result<(), NcSta
 /// Only native GLES and Vulkan allow opposing constant-color and
 /// constant-alpha RGB factors. WebGL rejects the pair. wgpu exposes
 /// one RGBA blend constant and cannot represent both values at once.
-pub(crate) const MIXED_CONSTANT_RGB: bool = cfg!(all(
-    feature = "extended-rendering",
-    any(feature = "glow", feature = "vulkan"),
-    not(target_arch = "wasm32")
-));
+pub(crate) const MIXED_CONSTANT_RGB: bool = cfg!(all(any(feature = "glow", feature = "vulkan"), not(target_arch = "wasm32")));
 
 /// Distinguish an unscaled min/max from a pair of active factors.
 fn factors(equation: GpuBlendEquation) -> Option<[GpuBlendFactor; 2]> {
@@ -410,9 +346,7 @@ fn checked_blend(mut state: GpuBlendState) -> Result<GpuBlendState, NcStatus> {
     if (state.color_outputs | state.color_write) & !15 != 0 || (state.color_outputs == 0 && state.color_write != 0) {
         return Err(NC_E_INVALID_ARG);
     }
-    if !cfg!(feature = "extended-rendering") && state.color_outputs != 1 {
-        return Err(RENDER_E_UNSUPPORTED);
-    }
+
     for component in &mut state.constant {
         if !component.is_finite() {
             return Err(NC_E_INVALID_ARG);
@@ -426,9 +360,6 @@ fn checked_blend(mut state: GpuBlendState) -> Result<GpuBlendState, NcStatus> {
                     if value.0 > GpuBlendFactor::SrcAlphaSaturate.0 {
                         return Err(NC_E_INVALID_ARG);
                     }
-                    if !cfg!(feature = "extended-rendering") && value.0 > GpuBlendFactor::OneMinusDstAlpha.0 {
-                        return Err(RENDER_E_UNSUPPORTED);
-                    }
                 }
             }
         }
@@ -441,7 +372,7 @@ fn checked_blend(mut state: GpuBlendState) -> Result<GpuBlendState, NcStatus> {
 
 /// wgpu has one Constant factor. Replicate A into RGB for an RGB
 /// constant-alpha factor, leaving the independent alpha equation intact.
-#[cfg(all(feature = "wgpu", feature = "extended-rendering"))]
+#[cfg(feature = "wgpu")]
 pub(crate) fn wgpu_constant(state: GpuBlendState) -> [f32; 4] {
     if let neocogi_com_sdk::ComOption::Some(equations) = state.blend
         && factors(equations.color).is_some_and(|pair| constants(pair).1)
@@ -471,11 +402,7 @@ fn depth_range_and_bias_have_checked_native_representations() {
         assert_eq!(checked_depth(invalid, T::Triangles), Err(NC_E_INVALID_ARG));
     }
     let fractional = bias(-0.5, 0.5);
-    if !cfg!(feature = "extended-rendering") {
-        assert_eq!(range(0.25, 0.75), Err(RENDER_E_UNSUPPORTED));
-        assert_eq!(checked_depth(fractional, T::Triangles), Err(RENDER_E_UNSUPPORTED));
-        return;
-    }
+
     let same = range(2., 1.).unwrap();
     assert_eq!((same.near, same.far), (1., 1.));
     assert_eq!(range(1., 0.).is_ok(), REVERSED_DEPTH);
@@ -503,7 +430,6 @@ fn blend_factor_pairs_follow_the_target_and_channel() {
             let color = |x| x == F::ConstantColor || x == F::OneMinusConstantColor;
             let alpha = |x| x == F::ConstantAlpha || x == F::OneMinusConstantAlpha;
             let mixed = (color(src) && alpha(dst)) || (color(dst) && alpha(src));
-            let compact = a <= F::OneMinusDstAlpha.0 && b <= F::OneMinusDstAlpha.0;
             for eq in [
                 GpuBlendEquation::Add { src, dst },
                 GpuBlendEquation::Subtract { src, dst },
@@ -511,15 +437,7 @@ fn blend_factor_pairs_follow_the_target_and_channel() {
             ] {
                 for (rgb, opacity, allowed) in [(eq, identity, !mixed || MIXED_CONSTANT_RGB), (identity, eq, true)] {
                     let state = GpuBlendState::equations(rgb, opacity);
-                    assert_eq!(
-                        checked_blend(state),
-                        if allowed && (compact || cfg!(feature = "extended-rendering")) {
-                            Ok(state)
-                        } else {
-                            Err(RENDER_E_UNSUPPORTED)
-                        },
-                        "{state:?}"
-                    );
+                    assert_eq!(checked_blend(state), if allowed { Ok(state) } else { Err(RENDER_E_UNSUPPORTED) }, "{state:?}");
                 }
             }
         }
@@ -542,11 +460,8 @@ fn blend_routes_and_constant_values_are_validated_before_allocation() {
             Err(NC_E_INVALID_ARG)
         );
     }
-    assert_eq!(
-        checked_blend(GpuBlendState { color_outputs: 5, ..Default::default() }).is_ok(),
-        cfg!(feature = "extended-rendering")
-    );
-    assert_eq!(checked_blend(GpuBlendState::no_color()).is_ok(), cfg!(feature = "extended-rendering"));
+    assert!(checked_blend(GpuBlendState { color_outputs: 5, ..Default::default() }).is_ok());
+    assert!(checked_blend(GpuBlendState::no_color()).is_ok());
     for lane in 0..4 {
         for invalid in [f32::NAN, f32::INFINITY, f32::NEG_INFINITY] {
             let mut state = GpuBlendState::default();
@@ -592,13 +507,13 @@ fn rasterization_rejects_invalid_widths_and_unsupported_state() {
             ..normal
         },
     ] {
-        assert_eq!(check(state).is_ok(), cfg!(feature = "extended-rendering"));
+        assert!(check(state).is_ok());
     }
 }
 
 /// Exhaust both face choices, all operations, their positions and both
 /// permission bits. The zero write mask never grants comparison access.
-#[cfg(all(test, feature = "extended-rendering"))]
+#[cfg(test)]
 #[test]
 fn stencil_admission_checks_permissions_masks_and_precision() {
     use GpuStencilOp as Op;
@@ -665,7 +580,6 @@ fn stencil_admission_checks_permissions_masks_and_precision() {
 /// Invert the chosen samples, never the fraction before rounding.
 #[cfg(any(feature = "vulkan", feature = "wgpu"))]
 pub(crate) fn sample_mask(state: GpuMultisampleState, samples: u32) -> u32 {
-    #[cfg(feature = "extended-rendering")]
     if let neocogi_com_sdk::ComOption::Some(coverage) = state.coverage {
         let n = (samples as f32 * coverage.value).round() as u32;
         let mask = (1u32 << n) - 1;

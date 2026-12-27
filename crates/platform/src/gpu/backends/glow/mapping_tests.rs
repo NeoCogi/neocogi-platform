@@ -100,7 +100,7 @@ fn uploaded_resource_slots_keep_native_names_across_uploads() {
             .unwrap();
         // Repeated uploads to level one exercise the same native
         // names and staging capacity with a nonzero byte offset.
-        let mip = u32::from(cfg!(feature = "extended-rendering"));
+        let mip = 1;
         let size = Size { width: 2 << mip, height: 2 << mip };
         let mut image = gpu
             .create_texture(

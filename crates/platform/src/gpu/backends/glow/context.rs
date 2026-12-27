@@ -28,33 +28,26 @@ const WEBGL_LOSS_REASON: &str = "WebGL context was lost; recreate the driver and
 /// Allocations may retain this core after every renderer facade has been released.
 pub struct Core {
     /// glow discards the GLboolean which reports invalidated mapping contents.
-    #[cfg(all(feature = "extended-rendering", not(target_arch = "wasm32")))]
+    #[cfg(not(target_arch = "wasm32"))]
     pub(super) unmap_buffer: unsafe extern "system" fn(u32) -> u8,
     /// Public binding counts after checking stage and context limits.
-    #[cfg(feature = "extended-rendering")]
     pub(super) bindings: crate::render::shader::BindingLimits,
     /// Enabled range of aliased line widths for this generation.
-    #[cfg(feature = "extended-rendering")]
     pub(super) line_widths: [f32; 2],
     /// Actual range of aliased point sizes for this context generation.
-    #[cfg(feature = "extended-rendering")]
     pub(super) point_sizes: [f32; 2],
     /// Maximum full-extent viewport before the texture size ceiling.
-    #[cfg(feature = "extended-rendering")]
     pub(super) render_extent: [u32; 2],
     /// Per-format multisample renderbuffer support for this generation.
-    #[cfg(feature = "extended-rendering")]
     pub(super) multisample: super::multisample::Limits,
     /// Cube, volume and layer limits for this generation only.
-    #[cfg(feature = "extended-rendering")]
     pub(super) texture_limits: [u32; 3],
     /// WebGL requires explicit activation of the complete ETC2/EAC family.
-    #[cfg(all(feature = "extended-rendering", target_arch = "wasm32"))]
+    #[cfg(target_arch = "wasm32")]
     pub(super) etc2: bool,
     /// Separate shader interface limits from this selected context.
     pub(super) interstage: (u32, u32),
     /// True only if the generation can realize the portable capture layout.
-    #[cfg(feature = "extended-rendering")]
     pub(super) feedback: bool,
     /// Dispatch is kept beside its real physical lifetime; it is not itself the lifetime guard.
     gl: Rc<glow::Context>,
@@ -169,9 +162,8 @@ fn resolve(context: &ComArc<IGlesContextAbi>, name: &str) -> Result<*const std::
 impl Core {
     /// GLSL private values use ordinary uniforms. Public uniform blocks
     /// and texture units therefore each have their own full stage range.
-    #[cfg(feature = "extended-rendering")]
     fn binding_limits(gl: &glow::Context) -> crate::render::shader::BindingLimits {
-        let profile = crate::render::shader::BindingLimits::profile(true);
+        let profile = crate::render::shader::BindingLimits::MAX;
         // SAFETY: the new context is current. Every queried limit is a
         // scalar integer of the ES 3.0 and WebGL 2 core APIs.
         let get = |name| unsafe { gl.get_parameter_i32(name).max(0) as u32 };
@@ -194,7 +186,6 @@ impl Core {
     }
 
     /// GL exposes the aliased point and line intervals as pairs of floats.
-    #[cfg(feature = "extended-rendering")]
     fn raster_range(gl: &glow::Context, parameter: u32) -> [f32; 2] {
         let mut sizes = [1.0; 2];
         // SAFETY: this ES3 context is current. The query returns exactly two floats.
@@ -215,7 +206,6 @@ impl Core {
         }
     }
     /// Read the independent X and Y viewport bounds at context adoption.
-    #[cfg(feature = "extended-rendering")]
     fn render_extent(gl: &glow::Context) -> [u32; 2] {
         let mut size = [0; 2];
         // SAFETY: a current ES3 context returns exactly two integer dimensions.
@@ -223,7 +213,6 @@ impl Core {
         size.map(|n| n.max(0) as u32)
     }
     /// Read target-specific limits while adopting a current context.
-    #[cfg(feature = "extended-rendering")]
     fn texture_limits(gl: &glow::Context) -> [u32; 3] {
         [glow::MAX_CUBE_MAP_TEXTURE_SIZE, glow::MAX_3D_TEXTURE_SIZE, glow::MAX_ARRAY_TEXTURE_LAYERS].map(|name| {
             // SAFETY: each query returns one integer on GLES 3 and WebGL 2.
@@ -258,7 +247,6 @@ impl Core {
     /// is adopted. A repeated selection could fail independently.
     #[cfg(not(target_arch = "wasm32"))]
     fn from_current(gl: Rc<glow::Context>, context: ComArc<IGlesContextAbi>) -> Result<Rc<Self>, OpenError> {
-        #[cfg(feature = "extended-rendering")]
         let unmap_buffer = {
             let ptr = resolve(&context, "glUnmapBuffer")?;
             if ptr.is_null() {
@@ -269,25 +257,19 @@ impl Core {
             unsafe { std::mem::transmute::<*const std::ffi::c_void, unsafe extern "system" fn(u32) -> u8>(ptr) }
         };
         Ok(Rc::new(Self {
-            #[cfg(feature = "extended-rendering")]
             unmap_buffer,
             interstage: Self::interstage_limits(&gl),
-            #[cfg(feature="extended-rendering")]
             // SAFETY: these are scalar limits in the selected ES3 or WebGL2 context.
-            feedback:unsafe {gl.get_parameter_i32(glow::MAX_TRANSFORM_FEEDBACK_INTERLEAVED_COMPONENTS)>=64
-                && gl.get_parameter_i32(glow::MAX_TRANSFORM_FEEDBACK_SEPARATE_ATTRIBS)>=4
-                && gl.get_parameter_i32(glow::MAX_TRANSFORM_FEEDBACK_SEPARATE_COMPONENTS)>=4},
-            #[cfg(feature = "extended-rendering")]
+            feedback: unsafe {
+                gl.get_parameter_i32(glow::MAX_TRANSFORM_FEEDBACK_INTERLEAVED_COMPONENTS) >= 64
+                    && gl.get_parameter_i32(glow::MAX_TRANSFORM_FEEDBACK_SEPARATE_ATTRIBS) >= 4
+                    && gl.get_parameter_i32(glow::MAX_TRANSFORM_FEEDBACK_SEPARATE_COMPONENTS) >= 4
+            },
             bindings: Self::binding_limits(&gl),
-            #[cfg(feature = "extended-rendering")]
             point_sizes: Self::raster_range(&gl, glow::ALIASED_POINT_SIZE_RANGE),
-            #[cfg(feature = "extended-rendering")]
             line_widths: Self::raster_range(&gl, glow::ALIASED_LINE_WIDTH_RANGE),
-            #[cfg(feature = "extended-rendering")]
             render_extent: Self::render_extent(&gl),
-            #[cfg(feature = "extended-rendering")]
             multisample: super::multisample::Limits::probe(&gl),
-            #[cfg(feature = "extended-rendering")]
             texture_limits: Self::texture_limits(&gl),
             gl,
             state: RefCell::new(State::Live(Physical { context })),
@@ -312,15 +294,10 @@ impl Core {
         let mut required = [
             ("glBindFramebuffer", std::ptr::null()),
             ("glDepthRangef", std::ptr::null()),
-            #[cfg(feature = "extended-rendering")]
             ("glStencilMask", std::ptr::null()),
-            #[cfg(feature = "extended-rendering")]
             ("glClearStencil", std::ptr::null()),
-            #[cfg(feature = "extended-rendering")]
             ("glStencilFuncSeparate", std::ptr::null()),
-            #[cfg(feature = "extended-rendering")]
             ("glStencilOpSeparate", std::ptr::null()),
-            #[cfg(feature = "extended-rendering")]
             ("glStencilMaskSeparate", std::ptr::null()),
             ("glDepthMask", std::ptr::null()),
             ("glDepthFunc", std::ptr::null()),
@@ -331,11 +308,8 @@ impl Core {
             ("glVertexAttribIPointer", std::ptr::null()),
             ("glEnableVertexAttribArray", std::ptr::null()),
             ("glDisableVertexAttribArray", std::ptr::null()),
-            #[cfg(feature = "extended-rendering")]
             ("glVertexAttrib4f", std::ptr::null()),
-            #[cfg(feature = "extended-rendering")]
             ("glVertexAttribI4i", std::ptr::null()),
-            #[cfg(feature = "extended-rendering")]
             ("glVertexAttribI4ui", std::ptr::null()),
             ("glFenceSync", std::ptr::null()),
             ("glClientWaitSync", std::ptr::null()),
@@ -346,102 +320,60 @@ impl Core {
             ("glGetString", std::ptr::null()),
             ("glGetStringi", std::ptr::null()),
             ("glGetIntegerv", std::ptr::null()),
-            #[cfg(feature = "extended-rendering")]
             ("glGetFloatv", std::ptr::null()),
-            #[cfg(feature = "extended-rendering")]
             ("glSamplerParameterf", std::ptr::null()),
-            #[cfg(feature = "extended-rendering")]
             ("glGetInternalformativ", std::ptr::null()),
-            #[cfg(feature = "extended-rendering")]
             ("glGenRenderbuffers", std::ptr::null()),
-            #[cfg(feature = "extended-rendering")]
             ("glBindRenderbuffer", std::ptr::null()),
-            #[cfg(feature = "extended-rendering")]
             ("glRenderbufferStorageMultisample", std::ptr::null()),
-            #[cfg(feature = "extended-rendering")]
             ("glFramebufferRenderbuffer", std::ptr::null()),
-            #[cfg(feature = "extended-rendering")]
             ("glDeleteRenderbuffers", std::ptr::null()),
-            #[cfg(feature = "extended-rendering")]
             ("glSampleCoverage", std::ptr::null()),
-            #[cfg(feature = "extended-rendering")]
             ("glGenQueries", std::ptr::null()),
-            #[cfg(feature = "extended-rendering")]
             ("glDeleteQueries", std::ptr::null()),
-            #[cfg(feature = "extended-rendering")]
             ("glBeginQuery", std::ptr::null()),
-            #[cfg(feature = "extended-rendering")]
             ("glEndQuery", std::ptr::null()),
-            #[cfg(feature = "extended-rendering")]
             ("glGetQueryObjectuiv", std::ptr::null()),
-            #[cfg(feature = "extended-rendering")]
             ("glGenTransformFeedbacks", std::ptr::null()),
-            #[cfg(feature = "extended-rendering")]
             ("glBindTransformFeedback", std::ptr::null()),
-            #[cfg(feature = "extended-rendering")]
             ("glDeleteTransformFeedbacks", std::ptr::null()),
-            #[cfg(feature = "extended-rendering")]
             ("glBeginTransformFeedback", std::ptr::null()),
-            #[cfg(feature = "extended-rendering")]
             ("glEndTransformFeedback", std::ptr::null()),
-            #[cfg(feature = "extended-rendering")]
             ("glTransformFeedbackVaryings", std::ptr::null()),
-            #[cfg(feature = "extended-rendering")]
             ("glGetTransformFeedbackVarying", std::ptr::null()),
-            #[cfg(feature = "extended-rendering")]
             ("glGetProgramiv", std::ptr::null()),
-            #[cfg(feature = "extended-rendering")]
             ("glBindBufferRange", std::ptr::null()),
-            #[cfg(feature = "extended-rendering")]
             ("glBindBufferBase", std::ptr::null()),
-            #[cfg(feature = "extended-rendering")]
             ("glDrawArraysInstanced", std::ptr::null()),
             ("glDrawBuffers", std::ptr::null()),
             ("glFramebufferTexture2D", std::ptr::null()),
             ("glTexStorage2D", std::ptr::null()),
             ("glTexSubImage2D", std::ptr::null()),
-            #[cfg(feature = "extended-rendering")]
             ("glTexStorage3D", std::ptr::null()),
-            #[cfg(feature = "extended-rendering")]
             ("glTexSubImage3D", std::ptr::null()),
-            #[cfg(feature = "extended-rendering")]
             ("glCompressedTexSubImage3D", std::ptr::null()),
-            #[cfg(feature = "extended-rendering")]
             ("glCompressedTexSubImage2D", std::ptr::null()),
-            #[cfg(feature = "extended-rendering")]
             ("glUniform4ui", std::ptr::null()),
-            #[cfg(feature = "extended-rendering")]
             ("glPolygonOffset", std::ptr::null()),
-            #[cfg(feature = "extended-rendering")]
             ("glBlendColor", std::ptr::null()),
-            #[cfg(feature = "extended-rendering")]
             ("glLineWidth", std::ptr::null()),
-            #[cfg(feature = "extended-rendering")]
             ("glBlitFramebuffer", std::ptr::null()),
-            #[cfg(feature = "extended-rendering")]
             ("glClearBufferfv", std::ptr::null()),
-            #[cfg(feature = "extended-rendering")]
             ("glClearBufferiv", std::ptr::null()),
-            #[cfg(feature = "extended-rendering")]
             ("glClearBufferuiv", std::ptr::null()),
-            #[cfg(any(feature = "extended-rendering", test, feature = "test-support"))]
             ("glReadBuffer", std::ptr::null()),
             ("glBindBuffer", std::ptr::null()),
             ("glBindVertexArray", std::ptr::null()),
             ("glBufferSubData", std::ptr::null()),
-            #[cfg(any(feature = "extended-rendering", test, feature = "test-support"))]
             ("glPixelStorei", std::ptr::null()),
             ("glGenFramebuffers", std::ptr::null()),
             ("glDeleteFramebuffers", std::ptr::null()),
             ("glCheckFramebufferStatus", std::ptr::null()),
-            #[cfg(feature = "extended-rendering")]
             ("glGetFramebufferAttachmentParameteriv", std::ptr::null()),
-            #[cfg(any(feature = "extended-rendering", test, feature = "test-support"))]
             ("glReadPixels", std::ptr::null()),
             ("glBufferData", std::ptr::null()),
             ("glGenBuffers", std::ptr::null()),
             ("glDeleteBuffers", std::ptr::null()),
-            #[cfg(feature = "extended-rendering")]
             ("glMapBufferRange", std::ptr::null()),
         ];
         for (name, p) in &mut required {
@@ -566,25 +498,19 @@ impl Core {
         let gl = Rc::new(glow::Context::from_webgl2_context(context.clone()));
         let core = Rc::new(Self {
             interstage: Self::interstage_limits(&gl),
-            #[cfg(feature="extended-rendering")]
             // SAFETY: these are scalar limits in the selected ES3 or WebGL2 context.
-            feedback:unsafe {gl.get_parameter_i32(glow::MAX_TRANSFORM_FEEDBACK_INTERLEAVED_COMPONENTS)>=64
-                && gl.get_parameter_i32(glow::MAX_TRANSFORM_FEEDBACK_SEPARATE_ATTRIBS)>=4
-                && gl.get_parameter_i32(glow::MAX_TRANSFORM_FEEDBACK_SEPARATE_COMPONENTS)>=4},
-            #[cfg(feature = "extended-rendering")]
+            feedback: unsafe {
+                gl.get_parameter_i32(glow::MAX_TRANSFORM_FEEDBACK_INTERLEAVED_COMPONENTS) >= 64
+                    && gl.get_parameter_i32(glow::MAX_TRANSFORM_FEEDBACK_SEPARATE_ATTRIBS) >= 4
+                    && gl.get_parameter_i32(glow::MAX_TRANSFORM_FEEDBACK_SEPARATE_COMPONENTS) >= 4
+            },
             bindings: Self::binding_limits(&gl),
-            #[cfg(feature = "extended-rendering")]
             point_sizes: Self::raster_range(&gl, glow::ALIASED_POINT_SIZE_RANGE),
-            #[cfg(feature = "extended-rendering")]
             line_widths: Self::raster_range(&gl, glow::ALIASED_LINE_WIDTH_RANGE),
-            #[cfg(feature = "extended-rendering")]
             render_extent: Self::render_extent(&gl),
-            #[cfg(feature = "extended-rendering")]
             multisample: super::multisample::Limits::probe(&gl, &context),
-            #[cfg(feature = "extended-rendering")]
             texture_limits: Self::texture_limits(&gl),
             gl,
-            #[cfg(feature = "extended-rendering")]
             etc2: context.get_extension("WEBGL_compressed_texture_etc").ok().flatten().is_some(),
             state: RefCell::new(State::Live(Physical { context, loss })),
             _drawable: drawable,
@@ -600,7 +526,7 @@ impl Core {
 
     /// Snapshot the actual browser dispatch without retaining a state borrow
     /// across JS calls. Bindings may have been created outside glow.
-    #[cfg(all(target_arch = "wasm32", feature = "extended-rendering"))]
+    #[cfg(target_arch = "wasm32")]
     pub(super) fn webgl(&self) -> Result<WebGl2RenderingContext, String> {
         match &*self.state.borrow() {
             State::Live(physical) => Ok(physical.context.clone()),

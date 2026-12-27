@@ -308,13 +308,13 @@ pub fn device(compiler: neocogi_com_sdk::ComArc<neocogi_platform::render::abi::S
 
 /// Canonical derivative inputs and recorders shared by native and browser acceptance.
 pub mod derivatives;
-#[cfg(all(feature = "extended-rendering", any(test, target_arch = "wasm32")))]
+#[cfg(any(test, target_arch = "wasm32"))]
 pub(crate) mod feedback;
 /// Aggregate access, aliasing and helper-call semantics shared by every native backend.
 pub mod optimization;
 /// Real COM shader/image fixtures shared by native and browser acceptance.
 pub mod sampled;
-#[cfg(all(feature = "extended-rendering", any(test, target_arch = "wasm32")))]
+#[cfg(any(test, target_arch = "wasm32"))]
 pub(crate) mod transfers;
 /// Exact logical uniform spans exercised through native GL and browser WebGL.
 pub mod uniforms;

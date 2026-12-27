@@ -44,22 +44,18 @@ impl<'a> Request<'a> {
         Ok(Self { info, assignments, captures })
     }
 
-    /// Standalone is exclusive to the initial compiler call. Compact
-    /// implementations expose the same ABI and omit retained programs.
+    /// Standalone is exclusive to the initial compiler call.
     pub(crate) fn check(&self) -> Result<(), NcStatus> {
-        if self.info.kind == ShaderVariantKind::Standalone {
-            if !self.assignments.is_empty() || !self.captures.is_empty() || !matches!(self.info.feedback, ComOption::None) {
-                return Err(NC_E_INVALID_ARG);
-            }
-        } else if !cfg!(feature = "extended-rendering") {
-            return Err(RENDER_E_UNSUPPORTED);
+        if self.info.kind == ShaderVariantKind::Standalone
+            && (!self.assignments.is_empty() || !self.captures.is_empty() || !matches!(self.info.feedback, ComOption::None))
+        {
+            return Err(NC_E_INVALID_ARG);
         }
         Ok(())
     }
 
     /// Validate the complete logical sequence and each physical lane
     /// before offering this stage to a potentially foreign provider.
-    #[cfg(feature = "extended-rendering")]
     pub(super) fn validate_link(
         &self,
         target: ShaderTarget,
@@ -82,7 +78,6 @@ impl<'a> Request<'a> {
     }
 
     /// A writer never trusts the compiler's copy of the reflected interface.
-    #[cfg(feature = "extended-rendering")]
     pub(crate) fn layout(&self, target: ShaderTarget, view: crate::render::shader::ast::ProgramView<'_>) -> Result<Layout, RenderError> {
         let stage = view.header().stage;
         let reflection = super::reflection::Reflection::read(view)?;
@@ -95,18 +90,16 @@ impl<'a> Request<'a> {
 }
 
 /// A stage-local map passed to the encoder. With no rearrangement the
-/// original interface can be emitted directly, including in compact builds.
+/// original interface can be emitted directly.
 #[derive(Default)]
 pub(crate) struct Layout {
     /// None preserves the original declarations. An empty projection omits all leaves.
-    #[cfg(feature = "extended-rendering")]
     pub(crate) mapped: Option<Vec<(crate::render::shader::IoLocation, ShaderVaryingAssignment)>>,
     /// Only a validated vertex capture request can carry this payload.
-    #[cfg(all(feature = "extended-rendering", any(feature = "glow", feature = "webgl", feature = "vulkan")))]
+    #[cfg(any(feature = "glow", feature = "webgl", feature = "vulkan"))]
     pub(crate) capture: Option<feedback::Capture>,
 }
 
-#[cfg(feature = "extended-rendering")]
 impl Layout {
     /// A vertex attribute or color with the same ID remains independent.
     pub(crate) fn omits(&self, location: u32) -> bool {
@@ -114,15 +107,11 @@ impl Layout {
     }
 }
 
-#[cfg(feature = "extended-rendering")]
 #[path = "feedback.rs"]
 pub(crate) mod feedback;
-#[cfg(feature = "extended-rendering")]
 #[path = "packing.rs"]
 mod packing;
-#[cfg(feature = "extended-rendering")]
 pub(crate) use packing::{raster_map, capture_map};
-#[cfg(feature = "extended-rendering")]
 #[path = "es_layout.rs"]
 mod es_layout;
 

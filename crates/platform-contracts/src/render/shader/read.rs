@@ -6,9 +6,7 @@ use neocogi_com_sdk::{ComArc, INcStringAbi, INcBytesAbi, ComStringExt, ComBytesE
 
 /// Owned foreign exports admitted before receiving code allocation. Metadata is
 /// separately bounded and deliberately excluded from the code-payload receipt.
-/// Set `EXTENDED` for the full logical interface. A compact receiver
-/// accepts only directly addressable scalar and vector locations.
-pub struct ShaderReader<const EXTENDED: bool> {
+pub struct PreparedShader {
     /// Retains the immutable report until all post-copy agreement checks finish.
     report: ComArc<IShaderCompilationAbi>,
     /// Stage and encoding checked against the requested artifact.
@@ -26,7 +24,7 @@ pub struct ShaderReader<const EXTENDED: bool> {
     /// Verified size of the code export in bytes.
     code_len: usize,
 }
-impl<const EXTENDED: bool> ShaderReader<EXTENDED> {
+impl PreparedShader {
     /// Admits the selected artifact using actual export lengths and item collections.
     /// Failure releases all acquired foreign owners.
     pub fn new(report: ComArc<IShaderCompilationAbi>, stage: GpuShaderStage, target: ShaderTarget, entry: &[u8], cap: usize) -> Result<Self, NcStatus> {
@@ -43,10 +41,9 @@ impl<const EXTENDED: bool> ShaderReader<EXTENDED> {
         }
         let header = report.header().into_result()?;
         if (stage == GpuShaderStage::Vertex && (header.fragment_position || header.front_facing))
-            || (!EXTENDED && header.reads_depth_range)
-            || ((header.uses_discard || header.writes_depth || header.reads_point_coord) && (!EXTENDED || stage != GpuShaderStage::Fragment))
-            || (header.writes_point_size && (!EXTENDED || stage != GpuShaderStage::Vertex))
-            || (EXTENDED && target == ShaderTarget::Wgsl && (header.writes_point_size || header.reads_point_coord))
+            || ((header.uses_discard || header.writes_depth || header.reads_point_coord) && stage != GpuShaderStage::Fragment)
+            || (header.writes_point_size && stage != GpuShaderStage::Vertex)
+            || (target == ShaderTarget::Wgsl && (header.writes_point_size || header.reads_point_coord))
             || header.stage != stage
             || header.target != target
             || header.revision != ast::PROGRAM_REVISION
@@ -68,7 +65,7 @@ impl<const EXTENDED: bool> ShaderReader<EXTENDED> {
             return Err(NC_E_INVALID_ARG);
         }
         let code_len = code_len as usize;
-        let metadata = reflection::<EXTENDED>(&report, stage, target, code_len)?;
+        let metadata = reflection(&report, stage, target, code_len)?;
         let mut expected_entry = [0; 128];
         expected_entry[..entry.len()].copy_from_slice(entry);
         Ok(Self {
@@ -109,7 +106,7 @@ impl<const EXTENDED: bool> ShaderReader<EXTENDED> {
             return Err(NC_E_INVALID_ARG);
         }
         let code = ShaderCode::copy_export(&self.code, self.header.target, self.code_len)?;
-        let metadata = reflection::<EXTENDED>(&self.report, self.header.stage, self.header.target, self.code_len)?;
+        let metadata = reflection(&self.report, self.header.stage, self.header.target, self.code_len)?;
         let header = self.report.header().into_result()?;
         if header != self.header || metadata != self.metadata || self.entry.byte_len()? != self.expected_len as u64 || self.code.len()? != self.code_len as u64
         {
@@ -182,30 +179,14 @@ fn spirv_words(value: &ComArc<INcBytesAbi>, words: usize) -> Result<Vec<u32>, Nc
 /// Metadata is bounded separately from code, and contains no opaque implementation types.
 type Reflection = (Vec<IoLocation>, Vec<IoLocation>, Vec<Uniform>, Vec<SampledTexture>);
 /// Copies independently accessible items and verifies finite qualifiers and uniqueness.
-fn reflection<const EXTENDED: bool>(
-    report: &ComArc<IShaderCompilationAbi>,
-    stage: GpuShaderStage,
-    target: ShaderTarget,
-    name_limit: usize,
-) -> Result<Reflection, NcStatus> {
-    let inputs = locations::<EXTENDED>(report.inputs().into_result()?, stage, ShaderDirection::Input)?;
-    let outputs = locations::<EXTENDED>(report.outputs().into_result()?, stage, ShaderDirection::Output)?;
-    if EXTENDED && stage == GpuShaderStage::Fragment && outputs.iter().any(|v| v.columns != 1) {
+fn reflection(report: &ComArc<IShaderCompilationAbi>, stage: GpuShaderStage, target: ShaderTarget, name_limit: usize) -> Result<Reflection, NcStatus> {
+    let inputs = locations(report.inputs().into_result()?, stage, ShaderDirection::Input)?;
+    let outputs = locations(report.outputs().into_result()?, stage, ShaderDirection::Output)?;
+    if stage == GpuShaderStage::Fragment && outputs.iter().any(|v| v.columns != 1) {
         return Err(NC_E_INVALID_ARG);
     }
-    if !EXTENDED
-        && stage == GpuShaderStage::Fragment
-        && (outputs.len() != 1
-            || outputs[0].location != 0
-            || outputs[0].shape
-                != (IoShape {
-                    kind: ShaderScalar::Float32,
-                    components: 4,
-                }))
-    {
-        return Err(NC_E_INVALID_ARG);
-    }
-    let limits = BindingLimits::profile(EXTENDED);
+
+    let limits = BindingLimits::MAX;
     let list = report.uniforms().into_result()?;
     let count = list.len().into_result()?;
     if count > limits.uniforms {
@@ -251,9 +232,8 @@ fn reflection<const EXTENDED: bool>(
         let item = list.get(index).into_result()?;
         let info = item.info().into_result()?;
         if info.stage != stage
-            || !info.sampled.valid_shader_type(EXTENDED)
-            || (EXTENDED
-                && target == ShaderTarget::Wgsl
+            || !info.sampled.valid_shader_type()
+            || (target == ShaderTarget::Wgsl
                 && info.uses_sample
                 && matches!(
                     info.sampled.sample,
@@ -263,7 +243,6 @@ fn reflection<const EXTENDED: bool>(
                 && (info.sampled.dimension == crate::render::abi::GpuTextureDimension::Cube
                     || info.sampled.sample == crate::render::abi::GpuSampleType::Shadow))
             || !(info.uses_sample || info.uses_load || info.uses_dimensions)
-            || (!EXTENDED && info.count != 1)
         {
             return Err(NC_E_INVALID_ARG);
         }
@@ -275,7 +254,7 @@ fn reflection<const EXTENDED: bool>(
         let gl_name = if target == ShaderTarget::GlslEs300 {
             // Only the first name crosses COM. The highest member's
             // spelling is the longest implied name in this interval.
-            if EXTENDED && info.count > 1 && SampledTexture::glsl_name(stage, info.slot + info.count - 1).len() > name_limit {
+            if info.count > 1 && SampledTexture::glsl_name(stage, info.slot + info.count - 1).len() > name_limit {
                 return Err(NC_E_OUT_OF_RANGE);
             }
             Some(native_name(
@@ -311,10 +290,9 @@ fn native_name(value: &ComArc<INcStringAbi>, limit: usize, expected: String) -> 
     Ok(expected)
 }
 /// Checks the bounded collection and each location against its stage and direction.
-fn locations<const EXTENDED: bool>(list: ComArc<IShaderLocationsAbi>, stage: GpuShaderStage, direction: ShaderDirection) -> Result<Vec<IoLocation>, NcStatus> {
+fn locations(list: ComArc<IShaderLocationsAbi>, stage: GpuShaderStage, direction: ShaderDirection) -> Result<Vec<IoLocation>, NcStatus> {
     let count = list.len().into_result()?;
     let limit = IoLocation::limit(stage, direction == ShaderDirection::Input);
-    let limit = if EXTENDED { limit } else { limit.min(16) };
     if count > limit {
         return Err(NC_E_OUT_OF_RANGE);
     }
@@ -322,9 +300,7 @@ fn locations<const EXTENDED: bool>(list: ComArc<IShaderLocationsAbi>, stage: Gpu
     for index in 0..count {
         let item = list.get(index).into_result()?;
         let v = item.info().into_result()?;
-        if !EXTENDED && (v.first_location != v.location || v.elements != 1 || v.columns != 1) {
-            return Err(NC_E_INVALID_ARG);
-        }
+
         let location = IoLocation {
             location: v.location,
             first_location: v.first_location,
@@ -349,9 +325,7 @@ fn locations<const EXTENDED: bool>(list: ComArc<IShaderLocationsAbi>, stage: Gpu
     if values.windows(2).any(|pair| pair[0].location == pair[1].location) {
         return Err(NC_E_INVALID_ARG);
     }
-    if !EXTENDED {
-        return Ok(values);
-    }
+
     // Each complete interval must be present exactly once, with identical
     // origin, shape and interpolation even when a provider reorders rows.
     let mut remaining = &values[..];

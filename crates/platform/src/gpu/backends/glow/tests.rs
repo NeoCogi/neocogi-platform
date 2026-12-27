@@ -644,14 +644,7 @@ fn shader_handoff_adapts_varied_glsl_and_culling() {
     for offscreen in [false, true] {
         let vertex = shader_adapter::vertex(vertex, offscreen).unwrap();
         let (fragment, height) = shader_adapter::fragment(fragment, offscreen).unwrap();
-        let program = create_program(
-            &gl,
-            &vertex,
-            &fragment,
-            #[cfg(feature = "extended-rendering")]
-            None,
-        )
-        .unwrap();
+        let program = create_program(&gl, &vertex, &fragment, None).unwrap();
         // SAFETY: linked program and VAO are created in this current context;
         // no caller data pointer is used by the procedural draw.
         unsafe {
@@ -1075,7 +1068,6 @@ fn unsubmitted_target_variants_release_the_source_and_all_charges() {
     frame.execute_block(&prepared);
     let image = frame.finish().unwrap().unwrap();
     sampled::assert_zero_storage_pixels(&read_image(&renderer.gl, &image, 8, 8));
-    #[cfg(feature = "extended-rendering")]
     {
         let owner = sampled::primitive_block(&mut gpu, &resources, false);
         let prepared = renderer.prepare_block(&gpu.block_snapshot(owner.as_com_ref()).unwrap(), true).unwrap();
@@ -1124,7 +1116,6 @@ fn exact_texel_reads_keep_coordinate_bounds_on_both_targets() {
         )
         .unwrap();
     let resources = domain.resources().into_result().unwrap();
-    #[cfg(feature = "extended-rendering")]
     if let Some(owner) = sampled::point_block(&mut gpu, &resources) {
         let snapshot = gpu.block_snapshot(owner.as_com_ref()).unwrap();
         for offscreen in [false, true] {

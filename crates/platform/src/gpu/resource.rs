@@ -2,20 +2,15 @@
 //! A handle owns a lifetime marker. The manager owns the mutable storage.
 //! Recorded draws keep only the exact immutable versions that they use.
 mod buffer;
-#[cfg(feature = "extended-rendering")]
 mod fetch;
-#[cfg(feature = "extended-rendering")]
 mod link;
-#[cfg(feature = "extended-rendering")]
 mod mapping;
-#[cfg(feature = "extended-rendering")]
 pub(crate) mod metadata;
 mod texture;
-#[cfg(all(feature = "extended-rendering", feature = "vulkan"))]
+#[cfg(feature = "vulkan")]
 pub(crate) use texture::depth::planes;
 pub(crate) use texture::{TextureObject, TextureUpload, texture_bytes};
 pub(crate) use texture::{sampled_format, sampled_support, sampled_type};
-#[cfg(feature = "extended-rendering")]
 pub(crate) use texture::{depth, mip, partial_blocks, physical_format};
 mod storage;
 pub(crate) use storage::ContentKey;
@@ -24,15 +19,8 @@ mod geometry;
 #[cfg(test)]
 pub(crate) use geometry::VALIDATED;
 pub(crate) use geometry::{Geometry, IndexData, VertexInputs, validate_primitive};
-#[cfg(feature = "extended-rendering")]
 pub(crate) use geometry::{primitive_list, Ramp};
 
-/// Compact admission only accepts independent triangles.
-#[cfg(not(feature = "extended-rendering"))]
-pub(crate) fn primitive_list(_: GpuPrimitiveTopology) -> GpuPrimitiveTopology {
-    GpuPrimitiveTopology::Triangles
-}
-#[cfg(feature = "extended-rendering")]
 pub(crate) mod attachment;
 mod vertex;
 pub(crate) use vertex::{BufferEntry, VertexBuffer};
@@ -76,7 +64,6 @@ pub(crate) struct ResourceGroup<B: NativeResources> {
 }
 impl<B: NativeResources> ResourceGroup<B> {
     /// A submitted result may check closure without retaining a group or target.
-    #[cfg(feature = "extended-rendering")]
     pub(crate) fn export_lifetime(&self) -> Weak<()> {
         self.open.clone()
     }
@@ -128,7 +115,6 @@ macro_rules! handle {
 handle!(GroupHandle, IRenderResources, shared);
 handle!(BufferHandle, IGpuBuffer, exclusive);
 handle!(GpuTextureHandle, IGpuTexture, exclusive);
-#[cfg(feature = "extended-rendering")]
 handle!(MapHandle, IGpuMapping, exclusive);
 handle!(GeometryHandle, IGpuGeometry, exclusive);
 handle!(ShaderHandle, IGpuShader, exclusive);
@@ -340,15 +326,12 @@ pub(crate) struct ResourceManager<B: NativeResources> {
     last_storage: u64,
     /// One private group for the window and at most one per output format.
     /// A window has a distinct coordinate convention and cannot share a group.
-    #[cfg(feature = "extended-rendering")]
     pub(crate) blits: HashMap<Option<u8>, Rc<BlitResources>>,
     /// Bounded converted streams identified by immutable pipeline and source revision.
-    #[cfg(feature = "extended-rendering")]
     converted: Vec<fetch::Converted<B>>,
     /// Controllers and delegated handles share the same account and permissions.
     groups: Table<IRenderResourcesAbi, Rc<ResourceGroup<B>>>,
     /// Exclusive CPU transactions, including tombstones for ended receipts.
-    #[cfg(feature = "extended-rendering")]
     maps: Table<IGpuMappingAbi, Option<mapping::Mapping<B>>>,
     /// Public buffer authority expires independently of logical vertex storage.
     pub(crate) buffers: Table<IGpuBufferAbi, BufferEntry<B>>,
@@ -367,10 +350,8 @@ pub(crate) struct ResourceManager<B: NativeResources> {
     /// Pipelines with strong references to both shader versions.
     pub(crate) pipelines: Table<IGpuPipelineAbi, PipelineObject<B>>,
     /// Public attachment registrations are distinct from target-held storage.
-    #[cfg(feature = "extended-rendering")]
     pub(crate) attachments: Table<IRenderAttachmentAbi, attachment::Attachment>,
     /// The last accepted contents, shared by every use of the same storage.
-    #[cfg(feature = "extended-rendering")]
     pub(crate) images: Table<attachment::Attachment, attachment::Contents<B>>,
     /// Target metadata and last completed images.
     pub(crate) surfaces: Table<IRenderSurfaceAbi, SurfaceRecord<B>>,
@@ -390,11 +371,9 @@ pub(crate) enum TextureRecord<B: NativeResources> {
         /// Actual native allocation and physical lifetime.
         image: Rc<B::Image>,
         /// Only the usages explicitly authorized by the host.
-        #[cfg(feature = "extended-rendering")]
         usage: GpuTextureUsage,
     },
     /// Canonical multi-plane payload, shared by imports of this revision.
-    #[cfg(feature = "extended-rendering")]
     Packed(Rc<attachment::Snapshot>),
 }
 
@@ -402,14 +381,10 @@ impl<B: NativeResources> TextureRecord<B> {
     /// Exports are immutable and never include a writer usage.
     pub(crate) fn desc(&self) -> GpuTextureDesc {
         match self {
-            #[cfg(not(feature = "extended-rendering"))]
-            Self::Native { image } => GpuTextureDesc::sampled_2d(B::image_size(image), GpuTextureFormat::Rgba8Unorm, GpuBufferUpdate::Device),
-            #[cfg(feature = "extended-rendering")]
             Self::Native { image, usage } => GpuTextureDesc {
                 usage: *usage,
                 ..GpuTextureDesc::sampled_2d(B::image_size(image), B::image_format(image), GpuBufferUpdate::Device)
             },
-            #[cfg(feature = "extended-rendering")]
             Self::Packed(snapshot) => snapshot.desc,
         }
     }
@@ -418,17 +393,14 @@ impl<B: NativeResources> TextureRecord<B> {
     pub(crate) fn compatible(&self, core: &Rc<B::Core>) -> bool {
         match self {
             Self::Native { image, .. } => Rc::ptr_eq(core, B::image_core(image)),
-            #[cfg(feature = "extended-rendering")]
             Self::Packed(_) => true,
         }
     }
 
     /// A convenience image surface always holds one native D2 image.
-    #[cfg(any(feature = "extended-rendering", all(test, feature = "glow")))]
     pub(crate) fn native(&self) -> Result<Rc<B::Image>, NcStatus> {
         match self {
             Self::Native { image, .. } => Ok(image.clone()),
-            #[cfg(feature = "extended-rendering")]
             Self::Packed(_) => Err(RENDER_E_UNSUPPORTED),
         }
     }
@@ -476,14 +448,11 @@ impl<B: NativeResources> ResourceManager<B> {
     pub(crate) fn new() -> Self {
         Self {
             last_storage: 0,
-            #[cfg(feature = "extended-rendering")]
             blits: HashMap::new(),
-            #[cfg(feature = "extended-rendering")]
             converted: Vec::new(),
             groups: Table::default(),
             buffers: Table::default(),
             gpu_textures: Table::default(),
-            #[cfg(feature = "extended-rendering")]
             maps: Table::default(),
             vertices: Table::default(),
             geometries: Table::default(),
@@ -491,9 +460,7 @@ impl<B: NativeResources> ResourceManager<B> {
             samplers: Table::default(),
             shaders: Table::default(),
             pipelines: Table::default(),
-            #[cfg(feature = "extended-rendering")]
             attachments: Table::default(),
-            #[cfg(feature = "extended-rendering")]
             images: Table::default(),
             surfaces: Table::default(),
             blocks: HashMap::new(),
@@ -512,10 +479,9 @@ impl<B: NativeResources> ResourceManager<B> {
         self.vertices.fail_next_reservation = true;
     }
 
-    /// Extended draws can allocate selected mip images and converted
+    /// Draws can allocate selected mip images and converted
     /// streams. Check the tables that can release live byte charges
     /// before walking mappings or converted streams on the draw path.
-    #[cfg(feature = "extended-rendering")]
     pub(crate) fn has_dropped_resources(&self) -> bool {
         self.buffers.has_dropped()
             || self.vertices.has_dropped()
@@ -534,17 +500,14 @@ impl<B: NativeResources> ResourceManager<B> {
     /// Submitted versions carry their own receipts through native completion.
     pub(crate) fn remove_dropped_handles(&mut self) {
         self.groups.collect();
-        #[cfg(feature = "extended-rendering")]
         self.collect_maps();
         self.collect_buffers();
         self.gpu_textures.collect();
         self.samplers.collect();
         self.shaders.collect();
         self.pipelines.collect();
-        #[cfg(feature = "extended-rendering")]
         self.converted.retain(fetch::Converted::live);
         self.surfaces.collect();
-        #[cfg(feature = "extended-rendering")]
         {
             self.attachments.collect();
             self.images.collect();
@@ -557,10 +520,7 @@ impl<B: NativeResources> ResourceManager<B> {
     fn collect_buffers(&mut self) {
         self.geometries.collect();
         self.buffers.collect();
-        #[cfg(feature = "extended-rendering")]
         self.vertices.collect_with(|value| fetch::discard(&mut self.converted, value.content_key()));
-        #[cfg(not(feature = "extended-rendering"))]
-        self.vertices.collect();
     }
 
     /// The controller and its delegated handle have distinct lifetimes.
@@ -618,7 +578,6 @@ impl<B: NativeResources> ResourceManager<B> {
             return Err(RENDER_E_PERMISSION);
         }
         let desc = record.desc();
-        #[cfg(feature = "extended-rendering")]
         let (desc, len) = {
             let mut desc = desc;
             if matches!(desc.format.info()?.class, GpuTextureClass::Depth | GpuTextureClass::DepthStencil) && !domain.permissions.read_depth {
@@ -637,11 +596,8 @@ impl<B: NativeResources> ResourceManager<B> {
             };
             (desc, bytes)
         };
-        #[cfg(not(feature = "extended-rendering"))]
-        let len = rgba_bytes(desc.size())?;
         let contents = match record {
             TextureRecord::Native { image, .. } => TextureContents::Imported { image: image.clone() },
-            #[cfg(feature = "extended-rendering")]
             TextureRecord::Packed(snapshot) => TextureContents::Packed(snapshot.clone()),
         };
         let owner = domain.account.resource()?;
@@ -717,16 +673,7 @@ pub(crate) fn sampler_desc(desc: GpuSamplerDesc) -> Result<(), NcStatus> {
     {
         return Err(NC_E_INVALID_ARG);
     }
-    // A compact device exposes the original single-level sampling path.
-    if !cfg!(feature = "extended-rendering")
-        && (desc.mipmap_filter != GpuMipmapFilter::None
-            || desc.address_w != GpuAddressMode::Clamp
-            || desc.min_lod != GpuSamplerDesc::default().min_lod
-            || desc.max_lod != GpuSamplerDesc::default().max_lod
-            || matches!(desc.compare, neocogi_com_sdk::ComOption::Some(_)))
-    {
-        return Err(RENDER_E_UNSUPPORTED);
-    }
+
     Ok(())
 }
 
@@ -835,13 +782,11 @@ pub struct TextureVersion<B: NativeResources> {
 /// Authoritative slot contents; captures freeze pixel storage and imports are always read-only.
 enum TextureContents<B: NativeResources> {
     /// Immutable pixels assembled from separate attachment images.
-    #[cfg(feature = "extended-rendering")]
     Packed(Rc<attachment::Snapshot>),
     /// Complete initialized pixels; writes require exclusive idle-slot ownership.
     Pixels(VersionBytes),
     /// A selected interval of a single authored revision. A view never
     /// points to another view. Only direct registrations can be selected.
-    #[cfg(feature = "extended-rendering")]
     Levels {
         /// Keeps canonical CPU bytes immutable across later updates.
         source: Rc<TextureVersion<B>>,
@@ -863,9 +808,7 @@ impl<B: NativeResources> TextureVersion<B> {
     pub fn pixels(&self) -> Option<&[u8]> {
         match &self.contents {
             TextureContents::Pixels(bytes) => Some(bytes.as_slice()),
-            #[cfg(feature = "extended-rendering")]
             TextureContents::Packed(snapshot) => Some(&snapshot.bytes),
-            #[cfg(feature = "extended-rendering")]
             TextureContents::Levels { source, bytes, .. } => source.pixels()?.get(bytes.clone()),
             TextureContents::Imported { .. } => None,
         }
@@ -875,7 +818,6 @@ impl<B: NativeResources> TextureVersion<B> {
         match &self.contents {
             TextureContents::Imported { image } => Some(image),
             TextureContents::Pixels(_) => None,
-            #[cfg(feature = "extended-rendering")]
             TextureContents::Levels { .. } | TextureContents::Packed(_) => None,
         }
     }
@@ -895,9 +837,8 @@ pub struct SamplerVersion<B: NativeResources> {
     /// Descriptor reservation follows actual logical/native ownership.
     pub(crate) _charge: Rc<ByteCharge>,
 }
-/// One provider report per extended shader. Drop order keeps the provider's
+/// One provider report per shader. Drop order keeps the provider's
 /// entry, code and decoded program charged through its final COM release.
-#[cfg(feature = "extended-rendering")]
 pub(crate) struct ShaderCompilation {
     /// Retains the immutable program and writer for linked variants.
     pub(crate) report: ComArc<IShaderCompilationAbi>,
@@ -917,7 +858,6 @@ pub struct ShaderVersion<B: NativeResources> {
     pub(crate) core: Rc<B::Core>,
     /// The shader and every dependent pipeline share the same compilation.
     /// The native receipt alone never retains a COM provider.
-    #[cfg(feature = "extended-rendering")]
     pub(crate) compilation: ShaderCompilation,
     /// Validated code and reflection copied from the renderer-owned compiler.
     pub(crate) artifact: Shader,
@@ -927,7 +867,6 @@ pub struct ShaderVersion<B: NativeResources> {
 /// A single logical pipeline can see a different filtering class at each
 /// slot. Bound the retained combinations independently of draw count.
 /// Prepared commands own their executables until native completion.
-#[cfg(feature = "extended-rendering")]
 const MAX_PIPELINE_VARIANTS: usize = 64;
 
 /// Successful native variants are owned by one immutable pipeline definition.
@@ -941,10 +880,8 @@ pub struct PipelineVersion<B: NativeResources> {
     pub(crate) info: GpuPipelineInfo,
     /// Nonindexed procedural commands need a list for strip/loop/fan order
     /// or to preserve the last provoking vertex of a flat triangle.
-    #[cfg(feature = "extended-rendering")]
     pub(crate) procedural_indices: bool,
     /// A raster pipeline may own a discard-only sibling with its own link and native cache.
-    #[cfg(feature = "extended-rendering")]
     pub(crate) feedback: crate::gpu::feedback::Pipeline<B>,
     /// Logical bindings and the validated physical vertex layout.
     pub(crate) input: crate::gpu::vertex::Input,
@@ -956,7 +893,6 @@ pub struct PipelineVersion<B: NativeResources> {
     pub(crate) fragment: Rc<ShaderVersion<B>>,
     /// Blocks share this immutable pipeline. Only its first successful raster
     /// link initializes the pair. No borrow guard spans a writer callback.
-    #[cfg(feature = "extended-rendering")]
     pub(crate) raster: std::cell::OnceCell<link::Raster>,
     /// Required shared memoization; no borrow spans native pipeline construction.
     pub(crate) variants: RefCell<PipelineVariants<B>>,
@@ -1048,7 +984,6 @@ impl<B: NativeResources> PipelineVersion<B> {
     /// Keeps the admitted definition and both exact shader dependencies charged during native use.
     pub fn receipts(&self) -> [BackingCharge; 3] {
         let receipts = [BackingCharge::bytes(self._charge.clone()), self.vertex.receipt(), self.fragment.receipt()];
-        #[cfg(feature = "extended-rendering")]
         if let Some(link) = self.raster.get() {
             return link.receipts(receipts);
         }
@@ -1056,7 +991,6 @@ impl<B: NativeResources> PipelineVersion<B> {
     }
     /// Code for the selected vertex entry after CPU preparation.
     pub fn vertex_code(&self) -> &crate::render::shader::ShaderCode {
-        #[cfg(feature = "extended-rendering")]
         if let Some(code) = self.raster.get().and_then(link::Raster::vertex) {
             return code;
         }
@@ -1064,7 +998,6 @@ impl<B: NativeResources> PipelineVersion<B> {
     }
     /// Code for the selected fragment entry after CPU preparation.
     pub fn fragment_code(&self) -> &crate::render::shader::ShaderCode {
-        #[cfg(feature = "extended-rendering")]
         if let Some(code) = self.raster.get().and_then(link::Raster::fragment) {
             return code;
         }
@@ -1073,7 +1006,6 @@ impl<B: NativeResources> PipelineVersion<B> {
     /// Target-dependent variants belong to this source, never a global resource-id map.
     pub fn native(&self, key: B::PipelineKey, preparation: &mut B::Preparation<'_>) -> Result<Rc<B::Pipeline>, String> {
         check_core::<B>(&self.core, preparation)?;
-        #[cfg(feature = "extended-rendering")]
         if self.needs_link() {
             return Err("raster shaders were not prepared".into());
         }
@@ -1088,10 +1020,7 @@ impl<B: NativeResources> PipelineVersion<B> {
         }
         {
             let mut cache = self.variants.try_borrow_mut().map_err(|_| "pipeline variants are busy")?;
-            #[cfg(feature = "extended-rendering")]
             let reserve = cache.len() < MAX_PIPELINE_VARIANTS;
-            #[cfg(not(feature = "extended-rendering"))]
-            let reserve = true;
             if reserve {
                 cache.try_reserve(1).map_err(|error| error.to_string())?;
             }
@@ -1100,7 +1029,6 @@ impl<B: NativeResources> PipelineVersion<B> {
         let mut cache = self.variants.try_borrow_mut().map_err(|_| "pipeline variants are busy")?;
         // Evict the oldest insertion only after a replacement succeeds.
         // A failed native validation leaves every working variant in place.
-        #[cfg(feature = "extended-rendering")]
         if cache.len() == MAX_PIPELINE_VARIANTS {
             cache.remove(0);
         }
@@ -1185,9 +1113,8 @@ impl<B: crate::gpu::native::NativeResources> PipelineVersion<B> {
     /// Public slots followed by any private, stage-local uniform blocks.
     pub(crate) fn native_bindings(&self) -> impl Iterator<Item = GpuShaderBinding> {
         let public = self.bindings().iter().copied();
-        #[cfg(feature = "extended-rendering")]
-        let public = public.chain(self.metadata_bindings());
-        public
+
+        public.chain(self.metadata_bindings())
     }
     /// Reads the admitted vertex without granting mutation authority.
     pub fn vertex(&self) -> &Rc<ShaderVersion<B>> {
@@ -1202,7 +1129,6 @@ impl<B: crate::gpu::native::NativeResources> PipelineVersion<B> {
 /// Cached drawing resources for one device's transfers into a specific target format.
 /// The private controller outlives all draws. Only immutable blocks retain
 /// transient source images and the small per-transfer uniform buffer.
-#[cfg(feature = "extended-rendering")]
 pub(crate) struct BlitResources {
     /// Keeps the host's private resource account open.
     pub(crate) group: ComBox<IRenderResourceGroupAbi>,

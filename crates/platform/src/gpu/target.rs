@@ -19,10 +19,8 @@ pub struct SurfaceTarget<B: NativeResources> {
     kind: RenderSurfaceKind,
     /// Single-color format when no storage selection is attached.
     /// Presentation and convenience images expose a normalized RGBA target.
-    #[cfg(feature = "extended-rendering")]
     single_color: GpuTextureFormat,
     /// Selected storage only. The device retains mutable contents separately.
-    #[cfg(feature = "extended-rendering")]
     pub(crate) selection: Option<crate::gpu::resource::attachment::Target>,
 }
 
@@ -53,9 +51,7 @@ impl<B: NativeResources> SurfaceTarget<B> {
             RenderSurfaceKind::Framebuffer | RenderSurfaceKind::Image => Ok(Rc::new(Self {
                 core,
                 kind,
-                #[cfg(feature = "extended-rendering")]
                 selection: None,
-                #[cfg(feature = "extended-rendering")]
                 single_color: GpuTextureFormat::Rgba8Unorm,
             })),
             _ => Err(NC_E_INVALID_ARG),
@@ -64,7 +60,6 @@ impl<B: NativeResources> SurfaceTarget<B> {
 
     /// Private recording target for a host copy into one prevalidated
     /// output location. This identity never crosses the public surface ABI.
-    #[cfg(feature = "extended-rendering")]
     pub(crate) fn blit(core: Rc<B::Core>, single_color: GpuTextureFormat) -> Rc<Self> {
         Rc::new(Self {
             core,
@@ -75,7 +70,6 @@ impl<B: NativeResources> SurfaceTarget<B> {
     }
 
     /// Only a verified attachment set can introduce a Target surface.
-    #[cfg(feature = "extended-rendering")]
     pub(crate) fn explicit(core: Rc<B::Core>, selection: crate::gpu::resource::attachment::Target) -> Rc<Self> {
         Rc::new(Self {
             core,
@@ -93,7 +87,6 @@ impl<B: NativeResources> SurfaceTarget<B> {
     /// Reports an attachment capability, independent of a group's permission to use it.
     /// Explicit targets have depth only when the host selected a depth plane.
     pub fn has_depth(&self) -> bool {
-        #[cfg(feature = "extended-rendering")]
         if let Some(target) = &self.selection {
             return matches!(target.info.depth, neocogi_com_sdk::ComOption::Some(_));
         }
@@ -103,7 +96,6 @@ impl<B: NativeResources> SurfaceTarget<B> {
     /// Explicit MSAA is opt-in. Window and ordinary image groups expose
     /// only the single-sample pipeline state.
     pub(crate) fn samples(&self) -> u32 {
-        #[cfg(feature = "extended-rendering")]
         if let Some(selected) = &self.selection {
             return selected.info.samples;
         }
@@ -113,7 +105,6 @@ impl<B: NativeResources> SurfaceTarget<B> {
     /// Only explicit targets can grant access to stencil. Window depth
     /// formats can contain private stencil storage.
     pub(crate) fn has_stencil(&self) -> bool {
-        #[cfg(feature = "extended-rendering")]
         if let Some(selected) = &self.selection {
             return matches!(selected.info.stencil, neocogi_com_sdk::ComOption::Some(_));
         }
@@ -123,7 +114,6 @@ impl<B: NativeResources> SurfaceTarget<B> {
     /// Return the color encoding used for shader validation and host copies.
     /// Windows and ordinary images expose one normalized four-channel output
     /// contract regardless of native presentation encoding.
-    #[cfg(feature = "extended-rendering")]
     pub(crate) fn color_format(&self, point: GpuAttachmentPoint) -> Result<GpuTextureFormat, NcStatus> {
         let GpuAttachmentPoint::Color(i) = point else {
             return Err(NC_E_INVALID_ARG);
@@ -140,7 +130,6 @@ impl<B: NativeResources> SurfaceTarget<B> {
 
     /// Active output locations, independent of the current group permissions.
     pub(crate) fn color_mask(&self) -> u8 {
-        #[cfg(feature = "extended-rendering")]
         if let Some(selected) = &self.selection {
             return selected.mask();
         }
@@ -159,7 +148,7 @@ impl<B: NativeResources> SurfaceTarget<B> {
         if permissions.initialize_depth && !permissions.clear_depth {
             return Err(NC_E_INVALID_ARG);
         }
-        let sample_depth = cfg!(feature = "extended-rendering") && permissions.import_images;
+        let sample_depth = permissions.import_images;
         if !self.has_depth()
             && ((permissions.read_depth && !sample_depth) || permissions.write_depth || permissions.clear_depth || permissions.initialize_depth)
         {

@@ -18,13 +18,10 @@ pub(crate) struct WindowProbe {
     /// Excludes the original format from the next real advertised list.
     pub(crate) exclude_format: Option<vk::Format>,
     /// Expose the render-only subset of a real surface on the next rebuild.
-    #[cfg(feature = "extended-rendering")]
     pub(crate) render_only: bool,
     /// Simulate a physical device without the matching RGBA intermediate.
-    #[cfg(feature = "extended-rendering")]
     pub(crate) no_intermediate: bool,
     /// Prefer an actual sRGB surface when testing byte-preserving capture.
-    #[cfg(feature = "extended-rendering")]
     pub(crate) prefer_srgb: bool,
     /// Reports rejection after a real successful present has queued its wait.
     pub(crate) reject_present: bool,
@@ -74,7 +71,6 @@ thread_local! {
 /// Select only from actual WSI support, excluding the old format once.
 pub(super) fn surface_formats(mut formats: Vec<vk::SurfaceFormatKHR>) -> Vec<vk::SurfaceFormatKHR> {
     WINDOW_PROBE.with_borrow_mut(|slot| {
-        #[cfg(feature = "extended-rendering")]
         if slot.as_ref().is_some_and(|probe| probe.prefer_srgb) {
             let srgb = |f: &vk::SurfaceFormatKHR| matches!(f.format, vk::Format::B8G8R8A8_SRGB | vk::Format::R8G8B8A8_SRGB);
             if formats.iter().any(srgb) {
@@ -312,14 +308,12 @@ fn window_slots_retire_before_acquire_and_keep_uncertain_submit_owners() {
         probe.fail_submit = true;
         probe.fail_retirement = true;
     });
-    #[cfg(feature = "extended-rendering")]
     let mut issued = renderer.insert_fence().unwrap();
     let primary = submit(&mut renderer, &uncertain).err().unwrap();
     assert_eq!(primary.status(), RENDER_E_BACKEND);
     assert!(primary.to_string().contains("queue_submit") && primary.to_string().contains("ERROR_OUT_OF_DEVICE_MEMORY"));
     assert_eq!(renderer.context.presentation, PresentationState::Unavailable);
     assert_eq!(uncertain.owners(), 2, "uncertain work retains the exact prepared owner");
-    #[cfg(feature = "extended-rendering")]
     {
         assert!(renderer.insert_fence().is_err());
         assert!(crate::gpu::native::Fence::wait(&mut issued, 5_000_000_000).unwrap());
@@ -608,7 +602,6 @@ fn independent_texture_frames_preserve_pixels_and_native_surface_configuration()
     let mut frame = renderer.texture_frame(info, output).unwrap();
     frame.execute_block(&prepared);
     let first = frame.finish().unwrap().unwrap();
-    #[cfg(feature = "extended-rendering")]
     {
         // Replace only the upper-right texel. A full clear or an accidental
         // vertical flip would change at least two other values in this pattern.
@@ -705,7 +698,6 @@ fn independent_texture_frames_preserve_pixels_and_native_surface_configuration()
     frame.execute_block(&prepared);
     let image = frame.finish().unwrap().unwrap();
     sampled::assert_zero_storage_pixels(&pixels(&renderer, &image));
-    #[cfg(feature = "extended-rendering")]
     {
         let owner = sampled::primitive_block(&mut gpu, &resources, true);
         let prepared = renderer.prepare_block(&gpu.block_snapshot(owner.as_com_ref()).unwrap(), true).unwrap();
@@ -883,7 +875,6 @@ fn swapchain_rebuild_restores_the_previous_phase_or_disables_native_work() {
 }
 
 /// Surface order alone must not select a format the contract cannot name.
-#[cfg(feature = "extended-rendering")]
 #[test]
 fn explicit_presentation_skips_unrepresentable_formats() {
     let unknown = vk::SurfaceFormatKHR::default().format(vk::Format::B10G11R11_UFLOAT_PACK32);

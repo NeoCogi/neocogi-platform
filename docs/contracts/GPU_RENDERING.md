@@ -101,7 +101,7 @@ on the device for an ordinary immutable `ITexture`.
 uses, such as `GpuBufferUsage::VERTEX | GpuBufferUsage::UNIFORM`. The driver
 allocates one storage version with both native binding flags. Empty and
 unknown masks are invalid. A copy destination or transform feedback
-destination requires `Device` updates. Extended providers support both buffer
+destination requires `Device` updates. Providers support both buffer
 and texture copy destinations. Check [transform feedback](#transform-feedback)
 before requesting a `TRANSFORM_FEEDBACK` destination. Index data belongs to geometry.
 
@@ -195,8 +195,7 @@ records bytes per texel or block, component count, scalar family, sRGB
 transfer and the color filtering and rendering rules from
 [ES 3.0 tables 3.13 and 3.14](https://registry.khronos.org/OpenGL/specs/es/3.0/es_spec_3.0.pdf#page=143).
 It describes the encoding independently of the driver's supported uses.
-The compact profile accepts 2D `Rgba8Unorm` and `Rgba8Srgb`.
-Extended rendering also accepts these color encodings
+The renderer supports `Rgba8Unorm`, `Rgba8Srgb` and these color encodings
 on devices with the required native support.
 
 | Encoded components | Texture formats |
@@ -233,7 +232,7 @@ formats do not include those encodings.
 
 ### Sampled depth images
 
-Extended rendering supports raw depth and comparison reads for 2D,
+The renderer supports raw depth and comparison reads for 2D,
 array and cube images. Query `format(...).comparison` before using
 [shadow reads](SHADER_COMPILATION.md#projected-sampling-and-depth).
 Raw depth requires nearest filtering. The comparison sampler can
@@ -263,7 +262,7 @@ representation must fit the image size limit.
 
 ### Compressed images
 
-Extended rendering also supports the ten compressed encodings below.
+The renderer also supports the ten compressed encodings below.
 Each level holds a complete rectangular grid of 4×4 blocks even when
 its last row or column is partial. No component conversion or byte
 swapping applies.
@@ -276,7 +275,7 @@ swapping applies.
 GLES 3 uses its core compressed texture entry points. WebGL 2 requires
 successful activation of `WEBGL_compressed_texture_etc`. Vulkan enables
 `textureCompressionETC2` when available, then probes the storage and
-sampling flags for each encoding. The extended wgpu profile requests
+sampling flags for each encoding. The wgpu profile requests
 `TEXTURE_COMPRESSION_ETC2` when available. It checks the features
 actually enabled on the device, including on externally supplied test
 devices. Use `texture_support` to check a descriptor before supplying
@@ -321,12 +320,12 @@ including the twelve-byte native upload. A streamed texture of that
 shape reserves 63 bytes before the provider is called. Each reservation
 survives through final native retirement.
 
-Compact textures have one level. Extended textures can allocate any
+Textures can allocate any
 positive number of levels up to the complete chain. Omitted initial
 data for writable storage zeroes the entire allocation.
 
 `desc.level_extent(mip)` validates dimensions and the mip chain.
-Extended images use `GpuTextureDimension::D2`, `D3`, `Cube` or `D2Array`.
+Images use `GpuTextureDimension::D2`, `D3`, `Cube` or `D2Array`.
 The [shader type](SHADER_COMPILATION.md#image-dimensions) must match.
 A cube has six square faces ordered +X, −X, +Y, −Y, +Z, −Z.
 Each face begins with its T=0 row. The dominant direction component
@@ -463,8 +462,7 @@ encoder.bind_texture(view.as_com_mut(), GpuShaderStage::Fragment, 0,
 ```
 
 Here shader level zero is the 2×1 image. Binding checks the interval
-against the texture and rejects invalid swizzle tags. Compact builds
-accept the identity mapping. Extended builds take four selectors in
+against the texture and rejects invalid swizzle tags. Each mapping takes four selectors in
 output RGBA order. Each selects R, G, B, A, Zero or One. For example,
 `[GpuSwizzle::B, GpuSwizzle::G, GpuSwizzle::R, GpuSwizzle::One]`
 swaps red and blue and forces opaque alpha on a successful read.
@@ -484,12 +482,11 @@ has no additional view handle to release.
 
 `GpuSamplerDesc::default()` selects nearest filtering, disables mip
 selection, clamps U/V/W to the edge and uses the interval [−1000, 1000].
-Magnification and minification are independent. The extended profile
+Magnification and minification are independent. The renderer
 supports all six combinations of `min_filter` and `mipmap_filter`, all
 three wrap modes on each axis and finite, ordered LOD bounds. A shadow
 comparison can be described independently, but pairing one with a color
-image rejects the recording. The compact profile
-requires the default W, mip, LOD and comparison fields.
+image rejects the recording.
 
 ```rust
 let sampler = encoder.create_sampler(resources.as_com_ref(), GpuSamplerDesc {
@@ -542,9 +539,8 @@ No caller pointer, reference or output destination survives a transfer call.
 ## Transactional CPU mappings
 
 A borrowed `IRenderEncoder` can map local buffers directly. Mapping never
-requires access to a host queue or the device owner. With `extended-rendering`,
-`GpuFeature::BufferMapping` reports `Emulated`. Compact builds report
-`Unsupported` and every mapping method returns `RENDER_E_UNSUPPORTED`.
+requires access to a host queue or the device owner.
+`GpuFeature::BufferMapping` reports `Emulated`.
 
 ```rust
 let mut encoder = device.query_mut::<IRenderEncoderAbi>()?;
@@ -591,9 +587,8 @@ Foreign handles return `RENDER_E_OWNER`.
 ## Ordered buffer transfers
 
 The host queries `IRenderTransfer` and `IRenderCompletion` on the same
-exclusive device. Check `GpuFeature::BufferCopy` first. The compact
-provider reports `Unsupported` and exposes neither projection. The
-extended provider reports `Emulated` for linear transfers. Its exact
+exclusive device. Check `GpuFeature::BufferCopy` first. The provider
+reports `Emulated` for linear transfers. Its exact
 staging data covers every supported writer, including earlier copies.
 Destination preparation uses a new native allocation and upload before
 issuing an ordered queue fence. This path can copy unaligned bytes on
@@ -651,7 +646,7 @@ through a native readback path or reject this transfer.
 ## Ordered texture transfers
 
 The same host interfaces, group permissions and three-version limit
-apply to textures. Extended providers report `Emulated` for
+apply to textures. Providers report `Emulated` for
 `GpuFeature::TextureCopy`. Read the per-format `copy_src`, `copy_dst`,
 `readback` and `mip_generation` results and check `texture_support` for
 the actual usage combination. Copy-only textures cannot be bound to a
@@ -690,7 +685,7 @@ or fence leaves the old contents and selected views intact.
 
 ### Copying an imported image
 
-The extended renderer retains the imported revision. A shader
+The renderer retains the imported revision. A shader
 binding requires `SAMPLED`. A read or copy requires `COPY_SRC`, the
 group's `allow_transfers` permission and a positive `transfer_bytes`
 limit. A destination must belong to that same group and allow writes.
@@ -769,12 +764,11 @@ usage and update policy for a group allocation with the required initial
 data. They check neither current quota nor live permissions. The report
 describes the least direct requested operation. For example, a vertex
 buffer that can also be copied reports `Emulated` while copies use
-staging in the extended profile. In compact builds a linear `COPY_SRC`
-allocation supports CPU reads. Check `GpuFeature::BufferCopy` separately
+staging. Check `GpuFeature::BufferCopy` separately
 before submitting device copies. Texture copy flags require
 `GpuFeature::TextureCopy` and the corresponding per-format operations.
 A render-attachment flag on a group allocation is invalid.
-With `RENDER_ATTACHMENT` in an extended descriptor, `texture_support`
+With `RENDER_ATTACHMENT` in a descriptor, `texture_support`
 checks host allocation through `IRenderTargets::create_attachment`.
 The encoder keeps rejecting the flag even when this query succeeds.
 
@@ -787,8 +781,7 @@ let feedback = report.feature(GpuFeature::TransformFeedback).into_result()?;
 
 `limits` reports upper bounds. Check `max_2d` for 2D images and array layer extents,
 `max_layers` for the number of array layers, `max_cube` for a cube face and
-`max_3d` for all three axes of a volume. Compact builds return zero for
-the last three limits. Every image must also fit `max_texture_bytes`. Group quotas, the selected format and native allocation
+`max_3d` for all three axes of a volume. Every image must also fit `max_texture_bytes`. Group quotas, the selected format and native allocation
 can constrain it further. The dimension comes from the current ES context,
 Vulkan physical device or granted wgpu device. Check before data callbacks
 and on resize, including the nonzero side of a suspended surface.
@@ -803,13 +796,12 @@ one consumer row. [Shader linking](SHADER_COMPILATION.md#typed-program-and-write
 describes the per-stage packing checks.
 
 Current layouts allow 16 attributes, up to 16 streams and a highest
-element index of 0x00ff_ffff. The maximum logical stride is 252 bytes
-in compact builds and 2048 bytes with `extended-rendering`. Compact builds expose four texture and sampler pairs and four uniform
-blocks per stage. Extended builds expose up to 16 pairs and 12 blocks
+element index of 0x00ff_ffff. The maximum logical stride is 2048 bytes.
+Devices expose up to 16 texture and sampler pairs and 12 uniform blocks
 per stage. Query `textures_per_stage` and `uniform_blocks_per_stage`
 on the actual device before choosing slots. Each block can bind up to
 16 KiB at a 256-byte aligned offset. Windows and convenience images have
-one color slot. Extended offscreen targets support up to four. Explicit attachments
+one color slot. Offscreen targets support up to four. Explicit attachments
 can request four samples on supported devices. Linear buffers and textures each have a 64 MiB
 ceiling.
 
@@ -822,8 +814,7 @@ operation without an implementation has status `RENDER_E_UNSUPPORTED`
 
 ## Explicit offscreen targets
 
-Query `IRenderTargets` on the same exclusive device in an
-`extended-rendering` build. A host attachment identifies renderable
+Query `IRenderTargets` on the same exclusive device. A host attachment identifies renderable
 storage. A target selects which slots and subresources a pass writes.
 Two targets may share storage. Blocks still belong to the exact surface
 selected when the host created their group.
@@ -1212,11 +1203,11 @@ opaque depth attachment and carries no permission to read stencil.
 
 ### Submit a window pass
 
-The extended device accepts a single frame through `submit_window_result`.
+The device accepts a single frame through `submit_window_result`.
 Use finite linear RGBA values for `GpuLoad::Clear`. The renderer passes
 these through to the attachment without an intermediate byte conversion.
 The driver handles clamping and encoding according to the actual format.
-The extended Vulkan and wgpu drivers choose a format the contract can
+The Vulkan and wgpu drivers choose a format the contract can
 represent. An unknown GLES default framebuffer format prevents explicit
 submission. The host chooses a finite normalized depth clear. All groups share the
 resulting depth until another authorized clear or draw changes it.
@@ -1291,14 +1282,13 @@ The receipt retains the source until both the readback and presentation
 draw complete. A subsequent resize or generation change cannot alter the
 captured bytes.
 
-The compact interface returns `RENDER_E_UNSUPPORTED` for explicit passes.
-Both profiles support the ordinary `render_window` helper.
+The ordinary `render_window` helper remains available.
 
 ### Present a stored image
 
 Use `IRenderDevice::blit_window_result` to present a selected rectangle
 from an offscreen surface. Query `window_blit` on the framebuffer.
-The extended renderer reports `Emulated` because it draws a textured
+The renderer reports `Emulated` because it draws a textured
 triangle. It needs only a renderable window, including on a surface
 without transfer support. `window_capture` is independent.
 
@@ -1317,7 +1307,7 @@ format performs any sRGB conversion. A private host resource group
 retains the pipeline and clamp samplers. Each submission snapshots
 its source and rectangle transform. No group gains access to the
 original image. The transfer can be polled through its completion
-receipt. The compact profile reports `RENDER_E_UNSUPPORTED`.
+receipt.
 
 ### Blit between offscreen surfaces
 
@@ -1404,7 +1394,7 @@ centers lose precision.
 
 ### Read pixels from an offscreen surface
 
-The extended profile reports `GpuFeature::PixelReadback` for single-sample
+The renderer reports `GpuFeature::PixelReadback` for single-sample
 color targets. A host can read a stored color attachment even when the
 attachment has no export rights. No texture handle or group permission
 is involved. The same call accepts a convenience image surface. The
@@ -1452,7 +1442,7 @@ produces a stable failed completion and exposes no partial data.
 
 ## Queries on submitted blocks
 
-The extended renderer supports `GpuQuery::AnySamplesPassed`,
+The renderer supports `GpuQuery::AnySamplesPassed`,
 `AnySamplesPassedConservative` and `PrimitivesWritten`. Check the matching
 `GpuFeature::Occlusion`, `ConservativeOcclusion` or `PrimitiveQuery`.
 Native GLES, Vulkan and wgpu on Vulkan use an exact visibility test for
@@ -1511,7 +1501,7 @@ checking these limits. It charges the host result, command index map
 and known native storage separately, including both wgpu buffers.
 Prepared commands retain their charges through GPU retirement even
 if no receipt survives. The device allows up to 65,536 operations and 4,096 queried draw segments
-per pass. The latter fits one wgpu query set. Extended passes also sum
+per pass. The latter fits one wgpu query set. Passes also sum
 the source draw and element costs of each occurrence against the group's
 `frame_draws` and `frame_indices`. The aggregate draw and regional clear
 count cannot exceed `MAX_RENDER_BLOCKS`. All checks precede acquisition
@@ -1520,10 +1510,10 @@ and attachment writes.
 ## Transform feedback
 
 Query `GpuFeature::TransformFeedback` and grant `allow_feedback` with a
-positive `feedback_bytes` group budget. Extended GLES checks all three
+positive `feedback_bytes` group budget. GLES checks all three
 limits at context creation. Vulkan requires `VK_EXT_transform_feedback`,
 the enabled feature, a usable stream zero and sufficient buffer and
-stride limits. Native wgpu and compact builds report `Unsupported` and
+stride limits. Native wgpu reports `Unsupported` and
 zero feedback limits. Check shader support separately when supplying
 [an external writer](SHADER_COMPILATION.md#vertex-outputs-for-transform-feedback).
 
@@ -1620,9 +1610,7 @@ Ordinary copies still require COPY_DST. Closing the group revokes access.
 ## GPU completion
 
 Query `IRenderCompletion` on the exclusive device when `GpuFeature::Fence`
-is available. The extended provider exposes this projection. The compact
-provider reports `Unsupported` and returns `NC_E_NOINTERFACE` for the query.
-Both providers maintain frame completion and native resource retirement
+is available. The device maintains frame completion and native resource retirement
 through `IRenderHost::maintain_result`.
 
 `IRenderCompletion::fence_result` inserts a point after all earlier graphics work
@@ -1682,7 +1670,7 @@ and reports the number granted by its device.
 Omit `indices` for direct ranges or supply a `GpuIndexDesc` with
 `GpuIndexData::U8`, `U16` or `U32` and an independent write policy.
 The default primitive is independent triangles with restart disabled.
-The compact provider supports this default. Extended builds also support
+Other supported modes include
 points, lines, line strips, line loops, triangle strips and triangle fans.
 Set the same `GpuPrimitiveState` on the geometry and pipeline. Restart
 requires indexed geometry. The helper borrows the buffers and input only
@@ -1733,10 +1721,9 @@ field. Its byte offset plus this size must fit the record. Query
 `capabilities.vertex_format(format, components, conversion)` for a matching,
 aligned field. Direct formats are one through four `Float32` lanes with `Float` conversion,
 `Sint32` or `Uint32` lanes with `Integer` conversion, and four normalized
-`Uint8` lanes. The compact provider requires four-byte alignment for every
-offset and stride. Each field must match the shader width.
+`Uint8` lanes. Each field must match the shader width.
 
-The extended provider also converts fields using these rules.
+The provider also converts fields using these rules.
 
 | Encoding | Conversion |
 | --- | --- |
@@ -1759,8 +1746,8 @@ A pipeline requiring a private slot when none is available is unsupported.
 a positive divisor. Binding checks the entire declared span. A nonempty
 source range drawing N instances needs `N.div_ceil(d)` records. For N = 5
 and d = 2, the records are 0, 0, 1, 1, 2 and shader instance IDs are
-0 through 4. Compact providers support d = 1. Extended GL passes the divisor
-to the driver. Extended Vulkan and wgpu expand the necessary prefix, with
+0 through 4. GL passes the divisor
+to the driver. Vulkan and wgpu expand the necessary prefix, with
 divisor one on the resulting physical stream.
 
 Converted streams and unaligned bases use private aligned storage. The
@@ -1796,7 +1783,7 @@ let state = GpuPipelineInfo {
 };
 ```
 
-In extended builds, the device rejects nonfinite endpoints and clamps
+The device rejects nonfinite endpoints and clamps
 each endpoint to [0, 1] before testing order. Equal endpoints give a
 constant window depth. Native GLES and Vulkan advertise
 `GpuFeature::ReversedDepthRange`. wgpu and WebGL require near ≤ far.
@@ -1808,8 +1795,7 @@ An explicit fragment depth replaces the interpolated value.
 of the native depth resolution. Both must be finite. Filled triangles
 require a depth attachment for an offset. Points and lines ignore it.
 wgpu accepts only units exactly representable as a signed 32-bit
-integer. Other values return `RENDER_E_UNSUPPORTED`. Compact builds
-require the default clamped depth range and no offset.
+integer. Other values return `RENDER_E_UNSUPPORTED`.
 
 ### Primitive assembly
 
@@ -1819,7 +1805,7 @@ must produce the same default, including `PointSize` on Vulkan. A pipeline
 can be reused for direct and indexed draws of any width with matching
 primitive state. Native wgpu sees lists with no strip index format.
 
-In the extended profile, query `GpuFeature::PointSize` before supplying
+Query `GpuFeature::PointSize` before supplying
 a `point_size` vertex result. `min_point_size` and `max_point_size` give
 the supported range in framebuffer pixels. GLES uses the current
 context's aliased range. Vulkan enables
@@ -1831,7 +1817,7 @@ point size and point coordinates. Only point-list pipelines may read
 `point_coord`. A point's upper-left corner always has coordinate (0, 0),
 including for an offscreen GL pass where the native Y axis is reversed.
 
-Extended builds compile the other modes to independent lists. For each
+The drivers compile the other modes to independent lists. For each
 range, start at its first element. With restart enabled, the maximum value
 of the original index width ends the current segment. Discard incomplete
 primitives at each boundary. For example, a U8 strip
@@ -1839,7 +1825,7 @@ primitives at each boundary. For example, a U8 strip
 first two vertices. A two-vertex loop emits both directed edges. Keep
 degenerates and preserve the final vertex in each assembled primitive.
 
-Flat values come from the final ES vertex. Extended Vulkan and first-provoking wgpu adapters
+Flat values come from the final ES vertex. Vulkan and first-provoking wgpu adapters
 rotate each triangle `(a, b, c)` to `(c, a, b)` after winding correction.
 Geometry can predate its pipeline, so those drivers also compile ordinary
 triangle geometry this way. Procedural triangle lists need the rotation
@@ -1847,8 +1833,6 @@ only when the fragment shader consumes flat data. Reversing line endpoints
 can change coverage. Vulkan and first-provoking wgpu adapters reject flat-consuming line
 pipelines with `RENDER_E_UNSUPPORTED`. Native wgpu takes the convention
 from its device at creation. Its GL adapter uses the last vertex, like GLES.
-The compact provider keeps the native
-provoking convention on its original triangle path.
 
 Each compiled range reserves space for its longest possible list, including
 future edits that remove markers. Overlapping ranges count separately.
@@ -2061,7 +2045,7 @@ Failure there rejects the frame and leaves the logical version retryable; it
 cannot silently roll version B back to A or rewrite previously captured A draws.
 
 Ordinary immutable `ITexture` images from `create_image` and completed
-image surfaces support sampling and, in the extended renderer, copies
+image surfaces support sampling and copies
 from the image. The trusted graphics host can import one as an
 `IGpuTexture` into a group with `import_images` enabled. A group without
 `allow_transfers` loses `COPY_SRC`. If no usage remains the import
@@ -2113,16 +2097,16 @@ The renderer checks the required report header against the expected stage and
 backend target before requesting that artifact. See
 [shader compilation](SHADER_COMPILATION.md) for the complete boundary. No public native binary bypasses the
 profile. Vertex and fragment stages support read-only uniform blocks and paired
-non-comparison sampled 2D float textures/samplers. Extended rendering also
+non-comparison sampled 2D float textures/samplers. The renderer also
 supports signed and unsigned integer pairs, depth and shadow inputs, volumes, cube maps and 2D arrays. Storage, atomics, compute,
 and workgroup state are rejected, including
-unused declarations. Extended rendering supports statically indexed arrays
+unused declarations. The renderer supports statically indexed arrays
 of paired textures through individual bindings, reported as
 `GpuFeature::SamplerArray` with `Emulated` support. Fragment discard
 and fragment depth replacement use native instructions in all three
-extended writers and report `Native` support.
+writers and report `Native` support.
 
-The extended compiler preserves sparse color locations 0–3 and the signed,
+The compiler preserves sparse color locations 0–3 and the signed,
 unsigned or floating component types of each output. For example, writing a
 float color and a picking ID at locations 0 and 2 preserves the hole at 1.
 Window and image pipelines still provide one four-channel normalized target.
@@ -2134,7 +2118,7 @@ writes disabled. A missing attachment or a
 mask that differs from the reflected outputs is `NC_E_INVALID_ARG`.
 A group lacking write permission for any written slot returns
 `RENDER_E_PERMISSION`.
-An extended fragment entry may also return an `f32` depth, or return depth
+A fragment entry may also return an `f32` depth, or return depth
 alone or `void`. Set `GpuPipelineInfo.blend` to `GpuBlendState::no_color()` whenever the
 entry has no color result. The pipeline rejects any enabled channel in
 that case before native preparation. Both depth result shapes require a
@@ -2144,14 +2128,14 @@ in the target's ordinary depth comparison. Only the authorized pipeline
 state enables storage writes. A discarded fragment writes neither color
 nor depth.
 Location leaves use f32, i32 or u32 scalars or vectors.
-Extended vertex and interstage declarations may group those leaves into
+Vertex and interstage declarations may group those leaves into
 matrices and arrays. Bind a separate attribute for each vertex input column
 in array index order. A `mat3` at location 13 uses locations 13, 14 and 15.
 Shader linkage compares aggregate origins and dimensions, component shapes,
 interpolation and sampling qualifiers.
-Extended pipelines select the statically read fragment locations after validating
+Pipelines select the statically read fragment locations after validating
 all declarations. An unread flat output neither reserves a row nor restricts
-line topology. Compact pipelines keep their full declared interfaces.
+line topology.
 
 Dynamic array and uniform-buffer accesses remain within valid storage. Each direct
 writer emits guards returning zero for out-of-range reads and skipping out-of-range
@@ -2160,7 +2144,7 @@ texel reads and dimension queries default to relative level zero.
 Each operation can be the only use of its image. Reflection retains a
 complete pair even if no filtering operation uses the sampler.
 
-The extended profile accepts a floating-point sampling LOD and an
+The renderer accepts a floating-point sampling LOD and an
 optional integer level on exact reads and size queries. With
 `GpuMipmapFilter::None` only relative level zero is available. Nearest
 and linear mip selection expose the complete selected interval for
@@ -2176,13 +2160,13 @@ S-expression input is limited to one MiB. The selected artifact plus entry name 
 limited to four MiB per shader and the domain's remaining live-byte quota.
 Each writer directly consumes the typed program. During COM import the
 provider and receiving copy each pay for their actual live code payload.
-Compact shaders keep the receiving copy. Extended shaders retain both
+Shaders retain both
 copies and the decoded program for specialization. Every dependent pipeline
 shares those same reservations. The [shader import rules](SHADER_COMPILATION.md#typed-program-and-writer-bindings)
 describe when each allocation is released. A successful compilation can still
 exceed the group's remaining space during import. Reflection is independently
-bounded to 16 vertex attribute locations, up to 64 logical varyings in
-extended builds and the shader profile's per-stage binding counts. Generated GLSL checks the output budget before growing its storage.
+bounded to 16 vertex attribute locations, up to 64 logical varyings
+and the shader profile's per-stage binding counts. Generated GLSL checks the output budget before growing its storage.
 Exhausted quota returns `NC_E_OUT_OF_RANGE`. Failed bounded allocation
 returns `NC_E_OUT_OF_MEMORY`. Compiler scratch has separate structural limits.
 
@@ -2192,7 +2176,7 @@ returns `NC_E_OUT_OF_MEMORY`. Compiler scratch has separate structural limits.
 dithering and rasterizer discard. The default keeps both orientations,
 uses counter-clockwise front faces and one-pixel lines, and leaves both
 switches off. A viewport or an offscreen Y correction preserves the
-declared winding. In extended builds `GpuCullMode::FrontAndBack` culls
+declared winding. `GpuCullMode::FrontAndBack` culls
 polygons only. Points and lines still rasterize.
 
 ```rust
@@ -2207,14 +2191,13 @@ Query `limits().min_line_width` and `max_line_width` for the inclusive
 aliased range in pixels. Nonpositive and nonfinite widths are invalid.
 A positive width outside the range returns `RENDER_E_UNSUPPORTED` before
 resource allocation. `GpuFeature::LineWidth` reports whether lines wider
-than one pixel are available. GL uses the context range. Extended Vulkan
+than one pixel are available. GL uses the context range. Vulkan
 enables wide lines if the selected device supports them. If its range
 starts at zero, use the first positive width step or one pixel when
-no step is available. Compact builds
-and wgpu support only width one. Hardware may quantize intermediate
+no step is available. wgpu supports only width one. Hardware may quantize intermediate
 widths.
 
-Query `GpuFeature::Dither` before enabling dithering. Only extended GL
+Query `GpuFeature::Dither` before enabling dithering. Only GL
 supports this control. `GpuFeature::RasterizerDiscard` suppresses all
 fragments while keeping vertex work. GL and Vulkan have native switches.
 wgpu emulates the observable effect with an empty scissor and restores
@@ -2253,7 +2236,7 @@ This mixes 15% source red, 50% source green and 80% source blue.
 The write mask preserves destination alpha. All four constants must
 be finite. Pipeline creation clamps them to [0,1].
 
-Extended pipelines report `GpuFeature::BlendConstant` and add
+Pipelines report `GpuFeature::BlendConstant` and add
 `ConstantColor`, `ConstantAlpha`, their complements
 and `SrcAlphaSaturate`. The latter computes `min(src.a, 1 - dst.a)` for
 RGB and one for alpha, following [ES 3.0 table 4.2](https://registry.khronos.org/OpenGL/specs/es/3.0/es_spec_3.0.pdf#page=194).
@@ -2278,13 +2261,12 @@ global member names include the stage and slot. A sampled slot uses texture bind
 items expose their portable slot/layout metadata without native names.
 
 `total_bindings` counts logical pipeline rows. Each pair counts once.
-With both stages full the upper bound is 16 rows in compact builds
-and 56 in extended builds. Extended GL uses texture units 0–15 and
+With both stages full the upper bound is 56 rows. GL uses texture units 0–15 and
 16–31, and block indices 0–11 and 12–23 for vertex and fragment
-respectively. Compact GL uses 0–3 and 4–7 for each class. GL checks
+respectively. GL checks
 the stage and combined limits of the selected context.
 
-Extended Vulkan and wgpu reserve one private uniform descriptor per
+Vulkan and wgpu reserve one private uniform descriptor per
 stage at binding 12 so a `depth_range` input always fits. On Vulkan
 only stages reading `depth_range` use this descriptor. On wgpu stages
 with active textures also use it. A stage that needs it adds a private
@@ -2299,9 +2281,8 @@ The private slot is absent from public reflection and bindings.
 | 64 | Four unsigned four-vectors of channel selectors |
 | 128 | Near, far, far minus near, zero as four floats |
 
-Extended Vulkan reports `TextureSwizzle` as `Native`. The GL and wgpu
-shader implementations report `Emulated`. Compact builds report
-`Unsupported`. Vulkan uses image views for channel selection and the accessible mip
+Vulkan reports `TextureSwizzle` as `Native`. The GL and wgpu
+shader implementations report `Emulated`. Vulkan uses image views for channel selection and the accessible mip
 interval. The default binding reuses the image's existing view. A
 nonidentity mapping or a disabled mip filter on a multilevel image
 creates a view owned by the prepared draw. Cancellation or retirement
@@ -2327,7 +2308,7 @@ so it grants at most eight pairs per stage. The draw test fills both
 stages together and reads back a pixel with separate contributions
 from each of the four binding groups.
 
-An extended shader can compile offline and still fail device import
+A shader can compile offline and still fail device import
 with `NC_E_OUT_OF_RANGE` when it requires a higher slot. Binding the
 first unavailable slot to a view returns `NC_E_INVALID_ARG` and rejects
 that recording session.
@@ -2345,11 +2326,11 @@ actual device limit. Each element may use its own texture and sampler.
 
 In wgpu a float shader can sample both RGBA8 and R32Float. The former
 uses a filterable binding and the latter requires a nonfiltering sampler
-and texture binding on the baseline device. Each extended native pipeline
+and texture binding on the baseline device. Each native pipeline
 variant includes a mask of the slots that require nonfiltering access,
 with vertex slots in bits 0–15 and fragment slots in 16–31. Alternating
 these two formats at one slot reuses two variants across texture updates.
-An extended pipeline caches up to 64 native variants. A successful
+A pipeline caches up to 64 native variants. A successful
 insertion at capacity evicts the oldest entry. A failed creation leaves
 the cache intact. Prepared commands retain their own references through
 queue completion.
@@ -2415,7 +2396,7 @@ RGBA slice. Refresh retains native names and the existing version/completion
 ownership; establishing upload inputs does not restore arbitrary application
 state after the operation.
 WebGL 2 caps stride at 255 bytes, while WebGPU requires four-byte stride
-alignment. Extended providers repack wide and unaligned records into the
+alignment. Providers repack wide and unaligned records into the
 words consumed by the shader. A single WebGL stream that still requires
 256 physical bytes after conversion is unsupported.
 See the [WebGL 2 attribute rules](https://registry.khronos.org/webgl/specs/latest/2.0/#5.3)
@@ -2515,7 +2496,7 @@ following UI overlay cannot disturb a drawing group's depth state. Image surface
 blocks bound to that exact image target, regardless of the group's purpose.
 The device authenticates each block as the stream lends it. It checks every
 group before validating physical owners and targets. A closed group takes
-precedence over a mismatched target. Extended preparation then resolves
+precedence over a mismatched target. Preparation then resolves
 [linked shaders](SHADER_COMPILATION.md#linked-raster-stages) using only
 immutable snapshots. A writer can close an earlier block's group. The device
 therefore rechecks all groups after linking and after the final drawable

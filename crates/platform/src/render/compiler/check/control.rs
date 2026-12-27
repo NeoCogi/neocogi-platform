@@ -1,4 +1,4 @@
-//! Extended structured statements lower directly into the shared arena.
+//! Structured statements lower directly into the shared arena.
 //! Keep every user expression and every arm body exactly once. A back
 //! edge reuses the same condition and step without copying syntax.
 use super::*;

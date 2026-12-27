@@ -958,7 +958,7 @@ fn uploaded_resource_slots_keep_native_storage_across_queue_updates() {
         .unwrap();
     // Repeated uploads to level one exercise the same native
     // names and staging capacity with a nonzero byte offset.
-    let mip = u32::from(cfg!(feature = "extended-rendering"));
+    let mip = 1;
     let size = Size { width: 2 << mip, height: 2 << mip };
     let mut image = gpu
         .create_texture(
@@ -1083,7 +1083,7 @@ fn render_pixels(
 
 /// A GL fallback uses the last vertex even when the default wgpu adapter
 /// on the same host uses Vulkan. Exercise the device selection and actual pixels.
-#[cfg(all(feature = "extended-rendering", target_os = "linux"))]
+#[cfg(target_os = "linux")]
 #[test]
 #[ignore = "requires the wgpu native GL adapter"]
 fn gl_adapter_preserves_flat_primitive_order() {
@@ -1150,7 +1150,6 @@ fn gl_adapter_preserves_flat_primitive_order() {
 /// Run the exact generated helpers for every binary16 encoding. Compute is
 /// used solely as a test harness to read the two functions without color
 /// conversion. Check the midpoint and its nearest binary32 neighbors too.
-#[cfg(feature = "extended-rendering")]
 #[test]
 #[ignore = "requires a native wgpu adapter with compute support"]
 fn half_conversion_rounds_all_binary16_intervals() {
@@ -1240,7 +1239,6 @@ fn half_conversion_rounds_all_binary16_intervals() {
 /// Compare a masked depth prepass at 0.5 with one replacing depth by
 /// 0.25. The second triangle at 0.375 passes only the former. Discarded
 /// fragments leave the initial depth untouched in both cases.
-#[cfg(feature = "extended-rendering")]
 fn assert_fragment_depth(native: &wgpu::Device, queue: &wgpu::Queue) {
     let mut executor = crate::gpu::backends::wgpu::generic::Executor::new(Core::new(native.clone(), queue.clone()));
     let mut gpu = Fixture::new(executor.core.clone()).unwrap();
@@ -1321,7 +1319,6 @@ fn assert_fragment_depth(native: &wgpu::Device, queue: &wgpu::Queue) {
 }
 
 /// Exercise real depth storage, discard and the replacement execution mode.
-#[cfg(feature = "extended-rendering")]
 #[test]
 #[ignore = "requires a native wgpu adapter"]
 fn fragment_depth_replaces_interpolated_depth_on_surviving_samples() {
@@ -1332,7 +1329,7 @@ fn fragment_depth_replaces_interpolated_depth_on_surviving_samples() {
 /// One public pipeline must choose two native layouts and then reuse
 /// both, independent of texture identity. Compare real sampled pixels
 /// and the identity of the executable retained by each prepared draw.
-#[cfg(all(feature = "extended-rendering", target_endian = "little"))]
+#[cfg(target_endian = "little")]
 fn assert_float_layouts(native: &wgpu::Device, queue: &wgpu::Queue) {
     let mut executor = crate::gpu::backends::wgpu::generic::Executor::new(Core::new(native.clone(), queue.clone()));
     let mut gpu = Fixture::new(executor.core.clone()).unwrap();
@@ -1426,7 +1423,7 @@ fn assert_float_layouts(native: &wgpu::Device, queue: &wgpu::Queue) {
     assert!(Rc::ptr_eq(&variants[0], &variants[4]));
 }
 
-#[cfg(all(feature = "extended-rendering", target_endian = "little"))]
+#[cfg(target_endian = "little")]
 #[test]
 #[ignore = "requires a native wgpu adapter"]
 fn float_sampling_reuses_compatible_pipeline_layouts() {
@@ -1436,7 +1433,7 @@ fn float_sampling_reuses_compatible_pipeline_layouts() {
 
 /// wgpu-hal GL accepts the mask parameter but ignores it. The capability
 /// and a real COM pipeline request must both decline fixed coverage.
-#[cfg(all(feature = "extended-rendering", target_os = "linux"))]
+#[cfg(target_os = "linux")]
 fn gl_sample_coverage(gpu: &mut Fixture, executor: &mut crate::gpu::backends::wgpu::generic::Executor) {
     use crate::gpu::source::TargetDesc;
     use neocogi_com_sdk::ComOption;

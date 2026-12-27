@@ -681,8 +681,8 @@ fn preflight_observation_and_maintenance_are_serialized() {
 #[ignore = "requires Mesa surfaceless EGL with ES3"]
 fn failed_selection_preserves_the_first_draw_error() {
     let _session = native_session();
-    // Extended draws also reclaim registrations for draw-time storage.
-    for selection in 1..=if cfg!(feature = "extended-rendering") { 2 } else { 1 } {
+    // Draws also reclaim registrations for draw-time storage.
+    for selection in 1..=2 {
         let (mut device, probe, counts) = fixture();
         let (owner, r) = group(&mut device);
         let mesh = indexed_mesh(&mut device, &r).unwrap();
@@ -721,7 +721,6 @@ fn failed_selection_preserves_the_first_draw_error() {
 
 /// A physical failure during preflight is an immediate rejected submission.
 /// The outer transport result still carries a valid diagnostic object.
-#[cfg(feature = "extended-rendering")]
 #[test]
 #[ignore = "requires Mesa surfaceless EGL with ES3"]
 fn deletion_failure_returns_rejected_target_submissions() {
@@ -771,7 +770,6 @@ fn deletion_failure_returns_rejected_target_submissions() {
 
 /// Fence insertion selects the external context after all checked data is
 /// ready. Closing the group at that point must still prevent acceptance.
-#[cfg(feature = "extended-rendering")]
 #[test]
 #[ignore = "requires Mesa surfaceless EGL with ES3"]
 fn closing_group_during_fence_selection_rejects_transfers() {

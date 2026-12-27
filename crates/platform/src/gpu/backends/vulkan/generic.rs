@@ -2,11 +2,8 @@
 //! Native allocations retain a narrow device core and opaque accounting, without source versions.
 use crate::gpu::{command::IndexFormat, resource::LinearRole};
 use ash::{Entry, vk};
-#[cfg(feature = "extended-rendering")]
 pub(super) mod feedback;
-#[cfg(feature = "extended-rendering")]
 pub(super) mod readback;
-#[cfg(feature = "extended-rendering")]
 mod stencil;
 use crate::gpu::{
     abi::*,
@@ -28,111 +25,59 @@ use std::{
 /// Exact native storage for a canonical color payload.
 pub(super) fn sampled_format(format: GpuTextureFormat) -> Option<vk::Format> {
     Some(match format {
-        #[cfg(feature = "extended-rendering")]
         GpuTextureFormat::Rgb8Unorm => vk::Format::R8G8B8_UNORM,
         GpuTextureFormat::Rgba8Unorm => vk::Format::R8G8B8A8_UNORM,
         GpuTextureFormat::Rgba8Srgb => vk::Format::R8G8B8A8_SRGB,
-        #[cfg(feature = "extended-rendering")]
         GpuTextureFormat::EacR11Unorm => vk::Format::EAC_R11_UNORM_BLOCK,
-        #[cfg(feature = "extended-rendering")]
         GpuTextureFormat::EacR11Snorm => vk::Format::EAC_R11_SNORM_BLOCK,
-        #[cfg(feature = "extended-rendering")]
         GpuTextureFormat::EacRg11Unorm => vk::Format::EAC_R11G11_UNORM_BLOCK,
-        #[cfg(feature = "extended-rendering")]
         GpuTextureFormat::EacRg11Snorm => vk::Format::EAC_R11G11_SNORM_BLOCK,
-        #[cfg(feature = "extended-rendering")]
         GpuTextureFormat::Etc2Rgb8Unorm => vk::Format::ETC2_R8G8B8_UNORM_BLOCK,
-        #[cfg(feature = "extended-rendering")]
         GpuTextureFormat::Etc2Rgb8Srgb => vk::Format::ETC2_R8G8B8_SRGB_BLOCK,
-        #[cfg(feature = "extended-rendering")]
         GpuTextureFormat::Etc2Rgb8A1Unorm => vk::Format::ETC2_R8G8B8A1_UNORM_BLOCK,
-        #[cfg(feature = "extended-rendering")]
         GpuTextureFormat::Etc2Rgb8A1Srgb => vk::Format::ETC2_R8G8B8A1_SRGB_BLOCK,
-        #[cfg(feature = "extended-rendering")]
         GpuTextureFormat::Etc2Rgba8Unorm => vk::Format::ETC2_R8G8B8A8_UNORM_BLOCK,
-        #[cfg(feature = "extended-rendering")]
         GpuTextureFormat::Etc2Rgba8Srgb => vk::Format::ETC2_R8G8B8A8_SRGB_BLOCK,
-        #[cfg(feature = "extended-rendering")]
         GpuTextureFormat::R8Sint => vk::Format::R8_SINT,
-        #[cfg(feature = "extended-rendering")]
         GpuTextureFormat::R8Uint => vk::Format::R8_UINT,
-        #[cfg(feature = "extended-rendering")]
         GpuTextureFormat::R16Sint => vk::Format::R16_SINT,
-        #[cfg(feature = "extended-rendering")]
         GpuTextureFormat::R16Uint => vk::Format::R16_UINT,
-        #[cfg(feature = "extended-rendering")]
         GpuTextureFormat::R32Sint => vk::Format::R32_SINT,
-        #[cfg(feature = "extended-rendering")]
         GpuTextureFormat::R32Uint => vk::Format::R32_UINT,
-        #[cfg(feature = "extended-rendering")]
         GpuTextureFormat::Rg8Sint => vk::Format::R8G8_SINT,
-        #[cfg(feature = "extended-rendering")]
         GpuTextureFormat::Rg8Uint => vk::Format::R8G8_UINT,
-        #[cfg(feature = "extended-rendering")]
         GpuTextureFormat::Rg16Sint => vk::Format::R16G16_SINT,
-        #[cfg(feature = "extended-rendering")]
         GpuTextureFormat::Rg16Uint => vk::Format::R16G16_UINT,
-        #[cfg(feature = "extended-rendering")]
         GpuTextureFormat::Rg32Sint => vk::Format::R32G32_SINT,
-        #[cfg(feature = "extended-rendering")]
         GpuTextureFormat::Rg32Uint => vk::Format::R32G32_UINT,
-        #[cfg(feature = "extended-rendering")]
         GpuTextureFormat::Rgba8Sint => vk::Format::R8G8B8A8_SINT,
-        #[cfg(feature = "extended-rendering")]
         GpuTextureFormat::Rgba8Uint => vk::Format::R8G8B8A8_UINT,
-        #[cfg(feature = "extended-rendering")]
         GpuTextureFormat::Rgba16Sint => vk::Format::R16G16B16A16_SINT,
-        #[cfg(feature = "extended-rendering")]
         GpuTextureFormat::Rgba16Uint => vk::Format::R16G16B16A16_UINT,
-        #[cfg(feature = "extended-rendering")]
         GpuTextureFormat::Rgba32Sint => vk::Format::R32G32B32A32_SINT,
-        #[cfg(feature = "extended-rendering")]
         GpuTextureFormat::Rgba32Uint => vk::Format::R32G32B32A32_UINT,
-        #[cfg(feature = "extended-rendering")]
         GpuTextureFormat::Rgb10A2Uint => vk::Format::A2B10G10R10_UINT_PACK32,
-        #[cfg(feature = "extended-rendering")]
         GpuTextureFormat::Depth16Unorm => vk::Format::D16_UNORM,
-        #[cfg(feature = "extended-rendering")]
         GpuTextureFormat::Depth24Unorm => vk::Format::X8_D24_UNORM_PACK32,
-        #[cfg(feature = "extended-rendering")]
         GpuTextureFormat::Depth32Float => vk::Format::D32_SFLOAT,
-        #[cfg(feature = "extended-rendering")]
         GpuTextureFormat::Depth24Stencil8 | GpuTextureFormat::Stencil8 => vk::Format::D24_UNORM_S8_UINT,
-        #[cfg(feature = "extended-rendering")]
         GpuTextureFormat::Depth32FloatStencil8 => vk::Format::D32_SFLOAT_S8_UINT,
-        #[cfg(feature = "extended-rendering")]
         GpuTextureFormat::R8Unorm => vk::Format::R8_UNORM,
-        #[cfg(feature = "extended-rendering")]
         GpuTextureFormat::Rg8Unorm => vk::Format::R8G8_UNORM,
-        #[cfg(feature = "extended-rendering")]
         GpuTextureFormat::R8Snorm => vk::Format::R8_SNORM,
-        #[cfg(feature = "extended-rendering")]
         GpuTextureFormat::Rg8Snorm => vk::Format::R8G8_SNORM,
-        #[cfg(feature = "extended-rendering")]
         GpuTextureFormat::Rgba8Snorm => vk::Format::R8G8B8A8_SNORM,
-        #[cfg(feature = "extended-rendering")]
         GpuTextureFormat::R16Float => vk::Format::R16_SFLOAT,
-        #[cfg(feature = "extended-rendering")]
         GpuTextureFormat::Rg16Float => vk::Format::R16G16_SFLOAT,
-        #[cfg(feature = "extended-rendering")]
         GpuTextureFormat::Rgba16Float => vk::Format::R16G16B16A16_SFLOAT,
-        #[cfg(feature = "extended-rendering")]
         GpuTextureFormat::R32Float => vk::Format::R32_SFLOAT,
-        #[cfg(feature = "extended-rendering")]
         GpuTextureFormat::Rg32Float => vk::Format::R32G32_SFLOAT,
-        #[cfg(feature = "extended-rendering")]
         GpuTextureFormat::Rgba32Float => vk::Format::R32G32B32A32_SFLOAT,
-        #[cfg(feature = "extended-rendering")]
         GpuTextureFormat::Rgb565Unorm => vk::Format::R5G6B5_UNORM_PACK16,
-        #[cfg(feature = "extended-rendering")]
         GpuTextureFormat::Rgba4Unorm => vk::Format::R4G4B4A4_UNORM_PACK16,
-        #[cfg(feature = "extended-rendering")]
         GpuTextureFormat::Rgb5A1Unorm => vk::Format::R5G5B5A1_UNORM_PACK16,
-        #[cfg(feature = "extended-rendering")]
         GpuTextureFormat::Rgb10A2Unorm => vk::Format::A2B10G10R10_UNORM_PACK32,
-        #[cfg(feature = "extended-rendering")]
         GpuTextureFormat::R11G11B10Float => vk::Format::B10G11R11_UFLOAT_PACK32,
-        #[cfg(feature = "extended-rendering")]
         GpuTextureFormat::Rgb9E5Float => vk::Format::E5B9G9R9_UFLOAT_PACK32,
         _ => return None,
     })
@@ -156,9 +101,8 @@ pub struct Preparation<'a> {
 }
 /// Each texture consumes two descriptors. Reserve four color outputs
 /// against the fragment resource budget and one private block per stage.
-#[cfg(feature = "extended-rendering")]
 fn descriptor_limits(l: &vk::PhysicalDeviceLimits) -> crate::render::shader::BindingLimits {
-    let profile = crate::render::shader::BindingLimits::profile(true);
+    let profile = crate::render::shader::BindingLimits::MAX;
     let stage = l.max_per_stage_resources.saturating_sub(4);
     let uniforms = l
         .max_per_stage_descriptor_uniform_buffers
@@ -180,23 +124,20 @@ fn descriptor_limits(l: &vk::PhysicalDeviceLimits) -> crate::render::shader::Bin
 /// the selected bits with the device so limits reflect what was enabled.
 pub(super) fn device_features(_instance: &ash::Instance, _physical: vk::PhysicalDevice) -> vk::PhysicalDeviceFeatures {
     let features = vk::PhysicalDeviceFeatures::default();
-    #[cfg(feature = "extended-rendering")]
     // SAFETY: bootstrap selected this physical device on the live instance.
     let supported = unsafe { _instance.get_physical_device_features(_physical) };
-    #[cfg(feature = "extended-rendering")]
-    let features = features
+
+    features
         .independent_blend(supported.independent_blend == vk::TRUE)
         .wide_lines(supported.wide_lines == vk::TRUE)
         .large_points(supported.large_points == vk::TRUE)
-        .texture_compression_etc2(supported.texture_compression_etc2 == vk::TRUE);
-    features
+        .texture_compression_etc2(supported.texture_compression_etc2 == vk::TRUE)
 }
 
 /// Depth-stencil sampling always exposes only depth. Barriers still
 /// cover both aspects on Vulkan 1.1, even during a depth-only read.
 fn image_aspects(_format: GpuTextureFormat) -> (vk::ImageAspectFlags, vk::ImageAspectFlags) {
     use vk::ImageAspectFlags as A;
-    #[cfg(feature = "extended-rendering")]
     match _format.info().expect("validated image encoding").class {
         GpuTextureClass::Depth => return (A::DEPTH, A::DEPTH),
         GpuTextureClass::DepthStencil => return (A::DEPTH, A::DEPTH | A::STENCIL),
@@ -238,13 +179,11 @@ impl ImageShape {
     fn from_desc(desc: GpuTextureDesc) -> Self {
         let mut shape = Self::planar(desc.width, desc.height);
         shape.mips = desc.mip_count;
-        if cfg!(feature = "extended-rendering") {
-            shape.dimension = desc.dimension;
-            if desc.dimension == GpuTextureDimension::D3 {
-                shape.extent.depth = desc.depth_or_layers;
-            } else {
-                shape.layers = desc.depth_or_layers;
-            }
+        shape.dimension = desc.dimension;
+        if desc.dimension == GpuTextureDimension::D3 {
+            shape.extent.depth = desc.depth_or_layers;
+        } else {
+            shape.layers = desc.depth_or_layers;
         }
         shape
     }
@@ -263,12 +202,10 @@ impl ImageShape {
 }
 
 impl NativeResources for Backend {
-    #[cfg(feature = "extended-rendering")]
     fn render_extent(core: &Self::Core) -> [u32; 2] {
         Self::attachment_limits(core, GpuTextureFormat::Rgba8Unorm).map_or([0; 2], |color| color.extent)
     }
 
-    #[cfg(feature = "extended-rendering")]
     fn attachment_limits(core: &Self::Core, format: GpuTextureFormat) -> Option<crate::gpu::native::AttachmentLimits> {
         let mut color = crate::gpu::native::AttachmentLimits::new(format, core.framebuffer_extent())?;
         let native = sampled_format(format)?;
@@ -346,7 +283,6 @@ impl NativeResources for Backend {
         Some(color)
     }
 
-    #[cfg(feature = "extended-rendering")]
     fn texture_limits(core: &Self::Core) -> [u32; 3] {
         [
             core.limits.max_image_dimension_cube,
@@ -355,7 +291,6 @@ impl NativeResources for Backend {
         ]
     }
 
-    #[cfg(feature = "extended-rendering")]
     fn sampled_limits(core: &Self::Core, format: GpuTextureFormat, dimension: GpuTextureDimension) -> Option<[u32; 4]> {
         let (image, _, create) = ImageShape::layout(dimension);
         let info = format.info().ok()?;
@@ -392,11 +327,9 @@ impl NativeResources for Backend {
         Some([properties.max_extent.width, properties.max_extent.height, slices, properties.max_mip_levels])
     }
 
-    #[cfg(feature = "extended-rendering")]
     fn binding_limits(core: &Self::Core) -> crate::render::shader::BindingLimits {
         descriptor_limits(&core.limits)
     }
-    #[cfg(feature = "extended-rendering")]
     fn color_targets(core: &Self::Core) -> u32 {
         if core.independent_blend {
             core.limits.max_color_attachments.min(core.limits.max_fragment_output_attachments)
@@ -404,7 +337,6 @@ impl NativeResources for Backend {
             1
         }
     }
-    #[cfg(feature = "extended-rendering")]
     fn line_widths(core: &Self::Core) -> [f32; 2] {
         if !core.wide_lines {
             return [1.; 2];
@@ -424,14 +356,12 @@ impl NativeResources for Backend {
             max,
         ]
     }
-    #[cfg(feature = "extended-rendering")]
     fn point_sizes(core: &Self::Core) -> [f32; 2] {
         if core.large_points { core.limits.point_size_range } else { [1.0; 2] }
     }
     fn interstage_components(core: &Self::Core) -> (u32, u32) {
         (core.limits.max_vertex_output_components, core.limits.max_fragment_input_components)
     }
-    #[cfg(feature = "extended-rendering")]
     fn first_provoking(_core: &Self::Core) -> bool {
         true
     }
@@ -445,7 +375,6 @@ impl NativeResources for Backend {
     type Pipeline = Pipeline;
     type PipelineKey = Signature;
     type Preparation<'a> = Preparation<'a>;
-    #[cfg(feature = "extended-rendering")]
     fn transform_feedback(core: &Core) -> bool {
         core.feedback.is_some()
     }
@@ -465,7 +394,6 @@ impl NativeResources for Backend {
     fn image_core(image: &Texture) -> &Rc<Core> {
         &image.native.core
     }
-    #[cfg(feature = "extended-rendering")]
     fn image_format(image: &Texture) -> GpuTextureFormat {
         image.format
     }
@@ -564,7 +492,6 @@ pub struct Core {
     /// A native device-loss observation permanently invalidates every old slot.
     lost: Cell<bool>,
     /// Extension dispatch exists only after feature and property checks.
-    #[cfg(feature = "extended-rendering")]
     feedback: Option<feedback::Dispatch>,
     /// Loader must remain live until instance and device destruction completes.
     _entry: Entry,
@@ -577,16 +504,12 @@ pub struct Core {
     /// Logical byte/resource budgets cannot replace Vulkan's per-device validity limits.
     limits: vk::PhysicalDeviceLimits,
     /// Distinct write masks preserve active slots without a shader output.
-    #[cfg(feature = "extended-rendering")]
     independent_blend: bool,
     /// Whether device creation enabled widths other than one.
-    #[cfg(feature = "extended-rendering")]
     wide_lines: bool,
     /// Large points were explicitly enabled at logical device creation.
-    #[cfg(feature = "extended-rendering")]
     large_points: bool,
     /// Enabled at logical device creation, independently of per-format flags.
-    #[cfg(feature = "extended-rendering")]
     etc2: bool,
     /// Counts every allocation on this device, including host UI and ordinary images.
     memory_count: Cell<u32>,
@@ -639,7 +562,7 @@ impl Core {
         device: ash::Device,
         family: u32,
         _features: &vk::PhysicalDeviceFeatures,
-        #[cfg(feature = "extended-rendering")] feedback: feedback::Support,
+        feedback: feedback::Support,
     ) -> Rc<Self> {
         // SAFETY: Bootstrap owns a live physical/logical device and requested queue zero.
         let memory = unsafe { instance.get_physical_device_memory_properties(physical) };
@@ -657,20 +580,15 @@ impl Core {
         let queue = unsafe { device.get_device_queue(family, 0) };
         Rc::new(Self {
             lost: Cell::new(false),
-            #[cfg(feature = "extended-rendering")]
             feedback: feedback.load(&instance, &device),
             _entry: entry,
             instance,
             device,
             physical,
             limits,
-            #[cfg(feature = "extended-rendering")]
             independent_blend: _features.independent_blend == vk::TRUE,
-            #[cfg(feature = "extended-rendering")]
             wide_lines: _features.wide_lines == vk::TRUE,
-            #[cfg(feature = "extended-rendering")]
             large_points: _features.large_points == vk::TRUE,
-            #[cfg(feature = "extended-rendering")]
             etc2: _features.texture_compression_etc2 == vk::TRUE,
             memory_count: Cell::new(0),
             sampler_count: Cell::new(0),
@@ -727,7 +645,6 @@ impl Core {
     }
 
     /// The transfer bit must be supported for optimal swapchain images.
-    #[cfg(feature = "extended-rendering")]
     pub(super) fn copy_source(&self, format: vk::Format) -> bool {
         // SAFETY: read-only format query on this core's physical device.
         let props = unsafe { self.instance.get_physical_device_format_properties(self.physical, format) };
@@ -995,7 +912,6 @@ pub(in crate::gpu::backends::vulkan) struct Image {
     /// Fixed image allocation containing every selected mip.
     pub(in crate::gpu::backends::vulkan) raw: vk::Image,
     /// Native storage encoding, including imported host images.
-    #[cfg(feature = "extended-rendering")]
     format: vk::Format,
     /// Read-only sampling or host-owned attachment view.
     pub(in crate::gpu::backends::vulkan) view: vk::ImageView,
@@ -1015,7 +931,6 @@ impl Image {
     }
 
     /// A multisample target is never bound as a shader input or a transfer source.
-    #[cfg(feature = "extended-rendering")]
     pub(super) fn multisample(core: &Rc<Core>, size: Size, format: vk::Format, aspect: vk::ImageAspectFlags) -> Result<Rc<Self>, String> {
         let mut shape = ImageShape::planar(size.width as u32, size.height as u32);
         shape.samples = vk::SampleCountFlags::TYPE_4;
@@ -1089,7 +1004,6 @@ impl Image {
             _memory: memory,
             core: core.clone(),
             raw: image.into_inner(),
-            #[cfg(feature = "extended-rendering")]
             format,
             view: view.into_inner(),
         }))
@@ -1098,7 +1012,6 @@ impl Image {
     /// Reuse the image's own view unless the binding changes its component
     /// mapping or hides mips. The selected texture version already starts
     /// at relative level zero and retains all its layers.
-    #[cfg(feature = "extended-rendering")]
     fn sampled_view(&self, desc: GpuTextureDesc, mip: GpuMipmapFilter, lanes: [GpuSwizzle; 4]) -> Result<Option<vk::ImageView>, String> {
         let levels = if mip == GpuMipmapFilter::None { 1 } else { desc.mip_count };
         if levels == desc.mip_count && lanes == GpuTextureView::IDENTITY {
@@ -1147,7 +1060,6 @@ impl Drop for Image {
 /// Sender-free image packet shares raw storage without retaining a source version or public image.
 pub struct TextureAllocation {
     /// Canonical host encoding for snapshots and immutable group imports.
-    #[cfg(feature = "extended-rendering")]
     format: GpuTextureFormat,
     /// Shared raw image owner contains neither a sender nor a logical source.
     pub(in crate::gpu::backends::vulkan) native: Rc<Image>,
@@ -1178,7 +1090,6 @@ pub struct Signature {
     /// Physical encodings in fragment location order.
     pub(super) colors: [vk::Format; 4],
     /// Integer attachments always disable blending, even in a mixed pass.
-    #[cfg(feature = "extended-rendering")]
     integers: u8,
     /// Optional host depth attachment; callers cannot add one.
     pub(in crate::gpu::backends::vulkan) depth: Option<vk::Format>,
@@ -1191,12 +1102,10 @@ impl Signature {
             mask: 1,
             colors: [color, vk::Format::UNDEFINED, vk::Format::UNDEFINED, vk::Format::UNDEFINED],
             depth,
-            #[cfg(feature = "extended-rendering")]
             integers: 0,
         }
     }
     /// Native images and attachment references use exactly this format map.
-    #[cfg(feature = "extended-rendering")]
     pub(super) fn colors(set: &crate::gpu::blit::AttachmentSet<Texture>) -> Self {
         let mut integers = 0u8;
         let colors = std::array::from_fn(|i| {
@@ -1353,7 +1262,6 @@ impl PreparedBlock {
 /// Exact native snapshots and original logical capacity receipts share a completion lifetime.
 struct PreparedData {
     /// Pass-specific query storage, retained as long as the submitted commands.
-    #[cfg(feature = "extended-rendering")]
     queries: Option<crate::gpu::query::Binding<super::QueryPool>>,
     /// Native core also identifies the device for checked host-side replay.
     core: Rc<Core>,
@@ -1375,7 +1283,6 @@ enum PreparedCommand {
     /// Exact regional normalized depth replacement.
     Depth(f32, Rect),
     /// Independent write mask, value and clip retained across queue submission.
-    #[cfg(feature = "extended-rendering")]
     Stencil(Rc<stencil::Pipeline>, u8, u8, Rect),
 }
 /// The descriptor's exact view and resource owners live together until
@@ -1388,7 +1295,6 @@ struct SampledBinding {
     /// Image backing the selected view.
     texture: Rc<Texture>,
     /// Optional private view. Absent when the image's full view suffices.
-    #[cfg(feature = "extended-rendering")]
     view: Option<vk::ImageView>,
     /// Immutable sampler owner.
     sampler: Rc<Sampler>,
@@ -1396,7 +1302,6 @@ struct SampledBinding {
     _charge: BackingCharge,
 }
 
-#[cfg(feature = "extended-rendering")]
 impl Drop for SampledBinding {
     /// Release only custom views, before dropping the last image reference.
     fn drop(&mut self) {
@@ -1436,7 +1341,6 @@ struct Submitted {
     _blocks: Vec<PreparedBlock>,
     /// Retain the capture even on a rejected submission or presentation,
     /// when the caller receives no completion proof.
-    #[cfg(feature = "extended-rendering")]
     _capture: Option<Rc<readback::Readback>>,
 }
 
@@ -1506,7 +1410,6 @@ pub(in crate::gpu::backends::vulkan) struct Executor {
     /// Descriptor capacity follows the same final-owner and completion boundary as buffers.
     pools: DescriptorPools,
     /// Bounded compatible passes for partial stencil replacement.
-    #[cfg(feature = "extended-rendering")]
     stencil: std::collections::HashMap<Signature, Rc<stencil::Pipeline>>,
     /// Usually empty because initialization waits before returning; errors retain uncertain use.
     transfers: Vec<Transfer>,
@@ -1537,7 +1440,6 @@ impl Executor {
             retired_rx,
             submitted: Vec::new(),
             pools: DescriptorPools::default(),
-            #[cfg(feature = "extended-rendering")]
             stencil: Default::default(),
             transfers: Vec::new(),
             health: Health::Active,
@@ -1595,7 +1497,6 @@ impl Executor {
             commands.push(match command {
                 Command::Draw(draw) => PreparedCommand::Draw(self.draw(draw, pass, signature, pool.as_ref().ok_or("missing graphics descriptor pool")?)?),
                 Command::ClearColor { rgba, clip, .. } => PreparedCommand::Color(*rgba, *clip),
-                #[cfg(feature = "extended-rendering")]
                 Command::ClearStencil { value, mask, clip, .. } => PreparedCommand::Stencil(self.stencil_pipeline(signature, pass)?, *value, *mask, *clip),
                 Command::ClearDepth { depth, clip, .. } => {
                     if signature.depth.is_none() {
@@ -1606,7 +1507,6 @@ impl Executor {
             });
         }
         Ok(PreparedBlock(Rc::new(PreparedData {
-            #[cfg(feature = "extended-rendering")]
             queries: None,
             core: self.core.clone(),
             signature,
@@ -1702,7 +1602,6 @@ impl Executor {
             textures.push(SampledBinding {
                 group: texture_group(binding.stage),
                 slot: binding.slot,
-                #[cfg(feature = "extended-rendering")]
                 view: texture
                     .native
                     .sampled_view(binding.texture.desc(), binding.sampler.desc().mipmap_filter, binding.swizzle)?,
@@ -1731,10 +1630,7 @@ impl Executor {
         // every referenced resource owner; Vulkan descriptor sets do not retain logical receipts.
         for pair in &textures {
             let SampledBinding { group, slot, sampler, .. } = pair;
-            #[cfg(feature = "extended-rendering")]
             let view = pair.view.unwrap_or(pair.texture.native.view);
-            #[cfg(not(feature = "extended-rendering"))]
-            let view = pair.texture.native.view;
             let image = [vk::DescriptorImageInfo::default()
                 .image_view(view)
                 .image_layout(vk::ImageLayout::SHADER_READ_ONLY_OPTIMAL)];
@@ -1803,7 +1699,7 @@ impl Executor {
                 }
                 // Completed capture stores use a private transfer destination.
                 // Ordinary copies still require COPY_DST on the public descriptor.
-                if mask.contains(GpuBufferUsage::COPY_DST) || (cfg!(feature = "extended-rendering") && mask.contains(GpuBufferUsage::TRANSFORM_FEEDBACK)) {
+                if mask.contains(GpuBufferUsage::COPY_DST) || mask.contains(GpuBufferUsage::TRANSFORM_FEEDBACK) {
                     flags |= vk::BufferUsageFlags::TRANSFER_DST;
                 }
                 flags
@@ -1838,7 +1734,6 @@ impl Executor {
             .address_mode_w(address(desc.address_w))
             .min_lod(min_lod)
             .max_lod(max_lod);
-        #[cfg(feature = "extended-rendering")]
         let info = if let neocogi_com_sdk::ComOption::Some(function) = desc.compare {
             info.compare_enable(true).compare_op(compare(function))
         } else {
@@ -1851,7 +1746,6 @@ impl Executor {
         }))
     }
     /// A fresh copy destination follows the normal native upload path.
-    #[cfg(feature = "extended-rendering")]
     pub(in crate::gpu::backends::vulkan) fn prepare_transfer_buffer(&mut self, source: &BufferVersion) -> Result<(), String> {
         self.collect()?;
         source
@@ -1879,7 +1773,6 @@ impl Executor {
     pub(super) fn own_color(&self, native: Rc<Image>, size: Size, charge: Option<BackingCharge>, _format: GpuTextureFormat) -> Rc<Texture> {
         Rc::new(Texture {
             owner: Some(TextureAllocation {
-                #[cfg(feature = "extended-rendering")]
                 format: _format,
                 native,
                 size,
@@ -1919,7 +1812,6 @@ impl Executor {
         self.upload_image_storage(native.clone(), staging.clone(), desc, false, charge.clone(), None)?;
         Ok(Rc::new(Texture {
             owner: Some(TextureAllocation {
-                #[cfg(feature = "extended-rendering")]
                 format: desc.format,
                 native,
                 size,
@@ -1981,13 +1873,7 @@ impl Executor {
             &self.core,
             size,
             format,
-            vk::ImageUsageFlags::SAMPLED
-                | vk::ImageUsageFlags::TRANSFER_DST
-                | if cfg!(feature = "extended-rendering") {
-                    vk::ImageUsageFlags::TRANSFER_SRC
-                } else {
-                    vk::ImageUsageFlags::empty()
-                },
+            vk::ImageUsageFlags::SAMPLED | vk::ImageUsageFlags::TRANSFER_DST | vk::ImageUsageFlags::TRANSFER_SRC,
             vk::ImageAspectFlags::COLOR,
         )?;
         let staging = Rc::new(Allocation::new(
@@ -2019,12 +1905,9 @@ impl Executor {
         let core = self.core.clone();
         let device = &core.device;
         let (aspect, transition) = image_aspects(desc.format);
-        #[cfg(feature = "extended-rendering")]
         let levels = crate::gpu::resource::planes(desc)
             .map_err(|e| e.to_string())?
             .map(|(level, p)| (level, p.first, p.stencil));
-        #[cfg(not(feature = "extended-rendering"))]
-        let levels = desc.levels().map_err(|e| e.to_string())?.map(|level| (level, level.offset, None));
         let layers = ImageShape::from_desc(desc).layers;
         let range = vk::ImageSubresourceRange::default()
             .aspect_mask(transition)
@@ -2309,7 +2192,6 @@ impl Executor {
             } else {
                 vk::FrontFace::CLOCKWISE
             });
-        #[cfg(feature = "extended-rendering")]
         let raster = if let neocogi_com_sdk::ComOption::Some(bias) = state.depth.bias {
             raster
                 .depth_bias_enable(true)
@@ -2327,7 +2209,6 @@ impl Executor {
             .depth_test_enable(signature.depth.is_some())
             .depth_write_enable(state.depth.write)
             .depth_compare_op(compare(state.depth.compare));
-        #[cfg(feature = "extended-rendering")]
         let depth = if let neocogi_com_sdk::ComOption::Some(stencil) = state.stencil {
             depth
                 .stencil_test_enable(true)
@@ -2352,7 +2233,6 @@ impl Executor {
                     .alpha_blend_op(alpha_op)
             }
         }];
-        #[cfg(feature = "extended-rendering")]
         let colors: [_; 4] = std::array::from_fn(|i| {
             let color = if signature.integers & (1 << i) != 0 {
                 color[0].blend_enable(false)
@@ -2365,21 +2245,13 @@ impl Executor {
                 color
             }
         });
-        #[cfg(feature = "extended-rendering")]
         let color = &colors[..signature.slots()];
-        #[cfg(not(feature = "extended-rendering"))]
-        let color = &color;
         let color = vk::PipelineColorBlendStateCreateInfo::default().attachments(color);
-        #[cfg(feature = "extended-rendering")]
         let color = color.blend_constants(state.blend.constant);
         let dynamic = vk::PipelineDynamicStateCreateInfo::default().dynamic_states(&[vk::DynamicState::VIEWPORT, vk::DynamicState::SCISSOR]);
         // Static rasterizer discard omits fragment shader state. Vulkan
         // forbids listing the fragment stage in this case (VUID 06894).
-        let active = if cfg!(feature = "extended-rendering") && state.rasterization.discard {
-            &stages[..1]
-        } else {
-            &stages[..]
-        };
+        let active = if state.rasterization.discard { &stages[..1] } else { &stages[..] };
         let descriptor = vk::GraphicsPipelineCreateInfo::default()
             .stages(active)
             .vertex_input_state(&input)
@@ -2445,15 +2317,10 @@ impl Executor {
     ) -> Result<(), String> {
         self.admit(block, signature)?;
         let device = &self.core.device;
-        #[cfg_attr(
-            not(feature = "extended-rendering"),
-            expect(clippy::unused_enumerate_index, reason = "only query slots use command positions")
-        )]
         for (_position, operation) in block.0.commands.iter().enumerate() {
             let clip = match operation {
                 PreparedCommand::Draw(draw) => draw.clip,
                 PreparedCommand::Color(_, clip) | PreparedCommand::Depth(_, clip) => *clip,
-                #[cfg(feature = "extended-rendering")]
                 PreparedCommand::Stencil(_, _, _, clip) => *clip,
             };
             let Some(clip) = physical_rect(clip, logical, physical).map_err(|error| error.to_string())? else {
@@ -2485,7 +2352,6 @@ impl Executor {
                             }],
                         );
                     }
-                    #[cfg(feature = "extended-rendering")]
                     PreparedCommand::Stencil(pipeline, value, mask, _) => pipeline.record(command, region, *value, *mask),
                     PreparedCommand::Depth(value, _) => device.cmd_clear_attachments(
                         command,
@@ -2524,15 +2390,12 @@ impl Executor {
                         for (slot, buffer, offset) in &draw.vertices {
                             device.cmd_bind_vertex_buffers(command, *slot, &[buffer.allocation.raw], &[*offset]);
                         }
-                        #[cfg(feature = "extended-rendering")]
                         let query = block.0.queries.as_ref().and_then(|q| q.slots.index(_position).map(|slot| (q.pool.raw, slot)));
-                        #[cfg(feature = "extended-rendering")]
                         if let Some((pool, slot)) = query {
                             device.cmd_begin_query(command, pool, slot, vk::QueryControlFlags::empty());
                         }
                         match draw.range {
                             DrawRange::Vertices { first, count, instances } => {
-                                #[cfg(feature = "extended-rendering")]
                                 if let Some(binding) = &block.0.queries
                                     && let Some(index) = binding.slots.capture(_position)
                                 {
@@ -2550,7 +2413,6 @@ impl Executor {
                                 device.cmd_draw_indexed(command, count, instances, first, 0, 0);
                             }
                         }
-                        #[cfg(feature = "extended-rendering")]
                         if let Some((pool, slot)) = query {
                             device.cmd_end_query(command, pool, slot);
                         }
@@ -2568,14 +2430,8 @@ impl Executor {
 
     /// Moves the recorded owners into previously reserved storage before native submission.
     /// The caller has retired any earlier entry for this same context-owned fence.
-    pub(in crate::gpu::backends::vulkan) fn submitted(
-        &mut self,
-        fence: vk::Fence,
-        blocks: Vec<PreparedBlock>,
-        #[cfg(feature = "extended-rendering")] capture: Option<Rc<readback::Readback>>,
-    ) {
+    pub(in crate::gpu::backends::vulkan) fn submitted(&mut self, fence: vk::Fence, blocks: Vec<PreparedBlock>, capture: Option<Rc<readback::Readback>>) {
         let retain = !blocks.is_empty();
-        #[cfg(feature = "extended-rendering")]
         let retain = retain || capture.is_some();
         if retain {
             debug_assert!(self.submitted.len() < self.submitted.capacity());
@@ -2583,7 +2439,6 @@ impl Executor {
             self.submitted.push(Submitted {
                 fence,
                 _blocks: blocks,
-                #[cfg(feature = "extended-rendering")]
                 _capture: capture,
             });
         }
@@ -2670,15 +2525,10 @@ fn factor(value: GpuBlendFactor) -> vk::BlendFactor {
         GpuBlendFactor::SrcAlpha => vk::BlendFactor::SRC_ALPHA,
         GpuBlendFactor::OneMinusSrcAlpha => vk::BlendFactor::ONE_MINUS_SRC_ALPHA,
         GpuBlendFactor::DstAlpha => vk::BlendFactor::DST_ALPHA,
-        #[cfg(feature = "extended-rendering")]
         GpuBlendFactor::ConstantColor => vk::BlendFactor::CONSTANT_COLOR,
-        #[cfg(feature = "extended-rendering")]
         GpuBlendFactor::OneMinusConstantColor => vk::BlendFactor::ONE_MINUS_CONSTANT_COLOR,
-        #[cfg(feature = "extended-rendering")]
         GpuBlendFactor::ConstantAlpha => vk::BlendFactor::CONSTANT_ALPHA,
-        #[cfg(feature = "extended-rendering")]
         GpuBlendFactor::OneMinusConstantAlpha => vk::BlendFactor::ONE_MINUS_CONSTANT_ALPHA,
-        #[cfg(feature = "extended-rendering")]
         GpuBlendFactor::SrcAlphaSaturate => vk::BlendFactor::SRC_ALPHA_SATURATE,
         _ => vk::BlendFactor::ONE_MINUS_DST_ALPHA,
     }
@@ -2698,7 +2548,6 @@ fn blend_equation(value: GpuBlendEquation) -> (vk::BlendFactor, vk::BlendFactor,
 #[path = "generic_tests.rs"]
 pub(in crate::gpu::backends::vulkan) mod tests;
 
-#[cfg(feature = "extended-rendering")]
 impl PreparedBlock {
     /// Attach this occurrence's indices once, before any command owner is cloned.
     pub(crate) fn bind_queries(&mut self, binding: crate::gpu::query::Binding<super::QueryPool>) -> Result<(), crate::gpu::abi::RenderError> {

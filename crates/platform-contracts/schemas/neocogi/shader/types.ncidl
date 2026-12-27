@@ -21,7 +21,7 @@ enum ProgramType: u8 {
     /// Fixed length of 1 through 4096, with byte stride between elements.
     Array { element_type: TypeId, count: u32, stride: u32 },
     /// Fields in declaration order and original structure ordinal for symbol generation.
-    /// Extended shaders reserve ordinals 256 through 259 for modf results in width order.
+    /// Shaders reserve ordinals 256 through 259 for modf results in width order.
     Struct { fields: FieldSpan, symbol_ordinal: u32 },
     /// No return value, valid only for helpers.
     Void,

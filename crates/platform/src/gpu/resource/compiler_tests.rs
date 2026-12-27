@@ -161,7 +161,6 @@ fn inactive_profile_violations_reject_through_the_resource_factory() {
 #[derive(Clone, Copy)]
 enum Fault {
     /// Interventions in an otherwise valid linked stage, after shader import.
-    #[cfg(feature = "extended-rendering")]
     Link(link::Action),
     /// Fully valid transfer.
     None,
@@ -206,7 +205,6 @@ enum Fault {
     /// Alter the retained size during the receiving copy.
     ChangedProgram,
     /// Supply a standalone-only provider to a linking device.
-    #[cfg(feature = "extended-rendering")]
     MissingProgram,
     /// Closure during a getter.
     CloseGetter,
@@ -253,7 +251,6 @@ struct Probe {
     calls: Cell<u32>,
     /// Shared synchronous writer callbacks can observe the retry order
     /// without changing the immutable program or compilation response.
-    #[cfg(feature = "extended-rendering")]
     links: Cell<u32>,
     /// Live charge at report destruction.
     release_bytes: Cell<u64>,
@@ -338,7 +335,6 @@ impl IShaderCompilation for ReportProxy {
         captures: NcCopyFromBufferOffset<'_, GpuFeedbackVarying>,
         max_code_bytes: u64,
     ) -> ComResult<ComArc<IShaderVariantAbi>, NcStatus> {
-        #[cfg(feature = "extended-rendering")]
         if let Fault::Link(action) = self.probe.fault {
             return link::respond(self, action, request, assignments, captures, max_code_bytes).into();
         }
@@ -361,7 +357,6 @@ impl IShaderCompilation for ReportProxy {
                 Fault::ChangedPointSize if repeat => header.writes_point_size = true,
                 Fault::HugeProgram => header.program_bytes = u32::MAX,
                 Fault::ChangedProgram if repeat => header.program_bytes += 1,
-                #[cfg(feature = "extended-rendering")]
                 Fault::MissingProgram => header.program_bytes = 0,
                 Fault::ChangedRevision if repeat => header.revision = 1,
                 Fault::Target => header.target = ShaderTarget::Wgsl,
@@ -437,7 +432,6 @@ fn fixture(target: ShaderTarget, fault: Fault, limit: u64) -> (Fixture, ComArc<I
         fault,
         factory: RefCell::new(None),
         calls: Cell::new(0),
-        #[cfg(feature = "extended-rendering")]
         links: Cell::new(0),
         release_bytes: Cell::new(0),
     });
@@ -483,10 +477,7 @@ fn transfer_failures_reentry_and_release_close_are_atomic() {
         (Fault::CloseGetter, NC_E_DROPPED),
         (Fault::HugeProgram, NC_E_OUT_OF_RANGE),
         (Fault::ChangedProgram, NC_E_INVALID_ARG),
-        #[cfg(feature = "extended-rendering")]
         (Fault::MissingProgram, RENDER_E_UNSUPPORTED),
-        #[cfg(not(feature = "extended-rendering"))]
-        (Fault::CloseRelease, NC_E_DROPPED),
         (Fault::CloseExport, NC_E_DROPPED),
         (Fault::HugeLength, NC_E_OUT_OF_RANGE),
         (Fault::ChangingLength, NC_E_INVALID_ARG),
@@ -554,19 +545,12 @@ fn receiving_copy_headroom_and_final_retention_are_exact() {
         if target == ShaderTarget::Wgsl {
             assert!(p > 1024 * 1024);
         }
-        #[cfg(feature = "extended-rendering")]
         let rows = {
             let rows = u64::from(current.compilation.report.header().into_result().unwrap().program_bytes);
             assert!(rows > 0);
             assert_eq!(probe.release_bytes.get(), 0);
             assert_eq!(group.account.live_bytes(), 2 * p + rows);
             rows
-        };
-        #[cfg(not(feature = "extended-rendering"))]
-        let rows = {
-            assert_eq!(group.account.live_bytes(), p);
-            assert_eq!(probe.release_bytes.get(), 2 * p);
-            0
         };
         drop(current);
         drop(shader);
@@ -839,9 +823,8 @@ fn import_checks_each_location_qualifier() {
 
 /// The final compiler Release can close the group. No driver-only
 /// receipt may retain that report or observe a stale shader registration.
-#[cfg(feature = "extended-rendering")]
 #[test]
-fn extended_report_lives_until_the_last_shader_version_owner() {
+fn compilation_report_lives_until_the_last_shader_version_owner() {
     let (mut device, factory, probe) = fixture(ShaderTarget::SpirV, Fault::CloseRelease, 8 * 1024 * 1024);
     let group = device.domain(factory.as_com_ref()).unwrap();
     let source = crate::gpu::source::Bytes::source(SOURCE.as_bytes().to_vec());
@@ -869,5 +852,4 @@ fn extended_report_lives_until_the_last_shader_version_owner() {
     drop(receipt);
     assert_eq!(group.account.live_bytes(), 0);
 }
-#[cfg(feature = "extended-rendering")]
 mod link;

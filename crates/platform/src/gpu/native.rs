@@ -7,7 +7,6 @@ use std::{cell::RefCell, rc::Rc};
 
 /// Physical limits for one renderable image. These values are
 /// detached from the device so callers can retain capability snapshots.
-#[cfg(feature = "extended-rendering")]
 #[derive(Clone, Copy)]
 pub struct AttachmentLimits {
     /// Maximum width and height for all output allocation usages together.
@@ -24,7 +23,6 @@ pub struct AttachmentLimits {
     /// Same-size whole-image copies need only the usual load operations.
     pub depth_blit_regions: bool,
 }
-#[cfg(feature = "extended-rendering")]
 impl AttachmentLimits {
     /// The ES core color formats are either blendable normalized values
     /// or integer values which bypass blending.
@@ -55,33 +53,27 @@ impl AttachmentLimits {
 pub trait NativeResources: Sized + 'static {
     /// True when the first vertex supplies flat list attributes. The public
     /// contract uses the last vertex of each ES primitive.
-    #[cfg(feature = "extended-rendering")]
     fn first_provoking(_core: &Self::Core) -> bool {
         false
     }
     /// True only after enabling the complete portable capture limits.
-    #[cfg(feature = "extended-rendering")]
     fn transform_feedback(_core: &Self::Core) -> bool {
         false
     }
     /// Some adapters expose only conservative occlusion tests.
-    #[cfg(feature = "extended-rendering")]
     fn exact_occlusion(_core: &Self::Core) -> bool {
         true
     }
     /// The selected backend applies a user-specified fixed sample mask.
-    #[cfg(feature = "extended-rendering")]
     fn sample_coverage(_core: &Self::Core) -> bool {
         true
     }
     /// Inclusive aliased line-width interval on the selected device.
-    #[cfg(feature = "extended-rendering")]
     fn line_widths(_core: &Self::Core) -> [f32; 2] {
         [1.; 2]
     }
     /// Rasterizer size range in pixels. A fixed-size backend accepts
     /// point lists but cannot consume a shader-controlled diameter.
-    #[cfg(feature = "extended-rendering")]
     fn point_sizes(_core: &Self::Core) -> [f32; 2] {
         [1.0, 1.0]
     }
@@ -90,36 +82,30 @@ pub trait NativeResources: Sized + 'static {
     const BLOCK_ALIGNED_TEXTURES: bool = false;
     /// Maximum number of slots with independent preservation for
     /// unbound fragment outputs. GLES 3 guarantees four draw buffers.
-    #[cfg(feature = "extended-rendering")]
     fn color_targets(_core: &Self::Core) -> u32 {
         4
     }
     /// Aggregate color limits are additional to the number of locations.
-    #[cfg(feature = "extended-rendering")]
     fn color_byte_limit(_core: &Self::Core) -> u32 {
         0
     }
     /// Require native render, preservation, readback and sampling support.
-    #[cfg(feature = "extended-rendering")]
     fn attachment_limits(core: &Self::Core, format: crate::gpu::abi::GpuTextureFormat) -> Option<AttachmentLimits> {
         AttachmentLimits::new(format, Self::render_extent(core))
     }
 
     /// Bounds of the single-sample RGBA8 framebuffer and its viewport
     /// before the global texture side limit is applied.
-    #[cfg(feature = "extended-rendering")]
     fn render_extent(_core: &Self::Core) -> [u32; 2] {
         [u32::MAX; 2]
     }
     /// Maximum cube side, volume side and array layer count in that order.
     /// CPU fixtures have no native constraint beyond the byte limits.
-    #[cfg(feature = "extended-rendering")]
     fn texture_limits(_core: &Self::Core) -> [u32; 3] {
         [16384, 2048, 2048]
     }
     /// Some wgpu GL devices infer the target from layer count and
     /// dimensions. Reject shapes that would be bound to another target.
-    #[cfg(feature = "extended-rendering")]
     fn inferred_array_target(_core: &Self::Core) -> bool {
         false
     }
@@ -133,10 +119,10 @@ pub trait NativeResources: Sized + 'static {
     fn interstage_components(_core: &Self::Core) -> (u32, u32) {
         (64, 64)
     }
-    /// Binding ceilings after reserving private resources. The default
-    /// covers compact executors and the deterministic CPU fixture.
+    /// Binding ceilings after reserving private resources. The CPU
+    /// fixture uses the full contract limits.
     fn binding_limits(_core: &Self::Core) -> crate::render::shader::BindingLimits {
-        crate::render::shader::BindingLimits::profile(cfg!(feature = "extended-rendering"))
+        crate::render::shader::BindingLimits::MAX
     }
 
     /// Hardware/context lifetime only; no renderer, resource map, channel endpoint or submitted work.
@@ -171,7 +157,6 @@ pub trait NativeResources: Sized + 'static {
     fn image_size(image: &Self::Image) -> Size;
     /// The host must preserve the physical image's canonical byte layout
     /// and sample type across exports and group imports.
-    #[cfg(feature = "extended-rendering")]
     fn image_format(_image: &Self::Image) -> crate::gpu::abi::GpuTextureFormat {
         crate::gpu::abi::GpuTextureFormat::Rgba8Unorm
     }
@@ -307,7 +292,6 @@ pub(crate) fn check_core<B: NativeResources>(core: &Rc<B::Core>, preparation: &m
 }
 
 /// The driver retains the native proof until signalled or safely torn down.
-#[cfg(feature = "extended-rendering")]
 pub(crate) trait Fence {
     /// Resolve a submitted pixel copy exactly once, only after a successful wait.
     fn resolve_pixels(&mut self, _bytes: &mut [u8]) -> Result<(), String> {

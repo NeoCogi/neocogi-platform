@@ -84,12 +84,6 @@ impl Gallery {
     pub fn new(mut parts: WindowParts, backend: &'static str, scene: Scene) -> Result<Self> {
         let device = &mut parts.device;
         let caps = device.capabilities().into_result()?;
-        if caps.feature(GpuFeature::Fence).into_result()? == GpuSupport::Unsupported {
-            return Err(RenderError::new(
-                RENDER_E_UNSUPPORTED,
-                "The rendering gallery requires a Platform built with --extended-rendering",
-            ));
-        }
         let surface = device.create_surface(RenderSurfaceDesc::Framebuffer).into_result()?;
         let group = Group::new(
             device,

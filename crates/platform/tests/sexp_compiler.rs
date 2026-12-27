@@ -149,8 +149,6 @@ fn invalid_programs_reject_for_every_target() {
         "(module (fn f () (returns f32) (return (+ 1.0 1u))))",
         "(module (texture t fragment 0) (fragment fs () (returns vec4 (location 0)) (return (load t (vec2 0.0)))))",
         "(module (texture t fragment 0) (fragment fs () (returns vec4 (location 0)) (return (sample-level t (vec2 0.5) 1u))))",
-        #[cfg(not(feature = "extended-rendering"))]
-        "(module (texture t fragment 0) (fragment fs () (returns vec4 (location 0)) (return (sample-level t (vec2 0.5) (+ 0.0 0.0)))))",
         "(module (texture t vertex 0) (fragment fs () (returns vec4 (location 0)) (return (sample t (vec2 0.5)))))",
         "(module (fn f () (returns void) (break)))",
         "(module (fn f ((p f32 (location 0))) (returns f32) (return p)))",
@@ -232,11 +230,8 @@ fn image_sources() -> impl Iterator<Item = String> {
         "(sample-level image (uv (mat2 (vec2 0.5) (vec2 0.0))) 0.0)",
         "(load image (coord (mat2 (vec2 0.0) (vec2 0.0))))",
         "(vec4 (f32 (index (dimensions image) 0)))",
-        #[cfg(feature = "extended-rendering")]
         "(load image (coord (mat2 (vec2 0.0) (vec2 0.0))) -1)",
-        #[cfg(feature = "extended-rendering")]
         "(vec4 (vec2 (dimensions image 4294967295u)) (vec2 (dimensions image -1)))",
-        #[cfg(feature = "extended-rendering")]
         "(+ (sample image (vec2 0.5)) (load image (ivec2 0) (. (dimensions image 1) y)))",
         "(+ (sample image (vec2 0.5)) (load image (coord (mat2 (vec2 0.0) (vec2 0.0)))))",
         "(+ (sample image (vec2 0.5)) (vec4 (f32 (index (dimensions image) 0))))",
@@ -720,12 +715,11 @@ fn generated_wgsl_passes_native_module_validation() {
     }
     let mut programs = operator_sources().into_iter().map(|s| (s, GpuShaderStage::Fragment, "fs")).collect::<Vec<_>>();
     programs.push((PROJECTED.into(), GpuShaderStage::Fragment, "fs"));
-    #[cfg(feature = "extended-rendering")]
     for (stage, entry) in [(GpuShaderStage::Vertex, "vs"), (GpuShaderStage::Fragment, "fs")] {
         programs.push((PACKED_IO.into(), stage, entry));
         programs.push((MATRIX_IO.into(), stage, entry));
         programs.push((neocogi_platform_contracts::render::shader::testing::array_source(13), stage, entry));
-        programs.push((neocogi_platform_contracts::render::shader::testing::binding_source(16, 12, true), stage, entry));
+        programs.push((neocogi_platform_contracts::render::shader::testing::binding_source(16, 12), stage, entry));
         if stage == GpuShaderStage::Fragment {
             programs.push((neocogi_platform_contracts::render::shader::testing::STRUCTURED_FRAGMENT.into(), stage, entry));
             programs.push((neocogi_platform_contracts::render::shader::testing::OUTPUT_FRAGMENT.into(), stage, entry));
@@ -782,40 +776,6 @@ fn bounded_reader_rejects_adversarial_forms() {
     }
 }
 
-/// Compact builds deliberately omit the extended uniformity analysis.
-#[cfg(not(feature = "extended-rendering"))]
-#[test]
-fn conditional_derivatives_and_transitive_implicit_samples_reject() {
-    for body in [
-        "(if true (then (return (vec4 (dpdy 1.0))))) (return (vec4 0.0))",
-        "(if true (then (return (vec4 0.0)))) (return (vec4 (dpdy 1.0)))",
-        "(var value vec4) (while true (set value (vec4 (dpdx 1.0))) (break)) (return value)",
-    ] {
-        for target in targets() {
-            let source = format!("(module (fragment fs () (returns vec4 (location 0)) {body}))");
-            let error = Compiler::new(target)
-                .unwrap()
-                .compile(GpuShaderStage::Fragment, &source, "fs", MAX_SHADER_ARTIFACT_BYTES)
-                .unwrap_err();
-            assert!(error.to_string().contains("unconditional control flow"), "{error}");
-        }
-    }
-    for target in targets() {
-        let source = r#"(module
-  (texture t fragment 0)
-  (fn helper () (returns vec4) (return (sample t (vec2 0.5))))
-  (fragment fs () (returns vec4 (location 0)) (if true (then (return (helper)))) (return (vec4 0.0))))"#;
-        assert!(
-            Compiler::new(target)
-                .unwrap()
-                .compile(GpuShaderStage::Fragment, source, "fs", MAX_SHADER_ARTIFACT_BYTES)
-                .unwrap_err()
-                .to_string()
-                .contains("unconditional control flow")
-        );
-    }
-}
-
 /// The renderer adapts signed window derivatives at the GLSL token boundary.
 #[test]
 fn es300_emits_standard_derivative_spelling() {
@@ -835,7 +795,6 @@ mod baseline;
 
 /// The attribute and fragment output domains stay separate from logical
 /// varyings. This uses both a full row and four different interpolation groups.
-#[cfg(feature = "extended-rendering")]
 const PACKED_IO: &str = r#"(module
   (struct V (clip vec4 (builtin position))
     (uv vec2 (location 1)) (xy vec2 (location 16))
@@ -847,7 +806,6 @@ const PACKED_IO: &str = r#"(module
     (return (+ (vec4 (. v uv) (. v xy)) (vec4 (. v centroid) (f32 (. v a)) (f32 (. v b)))))))"#;
 
 /// Verify both public compiler paths and validate the exact emitted bytes.
-#[cfg(feature = "extended-rendering")]
 #[test]
 fn logical_locations_survive_physical_row_packing() {
     for target in targets() {
@@ -886,7 +844,6 @@ fn logical_locations_survive_physical_row_packing() {
 
 /// A direct projection and a helper argument have different static uses.
 /// The last entry has no live input and keeps its ordinary return value.
-#[cfg(feature = "extended-rendering")]
 const READS: &str = r#"(module
     (struct Values (first vec4 (location 1)) (second vec4 (location 63)))
     (fn use_all ((v Values)) (returns vec4) (return (+ (. v first) (. v second))))
@@ -899,7 +856,6 @@ const READS: &str = r#"(module
 
 /// Validate shape and metadata at both compiler paths, including an entry
 /// whose only live input stays at its original location.
-#[cfg(feature = "extended-rendering")]
 #[test]
 fn fragment_projection_preserves_whole_value_uses() {
     for target in targets() {
@@ -915,7 +871,6 @@ fn fragment_projection_preserves_whole_value_uses() {
 
 /// Logical matrix columns and a one-element array both require splitting.
 /// The fragment indexes the array with a value computed from a live input.
-#[cfg(feature = "extended-rendering")]
 const MATRIX_IO: &str = r#"(module
     (struct V (p vec4 (builtin position)) (a (array mat3 2) (location 10)) (i (array u32 1) (location 63)))
     (vertex vs ((m mat3 (location 13))) (returns V)
@@ -925,7 +880,6 @@ const MATRIX_IO: &str = r#"(module
 
 /// Link metadata uses the aggregate origin on every column. Both code paths
 /// independently recover the array extent and the attribute's last slot.
-#[cfg(feature = "extended-rendering")]
 #[test]
 fn matrices_and_arrays_retain_their_full_interface_shapes() {
     for target in targets() {
@@ -968,19 +922,6 @@ fn matrices_and_arrays_retain_their_full_interface_shapes() {
     }
 }
 
-/// Compact receivers and compilers admit only scalar and vector IO.
-#[cfg(not(feature = "extended-rendering"))]
-#[test]
-fn compact_rejects_aggregate_locations_even_in_unused_declarations() {
-    for target in targets() {
-        let compiler = Compiler::new(target).unwrap();
-        for ty in ["mat2", "(array vec2 1)", "(array f32 2)"] {
-            let source = format!("(module (struct Unused (a {ty} (location 0))) (fragment fs () (returns vec4 (location 0)) (return (vec4 1.0))))");
-            assert!(compiler.compile(GpuShaderStage::Fragment, &source, "fs", MAX_SHADER_ARTIFACT_BYTES).is_err());
-        }
-    }
-}
-
 /// Built-in deductions are based on the selected interface. Attribute
 /// and color locations remain independent of the fragment entry flags.
 #[test]
@@ -1007,8 +948,8 @@ fn selected_fragment_builtins_survive_report_import() {
 #[test]
 fn binding_namespaces_admit_exactly_the_profile() {
     use neocogi_platform_contracts::render::shader::{BindingLimits, testing::binding_source};
-    let limits = BindingLimits::profile(cfg!(feature = "extended-rendering"));
-    let source = binding_source(limits.textures, limits.uniforms, cfg!(feature = "extended-rendering"));
+    let limits = BindingLimits::MAX;
+    let source = binding_source(limits.textures, limits.uniforms);
     for target in targets() {
         for (stage, entry) in [(GpuShaderStage::Vertex, "vs"), (GpuShaderStage::Fragment, "fs")] {
             let shader = compile_report(target, stage, entry, &source);
@@ -1031,8 +972,8 @@ fn binding_namespaces_admit_exactly_the_profile() {
         }
         let compiler = Compiler::new(target).unwrap();
         for bad in [
-            binding_source(limits.textures + 1, limits.uniforms, cfg!(feature = "extended-rendering")),
-            binding_source(limits.textures, limits.uniforms + 1, cfg!(feature = "extended-rendering")),
+            binding_source(limits.textures + 1, limits.uniforms),
+            binding_source(limits.textures, limits.uniforms + 1),
             source.replace("vertextex1 vertex 1)", "vertextex1 vertex 0)"),
             source.replace("fragmentblock1 U fragment 1)", "fragmentblock1 U fragment 0)"),
         ] {
@@ -1085,10 +1026,7 @@ fn paired_arrays_require_disjoint_ranges_and_constant_indices() {
                 "{text}"
             );
         };
-        if !cfg!(feature = "extended-rendering") {
-            rejected(&array_source(1));
-            continue;
-        }
+
         let shader = compile_report(target, GpuShaderStage::Fragment, "fs", &src);
         assert_eq!(shader.textures.len(), 2);
         let images = &shader.textures[1];
@@ -1153,10 +1091,7 @@ fn opaque_arguments_follow_nested_calls_and_drop_unused_images() {
     for target in targets() {
         let compiler = Compiler::new(target).unwrap();
         let reject = |s: &str| assert!(compiler.compile(stage, s, "fs", MAX_SHADER_ARTIFACT_BYTES).is_err(), "{s}");
-        if !cfg!(feature = "extended-rendering") {
-            reject(singleton);
-            continue;
-        }
+
         validate(&compile_report(target, stage, "fs", singleton));
         let shader = compile_report(target, stage, "fs", src);
         assert_eq!(shader.textures.iter().map(|r| r.slots()).collect::<Vec<_>>(), [1..3, 3..4]);
@@ -1199,14 +1134,7 @@ fn void_fragments_call_helpers_and_keep_live_bindings() {
         let compiler = Compiler::new(target).unwrap();
         let stage = GpuShaderStage::Fragment;
         let reject = |s: &str| assert!(compiler.compile(stage, s, "fs", MAX_SHADER_ARTIFACT_BYTES).is_err(), "{s}");
-        if !cfg!(feature = "extended-rendering") {
-            reject(simple);
-            reject(&call.replace(
-                "fs () (returns void) (call helper 0.5)",
-                "fs () (returns vec4 (location 0)) (call helper 0.5) (return (vec4 0.0))",
-            ));
-            continue;
-        }
+
         for text in [simple, call, source] {
             let shader = compile_report(target, stage, "fs", text);
             assert!(shader.outputs.is_empty());
@@ -1284,11 +1212,7 @@ fn discard_tracks_surviving_paths_and_terminates_the_fragment() {
     for target in targets() {
         let compiler = Compiler::new(target).unwrap();
         let reject = |s: &str| assert!(compiler.compile(stage, s, "fs", MAX_SHADER_ARTIFACT_BYTES).is_err(), "{s}");
-        if !cfg!(feature = "extended-rendering") {
-            reject(all);
-            reject(&direct);
-            continue;
-        }
+
         for s in [DISCARD, &direct, all, opaque, &before] {
             let shader = compile_report(target, stage, "fs", s);
             assert!(shader.uses_discard);
@@ -1312,7 +1236,7 @@ fn discard_tracks_surviving_paths_and_terminates_the_fragment() {
 /// Reproduce the native GL adapter's source translation without depending
 /// on a window or a specific driver. Even a value helper whose only exit
 /// is discard needs a syntactic return in the final GLSL.
-#[cfg(all(feature = "extended-rendering", feature = "wgpu", target_os = "linux"))]
+#[cfg(all(feature = "wgpu", target_os = "linux"))]
 #[test]
 fn discard_only_helpers_survive_wgsl_to_glsl_translation() {
     use neocogi_platform_contracts::render::shader::ShaderCode;
@@ -1346,7 +1270,6 @@ fn discard_only_helpers_survive_wgsl_to_glsl_translation() {
 
 /// Apply identical controls to all three native writers. The fragment
 /// input can vary, while the uniform block selects one path for the draw.
-#[cfg(feature = "extended-rendering")]
 #[test]
 fn uniform_control_tracks_arguments_loops_and_survivors() {
     let module = |body: &str| {
@@ -1435,7 +1358,6 @@ fn uniform_control_tracks_arguments_loops_and_survivors() {
 
 /// The checked helper is uniform. The result slot introduced by expansion
 /// no longer fits in the proof, so only mandatory expansion may fail.
-#[cfg(feature = "extended-rendering")]
 #[test]
 fn uniform_control_keeps_calls_when_optional_expansion_loses_proof() {
     let source = |count: usize, texture: bool| {
@@ -1494,17 +1416,9 @@ fn structured_iteration_and_switches_share_checked_lowering() {
             "(for () true () (switch 2 (default (do-while false (continue))) (case 2 (break))) (break))",
         ] {
             let source = module(body);
-            if cfg!(feature = "extended-rendering") {
-                validate(&compile_report(target, stage, "fs", &source));
-            } else {
-                reject(&source);
-            }
+            validate(&compile_report(target, stage, "fs", &source));
         }
-        if cfg!(feature = "extended-rendering") {
-            validate(&compile_report(target, stage, "fs", STRUCTURED_FRAGMENT));
-        } else {
-            reject(STRUCTURED_FRAGMENT);
-        }
+        validate(&compile_report(target, stage, "fs", STRUCTURED_FRAGMENT));
         for body in [
             "(for () true ())",
             "(for (break) true () (break))",
@@ -1542,10 +1456,7 @@ fn writable_parameters_use_value_result_semantics() {
     for target in targets() {
         let compiler = Compiler::new(target).unwrap();
         let reject = |s: &str| assert!(compiler.compile(stage, s, "fs", MAX_SHADER_ARTIFACT_BYTES).is_err(), "{s}");
-        if !cfg!(feature = "extended-rendering") {
-            reject(OUTPUT_FRAGMENT);
-            continue;
-        }
+
         validate(&compile_report(target, stage, "fs", OUTPUT_FRAGMENT));
         reject(&OUTPUT_FRAGMENT.replace("(. v yx) (. v xy)", "(. v xx) (. v xy)"));
         reject(&OUTPUT_FRAGMENT.replace("(pair (index a i)", "(pair 1.0"));
@@ -1587,7 +1498,6 @@ fn writable_parameters_use_value_result_semantics() {
 
 /// Cover composition with optional aggregate expansion, opaque inputs,
 /// dynamic and invalid guarded indices, short-circuiting and nested calls.
-#[cfg(feature = "extended-rendering")]
 #[test]
 fn writable_parameters_preserve_aggregate_and_opaque_calls() {
     let fields = "(module
@@ -1645,7 +1555,6 @@ fn writable_parameters_preserve_aggregate_and_opaque_calls() {
 
 /// Generated result types share the bounded ordinal domain with source
 /// structures but must never count as another user declaration.
-#[cfg(feature = "extended-rendering")]
 #[test]
 fn writable_parameters_fit_the_declaration_boundary() {
     let stage = GpuShaderStage::Fragment;
@@ -1671,7 +1580,6 @@ fn writable_parameters_fit_the_declaration_boundary() {
 
 /// Check breaks, continues and zero-trip edges independently from the
 /// existence of a syntactic store in a loop or switch.
-#[cfg(feature = "extended-rendering")]
 #[test]
 fn writable_parameters_require_assignment_on_every_surviving_exit() {
     let helper = |body: &str| {
@@ -1750,11 +1658,7 @@ fn extended_math_signatures_and_native_validation() {
             "(mix (vec3 1.0) (vec3 0.0) (bvec3 true))",
         ] {
             let s = source(overload);
-            if cfg!(feature = "extended-rendering") {
-                check(&s);
-            } else {
-                reject(&s);
-            }
+            check(&s);
         }
         for &op in Math::ALL {
             let name = op.name();
@@ -1779,18 +1683,12 @@ fn extended_math_signatures_and_native_validation() {
             };
             for actual in args {
                 let valid = source(&format!("({name} {actual})"));
-                if cfg!(feature = "extended-rendering") {
-                    check(&valid);
-                } else {
-                    reject(&valid);
-                }
+                check(&valid);
                 reject(&source(&format!("({name} {actual} true)")));
             }
             reject(&source(&format!("({name} true)")));
         }
-        if cfg!(feature = "extended-rendering") {
-            check(neocogi_platform_contracts::render::shader::testing::MATH_FRAGMENT);
-        }
+        check(neocogi_platform_contracts::render::shader::testing::MATH_FRAGMENT);
         for invalid in [
             "min 2.0 (vec3 1.0)",
             "clamp (vec2 0.5) 0.0 (vec2 1.0)",
@@ -1836,14 +1734,11 @@ fn modf_results_retain_width_and_use_no_public_declaration() {
         }
         for arg in ["1.25", "(vec2 2.25)", "(vec3 -3.5)", "(vec4 4.125)"] {
             let s = program(arg, "");
-            if !cfg!(feature = "extended-rendering") {
-                reject(&s);
-                continue;
-            }
+
             validate(&compile_report(target, stage, "fs", &s));
             reject(&s.replace(". pair whole", ". pair invalid"));
         }
-        if cfg!(feature = "extended-rendering") {
+        {
             let pad = (0..255).map(|i| format!("(struct S{i} (x f32))")).collect::<String>();
             validate(&compile_report(target, stage, "fs", &program("(vec4 1.25)", &pad)));
         }
@@ -1872,11 +1767,7 @@ fn packed_uniform_names_resolve_to_one_stage_local_block() {
         let stage = GpuShaderStage::Fragment;
         let compiler = Compiler::new(target).unwrap();
         let reject = |s: &str| assert!(compiler.compile(stage, s, "fs", MAX_SHADER_ARTIFACT_BYTES).is_err(), "{s}");
-        if !cfg!(feature = "extended-rendering") {
-            reject(source);
-            reject("(module (uniform u vec4 fragment 0) (fragment fs () (returns vec4 (location 0)) (return u)))");
-            continue;
-        }
+
         for (stage, entry, size) in [(GpuShaderStage::Vertex, "vs", 32), (stage, "fs", 64)] {
             let shader = compile_report(target, stage, entry, source);
             validate(&shader);
@@ -1909,7 +1800,6 @@ fn packed_uniform_names_resolve_to_one_stage_local_block() {
 
 /// Check both limits after packing, with an entry that reads the first
 /// field only. Dead fields still contribute to the shared block layout.
-#[cfg(feature = "extended-rendering")]
 #[test]
 fn packed_uniform_field_and_byte_limits_include_unused_fields() {
     let stage = GpuShaderStage::Fragment;
@@ -1952,10 +1842,6 @@ fn fragment_depth_is_a_typed_output_separate_from_color_locations() {
         let compiler = Compiler::new(target).unwrap();
         let reject = |s: &str| assert!(compiler.compile(stage, s, "fs", MAX_SHADER_ARTIFACT_BYTES).is_err(), "{s}");
         for (source, count) in [(depth, 0), (colors, 1)] {
-            if !cfg!(feature = "extended-rendering") {
-                reject(source);
-                continue;
-            }
             let shader = compile_report(target, stage, "fs", source);
             assert!(shader.writes_depth);
             assert_eq!(shader.outputs.len(), count);
@@ -2003,7 +1889,7 @@ fn programmable_point_builtins_have_typed_directions_and_target_limits() {
     for target in targets() {
         let compiler = Compiler::new(target).unwrap();
         for (stage, name) in [(GpuShaderStage::Vertex, "vs"), (GpuShaderStage::Fragment, "fs")] {
-            if !cfg!(feature = "extended-rendering") || target == ShaderTarget::Wgsl {
+            if target == ShaderTarget::Wgsl {
                 assert!(compiler.compile(stage, source, name, MAX_SHADER_ARTIFACT_BYTES).is_err());
             } else {
                 let shader = compile_report(target, stage, name, source);
@@ -2013,7 +1899,7 @@ fn programmable_point_builtins_have_typed_directions_and_target_limits() {
                 assert_eq!(shader.code, compile(target, stage, source, name).code);
             }
         }
-        if cfg!(feature = "extended-rendering") {
+        {
             let ordinary = compile_report(target, GpuShaderStage::Fragment, "ordinary", source);
             validate(&ordinary);
             assert!(!ordinary.reads_point_coord);
@@ -2057,10 +1943,6 @@ fn sparse_fragment_colors_keep_types_components_and_location_holes() {
             (array, &[(2, S::Sint32, 2), (3, S::Sint32, 2)]),
             (single, &[(3, S::Float32, 3)][..]),
         ] {
-            if !cfg!(feature = "extended-rendering") {
-                reject(source);
-                continue;
-            }
             let shader = compile_report(target, stage, "fs", source);
             assert_eq!(
                 shader
@@ -2114,17 +1996,15 @@ fn depth_range_is_uniform_in_both_stages() {
             (GpuShaderStage::Fragment, "fs"),
             (GpuShaderStage::Fragment, "direct"),
         ] {
-            if cfg!(feature = "extended-rendering") {
+            {
                 let shader = compile_report(target, stage, name, source);
                 assert!(shader.reads_depth_range);
                 assert!(shader.inputs.is_empty() && shader.uniforms.is_empty() && shader.textures.is_empty());
                 assert_eq!(shader.code, compile(target, stage, source, name).code);
                 validate(&shader);
-            } else {
-                assert!(compiler.compile(stage, source, name, MAX_SHADER_ARTIFACT_BYTES).is_err());
             }
         }
-        if cfg!(feature = "extended-rendering") {
+        {
             let ordinary = compile_report(target, GpuShaderStage::Fragment, "ordinary", source);
             assert!(!ordinary.reads_depth_range);
             validate(&ordinary);
@@ -2171,11 +2051,7 @@ fn integer_textures_preserve_signedness_and_reject_unsupported_samples() {
         let reject = |s: &str| assert!(compiler.compile(stage, s, "fs", MAX_SHADER_ARTIFACT_BYTES).is_err(), "{s}");
         for (kind, ty, sample) in [("texture_i32", "ivec4", GpuSampleType::Sint), ("texture_u32", "uvec4", GpuSampleType::Uint)] {
             let simple = format!("(module ({kind} img fragment 0) (fragment fs () (returns {ty} (location 0)) (return (load img (ivec2 0)))))");
-            if !cfg!(feature = "extended-rendering") {
-                reject(&simple);
-                reject(&simple.replace(ty, "vec4"));
-                continue;
-            }
+
             let shader = compile_report(target, stage, "fs", &simple);
             assert_eq!(shader.textures[0].info.sampled.sample, sample);
             validate(&shader);
@@ -2209,9 +2085,7 @@ fn integer_textures_preserve_signedness_and_reject_unsupported_samples() {
                 }
             }
         }
-        if !cfg!(feature = "extended-rendering") {
-            continue;
-        }
+
         let shader = compile_report(target, stage, "fs", src);
         assert_eq!(
             shader.textures.iter().map(|t| t.info.sampled.sample).collect::<Vec<_>>(),
@@ -2259,16 +2133,7 @@ fn image_dimensions_preserve_spatial_and_layer_operands() {
     for target in targets() {
         let compiler = Compiler::new(target).unwrap();
         let reject = |s: &str| assert!(compiler.compile(stage, s, "fs", MAX_SHADER_ARTIFACT_BYTES).is_err(), "{s}");
-        if !cfg!(feature = "extended-rendering") {
-            reject(IMAGE_DIMENSIONS);
-            for name in ["texture_3d", "texture_cube", "texture_2d_array"] {
-                reject(&format!(
-                    "(module ({name} img fragment 0)
-                   (fragment fs () (returns vec4 (location 0)) (return (sample img (vec3 1.0)))))"
-                ));
-            }
-            continue;
-        }
+
         let shader = compile_report(target, stage, "fs", IMAGE_DIMENSIONS);
         validate(&shader);
         assert_eq!(
@@ -2386,16 +2251,13 @@ fn projected_and_depth_sampling_preserve_overloads() {
         let compiler = Compiler::new(target).unwrap();
         let reject = |s: &str| assert!(compiler.compile(stage, s, "fs", MAX_SHADER_ARTIFACT_BYTES).is_err(), "{s}");
         for (source, es, wgsl) in depth_operations() {
-            if cfg!(feature = "extended-rendering") && (if target == ShaderTarget::Wgsl { wgsl } else { es }) {
+            if if target == ShaderTarget::Wgsl { wgsl } else { es } {
                 validate(&compile_report(target, stage, "fs", &source));
             } else {
                 reject(&source);
             }
         }
-        if !cfg!(feature = "extended-rendering") {
-            reject(DEPTH_READS);
-            continue;
-        }
+
         let shader = compile_report(target, stage, "fs", DEPTH_READS);
         validate(&shader);
         use neocogi_platform_contracts::render::abi::GpuSampleType as S;

@@ -862,7 +862,6 @@ fn pipeline_retains_shader_artifacts_after_exclusive_shader_owners_expire() {
     assert_eq!(captured.fragment.artifact.entry, "fs");
     assert_eq!(captured.attributes()[0].format, crate::gpu::vertex::Format::Float32x3);
     assert!(captured.vertex.artifact.code.wgsl().unwrap().contains("@vertex"));
-    #[cfg(feature = "extended-rendering")]
     let reports = [&captured.vertex, &captured.fragment].map(|stage| {
         use neocogi_com_sdk::{ComBytesExt, NC_OK};
         // The pipeline can still ask both original writers to specialize
@@ -897,7 +896,6 @@ fn pipeline_retains_shader_artifacts_after_exclusive_shader_owners_expire() {
         &captured.native(0, &mut crate::gpu::testing::Preparation::new(&core)).unwrap()
     ));
     let second = captured.native(1, &mut crate::gpu::testing::Preparation::new(&core)).unwrap();
-    #[cfg(feature = "extended-rendering")]
     {
         let mut preparation = crate::gpu::testing::Preparation::new(&core);
         for id in 2..MAX_PIPELINE_VARIANTS {
@@ -917,7 +915,6 @@ fn pipeline_retains_shader_artifacts_after_exclusive_shader_owners_expire() {
     drop((captured, pipeline));
     device.tables();
     assert!(weak_source.upgrade().is_none(), "native siblings never own their source");
-    #[cfg(feature = "extended-rendering")]
     assert!(
         reports.iter().all(|r| r.upgrade().unwrap().is_none()),
         "native receipts cannot keep a writer alive"
@@ -927,10 +924,7 @@ fn pipeline_retains_shader_artifacts_after_exclusive_shader_owners_expire() {
     assert!(account.live_bytes() > 0);
     drop(second);
     assert_eq!(account.live_bytes(), 0);
-    #[cfg(feature = "extended-rendering")]
     assert_eq!(core.created(), MAX_PIPELINE_VARIANTS + 2);
-    #[cfg(not(feature = "extended-rendering"))]
-    assert_eq!(core.created(), 2);
     assert_eq!(core.destroyed(), core.created());
     assert!(!weak_vertex.live());
 }
@@ -973,7 +967,7 @@ fn incompatible_attribute_footprints_and_shader_shapes_reject() {
     }
 }
 
-/// Extended providers repack fields whose relative offset prevents native fetch.
+/// Providers repack fields whose relative offset prevents native fetch.
 #[test]
 fn packed_color_footprint_uses_webgpu_alignment() {
     let mut device = new_device(ComArc::new(
@@ -1023,12 +1017,11 @@ fn packed_color_footprint_uses_webgpu_alignment() {
             )],
             bindings: Vec::new(),
         });
-        assert_eq!(
+        assert!(
             device
                 .create_pipeline(factory.as_com_ref(), layout.as_com_ref(), vertex.as_com_ref(), fragment.as_com_ref())
                 .into_result()
-                .is_ok(),
-            offset == 0 || cfg!(feature = "extended-rendering")
+                .is_ok()
         );
     }
 }
@@ -1486,7 +1479,7 @@ fn generated_wgsl_uses_the_artifact_budget_through_publication() {
         let len = report.code().into_result().unwrap().len().unwrap();
         assert_eq!(len > 1024 * 1024, count == 3000);
         let rows = u64::from(report.header().into_result().unwrap().program_bytes);
-        assert_eq!(rows != 0, cfg!(feature = "extended-rendering"));
+        assert!(rows != 0);
         let payload = (len + report.entry_point().into_result().unwrap().byte_len().unwrap()) as usize;
         assert!(input.len() < payload);
         assert!(matches!(PreparedShader::new(report, stage, target, b"fs", payload - 1), Err(NC_E_OUT_OF_RANGE)));
@@ -1502,7 +1495,7 @@ fn generated_wgsl_uses_the_artifact_budget_through_publication() {
             let result = device.create_shader(factory.as_com_ref(), stage, code.as_com_ref(), NcCopyFromBufferOffset::new(0, b"fs"));
             if enough {
                 let owner = result.unwrap();
-                let retained = if cfg!(feature = "extended-rendering") { limit } else { payload as u64 };
+                let retained = limit;
                 assert_eq!(device.live_bytes(factory.as_com_ref()).unwrap(), retained);
                 drop(owner);
             } else {
@@ -1795,7 +1788,6 @@ fn static_byte_limit_and_final_reservation_failure_refund_the_candidate() {
 
 /// Matching scalar families and contiguous locations do not make a matrix
 /// interchangeable with an array of its column vectors or separate fields.
-#[cfg(feature = "extended-rendering")]
 #[test]
 fn pipeline_requires_the_same_aggregate_at_both_stages() {
     let mut device = new_device(ComArc::new(
@@ -1844,54 +1836,9 @@ fn pipeline_requires_the_same_aggregate_at_both_stages() {
     }
 }
 
-/// The compact path has no late link pass. A full sixteen-location
-/// fragment signature cannot add another wgpu input for front facing.
-#[cfg(not(feature = "extended-rendering"))]
-#[test]
-fn compact_pipelines_charge_fragment_builtins_at_creation() {
-    let mut device = new_device(ComArc::new(
-        neocogi_platform::render::compiler::CompilerObject::new(neocogi_platform::render::shader::ShaderTarget::Wgsl).unwrap(),
-    ));
-    let (_controller, factory) = resource_group(&mut device, RenderGroupLimits::default());
-    let fields = (0..16).map(|n| format!("(f{n} f32 (location {n}))")).collect::<String>();
-    let source = format!(
-        "(module
-        (struct V (p vec4 (builtin position)) {fields})
-        (vertex vs () (returns V) (return (V (vec4 1.0) {})))
-        (fragment fits ((v V)) (returns vec4 (location 0)) (return (vec4 (. v f0))))
-        (fragment over ((v V) (front bool (builtin front_facing))) (returns vec4 (location 0)) (return (vec4 (. v f0)))))",
-        "1.0 ".repeat(16)
-    );
-    let code = crate::gpu::source::Bytes::source(source.into_bytes());
-    let vs = device
-        .create_shader(
-            factory.as_com_ref(),
-            GpuShaderStage::Vertex,
-            code.as_com_ref(),
-            NcCopyFromBufferOffset::new(0, b"vs"),
-        )
-        .unwrap();
-    let desc = crate::gpu::source::PipelineDesc::default().source().unwrap();
-    for entry in ["fits", "over"] {
-        let fs = device
-            .create_shader(
-                factory.as_com_ref(),
-                GpuShaderStage::Fragment,
-                code.as_com_ref(),
-                NcCopyFromBufferOffset::new(0, entry.as_bytes()),
-            )
-            .unwrap();
-        let result = device
-            .create_pipeline(factory.as_com_ref(), desc.as_com_ref(), vs.as_com_ref(), fs.as_com_ref())
-            .into_result();
-        assert_eq!(result.err(), (entry == "over").then_some(NC_E_OUT_OF_RANGE));
-    }
-}
-
 /// Exercise the CPU storage path independently of native sampling support.
 /// A pitched two-slice patch changes only active bytes of mip one. A
 /// retained snapshot keeps all original bytes even for streamed storage.
-#[cfg(feature = "extended-rendering")]
 #[test]
 fn texture_patch_copies_active_rows_across_slices_and_preserves_captures() {
     let mut device = new_device(ComArc::new(
@@ -1943,7 +1890,6 @@ fn texture_patch_copies_active_rows_across_slices_and_preserves_captures() {
 /// Logical sampler completeness is independent of native image support.
 /// Enumerate every format and all filter combinations before a backend
 /// can substitute a widened or emulated storage encoding.
-#[cfg(feature = "extended-rendering")]
 #[test]
 fn sampled_types_and_filters_follow_logical_storage() {
     use GpuTextureClass as Class;
@@ -2000,7 +1946,6 @@ fn sampled_types_and_filters_follow_logical_storage() {
 /// Three physical lanes would lose alpha or squeeze the next mip.
 /// Preserve raw bytes and account for all canonical and native slots
 /// before reading any data. An old snapshot pins its complete receipt.
-#[cfg(feature = "extended-rendering")]
 #[test]
 fn rgb_expansion_uses_exact_slots_and_preserves_canonical_mips() {
     let mut device = new_device(ComArc::new(
@@ -2066,7 +2011,6 @@ fn rgb_expansion_uses_exact_slots_and_preserves_canonical_mips() {
 /// A pinned dynamic RGB image needs a second complete backing, in
 /// addition to the three-byte patch. At one byte short no revision
 /// may change and the failed patch charge must be released.
-#[cfg(feature = "extended-rendering")]
 #[test]
 fn expanded_spare_counts_native_bytes_before_replacement() {
     let mut device = new_device(ComArc::new(
@@ -2110,7 +2054,6 @@ fn expanded_spare_counts_native_bytes_before_replacement() {
 /// In the 6x6 mip, a 2x6 patch at x=4 consumes two full blocks.
 /// Reject partial interior blocks before reading the source and keep
 /// both row padding and the previously captured image out of the write.
-#[cfg(feature = "extended-rendering")]
 #[test]
 fn compressed_edge_patches_use_block_rows_and_keep_prior_captures() {
     let mut device = Fixture::new(crate::gpu::testing::Core::new()).unwrap();
@@ -2179,7 +2122,7 @@ fn compressed_edge_patches_use_block_rows_and_keep_prior_captures() {
 
 /// Reject invalid depth payloads before selecting storage. Deliberately
 /// put invalid bytes in both the prefix and the padding of a valid patch.
-#[cfg(all(feature = "extended-rendering", target_endian = "little"))]
+#[cfg(target_endian = "little")]
 #[test]
 fn depth_uploads_validate_only_active_texels_and_leave_failed_writes_unpublished() {
     use GpuTextureFormat as F;

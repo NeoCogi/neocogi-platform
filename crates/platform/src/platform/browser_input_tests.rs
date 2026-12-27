@@ -13,7 +13,6 @@ use wasm_bindgen::prelude::*;
 
 use neocogi_platform::gpu::testing::{derivatives, sampled};
 
-#[cfg(feature = "extended-rendering")]
 #[path = "browser_feedback_tests.rs"]
 mod feedback_tests;
 #[path = "browser_geometry_tests.rs"]
@@ -64,7 +63,6 @@ fn surface_clear(host: &mut IRenderDeviceWrapper, group: &neocogi_com_sdk::ComBo
 
 /// The default bindings and external objects are both absent from glow's
 /// object table. Check them after issue and again after async resolution.
-#[cfg(feature = "extended-rendering")]
 async fn browser_pixel_readback() {
     use web_sys::WebGl2RenderingContext as Gl;
     let size = Size { width: 8, height: 8 };
@@ -878,7 +876,6 @@ async fn canonical_browser_derivatives() {
         let owner = crate::gpu::testing::optimization::block(&mut gpu, &resources, &case);
         crate::gpu::testing::optimization::assert_pixels(&case, &render(&mut gpu, owner, 0));
     }
-    #[cfg(feature = "extended-rendering")]
     {
         // The same eight rows exercise all topologies, restart, converted
         // attributes, linked varyings and full binding tables on native ES.
@@ -1430,9 +1427,7 @@ pub async fn run_platform_input_tests() {
     browser_text_backlog_recovers_through_com();
     canonical_browser_derivatives().await;
     browser_surface_targets();
-    #[cfg(feature = "extended-rendering")]
     browser_pixel_readback().await;
-    #[cfg(feature = "extended-rendering")]
     feedback_tests::run().await;
     geometry_tests::canvas_content_coordinates_through_com();
     clamped_drawing_buffer_uses_physical_coordinates();

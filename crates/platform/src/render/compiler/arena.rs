@@ -163,7 +163,6 @@ impl<'a> Builder<'a> {
             count: count(structure.fields.len())?,
         };
         let symbol_ordinal = count(i)?;
-        #[cfg(feature = "extended-rendering")]
         let symbol_ordinal = if let Some(first) = self.source.modf_base
             && i >= first
         {
@@ -244,12 +243,8 @@ impl<'a> Builder<'a> {
                 binding: f.params.get(j).and_then(|p| binding(&p.binding)).into(),
             });
         }
-        #[cfg(feature = "extended-rendering")]
         let result_type = self.ty(&f.outputs.structure.map(Ty::Struct).unwrap_or_else(|| f.result.ty.clone()))?;
-        #[cfg(not(feature = "extended-rendering"))]
-        let result_type = self.ty(&f.result.ty)?;
         let parameter_count = f.params.len();
-        #[cfg(feature = "extended-rendering")]
         let parameter_count = f.outputs.input_count(parameter_count);
         let row = ProgramFunction {
             symbol_ordinal: count(i)?,

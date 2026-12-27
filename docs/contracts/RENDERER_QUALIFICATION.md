@@ -16,7 +16,7 @@ do
 done
 ```
 
-For GLSL use an actual ES context. A WebGL 2 pass requires its own browser test. Keep the frontend and backend selections in each report. Dynamic deployments must use the provider under the application's `lib/` directory. See [native selection](NATIVE_LAYOUT.md). The `extended-rendering` build switch alone implies no additional runtime support.
+For GLSL use an actual ES context. A WebGL 2 pass requires its own browser test. Keep the frontend and backend selections in each report. Dynamic deployments must use the provider under the application's `lib/` directory. See [native selection](NATIVE_LAYOUT.md). All builds expose the same renderer interfaces. Check device capabilities for each operation.
 
 ## Acceptance matrix
 
@@ -29,12 +29,11 @@ The reference is native ES 3.0. Each row identifies a minimum distinguishing tes
 | `application_submits_layers_after_borrowed_widget_and_compositor_calls` with SDL offscreen | Native | Pending | Pending | Outside SDL deployment |
 | Uncapped dynamic glTF launch with NCB and runtime serialization | Native | Native | Native | Outside native deployment |
 | `reduced_texture_limit_is_enforced_and_independent_of_device_lifetime`, `framebuffer_views_and_image_targets_select_actual_surfaces_without_ui_roles` and group permissions | Passed | Passed | Passed | Framebuffer and image selection only |
-| Standalone fence, GPU wait, positive CPU wait and retirement after early release in `extended-rendering` | Native | Native | Native | Poll, zero timeout, GPU wait and early drop. Positive CPU wait unsupported |
+| Standalone fence, GPU wait, positive CPU wait and retirement after early release | Native | Native | Native | Poll, zero timeout, GPU wait and early drop. Positive CPU wait unsupported |
 | `rejected_and_failed_submissions_have_distinct_lifetimes` and `abandoned_fences_stay_charged_until_retirement` | CPU fixture | CPU fixture | CPU fixture | Pending |
 | Uncertain native submit and terminal window failure | Failed swap tested | Queue submit and presentation lifecycle tested | Pending | Pending |
-| Ordered linear copy, disjoint self-copy and retained readback in `extended-rendering` | Emulated | Emulated | Emulated | Pending |
-| Compact device rejects the optional projections and reports them unsupported | Native | Native | Native | Pending |
-| CPU mapping, explicit flush and readback through the same device in `extended-rendering` | Emulated | Emulated | Emulated | Pending |
+| Ordered linear copy, disjoint self-copy and retained readback | Emulated | Emulated | Emulated | Pending |
+| CPU mapping, explicit flush and readback through the same device | Emulated | Emulated | Emulated | Pending |
 | Texture copy, linear-light mip generation and offset pack with readback after owner release | Emulated | Emulated | Emulated | Pitched upload and mip generation only |
 | `three_queued_texture_revisions_keep_their_pitched_readbacks`, reverse order after owner drop | Emulated, bytes verified | Emulated, bytes verified | Emulated, bytes verified | Emulated, bytes verified |
 | Seven modes, U8/U16/U32 strip restart, flat triangle values, disabled restart with record 65535 | Native pixels | Native pixels | Native pixels | Native pixels |
@@ -73,13 +72,30 @@ The reference is native ES 3.0. Each row identifies a minimum distinguishing tes
 | `TextureSwizzle`, full image and selected mip interval | Shader | Native image views | Shader | Shader |
 | [Interactive gallery](../../examples/gallery/README.md), eight scenes, two modes, public API | All eight | All eight | Eight scenes, Trails omits the feedback echo | All eight in both modes |
 
-## Starting measurements
+## Unified Vulkan provider
+
+On 26 December 2026, Linux x86-64 GNU, nightly `0d885462f`, the complete
+`min-size` provider passed the exclusive 768 KiB (786,432 byte) limit.
+The loaded plugin probe checked the optional Python syntax in both builds.
+
+| Provider features | Bytes | Python source |
+|---|---:|---|
+| `vulkan` | 740,800 | Rejected |
+| `vulkan,shader-python` | 783,896 | Accepted |
+
+`cargo xtask build --dynamic --backend vulkan --profile min-size` deployed
+the same default provider and an executable `gallery` (433,856 bytes).
+The eight-scene tour ran with the staged library. Loader traces confirmed
+that the gallery, both glTF viewers and the converter opened the deployment's
+`lib/libnc_serialization.so`.
+
+## Historical starting measurements
 
 Baseline `feb3eed` uses `rustc 1.102.0-nightly (0d885462f 2026-12-07)` on Linux x86-64. The renderer module fingerprint is `c3fb23b40441fe829f81ed9e61a2932ea669f723e9be26b03a9b91fabedf4a68`. See [the application contract checks](../../crates/platform-contracts/tests/application_identity.rs) for the related interface identities.
 
 Native window tests selected Intel Arc Graphics (MTL), Mesa 26.2.4. Glow reported OpenGL ES 3.2. Vulkan selected vendor `0x8086`, device `0x7d55`, driver `0x6802004` and API `0x404162`. Native wgpu used Vulkan on the same adapter. Record these again for comparisons. A Vulkan driver supporting newer API versions still runs the renderer's Vulkan 1.1 path.
 
-`cargo xtask build --dynamic --backend vulkan --profile min-size` produced a 478,328-byte `libnc_platform.so`, 152,344-byte `gltf_brainstem`, 152,360-byte `gltf_damaged_helmet` and 126,840-byte `gltf_to_ncb`. Both viewers loaded the staged `libnc_serialization.so`. The Python-enabled provider measured 515,776 bytes. With only provider selection enabled, the extended Vulkan library matched the compact 478,328-byte library. The compact Vulkan provider must stay below 524,288 bytes without `shader-python` and 600,000 bytes with it. Qualify extended rendering separately.
+`cargo xtask build --dynamic --backend vulkan --profile min-size` produced a 478,328-byte `libnc_platform.so`, 152,344-byte `gltf_brainstem`, 152,360-byte `gltf_damaged_helmet` and 126,840-byte `gltf_to_ncb`. Both viewers loaded the staged `libnc_serialization.so`. The Python-enabled provider measured 515,776 bytes. These are historical results from before the full renderer shipped by default.
 
 The AC-powered balanced profile used the default window and presentation settings with `--no-frame-cap --time 1 --frames 420 --ncb`. Four runs per model used the Mesa overlay layer with `no_display=1,frame_timing=1,fps_sampling_period=0` and a separate `output_file` per run. Each produced 419 intervals. Retain the final 360 per run, compute throughput from the mean interval and use the median across runs. These measure presentation intervals, including GPU waits and excluding startup. The numbers do not isolate the cost of any one renderer operation.
 
@@ -90,7 +106,11 @@ The AC-powered balanced profile used the default window and presentation setting
 
 Repeat baseline and candidate in alternating order for a release comparison. Keep the same power profile, GPU, presentation settings, workload and toolchain. Verify the actual loaded provider, separate initialization from steady state, and investigate changes with allocation and GPU wait measurements.
 
-## Extended rendering qualification on Linux
+## Historical Linux comparison before renderer unification
+
+The following tables measured the former compact and extended configurations.
+Current builds include the full renderer. The Linux x86-64 GNU Vulkan min-size
+library must stay below 768 KiB (786,432 bytes) with either frontend selection.
 
 On 26 December 2026 the same Intel Arc MTL host reported Mesa 26.2.4,
 OpenGL ES 3.2 and Vulkan vendor `0x8086`, device `0x7d55`, driver `0x6802004`.
@@ -102,8 +122,8 @@ plugins and consumers together.
 ### Dynamic Vulkan sizes
 
 These are file lengths in bytes for `min-size` on Linux x86-64. The
-compact size limits apply to the complete platform shared library.
-The extended build exceeds both compact limits.
+former compact size limits applied to the complete platform shared library.
+The extended build exceeded both compact limits.
 
 | Artifact | `feb3eed` | Compact | Extended |
 |---|---:|---:|---:|

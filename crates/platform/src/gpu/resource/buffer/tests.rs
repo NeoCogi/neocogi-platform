@@ -643,7 +643,7 @@ fn vertex_records_define_capacity_independently_of_pipelines() {
     for stride in [1, 6] {
         let span = GpuVertexStreamInfo { offset: 1, stride, element_count: 1 };
         assert_eq!(span.checked_end(desc, 252), Ok(1 + u64::from(stride)));
-        assert_eq!(crate::gpu::vertex::validate_span(span, desc).is_ok(), cfg!(feature = "extended-rendering"));
+        assert!(crate::gpu::vertex::validate_span(span, desc).is_ok());
     }
     for stride in [0, 256] {
         assert!(GpuVertexStreamInfo { offset: 0, stride, element_count: 1 }.checked_end(desc, 252).is_err());
@@ -751,7 +751,6 @@ fn exhausted_content_id_or_revision_does_not_change_storage() {
     assert!(snapshot.dirty.get().is_none());
 }
 
-#[cfg(feature = "extended-rendering")]
 mod mapping {
     use super::*;
     use neocogi_com_sdk::ComResult;

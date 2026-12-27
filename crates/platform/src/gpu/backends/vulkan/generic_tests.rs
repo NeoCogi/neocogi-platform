@@ -26,13 +26,9 @@ fn core() -> Rc<Core> {
     let queues = [vk::DeviceQueueCreateInfo::default().queue_family_index(family).queue_priorities(&[1.])];
     let features = device_features(&instance, physical);
     let info = vk::DeviceCreateInfo::default().queue_create_infos(&queues).enabled_features(&features);
-    #[cfg(feature = "extended-rendering")]
     let support = feedback::Support::probe(&instance, physical);
-    #[cfg(feature = "extended-rendering")]
     let extensions = support.extensions(&[]);
-    #[cfg(feature = "extended-rendering")]
     let mut xfb = vk::PhysicalDeviceTransformFeedbackFeaturesEXT::default().transform_feedback(true);
-    #[cfg(feature = "extended-rendering")]
     let info = if support.enabled() {
         info.enabled_extension_names(&extensions).push_next(&mut xfb)
     } else {
@@ -41,16 +37,7 @@ fn core() -> Rc<Core> {
     // SAFETY: This queue family belongs to the selected physical device.
     // Use production dispatch even when no surface extension is requested.
     let device = unsafe { crate::gpu::backends::vulkan::dispatch::create(&entry, &instance, physical, &info) }.unwrap();
-    Core::new(
-        entry,
-        instance,
-        physical,
-        device,
-        family,
-        &features,
-        #[cfg(feature = "extended-rendering")]
-        support,
-    )
+    Core::new(entry, instance, physical, device, family, &features, support)
 }
 
 /// Uncertain submit/wait observations keep the real transfer and accounting alive,
@@ -368,12 +355,7 @@ impl Target {
             );
             self.core.device.end_command_buffer(self.command).unwrap();
             self.core.device.reset_fences(&[self.fence]).unwrap();
-            executor.submitted(
-                self.fence,
-                blocks,
-                #[cfg(feature = "extended-rendering")]
-                None,
-            );
+            executor.submitted(self.fence, blocks, None);
             self.core
                 .device
                 .queue_submit(self.core.queue, &[vk::SubmitInfo::default().command_buffers(&[self.command])], self.fence)
@@ -1135,20 +1117,15 @@ fn private_output_uses_production_pass_upload_and_completion_paths() {
     }
     .unwrap();
     let output = Rc::new(crate::gpu::backends::vulkan::OutputState {
-        #[cfg(feature = "extended-rendering")]
         colors: None,
         image: executor.own_image(native.clone(), size, None),
         framebuffer: Some(crate::gpu::backends::vulkan::FramebufferAllocation {
             core: core.clone(),
             raw: framebuffer,
             _native: native.clone(),
-            #[cfg(feature = "extended-rendering")]
             pass: None,
-            #[cfg(feature = "extended-rendering")]
             _colors: Default::default(),
-            #[cfg(feature = "extended-rendering")]
             _multisampled: Default::default(),
-            #[cfg(feature = "extended-rendering")]
             _depth: None,
         }),
         retired: executor.sender(),
@@ -1317,7 +1294,6 @@ fn unsubmitted_variants_reuse_native_objects_and_reject_other_cores() {
         let native = |block: &PreparedBlock| {
             let PreparedCommand::Draw(draw) = &block.0.commands[0] else { panic!("draw") };
             assert!(draw._uniforms.is_empty());
-            #[cfg(feature = "extended-rendering")]
             assert!(draw._textures[0].view.is_none(), "identity mapping must reuse the full view");
             draw.pipeline.clone()
         };
@@ -1521,7 +1497,7 @@ fn uploaded_buffers_and_textures_reuse_their_own_native_allocations() {
         .unwrap();
     // Repeated uploads to level one exercise the same native
     // names and staging capacity with a nonzero byte offset.
-    let mip = u32::from(cfg!(feature = "extended-rendering"));
+    let mip = 1;
     let size = Size { width: 2 << mip, height: 2 << mip };
     let mut image = gpu
         .create_texture(
@@ -1688,7 +1664,6 @@ fn uncertain_texture_rewrites_exclude_uploads_and_other_compatible_executors() {
 /// A driver error observed after submission cannot release queue objects early.
 #[test]
 #[ignore = "requires a native Vulkan graphics adapter"]
-#[cfg(feature = "extended-rendering")]
 fn uncertain_completion_submit_drains_before_destroying_objects() {
     use crate::gpu::{backends::vulkan::CompletionFence, native::Fence};
     let core = core();
@@ -1709,7 +1684,6 @@ fn uncertain_completion_submit_drains_before_destroying_objects() {
 
 /// Public bindings fit both stages, their private blocks and all four
 /// color outputs even when the per-type and combined limits disagree.
-#[cfg(feature = "extended-rendering")]
 #[test]
 fn descriptor_counts_include_both_stages_and_private_blocks() {
     use crate::render::shader::BindingLimits;
@@ -1723,7 +1697,7 @@ fn descriptor_counts_include_both_stages_and_private_blocks() {
         max_descriptor_set_sampled_images: 32,
         ..Default::default()
     };
-    assert_eq!(descriptor_limits(&l), BindingLimits::profile(true));
+    assert_eq!(descriptor_limits(&l), BindingLimits::MAX);
     l.max_per_stage_descriptor_uniform_buffers = 12;
     l.max_descriptor_set_samplers = 31;
     assert_eq!(descriptor_limits(&l), BindingLimits { uniforms: 11, textures: 15 });

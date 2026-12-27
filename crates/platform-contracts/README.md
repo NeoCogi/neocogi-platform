@@ -12,6 +12,17 @@ Dynamic applications depend on these contracts and load a platform library.
 Static applications use `neocogi-platform`, which exposes the same contract types
 and supplies concrete renderers and their owned shader compilers.
 
+## Renderer selection
+
+Every backend includes the full renderer. Query the device for limits and
+supported operations. The Python shader frontend remains optional through
+`shader-python` on the provider.
+
+When updating Rust callers, replace `ShaderReader<true>` with `PreparedShader`
+and `ProgramView::for_writer(header, tables, true)` with
+`ProgramView::new(header, tables)`. Use `BindingLimits::MAX` for compiler
+limits and the device report for the available slots.
+
 ## Device ownership
 
 Window creation returns a shareable input window and one exclusive rendering

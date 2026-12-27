@@ -1,13 +1,14 @@
 # Native example assembly
 
-The native applications are triangle, gltf_damaged_helmet and gltf_brainstem.
+Every native build includes `triangle`, `gltf_damaged_helmet`, `gltf_brainstem`
+and the [interactive gallery](../gallery/README.md).
 After parsing the command line, each launch uses one linked COM runtime and
 one trusted `lib/` directory beside the executable. Dynamic applications check
 both Platform and serialization before loading either library. They register
 serialization and check its root signature once before acquiring Platform.
 Static applications check the compiled backend first and need serialization
 only for NCB playback. The viewers then load `nc_viewer` and the chosen scene
-importer. Triangle loads neither. All three retain one Platform root.
+importer. Triangle and the gallery load neither. Each application retains one Platform root.
 
 Use `gltf_to_ncb INPUT.glb [OUTPUT.ncb]` to prepare a binary scene without a
 window. The tool requires only the serializer and glTF plugin. Pass `--ncb`
@@ -184,7 +185,7 @@ NEOCOGI_TEST_BACKEND states the expected build-selected backend for acceptance.
 Ordinary deployment tests copy and rename actual executables/libraries, remove
 Cargo loader paths, and acquire through COM without a GPU. Isolated children
 exercise missing platform libraries and prove activation needs no compiler plugin.
-Opt-in deployment acceptance renders all three real examples after relocation.
+Opt-in deployment acceptance renders Triangle and both glTF viewers after relocation.
 Static GL pixel acceptance retains animation, arcball, material/HDR and skybox
 checks. Dependency regressions use the selected Cargo tree and verify that dynamic
 applications enable no SDL, graphics-loader or compiler implementation dependency.

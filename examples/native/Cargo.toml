@@ -8,8 +8,6 @@ repository.workspace = true
 description = "Native graphics examples with explicit static or shared-library plugin assembly"
 
 [features]
-# Optional renderer implementations share the compact provider's public contracts.
-extended-rendering = ["provider?/extended-rendering"]
 default = ["static", "glow"]
 static = ["dep:provider"]
 dynamic = ["dep:neocogi-example-plugins"]

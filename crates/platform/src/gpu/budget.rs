@@ -12,13 +12,10 @@ pub(crate) struct Account {
     /// Admitted immutable versions, including retained old versions.
     bytes: Cell<u64>,
     /// Logical results, including each replay of the same block.
-    #[cfg(feature = "extended-rendering")]
     queries: Cell<u32>,
     /// Reserved capture capacities, including all occurrences still in flight.
-    #[cfg(feature = "extended-rendering")]
     feedback: Cell<u64>,
     /// Active copy intervals and retained readback payloads share this limit.
-    #[cfg(feature = "extended-rendering")]
     transfers: Cell<u64>,
     /// Copied command/state storage retained by recording or sealed blocks.
     pending: Cell<u64>,
@@ -50,11 +47,8 @@ impl Account {
             limits,
             resources: Cell::new(0),
             bytes: Cell::new(0),
-            #[cfg(feature = "extended-rendering")]
             transfers: Cell::new(0),
-            #[cfg(feature = "extended-rendering")]
             queries: Cell::new(0),
-            #[cfg(feature = "extended-rendering")]
             feedback: Cell::new(0),
             pending: Cell::new(0),
             views: Cell::new(0),
@@ -74,7 +68,6 @@ impl Account {
     }
 
     /// One capacity debit shared by the native output and the completed result.
-    #[cfg(feature = "extended-rendering")]
     pub(crate) fn feedback(self: &Rc<Self>, count: u64) -> Result<Rc<FeedbackCharge>, NcStatus> {
         let next = self
             .feedback
@@ -86,7 +79,6 @@ impl Account {
         Ok(Rc::new(FeedbackCharge { account: self.clone(), count }))
     }
     /// Pending submissions and retained receipts share the result limit.
-    #[cfg(feature = "extended-rendering")]
     pub(crate) fn queries(self: &Rc<Self>, count: u32) -> Result<QueryCharge, NcStatus> {
         let total = self
             .queries
@@ -101,7 +93,6 @@ impl Account {
     /// Reserve a bounded interval for a queued operation or retained result.
     /// Actual allocations also need a byte charge, so this cannot increase
     /// the group's overall storage limit.
-    #[cfg(feature = "extended-rendering")]
     pub(crate) fn transfer(self: &Rc<Self>, count: usize) -> Result<TransferCharge, NcStatus> {
         let count = u64::try_from(count).map_err(|_| NC_E_OUT_OF_RANGE)?;
         let total = self
@@ -179,14 +170,12 @@ impl Account {
 }
 
 /// Capture capacity remains reserved until both native and result owners retire.
-#[cfg(feature = "extended-rendering")]
 pub(crate) struct FeedbackCharge {
     /// Independent quota authority, without any device ownership.
     account: Rc<Account>,
     /// Reserved bytes including unused tails.
     count: u64,
 }
-#[cfg(feature = "extended-rendering")]
 impl Drop for FeedbackCharge {
     fn drop(&mut self) {
         self.account.feedback.set(self.account.feedback.get() - self.count);
@@ -194,14 +183,12 @@ impl Drop for FeedbackCharge {
 }
 
 /// Logical results survive their originating block until receipt retirement.
-#[cfg(feature = "extended-rendering")]
 pub(crate) struct QueryCharge {
     /// Group accounting has no authority over device state.
     account: Rc<Account>,
     /// Operations in one execution of one block.
     count: u32,
 }
-#[cfg(feature = "extended-rendering")]
 impl Drop for QueryCharge {
     fn drop(&mut self) {
         self.account.queries.set(self.account.queries.get() - self.count);
@@ -278,7 +265,6 @@ impl Drop for ViewCharge {
     }
 }
 
-#[cfg(feature = "extended-rendering")]
 /// Retained through completion for a copy or until release for readback.
 pub(crate) struct TransferCharge {
     /// Detached resource budget, never an authority to issue further commands.
@@ -286,7 +272,6 @@ pub(crate) struct TransferCharge {
     /// Requested transfer length.
     count: u64,
 }
-#[cfg(feature = "extended-rendering")]
 impl Drop for TransferCharge {
     fn drop(&mut self) {
         self.account.transfers.set(self.account.transfers.get() - self.count);

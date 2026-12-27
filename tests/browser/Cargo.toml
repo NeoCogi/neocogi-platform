@@ -10,7 +10,7 @@ shader-python = ["neocogi-platform/shader-python"]
 [lib]
 crate-type = ["cdylib"]
 [target.'cfg(target_arch = "wasm32")'.dependencies]
-neocogi-platform = { workspace = true, features = ["webgl", "test-support", "extended-rendering"] }
+neocogi-platform = { workspace = true, features = ["webgl", "test-support"] }
 neocogi-com-host.workspace = true
 neocogi-com-sdk = { workspace = true, features = ["std", "runtime"] }
 neocogi-render-gallery = { path = "../../examples/gallery" }

@@ -8,7 +8,6 @@ pub(super) struct Reflection {
     /// User entry inputs excluding builtins.
     pub inputs: Vec<IoLocation>,
     /// WGSL needs an entry wrapper for aggregates or unread fragment inputs.
-    #[cfg(feature = "extended-rendering")]
     pub wrapper: bool,
     /// Fragment entry consumes a four-component raster position.
     pub fragment_position: bool,
@@ -44,10 +43,7 @@ fn locations(view: ProgramView<'_>, ty: TypeId, binding: Option<ProgramBinding>,
             aggregate = matches!(ty, crate::render::semantics::Ty::Array(..) | crate::render::semantics::Ty::Matrix(..));
             let io = ty.location(location, Some(qualifier)).expect("checked location declaration");
             out.try_reserve(io.count() as usize).map_err(|_| CompileError::Allocation)?;
-            #[cfg(feature = "extended-rendering")]
             out.extend(io.leaves());
-            #[cfg(not(feature = "extended-rendering"))]
-            out.push(io);
         }
         None => {
             if let ProgramType::Struct { fields, .. } = t.kind(ty) {
@@ -67,8 +63,8 @@ impl Reflection {
         let f = view.function(view.header().entry).expect("validated entry");
         let mut result = Self {
             uses_discard: view.uses_discard(),
-            writes_point_size: cfg!(feature = "extended-rendering") && view.writes_builtin(ProgramBuiltinIo::PointSize),
-            writes_depth: cfg!(feature = "extended-rendering") && view.writes_builtin(ProgramBuiltinIo::FragDepth),
+            writes_point_size: view.writes_builtin(ProgramBuiltinIo::PointSize),
+            writes_depth: view.writes_builtin(ProgramBuiltinIo::FragDepth),
             ..Self::default()
         };
         let mut wrapper = false;
@@ -76,15 +72,14 @@ impl Reflection {
         for param in &t.declarations(f.locals)[..f.parameter_count as usize] {
             wrapper |= locations(view, param.type_id, param.binding.into(), &mut result.inputs, &mut builtins)?;
         }
-        result.reads_depth_range = cfg!(feature = "extended-rendering") && builtins & (1 << ProgramBuiltinIo::DepthRange.raw()) != 0;
+        result.reads_depth_range = builtins & (1 << ProgramBuiltinIo::DepthRange.raw()) != 0;
         // WGSL must supply this argument from metadata instead of an IO attribute.
         wrapper |= result.reads_depth_range;
         if view.header().stage == crate::render::abi::GpuShaderStage::Fragment {
             result.fragment_position = builtins & (1 << ProgramBuiltinIo::Position.raw()) != 0;
-            result.reads_point_coord = cfg!(feature = "extended-rendering") && builtins & (1 << ProgramBuiltinIo::PointCoord.raw()) != 0;
+            result.reads_point_coord = builtins & (1 << ProgramBuiltinIo::PointCoord.raw()) != 0;
             result.front_facing = builtins & (1 << ProgramBuiltinIo::FrontFacing.raw()) != 0;
         }
-        #[cfg(feature = "extended-rendering")]
         if view.header().stage == crate::render::abi::GpuShaderStage::Fragment {
             let live = fragment_reads(view, f)?;
             let declared = result.inputs.len();
@@ -92,16 +87,13 @@ impl Reflection {
             wrapper |= declared != result.inputs.len();
         }
         wrapper |= locations(view, f.result_type, f.result_binding.into(), &mut result.outputs, &mut builtins)?;
-        #[cfg(feature = "extended-rendering")]
         {
             result.wrapper = wrapper;
         }
-        #[cfg(not(feature = "extended-rendering"))]
-        debug_assert!(!wrapper);
         // Slot IDs are unique within each class. Visiting the small,
         // checked domain directly preserves public order for both lists
         // without sorting either set of owned descriptors afterwards.
-        let limits = crate::render::shader::BindingLimits::profile(cfg!(feature = "extended-rendering"));
+        let limits = crate::render::shader::BindingLimits::MAX;
         for slot in 0..limits.textures.max(limits.uniforms) {
             for (id, r) in t.resources.iter().enumerate() {
                 if r.slot != slot {
@@ -134,12 +126,7 @@ impl Reflection {
     /// declaration, even if the target linker may drop inactive members.
     pub(super) fn name_count(&self, target: ShaderTarget) -> usize {
         if target == ShaderTarget::GlslEs300 {
-            self.uniforms.len()
-                + if cfg!(feature = "extended-rendering") {
-                    self.textures.iter().map(|r| r.info.count as usize).sum::<usize>()
-                } else {
-                    self.textures.len()
-                }
+            self.uniforms.len() + self.textures.iter().map(|r| r.info.count as usize).sum::<usize>()
         } else {
             0
         }
@@ -323,7 +310,6 @@ fn publication_requires_bijective_native_bindings_and_exact_code_budget() {
 /// has one parent. Mark direct member projections first, then retain the
 /// complete parameter for every other use (including passing it to a helper).
 /// This is linear in expression count with bounded interface walks.
-#[cfg(feature = "extended-rendering")]
 fn fragment_reads(view: ProgramView<'_>, f: &ProgramFunction) -> Result<u64, CompileError> {
     let t = view.tables();
     let params = &t.declarations(f.locals)[..f.parameter_count as usize];
@@ -368,7 +354,7 @@ fn fragment_reads(view: ProgramView<'_>, f: &ProgramFunction) -> Result<u64, Com
 
 /// A writer can return names in any order. Each expanded array member
 /// must nevertheless have the unique name derived from its stage and slot.
-#[cfg(all(test, feature = "extended-rendering"))]
+#[cfg(test)]
 #[test]
 fn array_names_cover_every_slot_and_reject_permuted_spellings() {
     use super::{Emission, ShaderCode};

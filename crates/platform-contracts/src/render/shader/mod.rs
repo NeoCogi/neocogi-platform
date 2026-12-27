@@ -111,14 +111,8 @@ pub struct BindingLimits {
 }
 
 impl BindingLimits {
-    /// The extended profile addresses one complete ES 3.0 stage.
-    pub const fn profile(extended: bool) -> Self {
-        if extended {
-            Self { textures: 16, uniforms: 12 }
-        } else {
-            Self { textures: 4, uniforms: 4 }
-        }
-    }
+    /// Upper bound for one stage before applying the device limits.
+    pub const MAX: Self = Self { textures: 16, uniforms: 12 };
     /// Occupancy of a nonempty interval within a single stage and class.
     /// Check both ends before shifting. Build the low bits at double
     /// width so the full sixteen-slot declaration is representable.
@@ -209,7 +203,7 @@ pub struct Shader {
     pub textures: Vec<SampledTexture>,
     /// Location-based inputs, including vertex attributes or fragment varyings.
     pub inputs: Vec<IoLocation>,
-    /// Location-based outputs. Extended fragment colors retain their original attachment indices.
+    /// Location-based outputs. Fragment colors retain their original attachment indices.
     pub outputs: Vec<IoLocation>,
 }
 
@@ -277,9 +271,7 @@ pub mod ast;
 pub mod ir;
 
 mod read;
-pub use read::ShaderReader;
-/// Standalone artifact inspection admits the full logical interface.
-pub type PreparedShader = ShaderReader<true>;
+pub use read::PreparedShader;
 
 /// Opt-in portable-profile inputs shared by compiler and GPU acceptance tests.
 #[cfg(any(test, feature = "test-support"))]

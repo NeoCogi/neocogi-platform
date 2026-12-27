@@ -426,10 +426,7 @@ fn raster_variants_own_code_and_validate_the_entire_map() {
         };
         assert_eq!(link(bad_tag, 0, &rows, 0, &[]).err(), Some(neocogi_com_sdk::NC_E_INVALID_TAG));
         let linked = link(raster, 0, &rows, 0, &[]);
-        if !cfg!(feature = "extended-rendering") {
-            assert_eq!(linked.err(), Some(RENDER_E_UNSUPPORTED));
-            continue;
-        }
+
         let variant = linked.unwrap();
         assert_eq!(variant.status().into_result(), Ok(NC_OK.code()));
         assert_eq!(link(raster, 1, &rows, 0, &[]).err(), Some(NC_E_INVALID_ARG));
@@ -550,7 +547,6 @@ enum ImageFault {
     /// A deleted or unsupported declaration type must fail before use.
     WrongType,
     /// A well-formed identifier owned by a different stage or slot.
-    #[cfg(feature = "extended-rendering")]
     Alias(&'static str),
 }
 
@@ -581,13 +577,11 @@ impl IShaderSampledTexture for ImageProbe {
             ImageFault::ChangedDimension => {}
             ImageFault::CubeLoad => info.sampled.dimension = GpuTextureDimension::Cube,
             ImageFault::WrongType => info.sampled.sample = GpuSampleType::Shadow,
-            #[cfg(feature = "extended-rendering")]
             ImageFault::Alias(_) => {}
         }
         ComResult::Ok(info)
     }
     fn glsl_name(&self) -> ComResult<ComArc<INcStringAbi>, NcStatus> {
-        #[cfg(feature = "extended-rendering")]
         if let ImageFault::Alias(text) = self.fault {
             return ComResult::Ok(neocogi_com_sdk::NcString::from_string(text.into()));
         }
@@ -636,7 +630,6 @@ fn image_operation_reflection_rejects_empty_and_changing_flags() {
 
 /// GL shares uniform names across stages. A legal identifier can still
 /// alias an array's first slot, a generated member, or the opposite stage.
-#[cfg(feature = "extended-rendering")]
 #[test]
 fn gl_import_rejects_a_singleton_aliasing_a_paired_array() {
     let target = ShaderTarget::GlslEs300;
@@ -674,13 +667,11 @@ fn gl_import_rejects_a_singleton_aliasing_a_paired_array() {
     }
 }
 
-#[cfg(feature = "extended-rendering")]
 #[path = "support/compilation.rs"]
 mod compilation;
 
 /// Reuse one retained entry for both capture modes and an ordinary raster
 /// draw. The second logical location lies beyond the physical row count.
-#[cfg(feature = "extended-rendering")]
 #[test]
 fn capture_specialization_preserves_canonical_position_and_stream_order() {
     use GpuFeedbackVarying::{Location, PointSize, Position};
@@ -772,7 +763,7 @@ fn capture_specialization_preserves_canonical_position_and_stream_order() {
 }
 
 /// Inspect actual stream decorations after importing the generated binary.
-#[cfg(all(feature = "extended-rendering", feature = "vulkan"))]
+#[cfg(feature = "vulkan")]
 fn check_capture_decorations(words: &[u32], combined: bool, count: usize) {
     use spirv::{Decoration as D, Op};
     let mut layout = std::collections::BTreeMap::<u32, [Option<u32>; 3]>::new();

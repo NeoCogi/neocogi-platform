@@ -145,11 +145,10 @@ impl GpuSampledType {
 
     /// Only sampled classes that the selected program profile can
     /// express may cross either the writer or reflection boundary.
-    pub(crate) fn valid_shader_type(self, extended: bool) -> bool {
+    pub(crate) fn valid_shader_type(self) -> bool {
         use GpuTextureDimension as D;
         self == Self::FLOAT_2D
-            || extended
-                && matches!(self.dimension, D::D2 | D::D3 | D::Cube | D::D2Array)
+            || matches!(self.dimension, D::D2 | D::D3 | D::Cube | D::D2Array)
                 && (matches!(self.sample, GpuSampleType::Float | GpuSampleType::Sint | GpuSampleType::Uint)
                     || self.dimension != D::D3 && matches!(self.sample, GpuSampleType::Depth | GpuSampleType::Shadow))
     }
