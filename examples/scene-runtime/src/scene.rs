@@ -55,9 +55,12 @@ pub struct Transform {
 }
 
 impl Transform {
-    /// Builds a column-major matrix, keeping the file's quaternion ordering explicit.
+    /// Realize validated XYZW components without changing the archived rest pose.
+    /// Squaring a large finite component before normalization could overflow and
+    /// silently turn the same orientation that works in a STEP key into identity.
     fn matrix(&self) -> Mat4f {
-        translate(Vec3f::from_array(self.translation)) * rotation(self.rotation).mat4() * scale(Vec3f::from_array(self.scale))
+        let orientation = rotation(self.rotation).checked_mat4().expect("validated TRS rotation");
+        translate(Vec3f::from_array(self.translation)) * orientation * scale(Vec3f::from_array(self.scale))
     }
 }
 
@@ -442,6 +445,54 @@ pub fn rotation([x, y, z, w]: [f32; 4]) -> Quatf {
 #[cfg(test)]
 mod tests {
     use super::*;
+    /// Rest, a translation-only clip and an equivalent STEP key must apply the
+    /// same quarter turn, including when the authored XYZW magnitude is large.
+    #[test]
+    fn rest_and_sampled_rotations_agree() {
+        for s in [0.5_f32.sqrt(), 1e20, -1e20] {
+            let rotation = [0., 0., s, s];
+            let rest = Transform {
+                translation: [3., 4., 5.],
+                rotation,
+                scale: [2., 3., 4.],
+            };
+            let mut rig = Rig {
+                nodes: vec![Node { parent: None, rest, matrix: None }],
+                order: vec![0],
+                skins: vec![],
+                channels: vec![],
+                duration: 0.,
+            };
+            let check = |rig: &Rig| {
+                let expected = [[0., 2., 0., 0.], [-3., 0., 0., 0.], [0., 0., 4., 0.], [3., 4., 5., 1.]];
+                for (column, reference) in rig.pose(0.)[0].col.iter().zip(expected) {
+                    for (value, want) in column.to_array().into_iter().zip(reference) {
+                        assert!((value - want).abs() < 1e-5, "{value} != {want}");
+                    }
+                }
+                assert_eq!(rig.nodes[0].rest.rotation, rotation);
+            };
+            check(&rig);
+            for values in [Values::Translation(vec![[3., 4., 5.]]), Values::Rotation(vec![rotation])] {
+                rig.channels = vec![Channel {
+                    node: 0,
+                    times: vec![0.],
+                    values,
+                    step: true,
+                }];
+                check(&rig);
+            }
+            // Exact matrix nodes never use their unvalidated TRS fields.
+            rig.channels.clear();
+            rig.nodes[0].rest.rotation = [0.; 4];
+            rig.nodes[0].matrix = Some(Mat4f::identity().col.map(|v| v.to_array()));
+            assert_eq!(rig.pose(0.)[0].col.map(|v| v.to_array()), rig.nodes[0].matrix.unwrap());
+        }
+        for magnitude in [0., 1e-6, f32::INFINITY, f32::NAN] {
+            assert!(!valid_rotation([0., 0., 0., magnitude]));
+        }
+    }
+
     /// A finite key can overflow a raw f32 dot product. Its sign still selects the short arc.
     #[test]
     fn scaled_rotation_endpoints_keep_the_same_arc() {

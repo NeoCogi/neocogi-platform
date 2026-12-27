@@ -386,9 +386,15 @@ fn invalid_node_transforms_are_owned_file_errors() {
     use neocogi_scene_contracts::abi::{ISceneAbi, ISceneConverterAbi};
     let dir = tempfile::tempdir().unwrap();
     let root = dir.path();
-    let rotation = [0.5f32, -0.5, 0.5, -0.5];
+    // This accepted quarter turn overflows an unscaled f32 norm. Conversion
+    // must preserve the raw components and both loaders must rotate the mesh.
+    let rotation = [0., 0., 1e20_f32, 1e20];
     let write = |q: [f32; 4]| {
-        triangle_asset::write_triangle(root, None, None, |_, json, _| {
+        triangle_asset::write_triangle(root, None, None, |_, json, bytes| {
+            for (out, value) in bytes[..36].chunks_exact_mut(4).zip([0., 0., 0., 1., 0., 0., 0., 1., 0.]) {
+                out.copy_from_slice(&f32::to_le_bytes(value));
+            }
+            json["accessors"][0]["min"] = serde_json::json!([0, 0, 0]);
             json["nodes"][0]["rotation"] = serde_json::json!(q);
         })
     };
@@ -452,7 +458,17 @@ fn invalid_node_transforms_are_owned_file_errors() {
         assert!(scene.as_com_ref().same_object(another.as_com_ref()));
         drop(success);
         drop(another);
-        assert_eq!(scene.info().into_result().unwrap().meshes, 1);
+        let info = scene.info().into_result().unwrap();
+        assert_eq!(info.meshes, 1);
+        for (value, expected) in info.center.into_iter().zip([-0.5, 0.5, 0.]) {
+            assert!((value - expected).abs() < 1e-5, "{:?}", info.center);
+        }
+        let pose = scene.animation().into_result().unwrap().create_pose().into_result().unwrap();
+        let mut palette = neocogi_com_sdk::NcOutputBuffer::new();
+        pose.palette(0, palette.output(0, 1)).into_result().unwrap();
+        for (value, expected) in palette.as_slice()[0].columns[0].into_iter().zip([0., 1., 0., 0.]) {
+            assert!((value - expected).abs() < 1e-5, "{value} != {expected}");
+        }
         let mesh = scene.mesh(0).into_result().unwrap();
         assert_eq!(mesh.info().into_result().unwrap().indices, 3);
     }
