@@ -261,15 +261,16 @@ fn independent_texture_frames_preserve_pixels_and_native_surface_configuration()
         }
     }
     // Defined None contents and later updates are observed through real vertex/index fetches.
-    let owner = sampled::zero_storage_block(&mut gpu, &resources);
-    let prepared = renderer.prepare_block(&gpu.block_snapshot(owner.as_com_ref()).unwrap(), true).unwrap();
-    let output = renderer.create_render_texture(Size { width: 8, height: 8 }).unwrap();
-    let mut frame = renderer
-        .texture_frame(FrameInfo::try_new(Dimensioni::new(8, 8), color(0, 255, 0, 255)).unwrap(), output)
-        .unwrap();
-    frame.execute_block(&prepared);
-    let image = frame.finish().unwrap().unwrap();
-    sampled::assert_zero_storage_pixels(&pixels(&renderer, &image));
+    for (owner, check_pixels) in sampled::storage_cases(&mut gpu, &resources) {
+        let prepared = renderer.prepare_block(&gpu.block_snapshot(owner.as_com_ref()).unwrap(), true).unwrap();
+        let output = renderer.create_render_texture(Size { width: 8, height: 8 }).unwrap();
+        let mut frame = renderer
+            .texture_frame(FrameInfo::try_new(Dimensioni::new(8, 8), color(0, 255, 0, 255)).unwrap(), output)
+            .unwrap();
+        frame.execute_block(&prepared);
+        let image = frame.finish().unwrap().unwrap();
+        check_pixels(&pixels(&renderer, &image));
+    }
     {
         let owner = sampled::primitive_block(&mut gpu, &resources, renderer.core_ref().device.adapter_info().backend != wgpu::Backend::Gl);
         let prepared = renderer.prepare_block(&gpu.block_snapshot(owner.as_com_ref()).unwrap(), true).unwrap();

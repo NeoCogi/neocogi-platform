@@ -929,8 +929,8 @@ async fn canonical_browser_derivatives() {
         Size { width: 1, height: 1 },
         &[255; 4],
     );
-    let zero = sampled::zero_storage_block(&mut gpu, &resources);
-    for (owner, expected) in [(white, Some([255u8; 4])), (zero, None)] {
+    let solid: sampled::StorageCase = (white, |pixels| assert!(pixels.as_chunks::<4>().0.iter().all(|v| *v == [255;4])));
+    for (owner, check_pixels) in std::iter::once(solid).chain(sampled::storage_cases(&mut gpu, &resources)) {
         let prepared = renderer.prepare_block(&gpu.block_snapshot(owner.as_com_ref()).unwrap(), true).unwrap();
         let output = renderer.create_render_texture(Size { width: 8, height: 8 }).unwrap();
         let mut frame = renderer
@@ -946,10 +946,7 @@ async fn canonical_browser_derivatives() {
             assert_eq!(gl.get_error(), glow::NO_ERROR);
         }
         frame.finish().unwrap();
-        match expected {
-            Some(pixel) => assert!(pixels.as_chunks::<4>().0.iter().all(|value| *value == pixel)),
-            None => sampled::assert_zero_storage_pixels(&pixels),
-        }
+        check_pixels(&pixels);
     }
     let mut image = gpu
         .create_texture(

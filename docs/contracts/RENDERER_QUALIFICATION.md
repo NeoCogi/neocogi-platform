@@ -72,6 +72,27 @@ The reference is native ES 3.0. Each row identifies a minimum distinguishing tes
 | `TextureSwizzle`, full image and selected mip interval | Shader | Native image views | Shader | Shader |
 | [Interactive gallery](../../examples/gallery/README.md), eight scenes, two modes, public API | All eight | All eight | Eight scenes, Trails omits the feedback echo | All eight in both modes |
 
+## Same-frame buffer updates
+
+`same_frame_uniform_draws_capture_only_the_requested_revisions` checks
+the command stream without a GPU. The same recording goes through pixel
+readback in `unsubmitted_target_variants_release_the_source_and_all_charges`
+on GLES, `independent_texture_frames_preserve_pixels_and_native_surface_configuration`
+on Vulkan and wgpu, and `cargo xtask test-browser` on WebGL 2.
+
+Each column of the 8×8 target holds one draw. The three dynamic draws
+must be red, yellow and cyan after overlapping edits. A final CPU write
+with all three snapshots retained must leave those columns unchanged.
+Streamed replacements produce magenta, green with zero alpha, then blue.
+An attempt to create a fourth live version must return `RENDER_E_BUSY`.
+The next draw must still be blue. A static buffer must stay magenta after a denied
+write. The test checks all four channels on every row.
+
+The recorder tests also check mapped vertex bytes before and after commit,
+cancellation, fixed capacity and slot reuse after releasing the block.
+A separate device copy test verifies that an active frame rejects the copy
+and that retrying it after `end_frame` advances the destination exactly once.
+
 ## Unified Vulkan provider
 
 On 26 December 2026, Linux x86-64 GNU, nightly `0d885462f`, the complete

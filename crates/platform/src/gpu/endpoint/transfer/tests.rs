@@ -58,6 +58,52 @@ fn wait(gpu: &mut DeviceFixture, work: &ComBox<IGpuSubmissionAbi>) {
     panic!("fixture did not retire the submission");
 }
 
+/// Only an idle device may enqueue a copy. Failed writes during recording
+/// preserve the prior generation, and the same copy can run after end_frame.
+#[test]
+fn device_buffer_requires_an_idle_copy_and_rejects_cpu_edits() {
+    let (mut gpu, _group, r) = setup(32);
+    let mut src = buffer(&mut gpu, &r, GpuBufferUpdate::Dynamic, GpuBufferUsage::COPY_SRC);
+    let mut dst = destination(&mut gpu, &r);
+    let region = GpuBufferCopy {
+        src_offset: 0,
+        dst_offset: 0,
+        byte_len: 8,
+    };
+    let copy = |gpu: &mut DeviceFixture, src: &Buffer, dst: &mut Buffer| {
+        gpu.transfer()
+            .copy_buffer_result(src.as_com_ref(), dst.as_com_mut(), region)
+            .into_result()
+            .unwrap()
+    };
+    gpu.upload_buffer(src.as_com_mut(), NcCopyFromBufferOffset::new(0, &[1; 8]))
+        .into_result()
+        .unwrap();
+    let first = copy(&mut gpu, &src, &mut dst);
+    wait(&mut gpu, &first);
+    let before = gpu.buffer_snapshot(r.as_com_ref(), dst.as_com_ref()).unwrap();
+    let mut frame = gpu.begin_frame().into_result().unwrap();
+    gpu.upload_buffer(src.as_com_mut(), NcCopyFromBufferOffset::new(0, &[2; 8]))
+        .into_result()
+        .unwrap();
+    assert_eq!(
+        gpu.upload_buffer(dst.as_com_mut(), NcCopyFromBufferOffset::new(0, &[3; 8])).into_result(),
+        Err(RENDER_E_PERMISSION)
+    );
+    let refused = copy(&mut gpu, &src, &mut dst);
+    rejected(&mut gpu, refused, RENDER_E_BUSY);
+    let current = gpu.buffer_snapshot(r.as_com_ref(), dst.as_com_ref()).unwrap();
+    assert_eq!(current.key, before.key);
+    assert_eq!(current.bytes.as_slice(), &[1; 8]);
+    gpu.end_frame(frame.as_com_mut()).into_result().unwrap();
+    let retry = copy(&mut gpu, &src, &mut dst);
+    wait(&mut gpu, &retry);
+    let after = gpu.buffer_snapshot(r.as_com_ref(), dst.as_com_ref()).unwrap();
+    assert_eq!(after.key.revision, before.key.revision + 1);
+    assert_eq!(after.bytes.as_slice(), &[2; 8]);
+    assert_eq!(before.bytes.as_slice(), &[1; 8]);
+}
+
 #[test]
 fn exact_copy_and_readback_retain_the_submitted_revisions() {
     let (mut gpu, group, r) = setup(24);

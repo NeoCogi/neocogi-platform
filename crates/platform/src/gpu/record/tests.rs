@@ -392,6 +392,146 @@ fn vertex_pipeline(device: &mut Fixture, factory: &ComArc<IRenderResourcesAbi>) 
     )
 }
 
+/// The pixel fixture also runs without a graphics driver. Every successful
+/// upload advances the logical revision, including coalesced writes. A
+/// rejected replacement leaves both the revision and the captured slot intact.
+#[test]
+fn same_frame_uniform_draws_capture_only_the_requested_revisions() {
+    let mut gpu = new_device(ComArc::new(
+        neocogi_platform::render::compiler::CompilerObject::new(neocogi_platform::render::shader::ShaderTarget::Wgsl).unwrap(),
+    ));
+    let (_group, resources) = resource_group(&mut gpu, Default::default());
+    let owner = crate::gpu::testing::sampled::uniform_update_block(&mut gpu, &resources);
+    let block = gpu.block_snapshot(owner.as_com_ref()).unwrap();
+    let draws: Vec<_> = block
+        .commands
+        .iter()
+        .filter_map(|command| match command {
+            Command::Draw(draw) => Some(&draw.uniforms[0].data.buffer),
+            _ => None,
+        })
+        .collect();
+    let revisions: Vec<_> = draws.iter().map(|v| v.key.revision).collect();
+    assert_eq!(revisions, [6, 7, 9, 0, 1, 2, 2, 0]);
+    assert!(Rc::ptr_eq(draws[5], draws[6]));
+    assert_ne!(draws[0].key.storage, draws[3].key.storage);
+    assert_ne!(draws[3].key.storage, draws[7].key.storage);
+}
+
+/// A cancelled mapping or refused edit must not modify a recorded draw.
+/// Releasing the last retained block returns its slots to the same buffer.
+#[test]
+fn mapped_vertices_keep_each_committed_revision_in_one_frame() {
+    use crate::gpu::testing::write_buffer;
+    use GpuBufferUpdate as U;
+    for update in [U::Dynamic, U::Streamed, U::Static] {
+        let mut gpu = new_device(ComArc::new(
+            neocogi_platform::render::compiler::CompilerObject::new(neocogi_platform::render::shader::ShaderTarget::Wgsl).unwrap(),
+        ));
+        let (_group, r) = resource_group(&mut gpu, Default::default());
+        let pipeline = vertex_pipeline(&mut gpu, &r);
+        let desc = GpuBufferDesc {
+            byte_len: 36,
+            usage: GpuBufferUsage::VERTEX,
+            update,
+        };
+        let source = neocogi_platform::render::source::Bytes::source(vec![1; 36]);
+        let mut vertices = gpu
+            .create_buffer(r.as_com_ref(), desc, neocogi_com_sdk::ComOption::Some(source.as_com_ref()))
+            .into_result()
+            .unwrap();
+        let geometry = triangle(&mut gpu, &r, &vertices);
+        let mut frame = gpu.begin_frame().into_result().unwrap();
+        let mut view = gpu.begin_view(frame.as_com_mut(), root(), r.as_com_ref()).into_result().unwrap();
+        gpu.bind_pipeline(view.as_com_mut(), pipeline.as_com_ref()).into_result().unwrap();
+        let draw = |gpu: &mut Fixture, view: &mut ComBox<IRenderViewAbi>| {
+            gpu.draw_geometry(view.as_com_mut(), geometry.as_com_ref(), 0, 1).into_result().unwrap();
+        };
+        draw(&mut gpu, &mut view);
+        let request = GpuMapInfo {
+            offset: 2,
+            byte_len: 4,
+            mode: GpuMapMode::Write,
+            invalidate: GpuInvalidate::Preserve,
+            explicit_flush: false,
+            unsynchronized: false,
+        };
+        let mut expected = vec![[1u8; 36]];
+        for (offset, value) in [(0, 2), (1, 3)] {
+            let mut next = *expected.last().unwrap();
+            if update == U::Static {
+                assert_eq!(
+                    gpu.encoder().begin_map(vertices.as_com_mut(), request).into_result().err(),
+                    Some(RENDER_E_PERMISSION)
+                );
+                assert_eq!(write_buffer(&mut gpu, vertices.as_com_mut(), 2, &[value]), Err(RENDER_E_PERMISSION));
+            } else {
+                let mut map = gpu.encoder().begin_map(vertices.as_com_mut(), request).into_result().unwrap();
+                assert_eq!(write_buffer(&mut gpu, vertices.as_com_mut(), 2, &[9]), Err(RENDER_E_BUSY));
+                gpu.encoder()
+                    .write_map(map.as_com_mut(), NcCopyFromBufferOffset::new(offset, &[value, value]))
+                    .into_result()
+                    .unwrap();
+                gpu.encoder().end_map(map.as_com_mut()).into_result().unwrap();
+                if update == U::Streamed {
+                    next.fill(0);
+                }
+                let start = 2 + offset as usize;
+                next[start..start + 2].fill(value);
+                let mut cancelled = gpu.encoder().begin_map(vertices.as_com_mut(), request).into_result().unwrap();
+                gpu.encoder()
+                    .write_map(cancelled.as_com_mut(), NcCopyFromBufferOffset::new(0, &[99; 4]))
+                    .into_result()
+                    .unwrap();
+                gpu.encoder().cancel_map(cancelled.as_com_mut()).into_result().unwrap();
+                assert_eq!(write_buffer(&mut gpu, vertices.as_com_mut(), 35, &[7, 8]), Err(NC_E_OUT_OF_RANGE));
+            }
+            expected.push(next);
+            draw(&mut gpu, &mut view);
+        }
+        gpu.end_view(view.as_com_mut()).into_result().unwrap();
+        let owner = gpu.take_block(frame.as_com_mut()).into_result().unwrap();
+        gpu.end_frame(frame.as_com_mut()).into_result().unwrap();
+        let block = gpu.block_snapshot(owner.as_com_ref()).unwrap();
+        drop(owner);
+        assert_eq!(gpu.buffer_info(vertices.as_com_ref()).into_result().unwrap().byte_len, 36);
+        // All three mutable snapshots are still in use. Dynamic may edit
+        // its shadow, but Streamed needs a free slot for a replacement.
+        let edit = write_buffer(&mut gpu, vertices.as_com_mut(), 0, &[4]);
+        if update == U::Dynamic {
+            assert_eq!(edit, Ok(()));
+        } else if update == U::Streamed {
+            assert_eq!(edit, Err(RENDER_E_BUSY));
+        } else {
+            assert_eq!(edit, Err(RENDER_E_PERMISSION));
+        }
+        let mut draws = block.commands.iter().filter_map(|command| match command {
+            Command::Draw(draw) => Some(&draw.vertex_buffers[0].buffer),
+            _ => None,
+        });
+        for (index, bytes) in expected.iter().enumerate() {
+            let version = draws.next().unwrap();
+            assert_eq!(version.bytes.as_slice(), bytes);
+            assert_eq!(version.key.revision, if update == U::Static { 0 } else { index as u64 });
+        }
+        assert!(draws.next().is_none());
+        drop(block);
+        if update == U::Streamed {
+            write_buffer(&mut gpu, vertices.as_com_mut(), 0, &[4]).unwrap();
+        }
+        let mut latest = *expected.last().unwrap();
+        if update == U::Streamed {
+            latest.fill(0);
+        }
+        if update != U::Static {
+            latest[0] = 4;
+        }
+        let version = gpu.buffer_snapshot(r.as_com_ref(), vertices.as_com_ref()).unwrap();
+        assert_eq!(version.bytes.as_slice(), latest);
+        assert_eq!(version.key.revision, if update == U::Static { 0 } else { 3 });
+    }
+}
+
 /// Empty draws validate their bindings, but cannot consume a fourth revision
 /// or reject an otherwise valid recording when every slot has a reader.
 #[test]

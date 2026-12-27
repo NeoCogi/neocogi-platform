@@ -1376,6 +1376,153 @@ pub fn load_block(
     })
 }
 
+/// Each test supplies a complete 8×8 draw block and an independent pixel check.
+/// All graphics backends run the same commands, including WebGL 2.
+pub type StorageCase = (ComBox<IRenderViewBlockAbi>, fn(&[u8]));
+
+/// Observe initialized vertex/index storage and same-frame uniform revisions
+/// through the actual renderer after their public resource owners are gone.
+pub fn storage_cases(gpu: &mut IRenderDeviceWrapper, resources: &ComArc<IRenderResourcesAbi>) -> [StorageCase; 2] {
+    [
+        (zero_storage_block(gpu, resources), assert_zero_storage_pixels),
+        (uniform_update_block(gpu, resources), assert_uniform_update_pixels),
+    ]
+}
+
+/// Draw eight adjacent columns in a single recording. Each policy is bound
+/// just once. A draw must keep the bytes visible at that draw, even if the
+/// same buffer changes before the driver sees any commands.
+pub(crate) fn uniform_update_block(gpu: &mut IRenderDeviceWrapper, resources: &ComArc<IRenderResourcesAbi>) -> ComBox<IRenderViewBlockAbi> {
+    use neocogi_com_sdk::{ComOption, NC_E_OUT_OF_RANGE};
+    use super::write_buffer;
+    let source = Bytes::source(
+        br#"(module
+        (struct Tint (color vec4))
+        (uniform tint Tint fragment 0)
+        (vertex vs ((i u32 (builtin vertex_index))) (returns vec4 (builtin position))
+          (let p ((array vec2 3) (vec2 -1.0 -1.0) (vec2 3.0 -1.0) (vec2 -1.0 3.0)))
+          (return (vec4 (index p i) 0.0 1.0)))
+        (fragment fs () (returns vec4 (location 0)) (return (. tint color))))"#
+            .to_vec(),
+    );
+    let stage = GpuShaderStage::Fragment;
+    let vs = gpu
+        .create_shader(
+            resources.as_com_ref(),
+            GpuShaderStage::Vertex,
+            source.as_com_ref(),
+            NcCopyFromBufferOffset::new(0, b"vs"),
+        )
+        .unwrap();
+    let fs = gpu
+        .create_shader(resources.as_com_ref(), stage, source.as_com_ref(), NcCopyFromBufferOffset::new(0, b"fs"))
+        .unwrap();
+    let desc = PipelineDesc {
+        bindings: vec![GpuShaderBinding {
+            stage,
+            slot: 0,
+            kind: GpuBindingKind::Uniform(16),
+        }],
+        ..Default::default()
+    }
+    .source()
+    .unwrap();
+    let pipeline = gpu
+        .create_pipeline(resources.as_com_ref(), desc.as_com_ref(), vs.as_com_ref(), fs.as_com_ref())
+        .into_result()
+        .unwrap();
+    let initial = Bytes::source([1.0f32, 0., 1., 1.].into_iter().flat_map(f32::to_ne_bytes).collect());
+    let mut buffer = |update| {
+        gpu.create_buffer(
+            resources.as_com_ref(),
+            GpuBufferDesc {
+                byte_len: 16,
+                usage: GpuBufferUsage::UNIFORM,
+                update,
+            },
+            ComOption::Some(initial.as_com_ref()),
+        )
+        .into_result()
+        .unwrap()
+    };
+    let mut dynamic = buffer(GpuBufferUpdate::Dynamic);
+    let mut streamed = buffer(GpuBufferUpdate::Streamed);
+    let mut fixed = buffer(GpuBufferUpdate::Static);
+    let root = Rect { x: 0, y: 0, width: 8, height: 8 };
+    let mut frame = gpu.begin_frame().into_result().unwrap();
+    let mut view = gpu
+        .begin_view(frame.as_com_mut(), RenderViewRoot { local: root, target: root }, resources.as_com_ref())
+        .into_result()
+        .unwrap();
+    gpu.bind_pipeline(view.as_com_mut(), pipeline.as_com_ref()).into_result().unwrap();
+    let column = |gpu: &mut IRenderDeviceWrapper, view: &mut ComBox<IRenderViewAbi>, x| {
+        gpu.push_view(view.as_com_mut(), Rect { x, width: 1, ..root }).into_result().unwrap();
+        gpu.draw(view.as_com_mut(), 3, 1, 0).into_result().unwrap();
+        gpu.pop(view.as_com_mut()).into_result().unwrap();
+    };
+    let one = 1.0f32.to_ne_bytes();
+    let zero = 0.0f32.to_ne_bytes();
+
+    // Six overlapping edits before the first snapshot must consume just one
+    // capture slot. Later draws retain the untouched components and alpha.
+    gpu.bind_uniform_buffer(view.as_com_mut(), stage, 0, dynamic.as_com_ref(), 0, 16)
+        .into_result()
+        .unwrap();
+    for value in [zero, one, zero, one, one, zero] {
+        write_buffer(gpu, dynamic.as_com_mut(), 8, &value).unwrap();
+    }
+    column(gpu, &mut view, 0);
+    write_buffer(gpu, dynamic.as_com_mut(), 4, &one).unwrap();
+    column(gpu, &mut view, 1);
+    write_buffer(gpu, dynamic.as_com_mut(), 0, &zero).unwrap();
+    write_buffer(gpu, dynamic.as_com_mut(), 8, &one).unwrap();
+    assert_eq!(write_buffer(gpu, dynamic.as_com_mut(), 13, &one), Err(NC_E_OUT_OF_RANGE));
+    column(gpu, &mut view, 2);
+    // The CPU shadow remains writable when all three snapshots are pinned.
+    write_buffer(gpu, dynamic.as_com_mut(), 0, &[0; 16]).unwrap();
+
+    // A partial replacement clears both sides of its range, including alpha.
+    gpu.bind_uniform_buffer(view.as_com_mut(), stage, 0, streamed.as_com_ref(), 0, 16)
+        .into_result()
+        .unwrap();
+    column(gpu, &mut view, 3);
+    write_buffer(gpu, streamed.as_com_mut(), 4, &one).unwrap();
+    assert_eq!(write_buffer(gpu, streamed.as_com_mut(), 16, &one), Err(NC_E_OUT_OF_RANGE));
+    column(gpu, &mut view, 4);
+    write_buffer(gpu, streamed.as_com_mut(), 8, &[one, one].concat()).unwrap();
+    column(gpu, &mut view, 5);
+    assert_eq!(write_buffer(gpu, streamed.as_com_mut(), 0, &one), Err(RENDER_E_BUSY));
+    column(gpu, &mut view, 6);
+
+    gpu.bind_uniform_buffer(view.as_com_mut(), stage, 0, fixed.as_com_ref(), 0, 16)
+        .into_result()
+        .unwrap();
+    assert_eq!(write_buffer(gpu, fixed.as_com_mut(), 0, &zero), Err(RENDER_E_PERMISSION));
+    column(gpu, &mut view, 7);
+    gpu.end_view(view.as_com_mut()).into_result().unwrap();
+    let block = gpu.take_block(frame.as_com_mut()).into_result().unwrap();
+    gpu.end_frame(frame.as_com_mut()).into_result().unwrap();
+    block
+}
+
+/// Every row has the same colors regardless of the driver's framebuffer origin.
+fn assert_uniform_update_pixels(pixels: &[u8]) {
+    let expected = [
+        [255, 0, 0, 255],
+        [255, 255, 0, 255],
+        [0, 255, 255, 255],
+        [255, 0, 255, 255],
+        [0, 255, 0, 0],
+        [0, 0, 255, 255],
+        [0, 0, 255, 255],
+        [255, 0, 255, 255],
+    ];
+    assert_eq!(pixels.len(), 8 * 8 * 4);
+    for (i, pixel) in pixels.as_chunks::<4>().0.iter().enumerate() {
+        assert_eq!(*pixel, expected[i % 8], "uniform snapshot at ({}, {})", i % 8, i / 8);
+    }
+}
+
 /// One block exercises direct vertices, streamed U16 and all three index widths on the same instance-only pipeline.
 /// The left half preserves initially zero vertices and degenerate indices.
 /// The right half draws updated red vertices and a second blue instance.

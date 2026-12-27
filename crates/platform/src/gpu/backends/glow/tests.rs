@@ -1059,15 +1059,16 @@ fn unsubmitted_target_variants_release_the_source_and_all_charges() {
     unsafe {
         renderer.gl.enable(glow::PRIMITIVE_RESTART_FIXED_INDEX);
     }
-    let owner = sampled::zero_storage_block(&mut gpu, &resources);
-    let prepared = renderer.prepare_block(&gpu.block_snapshot(owner.as_com_ref()).unwrap(), true).unwrap();
-    let output = renderer.create_render_texture(Size { width: 8, height: 8 }).unwrap();
-    let mut frame = renderer
-        .texture_frame(FrameInfo::try_new(Dimensioni::new(8, 8), color(0, 255, 0, 255)).unwrap(), output)
-        .unwrap();
-    frame.execute_block(&prepared);
-    let image = frame.finish().unwrap().unwrap();
-    sampled::assert_zero_storage_pixels(&read_image(&renderer.gl, &image, 8, 8));
+    for (owner, check_pixels) in sampled::storage_cases(&mut gpu, &resources) {
+        let prepared = renderer.prepare_block(&gpu.block_snapshot(owner.as_com_ref()).unwrap(), true).unwrap();
+        let output = renderer.create_render_texture(Size { width: 8, height: 8 }).unwrap();
+        let mut frame = renderer
+            .texture_frame(FrameInfo::try_new(Dimensioni::new(8, 8), color(0, 255, 0, 255)).unwrap(), output)
+            .unwrap();
+        frame.execute_block(&prepared);
+        let image = frame.finish().unwrap().unwrap();
+        check_pixels(&read_image(&renderer.gl, &image, 8, 8));
+    }
     {
         let owner = sampled::primitive_block(&mut gpu, &resources, false);
         let prepared = renderer.prepare_block(&gpu.block_snapshot(owner.as_com_ref()).unwrap(), true).unwrap();
