@@ -35,7 +35,7 @@ pub(crate) fn primitive_list(_: GpuPrimitiveTopology) -> GpuPrimitiveTopology {
 #[cfg(feature = "extended-rendering")]
 pub(crate) mod attachment;
 mod vertex;
-use vertex::{BufferEntry, VertexBuffer};
+pub(crate) use vertex::{BufferEntry, VertexBuffer};
 pub(crate) use buffer::BufferObject;
 
 use crate::gpu::{
@@ -270,7 +270,6 @@ impl<I: ComInterface, T> Table<I, T> {
     }
     /// Resolve an exclusive table entry from exactly the weak generation
     /// authenticated at bind time, including after object address reuse.
-    #[cfg(feature = "extended-rendering")]
     pub(crate) fn resolve_mut(&mut self, key: &Binding<I>) -> Result<&mut T, NcStatus> {
         self.entries
             .get_mut(&key.object)
@@ -356,7 +355,7 @@ pub(crate) struct ResourceManager<B: NativeResources> {
     /// Meshes keep their logical vertex buffers alive through collection.
     pub(crate) geometries: Table<IGpuGeometryAbi, Geometry<B>>,
     /// Private identities survive while any mesh still references them.
-    vertices: Table<VertexBuffer, BufferObject<B>>,
+    pub(crate) vertices: Table<VertexBuffer, BufferObject<B>>,
     /// Formatted image storage is never a linear buffer registration.
     pub(crate) gpu_textures: Table<IGpuTextureAbi, TextureObject<B>>,
     /// Native images have independent public ownership.

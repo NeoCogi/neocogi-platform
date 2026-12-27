@@ -135,16 +135,31 @@ revocation or registration failure releases the candidate and its charges.
 Native allocation stays lazy for healthy buffers.
 
 `GpuBufferUpdate` controls who writes a resource and how updates preserve data.
-Dynamic buffers start with one charged backing and reserve metadata for two.
-A write reuses the current backing when idle. If that backing is pinned,
-the writer copies the current contents into the spare and patches it. The
-first such write allocates the spare and charges its full size against the
-group. Excess live bytes return `NC_E_OUT_OF_RANGE`. Both backings remain
-available until the resource is released. Streamed buffers reserve and
-charge three replacement slots up front. Each streamed write initializes
-all unselected bytes to zero. Static buffers have one read-only version.
+Buffer capacity is immutable. Creating a CPU-writable linear buffer reserves its
+entire fixed capacity against the group's live byte limit before reading any
+provider input. A limit violation returns `NC_E_OUT_OF_RANGE`.
 
-Linear bytes, texture pixels and geometry indices use the same protocol.
+| Linear buffer policy | Logical bytes charged at creation for length N | Update behavior |
+| --- | --- | --- |
+| Static | N | One read-only version |
+| Dynamic | 4N | One editable CPU shadow and three fixed capture slots |
+| Streamed | 3N | Three replacement slots, with omitted bytes initialized to zero |
+
+Dynamic uploads and map commits patch the shadow. CPU reads and subsequent
+maps see that revision immediately. Each capture slot tracks the union of
+changes since its last use. A draw or ordered source transfer freezes the
+latest bytes into one idle slot. Repeated consumers of that revision share
+it. Multiple edits before capture use no extra slots. If all three older
+versions remain in use, a new capture returns `RENDER_E_BUSY`. The latest
+CPU edits remain available for retry. A draw failure follows the usual view
+rejection rules. Complete or release older work and record a fresh view.
+
+The slot count allows two queued frames and one writer. It imposes no
+per-frame write limit. Each retained slot keeps its own byte charge after
+the public owner expires. Device-authored copies follow the separate
+transaction rules below. Dynamic textures retain the existing lazy spare
+policy. Geometry owns its own validated index storage.
+
 Every version has a device-local storage ID and a revision. Successful
 nonempty writes advance the revision exactly once, even if the native
 allocation is reused. An exhausted counter rejects the write before mutation.
@@ -493,8 +508,10 @@ indices in the supplied source/destination slice. The authoritative interface is
 All offset/length arithmetic is checked before mutation or output. Empty transfers
 at capacity are valid; empty uploads are no-ops and do not need an idle slot.
 Static buffers and groups without write permission reject uploads, including empty
-ones. A nonempty upload succeeds only when an eligible slot has no recorded,
-prepared or submitted owners. Rust weak snapshot observers also exclude reuse
+ones. A nonempty streamed write or a new dynamic capture requires an
+eligible slot without recorded, prepared or submitted owners. A write
+to the dynamic shadow can proceed while all slots are in use.
+Rust weak snapshot observers also exclude reuse
 because they can upgrade to readers. Weak driver bindings alone allow slot
 reuse. Busy returns immediately, leaves every published byte unchanged and keeps
 recording/reads available. Host maintenance releases completed native owners before
@@ -1872,8 +1889,9 @@ released as soon as the device collects the geometry.
 Creation initializes the full slice even without `write_resources`.
 Subsequent writes require that permission. A static mesh rejects all index
 writes. `GpuBufferUpdate::Device` is invalid for geometry indices because
-all index values must pass CPU validation. Dynamic indices preserve untouched values across both slots. Streamed
-indices use three slots and zero all values outside the replacement. Empty
+all index values must pass CPU validation. Dynamic and streamed indices
+reserve three fixed physical slots at creation. Dynamic patches preserve
+untouched values. Streamed writes zero all values outside the replacement. Empty
 writes still check authority, width and offset and leave the version alone.
 A nonempty write requires an idle slot. Busy or invalid writes preserve
 the current slot, its bytes and its native upload state. Changing capacity,
@@ -1973,7 +1991,7 @@ fn create_quad(
     )
 }
 
-/// Replace the second triangle while either dynamic slot is available.
+/// Replace the second triangle when a dynamic slot is available.
 fn change_triangle(
     mut encoder: ComMut<'_, IRenderEncoderAbi>,
     mesh: &mut ComBox<IGpuGeometryAbi>,

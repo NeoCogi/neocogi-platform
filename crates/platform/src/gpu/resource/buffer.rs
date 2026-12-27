@@ -7,7 +7,7 @@
 use super::*;
 use neocogi_com_sdk::NcOutputWriter;
 
-use storage::Version;
+use storage::{Shadow, Version};
 #[cfg(test)]
 use storage::STREAM_SLOTS;
 
@@ -64,6 +64,7 @@ impl<B: NativeResources> BufferVersion<B> {
     }
 }
 impl<B: NativeResources> Version for BufferVersion<B> {
+    const LINEAR: bool = true;
     fn key(&self) -> ContentKey {
         self.key
     }
@@ -96,6 +97,7 @@ impl<B: NativeResources> Version for BufferVersion<B> {
     }
 }
 impl<B: NativeResources> Version for TextureVersion<B> {
+    const LINEAR: bool = false;
     fn slot_bytes(&self) -> Result<usize, NcStatus> {
         texture::slot_bytes(self.desc, self.contents()?.len())
     }
@@ -180,7 +182,9 @@ pub(crate) struct BufferObject<B: NativeResources> {
     /// A weak transaction link blocks new uses until end, cancellation or drop.
     #[cfg(feature = "extended-rendering")]
     pub(super) mapping: Weak<mapping::Link>,
-    /// Shared publication protocol for both resource families.
+    /// Dynamic edits have one authoritative image independent of pinned snapshots.
+    shadow: Option<Shadow>,
+    /// Immutable captures and their fixed native storage.
     storage: VersionedStorage<BufferVersion<B>>,
     /// Public resource admission is independent of each slot's retained byte receipt.
     _owner: ResourceCharge,
@@ -215,6 +219,11 @@ impl<B: NativeResources> BufferObject<B> {
         #[cfg(not(feature = "extended-rendering"))]
         check_initial(desc.update, source.is_some())?;
         let owner = domain.account.resource()?;
+        let mut shadow = if desc.update == GpuBufferUpdate::Dynamic {
+            Some(Shadow::new(&domain.account, key, len, source.is_some())?)
+        } else {
+            None
+        };
         let storage = VersionedStorage::new(
             desc.update,
             len,
@@ -224,9 +233,13 @@ impl<B: NativeResources> BufferObject<B> {
             },
             &domain.account,
         )?;
+        if let Some(shadow) = shadow.as_mut().filter(|_| source.is_some()) {
+            shadow.initialize(storage.capture().bytes.as_slice());
+        }
         Ok(Self {
             domain: domain.clone(),
             info: desc,
+            shadow,
             storage,
             #[cfg(feature = "extended-rendering")]
             mapping: Weak::new(),
@@ -256,6 +269,7 @@ impl<B: NativeResources> BufferObject<B> {
         Ok(Self {
             domain: domain.clone(),
             info,
+            shadow: None,
             storage: VersionedStorage::immutable(Rc::new(version)),
             mapping: Weak::new(),
             _owner: owner,
@@ -274,31 +288,55 @@ impl<B: NativeResources> BufferObject<B> {
     /// Copy only the revision identity, even during a map commit or teardown.
     #[cfg(feature = "extended-rendering")]
     pub(crate) fn content_key(&self) -> ContentKey {
-        self.storage.capture().key
+        self.shadow.as_ref().map_or_else(|| self.storage.capture().key, Shadow::key)
     }
 
     /// Commit the mapped interval and any whole-buffer invalidation as one revision.
     #[cfg(feature = "extended-rendering")]
     pub(super) fn commit_map(&mut self, info: GpuMapInfo, edited: bool, data: &[u8]) -> Result<(), NcStatus> {
         let range = self.range(info.offset, data.len())?;
-        self.storage.patch_with(&self.domain.account, edited, |bytes| {
+        let changed = if info.invalidate == GpuInvalidate::Buffer {
+            0..self.info.byte_len as usize
+        } else {
+            range.clone()
+        };
+        self.patch(changed, edited, |bytes| {
             if info.invalidate == GpuInvalidate::Buffer {
                 bytes.fill(0);
             }
             bytes[range].copy_from_slice(data);
         })
     }
+    /// Dynamic writes touch only the CPU shadow. Streamed replacements
+    /// clear omitted bytes, with no preliminary clear for a full overwrite.
+    fn patch(&mut self, changed: std::ops::Range<usize>, edited: bool, apply: impl FnOnce(&mut [u8])) -> Result<(), NcStatus> {
+        if let Some(shadow) = &mut self.shadow {
+            shadow.patch(changed, apply)
+        } else {
+            self.storage
+                .patch_with(&self.domain.account, edited, changed.len() == self.info.byte_len as usize, apply)
+        }
+    }
+
+    /// CPU reads never require a free GPU slot.
+    pub(super) fn contents(&self) -> &[u8] {
+        self.shadow.as_ref().map_or_else(|| self.storage.capture().bytes.as_slice(), Shadow::contents)
+    }
+
     /// Capture the current linear revision after verifying liveness and map state.
-    pub(crate) fn linear(&self) -> Result<&Rc<BufferVersion<B>>, NcStatus> {
+    pub(crate) fn linear(&mut self) -> Result<&Rc<BufferVersion<B>>, NcStatus> {
         self.domain.ensure_open()?;
         self.ensure_unmapped()?;
+        if let Some(shadow) = &mut self.shadow {
+            shadow.capture(&mut self.storage)?;
+        }
         Ok(self.storage.capture())
     }
     /// Tests can inspect the committed bytes after revocation without
     /// reopening the public read path or keeping the slot busy.
     #[cfg(all(test, feature = "glow", target_os = "linux"))]
     pub(crate) fn committed_bytes(&self) -> Vec<u8> {
-        self.storage.capture().bytes().as_slice().to_vec()
+        self.contents().to_vec()
     }
     /// Checks the complete byte interval before mutation or output publication.
     fn range(&self, offset: u64, len: usize) -> Result<std::ops::Range<usize>, NcStatus> {
@@ -360,8 +398,7 @@ impl<B: NativeResources> BufferObject<B> {
         if data.is_empty() {
             return Ok(());
         }
-        let patch = |bytes: &mut [u8]| bytes[range].copy_from_slice(data);
-        self.storage.patch(&self.domain.account, patch)?;
+        self.patch(range.clone(), true, |bytes| bytes[range].copy_from_slice(data))?;
         #[cfg(any(test, feature = "test-support"))]
         if self.info.usage.contains(GpuBufferUsage::UNIFORM) {
             crate::gpu::testing::uniform_uploaded(data.len());
@@ -375,7 +412,7 @@ impl<B: NativeResources> BufferObject<B> {
             return Err(RENDER_E_PERMISSION);
         }
         let range = self.range(output.offset(), output.capacity())?;
-        let bytes = self.storage.capture().contents()?;
+        let bytes = self.contents();
         output.extend_from_slice(&bytes[range])
     }
 }

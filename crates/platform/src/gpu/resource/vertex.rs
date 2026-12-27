@@ -26,7 +26,8 @@ impl<B: NativeResources> Table<VertexBuffer, BufferObject<B>> {
             .ok_or(RENDER_E_OWNER)
     }
 
-    /// Only the device with a live public buffer borrow can modify slots.
+    /// Geometry may freeze a revision after the public handle expires.
+    /// Editing still requires an authenticated public registration.
     pub(super) fn storage_mut(&mut self, vertex: &VertexBuffer) -> Result<&mut BufferObject<B>, NcStatus> {
         let ptr = Rc::as_ptr(&vertex.0);
         self.entries
@@ -34,6 +35,23 @@ impl<B: NativeResources> Table<VertexBuffer, BufferObject<B>> {
             .filter(|(m, _)| m.as_ptr() == ptr)
             .map(|(_, v)| v)
             .ok_or(RENDER_E_OWNER)
+    }
+}
+
+impl<B: NativeResources> Table<IGpuBufferAbi, BufferEntry<B>> {
+    /// Authenticate the public binding before allowing a new immutable capture.
+    /// Split table borrows let a geometry stay borrowed during instance capture.
+    pub(crate) fn resolve_storage_mut<'a>(
+        &'a mut self,
+        vertices: &'a mut Table<VertexBuffer, BufferObject<B>>,
+        binding: &Binding<IGpuBufferAbi>,
+    ) -> Result<&'a mut BufferObject<B>, NcStatus> {
+        let buffer = match self.resolve_mut(binding)? {
+            BufferEntry::Vertex(vertex) => vertices.storage_mut(vertex)?,
+            BufferEntry::Other(buffer) => buffer,
+        };
+        buffer.ensure_unmapped()?;
+        Ok(buffer)
     }
 }
 

@@ -307,9 +307,9 @@ impl Handle<'_> {
         Ok(domain.clone())
     }
     /// Lookup occurs after storage selection and retirement callbacks.
-    fn capture<B: NativeResources>(self, resources: &ResourceManager<B>) -> Result<Capture<B>, NcStatus> {
+    fn capture<B: NativeResources>(self, resources: &mut ResourceManager<B>) -> Result<Capture<B>, NcStatus> {
         Ok(match self {
-            Self::Buffer(b) => Capture::Buffer(resources.buffer(b)?.linear()?.clone()),
+            Self::Buffer(b) => Capture::Buffer(resources.buffer_mut(b)?.linear()?.clone()),
             Self::Texture(t) => Capture::Texture(resources.gpu_textures.get(t)?.texture()?.clone()),
         })
     }
@@ -419,8 +419,8 @@ impl<B: NativeResources, D: Driver<B>> Device<B, D> {
                 self.resources.remove_dropped_handles();
                 Staging::collect(&mut self.staging);
                 domain.ensure_open()?;
-                let source = from.capture(&self.resources)?;
-                let previous = to.map(|target| target.capture(&self.resources)).transpose()?;
+                let source = from.capture(&mut self.resources)?;
+                let previous = to.map(|target| target.capture(&mut self.resources)).transpose()?;
                 let mut edit = op.edit(&source, previous.as_ref())?;
                 let count = edit.count(to.is_none());
                 // Native snapshots have no canonical shadow. Issue a normal

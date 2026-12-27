@@ -226,19 +226,29 @@ impl<B: NativeResources> Geometry<B> {
     }
 
     /// The stored record size and pipeline validation prove all attributes fit.
-    pub(crate) fn vertex(&self, resources: &ResourceManager<B>, slot: u32, expected: u32) -> Result<VertexBinding<B>, NcStatus> {
+    pub(crate) fn vertex(
+        &self,
+        vertices: &mut Table<VertexBuffer, BufferObject<B>>,
+        slot: u32,
+        expected: u32,
+        empty: bool,
+    ) -> Result<Option<VertexBinding<B>>, NcStatus> {
         let stream = self.streams[slot as usize].as_ref().ok_or(RENDER_E_STATE)?;
-        let object = resources.vertices.storage(&stream.buffer)?;
+        let object = vertices.storage_mut(&stream.buffer)?;
         if stream.span.stride != expected {
             return Err(NC_E_INVALID_ARG);
         }
-        Ok(VertexBinding {
+        object.ensure_unmapped()?;
+        if empty {
+            return Ok(None);
+        }
+        Ok(Some(VertexBinding {
             slot,
             buffer: object.linear()?.clone(),
             offset: stream.span.offset,
             #[cfg(feature = "extended-rendering")]
             records: stream.span.element_count,
-        })
+        }))
     }
 }
 

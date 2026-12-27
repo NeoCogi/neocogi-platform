@@ -1,6 +1,7 @@
 //! Device-owned version selection for linear buffers, pixels and geometry indices.
 //! Logical registrations never pin a physical slot. Captures and driver work do.
 use super::*;
+use std::ops::Range;
 
 /// Identifies the exact contents, including after reuse of the same native allocation.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
@@ -13,6 +14,9 @@ pub(crate) struct ContentKey {
 
 /// A version owns its CPU bytes, native realization and an independent byte charge.
 pub(super) trait Version: Sized {
+    /// Linear buffers (including validated indices) reserve their entire ring up front.
+    /// Textures retain their independent lazy preserving-copy policy.
+    const LINEAR: bool;
     /// Current contents and resource identity.
     fn key(&self) -> ContentKey;
     /// A recording may have gone away before its native resources retired.
@@ -58,10 +62,11 @@ fn reserve_spares(account: &Rc<Account>, len: usize) -> Result<[Rc<ByteCharge>; 
 }
 
 impl<T: Version> VersionedStorage<T> {
-    /// Dynamic backing is charged lazily, streamed backing is charged at construction.
+    /// Reserve all CPU-authored linear slots before reading any caller bytes.
     pub(super) fn new(update: GpuBufferUpdate, len: usize, build: impl FnOnce() -> Result<T, NcStatus>, account: &Rc<Account>) -> Result<Self, NcStatus> {
         let capacity = match update {
             GpuBufferUpdate::Static => 1,
+            GpuBufferUpdate::Dynamic if T::LINEAR => STREAM_SLOTS,
             GpuBufferUpdate::Dynamic => 2,
             GpuBufferUpdate::Streamed => STREAM_SLOTS,
             #[cfg(feature = "extended-rendering")]
@@ -70,7 +75,7 @@ impl<T: Version> VersionedStorage<T> {
         };
         let mut slots = Vec::new();
         slots.try_reserve_exact(capacity).map_err(|_| NC_E_OUT_OF_MEMORY)?;
-        let charges = if update == GpuBufferUpdate::Streamed {
+        let charges = if capacity == STREAM_SLOTS {
             Some(reserve_spares(account, len)?)
         } else {
             None
@@ -129,6 +134,15 @@ impl<T: Version> VersionedStorage<T> {
         self.slots[0] = version;
     }
 
+    /// Reuse the latest version first. A CPU capture and a native submission
+    /// can independently keep the same slot busy.
+    fn idle_slot(&self) -> Option<usize> {
+        (self.current..self.slots.len()).chain(0..self.current).find(|&i| {
+            let slot = &self.slots[i];
+            Rc::strong_count(slot) == 1 && Rc::weak_count(slot) == 0 && slot.native_idle()
+        })
+    }
+
     /// Keep the fallible slot selection independent of the operation that writes the bytes.
     fn select(&mut self, account: &Rc<Account>) -> Result<(usize, ContentKey), NcStatus> {
         let streamed = match self.update {
@@ -138,25 +152,9 @@ impl<T: Version> VersionedStorage<T> {
         };
         let mut key = self.capture().key();
         key.revision = key.revision.checked_add(1).ok_or(NC_E_OUT_OF_RANGE)?;
-        // Start with the current slot so an idle dynamic buffer can be
-        // patched in place. Visit every other slot once, wrapping at the end.
-        let mut i = self.current;
-        let free = loop {
-            let slot = &self.slots[i];
-            if Rc::strong_count(slot) == 1 && Rc::weak_count(slot) == 0 && slot.native_idle() {
-                break Some(i);
-            }
-            i += 1;
-            if i == self.slots.len() {
-                i = 0;
-            }
-            if i == self.current {
-                break None;
-            }
-        };
-        let slot = match free {
+        let slot = match self.idle_slot() {
             Some(i) => i,
-            None if !streamed && self.slots.len() == 1 => {
+            None if !T::LINEAR && !streamed && self.slots.len() == 1 => {
                 let charge = Rc::new(account.bytes(self.capture().slot_bytes()?)?);
                 let spare = self.capture().spare(charge)?;
                 self.slots.push(Rc::new(spare));
@@ -170,15 +168,15 @@ impl<T: Version> VersionedStorage<T> {
     /// Capacity and permissions are checked by the caller before entering.
     /// All fallible work precedes the infallible patch and revision change.
     pub(super) fn patch(&mut self, account: &Rc<Account>, apply: impl FnOnce(&mut [u8])) -> Result<(), NcStatus> {
-        self.patch_with(account, true, apply)
+        self.patch_with(account, true, false, apply)
     }
 
     /// Range invalidation without an edit preserves the rest of a streamed
     /// buffer. A committed write starts a replacement on that same ring.
-    pub(super) fn patch_with(&mut self, account: &Rc<Account>, edited: bool, apply: impl FnOnce(&mut [u8])) -> Result<(), NcStatus> {
+    pub(super) fn patch_with(&mut self, account: &Rc<Account>, edited: bool, replaces_all: bool, apply: impl FnOnce(&mut [u8])) -> Result<(), NcStatus> {
         let (slot, key) = self.select(account)?;
         let streamed = edited && self.update == GpuBufferUpdate::Streamed;
-        let preserve = if !streamed && slot != self.current {
+        let preserve = if !replaces_all && !streamed && slot != self.current {
             Some(self.capture().clone())
         } else {
             None
@@ -187,12 +185,85 @@ impl<T: Version> VersionedStorage<T> {
         let dest = value.writable()?;
         if let Some(old) = preserve {
             dest.copy_from_slice(old.contents()?);
-        } else if streamed {
+        } else if streamed && !replaces_all {
             dest.fill(0);
         }
         apply(dest);
         value.changed(key);
         self.current = slot;
+        Ok(())
+    }
+}
+
+/// Persistent editable image of a Dynamic linear buffer. Only the device
+/// writes these bytes. Draws and transfers retain separate immutable slots.
+pub(super) struct Shadow {
+    /// The public capacity is fixed, even while all three captures are live.
+    bytes: buffer::UploadBytes,
+    /// Advances on every committed edit, including multiple edits between draws.
+    key: ContentKey,
+    /// Union of edits since each slot was last synchronized. An older slot
+    /// may have missed several distinct edits across successive rotations.
+    pending: [Range<usize>; STREAM_SLOTS],
+    /// Only the logical owner retains the authoring allocation.
+    _charge: ByteCharge,
+}
+
+impl Shadow {
+    /// Reserve before calling a data provider. All physical slots start zeroed
+    /// except slot zero, which receives the same initial data as the shadow.
+    pub(super) fn new(account: &Rc<Account>, key: ContentKey, len: usize, supplied: bool) -> Result<Self, NcStatus> {
+        let charge = account.bytes(len)?;
+        let bytes = buffer::UploadBytes::new(len)?;
+        let pending = std::array::from_fn(|i| 0..if supplied && i != 0 { len } else { 0 });
+        Ok(Self { bytes, key, pending, _charge: charge })
+    }
+
+    /// Copy the validated provider payload once before publishing the handle.
+    pub(super) fn initialize(&mut self, contents: &[u8]) {
+        self.bytes.bytes_mut().copy_from_slice(contents);
+    }
+
+    /// Reads and mapping see committed writes even without a free physical slot.
+    pub(super) fn contents(&self) -> &[u8] {
+        self.bytes.bytes()
+    }
+
+    /// Conversion caches follow the current edit independently of draw captures.
+    #[cfg(feature = "extended-rendering")]
+    pub(super) fn key(&self) -> ContentKey {
+        self.key
+    }
+
+    /// Validate the next revision before allowing the infallible CPU edit.
+    pub(super) fn patch(&mut self, range: Range<usize>, apply: impl FnOnce(&mut [u8])) -> Result<(), NcStatus> {
+        let next = self.key.revision.checked_add(1).ok_or(NC_E_OUT_OF_RANGE)?;
+        apply(self.bytes.bytes_mut());
+        for old in &mut self.pending {
+            if old.start == old.end {
+                *old = range.clone();
+            } else {
+                old.start = old.start.min(range.start);
+                old.end = old.end.max(range.end);
+            }
+        }
+        self.key.revision = next;
+        Ok(())
+    }
+
+    /// Freeze one revision on first consumption. A busy ring leaves all
+    /// pending ranges intact. Repeated draws of the same revision share it.
+    pub(super) fn capture<B: NativeResources>(&mut self, storage: &mut VersionedStorage<BufferVersion<B>>) -> Result<(), NcStatus> {
+        if storage.capture().key == self.key {
+            return Ok(());
+        }
+        let index = storage.idle_slot().ok_or(RENDER_E_BUSY)?;
+        let value = Rc::get_mut(&mut storage.slots[index]).ok_or(RENDER_E_BUSY)?;
+        let span = &mut self.pending[index];
+        value.writable()?[span.clone()].copy_from_slice(&self.bytes.bytes()[span.clone()]);
+        value.changed(self.key);
+        *span = 0..0;
+        storage.current = index;
         Ok(())
     }
 }

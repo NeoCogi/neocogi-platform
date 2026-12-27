@@ -53,23 +53,25 @@ fn interval(offset: u64, len: usize, capacity: usize) -> Result<Range<usize>, Nc
 impl<B: NativeResources> Mapping<B> {
     /// Read and read-write mappings must have a synchronized view of the old contents.
     fn new(link: Rc<Link>, buffer: &BufferObject<B>, info: GpuMapInfo) -> Result<Self, NcStatus> {
-        let version = buffer.linear()?;
+        buffer.domain.ensure_open()?;
+        buffer.ensure_unmapped()?;
+        let update = buffer.info().update;
         if info.byte_len == 0 || (info.mode != GpuMapMode::Write && (info.invalidate != GpuInvalidate::Preserve || info.explicit_flush || info.unsynchronized))
         {
             return Err(NC_E_INVALID_ARG);
         }
-        if version.update == GpuBufferUpdate::Device
-            || (info.mode != GpuMapMode::Read && (version.update == GpuBufferUpdate::Static || !buffer.domain.permissions.write_resources))
+        if update == GpuBufferUpdate::Device
+            || (info.mode != GpuMapMode::Read && (update == GpuBufferUpdate::Static || !buffer.domain.permissions.write_resources))
         {
             return Err(RENDER_E_PERMISSION);
         }
         let len = usize::try_from(info.byte_len).map_err(|_| NC_E_OUT_OF_RANGE)?;
-        let range = interval(info.offset, len, version.bytes.len())?;
+        let range = interval(info.offset, len, buffer.contents().len())?;
         let count = len.checked_mul(1 + usize::from(info.explicit_flush)).ok_or(NC_E_OUT_OF_RANGE)?;
         let charge = buffer.domain.account.bytes(count)?;
         let mut scratch = zeroed(len)?;
         if info.invalidate == GpuInvalidate::Preserve {
-            scratch.copy_from_slice(&version.bytes.as_slice()[range]);
+            scratch.copy_from_slice(&buffer.contents()[range]);
         }
         let flushed = if info.explicit_flush {
             let mut snapshot = zeroed(len)?;
@@ -84,7 +86,7 @@ impl<B: NativeResources> Mapping<B> {
             info,
             scratch,
             flushed,
-            streamed: version.update == GpuBufferUpdate::Streamed,
+            streamed: update == GpuBufferUpdate::Streamed,
             edited: false,
             _charge: charge,
         })

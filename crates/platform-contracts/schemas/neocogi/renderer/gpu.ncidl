@@ -25,6 +25,7 @@ enum GpuBufferUpdate: u8 {
     /// Complete initial data is supplied once; uploads are forbidden.
     Static,
     /// Writes preserve bytes or pixels outside the selected range.
+    /// Linear uploads edit a CPU shadow. Draws and source transfers capture it on demand.
     Dynamic,
     /// Replacement writes select bounded reusable storage for overlapping frames.
     Streamed,
@@ -1015,6 +1016,7 @@ interface IRenderEncoder: IRenderDriverBound {
     fn read_buffer(&mut self, buffer: &IGpuBuffer, output: &mut [u8]) -> ComResult<(), Status>;
     /// Check the range even for an empty no-op. Copy at the supplied byte offset.
     /// A nonempty streamed write zeroes the rest. Dynamic writes preserve it.
+    /// Dynamic edits succeed even when all snapshots are held. A new capture may be busy.
     fn upload_buffer(&mut self, buffer: &mut IGpuBuffer, data: &[u8]) -> ComResult<(), Status>;
 
     /// Create ready geometry with non-indexed ranges. Slots hold per-vertex streams.

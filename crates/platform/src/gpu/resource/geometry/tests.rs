@@ -248,6 +248,10 @@ fn sparse_shared_streams_bound_all_indices_and_dynamic_writes_are_atomic() {
     assert_eq!(second.bytes.as_slice(), &[2, 0, 1, 0, 2, 0, 3, 0]);
     assert_eq!(before.bytes.as_slice(), &[0, 0, 1, 0, 2, 0, 3, 0]);
     assert_eq!(gpu.update_indices_u16(a.as_com_mut(), NcCopyFromBufferOffset::new(4, &[])), ComResult::Ok(()));
+    gpu.update_indices_u16(a.as_com_mut(), NcCopyFromBufferOffset::new(0, &[1]))
+        .into_result()
+        .unwrap();
+    let third = snapshot(&mut gpu, &a);
     assert_eq!(
         gpu.update_indices_u16(a.as_com_mut(), NcCopyFromBufferOffset::new(0, &[2])),
         ComResult::Err(RENDER_E_BUSY)
@@ -256,8 +260,8 @@ fn sparse_shared_streams_bound_all_indices_and_dynamic_writes_are_atomic() {
     gpu.update_indices_u16(a.as_com_mut(), NcCopyFromBufferOffset::new(0, &[0]))
         .into_result()
         .unwrap();
-    assert_eq!(snapshot(&mut gpu, &a).key.revision, 2);
-    drop(second);
+    assert_eq!(snapshot(&mut gpu, &a).key.revision, 3);
+    drop((second, third));
     for (first, data, status) in [
         (1, &[3u16, 2, 4][..], NC_E_OUT_OF_RANGE),
         (1, &[2, u16::MAX], NC_E_OUT_OF_RANGE),
@@ -274,7 +278,7 @@ fn sparse_shared_streams_bound_all_indices_and_dynamic_writes_are_atomic() {
         ComResult::Err(NC_E_INVALID_ARG)
     );
     assert!(snapshot(&mut gpu, &a).dirty.get());
-    assert_eq!(snapshot(&mut gpu, &a).key.revision, 2);
+    assert_eq!(snapshot(&mut gpu, &a).key.revision, 3);
     assert_eq!(snapshot(&mut gpu, &a).bytes.as_slice(), &[0, 0, 1, 0, 2, 0, 3, 0]);
     gpu.update_indices_u16(a.as_com_mut(), NcCopyFromBufferOffset::new(1, &[3, 0]))
         .into_result()
@@ -749,10 +753,9 @@ fn geometry_requires_registration_even_with_the_matching_driver_identity() {
     );
 }
 
-/// No maintenance call may be necessary between dropping the last owner and
-/// an update that needs exactly its byte quota for the spare.
+/// A pinned revision never requires another charge during an update, even at the exact limit.
 #[test]
-fn dynamic_spares_reclaim_dropped_bytes_before_admission() {
+fn dynamic_slots_are_charged_before_first_use() {
     let mut gpu = Fixture::new(Core::new()).unwrap();
     for indices in [false, true] {
         let metadata = if indices {
@@ -760,23 +763,11 @@ fn dynamic_spares_reclaim_dropped_bytes_before_admission() {
         } else {
             0
         };
-        let limit = metadata as u64 + 12;
+        let limit = metadata as u64 + if indices { 18 } else { 24 };
         let group = gpu
             .group(RenderGroupLimits { live_bytes: limit, ..Default::default() }, Default::default())
             .unwrap();
         let r = group.resources().into_result().unwrap();
-        let other = gpu
-            .create_buffer(
-                r.as_com_ref(),
-                GpuBufferDesc {
-                    byte_len: 6,
-                    usage: GpuBufferUsage::UNIFORM,
-                    update: GpuBufferUpdate::Dynamic,
-                },
-                neocogi_com_sdk::ComOption::None,
-            )
-            .into_result()
-            .unwrap();
         if indices {
             let desc = GpuGeometryDesc {
                 primitive: Default::default(),
@@ -790,7 +781,6 @@ fn dynamic_spares_reclaim_dropped_bytes_before_admission() {
             let mut mesh = create_geometry(&mut gpu.encoder(), r.as_com_ref(), desc).unwrap();
             let captured = snapshot(&mut gpu, &mesh);
             assert_eq!(gpu.live_bytes(r.as_com_ref()).unwrap(), limit);
-            drop(other);
             gpu.update_indices_u16(mesh.as_com_mut(), NcCopyFromBufferOffset::new(0, &[2]))
                 .into_result()
                 .unwrap();
@@ -811,7 +801,6 @@ fn dynamic_spares_reclaim_dropped_bytes_before_admission() {
                 .unwrap();
             let captured = gpu.buffer_snapshot(r.as_com_ref(), buffer.as_com_ref()).unwrap();
             assert_eq!(gpu.live_bytes(r.as_com_ref()).unwrap(), limit);
-            drop(other);
             gpu.upload_buffer(buffer.as_com_mut(), NcCopyFromBufferOffset::new(2, &[9]))
                 .into_result()
                 .unwrap();
@@ -1049,6 +1038,8 @@ fn restart_patches_preserve_prior_versions_and_recompile_intersections() {
             assert_eq!(physical(&mut gpu, &mesh, 1), [1, 2, 3, 3, 2, 2, 3, 2, 4, 4, 2, 5, 4, 5, 6]);
             assert_eq!(physical(&mut gpu, &mesh, 2), [4, 5, 6]);
             let current = snapshot(&mut gpu, &mesh);
+            update_indices(&mut gpu.encoder(), &mut mesh, 4, GpuIndexData::U8(&[2])).unwrap();
+            let _third = snapshot(&mut gpu, &mesh);
             assert_eq!(update_indices(&mut gpu.encoder(), &mut mesh, 4, GpuIndexData::U8(&[255])), Err(RENDER_E_BUSY));
             assert_eq!(physical(&mut gpu, &mesh, 0).len(), 18);
             drop(current);

@@ -108,11 +108,15 @@ fn uploaded_resource_slots_keep_native_names_across_uploads() {
             .into_result()
             .unwrap();
         let slots = if usage == GpuBufferUpdate::Dynamic { 1 } else { 3 };
-        // Hold the first dynamic versions so only the lazy spare is available.
-        // Native ownership of that spare must exclude writes until retirement.
+        // Pin two linear captures and the first texture. The last slot
+        // cannot be reused while its native owner survives.
         let pinned = (usage == GpuBufferUpdate::Dynamic).then(|| {
             (
                 gpu.buffer_snapshot(resources.as_com_ref(), buffer.as_com_ref()).unwrap(),
+                {
+                    crate::gpu::testing::write_buffer(&mut gpu, buffer.as_com_mut(), 0, &[0]).unwrap();
+                    gpu.buffer_snapshot(resources.as_com_ref(), buffer.as_com_ref()).unwrap()
+                },
                 gpu.texture_snapshot(resources.as_com_ref(), image.as_com_ref()).unwrap(),
             )
         });
@@ -157,10 +161,8 @@ fn uploaded_resource_slots_keep_native_names_across_uploads() {
             assert_eq!(super::super::tests::read_mip(&gl, &texture, mip, 2, 2), [fill; 16]);
             drop((source, pixels));
             if usage == GpuBufferUpdate::Dynamic {
-                assert_eq!(
-                    crate::gpu::testing::write_buffer(&mut gpu, buffer.as_com_mut(), 0, &[fill; 4]),
-                    Err(RENDER_E_BUSY)
-                );
+                crate::gpu::testing::write_buffer(&mut gpu, buffer.as_com_mut(), 0, &[fill; 4]).unwrap();
+                assert!(matches!(gpu.buffer_snapshot(resources.as_com_ref(), buffer.as_com_ref()), Err(RENDER_E_BUSY)));
                 assert_eq!(
                     crate::gpu::testing::write_pixels(&mut gpu, image.as_com_mut(), Rect { x: 0, y: 0, width: 1, height: 1 }, &[fill; 4]),
                     Err(RENDER_E_BUSY)

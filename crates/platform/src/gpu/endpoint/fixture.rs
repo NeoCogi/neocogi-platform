@@ -392,7 +392,7 @@ impl<B: NativeResources> TestDevice<B> {
     /// Capture the same immutable version used in command validation.
     pub fn buffer_snapshot(&mut self, resources: ComRef<'_, IRenderResourcesAbi>, handle: ComRef<'_, IGpuBufferAbi>) -> Result<Rc<BufferVersion<B>>, NcStatus> {
         let group = self.domain(resources)?;
-        let value = self.local()?.resources.buffer(handle)?;
+        let value = self.local()?.resources.buffer_mut(handle)?;
         same_domain(&group, &value.domain)?;
         value.linear().cloned()
     }

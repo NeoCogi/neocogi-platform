@@ -655,9 +655,16 @@ impl<B: crate::gpu::native::NativeResources> Recorder<B> {
 
     /// Recheck the weak view binding at draw time. A surviving geometry
     /// reference cannot substitute for the public instance registration.
-    fn instance(&self, resources: &ResourceManager<B>, layout: &GpuVertexBufferLayout, needed: u32) -> Result<VertexBinding<B>, NcStatus> {
+    fn instance(
+        &self,
+        buffers: &mut Table<IGpuBufferAbi, BufferEntry<B>>,
+        vertices: &mut Table<VertexBuffer, BufferObject<B>>,
+        layout: &GpuVertexBufferLayout,
+        needed: u32,
+        empty: bool,
+    ) -> Result<Option<VertexBinding<B>>, NcStatus> {
         let bound = self.instances[layout.slot as usize].as_ref().ok_or(RENDER_E_STATE)?;
-        let object = resources.resolve_buffer(&bound.object)?;
+        let object = buffers.resolve_storage_mut(vertices, &bound.object)?;
         same_domain(&self.domain, &object.domain)?;
         if bound.stream.stride != layout.stride {
             return Err(NC_E_INVALID_ARG);
@@ -665,13 +672,16 @@ impl<B: crate::gpu::native::NativeResources> Recorder<B> {
         if needed > bound.stream.element_count {
             return Err(NC_E_OUT_OF_RANGE);
         }
-        Ok(VertexBinding {
+        if empty {
+            return Ok(None);
+        }
+        Ok(Some(VertexBinding {
             slot: layout.slot,
             buffer: object.linear()?.clone(),
             offset: bound.stream.offset,
             #[cfg(feature = "extended-rendering")]
             records: bound.stream.element_count,
-        })
+        }))
     }
 
     /// Post-selection admission resolves all registrations again. Geometry
@@ -791,23 +801,6 @@ impl<B: crate::gpu::native::NativeResources> Recorder<B> {
         streams.try_reserve_exact(pipeline.vertex_buffers().len()).map_err(|_| NC_E_OUT_OF_MEMORY)?;
         textures.try_reserve_exact(texture_count).map_err(|_| NC_E_OUT_OF_MEMORY)?;
         uniforms.try_reserve_exact(uniform_count).map_err(|_| NC_E_OUT_OF_MEMORY)?;
-        if let Some((mesh, source_count)) = geometry {
-            // Validated pipeline layouts use unique slots. Equal counts after
-            // finding all required slots rule out additional vertex inputs.
-            let mut matched = 0;
-            for layout in pipeline.input.bindings() {
-                streams.push(match layout.step {
-                    GpuStepMode::Vertex => {
-                        matched += 1;
-                        mesh.vertex(resources, layout.slot, layout.stride)?
-                    }
-                    GpuStepMode::Instance { divisor } => self.instance(resources, layout, if source_count == 0 { 0 } else { instances.div_ceil(divisor) })?,
-                });
-            }
-            if matched != mesh.stream_count() {
-                return Err(NC_E_INVALID_ARG);
-            }
-        }
         let state = self.stack.current();
         #[cfg(feature = "extended-rendering")]
         let bounds = if feedback.is_some() {
@@ -823,6 +816,31 @@ impl<B: crate::gpu::native::NativeResources> Recorder<B> {
         let bounds = (self.stack.target(state.viewport)?, self.stack.target(state.clip)?);
         let (viewport, clip) = bounds;
         let empty = count == 0 || instances == 0 || clip.width == 0 || clip.height == 0;
+        if let Some((mesh, source_count)) = geometry {
+            // Validated pipeline layouts use unique slots. Equal counts after
+            // finding all required slots rule out additional vertex inputs.
+            let mut matched = 0;
+            for layout in pipeline.input.bindings() {
+                if let Some(stream) = match layout.step {
+                    GpuStepMode::Vertex => {
+                        matched += 1;
+                        mesh.vertex(&mut resources.vertices, layout.slot, layout.stride, empty)?
+                    }
+                    GpuStepMode::Instance { divisor } => self.instance(
+                        &mut resources.buffers,
+                        &mut resources.vertices,
+                        layout,
+                        if source_count == 0 { 0 } else { instances.div_ceil(divisor) },
+                        empty,
+                    )?,
+                } {
+                    streams.push(stream);
+                }
+            }
+            if matched != mesh.stream_count() {
+                return Err(NC_E_INVALID_ARG);
+            }
+        }
         for binding in &pipeline.bindings {
             match binding.kind {
                 GpuBindingKind::Uniform(byte_len) => {
@@ -835,8 +853,11 @@ impl<B: crate::gpu::native::NativeResources> Recorder<B> {
                         return Err(NC_E_INVALID_ARG);
                     }
                     let buffer = {
-                        let buffer = resources.resolve_buffer(&bound.object)?;
+                        let buffer = resources.buffers.resolve_storage_mut(&mut resources.vertices, &bound.object)?;
                         same_domain(&self.domain, &buffer.domain)?;
+                        if empty {
+                            continue;
+                        }
                         buffer.linear().cloned()
                     }?;
                     uniforms.push(UniformBinding {
@@ -1073,9 +1094,7 @@ impl<B: crate::gpu::native::NativeResources> Recorder<B> {
         {
             let buffer = resources.resolve_buffer(&object)?;
             same_domain(&self.domain, &buffer.domain)?;
-            let current = buffer.linear()?;
-            if !buffer.info().usage.contains(GpuBufferUsage::UNIFORM) || offset.checked_add(byte_len).filter(|end| *end <= current.bytes.len() as u64).is_none()
-            {
+            if !buffer.info().usage.contains(GpuBufferUsage::UNIFORM) || offset.checked_add(byte_len).filter(|end| *end <= buffer.info().byte_len).is_none() {
                 return Err(NC_E_INVALID_ARG);
             }
         }

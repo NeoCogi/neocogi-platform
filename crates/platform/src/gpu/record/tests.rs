@@ -392,6 +392,51 @@ fn vertex_pipeline(device: &mut Fixture, factory: &ComArc<IRenderResourcesAbi>) 
     )
 }
 
+/// Empty draws validate their bindings, but cannot consume a fourth revision
+/// or reject an otherwise valid recording when every slot has a reader.
+#[test]
+fn dynamic_shadow_freezes_only_when_a_draw_will_use_it() {
+    let mut device = new_device(ComArc::new(
+        neocogi_platform::render::compiler::CompilerObject::new(neocogi_platform::render::shader::ShaderTarget::Wgsl).unwrap(),
+    ));
+    let (_controller, factory) = resource_group(&mut device, RenderGroupLimits::default());
+    let pipeline = vertex_pipeline(&mut device, &factory);
+    let mut vertices = device
+        .create_buffer(
+            factory.as_com_ref(),
+            GpuBufferDesc {
+                byte_len: 36,
+                usage: GpuBufferUsage::VERTEX,
+                update: GpuBufferUpdate::Dynamic,
+            },
+            neocogi_com_sdk::ComOption::None,
+        )
+        .into_result()
+        .unwrap();
+    let geometry = triangle(&mut device, &factory, &vertices);
+    let mut frame = device.begin_frame().into_result().unwrap();
+    let mut view = device.begin_view(frame.as_com_mut(), root(), factory.as_com_ref()).into_result().unwrap();
+    device.bind_pipeline(view.as_com_mut(), pipeline.as_com_ref()).into_result().unwrap();
+    for value in 1..=3 {
+        crate::gpu::testing::write_buffer(&mut device, vertices.as_com_mut(), 0, &[value]).unwrap();
+        device.draw_geometry(view.as_com_mut(), geometry.as_com_ref(), 0, 1).into_result().unwrap();
+    }
+    crate::gpu::testing::write_buffer(&mut device, vertices.as_com_mut(), 0, &[4]).unwrap();
+    device.draw_geometry(view.as_com_mut(), geometry.as_com_ref(), 0, 0).into_result().unwrap();
+    device
+        .push_clip(view.as_com_mut(), Rect { x: 512, y: 512, width: 1, height: 1 })
+        .into_result()
+        .unwrap();
+    device.draw_geometry(view.as_com_mut(), geometry.as_com_ref(), 0, 1).into_result().unwrap();
+    device.pop(view.as_com_mut()).into_result().unwrap();
+    assert_eq!(
+        device.draw_geometry(view.as_com_mut(), geometry.as_com_ref(), 0, 1).into_result(),
+        Err(RENDER_E_BUSY)
+    );
+    let latest = device.buffer_snapshot(factory.as_com_ref(), vertices.as_com_ref()).unwrap();
+    assert_eq!(latest.bytes.as_slice()[0], 4);
+}
+
 /// Captured data survives resource owner removal and a successfully finished CPU frame.
 #[test]
 fn draws_snapshot_versions_in_order_and_finished_owner_drop_preserves_the_block() {

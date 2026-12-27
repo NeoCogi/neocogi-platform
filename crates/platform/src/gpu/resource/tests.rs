@@ -275,8 +275,8 @@ fn logical_vertex_ownership_survives_handle_expiry_and_permits_writes() {
     drop(owner);
     let tables = device.tables();
     assert!(matches!(tables.resolve_buffer(&binding), Err(NC_E_DROPPED)));
-    assert_eq!(tables.vertices.storage(&shared).unwrap().linear().unwrap().bytes().as_slice(), &[7; 4]);
-    assert_eq!(device.live_bytes(factory.as_com_ref()).unwrap(), 4);
+    assert_eq!(tables.vertices.storage(&shared).unwrap().contents(), &[7; 4]);
+    assert_eq!(device.live_bytes(factory.as_com_ref()).unwrap(), 16);
     drop(shared);
     assert_eq!(device.live_bytes(factory.as_com_ref()).unwrap(), 0);
     assert!(device.tables().vertices.entries.is_empty());
@@ -346,6 +346,52 @@ fn reused_registry_slot_cannot_revive_an_expired_binding() {
     assert_eq!(table.resolve(&binding), Err(NC_E_DROPPED));
 }
 
+/// One byte short must reject before reading even a prefix. A failed construction
+/// leaves enough capacity for a subsequent smaller owner in the same group.
+#[test]
+fn linear_rings_reserve_their_full_capacity_before_reading_initial_data() {
+    let mut device = new_device(ComArc::new(
+        neocogi_platform::render::compiler::CompilerObject::new(neocogi_platform::render::shader::ShaderTarget::Wgsl).unwrap(),
+    ));
+    for (update, slots) in [(GpuBufferUpdate::Dynamic, 4), (GpuBufferUpdate::Streamed, 3)] {
+        let (_controller, factory) = resource_group(
+            &mut device,
+            RenderGroupLimits {
+                live_bytes: 4 * slots - 1,
+                ..Default::default()
+            },
+        );
+        let (input, reads, _) = source(vec![5; 4], ReadMode::Exact);
+        let desc = GpuBufferDesc {
+            byte_len: 4,
+            usage: GpuBufferUsage::UNIFORM,
+            update,
+        };
+        assert!(matches!(
+            device.create_buffer(factory.as_com_ref(), desc, neocogi_com_sdk::ComOption::Some(input.as_com_ref())),
+            ComResult::Err(NC_E_OUT_OF_RANGE)
+        ));
+        assert_eq!(reads.get(), 0);
+        assert_eq!(device.live_bytes(factory.as_com_ref()).unwrap(), 0);
+        let (input, _, _) = source(vec![5; 3], ReadMode::Exact);
+        let mut owner = device
+            .create_buffer(
+                factory.as_com_ref(),
+                GpuBufferDesc { byte_len: 3, ..desc },
+                neocogi_com_sdk::ComOption::Some(input.as_com_ref()),
+            )
+            .into_result()
+            .unwrap();
+        let first = device.buffer_snapshot(factory.as_com_ref(), owner.as_com_ref()).unwrap();
+        crate::gpu::testing::write_buffer(&mut device, owner.as_com_mut(), 1, &[9]).unwrap();
+        let current = device.buffer_snapshot(factory.as_com_ref(), owner.as_com_ref()).unwrap();
+        assert_eq!(first.bytes.as_slice(), &[5; 3]);
+        let untouched = if update == GpuBufferUpdate::Dynamic { 5 } else { 0 };
+        assert_eq!(current.bytes.as_slice(), &[untouched, 9, untouched]);
+        assert_eq!(device.live_bytes(factory.as_com_ref()).unwrap(), 3 * slots);
+    }
+}
+
 /// Owner/resource limits reject before foreign bulk reads, and controller clones cannot reset them.
 #[test]
 fn quota_admission_precedes_bulk_copy_and_retained_versions_keep_their_charge() {
@@ -356,7 +402,7 @@ fn quota_admission_precedes_bulk_copy_and_retained_versions_keep_their_charge() 
         &mut device,
         RenderGroupLimits {
             resources: 1,
-            live_bytes: 4,
+            live_bytes: 16,
             ..Default::default()
         },
     );
@@ -390,15 +436,14 @@ fn quota_admission_precedes_bulk_copy_and_retained_versions_keep_their_charge() 
     let captured = device.buffer_snapshot(factory.as_com_ref(), owner.as_com_ref()).unwrap();
     assert_eq!(
         device.upload_buffer(owner.as_com_mut(), neocogi_com_sdk::NcCopyFromBufferOffset::new(0, &[5; 4])),
-        ComResult::Err(NC_E_OUT_OF_RANGE)
+        ComResult::Ok(())
     );
+    assert_eq!(device.live_bytes(factory.as_com_ref()).unwrap(), 16);
+    assert_eq!(captured.bytes.as_slice(), &[1; 4]);
+    drop(owner);
     assert_eq!(device.live_bytes(factory.as_com_ref()).unwrap(), 4);
     drop(captured);
-    device
-        .upload_buffer(owner.as_com_mut(), neocogi_com_sdk::NcCopyFromBufferOffset::new(0, &[5; 4]))
-        .into_result()
-        .unwrap();
-    assert_eq!(device.live_bytes(factory.as_com_ref()).unwrap(), 4);
+    assert_eq!(device.live_bytes(factory.as_com_ref()).unwrap(), 0);
 }
 
 /// Short prefixes/errors/changing headers roll back the entire unpublished candidate.
@@ -1171,7 +1216,7 @@ fn resource_owned_slots_retry_failures_and_check_health_on_reuse() {
 
 /// Size-only creation initializes fixed capacity; uploads preserve captured contents.
 #[test]
-fn dynamic_uploads_preserve_captures_and_reuse_the_spare() {
+fn dynamic_uploads_preserve_captures_and_coalesce() {
     let mut device = new_device(ComArc::new(
         neocogi_platform::render::compiler::CompilerObject::new(neocogi_platform::render::shader::ShaderTarget::Wgsl).unwrap(),
     ));
@@ -1203,7 +1248,7 @@ fn dynamic_uploads_preserve_captures_and_reuse_the_spare() {
     let after = device.buffer_snapshot(factory.as_com_ref(), owner.as_com_ref()).unwrap();
     assert_eq!(after.bytes().as_slice(), &[0, 9, 8, 0]);
     assert_eq!(after.key.revision, 2);
-    assert_eq!(device.live_bytes(factory.as_com_ref()).unwrap(), 8);
+    assert_eq!(device.live_bytes(factory.as_com_ref()).unwrap(), 16);
 }
 
 /// Invalid update tags fail before a data provider can be called.

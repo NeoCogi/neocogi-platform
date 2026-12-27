@@ -108,8 +108,6 @@ impl<B: NativeResources, D: Driver<B>> Device<B, D> {
         self.render.discard_dropped_frame();
         let group = self.resources.geometries.get(geometry)?.domain.clone();
         self.select_storage(&group)?;
-        // A pinned current version may need the group to pay for a spare.
-        self.collect();
         self.resources.geometries.get_mut(geometry)?.update_indices(first, data)
     }
 
@@ -372,9 +370,6 @@ impl<B: NativeResources, D: Driver<B>> IRenderEncoder for Device<B, D> {
     fn upload_buffer(&mut self, buffer: ComMut<'_, IGpuBufferAbi>, data: NcCopyFromBufferOffset<'_, u8>) -> ComResult<(), NcStatus> {
         ComResult::from_fn(|| {
             self.check_buffer(buffer.as_com_ref())?;
-            // Reclaim charges dropped by the caller or during selection before
-            // admitting a lazy spare. Resolve the owner again after collection.
-            self.collect();
             let storage = self.resources.buffer_mut(buffer.as_com_ref())?;
             storage.domain.ensure_open()?;
             #[cfg(feature = "extended-rendering")]
@@ -816,7 +811,6 @@ impl<B: NativeResources, D: Driver<B>> IRenderEncoder for Device<B, D> {
             // Expire the token before any fallible selection or version admission.
             let mapping = self.resources.take_mapping(map.as_com_ref())?;
             self.select_storage(mapping.group())?;
-            self.collect();
             self.resources.commit_mapping(mapping)
         })
     }
