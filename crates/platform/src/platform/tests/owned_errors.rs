@@ -1,7 +1,7 @@
 //! Real native failures keep their explanations across unrelated work and final device release.
 use super::*;
 
-/// A failed native allocation returns text from that allocation, and success
+/// A rejected image and a stale window retain separate diagnostics, and success
 /// reports retain no device/window. Run against each selected native backend.
 #[test]
 #[ignore = "requires a native SDL display; Glow permits SDL_VIDEODRIVER=offscreen"]
@@ -12,13 +12,12 @@ fn native_operation_errors_and_success_reports_outlive_their_device() {
     // SAFETY: this fixture called the built-in constructor in this binary.
     let probe = unsafe { testing::NativeProbe::observe(&mut device) };
     let window: ComArc<IPlatformWindowAbi> = ComArc::new(native);
-    // Four million bytes fit the shared 64 MiB image cap, but the width exceeds
-    // the tested native devices' maximum texture dimension. The backend supplies
-    // the concrete reason, rather than a generic logical admission error.
+    // Four million bytes fit the shared byte cap. The device's dimension
+    // check rejects the width before the backend attempts an allocation.
     let failure = device.create_image(Size { width: 1_000_000, height: 1 }, InitialGpuData::None).unwrap_err();
-    assert_eq!(failure.status, RENDER_E_BACKEND);
+    assert_eq!(failure.status, neocogi_com_sdk::NC_E_OUT_OF_RANGE);
     assert!(failure.message.contains("create native texture"));
-    assert!(!failure.message.ends_with(&RENDER_E_BACKEND.to_string()));
+    assert!(failure.message.ends_with(&failure.status.to_string()));
     let text = failure.message.clone();
     drop(device.create_image(Size { width: 1, height: 1 }, InitialGpuData::None).unwrap());
     let empty: ComArc<IRenderStreamAbi> = ComArc::new(Empty);
@@ -31,7 +30,7 @@ fn native_operation_errors_and_success_reports_outlive_their_device() {
             empty.as_com_ref(),
         )
         .unwrap_err();
-    assert_eq!(other.status, NC_E_INVALID_ARG);
+    assert_eq!(other.status, RENDER_E_WINDOW_RETRY);
     assert!(other.message.contains("drawable size"));
     let success = device.maintain_result().into_result().unwrap();
     let later_success = device.maintain_result().into_result().unwrap();

@@ -96,6 +96,55 @@ fn envelope_limits_precede_stream_callbacks() {
     assert!(batch.validate(&device.core(), SubmissionTarget::Framebuffer).unwrap().blocks.is_empty());
 }
 
+/// A caller can observe the same old size again after a transient resize.
+/// Both entry points must classify the rejection at submission and retire once.
+#[test]
+fn stale_window_retires_once_before_reading_the_stream() {
+    let mut device = fixture();
+    let (stream, calls) = source(vec![], None);
+    let actual = device.synchronize_size().into_result().unwrap();
+    let stale = info(1);
+    assert_ne!(actual, stale.size);
+    let before = device.retirements();
+    let error = device.render_window(stale, stream.as_com_ref()).unwrap_err();
+    assert_eq!(error.status, RENDER_E_WINDOW_RETRY);
+    assert_eq!(device.retirements(), before + 1);
+
+    let pass = GpuPassInfo::window(stale.size, 1, 1, [0.; 4]);
+    let rejected = device.submit_window_result(pass, stream.as_com_ref(), Some(ROOT).into()).into_result().unwrap();
+    assert_eq!(rejected.status().into_result().unwrap(), RENDER_E_WINDOW_RETRY.code());
+    assert_eq!(device.retirements(), before + 2);
+    assert_eq!(device.completion().poll(rejected.as_com_ref()).into_result(), Err(RENDER_E_OWNER));
+
+    // Malformed capture bounds take precedence even when the drawable differs.
+    let bad = Rect { x: -1, ..ROOT };
+    let invalid = device.submit_window_result(pass, stream.as_com_ref(), Some(bad).into()).into_result().unwrap();
+    assert_eq!(invalid.status().into_result().unwrap(), NC_E_INVALID_ARG.code());
+    assert_eq!(device.retirements(), before + 2);
+    assert_eq!(calls.get(), 0);
+
+    // A matching extent exposes the missing block. It remains a caller error.
+    let error = device.render_window(RenderInfo { size: actual, ..stale }, stream.as_com_ref()).unwrap_err();
+    assert_eq!(error.status, NC_E_INVALID_ARG);
+    assert_eq!(calls.get(), 1);
+    assert_eq!(rejected.status().into_result().unwrap(), RENDER_E_WINDOW_RETRY.code());
+}
+
+/// A positive request can become suspended. A malformed request cannot be retried.
+#[test]
+fn window_suspension_differs_from_invalid_dimensions() {
+    let live = info(0).size;
+    for size in [Size { width: 0, ..live }, Size { height: 0, ..live }] {
+        assert_eq!(check_window_extent(live, size, "suspended").unwrap_err().status, RENDER_E_WINDOW_RETRY);
+        assert_eq!(check_window_extent(size, live, "invalid").unwrap_err().status, NC_E_INVALID_ARG);
+    }
+    assert_eq!(
+        check_window_extent(live, Size { width: -1, ..live }, "invalid").unwrap_err().status,
+        NC_E_INVALID_ARG
+    );
+    check_window_extent(live, live, "match").unwrap();
+}
+
 /// A source can die during native execution. Its command quota then belongs
 /// to the scratch list until the call returns or unwinds.
 #[test]

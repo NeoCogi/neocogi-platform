@@ -186,7 +186,7 @@ fn vulkan_com_window_prepares_the_selected_generation_and_retries_only_before_is
     assert_ne!(old, current);
     assert_eq!(device.surface_size(surface.as_com_ref()).into_result().unwrap(), current);
     assert_eq!(resize.observed.get(), Some(current));
-    assert_eq!(stale.status, NC_E_INVALID_ARG);
+    assert_eq!(stale.status, RENDER_E_WINDOW_RETRY);
     WINDOW_PROBE.with_borrow_mut(|slot| {
         let probe = slot.as_mut().unwrap();
         assert_eq!(probe.acquires, acquires);

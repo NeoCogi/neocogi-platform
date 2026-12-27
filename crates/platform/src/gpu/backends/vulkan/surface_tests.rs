@@ -9,6 +9,8 @@ pub(crate) static NATIVE_SESSION: std::sync::Mutex<()> = std::sync::Mutex::new((
 pub(crate) struct WindowProbe {
     /// Number of successful native surface-capability queries.
     pub(crate) capability_queries: usize,
+    /// Report a suspended drawable for just this observation, then restore its actual extent.
+    pub(crate) suspend_at: Option<usize>,
     /// Records format selected for each native swapchain creation attempt.
     pub(crate) formats: Vec<vk::Format>,
     /// Counts native acquire calls, including failures before a valid token.
@@ -233,7 +235,7 @@ fn window_slots_retire_before_acquire_and_keep_uncertain_submit_owners() {
     let info = FrameInfo::try_new(Dimensioni::new(size.width, size.height), color(0, 0, 0, 255)).unwrap();
     let stale = FrameInfo::try_new_float(Dimensioni::new(size.width - 1, size.height), info.clear()).unwrap();
     let stale = renderer.frame(stale).err().unwrap();
-    assert_eq!(stale.status(), NC_E_INVALID_ARG);
+    assert_eq!(stale.status(), RENDER_E_WINDOW_RETRY);
     assert!(stale.to_string().contains("size changed during Vulkan frame preparation"));
 
     let mut gpu = crate::gpu::testing::TestDevice::<crate::gpu::backends::vulkan::Backend>::new(renderer.core()).unwrap();
@@ -453,6 +455,10 @@ pub(super) fn observe_capabilities(mut caps: vk::SurfaceCapabilitiesKHR) -> vk::
     WINDOW_PROBE.with_borrow_mut(|slot| {
         if let Some(probe) = slot {
             probe.capability_queries += 1;
+            if probe.suspend_at == Some(probe.capability_queries) {
+                probe.suspend_at = None;
+                caps.current_extent = vk::Extent2D::default();
+            }
         }
     });
     COMPOSITION.with_borrow_mut(|slot| {

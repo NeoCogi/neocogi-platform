@@ -295,8 +295,12 @@ impl<B: NativeResources, D: Driver<B>> Device<B, D> {
         self.render.discard_dropped_frame();
         let snapshots = [self.resources.block_snapshot(block?.as_com_ref())?];
         let batch = ValidatedBlocks::present(&snapshots, self.driver.core_ref())?;
-        if !D::VALIDATES_WINDOW_SIZE && self.driver.window_size(&self.extent)? != size {
-            return Err(NC_E_INVALID_ARG.into());
+        if !D::VALIDATES_WINDOW_SIZE {
+            check_window_extent(
+                size,
+                self.driver.window_size(&self.extent)?,
+                "window drawable size changed before intermediate rendering",
+            )?;
         }
         batch.recheck()?;
         let frame = FrameInfo::try_new_float(Dimensioni::new(size.width, size.height), [0.; 4]).map_err(|_| NC_E_INVALID_ARG)?;

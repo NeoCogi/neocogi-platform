@@ -30,8 +30,9 @@ pub const RENDER_E_BACKEND: NcStatus = NcStatus::from_code(-1005);
 /// The resource group's immutable creation permissions forbid this operation.
 pub const RENDER_E_PERMISSION: NcStatus = NcStatus::from_code(-1006);
 
-/// The window changed before issue. Query its current drawable size and
-/// record a fresh frame. A failure after queue submission never permits replay.
+/// Window work could not start, including a positive requested size that
+/// differs from the drawable. Synchronize and record a fresh frame. A failure
+/// after user work has issued never permits replay.
 pub const RENDER_E_WINDOW_RETRY: NcStatus = NcStatus::from_code(-1007);
 
 /// A valid operation has no exact implementation on this device or build.

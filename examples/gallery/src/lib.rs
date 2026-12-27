@@ -249,11 +249,7 @@ impl Gallery {
             .submit_window_result(pass, stream.as_com_ref(), capture.then(|| gpu::rect(size)).into())
             .into_result()?;
         let status = work.status().into_result()?;
-        // The window system can change size even without a new input poll.
-        // A size mismatch rejects a pass before execution. Only retry an
-        // argument rejection if the device now confirms a different extent.
-        let resized = status == NC_E_INVALID_ARG.code() && device.synchronize_size().into_result()? != size;
-        if resized || status == RENDER_E_WINDOW_RETRY.code() {
+        if status == RENDER_E_WINDOW_RETRY.code() {
             // A retry consumes a submission number (offscreen work may
             // already be queued) but cannot advance the animation clock.
             self.controls.time = previous_time;

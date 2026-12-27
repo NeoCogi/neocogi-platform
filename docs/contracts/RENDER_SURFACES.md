@@ -141,8 +141,17 @@ The device checks the envelope before reading a stream. Each returned block
 must belong to this device and fit the submitted bounds. The device retains
 immutable snapshots in stream order. It rechecks the drawable after the last
 stream callback. Vulkan checks the authoritative extent when preparing the
-swapchain. A stale extent fails before drawing or clearing. The caller must
-record a new frame at the new size.
+swapchain. Before user work issues, a valid positive request that differs
+from the drawable returns `RENDER_E_WINDOW_RETRY` without a clear, draw or
+capture. This includes an initially incorrect size and a drawable that has
+become zero. The device has no record of which size the caller observed.
+Synchronize again, wait while suspended and record fresh commands. For a
+window blit recompute the destination rectangle. An earlier independent
+offscreen submission remains in effect.
+
+A nonpositive request or malformed pass stays invalid. A matching extent
+does not excuse malformed commands. A later size query cannot establish
+what caused an earlier error, even if the window has since changed back.
 
 After the last provider callback the device checks all groups, then every
 physical owner and target. A closed group takes precedence over a mismatched

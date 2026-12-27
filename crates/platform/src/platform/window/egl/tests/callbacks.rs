@@ -637,17 +637,20 @@ fn preflight_observation_and_maintenance_are_serialized() {
     assert_eq!(device.render_window(INFO, empty.as_com_ref()).unwrap_err().status, RENDER_E_BUSY);
     assert_eq!(device.synchronize_size(), ComResult::Err(RENDER_E_BUSY));
     device.abort_frame(f.as_com_mut()).into_result().unwrap();
-    for info in [
-        RenderInfo { invocation: 0, ..INFO },
-        RenderInfo {
-            size: Size { width: 1, height: 1 },
-            ..INFO
-        },
-        RenderInfo { block_count: u32::MAX, ..INFO },
-    ] {
+    for info in [RenderInfo { invocation: 0, ..INFO }, RenderInfo { block_count: u32::MAX, ..INFO }] {
         assert_eq!(device.render_window(info, empty.as_com_ref()).unwrap_err().status, NC_E_INVALID_ARG);
     }
     assert_eq!(counts.selections.get(), before);
+    // A well-formed stale request can select the context to retire older work.
+    let stale = RenderInfo {
+        size: Size { width: 1, height: 1 },
+        ..INFO
+    };
+    assert_eq!(device.render_window(stale, empty.as_com_ref()).unwrap_err().status, RENDER_E_WINDOW_RETRY);
+    probe.local(&mut device).unwrap().reject_next_retirement();
+    let failed = device.render_window(stale, empty.as_com_ref()).unwrap_err();
+    assert_eq!(failed.status, RENDER_E_BACKEND);
+    assert!(failed.message.contains("injected retirement failure"));
     assert_eq!(counts.swaps.get(), 0);
     for n in [1, 2] {
         let observer = extent.clone();

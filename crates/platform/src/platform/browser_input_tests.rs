@@ -304,7 +304,7 @@ fn clamped_drawing_buffer_uses_physical_coordinates() {
             .render_window(RenderInfo { size: requested, ..info }, stream.as_com_ref())
             .unwrap_err()
             .status,
-        NC_E_INVALID_ARG
+        RENDER_E_WINDOW_RETRY
     );
     device.render_window(info, stream.as_com_ref()).unwrap();
     let mut top = [0; 4];

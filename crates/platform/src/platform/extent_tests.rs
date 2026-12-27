@@ -122,7 +122,9 @@ fn rendered_pixels(probe: &testing::NativeProbe, device: &mut ComBox<IRenderDevi
 
 /// Growth, shrinkage and unchanged queries cross the real callback boundary on both GL hosts.
 pub(super) fn run() {
-    for (from, to) in [
+    // Also resize inside an explicit captured pass. Its rejected receipt
+    // must never expose pixels or an accepted completion.
+    let cases = [
         ((8, 8), (16, 8)),
         ((16, 8), (8, 8)),
         ((8, 8), (8, 16)),
@@ -130,7 +132,8 @@ pub(super) fn run() {
         ((8, 8), (16, 16)),
         ((16, 16), (8, 8)),
         ((8, 8), (8, 8)),
-    ] {
+    ];
+    for ((from, to), explicit) in cases.into_iter().map(|pair| (pair, false)).chain([(cases[0], true)]) {
         let requested = Size { width: to.0, height: to.1 };
         let (object, mut device) = PlatformObject::new()
             .window("drawable callback admission", Size { width: from.0, height: from.1 })
@@ -182,7 +185,18 @@ pub(super) fn run() {
             invocation: 1,
             block_count: 2,
         };
-        let result = device.render_window(info, stream.as_com_ref());
+        let result = if explicit {
+            let pass = GpuPassInfo::window(before, info.invocation, info.block_count, [1.; 4]);
+            let rect = Rect { x: 0, y: 0, width: 1, height: 1 };
+            let work = device.submit_window_result(pass, stream.as_com_ref(), Some(rect).into()).into_result().unwrap();
+            assert_eq!(
+                device.query_mut::<IRenderCompletionAbi>().unwrap().poll(work.as_com_ref()).into_result(),
+                Err(RENDER_E_OWNER)
+            );
+            check_outcome(&work, "explicit window")
+        } else {
+            device.render_window(info, stream.as_com_ref())
+        };
         assert_eq!(observed.calls.get(), 2);
         let after = window.size().into_result().unwrap();
         assert_eq!(observed.size.get(), after);
@@ -200,7 +214,7 @@ pub(super) fn run() {
         let retained_error = if from != to {
             assert_ne!(before, after);
             let error = result.unwrap_err();
-            assert_eq!(error.status, NC_E_INVALID_ARG);
+            assert_eq!(error.status, RENDER_E_WINDOW_RETRY);
             assert!(error.message.contains("drawable size changed"));
             assert!(
                 pixels(&gl, preserved).iter().all(|pixel| *pixel == [0, 255, 0, 255]),
@@ -211,7 +225,7 @@ pub(super) fn run() {
                     .render_window(RenderInfo { block_count: 0, ..info }, stream.as_com_ref())
                     .unwrap_err()
                     .status,
-                NC_E_INVALID_ARG
+                RENDER_E_WINDOW_RETRY
             );
             Some(error)
         } else {

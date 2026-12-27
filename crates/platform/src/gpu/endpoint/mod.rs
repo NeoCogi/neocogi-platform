@@ -43,6 +43,19 @@ fn new_driver_identity() -> DriverIdentity {
     ComArc::new(Identity)
 }
 
+/// Classify a successful drawable observation before any user commands issue.
+/// No observation token distinguishes an initially incorrect positive size
+/// from a resize. Both require a fresh recording, including after suspension.
+pub(crate) fn check_window_extent(requested: Size, actual: Size, detail: &'static str) -> Result<(), RenderError> {
+    if requested.width <= 0 || requested.height <= 0 || actual.width < 0 || actual.height < 0 {
+        return Err(NC_E_INVALID_ARG.into());
+    }
+    if requested != actual {
+        return Err(RenderError::new(RENDER_E_WINDOW_RETRY, detail));
+    }
+    Ok(())
+}
+
 /// Static dispatch over the build-selected renderer and a CPU test fixture.
 /// No independently constructed driver crosses the COM boundary.
 pub(crate) trait Driver<B: NativeResources>: Sized + 'static {
@@ -281,10 +294,11 @@ impl<B: NativeResources, D: Driver<B>> Device<B, D> {
         self.render.require_idle()?;
         prepared::validate_info(info)?;
         let window = matches!(target, SubmissionTarget::Framebuffer);
-        if window && self.synchronize()? != info.size {
-            return Err(RenderError::new(NC_E_INVALID_ARG, "submitted frame size differs from the window drawable size"));
-        }
         let result = (|| {
+            // Even entry rejection must retire prior work before promising a retry.
+            if window {
+                check_window_extent(info.size, self.synchronize()?, "submitted frame size differs from the window drawable size")?;
+            }
             let mut submission = Submission::new(&mut self.render.prepared);
             submission.read(info, stream, &self.resources)?;
             // The stream may have dropped unrelated resources, including
@@ -292,8 +306,12 @@ impl<B: NativeResources, D: Driver<B>> Device<B, D> {
             Self::reclaim(&mut self.resources, &mut self.driver)?;
             let batch = submission.validate(self.driver.core_ref(), target)?;
             // Vulkan validates authoritative swapchain dimensions during prepare_window.
-            if window && !D::VALIDATES_WINDOW_SIZE && self.driver.window_size(&self.extent)? != info.size {
-                return Err(RenderError::new(NC_E_INVALID_ARG, "window drawable size changed during frame preparation"));
+            if window && !D::VALIDATES_WINDOW_SIZE {
+                check_window_extent(
+                    info.size,
+                    self.driver.window_size(&self.extent)?,
+                    "window drawable size changed during frame preparation",
+                )?;
             }
             if queries.is_some() && batch.has_queries() {
                 // Waiting on an earlier receipt proves completion but the

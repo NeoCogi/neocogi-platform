@@ -2457,7 +2457,10 @@ widgets in painter order.
 5. Once `end_frame` succeeds, return the encoder borrow. Submit the stream
    with `render_window` or `render_image`. Recording is already idle if
    submission fails. On `RENDER_E_WINDOW_RETRY`, synchronize the drawable
-   size and record a fresh frame.
+   size and record a fresh frame. A positive window extent that disagrees
+   with the physical drawable before issue qualifies even if it was wrong
+   from the start. Wait while the drawable is zero. Invalid pass arguments
+   and failures after issue never request a retry. See [window submission](RENDER_SURFACES.md).
 
 `FrameKey` and `ViewKey` are private, typed, non-owning bindings. They
 identify one registration generation. The state machine replaces them on a

@@ -13,6 +13,9 @@ struct Cpu<B: NativeResources> {
     /// Inject one reservation failure after this many successful slots.
     #[cfg(test)]
     remaining_slots: Option<usize>,
+    /// Count explicit retirements independently of ordinary handle reclamation.
+    #[cfg(test)]
+    retirements: usize,
     /// Simulate rejection after preparation and before the acceptance point.
     #[cfg(test)]
     reject_next: bool,
@@ -96,6 +99,10 @@ impl<B: NativeResources> Driver<B> for Cpu<B> {
         Ok(false)
     }
     fn retire(&mut self) -> Result<(), String> {
+        #[cfg(test)]
+        {
+            self.retirements += 1;
+        }
         Ok(())
     }
     fn upload_image(&mut self, _: Size, _: Option<&[u8]>) -> Result<Rc<B::Image>, String> {
@@ -214,6 +221,8 @@ impl<B: NativeResources> TestDevice<B> {
             driver: Cpu {
                 core,
                 #[cfg(test)]
+                retirements: 0,
+                #[cfg(test)]
                 reject_next: false,
                 #[cfg(test)]
                 remaining_slots: None,
@@ -250,6 +259,11 @@ impl<B: NativeResources> TestDevice<B> {
     /// Lend the real generated encoder, including to independently generated callers.
     pub fn encoder(&mut self) -> ComMut<'_, IRenderEncoderAbi> {
         self.owner.query_mut().unwrap()
+    }
+    /// Total retirement attempts through the virtual driver.
+    #[cfg(test)]
+    pub(crate) fn retirements(&mut self) -> usize {
+        self.local().unwrap().driver.retirements
     }
     /// Fail the next native issue after all logical preflight checks have succeeded.
     #[cfg(test)]

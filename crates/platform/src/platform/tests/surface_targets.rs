@@ -1576,6 +1576,23 @@ fn capture_window_pixels(render_only: bool) {
         assert_eq!(crate::platform::window::sdl::gles::SWAPS.get(), before);
         assert!(native.probe.pixels(&mut device).unwrap().is_empty());
     }
+    #[cfg(feature = "vulkan")]
+    if render_only {
+        // Entry and the user pass see the original extent. Only preparation of
+        // the presentation draw observes suspension, before the user pass runs.
+        WINDOW_PROBE.with_borrow_mut(|slot| {
+            let probe = slot.as_mut().unwrap();
+            probe.suspend_at = Some(probe.capability_queries + 3);
+        });
+        let stale = submit(&mut device, rect);
+        assert_eq!(stale.status().into_result(), Ok(RENDER_E_WINDOW_RETRY.code()));
+        assert_eq!(device.synchronize_size().into_result(), Ok(SIZE));
+        assert_eq!(
+            device.query_mut::<IRenderCompletionAbi>().unwrap().poll(stale.as_com_ref()).into_result(),
+            Err(RENDER_E_OWNER)
+        );
+        WINDOW_PROBE.with_borrow(|slot| assert_eq!(slot.as_ref().unwrap().acquires, 0));
+    }
     let work = submit(&mut device, rect);
     check_outcome(&work, "capture").unwrap();
     assert_eq!(work.status().into_result(), Ok(NC_OK.code()));
@@ -1743,6 +1760,15 @@ fn vulkan_capture_tracks_the_selected_generation_and_clear_only_ownership() {
         flip_y: false,
         filter: GpuFilter::Nearest,
     };
+    // A blit observes its destination while recording. Suspend only at the
+    // subsequent submission check, then verify that the next call succeeds.
+    WINDOW_PROBE.with_borrow_mut(|slot| {
+        let probe = slot.as_mut().unwrap();
+        probe.suspend_at = Some(probe.capability_queries + 2);
+    });
+    let stale = device.blit_window_result(image.as_com_ref(), blit).into_result().unwrap();
+    check_window_blit(&stale, RENDER_E_WINDOW_RETRY);
+    assert_eq!(acquires(), 4);
     let presented = device.blit_window_result(image.as_com_ref(), blit).into_result().unwrap();
     check_window_blit(&presented, NC_OK);
     drop(image);

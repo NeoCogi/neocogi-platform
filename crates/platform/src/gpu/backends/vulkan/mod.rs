@@ -40,7 +40,6 @@ use std::{
     sync::mpsc::{Sender, SendError},
 };
 use neocogi_platform::render::abi::{RenderError, Size};
-use neocogi_com_sdk::NC_E_INVALID_ARG;
 
 use ash::{khr, vk, Entry};
 use neocogi_platform::render::prelude::*;
@@ -87,6 +86,11 @@ impl SurfaceObserver {
     /// Reads the latest WSI extent while the renderer may be detached from its device facade.
     pub(crate) fn size(&self) -> Result<Size> {
         let (_, extent) = self.select()?;
+        Self::extent_size(extent)
+    }
+
+    /// Keep both observation and swapchain admission in platform pixel units.
+    fn extent_size(extent: vk::Extent2D) -> Result<Size> {
         Ok(Size {
             width: i32::try_from(extent.width).map_err(|_| "Vulkan drawable width exceeds the platform range")?,
             height: i32::try_from(extent.height).map_err(|_| "Vulkan drawable height exceeds the platform range")?,
@@ -467,12 +471,11 @@ impl VulkanRenderer {
         self.ensure_usable().map_err(FrameError::new)?;
         self.context.presentation.ensure_ready().map_err(FrameError::new)?;
         let (caps, extent) = self.context.surface.select().map_err(FrameError::new)?;
-        if size.width <= 0 || size.height <= 0 || extent.width != size.width as u32 || extent.height != size.height as u32 {
-            return Err(RenderError::new(
-                NC_E_INVALID_ARG,
-                "window drawable size changed during Vulkan frame preparation",
-            ));
-        }
+        crate::gpu::endpoint::check_window_extent(
+            size,
+            SurfaceObserver::extent_size(extent).map_err(FrameError::new)?,
+            "window drawable size changed during Vulkan frame preparation",
+        )?;
         if self.context.reconfigure || self.context.extent != extent {
             self.context.recreate_selected(caps, extent).map_err(FrameError::new)?;
         }

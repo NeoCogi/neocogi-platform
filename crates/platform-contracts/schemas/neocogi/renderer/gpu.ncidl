@@ -1445,11 +1445,16 @@ interface IRenderDevice: IRenderHost {
     /// Update the backing size before recording. Zero suspends presentation.
     fn synchronize_size(&mut self) -> ComResult<Size, Status>;
     /// Submit an explicitly initialized window pass and present once. Check target_info before requesting capture.
+    /// A stale positive size before issue returns RENDER_E_WINDOW_RETRY, with no capture.
+    /// Synchronize and record a new frame. Malformed envelopes remain invalid arguments.
     fn submit_window_result(&mut self, pass: GpuPassInfo, stream: &IRenderStream, capture: ComOption<Rect>)
         -> ComResult<ComBox<IGpuSubmission>, Status>;
     /// Clear uncovered window pixels, blit from a stored offscreen color, then present once.
+    /// On RENDER_E_WINDOW_RETRY synchronize and recompute the destination rectangle.
     fn blit_window_result(&mut self, src: &IRenderSurface, blit: GpuBlit) -> ComResult<ComBox<IGpuSubmission>, Status>;
     /// Submit one complete stream to the current drawable and present on success.
+    /// A stale positive size before issue returns RENDER_E_WINDOW_RETRY. Synchronize
+    /// and record a new frame. A failure after issue never requests replay.
     fn render_window_result(&mut self, info: RenderInfo, stream: &IRenderStream)
         -> ComResult<ComArc<IRenderOutcome>, Status>;
     /// Create an immutable RGBA image. Absent data selects transparent black.
