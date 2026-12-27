@@ -275,6 +275,56 @@ fn dirty_span_survives_skipped_and_failed_preparation() {
     assert_eq!(core.created(), 1);
 }
 
+/// A same-device upload failure must preserve the pending interval across a
+/// later edit. Holding a native owner between attempts would force another slot.
+#[test]
+fn failed_refresh_retries_the_union_on_the_same_allocation() {
+    let (mut gpu, _group, resources) = setup();
+    let core = gpu.core();
+    let desc = GpuBufferDesc {
+        byte_len: 16,
+        usage: GpuBufferUsage::VERTEX,
+        update: GpuBufferUpdate::Dynamic,
+    };
+    let mut buffer = gpu
+        .create_buffer(resources.as_com_ref(), desc, neocogi_com_sdk::ComOption::None)
+        .into_result()
+        .unwrap();
+    let snapshot = gpu.buffer_snapshot(resources.as_com_ref(), buffer.as_com_ref()).unwrap();
+    let address = Rc::as_ptr(&snapshot.native(&mut Preparation::new(&core)).unwrap());
+    drop(snapshot);
+    assert_eq!(core.created(), 1);
+
+    let mut probe = testing::RefreshProbe { fail_next: true, ..Default::default() };
+    testing::write_buffer(&mut gpu, buffer.as_com_mut(), 3, &[7, 8]).unwrap();
+    let snapshot = gpu.buffer_snapshot(resources.as_com_ref(), buffer.as_com_ref()).unwrap();
+    let failed = snapshot.native(&mut Preparation::with_probe(&core, &mut probe));
+    assert_eq!(failed.err().as_deref(), Some("injected buffer refresh failure"));
+    assert_eq!(snapshot.dirty_range(), 3..5);
+    assert_eq!(probe.attempts.len(), 1);
+    assert_eq!(probe.attempts[0], 3..5);
+    assert_eq!(probe.bytes, [0; 16]);
+    drop(snapshot);
+
+    testing::write_buffer(&mut gpu, buffer.as_com_mut(), 9, &[9, 10]).unwrap();
+    let snapshot = gpu.buffer_snapshot(resources.as_com_ref(), buffer.as_com_ref()).unwrap();
+    let native = snapshot.native(&mut Preparation::with_probe(&core, &mut probe)).unwrap();
+    assert_eq!(Rc::as_ptr(&native), address);
+    assert_eq!(probe.attempts, [3..5, 3..11]);
+    assert_eq!(probe.bytes, [0, 0, 0, 7, 8, 0, 0, 0, 0, 9, 10, 0, 0, 0, 0, 0]);
+    drop((native, snapshot));
+
+    testing::write_buffer(&mut gpu, buffer.as_com_mut(), 12, &[11]).unwrap();
+    let snapshot = gpu.buffer_snapshot(resources.as_com_ref(), buffer.as_com_ref()).unwrap();
+    for _ in 0..2 {
+        let native = snapshot.native(&mut Preparation::with_probe(&core, &mut probe)).unwrap();
+        assert_eq!(Rc::as_ptr(&native), address);
+    }
+    assert_eq!(probe.attempts, [3..5, 3..11, 12..13]);
+    assert_eq!(probe.bytes[12], 11);
+    assert_eq!(core.created(), 1);
+}
+
 /// Writes coalesce while all captures are busy. A release makes the latest
 /// revision capturable without another write, including untouched older bytes.
 #[test]
