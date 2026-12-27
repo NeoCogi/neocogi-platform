@@ -498,6 +498,14 @@ pub(crate) fn qualify(source: &Workspace, allow_dirty: bool, offline: bool, stab
             .arg("--locked")
             .args(executable_arguments))
     };
+    // Document each actual library, including the excluded cdylib dependency.
+    // Cargo forwards trailing arguments only to this target, preserving inherited
+    // rustdoc flags and keeping the strict lint out of third-party builds.
+    for channel in std::iter::once(toolchain).chain(stable) {
+        for name in RELEASE_ORDER {
+            execute(channel, &["rustdoc", "--lib", "-p", name, "--", "-D", "rustdoc::broken_intra_doc_links"])?;
+        }
+    }
     execute(toolchain, &["build", "--workspace", "--all-targets"])?;
     execute(toolchain, &["test", "-p", CONTRACTS, "--features", "build-support,test-support"])?;
     execute(

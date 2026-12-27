@@ -1020,7 +1020,8 @@ interface IRenderEncoder: IRenderDriverBound {
     fn upload_buffer(&mut self, buffer: &mut IGpuBuffer, data: &[u8]) -> ComResult<(), Status>;
 
     /// Create ready geometry with non-indexed ranges. Slots hold per-vertex streams.
-    /// Each root i is paired with streams[i]. Absent roots have zero rows. Ranges
+    /// Each buffer is paired with the stream descriptor at the same index.
+    /// Empty slots have all-zero descriptors. Ranges
     /// are ordered and immutable. Creation slices must have zero offsets.
     fn create_geometry(&mut self, resources: &IRenderResources, primitive: GpuPrimitiveState,
         slot0: ComOption<&IGpuBuffer>, slot1: ComOption<&IGpuBuffer>,

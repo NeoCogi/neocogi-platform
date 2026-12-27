@@ -83,6 +83,9 @@ extracted workspace when it finishes. It checks the effective Cargo resolution u
 each qualification toolchain before compiling the extracted workspace and
 rejects any internal package selected from another manifest, including
 same-version developer overlays. The resolved lockfile is used for every build.
+On each selected toolchain the checker also runs `cargo rustdoc --lib` for
+each extracted package, including the cdylib. Broken intra-doc links in the
+generated interfaces or library documentation fail qualification.
 It builds the extracted workspace targets in separate disposable target and
 intermediate directories owned by the qualification run,
 runs the contracts and focused SDK tests, and executes independent generated COM
