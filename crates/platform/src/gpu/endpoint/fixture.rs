@@ -217,6 +217,8 @@ impl<B: NativeResources> TestDevice<B> {
             staging: None,
             export: None,
             alive: Rc::new(()),
+            #[cfg(all(test, feature = "glow", target_os = "linux"))]
+            next_reservation: None,
             sampled_formats,
             driver: Cpu {
                 core,

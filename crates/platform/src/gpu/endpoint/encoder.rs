@@ -28,7 +28,16 @@ impl<B: NativeResources, D: Driver<B>> Device<B, D> {
     /// The caller drops every provisional owner before draining on failure.
     fn reserve_slots(&mut self, group: &ResourceGroup<B>, slots: &[Rc<BufferVersion<B>>]) -> Result<(), NcStatus> {
         for slot in slots {
+            #[cfg(not(all(test, feature = "glow", target_os = "linux")))]
             let result = self.driver.reserve_buffer(slot);
+            #[cfg(all(test, feature = "glow", target_os = "linux"))]
+            let result = match self.next_reservation.take() {
+                None => self.driver.reserve_buffer(slot),
+                Some(ReservationTest::Fail) => Err("injected buffer reservation failure".into()),
+                Some(ReservationTest::CloseAfterSuccess(mut controller)) => self.driver.reserve_buffer(slot).map(|()| {
+                    controller.close().into_result().unwrap();
+                }),
+            };
             // A native context provider may have abandoned recording or
             // closed the group. Never start another allocation in that case.
             self.render.discard_dropped_frame();
@@ -56,14 +65,19 @@ impl<B: NativeResources, D: Driver<B>> Device<B, D> {
         if source.is_some() {
             self.select_storage(&group)?;
         }
-        group.ensure_open()?;
+        self.reserve_and_register_buffer(buffer)
+    }
+
+    /// Ordinary buffers and completed feedback both need native storage
+    /// before the caller can receive a handle. The closure owns the candidate
+    /// so failure releases it before collection drains native byte receipts.
+    pub(super) fn reserve_and_register_buffer(&mut self, buffer: BufferObject<B>) -> Result<ComBox<IGpuBufferAbi>, NcStatus> {
         (|| {
-            self.reserve_slots(&group, buffer.slots())?;
+            buffer.domain.ensure_open()?;
+            self.reserve_slots(&buffer.domain, buffer.slots())?;
             self.resources.register_buffer(self.identity.clone(), buffer)
         })()
-        .inspect_err(|_| {
-            self.collect();
-        })
+        .inspect_err(|_| self.collect())
     }
 
     /// The first lookup retains only group settings. A provider can drop

@@ -184,11 +184,147 @@ fn capture_complete_primitives_and_reuse_written_prefixes() {
             .feedback_buffer(work.as_com_ref(), index, slot, resources.as_com_ref())
             .into_result()
             .unwrap();
-        let replay = replay_positions(&mut device, &resources, buffer, separate);
+        let replay = replay_positions(&mut device, &resources, buffer, separate, 9);
         submit(&mut device, &target, pass(1, 0), vec![replay], NC_OK);
         assert_eq!(read(&mut device, &target, 0, NC_OK), vec![BLUE; 8]);
         group.close().into_result().unwrap();
         assert_eq!(info(&mut device), Err(NC_E_DROPPED));
+    }
+}
+
+/// Record exactly one triangle. The separate outputs are three vec2 IDs
+/// and three vec4 positions. The latter can be replayed without conversion.
+#[cfg(all(feature = "glow", target_os = "linux"))]
+fn capture_triangle(device: &mut Device, resources: &Resources) -> (ComArc<IRenderStreamAbi>, GpuResultIndex) {
+    let p = pipeline(device, resources, GpuFeedbackMode::Separate, true);
+    let mut frame = device.begin_frame().into_result().unwrap();
+    let mut view = device
+        .begin_view(frame.as_com_mut(), RenderViewRoot { local: FULL, target: FULL }, resources.as_com_ref())
+        .into_result()
+        .unwrap();
+    device.bind_pipeline(view.as_com_mut(), p.as_com_ref()).into_result().unwrap();
+    let operation = device
+        .begin_transform_feedback(view.as_com_mut(), GpuFeedbackPrimitive::Triangles, NcCopyFromBufferOffset::new(0, &[24, 48]))
+        .into_result()
+        .unwrap();
+    device.draw(view.as_com_mut(), 3, 1, 0).into_result().unwrap();
+    device.end_transform_feedback(view.as_com_mut(), operation).into_result().unwrap();
+    device.end_view(view.as_com_mut()).into_result().unwrap();
+    let block = device.take_block(frame.as_com_mut()).into_result().unwrap();
+    device.end_frame(frame.as_com_mut()).into_result().unwrap();
+    (stream(vec![block]), GpuResultIndex { block_index: 0, operation })
+}
+
+/// Measure actual GL allocation calls on both sides of feedback registration.
+/// A successful replay alone would also pass with a lazy first allocation.
+#[cfg(all(test, feature = "glow", target_os = "linux"))]
+#[test]
+#[ignore = "requires a native display and graphics adapter"]
+fn feedback_buffer_reserves_before_return_and_retries() {
+    use crate::{gpu::endpoint::NativeDevice, platform::testing::calls};
+    use neocogi_com_sdk::NC_E_OUT_OF_MEMORY;
+
+    let _session = native_session();
+    let native = window();
+    let mut device = native.device;
+    let caps = device.capabilities().into_result().unwrap();
+    assert_eq!(caps.feature(GpuFeature::TransformFeedback).into_result(), Ok(GpuSupport::Native));
+    let target = color_target(&mut device, F::Rgba8Unorm);
+    let group = |device: &mut Device, allow_feedback| {
+        device
+            .create_group(
+                RenderGroupLimits {
+                    feedback_bytes: 72,
+                    transfer_bytes: 48,
+                    ..Default::default()
+                },
+                target.as_com_ref(),
+                RenderGroupPermissions {
+                    allow_feedback,
+                    allow_transfers: true,
+                    ..color_permissions()
+                },
+            )
+            .into_result()
+            .unwrap()
+    };
+    // A disabled controller cannot create a feedback destination at all.
+    // Use a different enabled controller for the later cross-group rejection.
+    let disabled = group(&mut device, false);
+    let destination = GpuBufferDesc {
+        byte_len: 48,
+        usage: GpuBufferUsage::TRANSFORM_FEEDBACK,
+        update: GpuBufferUpdate::Device,
+    };
+    calls::take();
+    let denied = device.create_buffer(disabled.resources().into_result().unwrap().as_com_ref(), destination, ComOption::None);
+    assert_eq!(denied.into_result().err(), Some(RENDER_E_PERMISSION));
+    assert_eq!(calls::take().vertex_stores_48(), 0);
+    let other = group(&mut device, true);
+    let foreign = other.resources().into_result().unwrap();
+    // Revocation requires its own originating controller and completed result.
+    for revoke in [false, true] {
+        let controller = group(&mut device, true);
+        let resources = controller.resources().into_result().unwrap();
+        let (stream, index) = capture_triangle(&mut device, &resources);
+        let work = device
+            .query_mut::<IRenderTargetsAbi>()
+            .unwrap()
+            .submit_result(target.as_com_ref(), GpuPassInfo::color(EXTENT, 1, 1, [0.; 4]), stream.as_com_ref())
+            .into_result()
+            .unwrap();
+        let register = |device: &mut Device, group: &Resources, slot| {
+            device
+                .query_mut::<IRenderCompletionAbi>()
+                .unwrap()
+                .feedback_buffer(work.as_com_ref(), index, slot, group.as_com_ref())
+                .into_result()
+        };
+        let info = |device: &mut Device| {
+            device.query_mut::<IRenderCompletionAbi>().unwrap().feedback_info(work.as_com_ref(), index, 1).into_result()
+        };
+        assert_eq!(register(&mut device, &resources, 1).err(), Some(RENDER_E_BUSY));
+        wait(&mut device, &work, NC_OK);
+        let positions = info(&mut device).unwrap();
+        assert_eq!((positions.byte_len, positions.stride, positions.element_count), (48, 16, 3));
+
+        // Drain earlier captures once. All subsequent charge checks are passive.
+        native.probe.live_bytes(&mut device, resources.as_com_ref()).unwrap();
+        let charges = native.probe.local(&mut device).unwrap().observe_charges(resources.as_com_ref());
+        let baseline = charges();
+        calls::take();
+        if revoke {
+            native.probe.local(&mut device).unwrap().close_after_reservation(controller);
+            assert_eq!(register(&mut device, &resources, 1).err(), Some(NC_E_DROPPED));
+            assert_eq!(calls::take().vertex_stores_48(), 1);
+            assert_eq!(charges(), baseline);
+            assert_eq!(info(&mut device), Err(NC_E_DROPPED));
+            continue;
+        }
+        assert_eq!(register(&mut device, &foreign, 1).err(), Some(RENDER_E_OWNER));
+        assert_eq!(register(&mut device, &resources, 2).err(), Some(NC_E_OUT_OF_RANGE));
+        assert_eq!(calls::take().vertex_stores_48(), 0);
+        assert_eq!(charges(), baseline);
+
+        for (inject, status, stores) in [
+            (NativeDevice::fail_next_reservation as fn(&mut NativeDevice), RENDER_E_BACKEND, 0),
+            (NativeDevice::fail_next_buffer_registration, NC_E_OUT_OF_MEMORY, 1),
+            (NativeDevice::fail_next_vertex_registration, NC_E_OUT_OF_MEMORY, 1),
+        ] {
+            inject(native.probe.local(&mut device).unwrap());
+            assert_eq!(register(&mut device, &resources, 1).err(), Some(status));
+            assert_eq!(calls::take().vertex_stores_48(), stores);
+            assert_eq!(charges(), baseline);
+            assert_eq!(info(&mut device), Ok(positions));
+        }
+
+        let buffer = register(&mut device, &resources, 1).unwrap();
+        assert_eq!(calls::take().vertex_stores_48(), 1);
+        assert_eq!(charges(), (baseline.0 + 1, baseline.1 + 48));
+        let replay = replay_positions(&mut device, &resources, buffer, true, positions.element_count);
+        submit(&mut device, &target, pass(1, 0), vec![replay], NC_OK);
+        assert_eq!(calls::take().vertex_stores_48(), 0);
+        assert_eq!(read(&mut device, &target, 0, NC_OK), vec![BLUE; 8]);
     }
 }
 
@@ -278,7 +414,7 @@ fn check_slot(device: &mut Device, resources: &Resources, work: &Work, index: Gp
 
 /// Rebind a captured prefix as geometry, then release the public buffer
 /// and draw through the geometry's retained vertex registration.
-fn replay_positions(device: &mut Device, resources: &Resources, buffer: ComBox<IGpuBufferAbi>, separate: bool) -> ComBox<IRenderViewBlockAbi> {
+fn replay_positions(device: &mut Device, resources: &Resources, buffer: ComBox<IGpuBufferAbi>, separate: bool, element_count: u32) -> ComBox<IRenderViewBlockAbi> {
     use crate::render::geometry::{create_geometry, GpuGeometryDesc, GpuVertexStream};
     let (stride, offset) = if separate { (16, 0) } else { (24, 8) };
     let geometry = create_geometry(
@@ -290,7 +426,7 @@ fn replay_positions(device: &mut Device, resources: &Resources, buffer: ComBox<I
                 buffer: buffer.as_com_ref(),
                 offset: 0,
                 stride,
-                element_count: 9,
+                element_count,
             })],
             indices: None,
             ranges: &[GpuDrawRange { first: 0, count: 3 }],

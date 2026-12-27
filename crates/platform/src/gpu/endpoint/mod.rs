@@ -127,6 +127,15 @@ pub(crate) trait Driver<B: NativeResources>: Sized + 'static {
     fn synchronize(&self, canvas: &web_sys::HtmlCanvasElement) -> Result<(), String>;
 }
 
+/// One-shot outcomes at the driver boundary of a native reservation test.
+#[cfg(all(test, feature = "glow", target_os = "linux"))]
+enum ReservationTest {
+    /// Simulate a recoverable allocation error before creating a GL store.
+    Fail,
+    /// Revoke the originating group after allocation and before returning to the encoder.
+    CloseAfterSuccess(ComBox<IRenderResourceGroupAbi>),
+}
+
 #[com_object(persist=false,interfaces(IRenderDevice,IRenderCompletion,IRenderTransfer,IRenderTargets),ownership=exclusive)]
 /// Own one renderer directly. Field order keeps the driver and extent alive
 /// until command payloads and resource tables have released their references.
@@ -162,6 +171,9 @@ pub(crate) struct Device<B: NativeResources, D: Driver<B>> {
     /// Only a locally created test observer knows this allocation lifetime.
     #[cfg(any(test, feature = "test-support"))]
     alive: Rc<()>,
+    /// Only the next attempted reservation on this device consumes the injection.
+    #[cfg(all(test, feature = "glow", target_os = "linux"))]
+    next_reservation: Option<ReservationTest>,
     /// Native test readback before presentation.
     #[cfg(all(feature = "glow", any(test, feature = "test-support")))]
     last_pixels: Vec<u8>,
@@ -460,7 +472,7 @@ impl<B: NativeResources, D: Driver<B>> IRenderCompletion for Device<B, D> {
             self.collect_storage()?;
             group.ensure_open()?;
             let buffer = crate::gpu::resource::BufferObject::feedback(&group, self.resources.content_key()?, &data)?;
-            self.resources.register_buffer(self.identity.clone(), buffer)
+            self.reserve_and_register_buffer(buffer)
         })
     }
     fn store_feedback_result(
@@ -607,6 +619,32 @@ impl<B: NativeResources, D: Driver<B>> IRenderHost for Device<B, D> {
             self.render.begin_frame(frame)?;
             Ok(handle)
         })
+    }
+}
+
+#[cfg(all(test, feature = "glow", target_os = "linux"))]
+impl NativeDevice {
+    /// Reject a single reservation without poisoning the device for retry.
+    pub(crate) fn fail_next_reservation(&mut self) {
+        self.next_reservation = Some(ReservationTest::Fail);
+    }
+    /// Simulate controller closure inside a successful driver call.
+    pub(crate) fn close_after_reservation(&mut self, group: ComBox<IRenderResourceGroupAbi>) {
+        self.next_reservation = Some(ReservationTest::CloseAfterSuccess(group));
+    }
+    /// Reject the first table reservation after physical storage was created.
+    pub(crate) fn fail_next_buffer_registration(&mut self) {
+        self.resources.buffers.fail_next_reservation = true;
+    }
+    /// Reject the second table reservation for vertex storage.
+    pub(crate) fn fail_next_vertex_registration(&mut self) {
+        self.resources.fail_next_vertex_registration();
+    }
+    /// Retain only the account so a read neither keeps the controller open nor
+    /// collects released objects that the failed operation should have drained.
+    pub(crate) fn observe_charges(&self, resources: ComRef<'_, IRenderResourcesAbi>) -> impl Fn() -> (u32, u64) + use<> {
+        let account = self.resources.resource_group(resources).unwrap().account.clone();
+        move || (account.live_resources(), account.live_bytes())
     }
 }
 

@@ -1599,6 +1599,15 @@ if info.element_count != 0 {
 The new registration contains just the written prefix. It has Device
 updates and VERTEX usage. COPY_SRC is present only with `allow_transfers`.
 Zero records still have a stride and return `NC_E_NOT_FOUND` for a buffer.
+Before returning a buffer, the device reserves its full native capacity
+and rechecks that the originating group is open. Three captured `vec4`
+positions reserve a 48-byte vertex store. The first draw may upload those
+bytes into that store. Native reservation failure returns `RENDER_E_BACKEND`
+without a handle. A controller closed during a successful reservation
+returns `NC_E_DROPPED`. A failed registration releases its provisional
+owners. The completed stream remains available for retry while its group
+and device remain usable.
+
 Registration and store currently copy the completed bytes through charged
 host memory. `store_feedback_result(work, index, slot, dst, dst_offset)`
 requires `allow_transfers`, `write_resources` and a Device destination

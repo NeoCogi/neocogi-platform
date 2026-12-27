@@ -118,6 +118,12 @@ impl Account {
         Ok(ByteCharge { account: self.clone(), count })
     }
 
+    /// Count public resource charges without acquiring another registration.
+    #[cfg(all(test, feature = "glow", target_os = "linux"))]
+    pub(crate) fn live_resources(&self) -> u32 {
+        self.resources.get()
+    }
+
     /// Current version bytes, useful for host diagnostics and lifetime regressions.
     #[cfg(any(test, feature = "test-support"))]
     pub(crate) fn live_bytes(&self) -> u64 {

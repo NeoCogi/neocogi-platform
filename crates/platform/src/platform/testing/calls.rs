@@ -12,10 +12,20 @@ type LinkProgram = unsafe extern "system" fn(u32);
 pub(crate) struct Calls {
     /// Actual immutable buffer initialization calls.
     buffers: u64,
+    /// Full stores matching the three captured vec4 positions in the reservation test.
+    #[cfg(all(test, feature = "glow", target_os = "linux"))]
+    vertex_stores_48: u64,
     /// Actual image initialization/allocation calls, including the UI atlas.
     images: u64,
     /// Actual complete program links.
     links: u64,
+}
+#[cfg(all(test, feature = "glow", target_os = "linux"))]
+impl Calls {
+    /// Include both empty allocations and initialization with a payload.
+    pub(crate) fn vertex_stores_48(&self) -> u64 {
+        self.vertex_stores_48
+    }
 }
 thread_local! {
     /// Typed dispatch pointers follow SDL's current-thread context affinity.
@@ -34,6 +44,10 @@ unsafe extern "system" fn buffer(target: u32, size: isize, data: *const c_void, 
     COUNTS.with(|cell| {
         let mut value = cell.get();
         value.buffers += 1;
+        #[cfg(all(test, feature = "glow", target_os = "linux"))]
+        if target == glow::ARRAY_BUFFER && size == 48 {
+            value.vertex_stores_48 += 1;
+        }
         cell.set(value);
     });
     // SAFETY: The loader installs the exact typed function for the live owning context.

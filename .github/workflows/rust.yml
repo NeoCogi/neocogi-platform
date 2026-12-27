@@ -151,14 +151,14 @@ jobs:
         run: |
           cargo test --locked -p neocogi-render-gallery
           cargo test --locked -p neocogi-platform --no-default-features --features ${{ matrix.backend }},test-support,shader-python --lib --test compiler --test sexp_compiler --test python_compiler --test shader_targets --test shader_optimization
-          xvfb-run -a cargo test --locked -p neocogi-platform --no-default-features --features ${{ matrix.backend }},test-support,shader-python --lib \
+          xvfb-run -a cargo test --locked -p neocogi-platform --no-default-features --features ${{ matrix.backend }},test-support,shader-python --lib -- \
             surface_targets \
             unsubmitted_target_variants_release_the_source_and_all_charges \
             unsubmitted_variants_reuse_native_objects_and_reject_other_cores \
             exact_texel_reads_keep_coordinate_bounds_on_both_targets \
             indexed_textures_and_uniform_versions_execute_without_public_owners \
             indexed_texture_versions_and_unscaled_min_max_blending_reach_native_pixels \
-            -- --include-ignored --test-threads=1
+            --include-ignored --test-threads=1
           xvfb-run -a cargo test --locked -p neocogi-platform-examples --no-default-features --features static,${{ matrix.backend }},test-support --test gallery -- --include-ignored --test-threads=1
       - name: Pinned glTF example assets
         run: |

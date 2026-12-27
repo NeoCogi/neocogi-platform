@@ -129,6 +129,8 @@ impl NativeDevice {
             export: None,
             #[cfg(any(test, feature = "test-support"))]
             alive: Rc::new(()),
+            #[cfg(all(test, feature = "glow", target_os = "linux"))]
+            next_reservation: None,
             render: RenderState::new(),
             resources: ResourceManager::new(),
             driver,
