@@ -116,7 +116,7 @@ fn copy_snapshot(device: &mut ComBox<IRenderDeviceAbi>, group: &ComArc<IRenderRe
 fn exported_images_intersect_rights_and_copy_exact_native_revisions() {
     let _session = native_session();
     let mut native = window();
-    let mut device = &mut native.window.device;
+    let device = &mut native.window.device;
     let surface = device.create_surface(RenderSurfaceDesc::Image(EXTENT)).into_result().unwrap();
     let group = device
         .create_group(
@@ -156,7 +156,7 @@ fn exported_images_intersect_rights_and_copy_exact_native_revisions() {
     );
     let input = device.import_texture(r.as_com_ref(), image.as_com_ref()).unwrap();
     drop((image, bytes));
-    copy_snapshot(&mut device, &r, &input, F::Rgba8Unorm, &pixels);
+    copy_snapshot(device, &r, &input, F::Rgba8Unorm, &pixels);
 
     let caps = device.capabilities().into_result().unwrap();
     for (mask, format) in [(sample, F::Rgba8Unorm), (read, F::Rgba8Unorm), (both, F::Rgba8Unorm), (read, F::R32Uint)] {
@@ -183,7 +183,7 @@ fn exported_images_intersect_rights_and_copy_exact_native_revisions() {
         } else {
             RED
         };
-        submit(&mut device, &target, init, vec![], NC_OK);
+        submit(device, &target, init, vec![], NC_OK);
         let image = device
             .query_mut::<IRenderTargetsAbi>()
             .unwrap()
@@ -238,12 +238,12 @@ fn exported_images_intersect_rights_and_copy_exact_native_revisions() {
             .copy_within_texture_result(source.as_com_mut(), GpuTextureCopy { src: SLICE, dst: SLICE })
             .into_result()
             .unwrap();
-        wait(&mut device, &denied, RENDER_E_PERMISSION);
+        wait(device, &denied, RENDER_E_PERMISSION);
         let ComOption::Some(op) = &mut init.colors[0] else { unreachable!() };
         op.load = GpuLoad::DontCare;
-        submit(&mut device, &target, init, vec![], NC_OK);
+        submit(device, &target, init, vec![], NC_OK);
         if mask == both {
-            blit(&mut device, &target, &surface, SCALED, NC_OK);
+            blit(device, &target, &surface, SCALED, NC_OK);
             let snapshot = device.completed_image(surface.as_com_ref()).into_result().unwrap();
             assert_eq!(
                 device
@@ -258,7 +258,7 @@ fn exported_images_intersect_rights_and_copy_exact_native_revisions() {
         }
         drop((image, color, target));
         if mask.contains(read) {
-            copy_snapshot(&mut device, &r, &source, format, &expected.repeat(8));
+            copy_snapshot(device, &r, &source, format, &expected.repeat(8));
         } else {
             let denied = device
                 .query_mut::<IRenderTransferAbi>()
@@ -266,7 +266,7 @@ fn exported_images_intersect_rights_and_copy_exact_native_revisions() {
                 .read_texture_result(source.as_com_ref(), SLICE, PITCH)
                 .into_result()
                 .unwrap();
-            wait(&mut device, &denied, RENDER_E_PERMISSION);
+            wait(device, &denied, RENDER_E_PERMISSION);
         }
     }
 }

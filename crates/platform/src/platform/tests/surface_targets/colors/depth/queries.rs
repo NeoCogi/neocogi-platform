@@ -99,7 +99,7 @@ fn answer(device: &mut Device, work: &ComBox<IGpuSubmissionAbi>, block_index: u3
 fn replay_uses_stream_positions_and_counts_only_user_draws() {
     let _session = native_session();
     let mut native = window();
-    let mut device = &mut native.window.device;
+    let device = &mut native.window.device;
     let caps = device.capabilities().into_result().unwrap();
     let exact = caps.feature(GpuFeature::Occlusion).into_result().unwrap() == GpuSupport::Native;
     assert_eq!(caps.feature(GpuFeature::ConservativeOcclusion).into_result(), Ok(GpuSupport::Native));
@@ -116,7 +116,7 @@ fn replay_uses_stream_positions_and_counts_only_user_draws() {
     // Repeat the budget and callback lifetime checks on a window even
     // when this adapter offers no readable offscreen depth format.
     let framebuffer = device.create_surface(RenderSurfaceDesc::Framebuffer).into_result().unwrap();
-    replay(&mut device, &framebuffer, kind, true);
+    replay(device, &framebuffer, kind, true);
     let Some(depth) = depth else { return };
     let depth = device.query_mut::<IRenderTargetsAbi>().unwrap().create_attachment(depth).into_result().unwrap();
     let color = device
@@ -125,8 +125,8 @@ fn replay_uses_stream_positions_and_counts_only_user_draws() {
         .create_attachment(GpuAttachmentDesc::color(EXTENT))
         .into_result()
         .unwrap();
-    let target = select_depth(&mut device, &depth, Some(&color));
-    replay(&mut device, &target, kind, false);
+    let target = select_depth(device, &depth, Some(&color));
+    replay(device, &target, kind, false);
 }
 
 fn replay(device: &mut Device, target: &Surface, kind: GpuQuery, window: bool) {
@@ -193,11 +193,11 @@ fn replay(device: &mut Device, target: &Surface, kind: GpuQuery, window: bool) {
 fn window_results_share_completion_with_a_cropped_capture() {
     let _session = native_session();
     let mut native = window();
-    let mut device = &mut native.window.device;
+    let device = &mut native.window.device;
     let surface = device.create_surface(RenderSurfaceDesc::Framebuffer).into_result().unwrap();
-    let group = owner(&mut device, &surface);
+    let group = owner(device, &surface);
     let resources = group.resources().into_result().unwrap();
-    let blocks = stream(vec![record(&mut device, &resources, GpuQuery::AnySamplesPassedConservative)]);
+    let blocks = stream(vec![record(device, &resources, GpuQuery::AnySamplesPassedConservative)]);
     let old = RenderInfo {
         size: SIZE,
         invocation: 1,
@@ -220,9 +220,9 @@ fn window_results_share_completion_with_a_cropped_capture() {
     };
     let work = device.submit_window_result(pass, blocks.as_com_ref(), crop).into_result().unwrap();
     drop(blocks);
-    wait(&mut device, &work, NC_OK);
-    assert_eq!(answer(&mut device, &work, 0, 0), Ok(1));
-    assert_eq!(answer(&mut device, &work, 0, 2), Ok(0));
+    wait(device, &work, NC_OK);
+    assert_eq!(answer(device, &work, 0, 0), Ok(1));
+    assert_eq!(answer(device, &work, 0, 2), Ok(0));
     if capture != GpuSupport::Unsupported {
         let mut pixels = NcOutputBuffer::new();
         device
@@ -233,7 +233,7 @@ fn window_results_share_completion_with_a_cropped_capture() {
             .unwrap();
         assert_eq!(pixels.as_slice(), RED.repeat(8));
     }
-    assert_eq!(answer(&mut device, &work, 0, 0), Ok(1));
+    assert_eq!(answer(device, &work, 0, 0), Ok(1));
 }
 
 /// The independent public fence may complete before the driver has collected
@@ -246,14 +246,14 @@ fn queried_windows_collect_native_storage_before_new_reservations() {
     let _session = native_session();
     let _scope = WindowScope::start();
     let mut native = window();
-    let mut device = &mut native.window.device;
+    let device = &mut native.window.device;
     let surface = device.create_surface(RenderSurfaceDesc::Framebuffer).into_result().unwrap();
-    let group = owner(&mut device, &surface);
+    let group = owner(device, &surface);
     let resources = group.resources().into_result().unwrap();
     let stream = ComArc::<IRenderStreamAbi>::new(Repeat {
         release: Default::default(),
-        clear: clear_block(&mut device, &resources, FULL, 0xff000000),
-        test: record(&mut device, &resources, GpuQuery::AnySamplesPassed),
+        clear: clear_block(device, &resources, FULL, 0xff000000),
+        test: record(device, &resources, GpuQuery::AnySamplesPassed),
     });
     let issue = |host: &mut Device| {
         host.submit_window_result(GpuPassInfo::window(SIZE, 2, 2, [0.; 4]), stream.as_com_ref(), ComOption::None)
@@ -261,8 +261,8 @@ fn queried_windows_collect_native_storage_before_new_reservations() {
             .unwrap()
     };
     WINDOW_PROBE.with_borrow_mut(|p| p.as_mut().unwrap().defer_retirement = true);
-    let first = issue(&mut device);
-    wait(&mut device, &first, NC_OK);
+    let first = issue(device);
+    wait(device, &first, NC_OK);
     WINDOW_PROBE.with_borrow_mut(|p| {
         let p = p.as_mut().unwrap();
         p.defer_retirement = false;
@@ -270,13 +270,13 @@ fn queried_windows_collect_native_storage_before_new_reservations() {
     });
     // The first receipt also exhausts the query count. Retire before
     // checking that limit and acquire nothing if observation fails.
-    let failed = issue(&mut device);
-    wait(&mut device, &failed, RENDER_E_BACKEND);
+    let failed = issue(device);
+    wait(device, &failed, RENDER_E_BACKEND);
     WINDOW_PROBE.with_borrow(|p| {
         let p = p.as_ref().unwrap();
         assert_eq!((p.acquires, p.retirement_errors), (1, 1));
     });
     drop(first);
-    let next = issue(&mut device);
-    wait(&mut device, &next, NC_OK);
+    let next = issue(device);
+    wait(device, &next, NC_OK);
 }

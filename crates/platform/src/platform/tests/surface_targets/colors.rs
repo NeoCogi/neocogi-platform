@@ -138,17 +138,17 @@ fn limit(device: &mut ComBox<IRenderDeviceAbi>) -> u32 {
 fn every_color_mask_preserves_location_order_and_independent_loads() {
     let _session = native_session();
     let mut native = window();
-    let mut device = &mut native.window.device;
-    let colors = attachments(&mut device);
-    let n = limit(&mut device);
+    let device = &mut native.window.device;
+    let colors = attachments(device);
+    let n = limit(device);
     for mask in 1u8..(1 << n) {
-        let surface = select(&mut device, &colors, mask);
-        submit(&mut device, &surface, pass(mask, 0), vec![], NC_OK);
+        let surface = select(device, &colors, mask);
+        submit(device, &surface, pass(mask, 0), vec![], NC_OK);
         for (slot, color) in COLORS.iter().enumerate() {
             if mask & (1 << slot) == 0 {
-                read(&mut device, &surface, slot as u32, NC_E_INVALID_ARG);
+                read(device, &surface, slot as u32, NC_E_INVALID_ARG);
             } else {
-                assert_eq!(read(&mut device, &surface, slot as u32, NC_OK), [*color; 8]);
+                assert_eq!(read(device, &surface, slot as u32, NC_OK), [*color; 8]);
             }
         }
         let mut mixed = pass(mask, 0b1010);
@@ -159,11 +159,11 @@ fn every_color_mask_preserves_location_order_and_independent_loads() {
                 op.load = GpuLoad::DontCare;
             }
         }
-        submit(&mut device, &surface, mixed, vec![], NC_OK);
+        submit(device, &surface, mixed, vec![], NC_OK);
         for (slot, color) in COLORS.iter().enumerate() {
             if mask & (1 << slot) != 0 {
                 let expected = if slot % 2 == 0 { [0; 4] } else { *color };
-                assert_eq!(read(&mut device, &surface, slot as u32, NC_OK), [expected; 8]);
+                assert_eq!(read(device, &surface, slot as u32, NC_OK), [expected; 8]);
             }
         }
     }
@@ -227,12 +227,12 @@ fn draw(host: &mut IRenderDeviceWrapper, resources: &ComArc<IRenderResourcesAbi>
 fn sparse_shader_draws_and_regional_clears_preserve_other_locations() {
     let _session = native_session();
     let mut native = window();
-    let mut device = &mut native.window.device;
-    if limit(&mut device) < 3 {
+    let device = &mut native.window.device;
+    if limit(device) < 3 {
         return;
     }
-    let colors = attachments(&mut device);
-    let surface = select(&mut device, &colors, 5);
+    let colors = attachments(device);
+    let surface = select(device, &colors, 5);
     let mut group = |color_slots| {
         device
             .create_group(
@@ -245,17 +245,17 @@ fn sparse_shader_draws_and_regional_clears_preserve_other_locations() {
     assert_eq!(group(7).err(), Some(NC_E_INVALID_ARG));
     let limited = group(1).unwrap();
     let full = group(5).unwrap();
-    draw(&mut device, &limited.resources().into_result().unwrap(), true, RENDER_E_PERMISSION);
+    draw(device, &limited.resources().into_result().unwrap(), true, RENDER_E_PERMISSION);
     let resources = full.resources().into_result().unwrap();
-    let both = draw(&mut device, &resources, true, NC_OK).unwrap();
-    submit(&mut device, &surface, pass(5, 0), vec![both], NC_OK);
-    assert_eq!(read(&mut device, &surface, 0, NC_OK), [WHITE; 8]);
-    assert_eq!(read(&mut device, &surface, 2, NC_OK), [GREEN; 8]);
-    let second = draw(&mut device, &resources, false, NC_OK).unwrap();
-    let clear = clear_block(&mut device, &resources, Rect { width: 2, ..FULL }, u32::from_le_bytes(BLUE));
-    submit(&mut device, &surface, pass(5, 5), vec![second, clear], NC_OK);
-    assert_eq!(read(&mut device, &surface, 0, NC_OK), [BLUE, BLUE, WHITE, WHITE, BLUE, BLUE, WHITE, WHITE]);
-    assert_eq!(read(&mut device, &surface, 2, NC_OK), [RED; 8]);
+    let both = draw(device, &resources, true, NC_OK).unwrap();
+    submit(device, &surface, pass(5, 0), vec![both], NC_OK);
+    assert_eq!(read(device, &surface, 0, NC_OK), [WHITE; 8]);
+    assert_eq!(read(device, &surface, 2, NC_OK), [GREEN; 8]);
+    let second = draw(device, &resources, false, NC_OK).unwrap();
+    let clear = clear_block(device, &resources, Rect { width: 2, ..FULL }, u32::from_le_bytes(BLUE));
+    submit(device, &surface, pass(5, 5), vec![second, clear], NC_OK);
+    assert_eq!(read(device, &surface, 0, NC_OK), [BLUE, BLUE, WHITE, WHITE, BLUE, BLUE, WHITE, WHITE]);
+    assert_eq!(read(device, &surface, 2, NC_OK), [RED; 8]);
 
     // The source and destination select different locations on the same target.
     let blit = GpuBlit {
@@ -273,10 +273,10 @@ fn sparse_shader_draws_and_regional_clears_preserve_other_locations() {
         .blit_result(surface.as_com_ref(), surface.as_com_ref(), blit)
         .into_result()
         .unwrap();
-    wait(&mut device, &work, NC_OK);
-    assert_eq!(read(&mut device, &surface, 0, NC_OK), [RED; 8]);
+    wait(device, &work, NC_OK);
+    assert_eq!(read(device, &surface, 0, NC_OK), [RED; 8]);
     let work = device.blit_window_result(surface.as_com_ref(), blit).into_result().unwrap();
-    wait(&mut device, &work, NC_OK);
+    wait(device, &work, NC_OK);
 }
 
 #[test]
@@ -284,15 +284,15 @@ fn sparse_shader_draws_and_regional_clears_preserve_other_locations() {
 fn a_busy_last_color_or_discard_never_partially_advances_a_pass() {
     let _session = native_session();
     let mut native = window();
-    let mut device = &mut native.window.device;
-    if limit(&mut device) < 4 {
+    let device = &mut native.window.device;
+    if limit(device) < 4 {
         return;
     }
-    let colors = attachments(&mut device);
-    let surface = select(&mut device, &colors, 9);
+    let colors = attachments(device);
+    let surface = select(device, &colors, 9);
     let mut held = Vec::new();
     for _ in 0..3 {
-        submit(&mut device, &surface, pass(9, 0), vec![], NC_OK);
+        submit(device, &surface, pass(9, 0), vec![], NC_OK);
         held.push(
             device
                 .query_mut::<IRenderTargetsAbi>()
@@ -307,15 +307,15 @@ fn a_busy_last_color_or_discard_never_partially_advances_a_pass() {
     first.clear = GpuClearColor::Float([0., 1., 0., 1.]);
     let ComOption::Some(last) = &mut update.colors[3] else { unreachable!() };
     last.store = GpuStore::Discard;
-    submit(&mut device, &surface, update, vec![], RENDER_E_BUSY);
-    assert_eq!(read(&mut device, &surface, 0, NC_OK), [RED; 8]);
-    assert_eq!(read(&mut device, &surface, 3, NC_OK), [WHITE; 8]);
+    submit(device, &surface, update, vec![], RENDER_E_BUSY);
+    assert_eq!(read(device, &surface, 0, NC_OK), [RED; 8]);
+    assert_eq!(read(device, &surface, 3, NC_OK), [WHITE; 8]);
     held.remove(0);
-    submit(&mut device, &surface, update, vec![], NC_OK);
-    assert_eq!(read(&mut device, &surface, 0, NC_OK), [GREEN; 8]);
-    read(&mut device, &surface, 3, neocogi_com_sdk::NC_E_NOT_FOUND);
-    submit(&mut device, &surface, pass(9, 8), vec![], RENDER_E_STATE);
-    assert_eq!(read(&mut device, &surface, 0, NC_OK), [GREEN; 8]);
+    submit(device, &surface, update, vec![], NC_OK);
+    assert_eq!(read(device, &surface, 0, NC_OK), [GREEN; 8]);
+    read(device, &surface, 3, neocogi_com_sdk::NC_E_NOT_FOUND);
+    submit(device, &surface, pass(9, 8), vec![], RENDER_E_STATE);
+    assert_eq!(read(device, &surface, 0, NC_OK), [GREEN; 8]);
 }
 
 use crate::render::abi::{encode_pixels, PixelSlice, GpuTextureClass as Class, GpuTextureFormat as F};
@@ -358,7 +358,7 @@ fn check_texels(device: &mut ComBox<IRenderDeviceAbi>, surface: &ComArc<IRenderS
 fn color_formats_preserve_clear_load_and_export_bytes() {
     let _session = native_session();
     let mut native = window();
-    let mut device = &mut native.window.device;
+    let device = &mut native.window.device;
     let caps = device.capabilities().into_result().unwrap();
     let mut count = 0;
     for tag in 0..=F::Stencil8.0 {
@@ -415,10 +415,10 @@ fn color_formats_preserve_clear_load_and_export_bytes() {
         };
         op.clear = clear;
         encode_pixels(lanes, format, &mut pixel).unwrap();
-        submit(&mut device, &surface, first, vec![], NC_OK);
-        check_texels(&mut device, &surface, 0, &pixel);
-        submit(&mut device, &surface, pass(1, 1), vec![], NC_OK);
-        check_texels(&mut device, &surface, 0, &pixel);
+        submit(device, &surface, first, vec![], NC_OK);
+        check_texels(device, &surface, 0, &pixel);
+        submit(device, &surface, pass(1, 1), vec![], NC_OK);
+        check_texels(device, &surface, 0, &pixel);
         let (export, meta) = {
             let mut targets = device.query_mut::<IRenderTargetsAbi>().unwrap();
             let image = targets.completed_attachment(color.as_com_ref()).into_result().unwrap();
@@ -430,15 +430,15 @@ fn color_formats_preserve_clear_load_and_export_bytes() {
             .import_texture(group.resources().into_result().unwrap().as_com_ref(), export.as_com_ref())
             .unwrap();
         assert_eq!(device.texture_info(imported.as_com_ref()).into_result(), Ok(meta));
-        let dest = color_target(&mut device, format);
+        let dest = color_target(device, format);
         let can_blit = support.blit_src != GpuSupport::Unsupported && support.blit_dst != GpuSupport::Unsupported;
         let expected = if can_blit { NC_OK } else { RENDER_E_UNSUPPORTED };
-        blit(&mut device, &surface, &dest, SCALED, expected);
+        blit(device, &surface, &dest, SCALED, expected);
         if can_blit {
-            check_texels(&mut device, &dest, 0, &pixel);
+            check_texels(device, &dest, 0, &pixel);
             if info.class != Class::Float {
-                blit(&mut device, &surface, &dest, GpuBlit { filter: GpuFilter::Linear, ..SCALED }, NC_E_INVALID_ARG);
-                check_texels(&mut device, &dest, 0, &pixel);
+                blit(device, &surface, &dest, GpuBlit { filter: GpuFilter::Linear, ..SCALED }, NC_E_INVALID_ARG);
+                check_texels(device, &dest, 0, &pixel);
             }
         }
     }
@@ -533,9 +533,9 @@ fn picking_block(
 fn mixed_colors_blend_only_the_normalized_result_and_reuse_an_integer_snapshot() {
     let _session = native_session();
     let mut native = window();
-    let mut device = &mut native.window.device;
+    let device = &mut native.window.device;
     let caps = device.capabilities().into_result().unwrap();
-    if limit(&mut device) < 4 || caps.feature(GpuFeature::MixedAttachmentBlend).into_result().unwrap() == GpuSupport::Unsupported {
+    if limit(device) < 4 || caps.feature(GpuFeature::MixedAttachmentBlend).into_result().unwrap() == GpuSupport::Unsupported {
         return;
     }
     if [F::R32Uint, F::R16Sint]
@@ -544,13 +544,13 @@ fn mixed_colors_blend_only_the_normalized_result_and_reuse_an_integer_snapshot()
     {
         return;
     }
-    let mut colors = attachments(&mut device);
+    let mut colors = attachments(device);
     for (index, format) in [(2, F::R32Uint), (3, F::R16Sint)] {
         let mut desc = GpuAttachmentDesc::color(EXTENT);
         desc.texture.format = format;
         colors[index] = device.query_mut::<IRenderTargetsAbi>().unwrap().create_attachment(desc).into_result().unwrap();
     }
-    let surface = select(&mut device, &colors, 13);
+    let surface = select(device, &colors, 13);
     let group = device
         .create_group(
             Default::default(),
@@ -561,33 +561,33 @@ fn mixed_colors_blend_only_the_normalized_result_and_reuse_an_integer_snapshot()
         .unwrap();
     let resources = group.resources().into_result().unwrap();
     // A floating shader may not write an integer target.
-    draw(&mut device, &resources, true, RENDER_E_UNSUPPORTED);
-    let block = picking_block(&mut device, &resources, None);
+    draw(device, &resources, true, RENDER_E_UNSUPPORTED);
+    let block = picking_block(device, &resources, None);
     let mut first = pass(13, 0);
-    submit(&mut device, &surface, first, vec![], NC_E_INVALID_ARG);
+    submit(device, &surface, first, vec![], NC_E_INVALID_ARG);
     let ComOption::Some(id) = &mut first.colors[2] else { unreachable!() };
     id.clear = GpuClearColor::Uint([17; 4]);
     let ComOption::Some(value) = &mut first.colors[3] else { unreachable!() };
     value.clear = GpuClearColor::Sint([2; 4]);
-    submit(&mut device, &surface, first, vec![block], NC_OK);
-    check_texels(&mut device, &surface, 0, &[255, 255, 0, 255]);
-    check_texels(&mut device, &surface, 2, &[0xdd, 0xcc, 0xbb, 0xaa]);
-    check_texels(&mut device, &surface, 3, &(-123i16).to_le_bytes());
+    submit(device, &surface, first, vec![block], NC_OK);
+    check_texels(device, &surface, 0, &[255, 255, 0, 255]);
+    check_texels(device, &surface, 2, &[0xdd, 0xcc, 0xbb, 0xaa]);
+    check_texels(device, &surface, 3, &(-123i16).to_le_bytes());
     let snapshot = device
         .query_mut::<IRenderTargetsAbi>()
         .unwrap()
         .completed_attachment(colors[2].as_com_ref())
         .into_result()
         .unwrap();
-    let copy = picking_block(&mut device, &resources, Some(&snapshot));
+    let copy = picking_block(device, &resources, Some(&snapshot));
     drop(snapshot);
-    submit(&mut device, &surface, first, vec![], NC_OK);
-    check_texels(&mut device, &surface, 2, &17u32.to_le_bytes());
-    let clear = clear_block(&mut device, &resources, Rect { width: 2, ..FULL }, u32::from_le_bytes(BLUE));
-    submit(&mut device, &surface, pass(13, 13), vec![copy, clear], NC_OK);
-    assert_eq!(read(&mut device, &surface, 0, NC_OK), [BLUE, BLUE, RED, RED, BLUE, BLUE, RED, RED]);
-    check_texels(&mut device, &surface, 2, &[0xdd, 0xcc, 0xbb, 0xaa]);
-    check_texels(&mut device, &surface, 3, &2i16.to_le_bytes());
+    submit(device, &surface, first, vec![], NC_OK);
+    check_texels(device, &surface, 2, &17u32.to_le_bytes());
+    let clear = clear_block(device, &resources, Rect { width: 2, ..FULL }, u32::from_le_bytes(BLUE));
+    submit(device, &surface, pass(13, 13), vec![copy, clear], NC_OK);
+    assert_eq!(read(device, &surface, 0, NC_OK), [BLUE, BLUE, RED, RED, BLUE, BLUE, RED, RED]);
+    check_texels(device, &surface, 2, &[0xdd, 0xcc, 0xbb, 0xaa]);
+    check_texels(device, &surface, 3, &2i16.to_le_bytes());
 }
 
 /// A reflected twofold expansion from the source's right half.
@@ -634,7 +634,7 @@ fn blit(device: &mut ComBox<IRenderDeviceAbi>, source: &ComArc<IRenderSurfaceAbi
 fn blit_converts_channels_within_one_color_class_and_preserves_partial_writes() {
     let _session = native_session();
     let mut native = window();
-    let mut device = &mut native.window.device;
+    let device = &mut native.window.device;
     let caps = device.capabilities().into_result().unwrap();
     let mut tested = 0;
     for (from, to, clear, result) in [
@@ -652,26 +652,26 @@ fn blit_converts_channels_within_one_color_class_and_preserves_partial_writes() 
             continue;
         }
         tested += 1;
-        let src = color_target(&mut device, from);
-        let dst = color_target(&mut device, to);
+        let src = color_target(device, from);
+        let dst = color_target(device, to);
         let mut init = pass(1, 0);
         let ComOption::Some(op) = &mut init.colors[0] else { unreachable!() };
         op.clear = clear;
-        submit(&mut device, &src, init, vec![], NC_OK);
+        submit(device, &src, init, vec![], NC_OK);
         let left = Rect { width: 2, ..FULL };
         let linear = if from == F::R8Unorm { GpuFilter::Linear } else { GpuFilter::Nearest };
-        blit(&mut device, &src, &dst, GpuBlit { dst_rect: left, filter: linear, ..SCALED }, NC_OK);
+        blit(device, &src, &dst, GpuBlit { dst_rect: left, filter: linear, ..SCALED }, NC_OK);
         let zero = [0; 4];
         let half = [result, result, zero, zero, result, result, zero, zero];
-        assert_eq!(read(&mut device, &dst, 0, NC_OK), half);
+        assert_eq!(read(device, &dst, 0, NC_OK), half);
         if from != F::R8Unorm && support(F::Rgba8Unorm).blit_src != GpuSupport::Unsupported {
-            let float = color_target(&mut device, F::Rgba8Unorm);
-            submit(&mut device, &float, pass(1, 0), vec![], NC_OK);
-            blit(&mut device, &float, &dst, SCALED, NC_E_INVALID_ARG);
-            assert_eq!(read(&mut device, &dst, 0, NC_OK), half);
+            let float = color_target(device, F::Rgba8Unorm);
+            submit(device, &float, pass(1, 0), vec![], NC_OK);
+            blit(device, &float, &dst, SCALED, NC_E_INVALID_ARG);
+            assert_eq!(read(device, &dst, 0, NC_OK), half);
         }
         blit(
-            &mut device,
+            device,
             &dst,
             &dst,
             GpuBlit {
@@ -681,7 +681,7 @@ fn blit_converts_channels_within_one_color_class_and_preserves_partial_writes() 
             },
             NC_OK,
         );
-        assert_eq!(read(&mut device, &dst, 0, NC_OK), [result; 8]);
+        assert_eq!(read(device, &dst, 0, NC_OK), [result; 8]);
     }
     eprintln!("tested {tested} cross-format blits");
 }
@@ -693,7 +693,7 @@ fn blit_converts_channels_within_one_color_class_and_preserves_partial_writes() 
 fn nearest_blit_does_not_leak_the_adjacent_id_at_large_coordinates() {
     let _session = native_session();
     let mut native = window();
-    let mut device = &mut native.window.device;
+    let device = &mut native.window.device;
     let caps = device.capabilities().into_result().unwrap();
     let limits = caps.limits().into_result().unwrap();
     if limits.max_render_width.min(limits.max_2d) < 8192 {
@@ -709,16 +709,16 @@ fn nearest_blit_does_not_leak_the_adjacent_id_at_large_coordinates() {
         if row.blit_src == GpuSupport::Unsupported || row.blit_dst == GpuSupport::Unsupported {
             continue;
         }
-        let seed = color_target(&mut device, format);
-        let src = sized_color(&mut device, format, size(4098));
-        let dst = sized_color(&mut device, format, size(8192));
+        let seed = color_target(device, format);
+        let src = sized_color(device, format, size(4098));
+        let dst = sized_color(device, format, size(8192));
         let mut init = pass(1, 0);
         let ComOption::Some(op) = &mut init.colors[0] else { unreachable!() };
         op.clear = clear;
-        submit(&mut device, &seed, init, vec![], NC_OK);
+        submit(device, &seed, init, vec![], NC_OK);
         let selected = rect(4096, 1);
         blit(
-            &mut device,
+            device,
             &seed,
             &src,
             GpuBlit {
@@ -730,7 +730,7 @@ fn nearest_blit_does_not_leak_the_adjacent_id_at_large_coordinates() {
         );
         for flip_x in [false, true] {
             blit(
-                &mut device,
+                device,
                 &src,
                 &dst,
                 GpuBlit {
@@ -752,7 +752,7 @@ fn nearest_blit_does_not_leak_the_adjacent_id_at_large_coordinates() {
                 )
                 .into_result()
                 .unwrap();
-            wait(&mut device, &work, NC_OK);
+            wait(device, &work, NC_OK);
             let mut out = NcOutputBuffer::new();
             device
                 .query_mut::<IRenderCompletionAbi>()
@@ -771,8 +771,8 @@ fn nearest_blit_does_not_leak_the_adjacent_id_at_large_coordinates() {
 fn three_queued_texture_revisions_keep_their_pitched_readbacks() {
     let _session = native_session();
     let mut native = window();
-    let mut device = &mut native.window.device;
-    let target = color_target(&mut device, F::Rgba8Unorm);
+    let device = &mut native.window.device;
+    let target = color_target(device, F::Rgba8Unorm);
     let group = device
         .create_group(
             RenderGroupLimits { transfer_bytes: 64, ..Default::default() },
@@ -785,12 +785,12 @@ fn three_queued_texture_revisions_keep_their_pitched_readbacks() {
         .into_result()
         .unwrap();
     let resources = group.resources().into_result().unwrap();
-    let versions = crate::gpu::testing::transfers::issue(&mut device, &resources);
+    let versions = crate::gpu::testing::transfers::issue(device, &resources);
     for version in versions.into_iter().rev() {
-        wait(&mut device, &version.read, NC_OK);
+        wait(device, &version.read, NC_OK);
         if let Some(copy) = &version.copy {
-            wait(&mut device, copy, NC_OK);
+            wait(device, copy, NC_OK);
         }
-        version.check(&mut device);
+        version.check(device);
     }
 }

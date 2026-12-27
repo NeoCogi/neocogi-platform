@@ -120,7 +120,7 @@ fn vulkan_com_window_prepares_the_selected_generation_and_retries_only_before_is
     let events = object.sdl().host.clone();
     // SAFETY: this fixture called the built-in constructor in this binary.
     let probe = unsafe { testing::NativeProbe::observe(&mut object.device) };
-    let mut device = &mut object.device;
+    let device = &mut object.device;
     let window = device.extent().into_result().unwrap();
     let surface = device.create_surface(RenderSurfaceDesc::Framebuffer).into_result().unwrap();
     let group = device
@@ -150,7 +150,7 @@ fn vulkan_com_window_prepares_the_selected_generation_and_retries_only_before_is
         ComArc::<IRenderStreamAbi>::new(Stream { block, resize })
     };
     let old = window.size().into_result().unwrap();
-    let previous = make_stream(&mut device, old, None);
+    let previous = make_stream(device, old, None);
     let info = RenderInfo {
         size: old,
         clear: 0xff111111,
@@ -174,13 +174,13 @@ fn vulkan_com_window_prepares_the_selected_generation_and_retries_only_before_is
         };
         format
     };
-    let first_format = presentation(&mut device);
+    let first_format = presentation(device);
     let resize = Rc::new(Resize {
         native: RefCell::new(native.clone()),
         window: window.clone(),
         observed: Cell::new(None),
     });
-    let resizing = make_stream(&mut device, old, Some(resize.clone()));
+    let resizing = make_stream(device, old, Some(resize.clone()));
     let stale = device.render_window(RenderInfo { invocation: 2, ..info }, resizing.as_com_ref()).unwrap_err();
     let current = window.size().into_result().unwrap();
     assert_ne!(old, current);
@@ -194,7 +194,7 @@ fn vulkan_com_window_prepares_the_selected_generation_and_retries_only_before_is
         probe.exclude_format = Some(format);
     });
 
-    let next = make_stream(&mut device, current, None);
+    let next = make_stream(device, current, None);
     let info = RenderInfo { size: current, invocation: 3, ..info };
     device.render_window(info, next.as_com_ref()).unwrap();
     WINDOW_PROBE.with_borrow_mut(|slot| {
@@ -206,14 +206,14 @@ fn vulkan_com_window_prepares_the_selected_generation_and_retries_only_before_is
         probe.reject_present = true;
     });
 
-    assert_ne!(presentation(&mut device), first_format);
+    assert_ne!(presentation(device), first_format);
 
     let rejected = device.render_window(RenderInfo { invocation: 4, ..info }, next.as_com_ref()).unwrap_err();
     assert_eq!(rejected.status, RENDER_E_BACKEND);
     assert!(rejected.message.contains("Vulkan presentation rejected an out-of-date swapchain"));
     WINDOW_PROBE.with_borrow(|slot| assert_eq!(slot.as_ref().unwrap().formats.len(), 3));
     let current = window.size().into_result().unwrap();
-    let retry = make_stream(&mut device, current, None);
+    let retry = make_stream(device, current, None);
     // Finish through both slots, including the one used by the rejected call.
     for invocation in [5, 6] {
         device

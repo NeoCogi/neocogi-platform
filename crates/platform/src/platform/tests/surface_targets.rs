@@ -175,7 +175,7 @@ fn framebuffer_views_and_image_targets_select_actual_surfaces_without_ui_roles()
     let mut native = window();
     let window = native.window.device.extent().into_result().unwrap();
     let probe = native.probe;
-    let mut device = &mut native.window.device;
+    let device = &mut native.window.device;
     let framebuffer = device.create_surface(RenderSurfaceDesc::Framebuffer).into_result().unwrap();
     assert_eq!(framebuffer.kind().into_result().unwrap(), RenderSurfaceKind::Framebuffer);
     assert_eq!(
@@ -201,13 +201,13 @@ fn framebuffer_views_and_image_targets_select_actual_surfaces_without_ui_roles()
         .unwrap();
     let blocks = stream(vec![
         clear_block(
-            &mut device,
+            device,
             &first.resources().into_result().unwrap(),
             Rect { x: 0, y: 0, width: 32, height: 64 },
             0xff0000ff,
         ),
         clear_block(
-            &mut device,
+            device,
             &second.resources().into_result().unwrap(),
             Rect { x: 8, y: 8, width: 16, height: 16 },
             0xffff0000,
@@ -228,10 +228,10 @@ fn framebuffer_views_and_image_targets_select_actual_surfaces_without_ui_roles()
     #[cfg(feature = "glow")]
     {
         assert_eq!(SWAPS.get(), before + 1);
-        assert_eq!(pixel(&mut device, &probe, 4, 32), [255, 0, 0, 255]);
-        assert_eq!(pixel(&mut device, &probe, 12, 12), [0, 0, 255, 255]);
+        assert_eq!(pixel(device, &probe, 4, 32), [255, 0, 0, 255]);
+        assert_eq!(pixel(device, &probe, 12, 12), [0, 0, 255, 255]);
         assert_eq!(
-            pixel(&mut device, &probe, 50, 32),
+            pixel(device, &probe, 50, 32),
             [0, 255, 0, 255],
             "view clears preserve the rest of the enclosing framebuffer"
         );
@@ -260,13 +260,13 @@ fn framebuffer_views_and_image_targets_select_actual_surfaces_without_ui_roles()
         .unwrap();
     let image_blocks = stream(vec![
         clear_block(
-            &mut device,
+            device,
             &first_image_group.resources().into_result().unwrap(),
             Rect { x: 0, y: 0, width: 16, height: 32 },
             0xff0000ff,
         ),
         clear_block(
-            &mut device,
+            device,
             &second_image_group.resources().into_result().unwrap(),
             Rect { x: 4, y: 4, width: 8, height: 8 },
             0xffff0000,
@@ -311,7 +311,7 @@ fn framebuffer_views_and_image_targets_select_actual_surfaces_without_ui_roles()
             .into_result()
             .unwrap()
     };
-    let original = capture(&mut device);
+    let original = capture(device);
     let old_identity = identity(&old);
     // A group cannot substitute another image merely because its size and device match.
     let other = device.create_surface(RenderSurfaceDesc::Image(extent)).into_result().unwrap();
@@ -367,7 +367,7 @@ fn framebuffer_views_and_image_targets_select_actual_surfaces_without_ui_roles()
         .unwrap();
     assert_ne!(old_identity, identity(&device.completed_image(image.as_com_ref(),).into_result().unwrap()));
     assert_eq!(old.size().into_result().unwrap(), extent);
-    let picture = stream(vec![image_block(&mut device, &first.resources().into_result().unwrap(), &old)]);
+    let picture = stream(vec![image_block(device, &first.resources().into_result().unwrap(), &old)]);
     device
         .render_window(
             RenderInfo {
@@ -382,10 +382,10 @@ fn framebuffer_views_and_image_targets_select_actual_surfaces_without_ui_roles()
         .unwrap();
     #[cfg(feature = "glow")]
     {
-        assert_eq!(pixel(&mut device, &probe, 4, 32), [255, 0, 0, 255]);
-        assert_eq!(pixel(&mut device, &probe, 12, 12), [0, 0, 255, 255]);
+        assert_eq!(pixel(device, &probe, 4, 32), [255, 0, 0, 255]);
+        assert_eq!(pixel(device, &probe, 12, 12), [0, 0, 255, 255]);
         assert_eq!(
-            pixel(&mut device, &probe, 50, 32),
+            pixel(device, &probe, 50, 32),
             [0, 255, 0, 255],
             "the previous immutable image survives a later yellow image render"
         );
@@ -393,7 +393,7 @@ fn framebuffer_views_and_image_targets_select_actual_surfaces_without_ui_roles()
     device.resize(image.as_com_ref(), Size { width: 16, height: 16 }).into_result().unwrap();
     {
         use crate::render::abi::*;
-        assert_eq!(capture(&mut device).status().into_result(), Ok(RENDER_E_STATE.code()));
+        assert_eq!(capture(device).status().into_result(), Ok(RENDER_E_STATE.code()));
         let mut completion = device.query_mut::<IRenderCompletionAbi>().unwrap();
         assert_eq!(completion.wait(original.as_com_ref(), 5_000_000_000).into_result(), Ok(GpuCompletion::Complete));
         let mut output = neocogi_com_sdk::NcOutputBuffer::new();
@@ -521,7 +521,7 @@ impl IRenderStream for ClosingStream {
 fn image_submission_rechecks_group_closure_after_the_final_stream_callback() {
     let _session = native_session();
     let mut native = window();
-    let mut device = &mut native.window.device;
+    let device = &mut native.window.device;
     let image = device.create_surface(RenderSurfaceDesc::Image(SIZE)).into_result().unwrap();
     let first = device
         .create_group(Default::default(), image.as_com_ref(), color_permissions())
@@ -538,8 +538,8 @@ fn image_submission_rechecks_group_closure_after_the_final_stream_callback() {
         height: SIZE.height,
     };
     let blocks = vec![
-        clear_block(&mut device, &first.resources().into_result().unwrap(), bounds, 0xff0000ff),
-        clear_block(&mut device, &second.resources().into_result().unwrap(), bounds, 0xffff0000),
+        clear_block(device, &first.resources().into_result().unwrap(), bounds, 0xff0000ff),
+        clear_block(device, &second.resources().into_result().unwrap(), bounds, 0xffff0000),
     ];
     device
         .render_image(image.as_com_ref(), RenderInfo { block_count: 0, ..info() }, stream(Vec::new()).as_com_ref())
@@ -558,7 +558,7 @@ fn image_submission_rechecks_group_closure_after_the_final_stream_callback() {
         identity(&device.completed_image(image.as_com_ref(),).into_result().unwrap())
     );
     // The other group and the surface remain usable after the failed frame.
-    let valid = stream(vec![clear_block(&mut device, &second.resources().into_result().unwrap(), bounds, 0xff00ffff)]);
+    let valid = stream(vec![clear_block(device, &second.resources().into_result().unwrap(), bounds, 0xff00ffff)]);
     device
         .render_image(image.as_com_ref(), info(), valid.as_com_ref())
         .map_err(|error| error.status)
@@ -579,9 +579,9 @@ fn glow_image_publication_requires_successful_finish_retirement() {
 
     let _session = native_session();
     let mut _window = PlatformObject::new().window("COM GL retirement", SIZE).unwrap();
-    let mut device = &mut _window.device;
+    let device = &mut _window.device;
     // SAFETY: this fixture called the built-in constructor in this binary.
-    let probe = unsafe { testing::NativeProbe::observe(&mut device) };
+    let probe = unsafe { testing::NativeProbe::observe(device) };
     let core = probe.local(device.as_com_mut()).unwrap().physical().clone();
     let size = Size { width: 4, height: 4 };
     let image = device.create_surface(RenderSurfaceDesc::Image(size)).into_result().unwrap();
@@ -634,7 +634,7 @@ fn explicit_passes_keep_their_last_stored_attachment_and_export_snapshots() {
     use neocogi_com_sdk::{ComOption, NC_E_NOT_FOUND, NC_OK};
     let _session = native_session();
     let mut native = window();
-    let mut device = &mut native.window.device;
+    let device = &mut native.window.device;
     let desc = GpuAttachmentDesc::color(SIZE);
     let (attachment, first, second) = {
         let mut targets = device.query_mut::<IRenderTargetsAbi>().unwrap();
@@ -655,7 +655,7 @@ fn explicit_passes_keep_their_last_stored_attachment_and_export_snapshots() {
         width: 32,
         height: SIZE.height,
     };
-    let blocks = stream(vec![clear_block(&mut device, &resources, bounds, 0xff0000ff)]);
+    let blocks = stream(vec![clear_block(device, &resources, bounds, 0xff0000ff)]);
     let empty = stream(vec![]);
     let pass = GpuPassInfo::color(SIZE, 1, 1, [0., 1., 0., 0.5]);
     let submit = |device: &mut ComBox<IRenderDeviceAbi>,
@@ -680,9 +680,9 @@ fn explicit_passes_keep_their_last_stored_attachment_and_export_snapshots() {
     let mut load = pass;
     let ComOption::Some(color) = &mut load.colors[0] else { unreachable!() };
     color.load = GpuLoad::Load;
-    submit(&mut device, &first, load, &blocks, RENDER_E_STATE);
-    submit(&mut device, &first, pass, &blocks, NC_OK);
-    submit(&mut device, &second, pass, &blocks, RENDER_E_OWNER);
+    submit(device, &first, load, &blocks, RENDER_E_STATE);
+    submit(device, &first, pass, &blocks, NC_OK);
+    submit(device, &second, pass, &blocks, RENDER_E_OWNER);
     // The last stream callback closes an earlier group before admission.
     // No output from this rejected pass can replace the first stored image.
     let revoked = device
@@ -691,18 +691,12 @@ fn explicit_passes_keep_their_last_stored_attachment_and_export_snapshots() {
         .unwrap();
     let closing: ComArc<IRenderStreamAbi> = ComArc::new(ClosingStream {
         blocks: vec![
-            clear_block(&mut device, &revoked.resources().into_result().unwrap(), bounds, 0xffff0000),
-            clear_block(&mut device, &resources, bounds, 0xff00ff00),
+            clear_block(device, &revoked.resources().into_result().unwrap(), bounds, 0xffff0000),
+            clear_block(device, &resources, bounds, 0xff00ff00),
         ],
         close: RefCell::new(Some(revoked)),
     });
-    submit(
-        &mut device,
-        &first,
-        GpuPassInfo { block_count: 2, ..pass },
-        &closing,
-        neocogi_com_sdk::NC_E_DROPPED,
-    );
+    submit(device, &first, GpuPassInfo { block_count: 2, ..pass }, &closing, neocogi_com_sdk::NC_E_DROPPED);
     drop(closing);
     let old = {
         let mut targets = device.query_mut::<IRenderTargetsAbi>().unwrap();
@@ -722,7 +716,7 @@ fn explicit_passes_keep_their_last_stored_attachment_and_export_snapshots() {
     };
     #[cfg(feature = "glow")]
     {
-        let rgba = read(&mut device, &old);
+        let rgba = read(device, &old);
         assert_eq!(&rgba[..4], &[255, 0, 0, 255]);
         assert_eq!(&rgba[200..204], &[0, 255, 0, 128]);
     }
@@ -758,7 +752,7 @@ fn explicit_passes_keep_their_last_stored_attachment_and_export_snapshots() {
     let mut expected: Vec<u8> = (0..SIZE.height)
         .flat_map(|_| (0..SIZE.width).flat_map(|x| if x < 32 { [255, 0, 0, 255] } else { [0, 255, 0, 128] }))
         .collect();
-    assert_eq!(pixels(&mut device), expected);
+    assert_eq!(pixels(device), expected);
     // Load previous contents through the other target. Replace a small
     // region, leaving the rest of both the clear and the prior draw intact.
     let other = device
@@ -766,12 +760,12 @@ fn explicit_passes_keep_their_last_stored_attachment_and_export_snapshots() {
         .into_result()
         .unwrap();
     let edits = stream(vec![clear_block(
-        &mut device,
+        device,
         &other.resources().into_result().unwrap(),
         Rect { x: 0, y: 0, width: 2, height: 2 },
         0xffff0000,
     )]);
-    submit(&mut device, &second, load, &edits, NC_OK);
+    submit(device, &second, load, &edits, NC_OK);
     let loaded = device
         .query_mut::<IRenderTargetsAbi>()
         .unwrap()
@@ -780,26 +774,26 @@ fn explicit_passes_keep_their_last_stored_attachment_and_export_snapshots() {
         .unwrap();
     #[cfg(feature = "glow")]
     {
-        let mut expected = read(&mut device, &old);
+        let mut expected = read(device, &old);
         assert_eq!(&expected[..4], &[255, 0, 0, 255]);
         for y in 0..2 {
             let offset = y * SIZE.width as usize * 4;
             expected[offset..offset + 8].copy_from_slice(&[0, 0, 255, 255, 0, 0, 255, 255]);
         }
-        assert_eq!(read(&mut device, &loaded), expected);
+        assert_eq!(read(device, &loaded), expected);
     }
     for y in 0..2 {
         let offset = y * SIZE.width as usize * 4;
         expected[offset..offset + 8].copy_from_slice(&[0, 0, 255, 255, 0, 0, 255, 255]);
     }
-    assert_eq!(pixels(&mut device), expected);
+    assert_eq!(pixels(device), expected);
     // The old image must be shader-readable again before the very
     // first draw of the pass that copies it into a fresh destination.
     let sample = stream(vec![
-        clear_block(&mut device, &resources, bounds, 0xff1f1f1f),
-        image_block(&mut device, &resources, &loaded),
+        clear_block(device, &resources, bounds, 0xff1f1f1f),
+        image_block(device, &resources, &loaded),
     ]);
-    submit(&mut device, &first, GpuPassInfo { block_count: 2, ..load }, &sample, NC_OK);
+    submit(device, &first, GpuPassInfo { block_count: 2, ..load }, &sample, NC_OK);
     #[cfg(feature = "glow")]
     {
         let sampled = device
@@ -808,15 +802,15 @@ fn explicit_passes_keep_their_last_stored_attachment_and_export_snapshots() {
             .completed_attachment(attachment.as_com_ref())
             .into_result()
             .unwrap();
-        assert_eq!(read(&mut device, &sampled), read(&mut device, &loaded));
+        assert_eq!(read(device, &sampled), read(device, &loaded));
     }
-    assert_eq!(pixels(&mut device), expected);
+    assert_eq!(pixels(device), expected);
     drop((sample, other, edits, loaded));
     let solid = GpuPassInfo::color(SIZE, 2, 0, [0., 0., 1., 1.]);
     let mut blank = solid;
     let ComOption::Some(color) = &mut blank.colors[0] else { unreachable!() };
     color.load = GpuLoad::DontCare;
-    submit(&mut device, &second, blank, &empty, NC_OK);
+    submit(device, &second, blank, &empty, NC_OK);
     #[cfg(feature = "glow")]
     {
         let image = device
@@ -825,13 +819,13 @@ fn explicit_passes_keep_their_last_stored_attachment_and_export_snapshots() {
             .completed_attachment(attachment.as_com_ref())
             .into_result()
             .unwrap();
-        assert!(read(&mut device, &image).iter().all(|&v| v == 0));
+        assert!(read(device, &image).iter().all(|&v| v == 0));
     }
-    assert!(pixels(&mut device).into_iter().all(|v| v == 0));
+    assert!(pixels(device).into_iter().all(|v| v == 0));
     let mut discard = solid;
     let ComOption::Some(color) = &mut discard.colors[0] else { unreachable!() };
     color.store = GpuStore::Discard;
-    submit(&mut device, &second, discard, &empty, NC_OK);
+    submit(device, &second, discard, &empty, NC_OK);
     assert_eq!(
         device
             .query_mut::<IRenderTargetsAbi>()
@@ -841,8 +835,8 @@ fn explicit_passes_keep_their_last_stored_attachment_and_export_snapshots() {
             .err(),
         Some(NC_E_NOT_FOUND)
     );
-    submit(&mut device, &first, load, &blocks, RENDER_E_STATE);
-    submit(&mut device, &second, solid, &empty, NC_OK);
+    submit(device, &first, load, &blocks, RENDER_E_STATE);
+    submit(device, &second, solid, &empty, NC_OK);
     let latest = device
         .query_mut::<IRenderTargetsAbi>()
         .unwrap()
@@ -851,7 +845,7 @@ fn explicit_passes_keep_their_last_stored_attachment_and_export_snapshots() {
         .unwrap();
     drop((attachment, blocks, group, resources, second));
     // Selecting a target keeps its storage alive after public handle release.
-    submit(&mut device, &first, solid, &empty, NC_OK);
+    submit(device, &first, solid, &empty, NC_OK);
     drop(first);
     let framebuffer = device.create_surface(RenderSurfaceDesc::Framebuffer).into_result().unwrap();
     let group = device
@@ -860,7 +854,7 @@ fn explicit_passes_keep_their_last_stored_attachment_and_export_snapshots() {
         .unwrap();
     let resources = group.resources().into_result().unwrap();
     for (index, image) in [old, latest].iter().enumerate() {
-        let picture = stream(vec![image_block(&mut device, &resources, image)]);
+        let picture = stream(vec![image_block(device, &resources, image)]);
         device
             .render_window(
                 RenderInfo {
@@ -876,8 +870,8 @@ fn explicit_passes_keep_their_last_stored_attachment_and_export_snapshots() {
         #[cfg(feature = "glow")]
         {
             let blue = [0, 0, 255, 255];
-            assert_eq!(pixel(&mut device, &native.probe, 4, 32), if index == 0 { [255, 0, 0, 255] } else { blue });
-            assert_eq!(pixel(&mut device, &native.probe, 50, 32), if index == 0 { [0, 255, 0, 255] } else { blue });
+            assert_eq!(pixel(device, &native.probe, 4, 32), if index == 0 { [255, 0, 0, 255] } else { blue });
+            assert_eq!(pixel(device, &native.probe, 50, 32), if index == 0 { [0, 255, 0, 255] } else { blue });
         }
     }
 }
@@ -891,7 +885,7 @@ fn pixel_readback_preserves_the_submitted_rectangle_on_every_backend() {
     use neocogi_com_sdk::{NcOutputBuffer, NC_E_NOT_FOUND, NC_E_OUT_OF_RANGE, NC_OK};
     let _session = native_session();
     let mut native = window();
-    let mut device = &mut native.window.device;
+    let device = &mut native.window.device;
     let mut desc = GpuAttachmentDesc::color(SIZE);
     desc.texture.usage = GpuTextureUsage::RENDER_ATTACHMENT;
     let (attachment, target) = {
@@ -907,7 +901,7 @@ fn pixel_readback_preserves_the_submitted_rectangle_on_every_backend() {
         .unwrap();
     let resources = group.resources().into_result().unwrap();
     let bounds = Rect { x: 0, y: 0, width: 6, height: 7 };
-    let blocks = stream(vec![clear_block(&mut device, &resources, bounds, 0xff0000ff)]);
+    let blocks = stream(vec![clear_block(device, &resources, bounds, 0xff0000ff)]);
     let empty = stream(vec![]);
     let rect = Rect { x: 5, y: 6, width: 2, height: 2 };
     let point = GpuAttachmentPoint::Color(0);
@@ -936,9 +930,9 @@ fn pixel_readback_preserves_the_submitted_rectangle_on_every_backend() {
         assert_eq!(work.status().into_result(), Ok(NC_OK.code()));
     };
     let framebuffer = device.create_surface(RenderSurfaceDesc::Framebuffer).into_result().unwrap();
-    capture(&mut device, &framebuffer, point, rect, layout, RENDER_E_UNSUPPORTED);
-    capture(&mut device, &target, point, rect, layout, NC_E_NOT_FOUND);
-    submit(&mut device, GpuPassInfo::color(SIZE, 1, 1, [0., 1., 0., 0.5]), &blocks);
+    capture(device, &framebuffer, point, rect, layout, RENDER_E_UNSUPPORTED);
+    capture(device, &target, point, rect, layout, NC_E_NOT_FOUND);
+    submit(device, GpuPassInfo::color(SIZE, 1, 1, [0., 1., 0., 0.5]), &blocks);
     assert_eq!(
         device
             .query_mut::<IRenderTargetsAbi>()
@@ -949,10 +943,10 @@ fn pixel_readback_preserves_the_submitted_rectangle_on_every_backend() {
         Some(RENDER_E_PERMISSION)
     );
     for invalid in [GpuAttachmentPoint::Depth, GpuAttachmentPoint::Color(1)] {
-        capture(&mut device, &target, invalid, rect, layout, NC_E_INVALID_ARG);
+        capture(device, &target, invalid, rect, layout, NC_E_INVALID_ARG);
     }
-    capture(&mut device, &target, point, Rect { x: SIZE.width - 1, ..rect }, layout, NC_E_OUT_OF_RANGE);
-    capture(&mut device, &target, point, rect, GpuImageLayout { row_bytes: 7, ..layout }, NC_E_INVALID_ARG);
+    capture(device, &target, point, Rect { x: SIZE.width - 1, ..rect }, layout, NC_E_OUT_OF_RANGE);
+    capture(device, &target, point, rect, GpuImageLayout { row_bytes: 7, ..layout }, NC_E_INVALID_ARG);
     // Surround the entire issue and map with nondefault pack bindings.
     #[cfg(feature = "glow")]
     {
@@ -975,7 +969,7 @@ fn pixel_readback_preserves_the_submitted_rectangle_on_every_backend() {
             }
             (buffer, fbo)
         };
-        let work = capture(&mut device, &target, point, rect, layout, NC_OK);
+        let work = capture(device, &target, point, rect, layout, NC_OK);
         assert_eq!(
             device
                 .query_mut::<IRenderCompletionAbi>()
@@ -997,7 +991,7 @@ fn pixel_readback_preserves_the_submitted_rectangle_on_every_backend() {
             }
         }
     }
-    let red = capture(&mut device, &target, point, rect, layout, NC_OK);
+    let red = capture(device, &target, point, rect, layout, NC_OK);
     let mut bytes = NcOutputBuffer::new();
     assert_eq!(
         device
@@ -1007,9 +1001,9 @@ fn pixel_readback_preserves_the_submitted_rectangle_on_every_backend() {
             .into_result(),
         Err(RENDER_E_BUSY)
     );
-    submit(&mut device, GpuPassInfo::color(SIZE, 2, 0, [0., 0., 1., 1.]), &empty);
-    let blue = capture(&mut device, &target, point, rect, layout, NC_OK);
-    drop(capture(&mut device, &target, point, rect, layout, NC_OK));
+    submit(device, GpuPassInfo::color(SIZE, 2, 0, [0., 0., 1., 1.]), &empty);
+    let blue = capture(device, &target, point, rect, layout, NC_OK);
+    drop(capture(device, &target, point, rect, layout, NC_OK));
     drop((blocks, group, resources, attachment, target));
     let mut completion = device.query_mut::<IRenderCompletionAbi>().unwrap();
     let mut expected = [0u8; 22];
@@ -1040,7 +1034,7 @@ fn offscreen_blits_preserve_prior_pixels_and_flip_either_axis() {
     use neocogi_com_sdk::{NcOutputBuffer, NC_E_NOT_FOUND, NC_E_OUT_OF_RANGE, NC_OK};
     let _session = native_session();
     let mut native = window();
-    let mut device = &mut native.window.device;
+    let device = &mut native.window.device;
     let two = Size { width: 2, height: 2 };
     let size = Size { width: 8, height: 6 };
     let src = device.create_surface(RenderSurfaceDesc::Image(two)).into_result().unwrap();
@@ -1115,7 +1109,7 @@ fn offscreen_blits_preserve_prior_pixels_and_flip_either_axis() {
         flip_y: false,
         filter: GpuFilter::Nearest,
     };
-    check(&mut device, &src, &dst, blit, NC_E_NOT_FOUND);
+    check(device, &src, &dst, blit, NC_E_NOT_FOUND);
     let present = |device: &mut ComBox<IRenderDeviceAbi>, source: &ComArc<IRenderSurfaceAbi>, request: GpuBlit, expected: NcStatus| {
         let work = device.blit_window_result(source.as_com_ref(), request).into_result().unwrap();
         check_window_blit(&work, expected);
@@ -1126,8 +1120,8 @@ fn offscreen_blits_preserve_prior_pixels_and_flip_either_axis() {
             assert_eq!(completion.poll(work.as_com_ref()).into_result(), Err(RENDER_E_OWNER));
         }
     };
-    present(&mut device, &src, blit, NC_E_NOT_FOUND);
-    present(&mut device, &window, blit, RENDER_E_UNSUPPORTED);
+    present(device, &src, blit, NC_E_NOT_FOUND);
+    present(device, &window, blit, RENDER_E_UNSUPPORTED);
     let colors = [[255, 0, 0, 255], [0, 255, 0, 255], [0, 0, 255, 255], [255, 255, 255, 255]];
     let blocks = stream(
         colors
@@ -1135,7 +1129,7 @@ fn offscreen_blits_preserve_prior_pixels_and_flip_either_axis() {
             .enumerate()
             .map(|(i, &color)| {
                 clear_block(
-                    &mut device,
+                    device,
                     &resources,
                     Rect {
                         x: i as i32 % 2,
@@ -1160,7 +1154,7 @@ fn offscreen_blits_preserve_prior_pixels_and_flip_either_axis() {
             blocks.as_com_ref(),
         )
         .unwrap();
-    assert_eq!(pixels(&mut device, &src, two), colors);
+    assert_eq!(pixels(device, &src, two), colors);
     let info = device
         .query_mut::<IRenderTargetsAbi>()
         .unwrap()
@@ -1171,7 +1165,7 @@ fn offscreen_blits_preserve_prior_pixels_and_flip_either_axis() {
     #[cfg(feature = "glow")]
     let before = crate::platform::window::sdl::gles::SWAPS.get();
     present(
-        &mut device,
+        device,
         &src,
         GpuBlit {
             dst_rect: Rect { x: SIZE.width - 1, ..large },
@@ -1179,17 +1173,17 @@ fn offscreen_blits_preserve_prior_pixels_and_flip_either_axis() {
         },
         NC_E_OUT_OF_RANGE,
     );
-    present(&mut device, &src, GpuBlit { src: GpuAttachmentPoint::Depth, ..blit }, NC_E_INVALID_ARG);
+    present(device, &src, GpuBlit { src: GpuAttachmentPoint::Depth, ..blit }, NC_E_INVALID_ARG);
     #[cfg(feature = "glow")]
     {
         // Native charges can survive completion of the public receipt. A
         // maintenance error must occur before even creating the private group.
         native.probe.local(device.as_com_mut()).unwrap().reject_next_retirement();
-        present(&mut device, &src, blit, RENDER_E_BACKEND);
+        present(device, &src, blit, RENDER_E_BACKEND);
         assert!(!native.probe.local(device.as_com_mut()).unwrap().has_window_blit_resources());
         assert_eq!(crate::platform::window::sdl::gles::SWAPS.get(), before);
     }
-    present(&mut device, &src, blit, NC_OK);
+    present(device, &src, blit, NC_OK);
     #[cfg(feature = "glow")]
     assert_eq!(crate::platform::window::sdl::gles::SWAPS.get(), before + 1);
     if info.window_capture != GpuSupport::Unsupported {
@@ -1217,7 +1211,7 @@ fn offscreen_blits_preserve_prior_pixels_and_flip_either_axis() {
             0
         };
         for (flip_x, flip_y) in [(false, false), (true, false), (false, true), (true, true)] {
-            let pixels = capture(&mut device, GpuBlit { flip_x, flip_y, ..blit });
+            let pixels = capture(device, GpuBlit { flip_x, flip_y, ..blit });
             for y in 0..6 {
                 for x in 0..6 {
                     let expected = if (1..5).contains(&x) && (1..5).contains(&y) {
@@ -1232,7 +1226,7 @@ fn offscreen_blits_preserve_prior_pixels_and_flip_either_axis() {
             }
         }
         let pixels = capture(
-            &mut device,
+            device,
             GpuBlit {
                 filter: GpuFilter::Linear,
                 dst_rect: Rect { x: 2, y: 1, width: 1, height: 1 },
@@ -1249,8 +1243,8 @@ fn offscreen_blits_preserve_prior_pixels_and_flip_either_axis() {
         };
         assert!(pixels[8][..3].iter().all(|v| v.abs_diff(midtone) <= 1), "{:?}", pixels[8]);
     }
-    check(&mut device, &window, &dst, blit, RENDER_E_UNSUPPORTED);
-    check(&mut device, &src, &window, blit, RENDER_E_UNSUPPORTED);
+    check(device, &window, &dst, blit, RENDER_E_UNSUPPORTED);
+    check(device, &src, &window, blit, RENDER_E_UNSUPPORTED);
     #[cfg(feature = "glow")]
     {
         use glow::HasContext;
@@ -1270,7 +1264,7 @@ fn offscreen_blits_preserve_prior_pixels_and_flip_either_axis() {
             gl.bind_buffer(glow::PIXEL_UNPACK_BUFFER, Some(unpack));
             gl.pixel_store_i32(glow::UNPACK_ROW_LENGTH, 11);
             gl.pixel_store_i32(glow::UNPACK_SKIP_PIXELS, 2);
-            check(&mut device, &src, &dst, blit, NC_OK);
+            check(device, &src, &dst, blit, NC_OK);
             assert_eq!(gl.get_parameter_framebuffer(glow::READ_FRAMEBUFFER_BINDING), Some(read));
             assert_eq!(gl.get_parameter_framebuffer(glow::DRAW_FRAMEBUFFER_BINDING), Some(draw));
             assert_eq!(gl.get_parameter_i32(glow::READ_BUFFER), glow::NONE as i32);
@@ -1287,7 +1281,7 @@ fn offscreen_blits_preserve_prior_pixels_and_flip_either_axis() {
     }
     let mut expected = vec![[0; 4]; 48];
     for (flip_x, flip_y) in [(false, false), (true, false), (false, true), (true, true)] {
-        check(&mut device, &src, &dst, GpuBlit { flip_x, flip_y, ..blit }, NC_OK);
+        check(device, &src, &dst, GpuBlit { flip_x, flip_y, ..blit }, NC_OK);
         for y in 0..4 {
             for x in 0..4 {
                 let col = (x / 2) ^ usize::from(flip_x);
@@ -1295,30 +1289,24 @@ fn offscreen_blits_preserve_prior_pixels_and_flip_either_axis() {
                 expected[(y + 1) * 8 + x + 1] = colors[row * 2 + col];
             }
         }
-        assert_eq!(pixels(&mut device, &alias, size), expected);
+        assert_eq!(pixels(device, &alias, size), expected);
     }
     let copy = GpuBlit {
         src_rect: Rect { x: 1, y: 1, ..small },
         dst_rect: Rect { x: 6, y: 0, ..small },
         ..blit
     };
-    check(&mut device, &dst, &alias, GpuBlit { dst_rect: small, ..copy }, NC_E_INVALID_ARG);
-    check(
-        &mut device,
-        &dst,
-        &alias,
-        GpuBlit { dst_rect: Rect { x: 7, ..small }, ..copy },
-        NC_E_OUT_OF_RANGE,
-    );
-    assert_eq!(pixels(&mut device, &dst, size), expected);
-    check(&mut device, &dst, &alias, copy, NC_OK);
+    check(device, &dst, &alias, GpuBlit { dst_rect: small, ..copy }, NC_E_INVALID_ARG);
+    check(device, &dst, &alias, GpuBlit { dst_rect: Rect { x: 7, ..small }, ..copy }, NC_E_OUT_OF_RANGE);
+    assert_eq!(pixels(device, &dst, size), expected);
+    check(device, &dst, &alias, copy, NC_OK);
     for n in [6, 7, 14, 15] {
         expected[n] = colors[3];
     }
-    assert_eq!(pixels(&mut device, &dst, size), expected);
+    assert_eq!(pixels(device, &dst, size), expected);
     // A single pixel centered on four different RGB values must average them.
     check(
-        &mut device,
+        device,
         &src,
         &dst,
         GpuBlit {
@@ -1329,14 +1317,14 @@ fn offscreen_blits_preserve_prior_pixels_and_flip_either_axis() {
         NC_OK,
     );
     // A private attachment can be presented without exporting an image.
-    present(&mut device, &dst, blit, NC_OK);
-    let actual = pixels(&mut device, &dst, size);
+    present(device, &dst, blit, NC_OK);
+    let actual = pixels(device, &dst, size);
     assert!(actual[40][..3].iter().all(|&v| (127..=128).contains(&v)));
     expected[40] = [actual[40][0], actual[40][1], actual[40][2], 255];
     assert_eq!(actual, expected);
     // A full overwrite in the opposite direction can drop the prior destination.
     check(
-        &mut device,
+        device,
         &alias,
         &src,
         GpuBlit {
@@ -1348,7 +1336,7 @@ fn offscreen_blits_preserve_prior_pixels_and_flip_either_axis() {
         },
         NC_OK,
     );
-    assert_eq!(pixels(&mut device, &src, two), colors);
+    assert_eq!(pixels(device, &src, two), colors);
 }
 
 /// Include the owned shader or driver diagnostic if a valid blit fails.
@@ -1369,7 +1357,7 @@ fn explicit_window_pass_validates_before_presenting_once() {
     use neocogi_com_sdk::ComOption;
     let _session = native_session();
     let mut native = window();
-    let mut device = &mut native.window.device;
+    let device = &mut native.window.device;
     let pass = GpuPassInfo::window(SIZE, 8, 1, [1., 0., 0., 1.]);
     {
         use neocogi_com_sdk::NC_OK;
@@ -1387,7 +1375,7 @@ fn explicit_window_pass_validates_before_presenting_once() {
         let resources = group.resources().into_result().unwrap();
         let source = Bytes::source([0, 255, 0, 255].repeat((SIZE.width * SIZE.height) as usize));
         let image = device.create_image(SIZE, ComOption::Some(source.as_com_ref())).unwrap();
-        let blocks = stream(vec![image_with_depth(&mut device, &resources, &image, true)]);
+        let blocks = stream(vec![image_with_depth(device, &resources, &image, true)]);
         #[cfg(feature = "glow")]
         let before = SWAPS.get();
         let info = device
@@ -1418,10 +1406,10 @@ fn explicit_window_pass_validates_before_presenting_once() {
                 assert_eq!(queue.poll(receipt.as_com_ref()).into_result(), Err(RENDER_E_OWNER));
             }
         };
-        submit(&mut device, GpuPassInfo { depth: ComOption::None, ..pass }, ComOption::None, NC_E_INVALID_ARG);
-        submit(&mut device, pass, ComOption::Some(Rect { width: 0, ..capture }), NC_E_INVALID_ARG);
+        submit(device, GpuPassInfo { depth: ComOption::None, ..pass }, ComOption::None, NC_E_INVALID_ARG);
+        submit(device, pass, ComOption::Some(Rect { width: 0, ..capture }), NC_E_INVALID_ARG);
         if info.window_capture == GpuSupport::Unsupported {
-            submit(&mut device, pass, ComOption::Some(capture), RENDER_E_UNSUPPORTED);
+            submit(device, pass, ComOption::Some(capture), RENDER_E_UNSUPPORTED);
         }
         // Even a valid pass must fail before touching presentation when
         // earlier live receipts occupy every submission slot.
@@ -1436,12 +1424,12 @@ fn explicit_window_pass_validates_before_presenting_once() {
                 })
                 .collect()
         };
-        submit(&mut device, pass, ComOption::None, RENDER_E_BUSY);
+        submit(device, pass, ComOption::None, RENDER_E_BUSY);
         drop(blockers);
         let mut pass = pass;
         let ComOption::Some(depth) = &mut pass.depth else { unreachable!() };
         depth.load = GpuLoad::Load;
-        submit(&mut device, pass, ComOption::None, RENDER_E_STATE);
+        submit(device, pass, ComOption::None, RENDER_E_STATE);
         #[cfg(feature = "glow")]
         assert_eq!(SWAPS.get(), before);
         for (n, clear) in [0.25, 0.75].into_iter().enumerate() {
@@ -1449,14 +1437,11 @@ fn explicit_window_pass_validates_before_presenting_once() {
             depth.load = GpuLoad::Clear;
             depth.clear = clear;
             pass.invocation = 10 + n as u64;
-            submit(&mut device, pass, ComOption::None, NC_OK);
+            submit(device, pass, ComOption::None, NC_OK);
             #[cfg(feature = "glow")]
             {
                 assert_eq!(SWAPS.get(), before + n + 1);
-                assert_eq!(
-                    pixel(&mut device, &native.probe, 32, 32),
-                    if n == 0 { [255, 0, 0, 255] } else { [0, 255, 0, 255] }
-                );
+                assert_eq!(pixel(device, &native.probe, 32, 32), if n == 0 { [255, 0, 0, 255] } else { [0, 255, 0, 255] });
             }
         }
     }
@@ -1488,7 +1473,7 @@ fn capture_window_pixels(render_only: bool) {
     #[cfg(feature = "vulkan")]
     WINDOW_PROBE.with_borrow_mut(|p| p.as_mut().unwrap().render_only = render_only);
     let mut native = window();
-    let mut device = &mut native.window.device;
+    let device = &mut native.window.device;
     #[cfg(feature = "wgpu")]
     if render_only {
         native.probe.local(device.as_com_mut()).unwrap().force_render_only();
@@ -1536,8 +1521,8 @@ fn capture_window_pixels(render_only: bool) {
     let first = Rect { width: 1, height: 1, ..rect };
     let last = Rect { x: 4, y: 10, ..first };
     let mut blocks = vec![
-        clear_block(&mut device, &resources, first, 0xff0000ff),
-        clear_block(&mut device, &resources, last, 0xffff0000),
+        clear_block(device, &resources, first, 0xff0000ff),
+        clear_block(device, &resources, last, 0xffff0000),
     ];
     let mut pass = GpuPassInfo::window(SIZE, 1, 2, [0., 0.5, 0., 0.25]);
     if render_only {
@@ -1545,7 +1530,7 @@ fn capture_window_pixels(render_only: bool) {
         // entire crop, even though the final presentation draw always passes.
         let source = Bytes::source([255; 4].repeat((SIZE.width * SIZE.height) as usize));
         let image = device.create_image(SIZE, ComOption::Some(source.as_com_ref())).unwrap();
-        blocks.push(image_with_depth(&mut device, &resources, &image, true));
+        blocks.push(image_with_depth(device, &resources, &image, true));
         pass.block_count = 3;
         let ComOption::Some(depth) = &mut pass.depth else { unreachable!() };
         depth.clear = 0.25;
@@ -1559,7 +1544,7 @@ fn capture_window_pixels(render_only: bool) {
     };
     #[cfg(feature = "glow")]
     let before = crate::platform::window::sdl::gles::SWAPS.get();
-    let failed = submit(&mut device, Rect { y: SIZE.height - 1, ..rect });
+    let failed = submit(device, Rect { y: SIZE.height - 1, ..rect });
     assert_eq!(failed.status().into_result(), Ok(NC_E_OUT_OF_RANGE.code()));
     #[cfg(feature = "glow")]
     let (core, buffer, fbo) = {
@@ -1584,7 +1569,7 @@ fn capture_window_pixels(render_only: bool) {
     #[cfg(feature = "glow")]
     {
         native.probe.local(device.as_com_mut()).unwrap().reject_next_capture();
-        let rejected = submit(&mut device, rect);
+        let rejected = submit(device, rect);
         assert_eq!(rejected.status().into_result(), Ok(RENDER_E_BACKEND.code()));
         assert_eq!(crate::platform::window::sdl::gles::SWAPS.get(), before);
         assert!(native.probe.pixels(device.as_com_mut()).unwrap().is_empty());
@@ -1597,7 +1582,7 @@ fn capture_window_pixels(render_only: bool) {
             let probe = slot.as_mut().unwrap();
             probe.suspend_at = Some(probe.capability_queries + 3);
         });
-        let stale = submit(&mut device, rect);
+        let stale = submit(device, rect);
         assert_eq!(stale.status().into_result(), Ok(RENDER_E_WINDOW_RETRY.code()));
         assert_eq!(device.synchronize_size().into_result(), Ok(SIZE));
         assert_eq!(
@@ -1606,7 +1591,7 @@ fn capture_window_pixels(render_only: bool) {
         );
         WINDOW_PROBE.with_borrow(|slot| assert_eq!(slot.as_ref().unwrap().acquires, 0));
     }
-    let work = submit(&mut device, rect);
+    let work = submit(device, rect);
     check_outcome(&work, "capture").unwrap();
     assert_eq!(work.status().into_result(), Ok(NC_OK.code()));
     #[cfg(feature = "vulkan")]
@@ -1681,7 +1666,7 @@ fn vulkan_capture_tracks_the_selected_generation_and_clear_only_ownership() {
     let _scope = WindowScope::start();
     WINDOW_PROBE.with_borrow_mut(|p| p.as_mut().unwrap().prefer_srgb = true);
     let mut native = window();
-    let mut device = &mut native.window.device;
+    let device = &mut native.window.device;
     let target = device.create_surface(RenderSurfaceDesc::Framebuffer).into_result().unwrap();
     let info = |device: &mut ComBox<IRenderDeviceAbi>| {
         device
@@ -1691,7 +1676,7 @@ fn vulkan_capture_tracks_the_selected_generation_and_clear_only_ownership() {
             .into_result()
             .unwrap()
     };
-    let initial = info(&mut device);
+    let initial = info(device);
     assert_eq!(initial.window_capture, GpuSupport::Native);
     let ComOption::Some(format) = initial.presentation else { unreachable!() };
     eprintln!("Vulkan clear-only capture {format:?}");
@@ -1708,7 +1693,7 @@ fn vulkan_capture_tracks_the_selected_generation_and_clear_only_ownership() {
             .unwrap()
     };
     let acquires = || WINDOW_PROBE.with_borrow(|p| p.as_ref().unwrap().acquires);
-    let work = capture(&mut device, 1);
+    let work = capture(device, 1);
     assert_eq!(work.status().into_result(), Ok(NC_OK.code()));
     assert_eq!(acquires(), 1);
     WINDOW_PROBE.with_borrow_mut(|p| {
@@ -1717,22 +1702,22 @@ fn vulkan_capture_tracks_the_selected_generation_and_clear_only_ownership() {
         probe.no_intermediate = true;
         probe.reject_present = true;
     });
-    let rejected = capture(&mut device, 2);
+    let rejected = capture(device, 2);
     assert_eq!(rejected.status().into_result(), Ok(RENDER_E_BACKEND.code()));
     assert_eq!(acquires(), 2);
-    assert_eq!(info(&mut device).window_capture, GpuSupport::Unsupported);
-    let unavailable = capture(&mut device, 3);
+    assert_eq!(info(device).window_capture, GpuSupport::Unsupported);
+    let unavailable = capture(device, 3);
     assert_eq!(unavailable.status().into_result(), Ok(RENDER_E_UNSUPPORTED.code()));
     assert_eq!(acquires(), 2);
     WINDOW_PROBE.with_borrow_mut(|p| p.as_mut().unwrap().no_intermediate = false);
-    assert_eq!(info(&mut device).window_capture, GpuSupport::Emulated);
+    assert_eq!(info(device).window_capture, GpuSupport::Emulated);
     // Acquisition fails before it can select a swapchain image, but the
     // user pass and its readback have already run on the intermediate.
     WINDOW_PROBE.with_borrow_mut(|p| p.as_mut().unwrap().reject_acquire = true);
-    let late = capture(&mut device, 4);
+    let late = capture(device, 4);
     assert_eq!(late.status().into_result(), Ok(RENDER_E_BACKEND.code()));
     assert_eq!(acquires(), 2);
-    let emulated = capture(&mut device, 5);
+    let emulated = capture(device, 5);
     check_outcome(&emulated, "render-only generation").unwrap();
     assert_eq!(acquires(), 3);
     device
@@ -1748,7 +1733,7 @@ fn vulkan_capture_tracks_the_selected_generation_and_clear_only_ownership() {
         .unwrap();
     assert_eq!(acquires(), 4);
     // A sampled draw can still present when no transfer bit is available.
-    assert_eq!(info(&mut device).window_blit, GpuSupport::Emulated);
+    assert_eq!(info(device).window_blit, GpuSupport::Emulated);
     let size = Size { width: 1, height: 1 };
     let image = device.create_surface(RenderSurfaceDesc::Image(size)).into_result().unwrap();
     device

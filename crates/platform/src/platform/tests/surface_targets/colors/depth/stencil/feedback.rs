@@ -80,7 +80,7 @@ fn record(device: &mut Device, resources: &ComArc<IRenderResourcesAbi>) -> ComBo
 fn canonical_position_at_varying_limit_has_one_color_and_stencil_contribution() {
     let _session = native_session();
     let mut native = window();
-    let mut device = &mut native.window.device;
+    let device = &mut native.window.device;
     let caps = device.capabilities().into_result().unwrap();
     let limits = caps.limits().into_result().unwrap();
     if caps.feature(GpuFeature::TransformFeedback).into_result().unwrap() != GpuSupport::Native
@@ -98,7 +98,7 @@ fn canonical_position_at_varying_limit_has_one_color_and_stencil_contribution() 
         .create_attachment(GpuAttachmentDesc::color(EXTENT))
         .into_result()
         .unwrap();
-    let target = select(&mut device, &stencil, Some(&color), false);
+    let target = select(device, &stencil, Some(&color), false);
     let group = device
         .create_group(
             RenderGroupLimits {
@@ -120,7 +120,7 @@ fn canonical_position_at_varying_limit_has_one_color_and_stencil_contribution() 
         .into_result()
         .unwrap();
     let resources = group.resources().into_result().unwrap();
-    let stream = stream(vec![record(&mut device, &resources)]);
+    let stream = stream(vec![record(device, &resources)]);
     let mut pass = GpuPassInfo::color(EXTENT, 1, 1, [0.; 4]);
     pass.stencil = ComOption::Some(GpuStencilOps {
         load: GpuLoad::Clear,
@@ -133,7 +133,7 @@ fn canonical_position_at_varying_limit_has_one_color_and_stencil_contribution() 
         .submit_result(target.as_com_ref(), pass, stream.as_com_ref())
         .into_result()
         .unwrap();
-    wait(&mut device, &work, NC_OK);
+    wait(device, &work, NC_OK);
     let mut c = device.query_mut::<IRenderCompletionAbi>().unwrap();
     for operation in [1, 2] {
         assert_eq!(
@@ -150,15 +150,15 @@ fn canonical_position_at_varying_limit_has_one_color_and_stencil_contribution() 
         .into_iter()
         .flat_map(f32::to_le_bytes)
         .collect::<Vec<_>>();
-    assert_eq!(bytes(&mut device, &buffer), expected);
-    assert_eq!(read(&mut device, &target, 0, NC_OK), vec![[64; 4]; 8]);
+    assert_eq!(bytes(device, &buffer), expected);
+    assert_eq!(read(device, &target, 0, NC_OK), vec![[64; 4]; 8]);
     pass.stencil = ComOption::Some(GpuStencilOps {
         load: GpuLoad::Load,
         store: GpuStore::Discard,
         clear: 0,
     });
-    let probe = block(&mut device, &resources, equal(1));
-    submit(&mut device, &target, pass, vec![probe], NC_OK);
-    assert_eq!(read(&mut device, &target, 0, NC_OK), vec![GREEN; 8]);
+    let probe = block(device, &resources, equal(1));
+    submit(device, &target, pass, vec![probe], NC_OK);
+    assert_eq!(read(device, &target, 0, NC_OK), vec![GREEN; 8]);
     eprintln!("Captured canonical position with all 64 live varying components");
 }

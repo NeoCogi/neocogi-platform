@@ -29,7 +29,7 @@ async fn complete(device: &mut ComBox<IRenderDeviceAbi>, work: &ComBox<IGpuSubmi
 pub(super) async fn run() {
     let size = Size { width: FULL.width, height: FULL.height };
     let mut canvas = PlatformObject::new().window("WebGL separate feedback", size).unwrap();
-    let mut device = &mut canvas.device;
+    let device = &mut canvas.device;
     let caps = device.capabilities().into_result().unwrap();
     assert_eq!(caps.feature(GpuFeature::TransformFeedback).into_result(), Ok(GpuSupport::Native));
     let target = {
@@ -60,16 +60,16 @@ pub(super) async fn run() {
         .into_result()
         .unwrap();
     let resources = group.resources().into_result().unwrap();
-    let versions = crate::gpu::testing::transfers::issue(&mut device, &resources);
+    let versions = crate::gpu::testing::transfers::issue(device, &resources);
     for version in versions.into_iter().rev() {
-        complete(&mut device, &version.read).await;
+        complete(device, &version.read).await;
         if let Some(copy) = &version.copy {
-            complete(&mut device, copy).await;
+            complete(device, copy).await;
         }
-        version.check(&mut device);
+        version.check(device);
     }
     let stream: ComArc<IRenderStreamAbi> = ComArc::new(SurfaceBlocks {
-        blocks: vec![record(&mut device, &resources, true, FULL)],
+        blocks: vec![record(device, &resources, true, FULL)],
     });
     let work = device
         .query_mut::<IRenderTargetsAbi>()
@@ -78,7 +78,7 @@ pub(super) async fn run() {
         .into_result()
         .unwrap();
     drop(stream);
-    complete(&mut device, &work).await;
+    complete(device, &work).await;
     let at = |operation| GpuResultIndex { block_index: 0, operation };
     {
         let mut queue = device.query_mut::<IRenderCompletionAbi>().unwrap();
@@ -101,7 +101,7 @@ pub(super) async fn run() {
             .into_result()
             .unwrap();
         drop(buffer);
-        complete(&mut device, &read).await;
+        complete(device, &read).await;
         let mut actual = NcOutputBuffer::new();
         device
             .query_mut::<IRenderCompletionAbi>()

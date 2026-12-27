@@ -48,7 +48,7 @@ fn select(host: &mut Device, attachments: &[(GpuAttachmentPoint, &Attachment)]) 
 fn resolve_validates_formats_sample_counts_bounds_and_lifetime() {
     let _session = native_session();
     let mut native = window();
-    let mut host = &mut native.window.device;
+    let host = &mut native.window.device;
     let caps = host.capabilities().into_result().unwrap();
     let limits = caps.limits().into_result().unwrap();
     assert_eq!(limits.max_samples, 4);
@@ -74,7 +74,7 @@ fn resolve_validates_formats_sample_counts_bounds_and_lifetime() {
             Some(RENDER_E_UNSUPPORTED)
         );
     }
-    let ms = attachment(&mut host, color);
+    let ms = attachment(host, color);
     assert_eq!(
         host.query_mut::<IRenderTargetsAbi>()
             .unwrap()
@@ -87,15 +87,15 @@ fn resolve_validates_formats_sample_counts_bounds_and_lifetime() {
     let single = targets.create_attachment(GpuAttachmentDesc::color(EXTENT)).into_result().unwrap();
     let point = GpuAttachmentPoint::Color;
     if limits.max_color_targets > 1 {
-        assert_eq!(select(&mut host, &[(point(0), &ms), (point(1), &single)]).err(), Some(NC_E_INVALID_ARG));
+        assert_eq!(select(host, &[(point(0), &ms), (point(1), &single)]).err(), Some(NC_E_INVALID_ARG));
     }
-    let src = select(&mut host, &[(point(0), &ms)]).unwrap();
-    let dst = color_target(&mut host, color);
-    submit(&mut host, &src, pass(1, 0), vec![], NC_OK);
-    submit(&mut host, &src, pass(1, 1), vec![], RENDER_E_UNSUPPORTED);
-    read(&mut host, &src, 0, RENDER_E_UNSUPPORTED);
-    blit(&mut host, &src, &dst, RESOLVE, NC_OK);
-    blit(&mut host, &dst, &src, RESOLVE, RENDER_E_UNSUPPORTED);
+    let src = select(host, &[(point(0), &ms)]).unwrap();
+    let dst = color_target(host, color);
+    submit(host, &src, pass(1, 0), vec![], NC_OK);
+    submit(host, &src, pass(1, 1), vec![], RENDER_E_UNSUPPORTED);
+    read(host, &src, 0, RENDER_E_UNSUPPORTED);
+    blit(host, &src, &dst, RESOLVE, NC_OK);
+    blit(host, &dst, &src, RESOLVE, RENDER_E_UNSUPPORTED);
     for bad in [
         GpuBlit { filter: GpuFilter::Linear, ..RESOLVE },
         GpuBlit { flip_x: true, ..RESOLVE },
@@ -105,15 +105,15 @@ fn resolve_validates_formats_sample_counts_bounds_and_lifetime() {
             ..RESOLVE
         },
     ] {
-        blit(&mut host, &src, &dst, bad, NC_E_INVALID_ARG);
+        blit(host, &src, &dst, bad, NC_E_INVALID_ARG);
     }
-    let other = color_target(&mut host, F::Rgba8Srgb);
-    blit(&mut host, &src, &other, RESOLVE, NC_E_INVALID_ARG);
+    let other = color_target(host, F::Rgba8Srgb);
+    blit(host, &src, &other, RESOLVE, NC_E_INVALID_ARG);
     let mut next = GpuPassInfo::color(EXTENT, 1, 0, [0., 1., 0., 1.]);
-    submit(&mut host, &src, next, vec![], NC_OK);
+    submit(host, &src, next, vec![], NC_OK);
     let left = Rect { width: 2, ..FULL };
     blit(
-        &mut host,
+        host,
         &src,
         &dst,
         GpuBlit {
@@ -126,9 +126,9 @@ fn resolve_validates_formats_sample_counts_bounds_and_lifetime() {
     if let ComOption::Some(op) = &mut next.colors[0] {
         op.store = GpuStore::Discard;
     }
-    submit(&mut host, &src, next, vec![], NC_OK);
-    blit(&mut host, &src, &dst, RESOLVE, neocogi_com_sdk::NC_E_NOT_FOUND);
-    assert_eq!(read(&mut host, &dst, 0, NC_OK), [GREEN, GREEN, RED, RED].repeat(2));
+    submit(host, &src, next, vec![], NC_OK);
+    blit(host, &src, &dst, RESOLVE, neocogi_com_sdk::NC_E_NOT_FOUND);
+    assert_eq!(read(host, &dst, 0, NC_OK), [GREEN, GREEN, RED, RED].repeat(2));
 }
 
 const SHADER: &[u8] = br#"(module
@@ -192,10 +192,10 @@ fn masked(
 fn coverage_inversion_alpha_and_clipped_depth_stencil_reach_resolved_pixels() {
     let _session = native_session();
     let mut native = window();
-    let mut host = &mut native.window.device;
+    let host = &mut native.window.device;
     let caps = host.capabilities().into_result().unwrap();
-    let color = attachment(&mut host, F::Rgba8Unorm);
-    let dst = color_target(&mut host, F::Rgba8Unorm);
+    let color = attachment(host, F::Rgba8Unorm);
+    let dst = color_target(host, F::Rgba8Unorm);
     let state = |value, invert| GpuMultisampleState {
         coverage: ComOption::Some(GpuCoverage { value, invert }),
         ..Default::default()
@@ -205,7 +205,7 @@ fn coverage_inversion_alpha_and_clipped_depth_stencil_reach_resolved_pixels() {
         .into_result()
         .unwrap();
     let resources = group.resources().into_result().unwrap();
-    assert_eq!(masked(&mut host, &resources, state(0.5, false), false, false).err(), Some(RENDER_E_UNSUPPORTED));
+    assert_eq!(masked(host, &resources, state(0.5, false), false, false).err(), Some(RENDER_E_UNSUPPORTED));
     for format in [None, Some(F::Depth24Stencil8), Some(F::Depth32FloatStencil8)] {
         let packed = format.is_some();
         let mut rows = vec![(GpuAttachmentPoint::Color(0), &color)];
@@ -217,7 +217,7 @@ fn coverage_inversion_alpha_and_clipped_depth_stencil_reach_resolved_pixels() {
                 continue;
             }
             eprintln!("4x packed clear and coverage {format:?}");
-            depth = attachment(&mut host, format);
+            depth = attachment(host, format);
             rows.push((GpuAttachmentPoint::DepthStencil, &depth));
             pass.depth = ComOption::Some(GpuDepthOps {
                 load: GpuLoad::Clear,
@@ -234,19 +234,16 @@ fn coverage_inversion_alpha_and_clipped_depth_stencil_reach_resolved_pixels() {
             rights.read_stencil = true;
             rights.clear_stencil = true;
         }
-        let src = select(&mut host, &rows).unwrap();
+        let src = select(host, &rows).unwrap();
         let group = host.create_group(Default::default(), src.as_com_ref(), rights).into_result().unwrap();
         let resources = group.resources().into_result().unwrap();
-        assert_eq!(
-            masked(&mut host, &resources, state(f32::NAN, false), false, packed).err(),
-            Some(NC_E_INVALID_ARG)
-        );
+        assert_eq!(masked(host, &resources, state(f32::NAN, false), false, packed).err(), Some(NC_E_INVALID_ARG));
         if packed {
             let mut invalid = pass;
             if let ComOption::Some(ops) = &mut invalid.depth {
                 ops.store = GpuStore::Store;
             }
-            submit(&mut host, &src, invalid, vec![], RENDER_E_UNSUPPORTED);
+            submit(host, &src, invalid, vec![], RENDER_E_UNSUPPORTED);
         }
         let alpha = GpuMultisampleState {
             alpha_to_coverage: true,
@@ -260,15 +257,15 @@ fn coverage_inversion_alpha_and_clipped_depth_stencil_reach_resolved_pixels() {
             (alpha, true, 0),
             (alpha, false, 255),
         ] {
-            let block = masked(&mut host, &resources, mask, transparent, packed);
+            let block = masked(host, &resources, mask, transparent, packed);
             if matches!(mask.coverage, ComOption::Some(_)) && caps.feature(GpuFeature::Coverage).into_result().unwrap() == GpuSupport::Unsupported {
                 assert_eq!(block.err(), Some(RENDER_E_UNSUPPORTED));
                 continue;
             }
             let block = block.unwrap();
-            submit(&mut host, &src, pass, vec![block], NC_OK);
-            blit(&mut host, &src, &dst, RESOLVE, NC_OK);
-            for (i, pixel) in read(&mut host, &dst, 0, NC_OK).iter().enumerate() {
+            submit(host, &src, pass, vec![block], NC_OK);
+            blit(host, &src, &dst, RESOLVE, NC_OK);
+            for (i, pixel) in read(host, &dst, 0, NC_OK).iter().enumerate() {
                 let n = if !packed || i % 4 < 2 { expected } else { 0 };
                 assert!(
                     pixel[..3].iter().all(|v| v.abs_diff(n) <= 1),
@@ -284,13 +281,13 @@ fn coverage_inversion_alpha_and_clipped_depth_stencil_reach_resolved_pixels() {
 fn sparse_multisample_draws_resolve_each_location_independently() {
     let _session = native_session();
     let mut native = window();
-    let mut host = &mut native.window.device;
-    if limit(&mut host) < 3 {
+    let host = &mut native.window.device;
+    if limit(host) < 3 {
         return;
     }
-    let a = attachment(&mut host, F::Rgba8Unorm);
-    let b = attachment(&mut host, F::Rgba8Unorm);
-    let src = select(&mut host, &[(GpuAttachmentPoint::Color(2), &b), (GpuAttachmentPoint::Color(0), &a)]).unwrap();
+    let a = attachment(host, F::Rgba8Unorm);
+    let b = attachment(host, F::Rgba8Unorm);
+    let src = select(host, &[(GpuAttachmentPoint::Color(2), &b), (GpuAttachmentPoint::Color(0), &a)]).unwrap();
     let group = host
         .create_group(
             Default::default(),
@@ -299,12 +296,12 @@ fn sparse_multisample_draws_resolve_each_location_independently() {
         )
         .into_result()
         .unwrap();
-    let block = draw(&mut host, &group.resources().into_result().unwrap(), true, NC_OK).unwrap();
-    submit(&mut host, &src, pass(5, 0), vec![block], NC_OK);
-    let dst = color_target(&mut host, F::Rgba8Unorm);
+    let block = draw(host, &group.resources().into_result().unwrap(), true, NC_OK).unwrap();
+    submit(host, &src, pass(5, 0), vec![block], NC_OK);
+    let dst = color_target(host, F::Rgba8Unorm);
     for (slot, expected) in [(0, WHITE), (2, GREEN)] {
         blit(
-            &mut host,
+            host,
             &src,
             &dst,
             GpuBlit {
@@ -313,7 +310,7 @@ fn sparse_multisample_draws_resolve_each_location_independently() {
             },
             NC_OK,
         );
-        assert_eq!(read(&mut host, &dst, 0, NC_OK), [expected; 8]);
+        assert_eq!(read(host, &dst, 0, NC_OK), [expected; 8]);
     }
 }
 
@@ -322,7 +319,7 @@ fn sparse_multisample_draws_resolve_each_location_independently() {
 fn every_advertised_multisample_format_can_clear_and_resolve_its_colors() {
     let _session = native_session();
     let mut native = window();
-    let mut host = &mut native.window.device;
+    let host = &mut native.window.device;
     let caps = host.capabilities().into_result().unwrap();
     let no = GpuSupport::Unsupported;
     for tag in 0..=F::Stencil8.0 {
@@ -365,16 +362,16 @@ fn every_advertised_multisample_format_can_clear_and_resolve_its_colors() {
                 });
             }
         }
-        let storage = attachment(&mut host, format);
-        let src = select(&mut host, &[(point, &storage)]).unwrap();
-        submit(&mut host, &src, pass, vec![], NC_OK);
+        let storage = attachment(host, format);
+        let src = select(host, &[(point, &storage)]).unwrap();
+        submit(host, &src, pass, vec![], NC_OK);
         if color {
-            let dst = color_target(&mut host, format);
-            blit(&mut host, &src, &dst, RESOLVE, NC_OK);
+            let dst = color_target(host, format);
+            blit(host, &src, &dst, RESOLVE, NC_OK);
             let mut expected = vec![0; info.bytes as usize];
             let components = [1., 0., 0., 1.];
             encode_pixels(PixelSlice::F32(&components[..info.components as usize]), format, &mut expected).unwrap();
-            check_texels(&mut host, &dst, 0, &expected);
+            check_texels(host, &dst, 0, &expected);
         }
     }
 }

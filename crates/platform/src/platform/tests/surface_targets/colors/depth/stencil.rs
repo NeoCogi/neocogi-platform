@@ -61,7 +61,7 @@ fn equal(reference: u32) -> Draw<'static> {
 fn stencil_masks_faces_and_packed_validity_reach_pixels() {
     let _session = native_session();
     let mut native = window();
-    let mut device = &mut native.window.device;
+    let device = &mut native.window.device;
     let caps = device.capabilities().into_result().unwrap();
     let mut tested = false;
     for format in [F::Stencil8, F::Depth24Stencil8, F::Depth32FloatStencil8] {
@@ -89,8 +89,8 @@ fn stencil_masks_faces_and_packed_validity_reach_pixels() {
             .create_attachment(GpuAttachmentDesc::color(EXTENT))
             .into_result()
             .unwrap();
-        let only = select(&mut device, &storage, None, packed);
-        let target = select(&mut device, &storage, Some(&color), packed);
+        let only = select(device, &storage, None, packed);
+        let target = select(device, &storage, Some(&color), packed);
         let info = device
             .query_mut::<IRenderTargetsAbi>()
             .unwrap()
@@ -136,9 +136,9 @@ fn stencil_masks_faces_and_packed_validity_reach_pixels() {
         use GpuStore as S;
         use GpuStencilOp as Op;
         let load = make(1, L::Load, L::Load, S::Store, S::Store);
-        submit(&mut device, &target, load, vec![], RENDER_E_STATE);
-        let clear = masked(&mut device, &restricted.resources().into_result().unwrap());
-        submit(&mut device, &only, make(0, L::Clear, L::Clear, S::Store, S::Store), vec![clear], NC_OK);
+        submit(device, &target, load, vec![], RENDER_E_STATE);
+        let clear = masked(device, &restricted.resources().into_result().unwrap());
+        submit(device, &only, make(0, L::Clear, L::Clear, S::Store, S::Store), vec![clear], NC_OK);
         // Compare against A5 after the masked clear. Only the matching
         // fragment samples update the stencil using the front face.
         let mut state = both(GpuStencilFace {
@@ -148,18 +148,18 @@ fn stencil_masks_faces_and_packed_validity_reach_pixels() {
             ..Default::default()
         });
         state.back.pass = Op::DecrementWrap;
-        let step = block(&mut device, &resources, Draw::Stencil(state, GpuFrontFace::Ccw, GpuCompare::Always));
-        submit(&mut device, &target, load, vec![step], NC_OK);
+        let step = block(device, &resources, Draw::Stencil(state, GpuFrontFace::Ccw, GpuCompare::Always));
+        submit(device, &target, load, vec![step], NC_OK);
         let left = [GREEN, GREEN, RED, RED, GREEN, GREEN, RED, RED];
-        assert_eq!(read(&mut device, &target, 0, NC_OK), left);
+        assert_eq!(read(device, &target, 0, NC_OK), left);
         state.front.reference = 0xa6;
         state.back.reference = 0xa6;
-        let step = block(&mut device, &resources, Draw::Stencil(state, GpuFrontFace::Cw, GpuCompare::Always));
-        submit(&mut device, &target, load, vec![step], NC_OK);
-        assert_eq!(read(&mut device, &target, 0, NC_OK), left);
-        let test = block(&mut device, &resources, equal(0xa5));
-        submit(&mut device, &target, load, vec![test], NC_OK);
-        assert_eq!(read(&mut device, &target, 0, NC_OK), left);
+        let step = block(device, &resources, Draw::Stencil(state, GpuFrontFace::Cw, GpuCompare::Always));
+        submit(device, &target, load, vec![step], NC_OK);
+        assert_eq!(read(device, &target, 0, NC_OK), left);
+        let test = block(device, &resources, equal(0xa5));
+        submit(device, &target, load, vec![test], NC_OK);
+        assert_eq!(read(device, &target, 0, NC_OK), left);
         if !packed {
             // Both operands become zero, even if a caller sets bits above
             // stencil precision. A zero write mask must not disable testing.
@@ -180,10 +180,10 @@ fn stencil_masks_faces_and_packed_validity_reach_pixels() {
                     write_mask: 0x200,
                     ..Default::default()
                 });
-                let test = block(&mut device, &resources, Draw::Stencil(state, GpuFrontFace::Ccw, GpuCompare::Always));
-                submit(&mut device, &target, load, vec![test], NC_OK);
+                let test = block(device, &resources, Draw::Stencil(state, GpuFrontFace::Ccw, GpuCompare::Always));
+                submit(device, &target, load, vec![test], NC_OK);
                 assert_eq!(
-                    read(&mut device, &target, 0, NC_OK),
+                    read(device, &target, 0, NC_OK),
                     [if pass { GREEN } else { RED }; 8],
                     "zero stencil masks with {compare:?}"
                 );
@@ -212,11 +212,11 @@ fn stencil_masks_faces_and_packed_validity_reach_pixels() {
                     pass: op,
                     ..Default::default()
                 });
-                let step = block(&mut device, &resources, Draw::Stencil(state, GpuFrontFace::Ccw, GpuCompare::Always));
-                submit(&mut device, &target, p, vec![step], NC_OK);
-                let test = block(&mut device, &resources, equal(expected));
-                submit(&mut device, &target, load, vec![test], NC_OK);
-                assert_eq!(read(&mut device, &target, 0, NC_OK), [GREEN; 8], "{op:?} from {initial} with mask {mask}");
+                let step = block(device, &resources, Draw::Stencil(state, GpuFrontFace::Ccw, GpuCompare::Always));
+                submit(device, &target, p, vec![step], NC_OK);
+                let test = block(device, &resources, equal(expected));
+                submit(device, &target, load, vec![test], NC_OK);
+                assert_eq!(read(device, &target, 0, NC_OK), [GREEN; 8], "{op:?} from {initial} with mask {mask}");
             }
             continue;
         }
@@ -229,9 +229,9 @@ fn stencil_masks_faces_and_packed_validity_reach_pixels() {
             fail: Op::Zero,
             ..Default::default()
         });
-        let step = block(&mut device, &resources, Draw::Stencil(tests, GpuFrontFace::Ccw, GpuCompare::Less));
-        submit(&mut device, &target, make(1, L::Load, L::Load, S::Discard, S::Store), vec![step], NC_OK);
-        assert_eq!(read(&mut device, &target, 0, NC_OK), [RED; 8]);
+        let step = block(device, &resources, Draw::Stencil(tests, GpuFrontFace::Ccw, GpuCompare::Less));
+        submit(device, &target, make(1, L::Load, L::Load, S::Discard, S::Store), vec![step], NC_OK);
+        assert_eq!(read(device, &target, 0, NC_OK), [RED; 8]);
         if export {
             assert_eq!(
                 device
@@ -243,15 +243,15 @@ fn stencil_masks_faces_and_packed_validity_reach_pixels() {
                 Some(NC_E_NOT_FOUND)
             );
         }
-        submit(&mut device, &target, load, vec![], RENDER_E_STATE);
-        let test = block(&mut device, &resources, equal(0x5a));
-        submit(&mut device, &target, make(1, L::Clear, L::Load, S::Store, S::Store), vec![test], NC_OK);
-        assert_eq!(read(&mut device, &target, 0, NC_OK), left);
-        let test = block(&mut device, &resources, equal(0));
-        submit(&mut device, &target, make(1, L::Load, L::Load, S::Store, S::Discard), vec![test], NC_OK);
-        assert_eq!(read(&mut device, &target, 0, NC_OK), [RED, RED, GREEN, GREEN, RED, RED, GREEN, GREEN]);
-        submit(&mut device, &target, load, vec![], RENDER_E_STATE);
-        submit(&mut device, &target, make(1, L::Load, L::DontCare, S::Store, S::Store), vec![], NC_OK);
+        submit(device, &target, load, vec![], RENDER_E_STATE);
+        let test = block(device, &resources, equal(0x5a));
+        submit(device, &target, make(1, L::Clear, L::Load, S::Store, S::Store), vec![test], NC_OK);
+        assert_eq!(read(device, &target, 0, NC_OK), left);
+        let test = block(device, &resources, equal(0));
+        submit(device, &target, make(1, L::Load, L::Load, S::Store, S::Discard), vec![test], NC_OK);
+        assert_eq!(read(device, &target, 0, NC_OK), [RED, RED, GREEN, GREEN, RED, RED, GREEN, GREEN]);
+        submit(device, &target, load, vec![], RENDER_E_STATE);
+        submit(device, &target, make(1, L::Load, L::DontCare, S::Store, S::Store), vec![], NC_OK);
         if export {
             let image = device
                 .query_mut::<IRenderTargetsAbi>()
@@ -259,9 +259,9 @@ fn stencil_masks_faces_and_packed_validity_reach_pixels() {
                 .completed_attachment(storage.as_com_ref())
                 .into_result()
                 .unwrap();
-            let test = block(&mut device, &resources, Draw::Sample(&image));
-            submit(&mut device, &target, load, vec![test], NC_OK);
-            assert_eq!(read(&mut device, &target, 0, NC_OK), [[64, 64, 0, 255]; 8]);
+            let test = block(device, &resources, Draw::Sample(&image));
+            submit(device, &target, load, vec![test], NC_OK);
+            assert_eq!(read(device, &target, 0, NC_OK), [[64, 64, 0, 255]; 8]);
         }
     }
     assert_eq!(
@@ -291,7 +291,7 @@ fn inspect(device: &mut Device, target: &Surface, resources: &ComArc<IRenderReso
 fn depth_stencil_blits_validate_and_preserve_both_planes() {
     let _session = native_session();
     let mut native = window();
-    let mut device = &mut native.window.device;
+    let device = &mut native.window.device;
     let caps = device.capabilities().into_result().unwrap();
     let left = [true, true, false, false, true, true, false, false];
     for (format, point) in [
@@ -328,9 +328,9 @@ fn depth_stencil_blits_validate_and_preserve_both_planes() {
                 None
             };
             if s {
-                select(&mut device, &texture, color.as_ref(), z)
+                select(device, &texture, color.as_ref(), z)
             } else {
-                select_depth(&mut device, &texture, color.as_ref())
+                select_depth(device, &texture, color.as_ref())
             }
         };
         let source = make(false);
@@ -398,20 +398,20 @@ fn depth_stencil_blits_validate_and_preserve_both_planes() {
             flip_y: false,
             filter: GpuFilter::Nearest,
         };
-        blit(&mut device, &source, &dst, copy, NC_E_NOT_FOUND);
+        blit(device, &source, &dst, copy, NC_E_NOT_FOUND);
         let mut blocks = Vec::new();
         if z {
-            blocks.push(block(&mut device, &from, Draw::Prepass));
+            blocks.push(block(device, &from, Draw::Prepass));
         }
         if s {
-            blocks.push(masked(&mut device, &from));
+            blocks.push(masked(device, &from));
         }
-        submit(&mut device, &source, clear, blocks, NC_OK);
-        blit(&mut device, &source, &dst, copy, NC_OK);
-        blit(&mut device, &source, &dst, GpuBlit { filter: GpuFilter::Linear, ..copy }, NC_E_INVALID_ARG);
-        blit(&mut device, &dst, &dst, copy, NC_E_INVALID_ARG);
+        submit(device, &source, clear, blocks, NC_OK);
+        blit(device, &source, &dst, copy, NC_OK);
+        blit(device, &source, &dst, GpuBlit { filter: GpuFilter::Linear, ..copy }, NC_E_INVALID_ARG);
+        blit(device, &dst, &dst, copy, NC_E_INVALID_ARG);
         blit(
-            &mut device,
+            device,
             &source,
             &dst,
             GpuBlit {
@@ -421,15 +421,9 @@ fn depth_stencil_blits_validate_and_preserve_both_planes() {
             NC_E_INVALID_ARG,
         );
         let wrong = if z { GpuAttachmentPoint::Stencil } else { GpuAttachmentPoint::Depth };
-        blit(&mut device, &source, &dst, GpuBlit { src: wrong, dst: wrong, ..copy }, NC_E_INVALID_ARG);
-        blit(
-            &mut device,
-            &source,
-            &dst,
-            GpuBlit { dst_rect: Rect { y: 1, ..FULL }, ..copy },
-            NC_E_OUT_OF_RANGE,
-        );
-        inspect(&mut device, &dst, &to, load, left);
+        blit(device, &source, &dst, GpuBlit { src: wrong, dst: wrong, ..copy }, NC_E_INVALID_ARG);
+        blit(device, &source, &dst, GpuBlit { dst_rect: Rect { y: 1, ..FULL }, ..copy }, NC_E_OUT_OF_RANGE);
+        inspect(device, &dst, &to, load, left);
         let work = device
             .query_mut::<IRenderTargetsAbi>()
             .unwrap()
@@ -439,18 +433,18 @@ fn depth_stencil_blits_validate_and_preserve_both_planes() {
         #[cfg(feature = "glow")]
         assert_eq!(work.status().into_result(), Ok(NC_OK.code()));
         if work.status().into_result() == Ok(RENDER_E_UNSUPPORTED.code()) {
-            inspect(&mut device, &dst, &to, load, left);
+            inspect(device, &dst, &to, load, left);
         } else {
-            wait(&mut device, &work, NC_OK);
+            wait(device, &work, NC_OK);
             eprintln!("Regional depth or stencil blit {format:?}");
-            inspect(&mut device, &dst, &to, load, left.map(|v| !v));
+            inspect(device, &dst, &to, load, left.map(|v| !v));
             // Shrink to a single row, preserving the previous bottom half.
             let half = GpuBlit {
                 dst_rect: Rect { height: 1, ..FULL },
                 ..copy
             };
-            blit(&mut device, &source, &dst, half, NC_OK);
-            inspect(&mut device, &dst, &to, load, [true, true, false, false, false, false, true, true]);
+            blit(device, &source, &dst, half, NC_OK);
+            inspect(device, &dst, &to, load, [true, true, false, false, false, false, true, true]);
             // A discarded bottom half must be initialized before any
             // part of the new image becomes readable.
             let mut discard = load;
@@ -460,25 +454,25 @@ fn depth_stencil_blits_validate_and_preserve_both_planes() {
             if let ComOption::Some(op) = &mut discard.stencil {
                 op.store = GpuStore::Discard;
             }
-            submit(&mut device, &dst, discard, vec![], NC_OK);
-            blit(&mut device, &source, &dst, half, NC_OK);
-            inspect(&mut device, &dst, &to, load, [true, true, false, false, false, false, false, false]);
+            submit(device, &dst, discard, vec![], NC_OK);
+            blit(device, &source, &dst, half, NC_OK);
+            inspect(device, &dst, &to, load, [true, true, false, false, false, false, false, false]);
             // Non-overlapping self copy must use the earlier version.
             let within = GpuBlit {
                 src_rect: half.dst_rect,
                 dst_rect: Rect { y: 1, ..half.dst_rect },
                 ..copy
             };
-            blit(&mut device, &dst, &dst, within, NC_OK);
-            inspect(&mut device, &dst, &to, load, left);
+            blit(device, &dst, &dst, within, NC_OK);
+            inspect(device, &dst, &to, load, left);
         }
         if s && z {
             if let ComOption::Some(op) = &mut clear.stencil {
                 op.store = GpuStore::Discard;
             }
-            submit(&mut device, &source, clear, vec![], NC_OK);
-            blit(&mut device, &source, &dst, copy, NC_E_NOT_FOUND);
-            inspect(&mut device, &dst, &to, load, left);
+            submit(device, &source, clear, vec![], NC_OK);
+            blit(device, &source, &dst, copy, NC_E_NOT_FOUND);
+            inspect(device, &dst, &to, load, left);
         }
     }
 }
@@ -491,7 +485,7 @@ fn depth_stencil_blits_validate_and_preserve_both_planes() {
 fn stencil_blit_uses_exact_large_pixel_centers() {
     let _session = native_session();
     let mut native = window();
-    let mut device = &mut native.window.device;
+    let device = &mut native.window.device;
     let mut desc = GpuAttachmentDesc::color(Size { width: 8192, height: 2 });
     desc.texture.format = F::Stencil8;
     desc.texture.usage = GpuTextureUsage::RENDER_ATTACHMENT;
@@ -510,7 +504,7 @@ fn stencil_blit_uses_exact_large_pixel_centers() {
         let mut desc = desc;
         desc.texture.width = width;
         let storage = device.query_mut::<IRenderTargetsAbi>().unwrap().create_attachment(desc).into_result().unwrap();
-        select(&mut device, &storage, color, false)
+        select(device, &storage, color, false)
     };
     let seed = make(4, None);
     let source = make(4098, None);
@@ -521,7 +515,7 @@ fn stencil_blit_uses_exact_large_pixel_centers() {
         store: GpuStore::Store,
         clear: 0xa5,
     });
-    submit(&mut device, &seed, clear, vec![], NC_OK);
+    submit(device, &seed, clear, vec![], NC_OK);
     let rect = |x, width| Rect { x, width, ..FULL };
     let point = GpuAttachmentPoint::Stencil;
     let place = GpuBlit {
@@ -542,7 +536,7 @@ fn stencil_blit_uses_exact_large_pixel_centers() {
     if work.status().into_result() == Ok(RENDER_E_UNSUPPORTED.code()) {
         return;
     }
-    wait(&mut device, &work, NC_OK);
+    wait(device, &work, NC_OK);
     let color = device
         .query_mut::<IRenderTargetsAbi>()
         .unwrap()
@@ -553,7 +547,7 @@ fn stencil_blit_uses_exact_large_pixel_centers() {
     desc.texture.format = F::Stencil8;
     desc.texture.usage = GpuTextureUsage::RENDER_ATTACHMENT;
     let copy = device.query_mut::<IRenderTargetsAbi>().unwrap().create_attachment(desc).into_result().unwrap();
-    let target = select(&mut device, &copy, Some(&color), false);
+    let target = select(device, &copy, Some(&color), false);
     let group = device
         .create_group(
             Default::default(),
@@ -580,10 +574,10 @@ fn stencil_blit_uses_exact_large_pixel_centers() {
             flip_y: true,
             ..place
         };
-        blit(&mut device, &source, &dst, stretch, NC_OK);
+        blit(device, &source, &dst, stretch, NC_OK);
         for x in [if flip_x { 0 } else { 8191 }, if flip_x { 8191 } else { 0 }] {
             blit(
-                &mut device,
+                device,
                 &dst,
                 &target,
                 GpuBlit {
@@ -593,10 +587,10 @@ fn stencil_blit_uses_exact_large_pixel_centers() {
                 },
                 NC_OK,
             );
-            let test = block(&mut device, &resources, equal(0xa5));
-            submit(&mut device, &target, load, vec![test], NC_OK);
+            let test = block(device, &resources, equal(0xa5));
+            submit(device, &target, load, vec![test], NC_OK);
             assert_eq!(
-                read(&mut device, &target, 0, NC_OK),
+                read(device, &target, 0, NC_OK),
                 [RED, RED, RED, RED, GREEN, RED, RED, RED],
                 "x={x}, flip_x={flip_x}"
             );

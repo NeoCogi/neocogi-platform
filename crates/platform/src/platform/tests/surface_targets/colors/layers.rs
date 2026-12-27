@@ -84,7 +84,7 @@ fn check(device: &mut Device, image: &ComBox<IGpuTextureAbi>, mip: u32, expected
 fn exported_mips_faces_and_slices_keep_their_own_extents_and_revisions() {
     let _session = native_session();
     let mut native = window();
-    let mut device = &mut native.window.device;
+    let device = &mut native.window.device;
     let caps = device.capabilities().into_result().unwrap();
     let destination = device.create_surface(RenderSurfaceDesc::Image(EXTENT)).into_result().unwrap();
     let group = device
@@ -110,18 +110,18 @@ fn exported_mips_faces_and_slices_keep_their_own_extents_and_revisions() {
         desc.texture.usage = desc.texture.usage | GpuTextureUsage::COPY_SRC;
         assert_eq!(caps.texture_support(desc.texture, 1).into_result(), Ok(GpuSupport::Emulated));
         let attachment = device.query_mut::<IRenderTargetsAbi>().unwrap().create_attachment(desc).into_result().unwrap();
-        assert_eq!(target(&mut device, &attachment, &[(0, 1, 0), (1, 1, 0)]).err(), Some(NC_E_INVALID_ARG));
-        assert_eq!(target(&mut device, &attachment, &[(0, 1, 0), (1, 2, 0)]).err(), Some(NC_E_INVALID_ARG));
+        assert_eq!(target(device, &attachment, &[(0, 1, 0), (1, 1, 0)]).err(), Some(NC_E_INVALID_ARG));
+        assert_eq!(target(device, &attachment, &[(0, 1, 0), (1, 2, 0)]).err(), Some(NC_E_INVALID_ARG));
         if dimension == D::D3 {
-            assert_eq!(target(&mut device, &attachment, &[(0, 2, 1)]).err(), Some(NC_E_OUT_OF_RANGE));
+            assert_eq!(target(device, &attachment, &[(0, 2, 1)]).err(), Some(NC_E_OUT_OF_RANGE));
         }
         // Initialize in reverse order. No uninitialized snapshot may escape.
         for mip in (0..3).rev() {
             let [w, h, z] = desc.texture.level_extent(mip).unwrap();
             let size = Size { width: w as i32, height: h as i32 };
             for layer in (0..z).rev() {
-                assert_eq!(export(&mut device, &attachment).err(), Some(NC_E_NOT_FOUND));
-                let selected = target(&mut device, &attachment, &[(0, mip, layer)]).unwrap();
+                assert_eq!(export(device, &attachment).err(), Some(NC_E_NOT_FOUND));
+                let selected = target(device, &attachment, &[(0, mip, layer)]).unwrap();
                 let info = device
                     .query_mut::<IRenderTargetsAbi>()
                     .unwrap()
@@ -130,10 +130,10 @@ fn exported_mips_faces_and_slices_keep_their_own_extents_and_revisions() {
                     .unwrap();
                 assert_eq!(info.size, size);
                 let pass = GpuPassInfo::color(size, 1, 0, texel(mip, layer).map(|b| f32::from(b) / 255.));
-                submit(&mut device, &selected, pass, vec![], NC_OK);
+                submit(device, &selected, pass, vec![], NC_OK);
             }
         }
-        let snapshot = export(&mut device, &attachment).unwrap();
+        let snapshot = export(device, &attachment).unwrap();
         assert_eq!(snapshot.size().into_result(), Ok(desc.texture.size()));
         let expected = GpuTextureDesc {
             usage: GpuTextureUsage::SAMPLED | GpuTextureUsage::COPY_SRC,
@@ -151,24 +151,24 @@ fn exported_mips_faces_and_slices_keep_their_own_extents_and_revisions() {
         let old = device.import_texture(resources.as_com_ref(), snapshot.as_com_ref()).unwrap();
         let previous = snapshot;
         device.prepare_texture(resources.as_com_ref(), old.as_com_ref()).unwrap();
-        let selected = target(&mut device, &attachment, &[(0, 1, 0)]).unwrap();
+        let selected = target(device, &attachment, &[(0, 1, 0)]).unwrap();
         let size = Size { width: 2, height: 2 };
         let replacement = GpuPassInfo::color(size, 1, 0, [0., 0., 1., 1.]);
-        submit(&mut device, &selected, replacement, vec![], NC_OK);
-        let snapshot = export(&mut device, &attachment).unwrap();
+        submit(device, &selected, replacement, vec![], NC_OK);
+        let snapshot = export(device, &attachment).unwrap();
         if dimension == D::D2Array {
-            sample(&mut device, &previous, texel(1, 0));
-            sample(&mut device, &snapshot, BLUE);
+            sample(device, &previous, texel(1, 0));
+            sample(device, &snapshot, BLUE);
         }
         let new = device.import_texture(resources.as_com_ref(), snapshot.as_com_ref()).unwrap();
         for mip in 0..3 {
             let depth = desc.texture.level_extent(mip).unwrap()[2];
             let mut colors: Vec<_> = (0..depth).map(|layer| texel(mip, layer)).collect();
-            check(&mut device, &old, mip, &colors);
+            check(device, &old, mip, &colors);
             if mip == 1 {
                 colors[0] = BLUE;
             }
-            check(&mut device, &new, mip, &colors);
+            check(device, &new, mip, &colors);
         }
     }
 }
@@ -180,43 +180,43 @@ fn exported_mips_faces_and_slices_keep_their_own_extents_and_revisions() {
 fn sparse_outputs_to_one_array_preserve_aliases_and_reject_an_invalid_load_atomically() {
     let _session = native_session();
     let mut native = window();
-    let mut device = &mut native.window.device;
-    if limit(&mut device) < 3 {
+    let device = &mut native.window.device;
+    if limit(device) < 3 {
         return;
     }
     let mut desc = GpuAttachmentDesc::color(EXTENT);
     desc.texture.dimension = D::D2Array;
     desc.texture.depth_or_layers = 2;
     let attachment = device.query_mut::<IRenderTargetsAbi>().unwrap().create_attachment(desc).into_result().unwrap();
-    let both = target(&mut device, &attachment, &[(2, 0, 0), (0, 0, 1)]).unwrap();
-    let first = target(&mut device, &attachment, &[(0, 0, 0)]).unwrap();
-    let second = target(&mut device, &attachment, &[(0, 0, 1)]).unwrap();
-    submit(&mut device, &both, pass(5, 0), vec![], NC_OK);
-    assert_eq!(read(&mut device, &first, 0, NC_OK), [BLUE; 8]);
-    assert_eq!(read(&mut device, &second, 0, NC_OK), [RED; 8]);
-    let held: Vec<_> = (0..5).map(|_| export(&mut device, &attachment).unwrap()).collect();
+    let both = target(device, &attachment, &[(2, 0, 0), (0, 0, 1)]).unwrap();
+    let first = target(device, &attachment, &[(0, 0, 0)]).unwrap();
+    let second = target(device, &attachment, &[(0, 0, 1)]).unwrap();
+    submit(device, &both, pass(5, 0), vec![], NC_OK);
+    assert_eq!(read(device, &first, 0, NC_OK), [BLUE; 8]);
+    assert_eq!(read(device, &second, 0, NC_OK), [RED; 8]);
+    let held: Vec<_> = (0..5).map(|_| export(device, &attachment).unwrap()).collect();
     let mut update = pass(5, 1);
     let ComOption::Some(op) = &mut update.colors[2] else { unreachable!() };
     op.store = GpuStore::Discard;
-    submit(&mut device, &both, update, vec![], NC_OK);
-    read(&mut device, &first, 0, NC_E_NOT_FOUND);
-    assert_eq!(export(&mut device, &attachment).err(), Some(NC_E_NOT_FOUND));
+    submit(device, &both, update, vec![], NC_OK);
+    read(device, &first, 0, NC_E_NOT_FOUND);
+    assert_eq!(export(device, &attachment).err(), Some(NC_E_NOT_FOUND));
     let mut rejected = pass(5, 4);
     let ComOption::Some(op) = &mut rejected.colors[0] else { unreachable!() };
     op.clear = GpuClearColor::Float([1.; 4]);
-    submit(&mut device, &both, rejected, vec![], RENDER_E_STATE);
-    assert_eq!(read(&mut device, &second, 0, NC_OK), [RED; 8]);
+    submit(device, &both, rejected, vec![], RENDER_E_STATE);
+    assert_eq!(read(device, &second, 0, NC_OK), [RED; 8]);
 
     // Same storage, different planes. A full blit defines the first one.
-    blit(&mut device, &second, &first, SCALED, NC_OK);
-    assert_eq!(read(&mut device, &first, 0, NC_OK), [RED; 8]);
-    let b = export(&mut device, &attachment).unwrap();
-    submit(&mut device, &both, pass(5, 4), vec![], NC_OK);
-    let c = export(&mut device, &attachment).unwrap();
-    submit(&mut device, &both, pass(5, 0), vec![], NC_OK);
-    assert_eq!(export(&mut device, &attachment).err(), Some(RENDER_E_BUSY));
+    blit(device, &second, &first, SCALED, NC_OK);
+    assert_eq!(read(device, &first, 0, NC_OK), [RED; 8]);
+    let b = export(device, &attachment).unwrap();
+    submit(device, &both, pass(5, 4), vec![], NC_OK);
+    let c = export(device, &attachment).unwrap();
+    submit(device, &both, pass(5, 0), vec![], NC_OK);
+    assert_eq!(export(device, &attachment).err(), Some(RENDER_E_BUSY));
     drop(held);
-    export(&mut device, &attachment).unwrap();
+    export(device, &attachment).unwrap();
     drop((b, c));
 }
 

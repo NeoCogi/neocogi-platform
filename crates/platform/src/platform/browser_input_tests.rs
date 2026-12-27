@@ -157,10 +157,10 @@ fn browser_surface_targets() {
     let size = Size { width: 8, height: 8 };
     let platform = PlatformObject::new();
     let mut object = platform.window("browser target contract", size).unwrap();
-    let mut device = &mut object.device;
+    let device = &mut object.device;
     object.window.style().set_css_text("width:8px;height:8px");
     // SAFETY: this fixture called the built-in constructor in this binary.
-    let probe = unsafe { testing::NativeProbe::observe(&mut device) };
+    let probe = unsafe { testing::NativeProbe::observe(device) };
     let gl = probe.local(device.as_com_mut()).unwrap().physical().dispatch().clone();
     let window = object.extent.clone();
     let drawable = device.synchronize_size().into_result().unwrap();
@@ -182,7 +182,7 @@ fn browser_surface_targets() {
         .unwrap();
     let image = device.create_surface(RenderSurfaceDesc::Image(size)).into_result().unwrap();
     let image_group = device.create_group(Default::default(), image.as_com_ref(), permissions).into_result().unwrap();
-    let image_stream = surface_clear(&mut device, &image_group);
+    let image_stream = surface_clear(device, &image_group);
     let info = RenderInfo {
         size,
         clear: 0xff00ff00,
@@ -211,7 +211,7 @@ fn browser_surface_targets() {
             .map_err(|error| error.status),
         Err(RENDER_E_OWNER)
     );
-    let clear = surface_clear(&mut device, &window_group);
+    let clear = surface_clear(device, &window_group);
     device
         .render_window(RenderInfo { size: drawable, ..info }, clear.as_com_ref())
         .map_err(|error| error.status)
@@ -268,11 +268,11 @@ fn browser_surface_targets() {
 fn clamped_drawing_buffer_uses_physical_coordinates() {
     use glow::HasContext;
     let mut object = PlatformObject::new().window("clamped drawing buffer", Size { width: 64, height: 64 }).unwrap();
-    let mut device = &mut object.device;
+    let device = &mut object.device;
     let canvas = object.window.clone();
     let text = object.input.text.clone();
     // SAFETY: this fixture called the built-in constructor in this binary.
-    let probe = unsafe { testing::NativeProbe::observe(&mut device) };
+    let probe = unsafe { testing::NativeProbe::observe(device) };
     let core = probe.local(device.as_com_mut()).unwrap().physical().clone();
     let gl = core.dispatch();
     let mut limits = [0; 2];
@@ -376,7 +376,7 @@ impl IRenderStream for LosingStream {
 /// Context loss reaches both final admission and preflight as an owned renderer error.
 fn drawable_loss_keeps_render_diagnostics() {
     let mut object = PlatformObject::new().window("lost drawing buffer", Size { width: 8, height: 8 }).unwrap();
-    let mut device = &mut object.device;
+    let device = &mut object.device;
     object.window.style().set_css_text("width:8px;height:8px");
     let context = object
         .window
@@ -400,7 +400,7 @@ fn drawable_loss_keeps_render_diagnostics() {
         )
         .into_result()
         .unwrap();
-    let block = surface_clear_block(&mut device, &group);
+    let block = surface_clear_block(device, &group);
     let stream: ComArc<IRenderStreamAbi> = ComArc::new(LosingStream { context, block });
     let info = RenderInfo {
         size,
@@ -560,9 +560,9 @@ impl IGpuDataSource for LosingBufferSource {
 fn buffer_publication_requires_live_storage() {
     let size = Size { width: 1, height: 1 };
     let mut object = PlatformObject::new().window("WebGL buffer publication", size).unwrap();
-    let mut device = &mut object.device;
+    let device = &mut object.device;
     // SAFETY: this fixture called the built-in constructor in this binary.
-    let probe = unsafe { testing::NativeProbe::observe(&mut device) };
+    let probe = unsafe { testing::NativeProbe::observe(device) };
     let context = object
         .window
         .get_context("webgl2")

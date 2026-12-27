@@ -142,9 +142,9 @@ pub(super) fn run() {
         let native = object.window.clone();
         #[cfg(not(target_arch = "wasm32"))]
         let native = object.sdl().window.clone();
-        let mut device = &mut object.device;
+        let device = &mut object.device;
         // SAFETY: this fixture called the built-in constructor in this binary.
-        let probe = unsafe { testing::NativeProbe::observe(&mut device) };
+        let probe = unsafe { testing::NativeProbe::observe(device) };
         #[cfg(target_arch = "wasm32")]
         native.style().set_css_text(&format!("width:{}px;height:{}px", from.0, from.1));
         let core = probe.local(device.as_com_mut()).unwrap().physical().clone();
@@ -170,7 +170,7 @@ pub(super) fn run() {
             size: Cell::new(before),
         });
         let stream: ComArc<IRenderStreamAbi> = ComArc::new(ResizingStream {
-            blocks: vec![clear_block(&mut device, &resources), clear_block(&mut device, &resources)],
+            blocks: vec![clear_block(device, &resources), clear_block(device, &resources)],
             window: window.clone(),
             #[cfg(not(target_arch = "wasm32"))]
             native: RefCell::new(native),
@@ -231,7 +231,7 @@ pub(super) fn run() {
             Some(error)
         } else {
             result.unwrap();
-            for (index, pixel) in rendered_pixels(&probe, &mut device).into_iter().enumerate() {
+            for (index, pixel) in rendered_pixels(&probe, device).into_iter().enumerate() {
                 let x = index % after.width as usize;
                 let y = index / after.width as usize;
                 assert_eq!(
@@ -248,7 +248,7 @@ pub(super) fn run() {
         device
             .render_window(RenderInfo { size: after, block_count: 0, ..info }, stream.as_com_ref())
             .unwrap();
-        let recovered = rendered_pixels(&probe, &mut device);
+        let recovered = rendered_pixels(&probe, device);
         for y in 0..preserved.height as usize {
             for x in 0..preserved.width as usize {
                 assert_eq!(recovered[y * after.width as usize + x], [0, 0, 255, 255]);
@@ -360,11 +360,11 @@ pub(super) fn run_window_depth() {
     let mut object = PlatformObject::new()
         .window("window depth initialization", Size { width: 8, height: 8 })
         .unwrap();
-    let mut device = &mut object.device;
+    let device = &mut object.device;
     #[cfg(target_arch = "wasm32")]
     object.window.style().set_css_text("width:8px;height:8px");
     // SAFETY: this fixture called the built-in constructor in this binary.
-    let probe = unsafe { testing::NativeProbe::observe(&mut device) };
+    let probe = unsafe { testing::NativeProbe::observe(device) };
     let size = device.synchronize_size().into_result().unwrap();
     let surface = device.create_surface(RenderSurfaceDesc::Framebuffer).into_result().unwrap();
     let mut group = |near: bool| {
@@ -385,7 +385,7 @@ pub(super) fn run_window_depth() {
     };
     let near_domain = group(true);
     let far_domain = group(false);
-    let near = depth_block(&mut device, &near_domain.resources().into_result().unwrap(), size, true);
+    let near = depth_block(device, &near_domain.resources().into_result().unwrap(), size, true);
     let far_resources = far_domain.resources().into_result().unwrap();
     let farther = |device: &mut IRenderDeviceWrapper| depth_block(device, &far_resources, size, false);
     let submit = |blocks: Vec<ComBox<IRenderViewBlockAbi>>, invocation, device: &mut ComBox<IRenderDeviceAbi>| {
@@ -400,8 +400,8 @@ pub(super) fn run_window_depth() {
         let pixels = rendered_pixels(&probe, device);
         pixels[(size.height as usize / 2) * size.width as usize + size.width as usize / 2]
     };
-    assert_eq!(submit(vec![near, farther(&mut device)], 1, &mut device), [255, 0, 0, 255]);
-    assert_eq!(submit(vec![farther(&mut device)], 2, &mut device), [0, 255, 0, 255]);
+    assert_eq!(submit(vec![near, farther(device)], 1, device), [255, 0, 0, 255]);
+    assert_eq!(submit(vec![farther(device)], 2, device), [0, 255, 0, 255]);
 }
 
 /// Runs through SDL GLES and observes the real backbuffer before swap.

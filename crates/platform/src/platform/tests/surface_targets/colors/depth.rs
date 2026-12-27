@@ -122,7 +122,7 @@ fn block(host: &mut Device, resources: &ComArc<IRenderResourcesAbi>, draw: Draw<
 fn depth_only_load_discard_and_sampling_use_the_selected_storage() {
     let _session = native_session();
     let mut native = window();
-    let mut device = &mut native.window.device;
+    let device = &mut native.window.device;
     let caps = device.capabilities().into_result().unwrap();
     let mut tested = 0;
     for format in [F::Depth16Unorm, F::Depth24Unorm, F::Depth32Float] {
@@ -144,8 +144,8 @@ fn depth_only_load_discard_and_sampling_use_the_selected_storage() {
             .create_attachment(GpuAttachmentDesc::color(EXTENT))
             .into_result()
             .unwrap();
-        let only = select_depth(&mut device, &depth, None);
-        let both = select_depth(&mut device, &depth, Some(&color));
+        let only = select_depth(device, &depth, None);
+        let both = select_depth(device, &depth, Some(&color));
         let info = device
             .query_mut::<IRenderTargetsAbi>()
             .unwrap()
@@ -189,24 +189,24 @@ fn depth_only_load_discard_and_sampling_use_the_selected_storage() {
             store: GpuStore::Store,
             clear: f32::NAN,
         });
-        submit(&mut device, &both, load, vec![], RENDER_E_STATE);
-        let first = block(&mut device, &z, Draw::Prepass);
-        submit(&mut device, &only, pre, vec![first], NC_OK);
+        submit(device, &both, load, vec![], RENDER_E_STATE);
+        let first = block(device, &z, Draw::Prepass);
+        submit(device, &only, pre, vec![first], NC_OK);
         let image = device
             .query_mut::<IRenderTargetsAbi>()
             .unwrap()
             .completed_attachment(depth.as_com_ref())
             .into_result()
             .unwrap();
-        let compare = block(&mut device, &c, Draw::Test);
-        submit(&mut device, &both, load, vec![compare], NC_OK);
-        assert_eq!(read(&mut device, &both, 0, NC_OK), [RED, RED, GREEN, GREEN, RED, RED, GREEN, GREEN]);
+        let compare = block(device, &c, Draw::Test);
+        submit(device, &both, load, vec![compare], NC_OK);
+        assert_eq!(read(device, &both, 0, NC_OK), [RED, RED, GREEN, GREEN, RED, RED, GREEN, GREEN]);
         pre.depth = ComOption::Some(GpuDepthOps {
             load: GpuLoad::DontCare,
             store: GpuStore::Discard,
             clear: f32::NAN,
         });
-        submit(&mut device, &only, pre, vec![], NC_OK);
+        submit(device, &only, pre, vec![], NC_OK);
         assert_eq!(
             device
                 .query_mut::<IRenderTargetsAbi>()
@@ -216,9 +216,9 @@ fn depth_only_load_discard_and_sampling_use_the_selected_storage() {
                 .err(),
             Some(NC_E_NOT_FOUND)
         );
-        submit(&mut device, &both, load, vec![], RENDER_E_STATE);
-        assert_eq!(read(&mut device, &both, 0, NC_OK), [RED, RED, GREEN, GREEN, RED, RED, GREEN, GREEN]);
-        let destination = color_target(&mut device, F::Rgba8Unorm);
+        submit(device, &both, load, vec![], RENDER_E_STATE);
+        assert_eq!(read(device, &both, 0, NC_OK), [RED, RED, GREEN, GREEN, RED, RED, GREEN, GREEN]);
+        let destination = color_target(device, F::Rgba8Unorm);
         let denied = device
             .create_group(Default::default(), destination.as_com_ref(), color_permissions())
             .into_result()
@@ -239,10 +239,10 @@ fn depth_only_load_discard_and_sampling_use_the_selected_storage() {
             )
             .into_result()
             .unwrap();
-        let sample = block(&mut device, &allowed.resources().into_result().unwrap(), Draw::Sample(&image));
+        let sample = block(device, &allowed.resources().into_result().unwrap(), Draw::Sample(&image));
         drop(image);
-        submit(&mut device, &destination, pass(1, 0), vec![sample], NC_OK);
-        assert_eq!(read(&mut device, &destination, 0, NC_OK), [[64, 191, 0, 255]; 8]);
+        submit(device, &destination, pass(1, 0), vec![sample], NC_OK);
+        assert_eq!(read(device, &destination, 0, NC_OK), [[64, 191, 0, 255]; 8]);
     }
     if cfg!(feature = "wgpu") && tested == 0 {
         eprintln!("No single-sample depth attachment with copy and comparison support on this adapter");
