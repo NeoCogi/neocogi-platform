@@ -920,6 +920,74 @@ fn physical(gpu: &mut Fixture, mesh: &ComBox<IGpuGeometryAbi>, ordinal: u32) -> 
         .collect()
 }
 
+/// The ordinal selects a range. Its first element is independent of the
+/// physical width, and assembly can assign a different physical first.
+#[test]
+fn index_ranges_select_elements_in_the_whole_allocation() {
+    let (mut gpu, _owner, r) = setup(true);
+    let ranges = [GpuDrawRange { first: 3, count: 2 }];
+    for (data, width) in [
+        (GpuIndexData::U8(&[0, 0, 0, 7, 8]), 2),
+        (GpuIndexData::U16(&[0, 0, 0, 7, 8]), if cfg!(target_arch = "wasm32") { 4 } else { 2 }),
+        (GpuIndexData::U32(&[0, 0, 0, 7, 8]), 4),
+    ] {
+        let mesh = create_geometry(
+            &mut gpu.encoder(),
+            r.as_com_ref(),
+            GpuGeometryDesc {
+                streams: &[],
+                primitive: GpuPrimitiveState {
+                    topology: GpuPrimitiveTopology::Points,
+                    restart: false,
+                },
+                indices: Some(GpuIndexDesc { data, update: GpuBufferUpdate::Static }),
+                ranges: &ranges,
+            },
+        )
+        .unwrap();
+        let (range, index) = gpu.tables().geometries.get(mesh.as_com_ref()).unwrap().capture(0, 1).unwrap();
+        let DrawRange::Indices { first, count, .. } = range else {
+            panic!("indexed points")
+        };
+        let index = index.unwrap();
+        assert_eq!((first, count), (3, 2));
+        assert_eq!(first as usize * index.format.width(), 3 * width);
+        assert_eq!(index.buffer.bytes.len(), 5 * width);
+        assert_eq!(physical(&mut gpu, &mesh, 0), [7, 8]);
+    }
+
+    // Two line strips expand into successive line lists. The second authored
+    // range starts at zero but its physical indices follow four earlier ones.
+    let ranges = [GpuDrawRange { first: 3, count: 3 }, GpuDrawRange { first: 0, count: 3 }];
+    let mesh = create_geometry(
+        &mut gpu.encoder(),
+        r.as_com_ref(),
+        GpuGeometryDesc {
+            streams: &[],
+            primitive: GpuPrimitiveState {
+                topology: GpuPrimitiveTopology::LineStrip,
+                restart: false,
+            },
+            indices: Some(GpuIndexDesc {
+                data: GpuIndexData::U8(&[0, 1, 2, 3, 4, 5]),
+                update: GpuBufferUpdate::Static,
+            }),
+            ranges: &ranges,
+        },
+    )
+    .unwrap();
+    for (ordinal, expected) in [(0, 0), (1, 4)] {
+        let (range, _) = gpu.tables().geometries.get(mesh.as_com_ref()).unwrap().capture(ordinal, 1).unwrap();
+        assert!(matches!(range, DrawRange::Indices { first, count: 4, .. } if first == expected));
+        assert_eq!(
+            gpu.geometry_range(mesh.as_com_ref(), ordinal).into_result().unwrap().first,
+            ranges[ordinal as usize].first
+        );
+    }
+    assert_eq!(physical(&mut gpu, &mesh, 0), [3, 4, 4, 5]);
+    assert_eq!(physical(&mut gpu, &mesh, 1), [0, 1, 1, 2]);
+}
+
 /// Use the real encoder thunks over all source widths, with and without
 /// splitting. The odd strip triangle must keep its winding and last vertex.
 #[test]

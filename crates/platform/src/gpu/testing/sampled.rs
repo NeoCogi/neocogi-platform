@@ -1689,6 +1689,9 @@ pub fn zero_storage_block(gpu: &mut IRenderDeviceWrapper, resources: &ComArc<IRe
         .unwrap();
     // Both 255 and 65535 select position zero via i % 3. Treating either
     // as a restart marker loses a row band. All draws must be solid blue.
+    // Include a degenerate prefix as its own range. This keeps a nonzero
+    // physical first even on drivers that reassemble every triangle list.
+    let bands = [GpuDrawRange { first: 0, count: 3 }, middle[0]];
     macro_rules! instance_mesh {
         ($method:ident, $first:expr) => {
             gpu.$method(
@@ -1711,7 +1714,7 @@ pub fn zero_storage_block(gpu: &mut IRenderDeviceWrapper, resources: &ComArc<IRe
                 Empty,
                 Empty,
                 [GpuVertexStreamInfo::EMPTY; 16],
-                NcCopyFromBufferOffset::new(0, &middle),
+                NcCopyFromBufferOffset::new(0, &bands),
                 GpuBufferUpdate::Static,
                 NcCopyFromBufferOffset::new(0, &[0, 0, 0, $first, 1, 2]),
             )
@@ -1766,7 +1769,7 @@ pub fn zero_storage_block(gpu: &mut IRenderDeviceWrapper, resources: &ComArc<IRe
     .unwrap();
     for (y, height, mesh) in [(0, 2, &narrow), (2, 3, &wide), (5, 3, &byte)] {
         gpu.push_view(view.as_com_mut(), Rect { x: 6, y, width: 2, height }).into_result().unwrap();
-        gpu.draw_geometry(view.as_com_mut(), mesh.as_com_ref(), 0, 2).into_result().unwrap();
+        gpu.draw_geometry(view.as_com_mut(), mesh.as_com_ref(), 1, 2).into_result().unwrap();
         gpu.pop(view.as_com_mut()).into_result().unwrap();
     }
     gpu.end_view(view.as_com_mut()).into_result().unwrap();

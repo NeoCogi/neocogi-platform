@@ -1704,6 +1704,15 @@ and a slot outside the sixteen-entry table returns `NC_E_OUT_OF_RANGE`.
 The original and widened index data and the range table
 each have a 64 MiB limit. Geometry creation reserves all native index slots.
 
+A captured index binding owns the whole physical allocation and its element
+format. The first element belongs to the draw range. For example, ordinal
+zero can start at element three, byte six for U16 or byte twelve for U32.
+A backend that expands a strip or reorders triangles may first remap the
+range into its private list. Vulkan and wgpu bind from byte zero and draw
+the physical element interval. GLES and WebGL convert the physical first
+to a byte offset once at draw time. Vertex and instance stream offsets
+remain independent.
+
 ### Vertex input
 
 A pipeline assigns each reflected location one `GpuVertexSource`. For

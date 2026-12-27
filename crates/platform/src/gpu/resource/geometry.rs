@@ -453,7 +453,6 @@ impl<B: NativeResources> IndexBuffer<B> {
     fn capture(&self) -> IndexBinding<B> {
         IndexBinding {
             format: self.format,
-            offset: 0,
             buffer: self.storage.capture().clone(),
         }
     }

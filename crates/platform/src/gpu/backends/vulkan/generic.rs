@@ -1318,8 +1318,8 @@ struct PreparedDraw {
     pipeline: Rc<Pipeline>,
     /// Stream slot, native buffer and checked byte base.
     vertices: Vec<(u32, Rc<Buffer>, u64)>,
-    /// Optional index role/width/base snapshot.
-    index: Option<(Rc<Buffer>, vk::IndexType, u64)>,
+    /// Whole geometry index allocation and its physical element format.
+    index: Option<(Rc<Buffer>, vk::IndexType)>,
     /// Four native sets allocated from the containing block pool.
     groups: Vec<vk::DescriptorSet>,
     /// Actual image/sampler accounting stays alive behind sampled descriptors.
@@ -1590,7 +1590,6 @@ impl Executor {
                         } else {
                             vk::IndexType::UINT32
                         },
-                        binding.offset,
                     )
                 })
             })
@@ -2408,8 +2407,8 @@ impl Executor {
                                 device.cmd_draw(command, count, instances, first, 0)
                             }
                             DrawRange::Indices { first, count, instances } => {
-                                let (buffer, format, offset) = draw.index.as_ref().ok_or("missing prepared index binding")?;
-                                device.cmd_bind_index_buffer(command, buffer.allocation.raw, *offset, *format);
+                                let (buffer, format) = draw.index.as_ref().ok_or("missing prepared index binding")?;
+                                device.cmd_bind_index_buffer(command, buffer.allocation.raw, 0, *format);
                                 device.cmd_draw_indexed(command, count, instances, first, 0, 0);
                             }
                         }

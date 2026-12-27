@@ -569,8 +569,8 @@ struct PreparedDraw {
     pipeline: Rc<Pipeline>,
     /// Exact slots, native allocation owners and validated byte bases.
     vertices: Vec<(u32, Rc<Buffer>, u64)>,
-    /// Exact index allocation, interpretation and byte base.
-    index: Option<(Rc<Buffer>, IndexFormat, u64)>,
+    /// Whole geometry index allocation and its physical element format.
+    index: Option<(Rc<Buffer>, IndexFormat)>,
     /// Image/sampler pairs retain per-import use accounting independently of physical sharing.
     textures: Vec<(u32, Rc<Image>, Rc<Sampler>, BackingCharge)>,
     /// Persistent uniform backing, logical offset and private std140 binding extent.
@@ -804,7 +804,7 @@ impl Executor {
         let index = draw
             .index
             .as_ref()
-            .map(|binding| binding.buffer.native(&mut preparation).map(|native| (native, binding.format, binding.offset)))
+            .map(|binding| binding.buffer.native(&mut preparation).map(|native| (native, binding.format)))
             .transpose()?;
         let mut textures = Vec::new();
         textures.try_reserve_exact(draw.textures.len()).map_err(|error| error.to_string())?;
@@ -1474,14 +1474,17 @@ impl Executor {
                     issue();
                 }
                 DrawRange::Indices { first, count, instances } => {
-                    let (buffer, format, offset) = draw.index.as_ref().ok_or("prepared index binding missing")?;
+                    let (buffer, format) = draw.index.as_ref().ok_or("prepared index binding missing")?;
                     let (kind, size) = if *format == IndexFormat::U16 {
                         (glow::UNSIGNED_SHORT, 2)
                     } else {
                         (glow::UNSIGNED_INT, 4)
                     };
                     gl.bind_buffer(glow::ELEMENT_ARRAY_BUFFER, Some(buffer.raw));
-                    gl.draw_elements_instanced(mode, count as i32, kind, (offset + u64::from(first) * size) as i32, instances as i32);
+                    // Both widened and expanded ranges fit the admitted physical
+                    // allocation. Its byte cap also fits GL's signed offset.
+                    const _: () = assert!(crate::gpu::resource::MAX_BUFFER_BYTES <= i32::MAX as usize);
+                    gl.draw_elements_instanced(mode, count as i32, kind, (u64::from(first) * size) as i32, instances as i32);
                     gl.bind_buffer(glow::ELEMENT_ARRAY_BUFFER, None);
                 }
             }

@@ -37,14 +37,13 @@ impl IndexFormat {
     }
 }
 
-/// One captured index stream; base vertex and first instance are always zero.
+/// Geometry owns this whole allocation. The draw range selects physical
+/// elements within it, with zero base vertex and first instance.
 pub struct IndexBinding<B: crate::gpu::native::NativeResources> {
     /// Exact admitted immutable index bytes.
     pub buffer: Rc<BufferVersion<B>>,
     /// Explicit unsigned element width.
     pub format: IndexFormat,
-    /// Element-aligned byte base inside that version.
-    pub offset: u64,
 }
 
 /// Read-only sampled image and sampler versions for one stage/slot.

@@ -639,8 +639,8 @@ struct PreparedDraw {
     pipeline: Rc<Pipeline>,
     /// Bound stream slot, immutable native version and checked byte base.
     vertices: Vec<(u32, Rc<Buffer>, u64)>,
-    /// Optional index version, element width and byte base.
-    index: Option<(Rc<Buffer>, wgpu::IndexFormat, u64)>,
+    /// Whole geometry index allocation and its physical element format.
+    index: Option<(Rc<Buffer>, wgpu::IndexFormat)>,
     /// Exactly four explicit groups, including empty groups where a stage has no resources.
     groups: Vec<wgpu::BindGroup>,
     /// Retains actual image/sampler charges through completion, not merely native bind-group handles.
@@ -1129,7 +1129,6 @@ impl Executor {
                     } else {
                         wgpu::IndexFormat::Uint32
                     },
-                    binding.offset,
                 ))
             })
             .transpose()?;
@@ -1550,8 +1549,8 @@ impl Executor {
                     match draw.range {
                         DrawRange::Vertices { first, count, instances } => pass.draw(first..first + count, 0..instances),
                         DrawRange::Indices { first, count, instances } => {
-                            let (buffer, format, offset) = draw.index.as_ref().ok_or("missing prepared index binding")?;
-                            pass.set_index_buffer(buffer.raw.slice(*offset..), *format);
+                            let (buffer, format) = draw.index.as_ref().ok_or("missing prepared index binding")?;
+                            pass.set_index_buffer(buffer.raw.slice(..), *format);
                             pass.draw_indexed(first..first + count, 0, 0..instances);
                         }
                     }
