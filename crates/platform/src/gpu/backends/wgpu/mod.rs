@@ -615,6 +615,16 @@ impl WgpuRenderer {
         self.generic.prepare(block, format, !offscreen)
     }
 
+    /// Destroy only packets whose final native owner has gone away.
+    pub(crate) fn drain_released(&mut self) -> std::result::Result<bool, String> {
+        self.generic.drain();
+        // Destruction cannot invoke an application context provider.
+        Ok(false)
+    }
+    /// Reserve capacity before publishing a new buffer or geometry.
+    pub(crate) fn reserve_linear(&mut self, source: &crate::gpu::resource::BufferVersion<Backend>) -> std::result::Result<(), String> {
+        self.generic.reserve_buffer(source)
+    }
     /// Prepare the exact destination version, retaining uploads under the
     /// same completion rules as ordinary resource initialization.
     #[cfg(feature = "extended-rendering")]

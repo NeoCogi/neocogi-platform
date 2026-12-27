@@ -251,18 +251,19 @@ fn execute_offscreen<B: NativeResources, D: Driver<B>>(
 }
 impl<B: NativeResources, D: Driver<B>> IRenderTargets for Device<B, D> {
     fn create_attachment(&mut self, desc: GpuAttachmentDesc) -> ComResult<ComArc<IRenderAttachmentAbi>, NcStatus> {
-        self.collect();
         ComResult::from_fn(|| {
+            self.collect_storage()?;
             self.sampled_formats.validate_attachment(desc, &self.limits)?;
             self.resources.attachment(self.identity.clone(), desc)
         })
     }
     fn create_target(&mut self, source: ComRef<'_, IRenderTargetSourceAbi>) -> ComResult<ComArc<IRenderSurfaceAbi>, NcStatus> {
         ComResult::from_fn(|| {
-            self.collect();
+            self.collect_storage()?;
             let selected = self.resources.select_target(source);
-            self.collect();
+            let cleanup = self.collect_storage();
             let selected = selected?;
+            cleanup?;
             if selected.mask() >> self.limits.max_color_targets != 0 {
                 return Err(RENDER_E_UNSUPPORTED);
             }
@@ -331,7 +332,9 @@ impl<B: NativeResources, D: Driver<B>> IRenderTargets for Device<B, D> {
         dst: ComRef<'_, IRenderSurfaceAbi>,
         blit: GpuBlit,
     ) -> ComResult<ComBox<IGpuSubmissionAbi>, NcStatus> {
-        self.collect();
+        if let Err(error) = self.collect_result() {
+            return completion::rejected(error).into();
+        }
         let reservation = match self.work.reserve(&self.success) {
             Ok(Some(reservation)) => reservation,
             Ok(None) => return completion::rejected(RENDER_E_BUSY.into()).into(),
@@ -416,7 +419,9 @@ impl<B: NativeResources, D: Driver<B>> IRenderTargets for Device<B, D> {
         rect: Rect,
         layout: GpuImageLayout,
     ) -> ComResult<ComBox<IGpuSubmissionAbi>, NcStatus> {
-        self.collect();
+        if let Err(error) = self.collect_result() {
+            return completion::rejected(error).into();
+        }
         self.work
             .issue_result(&self.success, |retained| {
                 self.render.require_idle()?;
@@ -442,7 +447,9 @@ impl<B: NativeResources, D: Driver<B>> IRenderTargets for Device<B, D> {
         pass: GpuPassInfo,
         stream: ComRef<'_, IRenderStreamAbi>,
     ) -> ComResult<ComBox<IGpuSubmissionAbi>, NcStatus> {
-        self.collect();
+        if let Err(error) = self.collect_result() {
+            return completion::rejected(error).into();
+        }
         let result = self.work.issue_pass(&self.success, |queue, queries| {
             self.render.require_idle()?;
             let surface = self.resources.surfaces.get(target)?.target.clone();
@@ -458,7 +465,7 @@ impl<B: NativeResources, D: Driver<B>> IRenderTargets for Device<B, D> {
             let ColorPass { info, frame, init, stores } = color_pass(pass, selection.info, previous)?;
             let mut submission = Submission::new(&mut self.render.prepared);
             submission.read(info, stream, &self.resources)?;
-            self.resources.remove_dropped_handles();
+            Self::reclaim(&mut self.resources, &mut self.driver)?;
             let blocks = submission.validate(self.driver.core_ref(), SubmissionTarget::Exact(&surface))?;
             self.driver.retire().map_err(failure)?;
             // The last writer or stream callback may have dropped the last

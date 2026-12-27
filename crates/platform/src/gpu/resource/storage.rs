@@ -106,6 +106,11 @@ impl<T: Version> VersionedStorage<T> {
         }
     }
 
+    /// Physical capacity, exposed only to preallocate backend stores before registration.
+    pub(super) fn slots(&self) -> &[Rc<T>] {
+        &self.slots
+    }
+
     /// The immutable snapshot corresponding to the last successful edit.
     pub(super) fn capture(&self) -> &Rc<T> {
         &self.slots[self.current]
@@ -261,7 +266,7 @@ impl Shadow {
         let value = Rc::get_mut(&mut storage.slots[index]).ok_or(RENDER_E_BUSY)?;
         let span = &mut self.pending[index];
         value.writable()?[span.clone()].copy_from_slice(&self.bytes.bytes()[span.clone()]);
-        value.changed(self.key);
+        value.changed_range(self.key, span.clone());
         *span = 0..0;
         storage.current = index;
         Ok(())

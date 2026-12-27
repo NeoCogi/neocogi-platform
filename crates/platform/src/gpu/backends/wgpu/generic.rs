@@ -430,15 +430,9 @@ impl NativeResources for Backend {
         executor.uploads.push(Upload::Buffer { _resource: native.clone() });
         let bytes = source.bytes().as_slice();
         executor.core.scoped(|| {
-            let full = bytes.len() / 4 * 4;
-            if full != 0 {
-                executor.core.queue.write_buffer(&native.raw, 0, &bytes[..full]);
-            }
-            if full != bytes.len() {
-                let mut tail = [0u8; 4];
-                tail[..bytes.len() - full].copy_from_slice(&bytes[full..]);
-                executor.core.queue.write_buffer(&native.raw, full as u64, &tail);
-            }
+            write_aligned(bytes, source.dirty_range(), |offset, chunk| {
+                executor.core.queue.write_buffer(&native.raw, offset, chunk)
+            });
             Ok(())
         })
     }
@@ -802,7 +796,7 @@ impl Executor {
         self.core.check()
     }
     /// Destruction of safe queued packets never traverses a logical version or producer back-edge.
-    fn drain(&mut self) {
+    pub(super) fn drain(&mut self) {
         while let Ok(packet) = self.retired_rx.try_recv() {
             packet.discard();
         }
@@ -968,8 +962,22 @@ impl Executor {
         })))
     }
 
-    /// Retains the actual unpublished native candidate before the first queued write.
+    /// Reserve a checked destination without queueing any initialization.
+    /// The first consumer uploads a complete image, including the tail word.
+    pub(super) fn reserve_buffer(&mut self, source: &BufferVersion) -> Result<(), String> {
+        let core = self.core.clone();
+        source.native.realize(|| core.scoped(|| self.allocate_buffer(source, None)))?;
+        source.mark_dirty(0..source.bytes().len());
+        Ok(())
+    }
+
+    /// Ephemeral converted inputs and ordered transfer candidates arrive initialized.
     fn buffer(&mut self, source: &BufferVersion) -> Result<Rc<Buffer>, String> {
+        self.allocate_buffer(source, Some(source.bytes().as_slice()))
+    }
+
+    /// Reserve the same physical usage for both eager and internal allocations.
+    fn allocate_buffer(&mut self, source: &BufferVersion, bytes: Option<&[u8]>) -> Result<Rc<Buffer>, String> {
         let usage = match source.role() {
             LinearRole::Index => wgpu::BufferUsages::INDEX,
             LinearRole::Buffer(mask) => {
@@ -989,11 +997,13 @@ impl Executor {
                 flags
             }
         };
-        self.storage(source.bytes().len(), Some(source.bytes().as_slice()), usage, source.receipt())
+        self.storage(source.bytes().len(), bytes, usage, source.receipt())
     }
     /// New WGPU storage has defined zero contents; write only the supplied prefix and at most 3 pad bytes.
     fn storage(&mut self, len: usize, bytes: Option<&[u8]>, usage: wgpu::BufferUsages, charge: BackingCharge) -> Result<Rc<Buffer>, String> {
-        self.uploads.try_reserve(1).map_err(|e| e.to_string())?;
+        if bytes.is_some() {
+            self.uploads.try_reserve(1).map_err(|e| e.to_string())?;
+        }
         let raw = self.core.device.create_buffer(&wgpu::BufferDescriptor {
             label: Some("neocogi.storage"),
             size: len.div_ceil(4) as u64 * 4,
@@ -1008,17 +1018,9 @@ impl Executor {
             }),
             retired: self.retired_tx.clone(),
         });
-        self.uploads.push(Upload::Buffer { _resource: value.clone() });
         if let Some(bytes) = bytes {
-            let full = bytes.len() / 4 * 4;
-            if full != 0 {
-                self.core.queue.write_buffer(&value.raw, 0, &bytes[..full]);
-            }
-            if full < bytes.len() {
-                let mut tail = [0; 4];
-                tail[..bytes.len() - full].copy_from_slice(&bytes[full..]);
-                self.core.queue.write_buffer(&value.raw, full as u64, &tail);
-            }
+            self.uploads.push(Upload::Buffer { _resource: value.clone() });
+            write_aligned(bytes, 0..bytes.len(), |offset, chunk| self.core.queue.write_buffer(&value.raw, offset, chunk));
         }
         Ok(value)
     }
@@ -1873,5 +1875,50 @@ impl PreparedBlock {
     /// All blocks in an issued pass reference the same native set.
     pub(super) fn query_pool(&self) -> Option<&super::QueryPool> {
         self.0.queries.as_ref().map(|queries| queries.pool.as_ref())
+    }
+}
+
+/// Queue writes require four-byte offsets and lengths. Recover neighboring
+/// bytes from this exact snapshot and zero only the final allocation padding.
+/// All input lengths are bounded by the renderer's linear resource limit.
+fn write_aligned(bytes: &[u8], dirty: std::ops::Range<usize>, mut write: impl FnMut(u64, &[u8])) {
+    if dirty.start == dirty.end {
+        return;
+    }
+    let start = dirty.start & !3;
+    let end = dirty.end.next_multiple_of(4);
+    let full = end.min(bytes.len() & !3);
+    if start < full {
+        write(start as u64, &bytes[start..full]);
+    }
+    if full < end {
+        let mut tail = [0; 4];
+        tail[..bytes.len() - full].copy_from_slice(&bytes[full..]);
+        write(full as u64, &tail);
+    }
+}
+
+/// Every misaligned prefix and suffix must preserve neighboring logical bytes.
+#[test]
+fn aligned_updates_preserve_neighbors_and_only_pad_the_last_word() {
+    for len in 1..=17 {
+        let bytes: Vec<u8> = (1..=len as u8).collect();
+        for start in 0..=len {
+            for end in start..=len {
+                let mut actual = [0xff; 20];
+                let mut expected = actual;
+                if start < end {
+                    let low = start & !3;
+                    let high = (end as usize).next_multiple_of(4);
+                    expected[low..high].fill(0);
+                    expected[low..high.min(len)].copy_from_slice(&bytes[low..high.min(len)]);
+                }
+                write_aligned(&bytes, start..end, |offset, data| {
+                    assert!(offset.is_multiple_of(4) && data.len().is_multiple_of(4));
+                    actual[offset as usize..][..data.len()].copy_from_slice(data);
+                });
+                assert_eq!(actual, expected);
+            }
+        }
     }
 }

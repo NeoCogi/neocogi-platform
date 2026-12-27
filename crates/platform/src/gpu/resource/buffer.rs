@@ -42,7 +42,17 @@ impl VersionBytes {
     }
 }
 impl<B: NativeResources> BufferVersion<B> {
-    /// Start one charged linear version. Realization on the GPU is lazy.
+    /// Coalesce all patches since the native copy was last refreshed. Captured
+    /// CPU revisions can be discarded without ever reaching the driver.
+    pub(super) fn changed_range(&mut self, key: ContentKey, range: std::ops::Range<usize>) {
+        #[cfg(any(feature = "glow", feature = "webgl"))]
+        self.native.clear_uniforms();
+        self.key = key;
+        self.mark_dirty(range);
+    }
+
+    /// Start one charged linear version. The driver installs its native
+    /// allocation before registration for buffers and geometry indices.
     pub(super) fn linear(
         domain: &ResourceGroup<B>,
         key: ContentKey,
@@ -56,7 +66,7 @@ impl<B: NativeResources> BufferVersion<B> {
             key,
             role,
             update,
-            dirty: Cell::new(false),
+            dirty: Cell::new(None),
             bytes,
             native: NativeSlot::default(),
             _charge: charge,
@@ -83,17 +93,14 @@ impl<B: NativeResources> Version for BufferVersion<B> {
             key: self.key,
             role: self.role,
             update: self.update,
-            dirty: Cell::new(false),
+            dirty: Cell::new(None),
             native: NativeSlot::default(),
             _charge: charge,
             bytes: VersionBytes::Upload(UploadBytes::new(self.bytes.len())?),
         })
     }
     fn changed(&mut self, key: ContentKey) {
-        #[cfg(any(feature = "glow", feature = "webgl"))]
-        self.native.clear_uniforms();
-        self.key = key;
-        *self.dirty.get_mut() = true;
+        self.changed_range(key, 0..self.bytes.len());
     }
 }
 impl<B: NativeResources> Version for TextureVersion<B> {
@@ -191,6 +198,11 @@ pub(crate) struct BufferObject<B: NativeResources> {
 }
 
 impl<B: NativeResources> BufferObject<B> {
+    /// Only unpublished slots may be passed to the driver's reservation path.
+    pub(crate) fn slots(&self) -> &[Rc<BufferVersion<B>>] {
+        self.storage.slots()
+    }
+
     /// Creates all upload capacity and logical reservations before publishing an owner.
     pub(crate) fn create(
         domain: &Rc<ResourceGroup<B>>,

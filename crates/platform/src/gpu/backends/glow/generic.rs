@@ -363,7 +363,8 @@ impl NativeResources for Backend {
         let executor = &mut preparation.executor;
         executor.core.current()?;
         executor.uploads.try_reserve(1).map_err(|error| error.to_string())?;
-        let (target, _, _) = buffer_layout(source)?;
+        let (target, _, native_len) = buffer_layout(source)?;
+        let range = source.dirty_range();
         executor.uploads.push(Upload::Buffer { _resource: native.clone() });
         let bytes = source.bytes().as_slice();
         // SAFETY: The owning context is current and common admission ended all
@@ -371,7 +372,13 @@ impl NativeResources for Backend {
         unsafe {
             executor.gl.bind_vertex_array(None);
             executor.gl.bind_buffer(target, Some(native.raw));
-            executor.gl.buffer_sub_data_u8_slice(target, 0, bytes);
+            executor.gl.buffer_sub_data_u8_slice(target, range.start as i32, &bytes[range.clone()]);
+            // An allocation-only slot has undefined GL contents until the
+            // first full refresh. Initialize the hidden uniform tail as well.
+            let padding = native_len as usize - bytes.len();
+            if padding != 0 && range.end == bytes.len() {
+                executor.gl.buffer_sub_data_u8_slice(target, bytes.len() as i32, &[0; 15][..padding]);
+            }
             executor.gl.bind_buffer(target, None);
         }
         executor.check()
@@ -701,10 +708,13 @@ impl Executor {
         self.retired_tx.clone()
     }
     /// Drops safe owned packets; a failed poll never prevents unrelated retirement maintenance.
-    fn drain(&self) {
+    pub(super) fn drain(&self) -> bool {
+        let mut released = false;
         while let Ok(retired) = self.retired_rx.try_recv() {
             discard(retired);
+            released = true;
         }
+        released
     }
     /// Collection has closed the previous frame and selected this context.
     pub(super) fn begin_array(&mut self) -> Result<(), String> {
@@ -736,7 +746,8 @@ impl Executor {
         let closed = self.close_array();
         let completion = self.poll();
         self.drain();
-        closed.and(completion)
+        // Deletion can itself fail context selection after a successful poll.
+        closed.and(completion).and_then(|()| self.core.ensure_live())
     }
     /// Reclaims previous work before subsequent preparation, even when the next frame is empty.
     pub(in crate::gpu::backends::glow) fn collect(&mut self) -> Result<(), String> {
@@ -916,23 +927,33 @@ impl Executor {
             let charge = source.uniform_charge(len as usize).map_err(|e| format!("private uniform storage: {e}"))?;
             preparation
                 .executor
-                .allocate_buffer(data.bytes(), glow::UNIFORM_BUFFER, glow::STATIC_DRAW, len, charge)
+                .allocate_buffer(Some(data.bytes()), glow::UNIFORM_BUFFER, glow::STATIC_DRAW, len, charge)
         })?;
         Ok((private, 0, len))
+    }
+
+    /// BufferData with no payload reserves the full native store. A deferred
+    /// first upload avoids pinning every slot during the same WebGL task.
+    pub(super) fn reserve_buffer(&mut self, source: &BufferVersion) -> Result<(), String> {
+        self.core.current()?;
+        let (target, hint, len) = buffer_layout(source)?;
+        source.native.realize(|| self.allocate_buffer(None, target, hint, len, source.receipt()))?;
+        source.mark_dirty(0..source.bytes().len());
+        Ok(())
     }
 
     /// Creates actual storage and installs initialization ownership before issuing any write.
     fn create_buffer(&mut self, source: &BufferVersion) -> Result<Rc<Buffer>, String> {
         let bytes = source.bytes().as_slice();
         let (target, hint, native_len) = buffer_layout(source)?;
-        self.allocate_buffer(bytes, target, hint, native_len, source.receipt())
+        self.allocate_buffer(Some(bytes), target, hint, native_len, source.receipt())
     }
 
-    /// Both shared buffers and private uniform ranges use the same upload
-    /// ownership. Allocate and initialize any padded tail exactly once.
-    fn allocate_buffer(&mut self, bytes: &[u8], target: u32, hint: u32, native_len: i32, charge: BackingCharge) -> Result<Rc<Buffer>, String> {
-        let padding = native_len as usize - bytes.len();
-        self.uploads.try_reserve(1).map_err(|error| error.to_string())?;
+    /// Only initialization with a payload needs upload completion ownership.
+    fn allocate_buffer(&mut self, bytes: Option<&[u8]>, target: u32, hint: u32, native_len: i32, charge: BackingCharge) -> Result<Rc<Buffer>, String> {
+        if bytes.is_some() {
+            self.uploads.try_reserve(1).map_err(|error| error.to_string())?;
+        }
         // SAFETY: The checked owning preparation core is current.
         unsafe {
             let value = Rc::new(Buffer {
@@ -943,19 +964,22 @@ impl Executor {
                 }),
                 retired: self.sender(),
             });
-            self.uploads.push(Upload::Buffer { _resource: value.clone() });
+            if bytes.is_some() {
+                self.uploads.push(Upload::Buffer { _resource: value.clone() });
+            }
             // Work on the neutral VAO. Clear its element association before
             // checking GL errors so a failed upload retains no hidden binding.
             self.gl.bind_vertex_array(None);
             self.gl.bind_buffer(target, Some(value.raw));
-            if padding == 0 {
-                self.gl.buffer_data_u8_slice(target, bytes, hint);
-            } else {
-                // Allocate once, initialize every logical byte and the private tail.
-                // Refreshes write only logical bytes, retaining this zero tail and native name.
-                self.gl.buffer_data_size(target, native_len, hint);
-                self.gl.buffer_sub_data_u8_slice(target, 0, bytes);
-                self.gl.buffer_sub_data_u8_slice(target, bytes.len() as i32, &[0; 15][..padding]);
+            match bytes {
+                None => self.gl.buffer_data_size(target, native_len, hint),
+                Some(bytes) if bytes.len() == native_len as usize => self.gl.buffer_data_u8_slice(target, bytes, hint),
+                Some(bytes) => {
+                    let padding = native_len as usize - bytes.len();
+                    self.gl.buffer_data_size(target, native_len, hint);
+                    self.gl.buffer_sub_data_u8_slice(target, 0, bytes);
+                    self.gl.buffer_sub_data_u8_slice(target, bytes.len() as i32, &[0; 15][..padding]);
+                }
             }
             self.gl.bind_buffer(target, None);
             self.check()?;

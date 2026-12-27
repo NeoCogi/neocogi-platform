@@ -32,11 +32,16 @@ fn fixture() -> (ComBox<IRenderDeviceAbi>, NativeProbe, Rc<Counts>) {
 
 /// Each iteration has its own controller and budget.
 fn group(device: &mut IRenderDeviceWrapper) -> (Owner, ComArc<IRenderResourcesAbi>) {
+    limited_group(device, Default::default())
+}
+
+/// Enforce the same live-byte accounting through a real GLES driver.
+fn limited_group(device: &mut IRenderDeviceWrapper, limits: RenderGroupLimits) -> (Owner, ComArc<IRenderResourcesAbi>) {
     let target = device.create_surface(RenderSurfaceDesc::Framebuffer).into_result().unwrap();
     assert_no_bootstrap(&target.query().unwrap());
     let owner = device
         .create_group(
-            Default::default(),
+            limits,
             target.as_com_ref(),
             RenderGroupPermissions {
                 import_images: true,
@@ -79,6 +84,122 @@ fn indexed_mesh(device: &mut ComBox<IRenderDeviceAbi>, resources: &ComArc<IRende
             ranges: &[GpuDrawRange { first: 0, count: 3 }],
         },
     )
+}
+
+/// Deleting the first unused allocation calls the application. A terminal
+/// selection failure takes priority even when that callback closes the group.
+#[test]
+#[ignore = "requires Mesa surfaceless EGL with ES3"]
+fn creation_propagates_context_loss_during_buffer_deletion() {
+    let _session = native_session();
+    for close in [false, true] {
+        let (mut device, _probe, counts) = fixture();
+        let (owner, resources) = group(&mut device);
+        let desc = GpuBufferDesc {
+            byte_len: 4,
+            usage: GpuBufferUsage::VERTEX,
+            update: GpuBufferUpdate::Dynamic,
+        };
+        drop(
+            device
+                .create_buffer(resources.as_com_ref(), desc, neocogi_com_sdk::ComOption::None)
+                .into_result()
+                .unwrap(),
+        );
+        let selected = counts.clone();
+        let mut surviving = Some(owner);
+        let close_owner = if close { surviving.take() } else { None };
+        counts.select.arm(2, move || {
+            selected.fail_select.set(true);
+            drop(close_owner);
+        });
+        let result = create_geometry(
+            &mut device.query_mut().unwrap(),
+            resources.as_com_ref(),
+            GpuGeometryDesc {
+                primitive: Default::default(),
+                streams: &[],
+                indices: None,
+                ranges: &[GpuDrawRange { first: 0, count: 3 }],
+            },
+        );
+        assert!(matches!(result, Err(RENDER_E_BACKEND)));
+        assert_eq!(counts.select.remaining.get(), 0);
+    }
+}
+
+/// Retiring the first buffer drops the second from a table already visited.
+/// Neither may block admission of the replacement at the exact byte limit.
+#[test]
+#[ignore = "requires Mesa surfaceless EGL with ES3"]
+fn deletion_reclaims_another_buffer_released_by_the_provider() {
+    let _session = native_session();
+    let (mut device, probe, counts) = fixture();
+    let (_owner, resources) = limited_group(&mut device, RenderGroupLimits { live_bytes: 32, ..Default::default() });
+    let desc = GpuBufferDesc {
+        byte_len: 4,
+        usage: GpuBufferUsage::VERTEX,
+        update: GpuBufferUpdate::Dynamic,
+    };
+    let first = device
+        .create_buffer(resources.as_com_ref(), desc, neocogi_com_sdk::ComOption::None)
+        .into_result()
+        .unwrap();
+    let second = device
+        .create_buffer(resources.as_com_ref(), desc, neocogi_com_sdk::ComOption::None)
+        .into_result()
+        .unwrap();
+    drop(first);
+    counts.select.arm(2, move || drop(second));
+    let _new = device
+        .create_buffer(resources.as_com_ref(), GpuBufferDesc { byte_len: 8, ..desc }, neocogi_com_sdk::ComOption::None)
+        .into_result()
+        .unwrap();
+    assert_eq!(counts.select.remaining.get(), 0);
+    assert_eq!(probe.live_bytes(&mut device, resources.as_com_ref()).unwrap(), 32);
+}
+
+/// A never-drawn static buffer owns a native allocation. The texture's
+/// provider releases it in byte_count, immediately before scratch admission.
+#[test]
+#[ignore = "requires Mesa surfaceless EGL with ES3"]
+fn texture_scratch_reclaims_unused_native_buffer_during_header() {
+    let _session = native_session();
+    let (mut device, probe, _counts) = fixture();
+    let (_owner, resources) = limited_group(&mut device, RenderGroupLimits { live_bytes: 8, ..Default::default() });
+    let desc = GpuTextureDesc::sampled_2d(Size { width: 1, height: 1 }, GpuTextureFormat::Rgba8Unorm, GpuBufferUpdate::Dynamic);
+    let mut image = device
+        .create_texture(resources.as_com_ref(), desc, neocogi_com_sdk::ComOption::None)
+        .into_result()
+        .unwrap();
+    let old = device
+        .create_buffer(
+            resources.as_com_ref(),
+            GpuBufferDesc {
+                byte_len: 4,
+                usage: GpuBufferUsage::VERTEX,
+                update: GpuBufferUpdate::Static,
+            },
+            neocogi_com_sdk::ComOption::Some(Bytes::source(vec![0; 4]).as_com_ref()),
+        )
+        .into_result()
+        .unwrap();
+    let input = crate::gpu::resource::release_on_header(old);
+    assert_eq!(probe.live_bytes(&mut device, resources.as_com_ref()).unwrap(), 8);
+    let region = GpuTextureRegion {
+        mip: 0,
+        x: 0,
+        y: 0,
+        z: 0,
+        width: 1,
+        height: 1,
+        depth: 1,
+    };
+    device
+        .upload_texture(image.as_com_mut(), region, GpuImageLayout::tightly_packed(4, 1).unwrap(), input.as_com_ref())
+        .into_result()
+        .unwrap();
+    assert_eq!(probe.live_bytes(&mut device, resources.as_com_ref()).unwrap(), 4);
 }
 
 /// Close and destruction each invalidate admission even though make_current
@@ -560,23 +681,92 @@ fn preflight_observation_and_maintenance_are_serialized() {
 #[ignore = "requires Mesa surfaceless EGL with ES3"]
 fn failed_selection_preserves_the_first_draw_error() {
     let _session = native_session();
-    let (mut device, probe, counts) = fixture();
-    let (owner, r) = group(&mut device);
-    let mesh = indexed_mesh(&mut device, &r).unwrap();
-    let mut f = device.begin_frame().into_result().unwrap();
-    let mut v = device
-        .begin_view(f.as_com_mut(), RenderViewRoot { local: ROOT, target: ROOT }, r.as_com_ref())
+    // Extended draws also reclaim registrations for draw-time storage.
+    for selection in 1..=if cfg!(feature = "extended-rendering") { 2 } else { 1 } {
+        let (mut device, probe, counts) = fixture();
+        let (owner, r) = group(&mut device);
+        let mesh = indexed_mesh(&mut device, &r).unwrap();
+        let mut f = device.begin_frame().into_result().unwrap();
+        let mut v = device
+            .begin_view(f.as_com_mut(), RenderViewRoot { local: ROOT, target: ROOT }, r.as_com_ref())
+            .into_result()
+            .unwrap();
+        if selection == 2 {
+            let desc = GpuBufferDesc {
+                byte_len: 4,
+                usage: GpuBufferUsage::VERTEX,
+                update: GpuBufferUpdate::Dynamic,
+            };
+            drop(
+                device
+                    .create_buffer(r.as_com_ref(), desc, neocogi_com_sdk::ComOption::None)
+                    .into_result()
+                    .unwrap(),
+            );
+        }
+        let before = probe.local(&mut device).unwrap().audit_attempts();
+        let selected = counts.clone();
+        counts.select.arm(selection, move || {
+            selected.fail_select.set(true);
+            drop(owner);
+        });
+        assert_eq!(device.draw_geometry(v.as_com_mut(), mesh.as_com_ref(), 0, 2), ComResult::Err(RENDER_E_BACKEND));
+        assert_eq!(probe.local(&mut device).unwrap().audit_attempts(), (before.0 + 1, before.1 + 6));
+        assert_eq!(device.cancel_view(v.as_com_mut()), ComResult::Err(RENDER_E_BACKEND));
+        assert_eq!(device.end_frame(f.as_com_mut()), ComResult::Err(RENDER_E_BACKEND));
+        device.abort_frame(f.as_com_mut()).into_result().unwrap();
+        assert_eq!(counts.swaps.get(), 0);
+    }
+}
+
+/// A physical failure during preflight is an immediate rejected submission.
+/// The outer transport result still carries a valid diagnostic object.
+#[cfg(feature = "extended-rendering")]
+#[test]
+#[ignore = "requires Mesa surfaceless EGL with ES3"]
+fn deletion_failure_returns_rejected_target_submissions() {
+    let _session = native_session();
+    for operation in 0..3 {
+        let (mut device, _probe, counts) = fixture();
+        let (_owner, resources) = group(&mut device);
+        let surface = device.create_surface(RenderSurfaceDesc::Framebuffer).into_result().unwrap();
+        let desc = GpuBufferDesc {
+            byte_len: 4,
+            usage: GpuBufferUsage::VERTEX,
+            update: GpuBufferUpdate::Dynamic,
+        };
+        drop(
+            device
+                .create_buffer(resources.as_com_ref(), desc, neocogi_com_sdk::ComOption::None)
+                .into_result()
+                .unwrap(),
+        );
+        counts.fail_select.set(true);
+        let mut targets = device.query_mut::<IRenderTargetsAbi>().unwrap();
+        let point = GpuAttachmentPoint::Color(0);
+        let empty: ComArc<IRenderStreamAbi> = ComArc::new(Empty);
+        let receipt = match operation {
+            0 => targets.blit_result(
+                surface.as_com_ref(),
+                surface.as_com_ref(),
+                GpuBlit {
+                    src: point,
+                    dst: point,
+                    src_rect: ROOT,
+                    dst_rect: ROOT,
+                    flip_x: false,
+                    flip_y: false,
+                    filter: GpuFilter::Nearest,
+                },
+            ),
+            1 => targets.read_pixels_result(surface.as_com_ref(), point, ROOT, GpuImageLayout::tightly_packed(32, 8).unwrap()),
+            _ => targets.submit_result(surface.as_com_ref(), GpuPassInfo::color(SIZE, 1, 0, [0.; 4]), empty.as_com_ref()),
+        }
         .into_result()
         .unwrap();
-    let before = probe.local(&mut device).unwrap().audit_attempts();
-    counts.fail_select.set(true);
-    counts.select.arm(1, move || drop(owner));
-    assert_eq!(device.draw_geometry(v.as_com_mut(), mesh.as_com_ref(), 0, 2), ComResult::Err(RENDER_E_BACKEND));
-    assert_eq!(probe.local(&mut device).unwrap().audit_attempts(), (before.0 + 1, before.1 + 6));
-    assert_eq!(device.cancel_view(v.as_com_mut()), ComResult::Err(RENDER_E_BACKEND));
-    assert_eq!(device.end_frame(f.as_com_mut()), ComResult::Err(RENDER_E_BACKEND));
-    device.abort_frame(f.as_com_mut()).into_result().unwrap();
-    assert_eq!(counts.swaps.get(), 0);
+        assert_eq!(receipt.status().into_result(), Ok(RENDER_E_BACKEND.code()));
+        assert_eq!(counts.swaps.get(), 0);
+    }
 }
 
 /// Fence insertion selects the external context after all checked data is

@@ -1544,12 +1544,22 @@ fn uploaded_buffers_and_textures_reuse_their_own_native_allocations() {
         },
         gpu.texture_snapshot(resources.as_com_ref(), image.as_com_ref()).unwrap(),
     );
+    // Reserving native capacity must leave each unused slot immediately writable.
+    for slot in [&pinned.0, &pinned.1] {
+        executor.reserve_buffer(slot).unwrap();
+        assert!(slot.native.idle());
+    }
     let mut handles = None;
     for fill in 1..=8u8 {
         crate::gpu::testing::write_buffer(&mut gpu, buffer.as_com_mut(), 0, &[fill; 16]).unwrap();
         crate::gpu::testing::write_mip(&mut gpu, image.as_com_mut(), mip, Rect { x: 0, y: 0, width: 2, height: 2 }, &[fill; 16]).unwrap();
         let source = gpu.buffer_snapshot(resources.as_com_ref(), buffer.as_com_ref()).unwrap();
         let pixels = gpu.texture_snapshot(resources.as_com_ref(), image.as_com_ref()).unwrap();
+        if handles.is_none() {
+            executor.reserve_buffer(&source).unwrap();
+            assert!(source.native.idle());
+            assert_eq!(core.live_allocations(), 3);
+        }
         let native = source
             .native(&mut Preparation {
                 executor: &mut executor,
@@ -1565,7 +1575,7 @@ fn uploaded_buffers_and_textures_reuse_their_own_native_allocations() {
         let upload = texture.upload.as_ref().unwrap();
         let current = (native.allocation.raw, texture.native.raw, upload.raw);
         assert_eq!(*handles.get_or_insert(current), current);
-        assert_eq!(core.live_allocations(), 3);
+        assert_eq!(core.live_allocations(), 5);
         // SAFETY: Synchronous upload completion has ended all device accesses, and
         // these initialized persistent mappings retain their native owners here.
         let bytes = unsafe { std::slice::from_raw_parts(native.allocation.memory.pointer.as_ptr(), 32) };

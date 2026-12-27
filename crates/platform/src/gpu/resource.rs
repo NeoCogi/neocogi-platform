@@ -801,8 +801,9 @@ pub struct BufferVersion<B: NativeResources> {
     role: LinearRole,
     /// Native allocation policy is fixed independently of the role.
     pub(crate) update: GpuBufferUpdate,
-    /// A completed write refreshes existing native storage before its next use.
-    dirty: Cell<bool>,
+    /// Pending native byte interval. Only preparation clears it through
+    /// a shared immutable draw snapshot, after the backend accepted the write.
+    dirty: Cell<Option<(usize, usize)>>,
     /// Initialized fixed contents, immutable while any draw or native owner retains this slot.
     pub(crate) bytes: VersionBytes,
     /// Native memoization is private and may only publish backend-validated candidates.
@@ -977,14 +978,29 @@ macro_rules! native_resource {
     };
 }
 impl<B: NativeResources> BufferVersion<B> {
+    /// Merge edits to the same slot until native preparation succeeds.
+    pub(super) fn mark_dirty(&self, range: std::ops::Range<usize>) {
+        let span = match self.dirty.get() {
+            Some((start, end)) => (start.min(range.start), end.max(range.end)),
+            None => (range.start, range.end),
+        };
+        self.dirty.set(Some(span));
+    }
+
+    /// Called only by a refresh after native and logical ownership checks.
+    pub(crate) fn dirty_range(&self) -> std::ops::Range<usize> {
+        let (start, end) = self.dirty.get().expect("refresh requires pending bytes");
+        start..end
+    }
+
     /// Refreshes idle fixed storage before cloning a prepared native owner.
     pub fn native(&self, preparation: &mut B::Preparation<'_>) -> Result<Rc<B::Buffer>, String> {
         check_core::<B>(&self.core, preparation)?;
-        if self.dirty.get() {
+        if self.dirty.get().is_some() {
             self.native.refresh(|native| B::update_buffer(self, native, preparation))?;
         }
         let native = self.native.realize(|| B::buffer(self, preparation))?;
-        self.dirty.set(false);
+        self.dirty.set(None);
         Ok(native)
     }
 }
@@ -1095,6 +1111,8 @@ impl<B: NativeResources> PipelineVersion<B> {
 
 #[cfg(test)]
 mod tests;
+#[cfg(all(test, feature = "glow", target_os = "linux"))]
+pub(crate) use tests::release_on_header;
 
 #[cfg(all(test, feature = "vulkan"))]
 mod compiler_tests;

@@ -216,6 +216,65 @@ fn native_owners_block_rewrite_and_completed_writes_reuse_the_same_allocation() 
     }
 }
 
+/// Construction is atomic even if the final physical reservation fails.
+/// The surviving handle on retry uses the normal complete charge.
+#[test]
+fn failed_native_reservation_refunds_the_unregistered_ring() {
+    for (update, charge) in [(GpuBufferUpdate::Dynamic, 64), (GpuBufferUpdate::Streamed, 48)] {
+        for successful in 0..3 {
+            let (mut gpu, _group, resources) = setup();
+            let desc = GpuBufferDesc {
+                byte_len: 16,
+                usage: GpuBufferUsage::VERTEX,
+                update,
+            };
+            gpu.fail_buffer_reservation_after(successful);
+            let failed = gpu.create_buffer(resources.as_com_ref(), desc, neocogi_com_sdk::ComOption::None).into_result();
+            assert!(matches!(failed, Err(RENDER_E_BACKEND)));
+            assert_eq!(gpu.live_bytes(resources.as_com_ref()).unwrap(), 0);
+            let _buffer = gpu
+                .create_buffer(resources.as_com_ref(), desc, neocogi_com_sdk::ComOption::None)
+                .into_result()
+                .unwrap();
+            assert_eq!(gpu.live_bytes(resources.as_com_ref()).unwrap(), charge);
+        }
+    }
+}
+
+/// A skipped or rejected preparation cannot forget earlier edits to the slot.
+#[test]
+fn dirty_span_survives_skipped_and_failed_preparation() {
+    let (mut gpu, _group, resources) = setup();
+    let core = gpu.core();
+    let other = setup().0.core();
+    let desc = GpuBufferDesc {
+        byte_len: 16,
+        usage: GpuBufferUsage::VERTEX,
+        update: GpuBufferUpdate::Dynamic,
+    };
+    let mut buffer = gpu
+        .create_buffer(resources.as_com_ref(), desc, neocogi_com_sdk::ComOption::None)
+        .into_result()
+        .unwrap();
+    let snapshot = gpu.buffer_snapshot(resources.as_com_ref(), buffer.as_com_ref()).unwrap();
+    snapshot.native(&mut Preparation::new(&core)).unwrap();
+    drop(snapshot);
+    for (offset, expected) in [(3, 3..5), (9, 3..11), (1, 1..11)] {
+        testing::write_buffer(&mut gpu, buffer.as_com_mut(), offset, &[7, 8]).unwrap();
+        let snapshot = gpu.buffer_snapshot(resources.as_com_ref(), buffer.as_com_ref()).unwrap();
+        assert_eq!(snapshot.dirty_range(), expected);
+        assert!(snapshot.native(&mut Preparation::new(&other)).is_err());
+        assert_eq!(snapshot.dirty_range(), expected);
+    }
+    let snapshot = gpu.buffer_snapshot(resources.as_com_ref(), buffer.as_com_ref()).unwrap();
+    snapshot.native(&mut Preparation::new(&core)).unwrap();
+    drop(snapshot);
+    testing::write_buffer(&mut gpu, buffer.as_com_mut(), 12, &[9]).unwrap();
+    let snapshot = gpu.buffer_snapshot(resources.as_com_ref(), buffer.as_com_ref()).unwrap();
+    assert_eq!(snapshot.dirty_range(), 12..13);
+    assert_eq!(core.created(), 1);
+}
+
 /// Writes coalesce while all captures are busy. A release makes the latest
 /// revision capturable without another write, including untouched older bytes.
 #[test]
@@ -689,7 +748,7 @@ fn exhausted_content_id_or_revision_does_not_change_storage() {
     let snapshot = buffer.linear().unwrap();
     assert_eq!(snapshot.key, key);
     assert_eq!(snapshot.bytes.as_slice(), &[0; 4]);
-    assert!(!snapshot.dirty.get());
+    assert!(snapshot.dirty.get().is_none());
 }
 
 #[cfg(feature = "extended-rendering")]

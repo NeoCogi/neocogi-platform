@@ -1576,6 +1576,12 @@ fn shader_admission_reclaims_an_owner_dropped_during_header() {
     assert_eq!(device.live_bytes(r.as_com_ref()).unwrap(), 0);
 }
 
+/// Use the same generated source for the EGL quota regression.
+#[cfg(all(feature = "glow", target_os = "linux"))]
+pub(crate) fn release_on_header(old: ComBox<IGpuBufferAbi>) -> ComArc<IGpuDataSourceAbi> {
+    source(vec![5, 6, 7, 8], ReadMode::DropOnHeader(Cell::new(Some(old)))).0
+}
+
 /// The scratch allocation needs the last four bytes released by byte_count.
 #[test]
 fn texture_upload_reclaims_an_owner_dropped_during_header() {
@@ -1922,7 +1928,7 @@ fn texture_patch_copies_active_rows_across_slices_and_preserves_captures() {
         let layout = GpuImageLayout { offset: 1, row_bytes: 7, slice_bytes: 15 };
         let input = (0..27u8).collect::<Vec<_>>();
         let (data, reads, _) = source(input.clone(), ReadMode::Exact);
-        let patch = TextureUpload::read(&group, desc, region, layout, data.as_com_ref(), || {}).unwrap();
+        let patch = TextureUpload::read(&group, desc, region, layout, data.as_com_ref(), || Ok(())).unwrap();
         texture.upload(patch).unwrap();
         assert_eq!(reads.get(), 1);
         let mut expected = vec![if update == GpuBufferUpdate::Dynamic { 55 } else { 0 }; len];
@@ -2084,7 +2090,7 @@ fn expanded_spare_counts_native_bytes_before_replacement() {
             depth: 1,
         };
         let layout = GpuImageLayout::tightly_packed(3, 1).unwrap();
-        let upload = TextureUpload::read(&group, desc, region, layout, data.as_com_ref(), || {}).unwrap();
+        let upload = TextureUpload::read(&group, desc, region, layout, data.as_com_ref(), || Ok(())).unwrap();
         let result = texture.upload(upload);
         let head = texture.texture().unwrap();
         if live_bytes == 16 {

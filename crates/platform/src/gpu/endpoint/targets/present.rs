@@ -154,7 +154,7 @@ impl<B: NativeResources, D: Driver<B>> Device<B, D> {
         region: GpuBlit,
     ) -> Result<(GpuPassInfo, ComArc<IRenderStreamAbi>), RenderError> {
         self.render.require_idle()?;
-        self.collect();
+        self.collect_storage()?;
         if region.dst != GpuAttachmentPoint::Color(0) {
             return Err(NC_E_INVALID_ARG.into());
         }

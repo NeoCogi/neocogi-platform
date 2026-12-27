@@ -132,7 +132,10 @@ Static creation reserves count and byte quotas before any bulk read. It
 reads the exact length into the candidate's storage and checks the length,
 storage and group again before registration. A failed read, changed length,
 revocation or registration failure releases the candidate and its charges.
-Native allocation stays lazy for healthy buffers.
+Before registration, the native driver reserves the complete physical storage
+for every linear slot, including geometry-owned index slots. A native failure
+returns `RENDER_E_BACKEND`. No partial handle escapes. Creation drains released
+allocations to refund their charges without waiting for outstanding draws.
 
 `GpuBufferUpdate` controls who writes a resource and how updates preserve data.
 Buffer capacity is immutable. Creating a CPU-writable linear buffer reserves its
@@ -163,8 +166,21 @@ policy. Geometry owns its own validated index storage.
 Every version has a device-local storage ID and a revision. Successful
 nonempty writes advance the revision exactly once, even if the native
 allocation is reused. An exhausted counter rejects the write before mutation.
-Captured versions keep their exact bytes and charges. Native destination
-storage is realized lazily per slot and refreshed in place.
+Captured versions keep their exact bytes and charges. A slot's charge covers
+its CPU data and native counterpart together. The table describes group
+accounting, not total resident RAM and GPU memory.
+
+Vulkan initializes its mapped allocations at creation. GLES, WebGL and wgpu
+reserve storage immediately and upload all bytes before the first native
+read. This leaves every reserved slot writable until it is actually used.
+After initialization, each backend refreshes an idle slot in place. A Dynamic
+linear slot accumulates one enclosing byte range until native preparation
+succeeds, even if earlier recordings were abandoned. wgpu extends the range to
+four-byte boundaries using adjacent bytes from the same snapshot and zeros
+only past the logical end. Streamed replacements and validated index updates
+refresh the complete slot. No upload or map commit scans the device's resource
+tables to find space. Backend transfer scratch and temporary converted inputs
+have separate lifetimes.
 
 `encoder.upload_buffer(buffer, data)` copies linear bytes synchronously at
 the slice argument's byte offset. `encoder.read_buffer(buffer, output)` fills
@@ -1698,7 +1714,7 @@ updates. Read `geometry_info`, `geometry_range` and `geometry_stream`
 to inspect the original descriptor. A hole returns `NC_E_INVALID_ARG`
 and a slot outside the sixteen-entry table returns `NC_E_OUT_OF_RANGE`.
 The original and widened index data and the range table
-each have a 64 MiB limit. The driver creates native buffers lazily.
+each have a 64 MiB limit. Geometry creation reserves all native index slots.
 
 ### Vertex input
 

@@ -478,7 +478,8 @@ impl NativeResources for Backend {
     /// Exclusive logical/native slot admission permits updating this mapped capacity.
     fn update_buffer(source: &BufferVersion, native: &Rc<Buffer>, preparation: &mut Preparation<'_>) -> Result<(), String> {
         Self::check(preparation)?;
-        native.allocation.overwrite(source.bytes().len(), Some(source.bytes().as_slice()))
+        let range = source.dirty_range();
+        native.allocation.patch(range.start, &source.bytes().as_slice()[range])
     }
     /// Images retain their actual handle and reusable upload allocation.
     fn update_image(source: &TextureVersion, native: &Rc<Texture>, preparation: &mut Preparation<'_>) -> Result<(), String> {
@@ -922,6 +923,20 @@ impl Allocation {
         Ok(())
     }
 
+    /// Refresh just the pending interval. Bytes outside it, including native
+    /// alignment padding, were initialized when this slot was reserved.
+    fn patch(&self, offset: usize, bytes: &[u8]) -> Result<(), String> {
+        if offset.checked_add(bytes.len()).is_none_or(|end| end > self.size as usize) {
+            return Err("native buffer extent mismatch".into());
+        }
+        // SAFETY: The interval lies within the full persistent mapping.
+        // Exclusive slot admission excludes all other CPU and GPU readers.
+        unsafe {
+            std::ptr::copy_nonoverlapping(bytes.as_ptr(), self.memory.pointer.as_ptr().add(offset), bytes.len());
+        }
+        self.flush()
+    }
+
     /// Writes fixed physical capacity after common logical/native exclusivity
     /// admission. No Rust reference to mapped data escapes this allocation.
     fn overwrite(&self, len: usize, bytes: Option<&[u8]>) -> Result<(), String> {
@@ -936,7 +951,16 @@ impl Allocation {
             if let Some(bytes) = bytes {
                 std::ptr::copy_nonoverlapping(bytes.as_ptr(), self.memory.pointer.as_ptr(), bytes.len());
             }
-            if !self.coherent {
+        }
+        self.flush()
+    }
+
+    /// The entire allocation is mapped. Flushing it satisfies the device's
+    /// non-coherent atom alignment even for a single-byte change.
+    fn flush(&self) -> Result<(), String> {
+        if !self.coherent {
+            // SAFETY: This live mapping covers the complete device allocation.
+            unsafe {
                 self.core
                     .device
                     .flush_mapped_memory_ranges(&[vk::MappedMemoryRange::default().memory(self.memory.memory.raw).offset(0).size(vk::WHOLE_SIZE)])
@@ -1757,6 +1781,11 @@ impl Executor {
         })
     }
 
+    /// Vulkan initializes each mapped slot synchronously with no queue pins.
+    pub(super) fn reserve_buffer(&mut self, source: &BufferVersion) -> Result<(), String> {
+        source.native.realize(|| self.buffer(source)).map(drop)
+    }
+
     /// Host-visible initialization has no queued transfer, while its opaque receipt follows storage.
     fn buffer(&mut self, source: &BufferVersion) -> Result<Rc<Buffer>, String> {
         let usage = match source.role() {
@@ -1922,7 +1951,7 @@ impl Executor {
     /// Final-owner packets have no remaining captured or submitted use. Destroy resource
     /// storage before refunding its reservation; only descriptor pools retain idle capacity.
     /// Failed executors destroy every packet and idle descriptor pool.
-    fn drain(&mut self) {
+    pub(super) fn drain(&mut self) {
         let reuse = !self.unusable();
         if !reuse {
             self.pools.clear();

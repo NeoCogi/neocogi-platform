@@ -10,6 +10,9 @@ use std::marker::PhantomData;
 struct Cpu<B: NativeResources> {
     /// Used only to verify storage and physical identity in backend tests.
     core: Rc<B::Core>,
+    /// Inject one reservation failure after this many successful slots.
+    #[cfg(test)]
+    remaining_slots: Option<usize>,
     /// Simulate rejection after preparation and before the acceptance point.
     #[cfg(all(test, feature = "extended-rendering"))]
     reject_next: bool,
@@ -83,6 +86,21 @@ impl<B: NativeResources> Driver<B> for Cpu<B> {
     #[cfg(feature = "extended-rendering")]
     fn window_info(&self, _: Size) -> Result<GpuTargetInfo, NcStatus> {
         Err(RENDER_E_UNSUPPORTED)
+    }
+    /// This fixture has no native executor. Explicit test preparations
+    /// may realize its snapshots on a separately supplied compatible backend.
+    fn reserve_buffer(&mut self, _: &crate::gpu::resource::BufferVersion<B>) -> Result<(), String> {
+        #[cfg(test)]
+        if let Some(remaining) = self.remaining_slots {
+            self.remaining_slots = remaining.checked_sub(1);
+            if remaining == 0 {
+                return Err("fixture failed to reserve a native buffer".into());
+            }
+        }
+        Ok(())
+    }
+    fn drain_released(&mut self) -> Result<bool, String> {
+        Ok(false)
     }
     fn retire(&mut self) -> Result<(), String> {
         Ok(())
@@ -231,6 +249,8 @@ impl<B: NativeResources> TestDevice<B> {
                 core,
                 #[cfg(all(test, feature = "extended-rendering"))]
                 reject_next: false,
+                #[cfg(test)]
+                remaining_slots: None,
                 #[cfg(all(test, feature = "extended-rendering"))]
                 fail_read_wait: false,
             },
@@ -253,6 +273,12 @@ impl<B: NativeResources> TestDevice<B> {
             owner,
             family: PhantomData,
         }
+    }
+
+    /// Fail once, while constructing a multi-slot buffer or index allocation.
+    #[cfg(test)]
+    pub(crate) fn fail_buffer_reservation_after(&mut self, count: usize) {
+        self.local().unwrap().driver.remaining_slots = Some(count);
     }
 
     /// Lend the real generated encoder, including to independently generated callers.

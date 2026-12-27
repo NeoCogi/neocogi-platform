@@ -277,7 +277,7 @@ fn sparse_shared_streams_bound_all_indices_and_dynamic_writes_are_atomic() {
         gpu.update_indices_u32(a.as_com_mut(), NcCopyFromBufferOffset::new(0, &[0])),
         ComResult::Err(NC_E_INVALID_ARG)
     );
-    assert!(snapshot(&mut gpu, &a).dirty.get());
+    assert!(snapshot(&mut gpu, &a).dirty.get().is_some());
     assert_eq!(snapshot(&mut gpu, &a).key.revision, 3);
     assert_eq!(snapshot(&mut gpu, &a).bytes.as_slice(), &[0, 0, 1, 0, 2, 0, 3, 0]);
     gpu.update_indices_u16(a.as_com_mut(), NcCopyFromBufferOffset::new(1, &[3, 0]))

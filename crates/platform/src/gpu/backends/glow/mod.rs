@@ -412,6 +412,19 @@ impl GLRenderer {
     pub fn prepare_block(&mut self, block: &crate::gpu::record::Block<Backend>, offscreen: bool) -> Result<PreparedBlock, String> {
         self.generic.prepare(block, offscreen)
     }
+    /// Destroy only packets whose final native owner has gone away.
+    pub(crate) fn drain_released(&mut self) -> Result<bool, String> {
+        let released = self.generic.drain();
+        if released {
+            // Destructors cannot return the provider's selection failure.
+            self.core.ensure_live()?;
+        }
+        Ok(released)
+    }
+    /// Reserve capacity before publishing a new buffer or geometry.
+    pub(crate) fn reserve_linear(&mut self, source: &crate::gpu::resource::BufferVersion<Backend>) -> std::result::Result<(), String> {
+        self.generic.reserve_buffer(source)
+    }
     /// Prepare the exact destination version, retaining uploads under the
     /// same completion rules as ordinary resource initialization.
     #[cfg(feature = "extended-rendering")]

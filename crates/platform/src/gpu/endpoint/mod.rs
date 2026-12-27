@@ -88,6 +88,12 @@ pub(crate) trait Driver<B: NativeResources>: Sized + 'static {
     /// without acquiring, clearing or resizing the window.
     #[cfg(feature = "extended-rendering")]
     fn window_info(&self, size: Size) -> Result<GpuTargetInfo, NcStatus>;
+    /// Reserve a fresh, fixed native allocation without pinning its first
+    /// writer behind a pending queue upload. No handle has been published.
+    fn reserve_buffer(&mut self, buffer: &crate::gpu::resource::BufferVersion<B>) -> Result<(), String>;
+    /// Drain last-owner packets without polling queues or ending active work.
+    /// True means destruction may have released more application handles.
+    fn drain_released(&mut self) -> Result<bool, String>;
     /// Reclaim work only when completion is proven.
     fn retire(&mut self) -> Result<(), String>;
     /// Allocate and initialize an immutable native image.
@@ -179,15 +185,48 @@ impl<B: NativeResources, D: Driver<B>> Drop for Device<B, D> {
 }
 
 impl<B: NativeResources, D: Driver<B>> Device<B, D> {
-    /// Release an abandoned frame before returning quota to the next caller.
-    fn collect(&mut self) {
+    /// A prepared block slice or transfer queue can borrow the rest of
+    /// the device. Reclaim storage before charging that operation's quota.
+    /// GLES destruction can release another registration in an earlier
+    /// table. Every retry destroyed a packet and the exclusive device
+    /// prevents a callback from adding resources through this endpoint.
+    fn reclaim(resources: &mut ResourceManager<B>, driver: &mut D) -> Result<(), RenderError> {
+        loop {
+            resources.remove_dropped_handles();
+            if !driver.drain_released().map_err(failure)? {
+                return Ok(());
+            }
+        }
+    }
+
+    /// Discard expired auxiliary snapshots before storage admission. Draws
+    /// must save a failed selection before observing any concurrent closure.
+    fn reclaim_recording(&mut self) -> Result<(), RenderError> {
         self.render.discard_dropped_frame();
-        self.resources.remove_dropped_handles();
         #[cfg(feature = "extended-rendering")]
         transfer::Staging::collect(&mut self.staging);
         #[cfg(feature = "extended-rendering")]
         targets::Export::collect(&mut self.export, &self.resources);
+        Self::reclaim(&mut self.resources, &mut self.driver)
+    }
+
+    /// A provider may abandon a frame during destruction, even on failure.
+    fn collect_result(&mut self) -> Result<(), RenderError> {
+        let result = self.reclaim_recording();
         self.render.discard_dropped_frame();
+        result
+    }
+
+    /// Encoder operations expose only the status of a failed selection.
+    fn collect_storage(&mut self) -> Result<(), NcStatus> {
+        self.collect_result().map_err(|error| error.status)
+    }
+
+    /// Cleanup after an operation already has a result. Never replace an
+    /// accepted submission or an earlier error with a destructor failure.
+    /// A lost native context stays failed on every subsequent selection.
+    fn collect(&mut self) {
+        let _ = self.collect_storage();
     }
 
     /// Both the controller and the physical device can disappear during
@@ -272,7 +311,7 @@ impl<B: NativeResources, D: Driver<B>> Device<B, D> {
             // The stream may have dropped unrelated resources, including
             // the last owner of storage needed for variant admission.
             #[cfg(feature = "extended-rendering")]
-            self.resources.remove_dropped_handles();
+            Self::reclaim(&mut self.resources, &mut self.driver)?;
             #[cfg(feature = "extended-rendering")]
             let batch = submission.validate(self.driver.core_ref(), target)?;
             // Vulkan validates authoritative swapchain dimensions during prepare_window.
@@ -463,7 +502,8 @@ impl<B: NativeResources, D: Driver<B>> IRenderCompletion for Device<B, D> {
             let data = self.work.feedback(work, index, slot)?.data.clone();
             data.authorize(&group)?;
             self.select_resource_storage(&group).map_err(|e| e.status)?;
-            self.collect();
+            self.collect_storage()?;
+            group.ensure_open()?;
             let buffer = crate::gpu::resource::BufferObject::feedback(&group, self.resources.content_key()?, &data)?;
             self.resources.register_buffer(self.identity.clone(), buffer)
         })
@@ -491,10 +531,11 @@ impl<B: NativeResources, D: Driver<B>> IRenderHost for Device<B, D> {
         ComResult::Ok(self.complete(result, "maintain renderer"))
     }
     fn create_surface(&mut self, desc: RenderSurfaceDesc) -> ComResult<ComArc<IRenderSurfaceAbi>, NcStatus> {
-        self.collect();
-        self.resources
-            .create_surface(self.identity.clone(), self.driver.core_ref().clone(), desc, &self.limits)
-            .into()
+        ComResult::from_fn(|| {
+            self.collect_storage()?;
+            self.resources
+                .create_surface(self.identity.clone(), self.driver.core_ref().clone(), desc, &self.limits)
+        })
     }
     fn surface_size(&mut self, surface: ComRef<'_, IRenderSurfaceAbi>) -> ComResult<Size, NcStatus> {
         self.render.discard_dropped_frame();
@@ -562,7 +603,7 @@ impl<B: NativeResources, D: Driver<B>> IRenderHost for Device<B, D> {
         permissions: RenderGroupPermissions,
     ) -> ComResult<ComBox<IRenderResourceGroupAbi>, NcStatus> {
         ComResult::from_fn(|| {
-            self.collect();
+            self.collect_storage()?;
             let target = self.resources.surfaces.get(surface)?.target.clone();
             if !Rc::ptr_eq(self.driver.core_ref(), &target.core) {
                 return Err(RENDER_E_OWNER);
@@ -586,7 +627,7 @@ impl<B: NativeResources, D: Driver<B>> IRenderHost for Device<B, D> {
                 return Err(RENDER_E_OWNER.into());
             }
             self.select_resource_storage(&group)?;
-            self.collect();
+            self.collect_storage()?;
             group.ensure_open()?;
             Ok(self.resources.import_texture(self.identity.clone(), group, &record)?)
         })();

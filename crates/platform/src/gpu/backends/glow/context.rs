@@ -426,8 +426,9 @@ impl Core {
             ("glClearBufferuiv", std::ptr::null()),
             #[cfg(any(feature = "extended-rendering", test, feature = "test-support"))]
             ("glReadBuffer", std::ptr::null()),
-            #[cfg(any(feature = "extended-rendering", test, feature = "test-support"))]
             ("glBindBuffer", std::ptr::null()),
+            ("glBindVertexArray", std::ptr::null()),
+            ("glBufferSubData", std::ptr::null()),
             #[cfg(any(feature = "extended-rendering", test, feature = "test-support"))]
             ("glPixelStorei", std::ptr::null()),
             ("glGenFramebuffers", std::ptr::null()),
@@ -437,11 +438,8 @@ impl Core {
             ("glGetFramebufferAttachmentParameteriv", std::ptr::null()),
             #[cfg(any(feature = "extended-rendering", test, feature = "test-support"))]
             ("glReadPixels", std::ptr::null()),
-            #[cfg(feature = "extended-rendering")]
             ("glBufferData", std::ptr::null()),
-            #[cfg(feature = "extended-rendering")]
             ("glGenBuffers", std::ptr::null()),
-            #[cfg(feature = "extended-rendering")]
             ("glDeleteBuffers", std::ptr::null()),
             #[cfg(feature = "extended-rendering")]
             ("glMapBufferRange", std::ptr::null()),
@@ -654,11 +652,17 @@ impl Core {
         result.map_err(|reason| self.lose(reason))
     }
 
+    /// Report terminal loss without a new call into the context provider.
+    pub(super) fn ensure_live(&self) -> Result<(), String> {
+        match &*self.state.borrow() {
+            State::Failed(reason) => Err(reason.clone()),
+            State::Live(_) => Ok(()),
+        }
+    }
+
     /// Reads a native diagnostic after operations on this selected context and latches actual loss.
     pub(crate) fn check_error(&self, operation: &str) -> Result<(), String> {
-        if let State::Failed(reason) = &*self.state.borrow() {
-            return Err(reason.clone());
-        }
+        self.ensure_live()?;
         // SAFETY: Only the owner of this context's active execution phase calls this method.
         let error = unsafe { self.gl.get_error() };
         match error {

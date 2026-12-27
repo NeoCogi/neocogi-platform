@@ -219,8 +219,9 @@ fn import_binds_default_and_failed_swap_is_terminal() {
             "glClearBufferuiv",
             #[cfg(any(feature = "extended-rendering", test, feature = "test-support"))]
             "glReadBuffer",
-            #[cfg(any(feature = "extended-rendering", test, feature = "test-support"))]
             "glBindBuffer",
+            "glBindVertexArray",
+            "glBufferSubData",
             #[cfg(any(feature = "extended-rendering", test, feature = "test-support"))]
             "glPixelStorei",
             "glGenFramebuffers",
@@ -230,11 +231,8 @@ fn import_binds_default_and_failed_swap_is_terminal() {
             "glGetFramebufferAttachmentParameteriv",
             #[cfg(any(feature = "extended-rendering", test, feature = "test-support"))]
             "glReadPixels",
-            #[cfg(feature = "extended-rendering")]
             "glBufferData",
-            #[cfg(feature = "extended-rendering")]
             "glGenBuffers",
-            #[cfg(feature = "extended-rendering")]
             "glDeleteBuffers",
             #[cfg(feature = "extended-rendering")]
             "glMapBufferRange",

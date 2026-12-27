@@ -981,12 +981,22 @@ fn uploaded_resource_slots_keep_native_storage_across_queue_updates() {
         },
         gpu.texture_snapshot(resources.as_com_ref(), image.as_com_ref()).unwrap(),
     );
+    // Reserving native capacity must leave each unused slot immediately writable.
+    for slot in [&pinned.0, &pinned.1] {
+        executor.reserve_buffer(slot).unwrap();
+        assert!(slot.native.idle());
+    }
     let mut expected = None;
     for fill in 1..=8u8 {
         crate::gpu::testing::write_buffer(&mut gpu, buffer.as_com_mut(), 0, &[fill; 17]).unwrap();
         crate::gpu::testing::write_mip(&mut gpu, image.as_com_mut(), mip, Rect { x: 0, y: 0, width: 2, height: 2 }, &[fill; 16]).unwrap();
         let source = gpu.buffer_snapshot(resources.as_com_ref(), buffer.as_com_ref()).unwrap();
         let pixels = gpu.texture_snapshot(resources.as_com_ref(), image.as_com_ref()).unwrap();
+        if expected.is_none() {
+            executor.reserve_buffer(&source).unwrap();
+            assert!(source.native.idle());
+            assert_eq!(source.dirty_range(), 0..source.bytes().len());
+        }
         let backing = source.native(&mut executor.test_preparation()).unwrap();
         let texture = pixels.native(&mut executor.test_preparation()).unwrap();
         let identity = (Rc::as_ptr(&backing), Rc::as_ptr(&texture));

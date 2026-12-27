@@ -356,7 +356,7 @@ impl<B: NativeResources, D: Driver<B>> Device<B, D> {
                 let (group, data, range) = authorization?;
                 self.resources.remove_dropped_handles();
                 self.driver.retire().map_err(failure)?;
-                self.resources.remove_dropped_handles();
+                Self::reclaim(&mut self.resources, &mut self.driver)?;
                 group.ensure_open()?;
                 let target = self.resources.buffer_mut(dst)?;
                 let previous = target.linear()?.clone();
@@ -416,7 +416,7 @@ impl<B: NativeResources, D: Driver<B>> Device<B, D> {
                 // Drain native retirement before reserving a new allocation.
                 self.resources.remove_dropped_handles();
                 self.driver.retire().map_err(failure)?;
-                self.resources.remove_dropped_handles();
+                Self::reclaim(&mut self.resources, &mut self.driver)?;
                 Staging::collect(&mut self.staging);
                 domain.ensure_open()?;
                 let source = from.capture(&mut self.resources)?;

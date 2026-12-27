@@ -296,6 +296,12 @@ impl Driver<Backend> for Renderer {
     fn window_info(&self, size: Size) -> Result<GpuTargetInfo, NcStatus> {
         self.presentation_info(size)
     }
+    fn reserve_buffer(&mut self, buffer: &crate::gpu::resource::BufferVersion<Backend>) -> Result<(), String> {
+        self.reserve_linear(buffer)
+    }
+    fn drain_released(&mut self) -> Result<bool, String> {
+        self.drain_released()
+    }
     fn retire(&mut self) -> Result<(), String> {
         self.select()?;
         self.maintain().map_err(|error| error.to_string())

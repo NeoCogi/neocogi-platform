@@ -384,7 +384,7 @@ impl TextureUpload {
         region: GpuTextureRegion,
         layout: GpuImageLayout,
         source: ComRef<'_, IGpuDataSourceAbi>,
-        collect: impl FnOnce(),
+        collect: impl FnOnce() -> Result<(), NcStatus>,
     ) -> Result<Self, NcStatus> {
         if !domain.permissions.write_resources || !matches!(desc.update, GpuBufferUpdate::Dynamic | GpuBufferUpdate::Streamed) {
             return Err(RENDER_E_PERMISSION);
@@ -429,7 +429,7 @@ impl TextureUpload {
         }
         let size = source.byte_count().into_result()?;
         // Reclaim allocations released by the header callback before reserving scratch.
-        collect();
+        collect()?;
         domain.ensure_open()?;
         if size < end || size > MAX_BUFFER_BYTES as u64 {
             return Err(NC_E_OUT_OF_RANGE);

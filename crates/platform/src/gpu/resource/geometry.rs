@@ -136,6 +136,12 @@ impl<B: NativeResources> Geometry<B> {
         })
     }
 
+    /// Private indices use the actual compiled width and length. Shared
+    /// vertex streams already own storage and must never be allocated again.
+    pub(crate) fn index_slots(&self) -> &[Rc<BufferVersion<B>>] {
+        self.indices.as_ref().map_or(&[], |indices| indices.storage.slots())
+    }
+
     /// Reject untyped or incorrectly sized writes before selecting reusable storage.
     pub(crate) fn update_indices(&mut self, first: u64, data: IndexData<'_>) -> Result<(), NcStatus> {
         self.domain.ensure_open()?;
@@ -217,7 +223,7 @@ impl<B: NativeResources> Geometry<B> {
     pub(crate) fn audit_indices(&self) -> (usize, Vec<u8>, bool) {
         let indices = self.indices.as_ref().unwrap();
         let buffer = indices.storage.capture();
-        (Rc::as_ptr(buffer) as usize, buffer.bytes.as_slice().to_vec(), buffer.dirty.get())
+        (Rc::as_ptr(buffer) as usize, buffer.bytes.as_slice().to_vec(), buffer.dirty.get().is_some())
     }
 
     /// Compare against the number of unique vertex slots visited by the pipeline.

@@ -62,6 +62,12 @@ fn uploaded_resource_slots_keep_native_names_across_uploads() {
                 crate::gpu::testing::write_buffer(&mut gpu, buffer.as_com_mut(), 0, &[fill; 16]).unwrap();
                 gpu.buffer_snapshot(resources.as_com_ref(), buffer.as_com_ref()).unwrap()
             };
+            if first.is_none() {
+                foreign.bind();
+                executor.reserve_buffer(&source).unwrap();
+                assert!(source.native.idle());
+                assert_eq!(source.dirty_range(), 0..source.bytes().len());
+            }
             foreign.bind();
             let backing = source.native(&mut Preparation { executor: &mut executor }).unwrap();
             assert_eq!(*first.get_or_insert(backing.raw), backing.raw);
@@ -128,6 +134,12 @@ fn uploaded_resource_slots_keep_native_names_across_uploads() {
             let source = gpu.buffer_snapshot(resources.as_com_ref(), buffer.as_com_ref()).unwrap();
             let pixels = gpu.texture_snapshot(resources.as_com_ref(), image.as_com_ref()).unwrap();
             // A valid application's PBO/strides must not change the CPU source addressed on creation or refresh.
+            if expected.len() < slots {
+                foreign.bind();
+                executor.reserve_buffer(&source).unwrap();
+                assert!(source.native.idle());
+                assert_eq!(source.dirty_range(), 0..source.bytes().len());
+            }
             foreign.bind();
             let backing = source.native(&mut Preparation { executor: &mut executor }).unwrap();
             let texture = pixels.native(&mut Preparation { executor: &mut executor }).unwrap();
