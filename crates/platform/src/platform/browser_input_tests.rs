@@ -1185,6 +1185,11 @@ impl IInputSink for ShortcutSink {
 /// Synthetic location/code values cover logical normalization, not trusted physical keyboard input.
 fn browser_shortcuts_through_com() {
     let root: ComArc<PlatformAbi> = ComArc::new(PlatformObject::new());
+    let mut invalid = root
+        .create_window_result(NcCopyFromBufferOffset::new(0, b"bad\0title"), Size { width: 8, height: 8 })
+        .into_result()
+        .unwrap();
+    assert_eq!(invalid.take_window().into_result().err(), Some(NC_E_INVALID_ARG));
     let create = || {
         root.create_window_result(NcCopyFromBufferOffset::new(0, b"browser shortcut contract"), Size { width: 8, height: 8 })
             .into_result()

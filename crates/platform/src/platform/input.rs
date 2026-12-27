@@ -209,7 +209,7 @@ pub(super) struct SdlHost {
     /// Per-route key and wheel state is moved out during translation so
     /// no borrow crosses the synchronous extent callback.
     pub(super) input: Cell<InputState>,
-    /// Owns the shared SDL event pump, kept out of every drawable.
+    /// Video host. Only live input registrations retain the shared event pump.
     pub(super) host: Rc<NativeHost>,
 }
 impl IHostWindow for SdlHost {

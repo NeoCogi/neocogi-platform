@@ -85,6 +85,30 @@ retain snapshots through retirement. A handle alone can never extend native
 execution beyond device teardown. Texture size and identity remain readable.
 This also applies to graphics-only attachments.
 
+### SDL input ownership
+
+Within a linked Platform provider, one Platform root at a time owns SDL
+input. Use that root for all simultaneously active SDL windows. Hosts that
+load independent providers sharing SDL must coordinate their use. No
+process-wide dispatcher transfers events between roots.
+
+* Video initialization, audio, graphics-only attachment and retained
+  clipboard services do not reserve an event pump. A title must be valid
+  UTF-8 without embedded NUL on native and browser targets.
+* Register input after graphics setup. Acquire a pump for the first route,
+  share it among that root's windows and release it on last removal.
+  A successful untaken window report still owns a route. Failed creation,
+  abandoned reports and final window close release what they acquired.
+* A shared poll keeps the current window and registration alive. Native
+  event filters may release other routes. Borrow the queue only after
+  SDL returns each event. Release all pump and queue borrows before sink
+  delivery. Duplicate routes and recursive operations during pumping
+  return `PLATFORM_E_BUSY`. SDL pump acquisition failures, including
+  competing roots, return `PLATFORM_E_BACKEND` without parsing SDL text.
+* Keeping an old root or clipboard alive cannot block the next owner.
+  A retained clipboard still follows the [backend-specific focus and
+  delivery rules](../contracts/UI_INTEGRATION.md).
+
 Audio playback and capture on SDL and Web Audio work without creating a window.
 
 `neocogi-platform-dylib` exposes one selected Platform descriptor per build.

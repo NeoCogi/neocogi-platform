@@ -101,6 +101,9 @@ For drawing, `Platform::create_window` returns one exclusive window. Poll
 for input and borrow `host()`, `encoder()` and `device()` in turn for setup,
 recording and submission. The device closes with the window. The repository examples below provide
 complete input/render loops. Native handles remain inside the provider.
+Use one Platform root for concurrent SDL windows. Closing its last window
+or dropping its last untaken success releases the SDL input pump. An idle
+root and retained clipboard can coexist with the next input owner.
 
 ## Feature selection
 

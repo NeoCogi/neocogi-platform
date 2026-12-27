@@ -71,7 +71,8 @@ mod input;
 pub struct PlatformObject {
     /// Direct selection or the checked writer projection of the registered backend.
     selection: binding::Selection,
-    /// One SDL event pump shared by this platform's windows.
+    /// Video and clipboard may outlive the last input registration.
+    /// Reject recursive initialization while SDL is constructing the host.
     #[cfg(not(target_arch = "wasm32"))]
     host: RefCell<Option<Rc<NativeHost>>>,
 }
@@ -127,7 +128,7 @@ impl Platform for PlatformObject {
         size: Size,
     ) -> ComResult<neocogi_com_sdk::ComBox<IWindowCreationResultAbi>, NcStatus> {
         let result = (|| -> Result<_, RenderError> {
-            if title.offset() != 0 || size.width <= 0 || size.height <= 0 {
+            if title.offset() != 0 || size.width <= 0 || size.height <= 0 || title.as_slice().contains(&0) {
                 return Err(NC_E_INVALID_ARG.into());
             }
             let title = std::str::from_utf8(title.as_slice()).map_err(|_| NC_E_INVALID_ARG)?;
@@ -158,6 +159,15 @@ fn window_report(result: Result<WindowObject, RenderError>) -> Result<neocogi_co
 #[cfg(test)]
 #[derive(Clone, Copy, PartialEq)]
 enum WindowAllocation {
+    /// Native input registration after inserting the live route.
+    #[cfg(not(target_arch = "wasm32"))]
+    Registration,
+    /// Native window creation after initializing video.
+    #[cfg(not(target_arch = "wasm32"))]
+    NativeWindow,
+    /// Graphics setup after creating the native host window.
+    #[cfg(not(target_arch = "wasm32"))]
+    Device,
     /// The final exclusive window owner.
     Owner,
     /// The completed creation report.

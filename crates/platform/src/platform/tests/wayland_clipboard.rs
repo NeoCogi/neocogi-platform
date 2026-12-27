@@ -343,10 +343,14 @@ fn exercise_platform(directory: &Path) {
     assert_eq!(received.borrow().len(), 1, "a later keyboard event must not produce a second receipt");
     assert_eq!(keyboard.focused_window_id(), Some(id));
 
+    // Keep the root and clipboard. Closing their last window must revoke
+    // execution, keyboard focus and the route before the next request.
     drop(window);
-    drop(platform);
-    assert!(probe.is_alive(), "graphics must still own the actual native window");
-    assert_eq!(keyboard.focused_window_id(), Some(id), "SDL still sees the retained native window as focused");
+    assert!(!probe.is_alive());
+    assert!(!probe.native_alive());
+    assert_ne!(keyboard.focused_window_id(), Some(id));
+    // SAFETY: the retained root keeps SDL video live during this lookup.
+    assert!(unsafe { sdl2::sys::SDL_GetWindowFromID(id) }.is_null());
     assert!(!host.upgrade().unwrap().queues.borrow().contains_key(&id), "the public input route ended");
     clipboard.read(neocogi_com_sdk::SharedBorrow::from_arc(&receipt)).into_result().unwrap();
     assert_eq!(
@@ -354,7 +358,22 @@ fn exercise_platform(directory: &Path) {
         [(PLATFORM_E_BACKEND.code(), String::new()), (PLATFORM_E_BACKEND.code(), String::new())]
     );
     assert_eq!(cut.borrow().as_deref(), Some(CUT));
-    // Probe the compositor before releasing the application's native window and clipboard.
+    // The idle host cannot exclude a second root. No input from its window
+    // can authorize a read through the old clipboard.
+    let next = PlatformObject::new().window("Wayland handoff", SIZE).unwrap();
+    let next_id = next.sdl().window.id();
+    let mut next = ComBox::<IPlatformWindowAbi>::new(next);
+    map_window(&mut next);
+    wait_for("new root focus", || {
+        poll(&next, &sink);
+        keyboard.focused_window_id() == Some(next_id)
+    });
+    assert!(!host.upgrade().unwrap().queues.borrow().contains_key(&next_id));
+    clipboard.read(neocogi_com_sdk::SharedBorrow::from_arc(&receipt)).into_result().unwrap();
+    assert_eq!(received.borrow().len(), 3);
+    assert_eq!(received.borrow().last(), Some(&(PLATFORM_E_BACKEND.code(), String::new())));
+    drop((next, platform));
+    // Probe the compositor with only the old clipboard still retained.
     // A late publication after the real key would still be visible to this independent client.
     let mut reader = Peer::start("reader", directory);
     wait_for("independent reader success", || {
@@ -366,5 +385,5 @@ fn exercise_platform(directory: &Path) {
     assert!(host.upgrade().is_none(), "the clipboard holds only a weak host");
     clipboard.read(neocogi_com_sdk::SharedBorrow::from_arc(&receipt)).into_result().unwrap();
     assert_eq!(received.borrow().last(), Some(&(PLATFORM_E_BACKEND.code(), String::new())));
-    assert_eq!(received.borrow().len(), 3);
+    assert_eq!(received.borrow().len(), 4);
 }

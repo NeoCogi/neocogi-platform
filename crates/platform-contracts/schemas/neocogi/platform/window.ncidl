@@ -54,6 +54,9 @@ interface Platform {
     /// Browser capture requests permission asynchronously. A ready stream starts paused.
     fn open_audio(&self, direction: AudioDirection, config: AudioConfig) -> ComResult<ComBox<IAudioOpenRequest>, Status>;
     /// Creates one window owning its private device and context without UI assets.
+    /// The UTF-8 title starts at offset zero and must not contain NUL.
+    /// Use one root for simultaneous SDL windows. Their input pump is released
+    /// with the last registration, including an abandoned window report.
     /// Construction detail belongs to the returned report, never to shared platform state.
     fn create_window_result(
         &self,

@@ -1,4 +1,4 @@
-//! Input-route ownership ends independently of retained native graphics lifetime.
+//! A full window releases input and graphics together. Clipboard capabilities may survive.
 use neocogi_com_sdk::ComResult;
 use super::*;
 
@@ -228,7 +228,7 @@ fn external_clipboard_timeout_returns_one_failed_receipt() {
 fn window_release_stops_input_and_execution_together() {
     let _session = native_session();
     let platform = PlatformObject::new();
-    let mut native = platform.window("graphics-only lifetime", SIZE).unwrap();
+    let mut native = platform.window("first input route", SIZE).unwrap();
     let id = native.sdl().window.id();
     // SAFETY: this fixture called the built-in constructor in this binary.
     let probe = unsafe { testing::NativeProbe::observe(&mut native.device) };
@@ -250,8 +250,15 @@ fn window_release_stops_input_and_execution_together() {
     while platform_b.poll(sink.as_com_ref()).into_result().unwrap() == PollStatus::Event {}
     assert_eq!(&*text.borrow(), &["live B"]);
     assert!(!host.queues.borrow().contains_key(&id));
-    let pump = Rc::downgrade(&host);
-    drop((platform_b, platform, host));
-    assert!(pump.upgrade().is_none(), "graphics cannot retain the SDL event pump");
+    // A different Platform root can start only when the last route is
+    // released. The old root, its video host and an undelivered event survive.
+    push_sdl_text(id_b, "late B");
+    drop(platform_b);
+    let next = PlatformObject::new().window("next input owner", SIZE).unwrap();
+    push_sdl_text(next.sdl().window.id(), "new root");
+    let next = ComBox::<IPlatformWindowAbi>::new(next);
+    while next.poll(sink.as_com_ref()).into_result().unwrap() == PollStatus::Event {}
+    assert_eq!(&*text.borrow(), &["live B", "new root"]);
+    drop((next, platform, host));
     assert!(!probe.is_alive(), "graphics release must still retire the native device");
 }

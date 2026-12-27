@@ -86,6 +86,13 @@ as a unit. Its position in the input queue returns
 `PLATFORM_E_INPUT_LIMIT` (`-1008`) from `window.poll()` without invoking the
 input sink. Continue polling to receive subsequent transitions.
 
+Use one Platform root for concurrent SDL windows. Its first registration
+acquires the event pump. Dropping the last window or abandoning the last
+untaken success releases the pump even if the root or a clipboard survives.
+A competing root in that provider gets `PLATFORM_E_BACKEND` and may retry
+after release. Coordinate independently loaded SDL providers in the host.
+See [SDL input ownership](../architecture/COMPONENTS.md#sdl-input-ownership).
+
 The SDL host registers one input route per live public window after device
 creation succeeds. A duplicate live ID returns a busy error without changing
 its queue. Routes stay sorted by SDL ID for logarithmic event and clipboard

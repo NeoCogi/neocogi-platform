@@ -108,7 +108,11 @@ impl Routes {
         self.0.insert(index, (id, WindowQueue::default()));
         Ok(())
     }
-    /// Remove input independently of any retained graphics owners.
+    /// The shared pump is needed only while this table has a live route.
+    fn is_empty(&self) -> bool {
+        self.0.is_empty()
+    }
+    /// Revoke exactly one input route before its device drops.
     fn remove(&mut self, id: &u32) {
         if let Ok(index) = self.find(*id) {
             self.0.remove(index);
@@ -135,8 +139,10 @@ impl Routes {
 pub(super) struct NativeHost {
     /// Pending events are routed by SDL window identity rather than consumed by another window.
     pub(super) queues: RefCell<Routes>,
-    /// SDL permits one event pump; shared interior access rejects reentrant polling.
-    pump: RefCell<sdl2::EventPump>,
+    /// Present from the first registered route through the last removal.
+    /// SDL may call filters while acquiring or polling. The exclusive slot
+    /// borrow rejects reentrant pumping or registration during those calls.
+    pump: RefCell<Option<sdl2::EventPump>>,
     /// Windows clipboard projections share one lazy private owner while any projection is live.
     #[cfg(windows)]
     clipboard_window: RefCell<Weak<sdl2::video::Window>>,
@@ -146,7 +152,7 @@ pub(super) struct NativeHost {
     /// Video subsystem remains alive until all windows have been destroyed.
     pub(super) video: sdl2::VideoSubsystem,
     /// Root SDL guard is dropped after the pump and video subsystem.
-    _sdl: sdl2::Sdl,
+    sdl: sdl2::Sdl,
 }
 
 impl NativeHost {
@@ -154,16 +160,15 @@ impl NativeHost {
     fn new() -> Result<Rc<Self>, String> {
         let sdl = sdl2::init()?;
         let video = sdl.video()?;
-        let pump = sdl.event_pump()?;
         Ok(Rc::new(Self {
             queues: RefCell::default(),
-            pump: RefCell::new(pump),
+            pump: RefCell::default(),
             #[cfg(windows)]
             clipboard_window: RefCell::default(),
             #[cfg(target_os = "linux")]
             x11_clipboard: RefCell::default(),
             video,
-            _sdl: sdl,
+            sdl,
         }))
     }
 
@@ -192,7 +197,9 @@ impl NativeHost {
     }
     /// Routes native events to their own windows; global quit is broadcast to every live window.
     pub(super) fn poll(&self, id: u32) -> Result<Option<RoutedInput>, NcStatus> {
-        for event in self.pump.try_borrow_mut().map_err(|_| PLATFORM_E_BUSY)?.poll_iter() {
+        let mut slot = self.pump.try_borrow_mut().map_err(|_| PLATFORM_E_BUSY)?;
+        let Some(pump) = slot.as_mut() else { return Ok(None) };
+        for event in pump.poll_iter() {
             // SDL may run event filters while pumping. Never hold a route
             // borrow while a filter could release a different window.
             let mut queues = self.queues.try_borrow_mut().map_err(|_| PLATFORM_E_BUSY)?;
@@ -202,14 +209,47 @@ impl NativeHost {
                 queue.push(event);
             }
         }
+        drop(slot);
         let mut queues = self.queues.try_borrow_mut().map_err(|_| PLATFORM_E_BUSY)?;
         Ok(queues.get_mut(&id).and_then(WindowQueue::pop))
     }
-    /// Reserve one route. Allocation failure drops the provisional
-    /// registration after the route table borrow has ended.
+    /// Acquire only on the transition from zero routes to one. An error
+    /// acquiring SDL's pump cannot be classified further by its message.
     pub(super) fn register(self: &Rc<Self>, id: u32) -> Result<ComBox<IWindowRegistrationAbi>, NcStatus> {
-        self.queues.try_borrow_mut().map_err(|_| PLATFORM_E_BUSY)?.register(id)?;
-        ComBox::try_new(Registration { host: self.clone(), id })
+        // Declare the candidate first so a rejected insertion releases
+        // both borrows before dropping an unpublished SDL pump.
+        let mut candidate = None;
+        {
+            let mut slot = self.pump.try_borrow_mut().map_err(|_| PLATFORM_E_BUSY)?;
+            if slot.is_none() {
+                candidate = Some(self.sdl.event_pump().map_err(|_| PLATFORM_E_BACKEND)?);
+            }
+            self.queues.try_borrow_mut().map_err(|_| PLATFORM_E_BUSY)?.register(id)?;
+            if let Some(pump) = candidate.take() {
+                *slot = Some(pump);
+            }
+        }
+        // From here, dropping the registration rolls back the route even
+        // if allocating the COM object or the creation report fails.
+        let registration = Registration { host: self.clone(), id };
+        #[cfg(test)]
+        WindowAllocation::Registration.check()?;
+        ComBox::try_new(registration)
+    }
+
+    /// Filters may close other windows during SDL polling. The window
+    /// lending its route to poll stays borrowed for that whole call, so
+    /// last-route removal cannot coincide with a borrowed pump.
+    fn unregister(&self, id: u32) {
+        let last = {
+            let mut routes = self.queues.borrow_mut();
+            routes.remove(&id);
+            routes.is_empty()
+        };
+        if last {
+            let pump = self.pump.borrow_mut().take();
+            drop(pump);
+        }
     }
 }
 
@@ -267,6 +307,8 @@ impl PlatformObject {
         drop(owner);
         let profile = binding::profile();
         let failure = |error: String| RenderError::new(PLATFORM_E_BACKEND, error);
+        #[cfg(test)]
+        WindowAllocation::NativeWindow.check()?;
         let window = window::sdl::create(&host.video, title, size, profile.drawable).map_err(failure)?;
         let source = window::sdl::source(&window, profile.drawable)?;
         #[cfg(test)]
@@ -280,6 +322,8 @@ impl PlatformObject {
             source,
             input: Cell::default(),
         })?;
+        #[cfg(test)]
+        WindowAllocation::Device.check()?;
         // SAFETY: the private SDL adapter owns this exact window and route.
         let public = unsafe { window::assemble(&services, owner) }?;
         #[cfg(test)]
@@ -300,7 +344,7 @@ struct Registration {
 impl IWindowRegistration for Registration {}
 impl Drop for Registration {
     fn drop(&mut self) {
-        self.host.queues.borrow_mut().remove(&self.id);
+        self.host.unregister(self.id);
     }
 }
 
@@ -356,6 +400,113 @@ mod tests {
         assert!(routes.contains_key(&30));
     }
 
+    /// Route ownership is independent of the video host and any private
+    /// clipboard. Exercise real SDL contention without touching clipboard data.
+    #[test]
+    #[ignore = "requires native SDL and a renderer"]
+    fn event_pump_handoff_after_failure_abandonment_and_last_window() {
+        let _session = crate::platform::tests::native_session();
+        let a = PlatformObject::new();
+        let b = PlatformObject::new();
+        let size = Size { width: 32, height: 24 };
+        let create = |root: &PlatformObject| root.create_window_result(NcCopyFromBufferOffset::new(0, b"session"), size).into_result();
+        let open = |root: &PlatformObject| create(root).unwrap().take_window().into_result();
+        let busy = |root: &PlatformObject| {
+            let mut report = create(root).unwrap();
+            assert_eq!(report.take_window().into_result().err(), Some(PLATFORM_E_BACKEND));
+            assert_eq!(check_outcome(&report, "competing root").unwrap_err().status, PLATFORM_E_BACKEND);
+        };
+        let invalid = a
+            .create_window_result(NcCopyFromBufferOffset::new(0, b"bad\0title"), size)
+            .into_result()
+            .unwrap();
+        assert_eq!(check_outcome(&invalid, "invalid title").unwrap_err().status, NC_E_INVALID_ARG);
+        assert!(a.host.borrow().is_none());
+        drop(open(&b).unwrap());
+        for stage in [
+            WindowAllocation::NativeWindow,
+            WindowAllocation::Device,
+            WindowAllocation::Registration,
+            WindowAllocation::Owner,
+            WindowAllocation::Report,
+        ] {
+            FAIL_ALLOCATION.set(Some(stage));
+            let status = match create(&a) {
+                Ok(mut report) => report.take_window().into_result().err(),
+                Err(status) => Some(status),
+            };
+            assert_eq!(status, Some(neocogi_com_sdk::NC_E_OUT_OF_MEMORY));
+            assert!(FAIL_ALLOCATION.get().is_none());
+            let host = a.host.borrow().as_ref().unwrap().clone();
+            assert!(host.queues.borrow().is_empty());
+            assert!(host.pump.borrow().is_none());
+            assert!(host.poll(1).unwrap().is_none());
+            drop(open(&b).unwrap());
+        }
+        let untaken = create(&a).unwrap();
+        check_outcome(&untaken, "pending window").unwrap();
+        busy(&b);
+        drop(untaken);
+        drop(open(&b).unwrap());
+
+        let first = open(&a).unwrap();
+        let clipboard = first.clipboard().into_result().unwrap();
+        FAIL_ALLOCATION.set(Some(WindowAllocation::Registration));
+        assert_eq!(open(&a).err(), Some(neocogi_com_sdk::NC_E_OUT_OF_MEMORY));
+        busy(&b);
+        let second = open(&a).unwrap();
+        drop(first);
+        busy(&b);
+        assert!(second.size().into_result().is_ok());
+        drop(second);
+        for _ in 0..3 {
+            let window = open(&b).unwrap();
+            busy(&a);
+            drop(window);
+            drop(open(&a).unwrap());
+        }
+        drop(clipboard);
+    }
+
+    /// Hold the same slot borrow as poll while SDL synchronously dispatches
+    /// a native event watch. Releasing a peer removes only that peer's queue.
+    #[test]
+    #[ignore = "requires SDL video, offscreen is sufficient"]
+    fn event_pump_reentry_and_peer_release_preserve_live_routes() {
+        let _session = crate::platform::tests::native_session();
+        let host = NativeHost::new().unwrap();
+        let other = NativeHost::new().unwrap();
+        // Fail insertion after acquiring the provisional pump.
+        let queues = host.queues.borrow();
+        assert_eq!(host.register(1).err(), Some(PLATFORM_E_BUSY));
+        drop(queues);
+        drop(other.register(2).unwrap());
+        let active = host.register(1).unwrap();
+        let peer = host.register(2).unwrap();
+        assert_eq!(host.register(1).err(), Some(PLATFORM_E_BUSY));
+        let events = host.sdl.event().unwrap();
+        let mut peer = Some(peer);
+        let mut rejected = None;
+        {
+            let _pumping = host.pump.borrow_mut();
+            let _watch = events.add_event_watch(|event: Event| {
+                if matches!(event, Event::Quit { .. }) {
+                    drop(peer.take());
+                    rejected = Some((host.register(3).err(), host.poll(1).err()));
+                }
+            });
+            events.push_event(Event::Quit { timestamp: 0 }).unwrap();
+        }
+        assert!(peer.is_none());
+        assert_eq!(rejected, Some((Some(PLATFORM_E_BUSY), Some(PLATFORM_E_BUSY))));
+        assert!(!host.queues.borrow().contains_key(&2));
+        assert_eq!(other.register(4).err(), Some(PLATFORM_E_BACKEND));
+        assert!(matches!(host.poll(1).unwrap(), Some(RoutedInput::Close)));
+        drop(active);
+        assert!(host.pump.borrow().is_none());
+        drop(other.register(4).unwrap());
+    }
+
     /// Invalid envelope values reject before SDL/window/device construction.
     #[test]
     fn invalid_window_requests_do_not_initialize_native_services() {
@@ -386,6 +537,11 @@ mod tests {
             .unwrap_err(),
             NC_E_INVALID_ARG
         );
+        let mut failed = platform
+            .create_window_result(NcCopyFromBufferOffset::new(0, b"first\0window"), Size { width: 8, height: 8 })
+            .into_result()
+            .unwrap();
+        assert_eq!(failed.take_window().into_result().err(), Some(NC_E_INVALID_ARG));
         assert!(platform.host.borrow().is_none());
     }
 }
