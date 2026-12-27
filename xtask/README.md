@@ -20,7 +20,7 @@ work outside a workspace without Cargo discovery.
 | `cargo xtask stage-platform --backend glow [--profile dev] [--target TRIPLE] [--shader-python] [--offline]` | Build and install the selected Glow, Vulkan or WGPU Platform from Cargo's reported shared library. Use the application's profile and target. Repeat to switch backends or restore a missing library. See [deployment and output selection](../docs/contracts/NATIVE_LAYOUT.md). |
 | `cargo xtask profile-shaders --backend vulkan --output DIR [--reference DIR] [--perf] [--intel-stats]` | Validate every production shader and aggregate workload, build the normal min-size library and applications, then measure repeated fixed-frame native runs. Retains artifacts, raw logs and a JSON report outside Cargo's build directories. |
 | `cargo xtask fetch-gltf-examples [--output DIR]` | Download the pinned models/HDR over Rust HTTPS, verify SHA-256, then atomically install each file. All three destinations must be missing or regular files before fetching. Move links and other entries aside first. Verified regular files need no network. |
-| `cargo xtask check-packages [--offline] [--allow-dirty] [--stable-toolchain stable]` | Construct and inspect the three release archives, extract outside the checkout, and test them with an independent deployment task, two generated COM consumers and a dynamically loaded platform library. Never publishes. |
+| `cargo xtask check-packages [--offline] [--allow-dirty] [--stable-toolchain stable]` | Construct and inspect the three release archives, extract outside the checkout, and test them with two generated COM consumers and a dynamically loaded platform library. Never publishes. |
 | `cargo xtask install-wasm-bindgen` | Install `wasm-bindgen-cli` at the exact workspace pin using Cargo. |
 | `cargo xtask test-browser [--browser PATH] [--wasm-bindgen PATH]` | Build the real Wasm fixture, generate web bindings and execute DOM/WebGL/audio tests in headless Chrome/Chromium with fake microphone devices. |
 | `cargo xtask lldb-source-map EXECUTABLE [--output FILE]` | Translate Cargo's adjacent `.trim-paths.json` into native LLDB commands; absent sidecars produce no commands. |
@@ -116,7 +116,7 @@ Cargo target and build directories. It inspects and unpacks each archive using
 the same owned compressed bytes. Extracted builds use separate private Cargo
 directories. The run keeps those outputs under Cargo's configured target and
 removes them and its external workspace at the end of qualification. The fixture
-tests staging restoration and propagation of changed input bytes.
+generates bindings independently of example deployment.
 The shim is resolved as a nonmember registry dependency, built as a normal
 library, then loaded through its real COM export by both consumers. The stable
 option checks the default SDK test targets and builds and runs the library

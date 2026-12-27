@@ -135,8 +135,8 @@ The viewer plugin owns all presentation code and the rendering loop.
 
 Both modes link `neocogi-com-host` as an `rlib`. The executable initializes
 one runtime and supplies its service tables to the plugins. Both sides use
-`neocogi-com-sdk` for ABI calls and ownership. The dynamic loader and the deployment
-task use `neocogi-platform-contracts` for schema types and staging.
+`neocogi-com-sdk` for ABI calls and ownership. The dynamic loader uses `neocogi-platform-contracts` for schema types.
+The private example task installs the selected libraries and artwork.
 Renderer and compiler implementations stay in the selected Platform library.
 
 Platform roots also expose typed PCM capabilities and playback/capture opening.

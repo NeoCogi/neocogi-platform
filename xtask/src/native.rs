@@ -5,7 +5,7 @@ use crate::{
     workspace::{Member, Workspace},
 };
 use anyhow::{Context, Result, ensure};
-use neocogi_platform_contracts::build::layout::{CargoLayout, FileSlot, stage_file_slots, stage_library};
+use crate::deployment::{self, FileSlot, Output};
 use serde::Serialize;
 use std::{
     collections::{BTreeMap, BTreeSet},
@@ -214,10 +214,10 @@ impl BuildExamples {
         let examples = workspace.member(EXAMPLES, "examples/native/Cargo.toml")?;
         let features = options.application_features(self.dynamic);
         let mut command = options.command(workspace, EXAMPLES, &features);
-        let mut names = vec!["triangle", "gltf_to_ncb", "gltf_damaged_helmet", "gltf_brainstem", "gallery"];
-        if self.dynamic {
-            names.push("deployment_probe");
-        }
+        let names = deployment::APPS
+            .into_iter()
+            .filter(|name| self.dynamic || *name != "deployment_probe")
+            .collect::<Vec<_>>();
         for name in &names {
             command.args(["--bin", name]);
         }
@@ -240,28 +240,19 @@ impl BuildExamples {
             std::env::var_os("NEOCOGI_NATIVE_OUTPUT_DIR").map(PathBuf::from),
         )?;
         let mut slots = crate::assets::inventory(workspace.root())?;
-        // Detached exports include the exact executables that produced these receipts.
-        // Cargo owns profile binaries. Never reserve or replace those as resources.
-        if root != profile {
+        let output = if root != profile {
             for app in apps.values() {
-                slots.push(FileSlot {
-                    source: Some(app.path.clone()),
-                    destination: app.path.file_name().context("missing application filename")?.into(),
-                });
+                slots.push(FileSlot::artifact(&app.path, "")?);
             }
-        }
-        stage_file_slots(
-            &workspace.root().join("examples/native"),
-            &CargoLayout {
-                profile: Some(profile.to_owned()),
-                destination: Some(root.clone()),
-            },
-            &slots,
-        )?;
-        plugins.stage(&root)?;
+            Output::Export
+        } else {
+            Output::Profile
+        };
+        plugins.append(&mut slots)?;
         if let Some(library) = platform {
-            install(&library.source, &root)?;
+            slots.push(FileSlot::artifact(&library.source, "lib")?);
         }
+        deployment::install(&root, output, &slots)?;
         println!("Staged {features} examples in {}", root.display());
         Ok(())
     }
@@ -296,9 +287,9 @@ impl Plugins {
     }
 
     /// Copy only the selected artifacts, including those reported fresh by Cargo.
-    pub(crate) fn stage(&self, root: &Path) -> Result<()> {
+    pub(crate) fn append(&self, files: &mut Vec<FileSlot>) -> Result<()> {
         for provider in [&self.serialization, &self.scene, &self.viewer, &self.ncb] {
-            stage_library(&provider.path, root)?;
+            files.push(FileSlot::artifact(&provider.path, "lib")?);
         }
         Ok(())
     }
@@ -370,7 +361,7 @@ impl StagePlatform {
             std::env::var_os("NEOCOGI_CARGO_PROFILE_DIR").map(PathBuf::from),
             std::env::var_os("NEOCOGI_NATIVE_OUTPUT_DIR").map(PathBuf::from),
         )?;
-        let path = install(&library.source, &root)?;
+        let path = install(&library.source, &root, &library.application_profile)?;
         println!("Staged {} from {} to {}", self.provider_features(), library.source.display(), path.display());
         Ok(())
     }
@@ -450,11 +441,12 @@ fn destination(target: &Path, profile: &Path, claimed: Option<PathBuf>, destinat
 
 /// Stage the selected Platform just like the other plugins. Neither an application
 /// profile nor a detached export depends on continued existence of the build input.
-fn install(source: &Path, root: &Path) -> Result<PathBuf> {
+fn install(source: &Path, root: &Path, profile: &Path) -> Result<PathBuf> {
     let metadata = fs::symlink_metadata(source)?;
     ensure!(metadata.is_file() && metadata.len() > 0, "invalid Platform file {}", source.display());
-    let filename = stage_library(source, root)?;
-    let relative = Path::new("lib").join(filename);
+    let file = FileSlot::artifact(source, "lib")?;
+    let relative = file.destination.clone();
+    deployment::install(root, if root == profile { Output::Profile } else { Output::Export }, &[file])?;
     verify_staged(source, root, &relative)?;
     Ok(root.join(relative))
 }
@@ -548,8 +540,7 @@ mod tests {
         assert!(check(&record.to_string()).is_err());
     }
 
-    /// Both deployments survive removal of their input, including a subsequent
-    /// SDK observation of a missing direct Cargo build in the application profile.
+    /// Both deployments survive removal of their input and a missing direct Cargo build.
     #[test]
     fn publication_validates_overrides_and_preserves_detached_exports() {
         let dir = tempfile::tempdir().unwrap();
@@ -561,7 +552,7 @@ mod tests {
         let export = profile.join("separate");
         fs::create_dir_all(&export).unwrap();
         fs::write(&source, b"shim").unwrap();
-        let publish = |source: &Path, claimed, output| install(source, &destination(&target, &profile, claimed, output)?);
+        let publish = |source: &Path, claimed, output| install(source, &destination(&target, &profile, claimed, output)?, &profile);
         assert!(publish(&source, Some(export.clone()), None).is_err());
         assert!(publish(&source, Some(private.clone()), None).is_err());
         assert!(publish(&source, None, Some(private.clone())).is_err());
@@ -578,7 +569,6 @@ mod tests {
         assert!(publish(&source, None, None).is_err());
         fs::remove_file(&source).unwrap();
         assert!(publish(&source, None, None).is_err());
-        neocogi_platform_contracts::build::layout::observe_library(&profile, "libnc_platform.so").unwrap();
         assert_eq!(fs::read(path).unwrap(), b"shim");
         assert_eq!(fs::read(detached).unwrap(), b"shim");
     }

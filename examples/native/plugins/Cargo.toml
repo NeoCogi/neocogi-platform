@@ -11,8 +11,6 @@ description = "Executable-relative loading of explicitly prepared NeoCogi shared
 neocogi-com-sdk = { workspace = true, features = ["runtime"] }
 neocogi-platform-contracts.workspace = true
 
-[build-dependencies]
-neocogi-platform-contracts = { workspace = true, features = ["build-support"] }
 
 [dev-dependencies]
 tempfile.workspace = true

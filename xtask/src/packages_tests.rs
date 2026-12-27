@@ -583,3 +583,17 @@ fn exact_release_set_and_registry() {
     metadata.packages[0].publish = None;
     assert!(published_packages(&metadata).unwrap_err().to_string().contains("explicitly select"));
 }
+
+#[test]
+fn deployment_code_cannot_reenter_the_contracts_archive() {
+    let dir = tempfile::tempdir().unwrap();
+    for name in ["build_support/layout/mod.rs", "build_support/layout.rs"] {
+        let bytes = archive(dir.path(), CONTRACTS, &[], "", Some((name, tar::EntryType::Regular)));
+        assert!(
+            inspect_archive(&bytes, &package(CONTRACTS))
+                .unwrap_err()
+                .to_string()
+                .contains("application-owned")
+        );
+    }
+}

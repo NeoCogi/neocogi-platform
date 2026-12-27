@@ -166,7 +166,7 @@ glTF run at a fixed animation pose. Add `--shader-python` to use Python-like Tri
 
 `neocogi-platform-contracts` owns the canonical schemas, generated ABI and shared
 validation; `render` reexports those exact types. Build scripts depend on that
-crate with `build-support` for schema generation. A separate deployment task uses the same feature for native staging.
+crate with `build-support` for schema generation. The application owns native deployment and asset naming.
 This source uses COM/IDL `0.5.0-alpha.1`. Regenerate bindings and rebuild
 the linked host, providers and consumers together for ABI v4.
 Exact derived interface identities and signatures still govern individual calls.

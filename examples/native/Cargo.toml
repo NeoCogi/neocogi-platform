@@ -40,7 +40,7 @@ sdl2.workspace = true
 
 [dev-dependencies]
 # The native pixel harness exercises the same presentation code and synthetic PNGs.
-neocogi-platform-contracts = { workspace = true, features = ["build-support"] }
+neocogi-platform-contracts.workspace = true
 rs-math3d.workspace = true
 sha2 = "0.10"
 image = { version = "0.25.10", default-features = false, features = ["png", "hdr"] }

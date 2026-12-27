@@ -1300,9 +1300,6 @@ dependencies = [
  "neocogi-com-serialization",
  "neocogi-idl",
  "rs-math3d",
- "serde",
- "serde_json",
- "sha2",
  "tempfile",
 ]
 
@@ -2893,7 +2890,6 @@ dependencies = [
  "flate2",
  "glob",
  "libc",
- "neocogi-platform-contracts",
  "scraper",
  "serde",
  "serde_json",

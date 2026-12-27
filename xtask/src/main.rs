@@ -8,6 +8,7 @@ mod artwork;
 mod assets;
 mod browser;
 mod cargo_artifacts;
+mod deployment;
 mod local_sources;
 mod native;
 mod packages;

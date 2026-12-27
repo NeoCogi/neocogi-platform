@@ -179,7 +179,7 @@ pub(super) fn prepare(workspace: &Workspace, options: &Options, output: &Path, l
         .remove("nc_platform")
         .expect("validated platform receipt");
     // The task owns all copies into the candidate, including fresh artifact dependencies.
-    neocogi_platform_contracts::build::layout::stage_library(&library.path, draft.path())?;
+    use crate::deployment::{FileSlot, Output, install};
     let mut build = cargo("build");
     build
         .args([
@@ -203,7 +203,18 @@ pub(super) fn prepare(workspace: &Workspace, options: &Options, output: &Path, l
     let apps = select(&records, examples, application_features, Kind::Application, &APPLICATIONS, &target)?;
     let intermediate = directories.build.canonicalize()?;
     let plugins = Plugins::select(workspace, &records, &intermediate)?;
-    plugins.stage(draft.path())?;
+    let mut slots = crate::assets::inventory(workspace.root())?;
+    let cache = authored.join("Cannon_Exterior.ibl");
+    if cache.try_exists()? {
+        slots.push(FileSlot::artifact(&cache, STAGED_DIR)?);
+    }
+    let artwork_count = slots.len();
+    slots.push(FileSlot::artifact(&library.path, "lib")?);
+    plugins.append(&mut slots)?;
+    for artifact in apps.values() {
+        slots.push(FileSlot::artifact(&artifact.path, "")?);
+    }
+    install(draft.path(), Output::Draft, &slots)?;
     let plugin = |artifact: ProducedArtifact| -> Result<BuiltArtifact> {
         let relative = Path::new("lib").join(artifact.path.file_name().context("example plugin filename")?);
         artifact.verify(draft.path(), &relative)
@@ -225,28 +236,13 @@ pub(super) fn prepare(workspace: &Workspace, options: &Options, output: &Path, l
     let mut applications = BTreeMap::new();
     for (name, artifact) in apps {
         let relative = PathBuf::from(artifact.path.file_name().context("executable filename")?);
-        fs::copy(&artifact.path, draft.path().join(&relative))?;
         applications.insert(name, artifact.verify(draft.path(), &relative)?);
     }
-    let slots = crate::assets::inventory(workspace.root())?;
-    let layout = neocogi_platform_contracts::build::layout::CargoLayout {
-        profile: None,
-        destination: Some(draft.path().to_owned()),
-    };
-    neocogi_platform_contracts::build::layout::stage_file_slots(&workspace.root().join("examples/native"), &layout, &slots)?;
     let mut assets = Vec::new();
-    for slot in slots {
+    for slot in slots.into_iter().take(artwork_count) {
         if let Some(source) = slot.source {
             assets.push(verify_staged(&source, draft.path(), &slot.destination)?);
         }
-    }
-    // Warmup may produce a replacement for a missing or invalid cache. Record any authored cache
-    // now and the actual warmed cache independently before measurement.
-    let cache = authored.join("Cannon_Exterior.ibl");
-    if cache.is_file() {
-        let relative = Path::new(STAGED_DIR).join("Cannon_Exterior.ibl");
-        fs::copy(&cache, draft.path().join(&relative))?;
-        assets.push(verify_staged(&cache, draft.path(), &relative)?);
     }
     artifacts.close().context("remove private Cargo artifacts before publishing the candidate")?;
     let candidate = output.join("candidate");

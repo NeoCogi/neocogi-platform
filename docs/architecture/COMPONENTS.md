@@ -3,8 +3,11 @@
 The three published packages share one set of generated types.
 `neocogi-platform-contracts` owns the six [NCIDL namespaces](../../crates/platform-contracts/schemas/neocogi),
 validation, resource limits, upload producers and typed buffer helpers.
-The optional `build` module provides schema generation and native staging
-without renderer dependencies.
+The optional `build` module generates schemas in the consumer's OUT_DIR.
+Applications own their deployment and choose their asset naming policy.
+Published crates must never claim, replace or prune application directories.
+Cargo produces artifacts. The consuming application decides which ones to
+install, where they belong and when it may remove them.
 
 | Namespace under `neocogi` | Rust module in contracts | Responsibility |
 |---|---|---|
@@ -90,7 +93,10 @@ files before assembly registers serialization. The same assembly binds its
 factory once and asks the loader to acquire Platform. The Platform descriptor
 identifies the backend. Optional `--backend` verifies it. Application Cargo backend features select
 static implementations only.
-The contracts crate's `build::layout` owns output policy and resource snapshots.
+Only the private [example installer](../../xtask/src/deployment.rs) applies
+the repository's portable name rules. It manages individual named files in
+one inventory. This keeps a cached build from pruning an independent tree or
+adopting manual files. The SDK imposes no asset filename policy.
 `cargo xtask build` deploys the selected Cargo artifacts, optional models and
 licenses after compilation, including on a cache hit. No build script invokes
 Cargo or writes a deployment. See

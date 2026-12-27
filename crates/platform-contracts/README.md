@@ -42,11 +42,8 @@ encoder borrow for creation and each transfer. Keep the group owner alive
 until submission. Closing or dropping it revokes subsequent operations.
 
 Build scripts enable `build-support` and use `build::{Module, sources, build}`
-for consumer-owned projections. For native deployment, enable the same feature
-in a separate task and call `build::layout::stage_resources` and
-`build::layout::stage_file_slots` after every successful build, including cached
-builds. Both operations return `io::Result<()>`. Cargo may skip a build script
-after another configuration has changed the deployed files.
+for consumer-owned projections. The application decides how to deploy the
+resulting binaries and resources, including when Cargo reuses a cached build.
 All authored schemas live in this archive, are embedded by the helper and
 are reconstructed in each consumer's own `OUT_DIR`. The helper maintains only
 the reserved `neocogi-shared-sources` directory. An alias for the outer

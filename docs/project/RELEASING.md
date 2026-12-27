@@ -9,7 +9,7 @@ not publish a crate or create a tag. The release set contains three packages.
 3. `neocogi-platform-dylib`: final platform libraries including renderer-owned compilation.
 
 All example, test and tool packages remain `publish = false`. This supersedes
-the eleven-package release layout. Schema/build helpers and staging belong to the contracts archive; implementation
+the eleven-package release layout. The contracts archive supplies schema generation. Applications own deployment. Implementation
 modules belong to the SDK archive. There are no private path
 or Git dependencies hidden behind a facade. All internal registry requirements
 pin the same exact release version.
@@ -99,14 +99,10 @@ generated interfaces or library documentation fail qualification.
 It builds the extracted workspace targets in separate disposable target and
 intermediate directories owned by the qualification run,
 runs the contracts and focused SDK tests, and executes independent generated COM
-consumers. An independent Rust deployment task uses the extracted contracts
-crate to stage application files after compilation. It switches default, alternate
-and default inventories in a shared profile with equal and older source times.
-Qualification checks the selected bytes, withdrawal of the optional file, recovery
-of a deleted snapshot and propagation of an edited input. Cargo must report a
-fresh task binary on the return and the following unchanged run. The same checks
-run on the optional stable toolchain. The mixed-projection consumer loads the
-deployed file beside its executable and checks retained shader exports.
+consumers. Both load the selected shared library by its reported path. The
+mixed-projection caller also verifies retained shader data. Deployment tests
+run separately in the private xtask suite. No installation helper ships in
+the contracts archive.
 
 Qualification also builds the shim as a nonmember registry-style dependency with ordinary `cargo build --lib`,
 reads Cargo's artifact receipt, and inspects the actual library's descriptor

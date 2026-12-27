@@ -1,7 +1,7 @@
 //! Explicit, pinned sample downloads; build scripts never perform network I/O.
 use anyhow::{Context, Result, ensure};
 use sha2::{Digest, Sha256};
-use neocogi_platform_contracts::build::layout::FileSlot;
+use crate::deployment::FileSlot;
 use std::{
     fs, io,
     path::{Path, PathBuf},
@@ -291,7 +291,7 @@ mod tests {
 mod deployment_tests {
     use super::*;
     use crate::artwork::{CONVERSIONS, DOWNLOADS, LICENSES, STAGED_DIR};
-    use neocogi_platform_contracts::build::layout::{CargoLayout, stage_file_slots};
+    use crate::deployment::{Output, install};
 
     /// A single output hosts other files and the viewer's runtime-generated cache.
     /// Only the explicit inventory can change on a fresh application build.
@@ -301,14 +301,9 @@ mod deployment_tests {
         let root = tmp.path().canonicalize().unwrap();
         let downloads = gltf_download_directory(&root).unwrap();
         let gltf = downloads.parent().unwrap();
-        let app = root.join("examples/native");
         fs::create_dir_all(gltf).unwrap();
         let profile = root.join("profile");
-        let layout = CargoLayout {
-            profile: Some(profile.clone()),
-            destination: Some(profile.clone()),
-        };
-        let deploy = || stage_file_slots(&app, &layout, &inventory(&root).unwrap());
+        let deploy = || install(&profile, Output::Profile, &inventory(&root).unwrap());
         let dest = profile.join(STAGED_DIR);
         deploy().unwrap();
         fs::create_dir_all(&downloads).unwrap();

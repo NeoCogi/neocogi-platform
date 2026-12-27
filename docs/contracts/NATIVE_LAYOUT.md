@@ -99,31 +99,13 @@ Both modes require `nc_viewer` and the selected importer. NCB playback uses
 requires only `nc_gltf` and `nc_serialization`. Triangle uses no scene or viewer plugins.
 See [scene ownership](../../examples/native/gltf/README.md#scene-ownership-and-rendering).
 
-## Deployment tasks for SDK consumers
+## Application ownership
 
-Enable `build-support` on the contracts dependency of a separate Rust task.
-Keep NCIDL generation in the consuming application's `build.rs`. An explicit
-task can use the same APIs on stable Cargo without the repository's nightly
-artifact dependencies.
-
-1. Build the requested application and inspect the resulting artifacts.
-2. Select a `CargoLayout` with the actual final profile and destination.
-3. Call `stage_resources(manifest, root, resources)` for exclusive trees and
-   `stage_file_slots(manifest, &layout, slots)` for named files. Both return
-   `io::Result<()>`. Run them every time and propagate any error.
-4. Launch or distribute only after all requested stages succeed.
-
-Cargo may skip an earlier configuration's build script even after a later
-configuration changed the same directory. File timestamps cannot express all
-changes, especially withdrawal. Deployment therefore has no Cargo watch list.
-The task always validates source paths again, including components that
-canonicalization would discard. See the [independent task](../../xtask/package-xtask/src/main.rs)
-used by package qualification.
-
-Keep the example plugins in target dependencies. Cargo's build
-dependencies use host settings, including `opt-level = 0` by default even under
-`min-size`. Target artifacts inherit `opt-level = "z"` and use the same
-rebuilt standard library and panic strategy as the viewer.
+The application chooses its installer, destination layout and asset names.
+Use contracts' `build-support` for NCIDL generation in OUT_DIR. Read artifact
+paths from Cargo, install the requested files after successful compilation
+including cache hits, and launch only after the application has verified
+its selection. The remaining policies here apply to the repository examples.
 
 ## Cross-builds
 
@@ -149,93 +131,33 @@ after Cargo cleanup. Use a fresh export for a different inventory or assembly.
 Applications locate their libraries beside the running executable and receive
 no build or checkout paths.
 
-## Exclusive resource slots
+## Private example inventory
 
-Each stage_resources source => destination mapping owns its entire destination
-subtree. Its successful replacement contains exactly the source's regular files
-and directories, including empty directories. Removed/renamed source members
-disappear from the destination. File-to-directory and directory-to-file changes
-are legal for an already owned slot.
+The example task owns only the selected executable copies, named libraries
+under `lib/` and explicit [artwork and license files](../../examples/native/gltf/artwork.rs)
+under `assets/gltf/`. No task acquires a directory tree. A second application's
+files and the viewer's runtime cache remain untouched. Profiling separately
+prepares a fresh private draft and may include a known authored IBL cache.
 
-Destinations are nonempty normalized relative paths. The output root, parent
-traversal, lib and .neocogi-* are reserved. Inputs must be regular files or
-directories. Check every component of each supplied input path for symlinks before
-canonicalizing it, including paths such as `linked/assets`, `linked/file.txt`
-and `linked/.`. Destination symlink ancestry also rejects. Pruning an old child
-symlink removes that link without following it. This build-input policy assumes
-sources are not concurrently replaced; it is not a filesystem sandbox.
+The installer accepts exact portable ASCII names from this fixed list and
+Cargo's selected artifact names. Every managed component must have consistent
+spelling on disk, even on a case-sensitive volume. Case variants, links,
+ambiguous aliases and overlapping requests fail before replacement. Source
+and checkout paths retain native spelling. Keep sources stable during copies.
 
-One consuming package may rebuild its exact destination slot using a different
-source (including A/B/A feature changes). Different slots cannot overlap by prefix,
-even across packages or staging invocations. Duplicates in one invocation reject.
-A preexisting destination without an ownership receipt rejects rather than
-silently acquiring authority to delete it. Use a clean staging output when
-migrating from the former additive copier.
+Only explicit absence of managed artwork in a verified Cargo profile
+withdraws a file. Omission leaves siblings alone. Detached exports require
+a fresh root for removal. A per-output lock coordinates cooperating tasks.
+`.neocogi-examples.json` tracks exact file stamps and interrupted replacements
+for this physical root. An unrecognized or edited file stops installation.
+Move manual files aside first. Use a clean profile or a fresh export for
+earlier layout or mirror records. Runtime loading needs no installation state.
 
-The tool serializes ownership checks and publication across deployment tasks
-using a filesystem lock. Typed versioned receipts contain relative destinations
-and opaque SHA-256 fingerprints of the canonical output and package directories.
-Use a clean output when migrating to resource receipt version 2. An older,
-malformed or relocated receipt fails the build. A deployed copy runs normally
-without receipts.
-Receipts belong to build output, not the runtime ABI or a plugin registry.
-
-Every candidate is prepared before any mapped output changes. Invalid mappings,
-missing sources or copy failures publish none of those candidates. Filesystem
-publication errors can leave earlier complete mappings installed; staging does
-not promise an atomic transaction across all mappings. Each replacement retains
-its old complete output until the candidate is ready, attempts restoration on
-rename failure, and preserves recovery storage if restoration also fails.
-
-Validate the complete mapping set before creating any temporary candidate.
-The parent directory used for each candidate must be outside every directory
-input, including inputs from other instructions and empty input directories.
-Otherwise reject with a diagnostic naming the destination and conflicting input;
-installed outputs and ownership receipts remain unchanged. This prevents both
-copying a candidate into another mapping and recursively copying an output
-located inside its own source. Candidate directories remain siblings of their
-destinations to preserve rename-based replacement on the same filesystem.
-An already owned input equal to its destination is allowed when its temporary
-sibling is outside that input. Validation does not reject all input/output equality.
-
-Unchanged snapshots preserve deployed timestamps. Every explicit deployment
-restores missing members and reflects input membership changes. Use a fresh
-output if a mapping is removed entirely.
-
-### Optional file inventories
-
-`stage_file_slots(manifest, &layout, &[FileSlot { destination, source }])`
-shares the resource lock and overlap rules. Each name has a distinct owner
-even when absent. `Some(path)` requires a regular file. `None` explicitly
-withdraws it. Omission leaves a name alone. File claims and complete subtree
-claims cannot be interchanged. No claim covers unlisted siblings. A slot
-can refresh from its own verified installed file. It cannot read the receipt,
-another reserved file (including absent or pending claims), or any tree root
-or descendant. The locked check covers every package and omitted claim before
-candidate creation. Unclaimed authored siblings remain usable.
-
-Withdrawal of an installed file requires canonical equality between the
-destination root and a known Cargo profile. Aliases of that profile work.
-For detached exports and split builds with an unknown profile, choose a fresh
-export root when removing files. A missing file already satisfies withdrawal.
-
-Staging checks the installed file against its recorded contents, timestamps,
-permissions and available file identity before replacement or removal. Move
-unexpected manual files aside and rebuild. A missing required output is
-restored. Changed copies retain the source modification time.
-
-An atomic receipt records the old and proposed stamps before publication. After interruption
-retry the task to finish from either endpoint or a missing file. Other
-versions fail closed. Staging assumes cooperating writers and provides
-per-file publication, with no rollback across the inventory.
-
-File equality compares size/permissions and streams bytes through fixed 8 KiB
-buffers per input. New candidates copy directly; unchanged outputs keep their
-timestamps. The no-concurrent-source-mutation and per-mapping publication rules
-still apply. Package qualification runs the independent deployment task with stable and
-nightly Cargo. Switching `A → B → A` in a shared profile must restore A and
-withdraw B's optional file even with older or equal timestamps. An unchanged
-repeat must leave installed files intact.
+The task prepares complete temporary siblings and records the allowed old
+and new versions before renaming. Unchanged files retain timestamps. Missing
+inputs or invalid mappings fail preparation. A late I/O error can leave earlier
+files installed. Rerun the same command to resume from an expected version
+or a missing file. A third version needs manual resolution.
 
 ## Missing development artifacts
 
@@ -251,11 +173,7 @@ The build and Platform-only tasks serialize selections sharing one target
 root from compilation through deployment. Avoid concurrent raw builds or
 cleans that could replace inputs. An application build cannot retire a
 previous deployment. Partial Cargo cleanup may leave a working older library.
-Run the task again before launching. Both tasks use `stage_library` to install
-Platform in `lib/` and verify the installed bytes. They create no mirror receipt.
-SDK callers can still pair `mirror_library` with `observe_library` to retire
-their own unchanged copy after removing its source. Give such mirrors their
-own destination so an old receipt cannot retire an identical task deployment.
+Run the task again before launching. Both tasks verify the installed bytes.
 A pre-deployment compilation failure
 does not copy any new plugins or resources. After an interrupted deployment
 rerun the task to finish. Missing libraries allow compilation and help.

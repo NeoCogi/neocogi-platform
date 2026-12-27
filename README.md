@@ -53,7 +53,7 @@ vulkan` or `wgpu`; exactly one renderer is required. Browser hosting uses
 `--no-default-features --features webgl` and `wasm32-unknown-unknown`.
 Build scripts and contracts-only callers use `neocogi-platform-contracts`, which
 has no SDK/native implementation dependency. Enable its `build-support` feature
-for generation in build scripts and resource staging in a separate task.
+for generation in build scripts. Each application owns its file deployment.
 The built-in COM compiler accepts S-expressions and, with the optional
 `shader-python` feature, Python-like shader programs,
 lowers both into a typed arena-backed AST and sends the selected program to

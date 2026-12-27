@@ -55,10 +55,9 @@ The deployment tasks now build Platform in a private Cargo cache. Scripts
 packaging their output should take all five shared libraries from `lib/`.
 Direct Cargo builds of `neocogi-platform-dylib` keep their usual output path.
 
-SDK consumers should call `stage_resources` and `stage_file_slots` from their
-deployment task. Both return `io::Result<()>`. The former watch lists could
-leave older files in a shared output after switching configurations. Keep
-NCIDL generation in `build.rs`.
+Applications now own deployment. The contracts crate only supports schema
+generation in build scripts. This repository installs its examples through
+a private task that updates named files and preserves unrelated files.
 
 Cargo now builds the serializer for the viewer's target and profile, including
 the full `min-size` optimizations. Cross-builds no longer need a COM checkout.
@@ -382,8 +381,7 @@ version 1 during alpha, so rebuild generated wrappers and providers together.
 - Build scripts use the contracts crate's `build-support` feature and
   `build::{Module, sources, build}`. Select `Module::Renderer` for shader and GPU
   declarations; `Module::Shader` and the separate shader namespace are removed.
-  Replace staging macros and artifact dependencies with `build::layout` calls
-  and rerun directives for returned inputs and outputs. Canonical schema bytes
+  Applications choose their own deployment tasks. Canonical schema bytes
   are reconstructed in each consumer's OUT_DIR. See
   [component ownership](../architecture/COMPONENTS.md) and
   [native staging](../contracts/NATIVE_LAYOUT.md).

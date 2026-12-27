@@ -1,5 +1,18 @@
 //! Native test binaries keep fixtures in Cargo's test output, away from live deployments.
-use neocogi_platform_contracts::build::layout::stage_library;
+/// Fixtures are private to one test process. Concurrent callers can publish the
+/// same executable, but must never truncate an image in use.
+pub(crate) fn copy(source: &Path, directory: &Path) -> PathBuf {
+    std::fs::create_dir_all(directory).unwrap();
+    let dest = directory.join(source.file_name().unwrap());
+    if !dest.exists() {
+        let temp = tempfile::NamedTempFile::new_in(directory).unwrap();
+        std::fs::copy(source, temp.path()).unwrap();
+        if let Err(error) = temp.into_temp_path().persist_noclobber(&dest) {
+            assert_eq!(error.error.kind(), std::io::ErrorKind::AlreadyExists);
+        }
+    }
+    dest
+}
 use std::{
     path::{Path, PathBuf},
     sync::OnceLock,
@@ -16,24 +29,31 @@ pub(crate) fn root() -> &'static Path {
         #[cfg(feature = "dynamic")]
         let platform = {
             let profile = std::env::var_os("NEOCOGI_NATIVE_OUTPUT_DIR").or_else(|| std::env::var_os("NEOCOGI_CARGO_PROFILE_DIR"));
-            neocogi_platform_contracts::build::layout::output_root(Some(&executable), profile.map(PathBuf::from))
-                .ok()
+            profile
+                .map(PathBuf::from)
+                .inspect(|root| assert!(root.is_absolute() && root.is_dir(), "expected an absolute example output directory"))
+                .or_else(|| executable.ancestors().find(|p| p.join(".cargo-lock").is_file()).map(Path::to_owned))
                 .map(|root| root.join("lib").join(neocogi_example_plugins::library_filename()))
                 .filter(|path| path.try_exists().unwrap())
         };
         #[cfg(feature = "static")]
         let platform: Option<PathBuf> = None;
-        let directory = executable.with_extension(if platform.is_some() { "graphics-fixtures" } else { "file-fixtures" });
+        let directory = tempfile::Builder::new()
+            .prefix(if platform.is_some() { "graphics-fixtures-" } else { "file-fixtures-" })
+            .tempdir_in(executable.parent().unwrap())
+            .unwrap()
+            .keep();
+        let lib = directory.join("lib");
         for source in [
             env!("CARGO_CDYLIB_FILE_NC_SERIALIZATION_nc_serialization"),
             env!("CARGO_CDYLIB_FILE_NEOCOGI_GLTF_DYLIB_nc_gltf"),
             env!("CARGO_CDYLIB_FILE_NEOCOGI_SCENE_NCB_nc_scene_ncb"),
             env!("CARGO_CDYLIB_FILE_NEOCOGI_VIEWER_DYLIB_nc_viewer"),
         ] {
-            stage_library(Path::new(source), &directory).unwrap();
+            copy(Path::new(source), &lib);
         }
         if let Some(platform) = platform {
-            stage_library(&platform, &directory).unwrap();
+            copy(&platform, &lib);
         }
         directory
     })

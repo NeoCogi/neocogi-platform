@@ -87,9 +87,6 @@ pub(crate) fn physical_path(path: &Path) -> Result<PathBuf> {
 /// The payload of one Cargo `compiler-artifact` JSON message.
 #[derive(Debug, Deserialize)]
 pub(crate) struct ArtifactReceipt {
-    /// True when Cargo reused this target without recompiling it.
-    #[serde(default)]
-    pub(crate) fresh: bool,
     /// Source-aware package ID in the producing Cargo resolution.
     pub(crate) package_id: String,
     /// Manifest of the producing source package.
@@ -160,10 +157,9 @@ pub(crate) fn receipts(output: &[u8]) -> Result<Vec<ArtifactReceipt>> {
 /// Verify that an emitted file really lives below the run-owned final output root.
 pub(crate) fn owned_artifact(path: &Path, target: &Path) -> Result<PathBuf> {
     ensure!(path.is_absolute(), "Cargo reported a relative artifact path: {}", path.display());
-    let artifact = path.canonicalize().with_context(|| format!("resolve Cargo artifact {}", path.display()))?;
-    let regular = fs::symlink_metadata(path)?.is_file();
+    let artifact = crate::deployment::input(path).with_context(|| format!("resolve Cargo artifact {}", path.display()))?;
     ensure!(
-        artifact.starts_with(target) && regular,
+        artifact.starts_with(target),
         "Cargo artifact {} is outside the run's final target directory {} or is not a file",
         artifact.display(),
         target.display(),

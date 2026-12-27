@@ -6,7 +6,7 @@ extern crate self as neocogi_platform_contracts;
 extern crate alloc;
 /// Independent PCM audio contracts, shared types, limits and validation.
 pub mod audio;
-/// Consumer-owned schema generation and deterministic native resource staging.
+/// Consumer-owned schema generation in the caller’s build directory.
 #[cfg(feature = "build-support")]
 #[path = "../build_support/mod.rs"]
 pub mod build;
