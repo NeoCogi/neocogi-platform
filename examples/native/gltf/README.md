@@ -229,7 +229,9 @@ in the viewer.
 
 The default scene, or the first scene if none is selected, supplies indexed
 triangle primitives with positions and normals. An absent `TEXCOORD_0` gives
-zero UVs. Absent inverse bind matrices give one identity per joint. A declared
+zero UVs. Loading and conversion reject any other UV set declared on a
+selected primitive, even if unused. Every material must reference only UV0.
+Absent inverse bind matrices give one identity per joint. A declared
 accessor must have a supported type, the expected count and readable storage.
 Interleaved and sparse data are supported. The initial camera and reset fit the
 indexed vertices at time zero after skinning. Unreferenced vertices are still

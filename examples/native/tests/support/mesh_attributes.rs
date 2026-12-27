@@ -146,6 +146,86 @@ fn rejects_extra_and_incomplete_skin_sets() {
     }
 }
 
+/// The selected primitive and the material can independently require an unsupported set.
+/// Both services must identify the set before opening the destination for writing.
+#[test]
+fn alternate_uv_sets_are_diagnosed_before_conversion() {
+    use neocogi_com_sdk::INcStringAbi;
+    use neocogi_scene_contracts::abi::ISceneConverterAbi;
+
+    for (set, uv0, declared, referenced) in [
+        (1, true, true, false),
+        (1, false, true, false),
+        (3, true, true, false),
+        (1, true, true, true),
+        (2, true, false, true),
+    ] {
+        let temp = tempfile::tempdir().unwrap();
+        let path = write_triangle(temp.path(), None, Some([255; 4]), |_, doc, bytes| {
+            if uv0 {
+                sparse_uv(doc, bytes, &[0, 2], 2);
+            }
+            if declared {
+                let values = [1., 1., 0., 0., 0., 0.].into_iter().flat_map(f32::to_le_bytes).collect::<Vec<_>>();
+                let storage = view(doc, bytes, &values);
+                attribute(
+                    doc,
+                    &format!("TEXCOORD_{set}"),
+                    json!({"bufferView":storage,"count":3,"type":"VEC2","componentType":5126}),
+                );
+            }
+            if referenced {
+                doc["materials"][0]["emissiveTexture"]["texCoord"] = json!(set);
+            }
+        });
+        let loader = assembly::staged().files(Files::Convert).unwrap();
+        let source = || NcCopyFromBufferOffset::new(0, path.to_str().unwrap().as_bytes());
+        let report = loader.load(source()).into_result().unwrap();
+        let scene: Option<ComArc<ISceneAbi>> = report.scene().into_result().unwrap().into();
+        assert!(scene.is_none());
+        let reason = report.diagnostic().into_result().unwrap().to_string().unwrap();
+        assert!(reason.contains(&format!("TEXCOORD_{set}")), "{reason}");
+        let destination = path.with_extension("ncb");
+        let converter = loader.query::<ISceneConverterAbi>().unwrap();
+        for existing in [false, true] {
+            if existing {
+                std::fs::write(&destination, b"keep").unwrap();
+            }
+            let error: Option<ComArc<INcStringAbi>> = converter
+                .convert(source(), NcCopyFromBufferOffset::new(0, destination.to_str().unwrap().as_bytes()))
+                .into_result()
+                .unwrap()
+                .into();
+            assert_eq!(error.unwrap().to_string().unwrap(), reason);
+            if existing {
+                assert_eq!(std::fs::read(&destination).unwrap(), b"keep");
+            } else {
+                assert!(!destination.exists());
+            }
+        }
+    }
+}
+
+/// An alternate attribute confined to a different scene cannot affect the selected mesh.
+#[test]
+fn unused_mesh_uv_sets_are_outside_the_selected_scene() {
+    accepted(
+        |doc, bytes| {
+            let uv = sparse_uv(doc, bytes, &[0, 2], 2);
+            let other = doc["meshes"][0].clone();
+            doc["meshes"].as_array_mut().unwrap().push(other);
+            doc["meshes"][1]["primitives"][0]["attributes"]["TEXCOORD_1"] = json!(uv);
+            doc["nodes"].as_array_mut().unwrap().push(json!({"mesh":1}));
+            doc["scenes"].as_array_mut().unwrap().push(json!({"nodes":[1]}));
+        },
+        |scene| {
+            let mut vertices = NcOutputBuffer::new();
+            scene.mesh(0).into_result().unwrap().vertices(vertices.output(0, 3)).into_result().unwrap();
+            assert_eq!(vertices.as_slice()[0].uv, [1., 0.]);
+        },
+    );
+}
+
 /// A malformed declaration is never an instruction to synthesize a default.
 #[test]
 fn rejects_invalid_counts_types_and_storage_before_reading() {

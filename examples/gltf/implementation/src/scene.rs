@@ -242,13 +242,17 @@ fn import(document: gltf::Document, buffers: Vec<Vec<u8>>, images: Vec<Image>) -
             let normal = material.normal_texture();
             let emissive = material.emissive_texture();
             let occlusion = material.occlusion_texture();
-            if base.as_ref().is_some_and(|t| t.tex_coord() != 0)
-                || mr.as_ref().is_some_and(|t| t.tex_coord() != 0)
-                || normal.as_ref().is_some_and(|t| t.tex_coord() != 0)
-                || emissive.as_ref().is_some_and(|t| t.tex_coord() != 0)
-                || occlusion.as_ref().is_some_and(|t| t.tex_coord() != 0)
+            for set in [
+                base.as_ref().map(|t| t.tex_coord()),
+                mr.as_ref().map(|t| t.tex_coord()),
+                normal.as_ref().map(|t| t.tex_coord()),
+                emissive.as_ref().map(|t| t.tex_coord()),
+                occlusion.as_ref().map(|t| t.tex_coord()),
+            ]
+            .into_iter()
+            .flatten()
             {
-                return Err("only TEXCOORD_0 is supported".into());
+                require_uv0(set)?;
             }
             Ok(Material {
                 double_sided: material.double_sided(),
@@ -351,12 +355,25 @@ fn import(document: gltf::Document, buffers: Vec<Vec<u8>>, images: Vec<Image>) -
     })
 }
 
+/// Materials and selected primitives share the scene vertex's single UV stream.
+/// Reject even unused declarations so conversion never silently drops a set.
+fn require_uv0(set: u32) -> Result<()> {
+    if set != 0 {
+        return Err(format!("unsupported TEXCOORD_{set}, only TEXCOORD_0 is supported"));
+    }
+    Ok(())
+}
+
 /// Preserve authored vertex data or fail the entire load. Only absent optional
 /// declarations get defaults, and one pair of four influences fits the scene ABI.
 fn geometry(primitive: &gltf::Primitive<'_>, skin_joints: Option<usize>, buffers: &[Vec<u8>]) -> Result<(Vec<Vertex>, Vec<u32>)> {
     use gltf::Semantic::{Joints, Normals, Positions, TexCoords, Weights};
     for (semantic, accessor) in primitive.attributes() {
         let (name, set) = match semantic {
+            TexCoords(set) => {
+                require_uv0(set).map_err(|reason| format!("{reason} (accessor {})", accessor.index()))?;
+                continue;
+            }
             Joints(set) if set > 0 => ("JOINTS", set),
             Weights(set) if set > 0 => ("WEIGHTS", set),
             _ => continue,
