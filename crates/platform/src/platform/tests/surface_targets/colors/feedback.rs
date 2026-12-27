@@ -42,8 +42,8 @@ impl IRenderStream for Repeat {
 #[ignore = "requires a native display and graphics adapter"]
 fn capture_complete_primitives_and_reuse_written_prefixes() {
     let _session = native_session();
-    let native = window();
-    let mut device = native.device;
+    let mut native = window();
+    let mut device = &mut native.window.device;
     let caps = device.capabilities().into_result().unwrap();
     let limits = caps.limits().into_result().unwrap();
     let support = caps.feature(GpuFeature::TransformFeedback).into_result().unwrap();
@@ -104,7 +104,7 @@ fn capture_complete_primitives_and_reuse_written_prefixes() {
         let rejected = issue(&mut device, 3);
         wait(&mut device, &rejected, NC_E_OUT_OF_RANGE);
         #[cfg(feature = "glow")]
-        let core = native.probe.local(&mut device).unwrap().physical().clone();
+        let core = native.probe.local(device.as_com_mut()).unwrap().physical().clone();
         #[cfg(feature = "glow")]
         let gl = core.dispatch();
         #[cfg(feature = "glow")]
@@ -225,8 +225,8 @@ fn feedback_buffer_reserves_before_return_and_retries() {
     use neocogi_com_sdk::NC_E_OUT_OF_MEMORY;
 
     let _session = native_session();
-    let native = window();
-    let mut device = native.device;
+    let mut native = window();
+    let mut device = &mut native.window.device;
     let caps = device.capabilities().into_result().unwrap();
     assert_eq!(caps.feature(GpuFeature::TransformFeedback).into_result(), Ok(GpuSupport::Native));
     let target = color_target(&mut device, F::Rgba8Unorm);
@@ -281,7 +281,11 @@ fn feedback_buffer_reserves_before_return_and_retries() {
                 .into_result()
         };
         let info = |device: &mut Device| {
-            device.query_mut::<IRenderCompletionAbi>().unwrap().feedback_info(work.as_com_ref(), index, 1).into_result()
+            device
+                .query_mut::<IRenderCompletionAbi>()
+                .unwrap()
+                .feedback_info(work.as_com_ref(), index, 1)
+                .into_result()
         };
         assert_eq!(register(&mut device, &resources, 1).err(), Some(RENDER_E_BUSY));
         wait(&mut device, &work, NC_OK);
@@ -289,12 +293,12 @@ fn feedback_buffer_reserves_before_return_and_retries() {
         assert_eq!((positions.byte_len, positions.stride, positions.element_count), (48, 16, 3));
 
         // Drain earlier captures once. All subsequent charge checks are passive.
-        native.probe.live_bytes(&mut device, resources.as_com_ref()).unwrap();
-        let charges = native.probe.local(&mut device).unwrap().observe_charges(resources.as_com_ref());
+        native.probe.live_bytes(device.as_com_mut(), resources.as_com_ref()).unwrap();
+        let charges = native.probe.local(device.as_com_mut()).unwrap().observe_charges(resources.as_com_ref());
         let baseline = charges();
         calls::take();
         if revoke {
-            native.probe.local(&mut device).unwrap().close_after_reservation(controller);
+            native.probe.local(device.as_com_mut()).unwrap().close_after_reservation(controller);
             assert_eq!(register(&mut device, &resources, 1).err(), Some(NC_E_DROPPED));
             assert_eq!(calls::take().vertex_stores_48(), 1);
             assert_eq!(charges(), baseline);
@@ -311,7 +315,7 @@ fn feedback_buffer_reserves_before_return_and_retries() {
             (NativeDevice::fail_next_buffer_registration, NC_E_OUT_OF_MEMORY, 1),
             (NativeDevice::fail_next_vertex_registration, NC_E_OUT_OF_MEMORY, 1),
         ] {
-            inject(native.probe.local(&mut device).unwrap());
+            inject(native.probe.local(device.as_com_mut()).unwrap());
             assert_eq!(register(&mut device, &resources, 1).err(), Some(status));
             assert_eq!(calls::take().vertex_stores_48(), stores);
             assert_eq!(charges(), baseline);
@@ -414,7 +418,13 @@ fn check_slot(device: &mut Device, resources: &Resources, work: &Work, index: Gp
 
 /// Rebind a captured prefix as geometry, then release the public buffer
 /// and draw through the geometry's retained vertex registration.
-fn replay_positions(device: &mut Device, resources: &Resources, buffer: ComBox<IGpuBufferAbi>, separate: bool, element_count: u32) -> ComBox<IRenderViewBlockAbi> {
+fn replay_positions(
+    device: &mut Device,
+    resources: &Resources,
+    buffer: ComBox<IGpuBufferAbi>,
+    separate: bool,
+    element_count: u32,
+) -> ComBox<IRenderViewBlockAbi> {
     use crate::render::geometry::{create_geometry, GpuGeometryDesc, GpuVertexStream};
     let (stride, offset) = if separate { (16, 0) } else { (24, 8) };
     let geometry = create_geometry(
@@ -487,8 +497,8 @@ fn replay_positions(device: &mut Device, resources: &Resources, buffer: ComBox<I
 fn invalid_feedback_rejects_before_sealing() {
     use crate::render::geometry::{create_geometry, GpuGeometryDesc, GpuIndexData, GpuIndexDesc};
     let _session = native_session();
-    let native = window();
-    let mut device = native.device;
+    let mut native = window();
+    let mut device = &mut native.window.device;
     let caps = device.capabilities().into_result().unwrap();
     if caps.feature(GpuFeature::TransformFeedback).into_result().unwrap() != GpuSupport::Native {
         return;

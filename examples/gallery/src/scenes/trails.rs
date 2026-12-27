@@ -60,7 +60,7 @@ pub(crate) struct Trails {
 }
 impl Trails {
     /// Declare the exact capture order consumed by the replay geometry.
-    pub(super) fn new(d: &mut Device, g: &Group, feedback: bool) -> Result<Self> {
+    pub(super) fn new(d: &mut Window, g: &Group, feedback: bool) -> Result<Self> {
         let params = Params::new(d, g, GpuShaderStage::Vertex)?;
         let state = GpuPipelineInfo { blend: additive(), ..Default::default() };
         let mut desc = PipelineDesc {
@@ -75,7 +75,7 @@ impl Trails {
                 varying_count: 0,
             });
             let replay = g.pipeline(
-                d,
+                &mut d.encoder().into_result()?,
                 REPLAY,
                 PipelineDesc {
                     state,
@@ -92,7 +92,7 @@ impl Trails {
         } else {
             (None, "DIRECT DRAW / FEEDBACK UNAVAILABLE / NO ECHO")
         };
-        let pipeline = g.pipeline(d, SOURCE, desc)?;
+        let pipeline = g.pipeline(&mut d.encoder().into_result()?, SOURCE, desc)?;
         Ok(Self {
             params,
             pipeline,
@@ -102,11 +102,11 @@ impl Trails {
     }
     /// Reuse captured output directly, without copying it through the client.
     /// A partial primitive count or incorrect stride is a real failure.
-    pub(super) fn completed(&mut self, d: &mut Device, g: &Group, work: &Work) -> Result<()> {
+    pub(super) fn completed(&mut self, d: &mut Window, g: &Group, work: &Work) -> Result<()> {
         let Some(capture) = &mut self.capture else {
             return Ok(());
         };
-        let mut completion = d.query_mut::<IRenderCompletionAbi>()?;
+        let mut completion = d.completion().into_result()?;
         let index = |operation| GpuResultIndex { block_index: 0, operation };
         let primitives = completion.query_result(work.as_com_ref(), index(1)).into_result()?;
         let info = completion.feedback_info(work.as_com_ref(), index(0), 0).into_result()?;
@@ -116,12 +116,19 @@ impl Trails {
         let buffer = completion
             .feedback_buffer(work.as_com_ref(), index(0), 0, g.resources.as_com_ref())
             .into_result()?;
-        capture.echo = Some(g.geometry(d, &buffer, info.stride, None, Default::default(), GpuDrawRange { first: 0, count: RECORDS })?);
+        capture.echo = Some(g.geometry(
+            &mut d.encoder().into_result()?,
+            &buffer,
+            info.stride,
+            None,
+            Default::default(),
+            GpuDrawRange { first: 0, count: RECORDS },
+        )?);
         self.label = format!("{primitives} TRIANGLES CAPTURED / LIVE REPLAY");
         Ok(())
     }
     /// Adjust the primary draw independently of completion timing.
-    pub(super) fn prepare(&mut self, d: &mut Device, c: &Controls, stage: Rect) -> Result<()> {
+    pub(super) fn prepare(&mut self, d: &mut Window, c: &Controls, stage: Rect) -> Result<()> {
         self.params.set(d, settings(c, stage))
     }
     /// The only capture in the block is operation zero. The nested query is one.

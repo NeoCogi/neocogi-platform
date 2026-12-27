@@ -27,8 +27,7 @@ impl IInputSink for InputSink {
 }
 
 /// A terminal drawable failure does not consume later non-positional events.
-fn check_surface_loss_input(device: &endpoint::NativeDevice, host: &NativeHost, window_id: u32, window: &ComArc<IPlatformWindowAbi>) {
-    device.inject_surface_loss();
+fn check_surface_loss_input(host: &NativeHost, window_id: u32, window: &ComBox<IPlatformWindowAbi>) {
     assert_eq!(window.size(), ComResult::Err(RENDER_E_BACKEND));
 
     let event = |win_event| Event::Window { timestamp: 0, window_id, win_event };
@@ -79,7 +78,7 @@ struct Resize {
     /// SDL needs mutable window access for this test's native resize.
     native: RefCell<sdl2::video::Window>,
     /// Invokes the normal size query while renderer state is detached.
-    window: ComArc<IPlatformWindowAbi>,
+    window: ComArc<IRenderExtentAbi>,
     /// Retains the reentrant observation outside the callback.
     observed: Cell<Option<Size>>,
 }
@@ -114,14 +113,15 @@ impl IRenderStream for Stream {
 fn vulkan_com_window_prepares_the_selected_generation_and_retries_only_before_issue() {
     let _native = NATIVE_SESSION.lock().unwrap_or_else(|error| error.into_inner());
     let _scope = WindowScope::start();
-    let (object, mut device) = PlatformObject::new()
+    let mut object = PlatformObject::new()
         .window("Vulkan COM presentation generations", Size { width: 64, height: 64 })
         .unwrap();
     let native = object.sdl().window.clone();
     let events = object.sdl().host.clone();
     // SAFETY: this fixture called the built-in constructor in this binary.
-    let probe = unsafe { testing::NativeProbe::observe(&mut device) };
-    let window: ComArc<IPlatformWindowAbi> = ComArc::new(object);
+    let probe = unsafe { testing::NativeProbe::observe(&mut object.device) };
+    let mut device = &mut object.device;
+    let window = device.extent().into_result().unwrap();
     let surface = device.create_surface(RenderSurfaceDesc::Framebuffer).into_result().unwrap();
     let group = device
         .create_group(
@@ -280,5 +280,7 @@ fn vulkan_com_window_prepares_the_selected_generation_and_retries_only_before_is
         assert_eq!(probe.acquires, acquires + 2);
         assert_eq!(probe.retirement_errors, 2);
     });
-    check_surface_loss_input(probe.local(&mut device).unwrap(), &events, native.id(), &window);
+    probe.local(device.as_com_mut()).unwrap().inject_surface_loss();
+    let window = ComBox::<IPlatformWindowAbi>::new(object);
+    check_surface_loss_input(&events, native.id(), &window);
 }

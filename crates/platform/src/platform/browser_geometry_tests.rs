@@ -59,15 +59,15 @@ fn assert_anchor(text: &HtmlTextAreaElement, expected: [f64; 3]) {
 /// Exercises content-box and border-box sizing, viewport transforms, all wheel units, and IME.
 pub(super) fn canvas_content_coordinates_through_com() {
     let _device_scale = double_density();
-    let (object, mut device) = PlatformObject::new()
+    let object = PlatformObject::new()
         .window("canvas content geometry", Size { width: 100, height: 80 })
         .unwrap();
     let canvas = object.window.clone();
     let text = object.input.text.clone();
-    let window: ComArc<IPlatformWindowAbi> = ComArc::new(object);
+    let mut window = neocogi_com_sdk::ComBox::<IPlatformWindowAbi>::new(object);
     let received = Rc::new(RefCell::new(Vec::new()));
     let sink: ComArc<IInputSinkAbi> = ComArc::new(ShortcutSink { received: received.clone() });
-    let poll = || {
+    let poll = |window: &IPlatformWindowWrapper| {
         while window.poll(sink.as_com_ref()).into_result().unwrap() == PollStatus::Event {}
         std::mem::take(&mut *received.borrow_mut())
     };
@@ -75,17 +75,20 @@ pub(super) fn canvas_content_coordinates_through_com() {
     canvas
         .style()
         .set_css_text("position:fixed;left:100px;top:100px;box-sizing:content-box;width:100px;height:80px;padding:20px;border:10px solid black");
-    assert_eq!(device.synchronize_size().into_result().unwrap(), Size { width: 200, height: 160 });
+    assert_eq!(
+        window.device().into_result().unwrap().synchronize_size().into_result().unwrap(),
+        Size { width: 200, height: 160 }
+    );
     assert_eq!((canvas.width(), canvas.height()), (200, 160));
-    drop(poll());
+    drop(poll(&window));
     geometry_pointer(&canvas, "pointermove", 130.0, 130.0, 0);
-    assert_eq!(poll(), [(UiInput::Pointer(Point { x: 0, y: 0 }), String::new())]);
+    assert_eq!(poll(&window), [(UiInput::Pointer(Point { x: 0, y: 0 }), String::new())]);
     geometry_pointer(&canvas, "pointermove", 130.5, 130.5, 0);
     geometry_wheel(&canvas, 0, 1.5, -2.0);
     geometry_wheel(&canvas, 1, 1.0, -1.0);
     geometry_wheel(&canvas, 2, 1.0, -1.0);
     assert_eq!(
-        poll(),
+        poll(&window),
         [
             (UiInput::Pointer(Point { x: 1, y: 1 }), String::new()),
             (UiInput::Scroll(Point { x: 3, y: -4 }), String::new()),
@@ -97,7 +100,7 @@ pub(super) fn canvas_content_coordinates_through_com() {
     let outside = Point { x: -10, y: -10 };
     geometry_pointer(&canvas, "pointerdown", 133.0, 134.0, 1);
     assert_eq!(
-        poll(),
+        poll(&window),
         [
             (UiInput::Pointer(press), String::new()),
             (UiInput::Down { position: press, buttons: 1 }, String::new())
@@ -111,7 +114,7 @@ pub(super) fn canvas_content_coordinates_through_com() {
     geometry_pointer(&canvas, "pointermove", 125.0, 125.0, 1);
     let edge = Point { x: 200, y: 0 };
     assert_eq!(
-        poll(),
+        poll(&window),
         [
             (UiInput::Pointer(edge), String::new()),
             (UiInput::Pointer(edge), String::new()),
@@ -123,7 +126,7 @@ pub(super) fn canvas_content_coordinates_through_com() {
     );
     geometry_pointer(&canvas, "pointerup", 125.0, 125.0, 0);
     assert_eq!(
-        poll(),
+        poll(&window),
         [
             (UiInput::Pointer(outside), String::new()),
             (UiInput::Up { position: outside, buttons: 1 }, String::new())
@@ -132,15 +135,15 @@ pub(super) fn canvas_content_coordinates_through_com() {
 
     geometry_pointer(&canvas, "lostpointercapture", 125., 125., 0);
     geometry_pointer(&canvas, "pointerleave", 125., 125., 0);
-    assert!(poll().is_empty());
+    assert!(poll(&window).is_empty());
 
     // An up can itself be the first outside sample.
     geometry_pointer(&canvas, "pointerdown", 133., 134., 1);
-    drop(poll());
+    drop(poll(&window));
     geometry_pointer(&canvas, "pointerup", 125., 125., 0);
     geometry_pointer(&canvas, "pointerleave", 125., 125., 0);
     assert_eq!(
-        poll(),
+        poll(&window),
         [
             (UiInput::Pointer(outside), String::new()),
             (UiInput::PointerLeft, String::new()),
@@ -150,11 +153,11 @@ pub(super) fn canvas_content_coordinates_through_com() {
 
     // A release at an unmeasurable size cancels exactly once.
     geometry_pointer(&canvas, "pointerdown", 133., 134., 1);
-    drop(poll());
+    drop(poll(&window));
     canvas.style().set_property("width", "0px").unwrap();
     geometry_pointer(&canvas, "pointerup", 133., 134., 0);
     geometry_pointer(&canvas, "lostpointercapture", 133., 134., 0);
-    assert_eq!(poll(), [(UiInput::Cancel, String::new())]);
+    assert_eq!(poll(&window), [(UiInput::Cancel, String::new())]);
     canvas.style().set_property("width", "100px").unwrap();
 
     let area = |x, y| TextInputArea::Area(Rect { x, y, width: 1, height: 8 });
@@ -163,16 +166,16 @@ pub(super) fn canvas_content_coordinates_through_com() {
     exercise(text.unchecked_ref(), "compose-start");
     window.text_input(area(20, 16)).into_result().unwrap();
     assert_anchor(&text, [140.0, 138.0, 4.0]);
-    assert!(poll().is_empty());
+    assert!(poll(&window).is_empty());
     exercise(text.unchecked_ref(), "compose-end");
-    assert_eq!(poll(), [(UiInput::Text, "日本".to_owned())]);
+    assert_eq!(poll(&window), [(UiInput::Text, "日本".to_owned())]);
 
     // Change layout before the next window.size(). Input observes the new display box while
     // using the existing physical backing. Width zero still leaves visible border and padding.
     canvas.style().set_property("width", "0px").unwrap();
     geometry_pointer(&canvas, "pointermove", 130.0, 130.0, 0);
     window.text_input(area(0, 0)).into_result().unwrap();
-    assert!(poll().is_empty());
+    assert!(poll(&window).is_empty());
     assert_anchor(&text, [140.0, 138.0, 4.0]);
     assert_eq!((canvas.width(), canvas.height()), (200, 160));
 
@@ -194,20 +197,23 @@ pub(super) fn canvas_content_coordinates_through_com() {
     canvas.focus().unwrap();
     scroller.set_scroll_left(20);
     scroller.set_scroll_top(40);
-    drop(poll());
+    drop(poll(&window));
 
     // Insets yield 75.5 × 59.5 layout pixels, displayed at 151 × 29.75. The viewport
     // content starts at (179.5, 184.75) after offset, scroll, translation, and scaled insets.
-    assert_eq!(device.synchronize_size().into_result().unwrap(), Size { width: 302, height: 60 });
+    assert_eq!(
+        window.device().into_result().unwrap().synchronize_size().into_result().unwrap(),
+        Size { width: 302, height: 60 }
+    );
     assert_eq!((canvas.width(), canvas.height()), (302, 60));
     geometry_pointer(&canvas, "pointermove", 189.5, 195.25, 0);
     // A layout and backing change between delivery and poll must leave
     // coordinates captured by the actual DOM listener untouched.
     canvas.style().set_property("width", "175.5px").unwrap();
-    assert!(device.synchronize_size().into_result().unwrap().width > 302);
-    assert_eq!(poll(), [(UiInput::Pointer(Point { x: 20, y: 21 }), String::new())]);
+    assert!(window.device().into_result().unwrap().synchronize_size().into_result().unwrap().width > 302);
+    assert_eq!(poll(&window), [(UiInput::Pointer(Point { x: 20, y: 21 }), String::new())]);
     canvas.style().set_property("width", "100.5px").unwrap();
-    device.synchronize_size().into_result().unwrap();
+    window.device().into_result().unwrap().synchronize_size().into_result().unwrap();
     window.text_input(area(20, 20)).into_result().unwrap();
     assert_anchor(&text, [189.5, 184.75 + 20.0 * 29.75 / 60.0, 8.0 * 29.75 / 60.0]);
     scroller.remove();

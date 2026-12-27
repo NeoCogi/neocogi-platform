@@ -37,7 +37,7 @@ impl IInputSink for Input {
 const POLL_BUDGET: usize = 256;
 
 /// Print the accepted count for both normal completion and early user closure.
-pub fn run(window: WindowParts, frames: u32) -> Result<(), RenderError> {
+pub fn run(window: ComBox<IPlatformWindowAbi>, frames: u32) -> Result<(), RenderError> {
     let actual = render_frames(window, frames)?;
     println!("Rendered {actual} platform frames.");
     Ok(())
@@ -48,8 +48,9 @@ pub fn run(window: WindowParts, frames: u32) -> Result<(), RenderError> {
 /// Query physical pixels before each recording, using that one value for both view bounds and submission.
 /// Zero dimensions suspend the loop without counting a frame. Negative dimensions are invalid.
 /// Close ends the run successfully with the number of accepted submissions.
-pub fn render_frames(WindowParts { window, mut device }: WindowParts, frames: u32) -> Result<u32, RenderError> {
+pub fn render_frames(mut window: ComBox<IPlatformWindowAbi>, frames: u32) -> Result<u32, RenderError> {
     use neocogi_platform_examples::sdk::render::source::{Bytes, PipelineDesc};
+    let mut device = window.device().into_result()?;
     let surface = device.create_surface(RenderSurfaceDesc::Framebuffer).into_result()?;
     let domain = device
         .create_group(RenderGroupLimits::default(), surface.as_com_ref(), RenderGroupPermissions::default())
@@ -86,6 +87,7 @@ pub fn render_frames(WindowParts { window, mut device }: WindowParts, frames: u3
                 Err(status) => return Err(status.into()),
             }
         }
+        let mut device = window.device().into_result()?;
         let size = device.synchronize_size().into_result()?;
         if size.width < 0 || size.height < 0 {
             return Err(neocogi_com_sdk::NC_E_INVALID_ARG.into());

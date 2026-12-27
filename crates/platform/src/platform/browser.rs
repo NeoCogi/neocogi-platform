@@ -7,25 +7,28 @@ use web_sys::{CssStyleDeclaration, HtmlCanvasElement};
 impl PlatformObject {
     /// Allocates an independent canvas for each COM window; no two devices accidentally share
     /// one WebGL context. Applications style canvas elements using ordinary page CSS.
-    pub(super) fn window(&self, title: &str, size: Size) -> Result<(WindowObject, neocogi_com_sdk::ComBox<IRenderDeviceAbi>), RenderError> {
+    pub(super) fn window(&self, title: &str, size: Size) -> Result<WindowObject, RenderError> {
         let services = self.selection.services()?;
         let failure = |error: String| RenderError::new(PLATFORM_E_BACKEND, error);
         let window = Self::mount(title, size).map_err(failure)?;
-        let target = window::target(&window)?;
+        let target = &window.target;
         // SAFETY: both handles identify this newly appended, dedicated canvas.
-        let opened = unsafe { services.open(&target, &window) }?;
+        let opened = unsafe { services.open(target, &window) }?;
         let drawable = opened.extent.clone();
         let input = input::BrowserInputHost::new(&window, drawable).map_err(failure)?;
+        #[cfg(any(test, feature = "test-support"))]
+        let weak = target.downgrade();
         let window = WindowObject {
+            device: opened.device,
             window,
             extent: opened.extent,
             #[cfg(any(test, feature = "test-support"))]
-            target: target.downgrade(),
+            target: weak,
             input,
             polling: Cell::new(false),
         };
         let _ = window.window.focus();
-        Ok((window, opened.device))
+        Ok(window)
     }
 
     /// Own partial DOM construction so failure leaves no orphan canvas.
@@ -36,12 +39,14 @@ impl PlatformObject {
             .map_err(js_error)?
             .dyn_into::<HtmlCanvasElement>()
             .map_err(|_| "created element is not a canvas")?;
+        let target = window::target(&canvas).map_err(|e| format!("reserve canvas: {e}"))?;
+        let window = MountedCanvas { canvas, target };
+        let canvas = &window.canvas;
         canvas.set_attribute("aria-label", title).map_err(js_error)?;
         canvas.set_width(size.width as u32);
         canvas.set_height(size.height as u32);
         canvas.style().set_css_text("display:block;width:100%;height:100%;outline:none");
-        document.body().ok_or("browser body unavailable")?.append_child(&canvas).map_err(js_error)?;
-        let window = MountedCanvas(canvas);
+        document.body().ok_or("browser body unavailable")?.append_child(canvas).map_err(js_error)?;
         resize(&window)?;
         Ok(window)
     }
@@ -49,22 +54,28 @@ impl PlatformObject {
 
 /// Owns removal of the appended element during construction and after
 /// publication. Window fields drop input listeners and endpoint projections
-/// first. Retained textures still own the detached canvas's GL generation.
-pub(super) struct MountedCanvas(HtmlCanvasElement);
+/// first. Keep the reservation through synchronous DOM removal callbacks.
+pub(super) struct MountedCanvas {
+    /// Element owned by this mount.
+    canvas: HtmlCanvasElement,
+    /// The same reservation used by the WebGL driver.
+    target: ComArc<crate::render::backend::abi::IDrawableAbi>,
+}
 
 impl std::ops::Deref for MountedCanvas {
     type Target = HtmlCanvasElement;
     fn deref(&self) -> &Self::Target {
-        &self.0
+        &self.canvas
     }
 }
 impl Drop for MountedCanvas {
     fn drop(&mut self) {
-        self.0.remove();
+        self.canvas.remove();
     }
 }
 
 impl IPlatformWindow for WindowObject {
+    window_render_interfaces!();
     /// Returns only the separate delegable clipboard identity.
     fn clipboard(&self) -> ComResult<ComArc<ITextClipboardAbi>, NcStatus> {
         clipboard::Clipboard::browser().into()

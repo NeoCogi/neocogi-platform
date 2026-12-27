@@ -125,22 +125,17 @@ impl IInputSink for InputProbe {
 }
 
 /// Pumps the public route until SDL has dispatched all currently available input.
-fn poll(window: &ComArc<IPlatformWindowAbi>, sink: &ComArc<IInputSinkAbi>) {
+fn poll(window: &ComBox<IPlatformWindowAbi>, sink: &ComArc<IInputSinkAbi>) {
     while window.poll(sink.as_com_ref()).into_result().unwrap() == PollStatus::Event {}
 }
 
 /// Maps the native toplevel by presenting its first buffer so it can receive keyboard focus.
-fn map_window(window: &ComArc<IPlatformWindowAbi>, renderer: &mut IRenderDeviceWrapper) {
+fn map_window(window: &mut ComBox<IPlatformWindowAbi>) {
+    let size = window.size().into_result().unwrap();
+    let mut renderer = window.device().into_result().unwrap();
     let empty = ComArc::<IRenderStreamAbi>::new(Empty);
     renderer
-        .render_window(
-            RenderInfo {
-                size: window.size().into_result().unwrap(),
-                block_count: 0,
-                ..info()
-            },
-            empty.as_com_ref(),
-        )
+        .render_window(RenderInfo { size, block_count: 0, ..info() }, empty.as_com_ref())
         .unwrap();
 }
 
@@ -246,7 +241,7 @@ fn wayland_receipts_follow_the_focused_public_route() {
 /// A fresh compositor has no selection, even when SDL's previous operation left an error.
 fn exercise_empty_route() {
     let platform = PlatformObject::new();
-    let (native, mut device) = platform.window("NeoCogi empty clipboard", SIZE).unwrap();
+    let native = platform.window("NeoCogi empty clipboard", SIZE).unwrap();
     let id = native.sdl().window.id();
     let keyboard = native.sdl().host.video.sdl().keyboard();
     let received = Rc::new(RefCell::new(Vec::new()));
@@ -255,10 +250,10 @@ fn exercise_empty_route() {
         cut: Rc::new(RefCell::new(None)),
         received: received.clone(),
     });
-    let window = ComArc::<IPlatformWindowAbi>::new(native);
+    let mut window = ComBox::<IPlatformWindowAbi>::new(native);
     let clipboard = window.clipboard().into_result().unwrap();
     let sink = ComArc::<IInputSinkAbi>::new(InputProbe { pressed: Rc::new(Cell::new(false)) });
-    map_window(&window, &mut device);
+    map_window(&mut window);
     wait_for("focus with no existing selection", || {
         poll(&window, &sink);
         keyboard.focused_window_id() == Some(id)
@@ -271,16 +266,16 @@ fn exercise_empty_route() {
 /// Verifies the application can read and cannot claim write success or outlive the public route.
 fn exercise_platform(directory: &Path) {
     let platform = PlatformObject::new();
-    let (native, mut device) = platform.window("NeoCogi clipboard", SIZE).unwrap();
+    let mut native = platform.window("NeoCogi clipboard", SIZE).unwrap();
     let host = Rc::downgrade(&native.sdl().host);
     // SAFETY: this fixture called the built-in constructor in this binary.
-    let probe = unsafe { testing::NativeProbe::observe(&mut device) };
+    let probe = unsafe { testing::NativeProbe::observe(&mut native.device) };
     let id = native.sdl().window.id();
     let keyboard = native.sdl().host.video.sdl().keyboard();
     assert_eq!(native.sdl().host.video.current_video_driver(), "wayland");
-    let window = ComArc::<IPlatformWindowAbi>::new(native);
+    let mut window = ComBox::<IPlatformWindowAbi>::new(native);
     let clipboard = window.clipboard().into_result().unwrap();
-    map_window(&window, &mut device);
+    map_window(&mut window);
     let key = Rc::new(Cell::new(false));
     let sink = ComArc::<IInputSinkAbi>::new(InputProbe { pressed: key.clone() });
     let cut = Rc::new(RefCell::new(None));
@@ -368,7 +363,6 @@ fn exercise_platform(directory: &Path) {
             true
         })
     });
-    drop(device);
     assert!(host.upgrade().is_none(), "the clipboard holds only a weak host");
     clipboard.read(neocogi_com_sdk::SharedBorrow::from_arc(&receipt)).into_result().unwrap();
     assert_eq!(received.borrow().last(), Some(&(PLATFORM_E_BACKEND.code(), String::new())));

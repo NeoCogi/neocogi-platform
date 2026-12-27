@@ -17,7 +17,7 @@ struct ResizingStream {
     /// Sealed production contributions remain owned throughout synchronous submission.
     blocks: Vec<ComBox<IRenderViewBlockAbi>>,
     /// Public metadata query is deliberately allowed while native render state is detached.
-    window: ComArc<IPlatformWindowAbi>,
+    window: ComArc<IRenderExtentAbi>,
     /// Test-only native mutation requires &mut Window, but the COM stream receiver is shared.
     /// This short borrow ends before the public window query or any other foreign call.
     #[cfg(not(target_arch = "wasm32"))]
@@ -111,12 +111,12 @@ fn pixels(gl: &glow::Context, size: Size) -> Vec<[u8; 4]> {
 fn rendered_pixels(probe: &testing::NativeProbe, device: &mut ComBox<IRenderDeviceAbi>) -> Vec<[u8; 4]> {
     #[cfg(not(target_arch = "wasm32"))]
     {
-        probe.pixels(device).unwrap().as_chunks::<4>().0.to_vec()
+        probe.pixels(device.as_com_mut()).unwrap().as_chunks::<4>().0.to_vec()
     }
     #[cfg(target_arch = "wasm32")]
     {
         let size = device.extent().into_result().unwrap().size().into_result().unwrap();
-        pixels(probe.local(device).unwrap().physical().dispatch(), size)
+        pixels(probe.local(device.as_com_mut()).unwrap().physical().dispatch(), size)
     }
 }
 
@@ -135,20 +135,21 @@ pub(super) fn run() {
     ];
     for ((from, to), explicit) in cases.into_iter().map(|pair| (pair, false)).chain([(cases[0], true)]) {
         let requested = Size { width: to.0, height: to.1 };
-        let (object, mut device) = PlatformObject::new()
+        let mut object = PlatformObject::new()
             .window("drawable callback admission", Size { width: from.0, height: from.1 })
             .unwrap();
         #[cfg(target_arch = "wasm32")]
         let native = object.window.clone();
         #[cfg(not(target_arch = "wasm32"))]
         let native = object.sdl().window.clone();
+        let mut device = &mut object.device;
         // SAFETY: this fixture called the built-in constructor in this binary.
         let probe = unsafe { testing::NativeProbe::observe(&mut device) };
         #[cfg(target_arch = "wasm32")]
         native.style().set_css_text(&format!("width:{}px;height:{}px", from.0, from.1));
-        let core = probe.local(&mut device).unwrap().physical().clone();
+        let core = probe.local(device.as_com_mut()).unwrap().physical().clone();
         let gl = core.dispatch().clone();
-        let window: ComArc<IPlatformWindowAbi> = ComArc::new(object);
+        let window = device.extent().into_result().unwrap();
         let before = device.synchronize_size().into_result().unwrap();
         let surface = device.create_surface(RenderSurfaceDesc::Framebuffer).into_result().unwrap();
         let group = device
@@ -356,14 +357,14 @@ fn depth_block(host: &mut IRenderDeviceWrapper, resources: &ComArc<IRenderResour
 /// Independent groups share near depth within a frame. The next frame starts at
 /// one even when the last pipeline of the previous frame disabled depth writes.
 pub(super) fn run_window_depth() {
-    let (object, mut device) = PlatformObject::new()
+    let mut object = PlatformObject::new()
         .window("window depth initialization", Size { width: 8, height: 8 })
         .unwrap();
+    let mut device = &mut object.device;
     #[cfg(target_arch = "wasm32")]
     object.window.style().set_css_text("width:8px;height:8px");
     // SAFETY: this fixture called the built-in constructor in this binary.
     let probe = unsafe { testing::NativeProbe::observe(&mut device) };
-    let _window: ComArc<IPlatformWindowAbi> = ComArc::new(object);
     let size = device.synchronize_size().into_result().unwrap();
     let surface = device.create_surface(RenderSurfaceDesc::Framebuffer).into_result().unwrap();
     let mut group = |near: bool| {

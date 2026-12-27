@@ -34,9 +34,15 @@ struct Params {
 }
 impl Params {
     /// Create a new independently updated table.
-    fn new(device: &mut Device, group: &Group, stage: GpuShaderStage) -> Result<Self> {
+    fn new(device: &mut Window, group: &Group, stage: GpuShaderStage) -> Result<Self> {
         Ok(Self {
-            buffer: group.buffer(device, GpuBufferUsage::UNIFORM, GpuBufferUpdate::Streamed, 16, None)?,
+            buffer: group.buffer(
+                &mut device.encoder().into_result()?,
+                GpuBufferUsage::UNIFORM,
+                GpuBufferUpdate::Streamed,
+                16,
+                None,
+            )?,
             stage,
         })
     }
@@ -49,8 +55,8 @@ impl Params {
         }
     }
     /// Update without invalidating a previously submitted frame.
-    fn set(&mut self, device: &mut Device, data: [f32; 4]) -> Result<()> {
-        gpu::update(device, &mut self.buffer, &gpu::floats(data))
+    fn set(&mut self, device: &mut Window, data: [f32; 4]) -> Result<()> {
+        gpu::update(&mut device.encoder().into_result()?, &mut self.buffer, &gpu::floats(data))
     }
     /// Bind within the lifetime of the current pipeline.
     fn bind(&self, device: &mut Device, view: &mut View) -> Result<()> {
@@ -69,7 +75,7 @@ struct Screen {
 }
 impl Screen {
     /// Fragment source defines its sampled inputs and entry point.
-    fn new(device: &mut Device, group: &Group, fragment: &str, textures: &[GpuSampledType], state: GpuPipelineInfo) -> Result<Self> {
+    fn new(device: &mut Window, group: &Group, fragment: &str, textures: &[GpuSampledType], state: GpuPipelineInfo) -> Result<Self> {
         let params = Params::new(device, group, GpuShaderStage::Fragment)?;
         let mut bindings = vec![params.binding()];
         for (i, &ty) in textures.iter().enumerate() {
@@ -81,7 +87,7 @@ impl Screen {
         }
         let desc = PipelineDesc { bindings, state, ..Default::default() };
         Ok(Self {
-            pipeline: group.pipeline(device, &format!("(module {SCREEN}\n{fragment}\n)"), desc)?,
+            pipeline: group.pipeline(&mut device.encoder().into_result()?, &format!("(module {SCREEN}\n{fragment}\n)"), desc)?,
             params,
         })
     }
@@ -138,7 +144,7 @@ pub(super) enum Exhibit {
 }
 impl Exhibit {
     /// Select a live technique using the particular device's reported support.
-    pub(super) fn new(d: &mut Device, g: &Group, caps: &ComArc<IGpuCapabilitiesAbi>, scene: Scene) -> Result<Self> {
+    pub(super) fn new(d: &mut Window, g: &Group, caps: &ComArc<IGpuCapabilitiesAbi>, scene: Scene) -> Result<Self> {
         let supports = |feature| caps.feature(feature).into_result().map(|v| v != GpuSupport::Unsupported);
         Ok(match scene {
             Scene::Orbit if supports(GpuFeature::PrimitiveRestart)? => Self::Orbit(orbit::Orbit::new(d, g)?),
@@ -173,7 +179,7 @@ impl Exhibit {
         }
     }
     /// Wait without advancing the animation while a pick still needs its source.
-    pub(super) fn ready_to_prepare(&mut self, d: &mut Device, c: &mut Controls) -> Result<bool> {
+    pub(super) fn ready_to_prepare(&mut self, d: &mut Window, c: &mut Controls) -> Result<bool> {
         match self {
             Self::Picking(scene) => scene.ready_to_prepare(d, c),
             _ => Ok(true),
@@ -195,7 +201,7 @@ impl Exhibit {
     }
 
     /// Frame updates happen before the window view is opened.
-    pub(super) fn prepare(&mut self, d: &mut Device, g: &Group, c: &mut Controls, stage: Rect, invocation: u64) -> Result<()> {
+    pub(super) fn prepare(&mut self, d: &mut Window, g: &Group, c: &mut Controls, stage: Rect, invocation: u64) -> Result<()> {
         match self {
             Self::Orbit(s) => s.prepare(d, c, stage),
             Self::Trails(s) => s.prepare(d, c, stage),
@@ -223,7 +229,7 @@ impl Exhibit {
         }
     }
     /// Results belong to the scene generation that submitted them.
-    pub(super) fn completed(&mut self, d: &mut Device, g: &Group, work: &Work) -> Result<()> {
+    pub(super) fn completed(&mut self, d: &mut Window, g: &Group, work: &Work) -> Result<()> {
         if let Self::Trails(s) = self {
             s.completed(d, g, work)?;
         }
@@ -245,14 +251,14 @@ struct Target {
 }
 impl Target {
     /// Attach full level-zero images in the supplied order.
-    fn new(d: &mut Device, size: Size, planes: &[(GpuAttachmentPoint, GpuTextureFormat)], samples: u32, permissions: RenderGroupPermissions) -> Result<Self> {
+    fn new(d: &mut Window, size: Size, planes: &[(GpuAttachmentPoint, GpuTextureFormat)], samples: u32, permissions: RenderGroupPermissions) -> Result<Self> {
         Self::with_copy_source(d, size, planes, samples, permissions, None)
     }
 
     /// Expose readback only for the requested single-sample color plane.
     /// Other attachments retain their ordinary sampling or render-only usage.
     fn with_copy_source(
-        d: &mut Device,
+        d: &mut Window,
         size: Size,
         planes: &[(GpuAttachmentPoint, GpuTextureFormat)],
         samples: u32,
@@ -264,7 +270,7 @@ impl Target {
         {
             return Err(NC_E_INVALID_ARG.into());
         }
-        let mut targets = d.query_mut::<IRenderTargetsAbi>()?;
+        let mut targets = d.targets().into_result()?;
         let mut attachments = Vec::new();
         let mut selection = Vec::new();
         for &(point, format) in planes {
@@ -284,14 +290,14 @@ impl Target {
         let source = TargetDesc { attachments: selection }.source()?;
         let surface = targets.create_target(source.as_com_ref()).into_result()?;
         Ok(Self {
-            group: Group::new(d, surface, permissions)?,
+            group: Group::new(&mut *d.host().into_result()?, surface, permissions)?,
             attachments,
             size,
             pending: VecDeque::new(),
         })
     }
     /// Resolve any earlier receipts without blocking a host animation callback.
-    fn retire_pending(&mut self, d: &mut Device) -> Result<bool> {
+    fn retire_pending(&mut self, d: &mut Window) -> Result<bool> {
         while let Some(work) = self.pending.front() {
             if !gpu::ready(d, work)? {
                 break;
@@ -302,19 +308,20 @@ impl Target {
     }
 
     /// Keep receipts for delayed failures even when the following window draw is rejected.
-    fn submit(&mut self, d: &mut Device, pass: GpuPassInfo, draw: impl FnOnce(&mut Device, &mut View) -> Result<()>) -> Result<()> {
+    fn submit(&mut self, d: &mut Window, pass: GpuPassInfo, draw: impl FnOnce(&mut Device, &mut View) -> Result<()>) -> Result<()> {
         self.retire_pending(d)?;
-        let stream = self.group.record(d, self.size, draw)?;
+        let stream = self.group.record(&mut *d.device().into_result()?, self.size, draw)?;
         self.pending.push_back(self.group.submit(d, pass, stream)?);
         Ok(())
     }
     /// Export this version only. A subsequent store cannot change an earlier draw.
-    fn import(&self, d: &mut Device, g: &Group, index: usize) -> Result<Texture> {
+    fn import(&self, d: &mut Window, g: &Group, index: usize) -> Result<Texture> {
         let image = d
-            .query_mut::<IRenderTargetsAbi>()?
+            .targets()
+            .into_result()?
             .completed_attachment(self.attachments[index].as_com_ref())
             .into_result()?;
-        d.import_texture(g.resources.as_com_ref(), image.as_com_ref())
+        d.device().into_result()?.import_texture(g.resources.as_com_ref(), image.as_com_ref())
     }
 }
 

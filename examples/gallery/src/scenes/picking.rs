@@ -110,7 +110,7 @@ impl Picking {
                 .all(|v| v != GpuSupport::Unsupported))
     }
     /// A new selection begins with one outlined object.
-    pub(super) fn new(d: &mut Device, g: &Group) -> Result<Self> {
+    pub(super) fn new(d: &mut Window, g: &Group) -> Result<Self> {
         let planes = [
             (GpuAttachmentPoint::Color(0), GpuTextureFormat::Rgba8Unorm),
             (ID, GpuTextureFormat::R32Uint),
@@ -157,7 +157,7 @@ impl Picking {
             petals,
             hatch,
             show,
-            nearest: g.sampler(d, Default::default())?,
+            nearest: g.sampler(&mut d.encoder().into_result()?, Default::default())?,
             accepted_ids: None,
             candidate: None,
             read: None,
@@ -168,7 +168,7 @@ impl Picking {
     }
     /// Read exactly one texel from an immutable import. Both input paths
     /// supply finite coordinates in [0, 1) with a top-left origin.
-    fn read_id(d: &mut Device, source: &Texture, [u, v]: [f32; 2]) -> Result<Work> {
+    fn read_id(d: &mut Window, source: &Texture, [u, v]: [f32; 2]) -> Result<Work> {
         let region = GpuTextureRegion {
             mip: 0,
             x: (u * SIZE.width as f32) as u32,
@@ -179,9 +179,17 @@ impl Picking {
             depth: 1,
         };
         #[cfg(feature = "test-support")]
-        assert!(d.texture_info(source.as_com_ref()).into_result()?.usage.contains(GpuTextureUsage::COPY_SRC));
+        assert!(
+            d.device()
+                .into_result()?
+                .texture_info(source.as_com_ref())
+                .into_result()?
+                .usage
+                .contains(GpuTextureUsage::COPY_SRC)
+        );
         let work = d
-            .query_mut::<IRenderTransferAbi>()?
+            .transfer()
+            .into_result()?
             .read_texture_result(source.as_com_ref(), region, GpuImageLayout::tightly_packed(4, 1)?)
             .into_result()?;
         check_outcome(&work, "pick accepted image")?;
@@ -190,7 +198,7 @@ impl Picking {
 
     /// Poll the previous store and read before allowing the next image to
     /// replace the accepted version. A click before first presentation waits.
-    pub(super) fn ready_to_prepare(&mut self, d: &mut Device, c: &mut Controls) -> Result<bool> {
+    pub(super) fn ready_to_prepare(&mut self, d: &mut Window, c: &mut Controls) -> Result<bool> {
         if !self.target.retire_pending(d)? {
             return Ok(false);
         }
@@ -222,7 +230,7 @@ impl Picking {
     }
 
     /// Store both planes and import them together for the window pass.
-    pub(super) fn prepare(&mut self, d: &mut Device, g: &Group, c: &Controls, stage: Rect, invocation: u64) -> Result<()> {
+    pub(super) fn prepare(&mut self, d: &mut Window, g: &Group, c: &Controls, stage: Rect, invocation: u64) -> Result<()> {
         self.label = format!("CLICK A FLOWER / R32UINT + STENCIL / ID {:02}", self.selected);
         let mut data = settings(c, stage);
         self.petals.params.set(d, data)?;

@@ -55,9 +55,9 @@ pub struct Core {
     /// Interior mutability covers that authoritative lifetime transition only; no borrow crosses COM.
     state: RefCell<State>,
     /// COM attachments pin the exact drawable until the final GL allocation
-    /// drops, even after loss. Standalone WebGL callers own the DOM pair.
+    /// drops, even after loss. Test-only renderers acquire the same reservation.
     #[cfg(target_arch = "wasm32")]
-    _drawable: Option<neocogi_com_sdk::ComArc<crate::render::backend::abi::IDrawableAbi>>,
+    _drawable: neocogi_com_sdk::ComArc<crate::render::backend::abi::IDrawableAbi>,
 }
 
 /// Physical context availability has a terminal transition; restoration needs a new core/identity.
@@ -79,13 +79,6 @@ struct Physical {
     /// Only the physical generation's loss registration survives the window's input teardown.
     #[cfg(target_arch = "wasm32")]
     loss: CanvasLoss,
-}
-
-#[cfg(target_arch = "wasm32")]
-thread_local! {
-    /// The browser returns the same context for repeated getContext calls.
-    /// Use JS identity to prevent two independent live drivers for it.
-    static ACTIVE:js_sys::WeakSet<HtmlCanvasElement>=js_sys::WeakSet::new_typed();
 }
 
 /// Removable registration on the context's actual canvas. The callback owns only its latch.
@@ -113,12 +106,6 @@ impl CanvasLoss {
                 signal.set(true);
             }
         });
-        if Core::attached(&canvas) {
-            return Err("canvas already attached".into());
-        }
-        ACTIVE.with(|set| {
-            set.add(&canvas);
-        });
         // Establish Drop rollback before any DOM call that can fail.
         let guard = Self { canvas, observed, callback };
         guard
@@ -136,9 +123,6 @@ impl Drop for CanvasLoss {
         let _ = self
             .canvas
             .remove_event_listener_with_callback_and_bool(Self::EVENT, self.callback.as_ref().unchecked_ref(), true);
-        ACTIVE.with(|set| {
-            set.delete(&self.canvas);
-        });
     }
 }
 
@@ -463,17 +447,11 @@ impl Core {
         result.map_err(|reason| self.lose(reason))
     }
 
-    /// The old generation owns the canvas until final release or latched
-    /// context loss drops its physical registration.
-    #[cfg(target_arch = "wasm32")]
-    pub(crate) fn attached(canvas: &HtmlCanvasElement) -> bool {
-        ACTIVE.with(|set| set.has(canvas))
-    }
-
     /// Constructs dispatch and observes terminal loss on the exact canvas owned by the context.
     #[cfg(all(target_arch = "wasm32", any(test, feature = "test-support")))]
     pub(crate) fn from_canvas(canvas: HtmlCanvasElement, context: WebGl2RenderingContext) -> Result<Rc<Self>, String> {
-        Self::from_drawable(canvas, context, None)
+        let target = crate::platform::window::target(&canvas).map_err(|s| format!("reserve WebGL canvas: {s}"))?;
+        Self::from_drawable(canvas, context, target)
     }
 
     /// Keep the authenticated COM owner alongside the browser binding.
@@ -481,7 +459,7 @@ impl Core {
     pub(crate) fn from_drawable(
         canvas: HtmlCanvasElement,
         context: WebGl2RenderingContext,
-        drawable: Option<neocogi_com_sdk::ComArc<crate::render::backend::abi::IDrawableAbi>>,
+        drawable: neocogi_com_sdk::ComArc<crate::render::backend::abi::IDrawableAbi>,
     ) -> Result<Rc<Self>, String> {
         if !context.canvas().is_some_and(|owner| js_sys::Object::is(owner.as_ref(), canvas.as_ref())) {
             return Err("WebGL context does not belong to the selected canvas".into());

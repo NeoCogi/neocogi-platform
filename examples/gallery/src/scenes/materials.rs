@@ -89,7 +89,7 @@ pub(crate) struct Materials {
 }
 impl Materials {
     /// Upload all layers at creation. Read the green channel as red in the volume.
-    pub(super) fn new(d: &mut Device, g: &Group) -> Result<Self> {
+    pub(super) fn new(d: &mut Window, g: &Group) -> Result<Self> {
         let mut make = |dimension, width, depth_or_layers, mip_count| -> Result<_> {
             let desc = GpuTextureDesc {
                 dimension,
@@ -105,7 +105,7 @@ impl Materials {
             if dimension == Dim::D3 {
                 view.swizzle[0] = GpuSwizzle::G;
             }
-            Ok((g.texture(d, desc, Some(pixels(desc)))?, view))
+            Ok((g.texture(&mut d.encoder().into_result()?, desc, Some(pixels(desc)))?, view))
         };
         let images = [make(Dim::Cube, 64, 6, 6)?, make(Dim::D2Array, 64, 3, 1)?, make(Dim::D3, 32, 32, 1)?];
         let types = [Dim::Cube, Dim::D2Array, Dim::D3].map(|dimension| GpuSampledType { dimension, sample: GpuSampleType::Float });
@@ -118,9 +118,9 @@ impl Materials {
         Ok(Self {
             screen,
             images,
-            linear: g.sampler(d, linear)?,
+            linear: g.sampler(&mut d.encoder().into_result()?, linear)?,
             glossy: g.sampler(
-                d,
+                &mut d.encoder().into_result()?,
                 GpuSamplerDesc {
                     mipmap_filter: GpuMipmapFilter::Linear,
                     ..linear
@@ -129,7 +129,7 @@ impl Materials {
         })
     }
     /// Roughness selects the reflection LOD in the shader.
-    pub(super) fn prepare(&mut self, d: &mut Device, c: &Controls, stage: Rect) -> Result<()> {
+    pub(super) fn prepare(&mut self, d: &mut Window, c: &Controls, stage: Rect) -> Result<()> {
         self.screen.params.set(d, settings(c, stage))
     }
     /// No texture reallocations on mode changes.

@@ -121,8 +121,8 @@ fn block(host: &mut Device, resources: &ComArc<IRenderResourcesAbi>, draw: Draw<
 #[ignore = "requires a native display and graphics adapter"]
 fn depth_only_load_discard_and_sampling_use_the_selected_storage() {
     let _session = native_session();
-    let native = window();
-    let mut device = native.device;
+    let mut native = window();
+    let mut device = &mut native.window.device;
     let caps = device.capabilities().into_result().unwrap();
     let mut tested = 0;
     for format in [F::Depth16Unorm, F::Depth24Unorm, F::Depth32Float] {

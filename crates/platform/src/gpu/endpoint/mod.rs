@@ -163,6 +163,8 @@ pub(crate) struct Device<B: NativeResources, D: Driver<B>> {
     compiler: ComArc<ShaderCompilerAbi>,
     /// Separate projection for callback-safe metadata observation.
     extent: ComArc<IRenderExtentAbi>,
+    /// Sole live authorization for size queries, revoked before backend work.
+    extent_source: Option<Rc<execute::ExtentSource>>,
     /// Reuse the immutable empty success result.
     success: ComArc<IRenderOutcomeAbi>,
     /// DOM element owned by this WebGL generation.
@@ -180,6 +182,7 @@ pub(crate) struct Device<B: NativeResources, D: Driver<B>> {
 }
 impl<B: NativeResources, D: Driver<B>> Drop for Device<B, D> {
     fn drop(&mut self) {
+        self.extent_source.take();
         // GL needs the owning context while releasing native allocations.
         // Loss paths remain responsible for abandoning invalid native handles.
         let _ = self.driver.select();
@@ -663,6 +666,7 @@ impl NativeDevice {
         self.resources.resource_group(handle).and_then(|g| g.account.resource()).is_ok()
     }
     /// Inspect a sealed block for a test-only native measurement.
+    #[cfg(feature = "glow")]
     pub(crate) fn snapshot(&self, block: ComRef<'_, IRenderViewBlockAbi>) -> Result<Rc<Block<execute::Backend>>, NcStatus> {
         self.resources.block_snapshot(block)
     }

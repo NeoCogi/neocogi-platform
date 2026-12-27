@@ -79,8 +79,8 @@ fn record(device: &mut Device, resources: &ComArc<IRenderResourcesAbi>) -> ComBo
 #[ignore = "requires a native display and graphics adapter"]
 fn canonical_position_at_varying_limit_has_one_color_and_stencil_contribution() {
     let _session = native_session();
-    let native = window();
-    let mut device = native.device;
+    let mut native = window();
+    let mut device = &mut native.window.device;
     let caps = device.capabilities().into_result().unwrap();
     let limits = caps.limits().into_result().unwrap();
     if caps.feature(GpuFeature::TransformFeedback).into_result().unwrap() != GpuSupport::Native

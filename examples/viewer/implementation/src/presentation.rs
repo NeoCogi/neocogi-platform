@@ -568,10 +568,8 @@ fn texture(
 
 /// Host-owned native target and its resource-group admission controller, separate from scene resources.
 struct Target {
-    /// Native window/event lifetime and current drawable extent.
-    window: ComArc<IPlatformWindowAbi>,
-    /// Exclusive owner for drawable synchronization, recording and submission.
-    device: ComBox<IRenderDeviceAbi>,
+    /// Owns input and the only rendering device for this session.
+    window: ComBox<IPlatformWindowAbi>,
     /// Identifies the resource group to the encoder.
     resources: ComArc<IRenderResourcesAbi>,
     /// Keeps the group open while the application records and submits frames.
@@ -581,13 +579,13 @@ impl Target {
     /// Selects a view of this window's existing framebuffer before creating the scene's resource group.
     /// Default permissions allow depth-tested 3D drawing and buffer updates for animation. The temporary
     /// surface can drop after construction because the group retains its target metadata.
-    fn new(WindowParts { window, mut device }: WindowParts) -> Result<Self, NcStatus> {
+    fn new(mut window: ComBox<IPlatformWindowAbi>) -> Result<Self, NcStatus> {
+        let mut device = window.device().into_result()?;
         let surface = device.create_surface(RenderSurfaceDesc::Framebuffer).into_result()?;
         let domain = device
             .create_group(RenderGroupLimits::default(), surface.as_com_ref(), RenderGroupPermissions::default())
             .into_result()?;
         Ok(Self {
-            device,
             resources: domain.resources().into_result()?,
             _domain: domain,
             window,
@@ -609,9 +607,10 @@ impl Target {
         invocation: u64,
         record: impl FnOnce(ComMut<'_, IRenderEncoderAbi>, ComMut<'_, IRenderViewAbi>) -> Result<(), NcStatus>,
     ) -> Result<(), RenderError> {
-        self.device.maintain()?;
-        let mut frame = self.device.begin_frame().into_result()?;
-        let mut encoder = self.device.query_mut::<IRenderEncoderAbi>()?;
+        let mut device = self.window.device().into_result()?;
+        device.maintain()?;
+        let mut frame = device.begin_frame().into_result()?;
+        let mut encoder = self.window.encoder().into_result()?;
         let bounds = Rect {
             x: 0,
             y: 0,
@@ -631,7 +630,7 @@ impl Target {
             block: encoder.take_block(frame.as_com_mut()).into_result()?,
         })?;
         encoder.end_frame(frame.as_com_mut()).into_result()?;
-        self.device.render_window(
+        self.window.device().into_result()?.render_window(
             RenderInfo {
                 size,
                 clear: 0xff202631,
@@ -665,7 +664,7 @@ fn present(
     let (mut target, mut graphics) = (|| -> Result<_, RenderError> {
         let window = platform.create_window(NcCopyFromBufferOffset::new(0, title.as_bytes()), SIZE)?;
         let mut target = Target::new(window)?;
-        let graphics = Graphics::new(target.device.query_mut()?, &scene, materials, atlas_size, pixels, &target.resources)?;
+        let graphics = Graphics::new(target.window.encoder().into_result()?, &scene, materials, atlas_size, pixels, &target.resources)?;
         Ok((target, graphics))
     })()
     .map_err(|error| error.to_string())?;
@@ -673,8 +672,7 @@ fn present(
     drop(scene);
 
     let result = (|| -> Result<u64, RenderError> {
-        let window = target.window.clone();
-        let mut camera = Camera::new(center, radius, target.device.synchronize_size().into_result()?);
+        let mut camera = Camera::new(center, radius, target.window.device().into_result()?.synchronize_size().into_result()?);
         let slot = Rc::new(Cell::new(None));
         let sink: ComArc<IInputSinkAbi> = ComArc::try_new(InputSink { event: slot.clone() })?;
         let mut previous = Instant::now();
@@ -687,9 +685,9 @@ fn present(
                 seconds += tick.duration_since(previous).as_secs_f32();
             }
             previous = tick;
-            camera.resize(target.device.synchronize_size().into_result()?);
+            camera.resize(target.window.device().into_result()?.synchronize_size().into_result()?);
             loop {
-                let (status, event) = finish_poll(&slot, window.poll(sink.as_com_ref()))?;
+                let (status, event) = finish_poll(&slot, target.window.poll(sink.as_com_ref()))?;
                 if let Some(event) = event {
                     if let UiInput::Key(key) = &event
                         && matches!(key.action, KeyAction::Pressed { repeat: false })
@@ -705,7 +703,7 @@ fn present(
                             }
                             KeyCode::Character(scalar) if scalar == u32::from('r') || scalar == u32::from('R') => {
                                 // Polling may have changed the drawable since the start of the frame.
-                                camera.resize(target.device.synchronize_size().into_result()?);
+                                camera.resize(target.window.device().into_result()?.synchronize_size().into_result()?);
                                 camera.reset();
                             }
                             _ => {}
@@ -720,7 +718,7 @@ fn present(
                     break;
                 }
             }
-            let size = target.device.synchronize_size().into_result()?;
+            let size = target.window.device().into_result()?.synchronize_size().into_result()?;
             camera.resize(size);
             if size.width > 0 && size.height > 0 {
                 match target.render(

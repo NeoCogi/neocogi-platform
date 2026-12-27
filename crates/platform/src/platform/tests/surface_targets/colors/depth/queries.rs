@@ -98,8 +98,8 @@ fn answer(device: &mut Device, work: &ComBox<IGpuSubmissionAbi>, block_index: u3
 #[ignore = "requires a native display and graphics adapter"]
 fn replay_uses_stream_positions_and_counts_only_user_draws() {
     let _session = native_session();
-    let native = window();
-    let mut device = native.device;
+    let mut native = window();
+    let mut device = &mut native.window.device;
     let caps = device.capabilities().into_result().unwrap();
     let exact = caps.feature(GpuFeature::Occlusion).into_result().unwrap() == GpuSupport::Native;
     assert_eq!(caps.feature(GpuFeature::ConservativeOcclusion).into_result(), Ok(GpuSupport::Native));
@@ -192,8 +192,8 @@ fn replay(device: &mut Device, target: &Surface, kind: GpuQuery, window: bool) {
 #[ignore = "requires a native display and graphics adapter"]
 fn window_results_share_completion_with_a_cropped_capture() {
     let _session = native_session();
-    let native = window();
-    let mut device = native.device;
+    let mut native = window();
+    let mut device = &mut native.window.device;
     let surface = device.create_surface(RenderSurfaceDesc::Framebuffer).into_result().unwrap();
     let group = owner(&mut device, &surface);
     let resources = group.resources().into_result().unwrap();
@@ -245,8 +245,8 @@ fn queried_windows_collect_native_storage_before_new_reservations() {
     use crate::gpu::backends::vulkan::surface_tests::{WindowScope, WINDOW_PROBE};
     let _session = native_session();
     let _scope = WindowScope::start();
-    let native = window();
-    let mut device = native.device;
+    let mut native = window();
+    let mut device = &mut native.window.device;
     let surface = device.create_surface(RenderSurfaceDesc::Framebuffer).into_result().unwrap();
     let group = owner(&mut device, &surface);
     let resources = group.resources().into_result().unwrap();

@@ -137,8 +137,8 @@ fn limit(device: &mut ComBox<IRenderDeviceAbi>) -> u32 {
 #[ignore = "requires a native display and graphics adapter"]
 fn every_color_mask_preserves_location_order_and_independent_loads() {
     let _session = native_session();
-    let native = window();
-    let mut device = native.device;
+    let mut native = window();
+    let mut device = &mut native.window.device;
     let colors = attachments(&mut device);
     let n = limit(&mut device);
     for mask in 1u8..(1 << n) {
@@ -226,8 +226,8 @@ fn draw(host: &mut IRenderDeviceWrapper, resources: &ComArc<IRenderResourcesAbi>
 #[ignore = "requires a native display and graphics adapter"]
 fn sparse_shader_draws_and_regional_clears_preserve_other_locations() {
     let _session = native_session();
-    let native = window();
-    let mut device = native.device;
+    let mut native = window();
+    let mut device = &mut native.window.device;
     if limit(&mut device) < 3 {
         return;
     }
@@ -283,8 +283,8 @@ fn sparse_shader_draws_and_regional_clears_preserve_other_locations() {
 #[ignore = "requires a native display and graphics adapter"]
 fn a_busy_last_color_or_discard_never_partially_advances_a_pass() {
     let _session = native_session();
-    let native = window();
-    let mut device = native.device;
+    let mut native = window();
+    let mut device = &mut native.window.device;
     if limit(&mut device) < 4 {
         return;
     }
@@ -357,8 +357,8 @@ fn check_texels(device: &mut ComBox<IRenderDeviceAbi>, surface: &ComArc<IRenderS
 #[ignore = "requires a native display and graphics adapter"]
 fn color_formats_preserve_clear_load_and_export_bytes() {
     let _session = native_session();
-    let native = window();
-    let mut device = native.device;
+    let mut native = window();
+    let mut device = &mut native.window.device;
     let caps = device.capabilities().into_result().unwrap();
     let mut count = 0;
     for tag in 0..=F::Stencil8.0 {
@@ -532,8 +532,8 @@ fn picking_block(
 #[ignore = "requires a native display and graphics adapter"]
 fn mixed_colors_blend_only_the_normalized_result_and_reuse_an_integer_snapshot() {
     let _session = native_session();
-    let native = window();
-    let mut device = native.device;
+    let mut native = window();
+    let mut device = &mut native.window.device;
     let caps = device.capabilities().into_result().unwrap();
     if limit(&mut device) < 4 || caps.feature(GpuFeature::MixedAttachmentBlend).into_result().unwrap() == GpuSupport::Unsupported {
         return;
@@ -633,8 +633,8 @@ fn blit(device: &mut ComBox<IRenderDeviceAbi>, source: &ComArc<IRenderSurfaceAbi
 #[ignore = "requires a native display and graphics adapter"]
 fn blit_converts_channels_within_one_color_class_and_preserves_partial_writes() {
     let _session = native_session();
-    let native = window();
-    let mut device = native.device;
+    let mut native = window();
+    let mut device = &mut native.window.device;
     let caps = device.capabilities().into_result().unwrap();
     let mut tested = 0;
     for (from, to, clear, result) in [
@@ -692,8 +692,8 @@ fn blit_converts_channels_within_one_color_class_and_preserves_partial_writes() 
 #[ignore = "requires a native display and graphics adapter"]
 fn nearest_blit_does_not_leak_the_adjacent_id_at_large_coordinates() {
     let _session = native_session();
-    let native = window();
-    let mut device = native.device;
+    let mut native = window();
+    let mut device = &mut native.window.device;
     let caps = device.capabilities().into_result().unwrap();
     let limits = caps.limits().into_result().unwrap();
     if limits.max_render_width.min(limits.max_2d) < 8192 {
@@ -770,8 +770,8 @@ fn nearest_blit_does_not_leak_the_adjacent_id_at_large_coordinates() {
 #[ignore = "requires a native display and graphics adapter"]
 fn three_queued_texture_revisions_keep_their_pitched_readbacks() {
     let _session = native_session();
-    let native = window();
-    let mut device = native.device;
+    let mut native = window();
+    let mut device = &mut native.window.device;
     let target = color_target(&mut device, F::Rgba8Unorm);
     let group = device
         .create_group(

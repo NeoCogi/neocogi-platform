@@ -1,7 +1,7 @@
 # 0.5.0-alpha.1 (unreleased)
 
-This provisional candidate fixes Windows clipboard builds after the window
-and device split. Completed transform feedback now reserves vertex storage
+This provisional candidate updates Windows clipboard ownership for exclusive
+windows. Completed transform feedback now reserves vertex storage
 before returning a buffer. Package checks cover Windows path separators,
 stable SDK test compilation and versioned documentation links.
 
@@ -16,7 +16,10 @@ and `Assembly`. Generate these alongside local renderer and Platform projections
 when using the new interfaces. The renderer and Platform signatures have
 changed. Rebuild clients and plugins together.
 
-Window creation returns an input window and one exclusive render device.
+A full window owns one private device. The creation report transfers only
+the window. Closing it ends input and rendering together. Existing extent
+observers return `NC_E_DROPPED`. Graphics-only attachments still transfer
+a device to the host.
 Use [the borrowed host and encoder](../contracts/GPU_RENDERING.md#frame-and-view-lifetime)
 for setup and recording, then submit through the device. A window or child
 resource cannot recover execution access during a callback. Closing a group

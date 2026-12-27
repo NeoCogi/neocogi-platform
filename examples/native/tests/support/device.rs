@@ -1,10 +1,14 @@
 //! Instrument only the exclusive owner, forwarding every real handle unchanged.
 use neocogi_com_sdk::{com_object, ComOption, ComArc, ComBox, ComRef, ComMut, ComResult, NcStatus, NcCopyFromBufferOffset, NcOutputWriter};
-use neocogi_platform_examples::sdk::render::abi::*;
+use neocogi_platform_examples::sdk::render::{abi::*, platform::*};
 
 /// Scripts may observe a call or reject it before forwarding. A successful
 /// submission lends the same device for immediate test-only readback.
 pub trait Observe: 'static {
+    /// Forward the real input by default. Triangle tests can script a specific transition.
+    fn poll(&self, window: &IPlatformWindowWrapper, destination: ComRef<'_, IInputSinkAbi>) -> ComResult<PollStatus, NcStatus> {
+        window.poll(destination)
+    }
     /// Log device entry even when the call fails.
     fn enter(&self, _name: &'static str) {}
     /// Substitute a suspended extent without changing any native allocation.
@@ -18,23 +22,88 @@ pub trait Observe: 'static {
         false
     }
     /// Inspect the accepted frame while the native device is still alive.
-    fn submitted(&mut self, _device: &mut ComBox<IRenderDeviceAbi>) {}
+    fn submitted(&mut self, _device: ComMut<'_, IRenderDeviceAbi>) {}
     /// Reject a particular buffer write to exercise failure propagation.
     fn upload(&mut self, _address: usize) -> Result<(), NcStatus> {
         Ok(())
     }
 }
 
-/// Transfer the only owner to an instrumented device for one test.
-pub fn observe<T: Observe>(inner: ComBox<IRenderDeviceAbi>, observer: T) -> ComBox<IRenderDeviceAbi> {
-    ComBox::new(Observed { inner, observer })
+/// Keep a complete real window behind a test device that observes the
+/// application's host and encoder calls. No window is split into two owners.
+pub fn observe<T: Observe>(mut inner: ComBox<IPlatformWindowAbi>, observer: T) -> ComBox<IPlatformWindowAbi> {
+    let device = inner.device().into_result().unwrap();
+    let extent = device.extent().into_result().unwrap();
+    let caps = device.capabilities().into_result().unwrap();
+    let identity = device.driver_identity().into_result().unwrap();
+    let device = ComBox::new(Observed { inner, observer, extent, caps, identity });
+    ComBox::new(Window::<T> { device, script: std::marker::PhantomData })
+}
+
+#[com_object(persist=false,interfaces(IPlatformWindow),ownership=exclusive)]
+/// Test-only projection of the instrumented device. Unused siblings report
+/// the actual unsupported-interface error of this limited fixture.
+struct Window<T: Observe> {
+    /// Always constructed from Observed<T> by observe above.
+    device: ComBox<IRenderDeviceAbi>,
+    /// Fix the exact type for shared input dispatch.
+    script: std::marker::PhantomData<T>,
+}
+impl<T: Observe> Window<T> {
+    /// A shared window call cannot overlap a mutable device projection.
+    fn state(&self) -> &Observed<T> {
+        use neocogi_com_sdk::ComObject;
+        let ptr = std::ptr::NonNull::new(self.device.as_raw().object).unwrap();
+        // SAFETY: observe is the sole constructor. The private box contains
+        // exactly Observed<T> and remains shared for the lifetime of this borrow.
+        unsafe { Observed::<T>::borrow_abi_ref(ptr) }.unwrap()
+    }
+}
+impl<T: Observe> IPlatformWindow for Window<T> {
+    fn poll(&self, destination: ComRef<'_, IInputSinkAbi>) -> ComResult<PollStatus, NcStatus> {
+        let state = self.state();
+        state.observer.poll(&state.inner, destination)
+    }
+    fn clipboard(&self) -> ComResult<ComArc<ITextClipboardAbi>, NcStatus> {
+        self.state().inner.clipboard()
+    }
+    fn size(&self) -> ComResult<Size, NcStatus> {
+        self.state().inner.size()
+    }
+    fn text_input(&self, area: TextInputArea) -> ComResult<(), NcStatus> {
+        self.state().inner.text_input(area)
+    }
+    fn device(&mut self) -> ComResult<ComMut<'_, IRenderDeviceAbi>, NcStatus> {
+        ComResult::Ok(self.device.as_com_mut())
+    }
+    fn host(&mut self) -> ComResult<ComMut<'_, IRenderHostAbi>, NcStatus> {
+        self.device.query_mut().into()
+    }
+    fn encoder(&mut self) -> ComResult<ComMut<'_, IRenderEncoderAbi>, NcStatus> {
+        self.device.query_mut().into()
+    }
+    fn targets(&mut self) -> ComResult<ComMut<'_, IRenderTargetsAbi>, NcStatus> {
+        self.device.query_mut().into()
+    }
+    fn transfer(&mut self) -> ComResult<ComMut<'_, IRenderTransferAbi>, NcStatus> {
+        self.device.query_mut().into()
+    }
+    fn completion(&mut self) -> ComResult<ComMut<'_, IRenderCompletionAbi>, NcStatus> {
+        self.device.query_mut().into()
+    }
 }
 
 #[com_object(persist=false, interfaces(IRenderDevice), ownership=exclusive)]
-/// Forward calls through the generated wrapper to preserve actual frame lifetimes.
+/// Forward calls through the original window's short device borrows.
 struct Observed<T: Observe> {
-    /// The original, exclusive native device.
-    inner: ComBox<IRenderDeviceAbi>,
+    /// The original window owns the native device throughout observation.
+    inner: ComBox<IPlatformWindowAbi>,
+    /// Read-only metadata projected at construction for shared methods.
+    extent: ComArc<IRenderExtentAbi>,
+    /// Device capabilities remain immutable.
+    caps: ComArc<IGpuCapabilitiesAbi>,
+    /// Stable identity returned by the original device.
+    identity: ComArc<IRenderDriverIdentityAbi>,
     /// Test script independent of native state.
     observer: T,
 }
@@ -44,18 +113,18 @@ macro_rules! forward {
     ($($method:ident ( $($arg:ident : $ty:ty),* $(,)? ) -> $ret:ty;)*) => {
         $(fn $method(&mut self, $($arg:$ty),*) -> ComResult<$ret, NcStatus> {
             self.observer.enter(stringify!($method));
-            self.inner.$method($($arg),*)
+            ComResult::from_fn(||self.inner.device().into_result()?.$method($($arg),*).into_result())
         })*
     }
 }
 impl<T: Observe> IRenderDevice for Observed<T> {
     fn extent(&self) -> ComResult<ComArc<IRenderExtentAbi>, NcStatus> {
         self.observer.enter("extent");
-        self.inner.extent()
+        ComResult::Ok(self.extent.clone())
     }
     fn synchronize_size(&mut self) -> ComResult<Size, NcStatus> {
         self.observer.enter("synchronize_size");
-        ComResult::from_fn(|| self.observer.size(self.inner.synchronize_size().into_result()?))
+        ComResult::from_fn(|| self.observer.size(self.inner.device().into_result()?.synchronize_size().into_result()?))
     }
     fn render_window_result(&mut self, info: RenderInfo, stream: ComRef<'_, IRenderStreamAbi>) -> ComResult<ComArc<IRenderOutcomeAbi>, NcStatus> {
         self.observer.enter("render_window_result");
@@ -63,9 +132,9 @@ impl<T: Observe> IRenderDevice for Observed<T> {
             if self.observer.retry() {
                 return Ok(operation_result(Err(RENDER_E_WINDOW_RETRY.into())));
             }
-            let report = self.inner.render_window_result(info, stream).into_result()?;
+            let report = self.inner.device().into_result()?.render_window_result(info, stream).into_result()?;
             if NcStatus::from_code(report.status().into_result()?).is_ok() {
-                self.observer.submitted(&mut self.inner);
+                self.observer.submitted(self.inner.device().into_result()?);
             }
             Ok(report)
         })
@@ -79,7 +148,7 @@ impl<T: Observe> IRenderDevice for Observed<T> {
 impl<T: Observe> IRenderDriverBound for Observed<T> {
     fn driver_identity(&self) -> ComResult<ComArc<IRenderDriverIdentityAbi>, NcStatus> {
         self.observer.enter("driver_identity");
-        self.inner.driver_identity()
+        ComResult::Ok(self.identity.clone())
     }
 }
 impl<T: Observe> IRenderHost for Observed<T> {
@@ -130,26 +199,22 @@ impl IGpuCapabilities for ObservedCapabilities {
 }
 impl<T: Observe> IRenderEncoder for Observed<T> {
     fn capabilities(&self) -> ComResult<ComArc<IGpuCapabilitiesAbi>, NcStatus> {
-        ComResult::from_fn(|| {
-            ComArc::try_new(ObservedCapabilities {
-                inner: self.inner.capabilities().into_result()?,
-            })
-        })
+        ComResult::from_fn(|| ComArc::try_new(ObservedCapabilities { inner: self.caps.clone() }))
     }
     fn read_map(&mut self, map: ComRef<'_, IGpuMappingAbi>, output: NcOutputWriter<'_, u8>) -> ComResult<(), NcStatus> {
         self.observer.enter("read_map");
-        ComResult::from_fn(|| self.inner.read_map(map, output.forward()?).into_result())
+        ComResult::from_fn(|| self.inner.device().into_result()?.read_map(map, output.forward()?).into_result())
     }
     fn read_buffer(&mut self, buffer: ComRef<'_, IGpuBufferAbi>, output: NcOutputWriter<'_, u8>) -> ComResult<(), NcStatus> {
         self.observer.enter("read_buffer");
-        ComResult::from_fn(|| self.inner.read_buffer(buffer, output.forward()?).into_result())
+        ComResult::from_fn(|| self.inner.device().into_result()?.read_buffer(buffer, output.forward()?).into_result())
     }
     fn upload_buffer(&mut self, buffer: ComMut<'_, IGpuBufferAbi>, data: NcCopyFromBufferOffset<'_, u8>) -> ComResult<(), NcStatus> {
         self.observer.enter("upload_buffer");
         if let Err(error) = self.observer.upload(buffer.as_raw().object as usize) {
             return ComResult::Err(error);
         }
-        self.inner.upload_buffer(buffer, data)
+        ComResult::from_fn(|| self.inner.device().into_result()?.upload_buffer(buffer, data).into_result())
     }
     fn begin_view(
         &mut self,
@@ -159,7 +224,7 @@ impl<T: Observe> IRenderEncoder for Observed<T> {
     ) -> ComResult<ComBox<IRenderViewAbi>, NcStatus> {
         self.observer.enter("begin_view");
         self.observer.view(root);
-        self.inner.begin_view(frame, root, resources)
+        ComResult::from_fn(|| self.inner.device().into_result()?.begin_view(frame, root, resources).into_result())
     }
     forward! {
         begin_map(buffer: ComMut<'_, IGpuBufferAbi>, info: GpuMapInfo) -> ComBox<IGpuMappingAbi>;

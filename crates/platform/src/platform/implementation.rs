@@ -11,6 +11,36 @@ use std::cell::Cell;
 use std::rc::{Rc, Weak};
 #[cfg(any(not(target_arch = "wasm32"), test, feature = "test-support"))]
 use std::cell::RefCell;
+/// Both host implementations expose the same six exclusive projections.
+/// Keep the device private so owning queries cannot detach it from a window.
+macro_rules! window_render_interfaces {
+    () => {
+        /// Borrow the private device interface for this window alone.
+        fn device(&mut self) -> ComResult<neocogi_com_sdk::ComMut<'_, IRenderDeviceAbi>, NcStatus> {
+            ComResult::Ok(self.device.as_com_mut())
+        }
+        /// Borrow the private host interface for this window alone.
+        fn host(&mut self) -> ComResult<neocogi_com_sdk::ComMut<'_, IRenderHostAbi>, NcStatus> {
+            self.device.query_mut().into()
+        }
+        /// Borrow the private encoder interface for this window alone.
+        fn encoder(&mut self) -> ComResult<neocogi_com_sdk::ComMut<'_, IRenderEncoderAbi>, NcStatus> {
+            self.device.query_mut().into()
+        }
+        /// Borrow the private targets interface for this window alone.
+        fn targets(&mut self) -> ComResult<neocogi_com_sdk::ComMut<'_, IRenderTargetsAbi>, NcStatus> {
+            self.device.query_mut().into()
+        }
+        /// Borrow the private transfer interface for this window alone.
+        fn transfer(&mut self) -> ComResult<neocogi_com_sdk::ComMut<'_, IRenderTransferAbi>, NcStatus> {
+            self.device.query_mut().into()
+        }
+        /// Borrow the private completion interface for this window alone.
+        fn completion(&mut self) -> ComResult<neocogi_com_sdk::ComMut<'_, IRenderCompletionAbi>, NcStatus> {
+            self.device.query_mut().into()
+        }
+    };
+}
 mod binding;
 mod clipboard;
 mod forward;
@@ -103,18 +133,56 @@ impl Platform for PlatformObject {
             let title = std::str::from_utf8(title.as_slice()).map_err(|_| NC_E_INVALID_ARG)?;
             self.window(title, size)
         })();
-        ComResult::from_fn(|| {
-            let result = match result {
-                Ok((window, device)) => Ok(WindowParts { window: ComArc::try_new(window)?, device }),
-                Err(error) => Err(error.context("create window")),
-            };
-            try_window_creation_result(result)
-        })
+        window_report(result.map_err(|error| error.context("create window"))).into()
     }
 }
 
-#[com_object(persist = false, interfaces(IPlatformWindow))]
-/// Shared input and observation only. Rendering belongs to the separate device.
+/// Both native attachment and ordinary creation transfer a single window.
+/// Keep final allocation failures outside the completed outcome. Failure at
+/// either boundary drops the whole window, starting with its registration.
+fn window_report(result: Result<WindowObject, RenderError>) -> Result<neocogi_com_sdk::ComBox<IWindowCreationResultAbi>, NcStatus> {
+    let result = match result {
+        Ok(window) => {
+            #[cfg(test)]
+            WindowAllocation::Owner.check()?;
+            Ok(neocogi_com_sdk::ComBox::try_new(window)?)
+        }
+        Err(error) => Err(error),
+    };
+    #[cfg(test)]
+    WindowAllocation::Report.check()?;
+    try_window_creation_result(result)
+}
+
+/// Deterministic failures immediately before fallible owner construction.
+#[cfg(test)]
+#[derive(Clone, Copy, PartialEq)]
+enum WindowAllocation {
+    /// The final exclusive window owner.
+    Owner,
+    /// The completed creation report.
+    Report,
+}
+#[cfg(test)]
+thread_local! {
+    /// One-shot fault scoped to the current test thread.
+    static FAIL_ALLOCATION: Cell<Option<WindowAllocation>> = const { Cell::new(None) };
+}
+#[cfg(test)]
+impl WindowAllocation {
+    /// Fail once while the unpublished value is still owned by the caller.
+    fn check(self) -> Result<(), NcStatus> {
+        if FAIL_ALLOCATION.get() == Some(self) {
+            FAIL_ALLOCATION.set(None);
+            return Err(neocogi_com_sdk::NC_E_OUT_OF_MEMORY);
+        }
+        Ok(())
+    }
+}
+
+#[com_object(persist = false, interfaces(IPlatformWindow), ownership = exclusive)]
+/// The public identity exposes only a window. Drop input and observers first,
+/// then the complete device while its host or DOM mount still exists.
 struct WindowObject {
     /// Revoke input before any renderer projection or host is dropped.
     #[cfg(not(target_arch = "wasm32"))]
@@ -128,7 +196,9 @@ struct WindowObject {
     /// The device and the input listener observe the same WebGL generation.
     #[cfg(target_arch = "wasm32")]
     extent: ComArc<IRenderExtentAbi>,
-    /// Browser DOM object, independent of renderer state.
+    /// The only execution owner. Sibling interfaces are short reborrows.
+    device: neocogi_com_sdk::ComBox<IRenderDeviceAbi>,
+    /// Unmount after the renderer has torn down its context.
     #[cfg(target_arch = "wasm32")]
     window: browser::MountedCanvas,
     /// Observe exact backend retention without extending the lifetime.

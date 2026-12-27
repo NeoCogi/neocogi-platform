@@ -1,8 +1,53 @@
 //! Validate the owner before any input registration or public transfer.
 use super::*;
-use neocogi_com_sdk::{ComBox, NC_E_NOINTERFACE};
+use crate::render::{
+    backend::abi::{IDrawableAbi, IDrawableSourceAbi, INativeWindowTargetAbi, IGlesContextAbi, IRenderBackendAbi},
+    platform::assembly::{IHostWindowAbi, IWindowAttachmentFactoryAbi, IPlatformAssemblyAbi, IWindowExtentAbi},
+    shader::ir::IShaderWriterV2Abi,
+};
+use neocogi_com_sdk::{ComBox, ComInterface, NcInterfaceId, NC_E_NOINTERFACE};
 
-/// The window receives only the observer. The device goes to the application.
+/// Neither a clipboard nor an extent may offer rendering, input or
+/// construction interfaces. Probe exact generated signatures without
+/// acquiring an owning reference for each check. Only a missing interface
+/// proves separation, so propagate failures while inspecting the table.
+pub(super) fn check_observer<T: ComInterface>(owner: &ComArc<T>, extra: &[&NcInterfaceId]) -> Result<(), NcStatus> {
+    const EXCLUDED: &[&NcInterfaceId] = &[
+        &IHostWindowAbi::INTERFACE_ID,
+        &IInputSinkAbi::INTERFACE_ID,
+        &IDrawableAbi::INTERFACE_ID,
+        &IDrawableSourceAbi::INTERFACE_ID,
+        &INativeWindowTargetAbi::INTERFACE_ID,
+        &IGlesContextAbi::INTERFACE_ID,
+        &IWindowAttachmentFactoryAbi::INTERFACE_ID,
+        &IPlatformAssemblyAbi::INTERFACE_ID,
+        &IRenderBackendAbi::INTERFACE_ID,
+        &IShaderWriterV2Abi::INTERFACE_ID,
+        &PlatformAbi::INTERFACE_ID,
+        &IPlatformWindowAbi::INTERFACE_ID,
+        &IRenderDeviceAbi::INTERFACE_ID,
+        &IRenderHostAbi::INTERFACE_ID,
+        &IRenderEncoderAbi::INTERFACE_ID,
+        &IRenderTargetsAbi::INTERFACE_ID,
+        &IRenderTransferAbi::INTERFACE_ID,
+        &IRenderCompletionAbi::INTERFACE_ID,
+        &IRenderResourcesAbi::INTERFACE_ID,
+        &ShaderCompilerFactoryAbi::INTERFACE_ID,
+        &ShaderCompilerAbi::INTERFACE_ID,
+        &IWindowExtentAbi::INTERFACE_ID,
+    ];
+    for interface in EXCLUDED.iter().chain(extra) {
+        match owner.supports_interface_id(interface) {
+            Err(NC_E_NOINTERFACE) => {}
+            Err(status) => return Err(status),
+            Ok(()) => return Err(NC_E_INVALID_ARG),
+        }
+    }
+    Ok(())
+}
+
+/// A verified attachment moves intact into a full window. Only a graphics-only
+/// external attachment transfers its execution owner directly to the caller.
 pub(super) struct Attached {
     /// Sole execution owner.
     pub(super) device: ComBox<IRenderDeviceAbi>,
@@ -24,17 +69,17 @@ impl Attached {
         check(host.as_raw().object, host.driver_identity())?;
         let encoder = device.query_mut::<IRenderEncoderAbi>()?;
         check(encoder.as_raw().object, encoder.driver_identity())?;
+        let targets = device.query_mut::<IRenderTargetsAbi>()?;
+        check(targets.as_raw().object, targets.driver_identity())?;
+        let transfer = device.query_mut::<IRenderTransferAbi>()?;
+        check(transfer.as_raw().object, transfer.driver_identity())?;
+        let completion = device.query_mut::<IRenderCompletionAbi>()?;
+        check(completion.as_raw().object, completion.driver_identity())?;
         let extent = device.extent().into_result()?;
         if extent.as_raw().object == address || identity(&extent.driver_identity().into_result()?) != identity(&token) {
             return Err(RENDER_E_OWNER);
         }
-        // A shared observer must not unlock any rendering receiver.
-        if !matches!(extent.query::<IRenderEncoderAbi>(), Err(NC_E_NOINTERFACE))
-            || !matches!(extent.query::<IRenderHostAbi>(), Err(NC_E_NOINTERFACE))
-            || !matches!(extent.query::<IRenderDeviceAbi>(), Err(NC_E_NOINTERFACE))
-        {
-            return Err(NC_E_INVALID_ARG);
-        }
+        check_observer(&extent, &[&ITextClipboardAbi::INTERFACE_ID])?;
         Ok(Self { device, extent })
     }
 }

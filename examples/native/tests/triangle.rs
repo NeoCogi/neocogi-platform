@@ -3,7 +3,7 @@
 #[path = "../triangle.rs"]
 mod triangle;
 
-use neocogi_com_sdk::{ComResult, com_object, ComBox, ComArc, ComRef, NcCopyFromBufferOffset, NcStatus};
+use neocogi_com_sdk::{ComResult, ComRef, NcCopyFromBufferOffset, NcStatus};
 use neocogi_platform_examples::sdk::render::abi::*;
 use neocogi_platform_examples::sdk::render::platform::*;
 use std::{
@@ -16,12 +16,8 @@ mod assembly;
 
 #[path = "support/device.rs"]
 mod observer;
-#[derive(Clone)]
-#[com_object(persist = false, interfaces(IPlatformWindow))]
-/// Input and recording observations are shared by the two independent owners.
+/// Script input and observe rendering through a single instrumented window.
 struct ObservedWindow {
-    /// Keeps the actual provider window alive throughout the loop.
-    window: ComArc<IPlatformWindowAbi>,
     /// Shared COM methods need an interior counter; no callback or resource owner is stored in it.
     size_calls: Rc<Cell<u32>>,
     /// Counts only frames successfully accepted by the real renderer.
@@ -36,17 +32,9 @@ struct ObservedWindow {
     /// Shared observation of the actual recording arguments, needed to check viewport bounds as well as frame size.
     roots: Rc<RefCell<Vec<RenderViewRoot>>>,
 }
-impl IPlatformWindow for ObservedWindow {
-    /// Clipboard authority is unchanged by this test's observation of drawing geometry.
-    fn clipboard(&self) -> ComResult<ComArc<ITextClipboardAbi>, NcStatus> {
-        self.window.clipboard()
-    }
-
-    fn size(&self) -> ComResult<Size, NcStatus> {
-        self.window.size()
-    }
+impl observer::Observe for ObservedWindow {
     /// Drive close at known points around the real rendering loop.
-    fn poll(&self, destination: ComRef<'_, IInputSinkAbi>) -> ComResult<PollStatus, NcStatus> {
+    fn poll(&self, window: &IPlatformWindowWrapper, destination: ComRef<'_, IInputSinkAbi>) -> ComResult<PollStatus, NcStatus> {
         if let Some(start) = self.pause.take()
             && start.elapsed() < std::time::Duration::from_millis(10)
         {
@@ -55,7 +43,7 @@ impl IPlatformWindow for ObservedWindow {
         let i = self.polls.get();
         self.polls.set(i + 1);
         match self.scenario {
-            Scenario::Native | Scenario::Resume => self.window.poll(destination),
+            Scenario::Native | Scenario::Resume => window.poll(destination),
             Scenario::Close => ComResult::Ok(PollStatus::Close),
             Scenario::Malformed => destination
                 .input(UiInput::Cancel, NcCopyFromBufferOffset::new(0, b"x"))
@@ -78,13 +66,6 @@ impl IPlatformWindow for ObservedWindow {
             Scenario::Suspended | Scenario::Retry => ComResult::Ok(if i == 0 { PollStatus::Idle } else { PollStatus::Close }),
         }
     }
-    /// Preserve native IME behavior without retaining or rewriting the supplied rectangle.
-    fn text_input(&self, area: TextInputArea) -> ComResult<(), NcStatus> {
-        self.window.text_input(area)
-    }
-}
-
-impl observer::Observe for ObservedWindow {
     fn size(&mut self, actual: Size) -> Result<Size, NcStatus> {
         let previous = self.size_calls.get();
         self.size_calls.set(previous + 1);
@@ -108,7 +89,7 @@ impl observer::Observe for ObservedWindow {
         }
         false
     }
-    fn submitted(&mut self, _: &mut ComBox<IRenderDeviceAbi>) {
+    fn submitted(&mut self, _: neocogi_com_sdk::ComMut<'_, IRenderDeviceAbi>) {
         self.submissions.set(self.submissions.get() + 1);
     }
 }
@@ -122,7 +103,7 @@ fn triangle_uses_current_drawable_pixels_and_suspended_iterations_do_not_consume
         .platform(assembly::backend().as_deref(), neocogi_platform_examples::Application::Standalone)
         .unwrap();
     for suspended in [false, true] {
-        let WindowParts { window, device } = platform
+        let window = platform
             .create_window(
                 NcCopyFromBufferOffset::new(0, b"triangle drawable regression"),
                 Size { width: 640, height: 480 },
@@ -134,7 +115,6 @@ fn triangle_uses_current_drawable_pixels_and_suspended_iterations_do_not_consume
         let submissions = Rc::new(Cell::new(0));
         let roots = Rc::new(RefCell::new(Vec::new()));
         let observed = ObservedWindow {
-            window,
             size_calls: size_calls.clone(),
             submissions: submissions.clone(),
             scenario: if suspended { Scenario::Resume } else { Scenario::Native },
@@ -142,10 +122,7 @@ fn triangle_uses_current_drawable_pixels_and_suspended_iterations_do_not_consume
             pause: Rc::default(),
             roots: roots.clone(),
         };
-        let observed = WindowParts {
-            window: ComArc::new(observed.clone()),
-            device: observer::observe(device, observed),
-        };
+        let observed = observer::observe(window, observed);
         assert_eq!(triangle::render_frames(observed, 3).unwrap(), 3);
         assert_eq!(submissions.get(), 3);
         let bounds = Rect {
@@ -242,7 +219,7 @@ fn triangle_polls_before_drawing_and_reports_early_close() {
         .platform(assembly::backend().as_deref(), neocogi_platform_examples::Application::Standalone)
         .unwrap();
     for (scenario, expected_polls, expected_sizes, expected_frames) in CASES {
-        let WindowParts { window, device } = platform
+        let window = platform
             .create_window(NcCopyFromBufferOffset::new(0, b"close"), triangle::INITIAL_SIZE)
             .unwrap();
         if matches!(scenario, Scenario::Native) {
@@ -252,7 +229,6 @@ fn triangle_polls_before_drawing_and_reports_early_close() {
         let sizes = Rc::new(Cell::new(0));
         let submissions = Rc::new(Cell::new(0));
         let observed = ObservedWindow {
-            window,
             scenario,
             polls: polls.clone(),
             pause: Rc::default(),
@@ -260,10 +236,7 @@ fn triangle_polls_before_drawing_and_reports_early_close() {
             submissions: submissions.clone(),
             roots: Rc::default(),
         };
-        let observed = WindowParts {
-            window: ComArc::new(observed.clone()),
-            device: observer::observe(device, observed),
-        };
+        let observed = observer::observe(window, observed);
         print!("{scenario:?} ");
         let outcome = triangle::run(observed, 3);
         if matches!(scenario, Scenario::Malformed) {

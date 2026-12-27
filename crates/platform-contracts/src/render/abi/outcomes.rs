@@ -270,56 +270,11 @@ pub fn texture_creation_result(result: Result<ComArc<ITextureAbi>, RenderError>)
     ComBox::new(TextureCreation { outcome: Outcome::new(result) })
 }
 
-/// Independently owned results of a single validated window attachment.
-/// Declaration order releases untaken input registration before the driver.
-pub struct WindowParts {
-    /// Shareable input, clipboard and size observation.
-    pub window: ComArc<IPlatformWindowAbi>,
-    /// The sole owner of recording, resources and execution.
-    pub device: ComBox<IRenderDeviceAbi>,
-}
-
 #[com_object(persist = false, interfaces(IWindowCreationResult), ownership = exclusive)]
-/// Each slot transfers once. Failed creation never contains either owner.
+/// Successful construction has only one transferable owner.
 struct WindowCreation {
-    /// Window ownership is released first if both slots remain.
-    window: Option<ComArc<IPlatformWindowAbi>>,
-    /// Device extraction is independent of window extraction.
-    device: Option<ComBox<IRenderDeviceAbi>>,
-    /// Ready while either slot remains. Rejection is permanent.
-    outcome: Outcome<()>,
-}
-impl WindowCreation {
-    /// Split only a fully initialized pair, preserving errors across all takes.
-    fn new(result: Result<WindowParts, RenderError>) -> Self {
-        match result {
-            Ok(parts) => Self {
-                window: Some(parts.window),
-                device: Some(parts.device),
-                outcome: Outcome::Ready(()),
-            },
-            Err(error) => Self {
-                window: None,
-                device: None,
-                outcome: Outcome::new(Err(error)),
-            },
-        }
-    }
-    /// A repeated take leaves a still-pending sibling untouched.
-    fn transferred<T>(&mut self, value: Option<T>) -> ComResult<T, NcStatus> {
-        match value {
-            Some(owner) => {
-                if self.window.is_none() && self.device.is_none() {
-                    self.outcome = Outcome::Consumed;
-                }
-                ComResult::Ok(owner)
-            }
-            None => ComResult::Err(match &self.outcome {
-                Outcome::Rejected(error) => error.status,
-                _ => RENDER_E_STATE,
-            }),
-        }
-    }
+    /// Untaken success closes the window. Failure retains its diagnostic.
+    outcome: Outcome<ComBox<IPlatformWindowAbi>>,
 }
 impl IRenderOutcome for WindowCreation {
     fn status(&self) -> ComResult<i32, NcStatus> {
@@ -330,31 +285,18 @@ impl IRenderOutcome for WindowCreation {
     }
 }
 impl IWindowCreationResult for WindowCreation {
-    fn take_window(&mut self) -> ComResult<ComArc<IPlatformWindowAbi>, NcStatus> {
-        let window = self.window.take();
-        self.transferred(window)
-    }
-    fn take_device(&mut self) -> ComResult<ComBox<IRenderDeviceAbi>, NcStatus> {
-        let device = self.device.take();
-        self.transferred(device)
+    /// Move the whole window once. Repeated failed takes preserve the rejection.
+    fn take_window(&mut self) -> ComResult<ComBox<IPlatformWindowAbi>, NcStatus> {
+        self.outcome.take().into()
     }
 }
-/// Package a window and its independently transferable device.
-pub fn window_creation_result(result: Result<WindowParts, RenderError>) -> ComBox<IWindowCreationResultAbi> {
-    ComBox::new(WindowCreation::new(result))
+/// Retain an exclusive window or the original construction error.
+pub fn window_creation_result(result: Result<ComBox<IPlatformWindowAbi>, RenderError>) -> ComBox<IWindowCreationResultAbi> {
+    ComBox::new(WindowCreation { outcome: Outcome::new(result) })
 }
-/// Failed allocation releases both owners in the same order as report abandonment.
-pub fn try_window_creation_result(result: Result<WindowParts, RenderError>) -> Result<ComBox<IWindowCreationResultAbi>, NcStatus> {
-    ComBox::try_new(WindowCreation::new(result))
-}
-impl crate::render::platform::IWindowCreationResultWrapper {
-    /// Take both slots from a fresh report. A failed second take releases the first.
-    pub fn take_parts(&mut self) -> Result<WindowParts, RenderError> {
-        check_outcome(self, "create window")?;
-        let window = self.take_window().into_result().map_err(|s| RenderError::from(s).context("take window"))?;
-        let device = self.take_device().into_result().map_err(|s| RenderError::from(s).context("take device"))?;
-        Ok(WindowParts { window, device })
-    }
+/// Allocation failure drops the complete window in normal teardown order.
+pub fn try_window_creation_result(result: Result<ComBox<IPlatformWindowAbi>, RenderError>) -> Result<ComBox<IWindowCreationResultAbi>, NcStatus> {
+    ComBox::try_new(WindowCreation { outcome: Outcome::new(result) })
 }
 
 #[com_object(persist = false, interfaces(IPlatformBindingResult), ownership = exclusive)]
@@ -443,12 +385,70 @@ pub fn drawable_result(result: Result<ComArc<IDrawableAbi>, RenderError>) -> Res
 
 impl crate::render::platform::PlatformWrapper {
     /// Constructs one window or returns the failure and text belonging to that construction.
-    pub fn create_window(&self, title: neocogi_com_sdk::NcCopyFromBufferOffset<'_, u8>, size: Size) -> Result<WindowParts, RenderError> {
+    ///
+    /// Two rendering projections cannot overlap.
+    /// ```compile_fail,E0499
+    /// # use neocogi_com_sdk::ComBox;
+    /// # use neocogi_platform_contracts::render::platform::IPlatformWindowAbi;
+    /// # fn example(mut window: ComBox<IPlatformWindowAbi>) {
+    /// let mut device = window.device().into_result().unwrap();
+    /// let _other = window.encoder();
+    /// let _ = device.synchronize_size();
+    /// # }
+    /// ```
+    ///
+    /// Input and size calls wait until the mutable projection ends.
+    /// ```compile_fail,E0502
+    /// # use neocogi_com_sdk::ComBox;
+    /// # use neocogi_platform_contracts::render::platform::IPlatformWindowAbi;
+    /// # fn example(mut window: ComBox<IPlatformWindowAbi>) {
+    /// let mut device = window.device().into_result().unwrap();
+    /// let _size = window.size();
+    /// let _ = device.synchronize_size();
+    /// # }
+    /// ```
+    ///
+    /// Closing the owner invalidates a live borrow.
+    /// ```compile_fail,E0505
+    /// # use neocogi_com_sdk::ComBox;
+    /// # use neocogi_platform_contracts::render::platform::IPlatformWindowAbi;
+    /// # fn example(mut window: ComBox<IPlatformWindowAbi>) {
+    /// let mut device = window.device().into_result().unwrap();
+    /// drop(window);
+    /// let _ = device.synchronize_size();
+    /// # }
+    /// ```
+    ///
+    /// The projection cannot escape its owner.
+    /// ```compile_fail,E0597
+    /// # use neocogi_com_sdk::ComBox;
+    /// # use neocogi_platform_contracts::render::platform::IPlatformWindowAbi;
+    /// # fn example(mut window: ComBox<IPlatformWindowAbi>) {
+    /// let mut device = window.device().into_result().unwrap();
+    /// let _escaped: &'static mut _ = &mut *device;
+    /// let _ = device.synchronize_size();
+    /// # }
+    /// ```
+    ///
+    /// An encoder cannot widen its authority to submit frames.
+    /// ```compile_fail,E0599
+    /// # use neocogi_com_sdk::ComBox;
+    /// # use neocogi_platform_contracts::render::platform::IPlatformWindowAbi;
+    /// # fn example(mut window: ComBox<IPlatformWindowAbi>) {
+    /// let mut encoder = window.encoder().into_result().unwrap();
+    /// let _ = encoder.synchronize_size();
+    /// # }
+    /// ```
+    pub fn create_window(&self, title: neocogi_com_sdk::NcCopyFromBufferOffset<'_, u8>, size: Size) -> Result<ComBox<IPlatformWindowAbi>, RenderError> {
         let mut report = self
             .create_window_result(title, size)
             .into_result()
             .map_err(|status| RenderError::from(status).context("create window"))?;
-        report.take_parts()
+        check_outcome(&report, "create window")?;
+        report
+            .take_window()
+            .into_result()
+            .map_err(|status| RenderError::from(status).context("take window"))
     }
 }
 impl IRenderDeviceWrapper {

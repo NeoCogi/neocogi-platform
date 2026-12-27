@@ -40,12 +40,12 @@ impl IClipboardCompletion for ClipboardReceipt {
 fn retained_clipboard_survives_application_window_destruction() {
     let _session = native_session();
     let platform = PlatformObject::new();
-    let (native, mut device) = platform.window("clipboard-only lifetime", SIZE).unwrap();
+    let mut native = platform.window("clipboard-only lifetime", SIZE).unwrap();
     let id = native.sdl().window.id();
     // SAFETY: this fixture called the built-in constructor in this binary.
-    let probe = unsafe { testing::NativeProbe::observe(&mut device) };
+    let probe = unsafe { testing::NativeProbe::observe(&mut native.device) };
     let host = Rc::downgrade(&native.sdl().host);
-    let window = ComArc::<IPlatformWindowAbi>::new(native);
+    let window = ComBox::<IPlatformWindowAbi>::new(native);
     let clipboard = window.clipboard().into_result().unwrap();
     assert!(clipboard.query::<IPlatformWindowAbi>().is_err());
     assert!(clipboard.query::<IRenderDeviceAbi>().is_err());
@@ -60,7 +60,7 @@ fn retained_clipboard_survives_application_window_destruction() {
         })
     };
     drop(window);
-    drop((platform, device));
+    drop(platform);
     assert!(!probe.is_alive());
     assert!(host.upgrade().is_none());
     // SAFETY: SDL's lookup may return null for an unknown ID or an inactive video service.
@@ -113,16 +113,16 @@ fn retained_x11_clipboard_serves_an_external_client_without_application_pumping(
     }
     let _session = native_session();
     let platform = PlatformObject::new();
-    let (native, mut device) = platform.window("clipboard responder lifetime", SIZE).unwrap();
+    let mut native = platform.window("clipboard responder lifetime", SIZE).unwrap();
     assert_eq!(native.sdl().host.video.current_video_driver(), "x11");
     let host = Rc::downgrade(&native.sdl().host);
     // SAFETY: this fixture called the built-in constructor in this binary.
-    let probe = unsafe { testing::NativeProbe::observe(&mut device) };
-    let window = ComArc::<IPlatformWindowAbi>::new(native);
+    let probe = unsafe { testing::NativeProbe::observe(&mut native.device) };
+    let window = ComBox::<IPlatformWindowAbi>::new(native);
     let writer = window.clipboard().into_result().unwrap();
     let retained = window.clipboard().into_result().unwrap();
     drop(window);
-    drop((platform, device));
+    drop(platform);
     assert!(host.upgrade().is_none() && !probe.is_alive());
 
     let results = Rc::new(RefCell::new(Vec::new()));
@@ -195,9 +195,9 @@ fn external_clipboard_timeout_returns_one_failed_receipt() {
 
     let _session = native_session();
     let platform = PlatformObject::new();
-    let (native, _device) = platform.window("clipboard reader", SIZE).unwrap();
+    let native = platform.window("clipboard reader", SIZE).unwrap();
     assert_eq!(native.sdl().host.video.current_video_driver(), "x11");
-    let window = ComArc::<IPlatformWindowAbi>::new(native);
+    let window = ComBox::<IPlatformWindowAbi>::new(native);
     let clipboard = window.clipboard().into_result().unwrap();
     let directory = tempfile::tempdir().unwrap();
     let ready = directory.path().join("clipboard-owner-ready");
@@ -222,24 +222,23 @@ fn external_clipboard_timeout_returns_one_failed_receipt() {
     assert_eq!(results.borrow().as_slice(), [(PLATFORM_E_BACKEND.code(), String::new())]);
 }
 
-/// A retained graphics host must not keep an abandoned SDL input queue registered.
+/// Closing one full window removes its route and device while the other keeps polling.
 #[test]
 #[ignore = "requires native SDL; run with SDL_VIDEODRIVER=offscreen for GL"]
-fn retained_graphics_release_public_window_input_routes() {
+fn window_release_stops_input_and_execution_together() {
     let _session = native_session();
     let platform = PlatformObject::new();
-    let (native, mut device) = platform.window("graphics-only lifetime", SIZE).unwrap();
+    let mut native = platform.window("graphics-only lifetime", SIZE).unwrap();
     let id = native.sdl().window.id();
     // SAFETY: this fixture called the built-in constructor in this binary.
-    let probe = unsafe { testing::NativeProbe::observe(&mut device) };
+    let probe = unsafe { testing::NativeProbe::observe(&mut native.device) };
     let host = native.sdl().host.clone();
-    let window = ComArc::<neocogi_com_sdk::IUnknown>::new(native);
-    let (native_b, _native_b_device) = platform.window("live input lifetime", SIZE).unwrap();
+    let window = ComBox::<IPlatformWindowAbi>::new(native);
+    let native_b = platform.window("live input lifetime", SIZE).unwrap();
     let id_b = native_b.sdl().window.id();
-    let window_b = ComArc::<neocogi_com_sdk::IUnknown>::new(native_b);
-    let platform_b = window_b.query::<IPlatformWindowAbi>().unwrap();
+    let platform_b = ComBox::<IPlatformWindowAbi>::new(native_b);
     drop(window);
-    assert!(probe.is_alive(), "graphics must keep its native device alive");
+    assert!(!probe.is_alive());
     assert!(!host.queues.borrow().contains_key(&id), "input routing belongs to the released public window");
 
     let text = Rc::new(RefCell::new(Vec::new()));
@@ -252,9 +251,7 @@ fn retained_graphics_release_public_window_input_routes() {
     assert_eq!(&*text.borrow(), &["live B"]);
     assert!(!host.queues.borrow().contains_key(&id));
     let pump = Rc::downgrade(&host);
-    drop((platform_b, window_b, platform, host));
+    drop((platform_b, platform, host));
     assert!(pump.upgrade().is_none(), "graphics cannot retain the SDL event pump");
-    device.maintain().unwrap();
-    drop(device);
     assert!(!probe.is_alive(), "graphics release must still retire the native device");
 }

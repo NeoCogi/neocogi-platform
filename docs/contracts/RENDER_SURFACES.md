@@ -2,34 +2,40 @@
 
 `IRenderSurface` selects where a resource group's commands draw: a view of the
 window's existing framebuffer or an independently rendered image. Creating either
-kind acquires no frame, clears no pixels and presents nothing. The application
-owns one render device and lends its host interface to create surfaces and
-resource groups. Rebuild the renderer, platform, backend and applications
-together. Earlier interface signatures fail activation checks.
+kind acquires no frame, clears no pixels and presents nothing. The window lends its device's host interface to
+create surfaces and resource groups. Rebuild schemas, plugins and callers
+together for this breaking change.
 
 ## Window and device identity
 
-`Platform::create_window` returns `WindowParts`. Its `window` is a shared
-`ComArc<IPlatformWindowAbi>` for input, clipboard, text placement and size.
-Its `device` is the only `ComBox<IRenderDeviceAbi>` for execution. The raw
-report allows `take_window` and `take_device` once each in either order.
-Dropping a report releases every untaken object.
+`Platform::create_window` returns one `ComBox<IPlatformWindowAbi>`.
+The raw report transfers that box once with `take_window`. Another take
+returns `RENDER_E_STATE`. Dropping an untaken success closes its window.
+A failed report keeps the original status and message.
 
-Before installing input the [binding](../../crates/platform/src/platform/forward.rs)
-checks that the host and encoder are borrowed from the exact same object
-as the [device](../../crates/platform/src/gpu/endpoint/mod.rs). Its extent
-observer must be a distinct object. All four report the same opaque driver
-token. A matching token alone cannot authorize an external surface, image
-or command block.
+```rust
+let mut window = platform.create_window(title, size)?;
+let extent = window.device().into_result()?.extent().into_result()?;
+let size = window.device().into_result()?.synchronize_size().into_result()?;
+let frame = window.host().into_result()?.begin_frame().into_result()?;
+// Lend window.encoder() to painters, then borrow window.device() to submit.
+drop(window);
+assert_eq!(extent.size().into_result().err(), Some(NC_E_DROPPED));
+```
 
-The window and device have independent lifetimes. Dropping the window stops
-input registration. A retained device can keep rendering to its original
-drawable. If the device dies first, the window can still poll and read the
-extent while the provider is valid. Neither the window nor any child handle
-can be queried for execution. On teardown the device reselects its context,
-releases recording state and resource tables, and retires native work. Public
-image and block handles cannot retain native allocations past device release.
-An expired texture can still report its original size and driver identity.
+Poll, read size, position text and obtain a clipboard through shared
+window references. Release all such references before borrowing a rendering
+interface. Before registering input the [binding](../../crates/platform/src/platform/forward.rs)
+checks that host, encoder, targets, transfer and completion refer to the exact
+[device](../../crates/platform/src/gpu/endpoint/mod.rs) and driver token.
+The extent reports this token through a distinct read-only identity.
+Neither an owning query on the window nor the token can recover execution.
+
+Close revokes input and listeners, expires extent reads, releases recording
+and resources under the owning driver and retires native work before the
+physical target goes away. A texture can retain size and identity, a
+receipt can retain its outcome and a clipboard can outlive the window.
+None keeps a usable context. Recreate the whole window on terminal loss.
 
 ## Linked host attachment
 
@@ -80,7 +86,7 @@ After a failed selection or swap, retire the generation. Never retry an
 ambiguous presentation. A new physical generation needs its own source.
 
 For a full window, implement `IHostWindow` and call the unsafe
-`window::attach_window(&root, &host)`. Check the report and take both parts.
+`window::attach_window(&root, &host)`. Check the report and call `take_window` once.
 The host supplies the same kind of source, registers input only after
 successful graphics setup and returns a unique registration owner. Failed
 registration must leave no live route. The window drops the registration
@@ -96,8 +102,10 @@ Set both CSS dimensions independently of the backing width and height.
 store with CSS pixels and device pixel ratio. Restoring attributes after a failed resize cannot
 restore discarded pixels. Each Wasm instance rejects duplicate live attachments.
 The page must ensure exclusive access across instances and JavaScript.
-Let context loss events reach the canvas. Observe loss on the old device
-before attaching a restored generation. Old resources remain retired.
+Let context loss events reach the canvas. The reservation begins before mounting
+or requesting a context and lasts through removal of a Platform-owned
+canvas. Even after restoration the old device is terminal. Drop it before
+reattaching a page-owned canvas. Create fresh resources for the new driver.
 
 ## Select the target before creating a group
 

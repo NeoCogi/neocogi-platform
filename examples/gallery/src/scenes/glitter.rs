@@ -125,7 +125,7 @@ pub(crate) struct Glitter {
 }
 impl Glitter {
     /// Allocate all orbit data once. The per-frame CPU update is one vec4 per draw.
-    pub(super) fn new(d: &mut Device, g: &Group) -> Result<Self> {
+    pub(super) fn new(d: &mut Window, g: &Group) -> Result<Self> {
         let target = Target::new(
             d,
             SIZE,
@@ -136,11 +136,23 @@ impl Glitter {
         let planet = Screen::new(d, &target.group, PLANET, &[], Default::default())?;
         let display = Screen::new(d, g, DISPLAY, &[GpuSampledType::FLOAT_2D], Default::default())?;
         let data = seeds();
-        let orbits = g.buffer(d, GpuBufferUsage::VERTEX, GpuBufferUpdate::Static, data.len(), Some(data))?;
+        let orbits = g.buffer(
+            &mut d.encoder().into_result()?,
+            GpuBufferUsage::VERTEX,
+            GpuBufferUpdate::Static,
+            data.len(),
+            Some(data),
+        )?;
         let data = gpu::floats([-1., -1., 1., -1., -1., 1., 1., 1.]);
-        let corners = g.buffer(d, GpuBufferUsage::VERTEX, GpuBufferUpdate::Static, data.len(), Some(data))?;
+        let corners = g.buffer(
+            &mut d.encoder().into_result()?,
+            GpuBufferUsage::VERTEX,
+            GpuBufferUpdate::Static,
+            data.len(),
+            Some(data),
+        )?;
         let quad = g.geometry(
-            d,
+            &mut d.encoder().into_result()?,
             &corners,
             8,
             Some(&[0, 1, 2, 2, 1, 3]),
@@ -149,7 +161,7 @@ impl Glitter {
         )?;
         let clock = Params::new(d, g, GpuShaderStage::Vertex)?;
         let sampler = g.sampler(
-            d,
+            &mut d.encoder().into_result()?,
             GpuSamplerDesc {
                 min_filter: GpuFilter::Linear,
                 mag_filter: GpuFilter::Linear,
@@ -181,7 +193,7 @@ impl Glitter {
             ..Default::default()
         };
         desc.state.blend = additive();
-        let sprites = g.pipeline(d, SPRITES, desc)?;
+        let sprites = g.pipeline(&mut d.encoder().into_result()?, SPRITES, desc)?;
         Ok(Self {
             planet,
             display,
@@ -195,7 +207,7 @@ impl Glitter {
         })
     }
     /// Prepare the color and occlusion image before the billboard vertices execute.
-    pub(super) fn prepare(&mut self, d: &mut Device, g: &Group, c: &Controls, stage: Rect, invocation: u64) -> Result<()> {
+    pub(super) fn prepare(&mut self, d: &mut Window, g: &Group, c: &Controls, stage: Rect, invocation: u64) -> Result<()> {
         let data = settings(c, stage);
         self.planet.params.set(d, data)?;
         self.clock.set(d, data)?;

@@ -47,8 +47,8 @@ fn select(host: &mut Device, attachments: &[(GpuAttachmentPoint, &Attachment)]) 
 #[ignore = "requires a native display and graphics adapter"]
 fn resolve_validates_formats_sample_counts_bounds_and_lifetime() {
     let _session = native_session();
-    let native = window();
-    let mut host = native.device;
+    let mut native = window();
+    let mut host = &mut native.window.device;
     let caps = host.capabilities().into_result().unwrap();
     let limits = caps.limits().into_result().unwrap();
     assert_eq!(limits.max_samples, 4);
@@ -191,8 +191,8 @@ fn masked(
 #[ignore = "requires a native display and graphics adapter"]
 fn coverage_inversion_alpha_and_clipped_depth_stencil_reach_resolved_pixels() {
     let _session = native_session();
-    let native = window();
-    let mut host = native.device;
+    let mut native = window();
+    let mut host = &mut native.window.device;
     let caps = host.capabilities().into_result().unwrap();
     let color = attachment(&mut host, F::Rgba8Unorm);
     let dst = color_target(&mut host, F::Rgba8Unorm);
@@ -283,8 +283,8 @@ fn coverage_inversion_alpha_and_clipped_depth_stencil_reach_resolved_pixels() {
 #[ignore = "requires a native display and graphics adapter"]
 fn sparse_multisample_draws_resolve_each_location_independently() {
     let _session = native_session();
-    let native = window();
-    let mut host = native.device;
+    let mut native = window();
+    let mut host = &mut native.window.device;
     if limit(&mut host) < 3 {
         return;
     }
@@ -321,8 +321,8 @@ fn sparse_multisample_draws_resolve_each_location_independently() {
 #[ignore = "requires a native display and graphics adapter"]
 fn every_advertised_multisample_format_can_clear_and_resolve_its_colors() {
     let _session = native_session();
-    let native = window();
-    let mut host = native.device;
+    let mut native = window();
+    let mut host = &mut native.window.device;
     let caps = host.capabilities().into_result().unwrap();
     let no = GpuSupport::Unsupported;
     for tag in 0..=F::Stencil8.0 {

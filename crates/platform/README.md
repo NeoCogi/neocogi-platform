@@ -97,9 +97,9 @@ neocogi-platform = { path = "../neocogi-platform/crates/platform", version = "=0
 
 Use `ShaderTarget::SpirV` for Vulkan. For WGPU, replace `"vulkan"` with
 `"wgpu"` and use `ShaderTarget::Wgsl`.
-For drawing, `Platform::create_window` returns `WindowParts`. Keep its shared
-window for input and its exclusive device for surfaces, resource groups,
-recording and submission. The repository examples below provide
+For drawing, `Platform::create_window` returns one exclusive window. Poll
+for input and borrow `host()`, `encoder()` and `device()` in turn for setup,
+recording and submission. The device closes with the window. The repository examples below provide
 complete input/render loops. Native handles remain inside the provider.
 
 ## Feature selection

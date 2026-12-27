@@ -6,7 +6,7 @@ use sdl2::{
 };
 
 /// Drains bounded fixture input through public polling, rejecting unexpected window closure.
-fn drain(window: &ComArc<IPlatformWindowAbi>, sink: &ComArc<IInputSinkAbi>) {
+fn drain(window: &ComBox<IPlatformWindowAbi>, sink: &ComArc<IInputSinkAbi>) {
     for _ in 0..64 {
         match window.poll(sink.as_com_ref()).into_result().unwrap() {
             PollStatus::Event => (),
@@ -23,10 +23,10 @@ fn drain(window: &ComArc<IPlatformWindowAbi>, sink: &ComArc<IInputSinkAbi>) {
 #[ignore = "requires SDL graphics; run with SDL_VIDEODRIVER=offscreen"]
 fn keypad_shortcuts_preserve_actions_modifiers_and_text_through_com() {
     let _session = native_session();
-    let (native, _native_device) = PlatformObject::new().window("keypad shortcut contract", Size { width: 8, height: 8 }).unwrap();
+    let native = PlatformObject::new().window("keypad shortcut contract", Size { width: 8, height: 8 }).unwrap();
     let id = native.sdl().window.id();
     let events = sdl2::init().unwrap().event().unwrap();
-    let window: ComArc<IPlatformWindowAbi> = ComArc::new(native);
+    let window: ComBox<IPlatformWindowAbi> = ComBox::new(native);
     let received = Rc::new(RefCell::new(Vec::new()));
     let sink: ComArc<IInputSinkAbi> = ComArc::new(InputProbe {
         window: None,
@@ -98,12 +98,12 @@ fn dormant_route_bounds_input_and_preserves_close_through_com() {
     use super::super::input_backlog::MAX_ENTRIES;
     let _session = native_session();
     let platform = PlatformObject::new();
-    let (a, _a_device) = platform.window("dormant input", Size { width: 8, height: 8 }).unwrap();
-    let (b, _b_device) = platform.window("input pump", Size { width: 8, height: 8 }).unwrap();
+    let a = platform.window("dormant input", Size { width: 8, height: 8 }).unwrap();
+    let b = platform.window("input pump", Size { width: 8, height: 8 }).unwrap();
     let a_id = a.sdl().window.id();
     let b_id = b.sdl().window.id();
-    let a = ComArc::<IPlatformWindowAbi>::new(a);
-    let b = ComArc::<IPlatformWindowAbi>::new(b);
+    let a = Rc::new(ComBox::<IPlatformWindowAbi>::new(a));
+    let b = ComBox::<IPlatformWindowAbi>::new(b);
     let received = Rc::new(RefCell::new(Vec::new()));
     let sink = ComArc::<IInputSinkAbi>::new(InputProbe {
         window: None,

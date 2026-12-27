@@ -66,7 +66,8 @@ fn surface_clear(host: &mut IRenderDeviceWrapper, group: &neocogi_com_sdk::ComBo
 async fn browser_pixel_readback() {
     use web_sys::WebGl2RenderingContext as Gl;
     let size = Size { width: 8, height: 8 };
-    let (object, mut device) = PlatformObject::new().window("WebGL pixel readback", size).unwrap();
+    let mut object = PlatformObject::new().window("WebGL pixel readback", size).unwrap();
+    let device = &mut object.device;
     let gl = object.window.get_context("webgl2").unwrap().unwrap().dyn_into::<Gl>().unwrap();
     let image = device.create_surface(RenderSurfaceDesc::Image(size)).into_result().unwrap();
     let stream: ComArc<IRenderStreamAbi> = ComArc::new(SurfaceBlocks { blocks: Vec::new() });
@@ -155,12 +156,13 @@ fn browser_surface_targets() {
     use glow::HasContext;
     let size = Size { width: 8, height: 8 };
     let platform = PlatformObject::new();
-    let (object, mut device) = platform.window("browser target contract", size).unwrap();
+    let mut object = platform.window("browser target contract", size).unwrap();
+    let mut device = &mut object.device;
     object.window.style().set_css_text("width:8px;height:8px");
     // SAFETY: this fixture called the built-in constructor in this binary.
     let probe = unsafe { testing::NativeProbe::observe(&mut device) };
-    let gl = probe.local(&mut device).unwrap().physical().dispatch().clone();
-    let window: ComArc<IPlatformWindowAbi> = ComArc::new(object);
+    let gl = probe.local(device.as_com_mut()).unwrap().physical().dispatch().clone();
+    let window = object.extent.clone();
     let drawable = device.synchronize_size().into_result().unwrap();
     assert!(window.query::<IRenderDeviceAbi>().is_err());
     let permissions = RenderGroupPermissions {
@@ -265,12 +267,13 @@ fn browser_surface_targets() {
 /// requested attributes. Check admission and input against that actual allocation.
 fn clamped_drawing_buffer_uses_physical_coordinates() {
     use glow::HasContext;
-    let (object, mut device) = PlatformObject::new().window("clamped drawing buffer", Size { width: 64, height: 64 }).unwrap();
+    let mut object = PlatformObject::new().window("clamped drawing buffer", Size { width: 64, height: 64 }).unwrap();
+    let mut device = &mut object.device;
     let canvas = object.window.clone();
     let text = object.input.text.clone();
     // SAFETY: this fixture called the built-in constructor in this binary.
     let probe = unsafe { testing::NativeProbe::observe(&mut device) };
-    let core = probe.local(&mut device).unwrap().physical().clone();
+    let core = probe.local(device.as_com_mut()).unwrap().physical().clone();
     let gl = core.dispatch();
     let mut limits = [0; 2];
     // SAFETY: This test reads the viewport limits of the live owning context.
@@ -279,7 +282,7 @@ fn clamped_drawing_buffer_uses_physical_coordinates() {
     canvas
         .style()
         .set_css_text(&format!("width:64px;height:{content_height}px;border:3px solid black;padding:9px"));
-    let window: ComArc<IPlatformWindowAbi> = ComArc::new(object);
+
     let actual = core.drawable_size().unwrap();
     let size = device.synchronize_size().into_result().unwrap();
     assert_eq!(size, core.drawable_size().unwrap());
@@ -326,21 +329,21 @@ fn clamped_drawing_buffer_uses_physical_coordinates() {
 
     let observations = Rc::new(RefCell::new(Vec::new()));
     let sink = ComArc::<IInputSinkAbi>::new(ShortcutSink { received: observations.clone() });
-    while window.poll(sink.as_com_ref()).into_result().unwrap() == PollStatus::Event {}
+    while object.poll(sink.as_com_ref()).into_result().unwrap() == PollStatus::Event {}
     observations.borrow_mut().clear();
     let bounds = canvas.get_bounding_client_rect();
     let pointer_y = (bounds.top() + bounds.height() * 0.75).round();
     let content_top = bounds.top() + 12.0;
     let scale = f64::from(size.height) / f64::from(content_height);
     exercise(canvas.unchecked_ref(), "scaled-drawable");
-    while window.poll(sink.as_com_ref()).into_result().unwrap() == PollStatus::Event {}
+    while object.poll(sink.as_com_ref()).into_result().unwrap() == PollStatus::Event {}
     assert!(matches!(observations.borrow().as_slice(), [
         (UiInput::Pointer(Point { y, .. }), _), (UiInput::Scroll(Point { x: 0, y: scroll }), _),
     ] if *y == ((pointer_y - content_top) * scale).round() as i32 && *scroll == size.height));
 
     canvas.focus().unwrap();
     let height = size.height / 2;
-    window
+    object
         .text_input(TextInputArea::Area(Rect { x: 0, y: 0, width: 1, height }))
         .into_result()
         .unwrap();
@@ -372,7 +375,8 @@ impl IRenderStream for LosingStream {
 
 /// Context loss reaches both final admission and preflight as an owned renderer error.
 fn drawable_loss_keeps_render_diagnostics() {
-    let (object, mut device) = PlatformObject::new().window("lost drawing buffer", Size { width: 8, height: 8 }).unwrap();
+    let mut object = PlatformObject::new().window("lost drawing buffer", Size { width: 8, height: 8 }).unwrap();
+    let mut device = &mut object.device;
     object.window.style().set_css_text("width:8px;height:8px");
     let context = object
         .window
@@ -381,7 +385,7 @@ fn drawable_loss_keeps_render_diagnostics() {
         .unwrap()
         .dyn_into::<web_sys::WebGl2RenderingContext>()
         .unwrap();
-    let window: ComArc<IPlatformWindowAbi> = ComArc::new(object);
+    let window = object.extent.clone();
     let size = device.synchronize_size().into_result().unwrap();
     let framebuffer = device.create_surface(RenderSurfaceDesc::Framebuffer).into_result().unwrap();
     let group = device
@@ -416,10 +420,11 @@ fn drawable_loss_keeps_render_diagnostics() {
 
 /// A native restoration between SDK calls ends the old COM driver's authority.
 async fn restoration_requires_a_fresh_driver() {
-    let (object, mut device) = PlatformObject::new().window("WebGL generation", Size { width: 8, height: 8 }).unwrap();
+    let mut object = PlatformObject::new().window("WebGL generation", Size { width: 8, height: 8 }).unwrap();
+    let device = &mut object.device;
     let canvas = object.window.clone();
     canvas.style().set_css_text("width:8px;height:8px");
-    let window: ComArc<IPlatformWindowAbi> = ComArc::new(object);
+    let window = object.extent.clone();
     let framebuffer = device.create_surface(RenderSurfaceDesc::Framebuffer).into_result().unwrap();
     let original = device.driver_identity().into_result().unwrap();
     let stream: ComArc<IRenderStreamAbi> = ComArc::new(SurfaceBlocks { blocks: Vec::new() });
@@ -429,9 +434,7 @@ async fn restoration_requires_a_fresh_driver() {
         clear: 0xff123456,
         block_count: 0,
     };
-    device.render_window(info, stream.as_com_ref()).unwrap();
-
-    // The page opts into restoration. No Platform method can observe the intermediate loss.
+    // Restore before the first submission. No Platform method can observe the intermediate loss.
     wasm_bindgen_futures::JsFuture::from(restore_test_context(&canvas, false)).await.unwrap();
     let attributes = (canvas.width(), canvas.height());
     canvas.style().set_css_text("width:11px;height:13px");
@@ -444,6 +447,16 @@ async fn restoration_requires_a_fresh_driver() {
     assert_eq!(identity(&original), identity(&device.driver_identity().into_result().unwrap()));
     assert_eq!((canvas.width(), canvas.height()), attributes, "the stale window must not resize the canvas");
 
+    let busy = crate::platform::window::attach_canvas(&PlatformObject::new(), &canvas)
+        .unwrap()
+        .take_device()
+        .into_result()
+        .err();
+    assert_eq!(busy, Some(PLATFORM_E_BUSY));
+    drop(object);
+    assert!(!canvas.is_connected());
+    assert_eq!(window.size().into_result().err(), Some(neocogi_com_sdk::NC_E_DROPPED));
+    web_sys::window().unwrap().document().unwrap().body().unwrap().append_child(&canvas).unwrap();
     let mut replacement = crate::platform::window::attach_canvas(&PlatformObject::new(), &canvas)
         .unwrap()
         .take_device()
@@ -452,7 +465,8 @@ async fn restoration_requires_a_fresh_driver() {
     assert_ne!(identity(&original), identity(&replacement.driver_identity().into_result().unwrap()));
     let size = replacement.synchronize_size().into_result().unwrap();
     replacement.render_window(RenderInfo { size, ..info }, stream.as_com_ref()).unwrap();
-    assert_eq!(window.size(), ComResult::Err(RENDER_E_BACKEND));
+    drop(replacement);
+    canvas.remove();
 }
 
 /// Explicit finish preserves a primary error while latching loss during a real sync observation.
@@ -507,8 +521,11 @@ async fn explicit_finish_latches_webgl_loss() {
         "finish must preserve the native loss diagnostic before the event: {loss}"
     );
 
+    assert!(Core::from_canvas(canvas.clone(), native.clone()).is_err());
+    let old = std::rc::Rc::downgrade(&original);
+    drop((prepared, owner, group, gpu, renderer, original));
+    assert!(old.upgrade().is_none());
     let replacement = Core::from_canvas(canvas, native).unwrap();
-    assert!(!std::rc::Rc::ptr_eq(&original, &replacement));
     let mut renderer = GLRenderer::new(replacement, 8, 8).unwrap();
     let output = renderer.create_render_texture(size).unwrap();
     assert!(renderer.texture_frame(info, output).unwrap().finish().unwrap().is_some());
@@ -542,7 +559,8 @@ impl IGpuDataSource for LosingBufferSource {
 /// Public buffer creation/import rejects observed loss before publication and refunds failed reservations.
 fn buffer_publication_requires_live_storage() {
     let size = Size { width: 1, height: 1 };
-    let (object, mut device) = PlatformObject::new().window("WebGL buffer publication", size).unwrap();
+    let mut object = PlatformObject::new().window("WebGL buffer publication", size).unwrap();
+    let mut device = &mut object.device;
     // SAFETY: this fixture called the built-in constructor in this binary.
     let probe = unsafe { testing::NativeProbe::observe(&mut device) };
     let context = object
@@ -552,7 +570,7 @@ fn buffer_publication_requires_live_storage() {
         .unwrap()
         .dyn_into::<web_sys::WebGl2RenderingContext>()
         .unwrap();
-    let _window: ComArc<IPlatformWindowAbi> = ComArc::new(object);
+
     let image = device.create_image(size, InitialGpuData::None).unwrap();
     let framebuffer = device.create_surface(RenderSurfaceDesc::Framebuffer).into_result().unwrap();
     let limits = RenderGroupLimits { resources: 1, ..Default::default() };
@@ -627,9 +645,9 @@ fn buffer_publication_requires_live_storage() {
     assert!(failure.message.contains("WebGL context was lost"));
     let permission = device.import_texture(denied_resources.as_com_ref(), image.as_com_ref()).err().unwrap();
     assert_eq!(permission.status, RENDER_E_PERMISSION);
-    assert_eq!(probe.live_bytes(&mut device, resources.as_com_ref()).unwrap(), 0);
+    assert_eq!(probe.live_bytes(device.as_com_mut(), resources.as_com_ref()).unwrap(), 0);
     assert!(
-        probe.local(&mut device).unwrap().can_allocate(resources.as_com_ref()),
+        probe.local(device.as_com_mut()).unwrap().can_allocate(resources.as_com_ref()),
         "the only owner slot was refunded"
     );
 }
@@ -929,7 +947,7 @@ async fn canonical_browser_derivatives() {
         Size { width: 1, height: 1 },
         &[255; 4],
     );
-    let solid: sampled::StorageCase = (white, |pixels| assert!(pixels.as_chunks::<4>().0.iter().all(|v| *v == [255;4])));
+    let solid: sampled::StorageCase = (white, |pixels| assert!(pixels.as_chunks::<4>().0.iter().all(|v| *v == [255; 4])));
     for (owner, check_pixels) in std::iter::once(solid).chain(sampled::storage_cases(&mut gpu, &resources)) {
         let prepared = renderer.prepare_block(&gpu.block_snapshot(owner.as_com_ref()).unwrap(), true).unwrap();
         let output = renderer.create_render_texture(Size { width: 8, height: 8 }).unwrap();
@@ -973,6 +991,32 @@ async fn canonical_browser_derivatives() {
 // Synthetic DOM events exercise translation deterministically. Pointer capture itself requires
 // trusted browser input, so this fixture stubs only that platform primitive, not the Rust routing.
 #[wasm_bindgen(inline_js = r#"
+// These hooks only run synchronously during the create/drop pair below.
+// Restore both inherited DOM methods even when a test assertion traps.
+export function watch_mount(run, check) {
+    const body = document.body;
+    const append = body.appendChild;
+    const remove = Element.prototype.remove;
+    let mounted;
+    try {
+        body.appendChild = function(node) {
+            const result = append.call(this, node);
+            if (node instanceof HTMLCanvasElement) {
+                mounted = node;
+                check(node);
+            }
+            return result;
+        };
+        Element.prototype.remove = function() {
+            if (this === mounted) check(this);
+            return remove.call(this);
+        };
+        run();
+    } finally {
+        delete body.appendChild;
+        Element.prototype.remove = remove;
+    }
+}
 export function lose_test_context(context) {
     const extension = context.getExtension("WEBGL_lose_context");
     if (!extension) throw new Error("WebGL loss extension unavailable");
@@ -1104,6 +1148,8 @@ export function exercise(target, name) {
 extern "C" {
     /// Keeps the Rust panic diagnostic in the dumped DOM even when wasm traps without unwinding.
     fn record_panic(text: &str);
+    /// Try a second graphics attachment on either side of the driver's lifetime.
+    fn watch_mount(run: &js_sys::Function, check: &js_sys::Function);
     /// Triggers actual WebGL context loss after an image has reached its prepared state.
     fn lose_test_context(context: &web_sys::WebGl2RenderingContext);
     /// Completes native loss and restoration on separate browser tasks.
@@ -1138,9 +1184,64 @@ impl IInputSink for ShortcutSink {
 /// Ordinary and keypad operators/Enter cross production DOM listeners and public window COM polling.
 /// Synthetic location/code values cover logical normalization, not trusted physical keyboard input.
 fn browser_shortcuts_through_com() {
-    let (native, _device) = PlatformObject::new().window("browser shortcut contract", Size { width: 8, height: 8 }).unwrap();
-    let canvas = native.window.clone();
-    let window: ComArc<IPlatformWindowAbi> = ComArc::new(native);
+    let root: ComArc<PlatformAbi> = ComArc::new(PlatformObject::new());
+    let create = || {
+        root.create_window_result(NcCopyFromBufferOffset::new(0, b"browser shortcut contract"), Size { width: 8, height: 8 })
+            .into_result()
+            .unwrap()
+    };
+    let document = web_sys::window().unwrap().document().unwrap();
+    let mounted = || document.query_selector("canvas[aria-label='browser shortcut contract']").unwrap();
+    let unused = create();
+    check_outcome(&unused, "open").unwrap();
+    assert!(mounted().is_some());
+    drop(unused);
+    assert!(mounted().is_none());
+    let mut report = create();
+    let mut window = report.take_window().into_result().unwrap();
+    assert_eq!(report.take_window().into_result().err(), Some(RENDER_E_STATE));
+    drop(report);
+    let canvas = mounted().unwrap().dyn_into::<HtmlCanvasElement>().unwrap();
+    canvas.style().set_css_text("width:8px;height:8px");
+    let clipboard = window.clipboard().into_result().unwrap();
+    let mut device = window.device().into_result().unwrap();
+    let extent = device.extent().into_result().unwrap();
+    let size = device.synchronize_size().into_result().unwrap();
+    assert_eq!(extent.size().into_result().unwrap(), size);
+    let image = device.create_image(Size { width: 1, height: 1 }, InitialGpuData::None).unwrap();
+    let target = device.create_surface(RenderSurfaceDesc::Framebuffer).into_result().unwrap();
+    let group = device
+        .create_group(Default::default(), target.as_com_ref(), Default::default())
+        .into_result()
+        .unwrap();
+    let stream = surface_clear(&mut device, &group);
+    // Keep a real submission alive across destruction even when this
+    // browser's default framebuffer does not support capture.
+    let info = window.targets().into_result().unwrap().target_info(target.as_com_ref()).into_result().unwrap();
+    let capture = if info.window_capture == GpuSupport::Unsupported {
+        neocogi_com_sdk::ComOption::None
+    } else {
+        neocogi_com_sdk::ComOption::Some(Rect { x: 1, y: 1, width: 1, height: 1 })
+    };
+    let receipt = window
+        .device()
+        .into_result()
+        .unwrap()
+        .submit_window_result(GpuPassInfo::window(size, 1, 1, [0., 1., 0., 1.]), stream.as_com_ref(), capture)
+        .into_result()
+        .unwrap();
+    check_outcome(&receipt, "draw").unwrap();
+    // Inspect the live default framebuffer in the same browser task, before
+    // compositing can discard the drawing buffer. The regional clear is red.
+    use web_sys::WebGl2RenderingContext as Gl;
+    let gl = canvas.get_context("webgl2").unwrap().unwrap().dyn_into::<Gl>().unwrap();
+    let mut pixel = [0u8; 4];
+    gl.read_pixels_with_opt_u8_array(1, size.height - 2, 1, 1, Gl::RGBA, Gl::UNSIGNED_BYTE, Some(&mut pixel))
+        .unwrap();
+    assert_eq!(gl.get_error(), Gl::NO_ERROR);
+    assert_eq!(pixel, [255, 0, 0, 255]);
+    drop(gl);
+    let frame = window.host().into_result().unwrap().begin_frame().into_result().unwrap();
     let received = Rc::new(RefCell::new(Vec::new()));
     let sink: ComArc<IInputSinkAbi> = ComArc::new(ShortcutSink { received: received.clone() });
     for modifiers in 0u8..16 {
@@ -1169,13 +1270,19 @@ fn browser_shortcuts_through_com() {
     }
     drop(sink);
     assert_eq!(Rc::strong_count(&received), 1, "polling does not retain the borrowed sink");
+    drop(window);
+    assert!(!canvas.is_connected());
+    assert_eq!(extent.size().into_result().err(), Some(neocogi_com_sdk::NC_E_DROPPED));
+    assert_eq!(image.size().into_result().unwrap(), Size { width: 1, height: 1 });
+    check_outcome(&receipt, "draw").unwrap();
+    drop((clipboard, image, frame, stream, target, group));
 }
 
 /// Full UTF-8 payloads reach the COM sink once. Either size refusal keeps its FIFO slot.
 fn browser_text_commit_limit_through_com() {
-    let (object, _device) = PlatformObject::new().window("text commit admission", Size { width: 8, height: 8 }).unwrap();
+    let object = PlatformObject::new().window("text commit admission", Size { width: 8, height: 8 }).unwrap();
     let text = object.input.text.clone();
-    let window = ComArc::<IPlatformWindowAbi>::new(object);
+    let window = neocogi_com_sdk::ComBox::<IPlatformWindowAbi>::new(object);
     window
         .text_input(TextInputArea::Area(Rect { x: 0, y: 0, width: 1, height: 1 }))
         .into_result()
@@ -1215,7 +1322,7 @@ fn browser_text_commit_limit_through_com() {
 #[com_object(persist = false, interfaces(IInputSink))]
 /// Reenters DOM input at the cancellation callback, then rejects that attempted delivery.
 struct OverflowSink {
-    window: ComArc<IPlatformWindowAbi>,
+    window: Rc<neocogi_com_sdk::ComBox<IPlatformWindowAbi>>,
     ordinary: ComArc<IInputSinkAbi>,
     canvas: HtmlCanvasElement,
 }
@@ -1232,13 +1339,13 @@ impl IInputSink for OverflowSink {
 /// Reserves one cancellation on aggregate byte loss and resumes DOM/COM delivery in order.
 fn browser_text_backlog_recovers_through_com() {
     let platform = PlatformObject::new();
-    let (object, _device) = platform.window("bounded browser input", Size { width: 8, height: 8 }).unwrap();
-    let (sibling, _sibling_device) = platform.window("unaffected browser input", Size { width: 8, height: 8 }).unwrap();
+    let object = platform.window("bounded browser input", Size { width: 8, height: 8 }).unwrap();
+    let sibling = platform.window("unaffected browser input", Size { width: 8, height: 8 }).unwrap();
     let sibling_canvas = sibling.window.clone();
-    let sibling = ComArc::<IPlatformWindowAbi>::new(sibling);
+    let sibling = neocogi_com_sdk::ComBox::<IPlatformWindowAbi>::new(sibling);
     let text = object.input.text.clone();
     let canvas = object.window.clone();
-    let window = ComArc::<IPlatformWindowAbi>::new(object);
+    let window = Rc::new(neocogi_com_sdk::ComBox::<IPlatformWindowAbi>::new(object));
     window
         .text_input(TextInputArea::Area(Rect { x: 0, y: 0, width: 1, height: 1 }))
         .into_result()
@@ -1406,16 +1513,28 @@ pub async fn run_platform_input_tests() {
     ] {
         assert_eq!(map_key(native), expected);
     }
-    // Keep only the physical generation after DOM and endpoint teardown.
-    let (window, device) = PlatformObject::new().window("drawable lifetime", Size { width: 8, height: 8 }).unwrap();
+    // The reservation covers mount and removal even before or after driver ownership.
+    let calls = std::rc::Rc::new(Cell::new(0));
+    let seen = calls.clone();
+    let check = Closure::wrap(Box::new(move |canvas: HtmlCanvasElement| {
+        let mut result = crate::platform::window::attach_canvas(&PlatformObject::new(), &canvas).unwrap();
+        assert_eq!(result.take_device().into_result().err(), Some(PLATFORM_E_BUSY));
+        seen.set(seen.get() + 1);
+    }) as Box<dyn FnMut(HtmlCanvasElement)>);
+    let run = Closure::wrap(Box::new(|| {
+        drop(PlatformObject::new().window("reservation", Size { width: 8, height: 8 }).unwrap());
+    }) as Box<dyn FnMut()>);
+    watch_mount(run.as_ref().unchecked_ref(), check.as_ref().unchecked_ref());
+    assert_eq!(calls.get(), 2);
+    // A retained extent must release the physical generation and DOM mount.
+    let window = PlatformObject::new().window("drawable lifetime", Size { width: 8, height: 8 }).unwrap();
     let canvas = window.window.clone();
     let target = window.target.clone();
-    let core = device.extent().into_result().unwrap();
-    drop((window, device));
+    let extent = window.device.extent().into_result().unwrap();
+    drop(window);
     assert!(canvas.parent_node().is_none());
-    assert!(target.upgrade().unwrap().is_some());
-    drop(core);
     assert!(target.upgrade().unwrap().is_none());
+    assert_eq!(extent.size().into_result().err(), Some(neocogi_com_sdk::NC_E_DROPPED));
     drop(canvas);
     geometry_tests::supplied_canvas_admission();
     supplied_canvas().await;
@@ -1541,7 +1660,7 @@ pub async fn run_platform_input_tests() {
 }
 
 /// Supplied HTML elements stay with the page on rollback, detachment
-/// and teardown. Loss releases only the old generation's reservation.
+/// and teardown. Release the lost generation before reattaching.
 async fn supplied_canvas() {
     use crate::platform::window::{attach_canvas, requirements};
     use crate::render::backend::abi::DrawableRequest;
@@ -1579,9 +1698,10 @@ async fn supplied_canvas() {
         .unwrap();
     wasm_bindgen_futures::JsFuture::from(restore_test_context(&canvas, false)).await.unwrap();
     assert_eq!(endpoint.synchronize_size(), ComResult::Err(RENDER_E_BACKEND));
+    busy();
+    drop(endpoint);
     let fresh = attach().take_device().into_result().unwrap();
     assert_ne!(identity(&original), identity(&fresh.driver_identity().into_result().unwrap()));
-    drop(endpoint);
     busy();
     drop(fresh);
     assert!(canvas.is_connected());

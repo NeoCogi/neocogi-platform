@@ -29,15 +29,25 @@ fn color_permissions() -> RenderGroupPermissions {
     }
 }
 
-/// Construct through the actual platform, preserving the production native device and public identities.
-fn window() -> crate::platform::testing::NativeWindow {
-    crate::platform::testing::window("explicit surface target", SIZE).unwrap()
+/// An in-crate driver fixture. Its window owns the private execution box
+/// throughout all white-box storage and backend assertions.
+struct Fixture {
+    /// The complete built-in window.
+    window: WindowObject,
+    /// Observation never extends the device lifetime.
+    probe: testing::NativeProbe,
+}
+fn window() -> Fixture {
+    let mut window = PlatformObject::new().window("explicit surface target", SIZE).unwrap();
+    // SAFETY: this direct constructor uses the selected in-process backend.
+    let probe = unsafe { testing::NativeProbe::observe(&mut window.device) };
+    Fixture { window, probe }
 }
 
 #[cfg(feature = "glow")]
 /// Acceptance coordinates are top-left; the GL readback rows are bottom-up.
 fn pixel(device: &mut ComBox<IRenderDeviceAbi>, probe: &crate::platform::testing::NativeProbe, x: usize, y: usize) -> [u8; 4] {
-    let pixels = probe.pixels(device).unwrap();
+    let pixels = probe.pixels(device.as_com_mut()).unwrap();
     let offset = ((SIZE.height as usize - 1 - y) * SIZE.width as usize + x) * 4;
     pixels[offset..offset + 4].try_into().unwrap()
 }
@@ -162,10 +172,10 @@ fn framebuffer_views_and_image_targets_select_actual_surfaces_without_ui_roles()
     use crate::platform::window::sdl::gles::SWAPS;
     #[cfg(feature = "glow")]
     let before = SWAPS.get();
-    let native = window();
-    let window = native.window;
+    let mut native = window();
+    let window = native.window.device.extent().into_result().unwrap();
     let probe = native.probe;
-    let mut device = native.device;
+    let mut device = &mut native.window.device;
     let framebuffer = device.create_surface(RenderSurfaceDesc::Framebuffer).into_result().unwrap();
     assert_eq!(framebuffer.kind().into_result().unwrap(), RenderSurfaceKind::Framebuffer);
     assert_eq!(
@@ -229,7 +239,7 @@ fn framebuffer_views_and_image_targets_select_actual_surfaces_without_ui_roles()
     let key = identity(&framebuffer);
     drop(framebuffer);
     assert!(
-        !probe.contains_surface(&mut device, key),
+        !probe.contains_surface(device.as_com_mut(), key),
         "group target metadata must not keep a released surface address registered"
     );
 
@@ -427,8 +437,10 @@ impl IRenderDriverBound for ForgedSurface {
 fn group_creation_authenticates_surface_ownership_and_attachment_permissions() {
     let _session = native_session();
     let platform = PlatformObject::new();
-    let (_local, mut device) = platform.window("local surface", SIZE).unwrap();
-    let (_other, mut foreign) = platform.window("other device", SIZE).unwrap();
+    let mut _local = platform.window("local surface", SIZE).unwrap();
+    let device = &mut _local.device;
+    let mut _other = platform.window("other device", SIZE).unwrap();
+    let foreign = &mut _other.device;
     let metadata_calls = Rc::new(Cell::new(0));
     let forged: ComArc<IRenderSurfaceAbi> = ComArc::new(ForgedSurface {
         driver: device.driver_identity().into_result().unwrap(),
@@ -508,8 +520,8 @@ impl IRenderStream for ClosingStream {
 #[ignore = "requires a native display; GL also supports SDL_VIDEODRIVER=offscreen"]
 fn image_submission_rechecks_group_closure_after_the_final_stream_callback() {
     let _session = native_session();
-    let native = window();
-    let mut device = native.device;
+    let mut native = window();
+    let mut device = &mut native.window.device;
     let image = device.create_surface(RenderSurfaceDesc::Image(SIZE)).into_result().unwrap();
     let first = device
         .create_group(Default::default(), image.as_com_ref(), color_permissions())
@@ -566,10 +578,11 @@ fn glow_image_publication_requires_successful_finish_retirement() {
     use glow::HasContext;
 
     let _session = native_session();
-    let (_window, mut device) = PlatformObject::new().window("COM GL retirement", SIZE).unwrap();
+    let mut _window = PlatformObject::new().window("COM GL retirement", SIZE).unwrap();
+    let mut device = &mut _window.device;
     // SAFETY: this fixture called the built-in constructor in this binary.
     let probe = unsafe { testing::NativeProbe::observe(&mut device) };
-    let core = probe.local(&mut device).unwrap().physical().clone();
+    let core = probe.local(device.as_com_mut()).unwrap().physical().clone();
     let size = Size { width: 4, height: 4 };
     let image = device.create_surface(RenderSurfaceDesc::Image(size)).into_result().unwrap();
     let empty = stream(Vec::new());
@@ -581,7 +594,7 @@ fn glow_image_publication_requires_successful_finish_retirement() {
     };
     device.render_image(image.as_com_ref(), before, empty.as_com_ref()).unwrap();
     let previous = device.completed_image(image.as_com_ref()).into_result().unwrap();
-    let old_pixels = probe.local(&mut device).unwrap().image(previous.as_com_ref()).unwrap();
+    let old_pixels = probe.local(device.as_com_mut()).unwrap().image(previous.as_com_ref()).unwrap();
     core.current().unwrap();
     // SAFETY: The selected context owns the just-submitted image and is still live.
     unsafe { core.dispatch().finish() };
@@ -606,7 +619,7 @@ fn glow_image_publication_requires_successful_finish_retirement() {
     device.render_image(image.as_com_ref(), after, empty.as_com_ref()).unwrap();
     let published = device.completed_image(image.as_com_ref()).into_result().unwrap();
     assert_ne!(identity(&published), identity(&previous));
-    let pixels = probe.local(&mut device).unwrap().image(published.as_com_ref()).unwrap();
+    let pixels = probe.local(device.as_com_mut()).unwrap().image(published.as_com_ref()).unwrap();
     assert_eq!(read_image(core.dispatch(), &pixels, 4, 4), [85, 102, 119, 255].repeat(16));
     assert_eq!(read_image(core.dispatch(), &old_pixels, 4, 4), [17, 34, 51, 255].repeat(16));
 }
@@ -620,8 +633,8 @@ fn explicit_passes_keep_their_last_stored_attachment_and_export_snapshots() {
     use crate::{gpu::source::TargetDesc, render::abi::*};
     use neocogi_com_sdk::{ComOption, NC_E_NOT_FOUND, NC_OK};
     let _session = native_session();
-    let native = window();
-    let mut device = native.device;
+    let mut native = window();
+    let mut device = &mut native.window.device;
     let desc = GpuAttachmentDesc::color(SIZE);
     let (attachment, first, second) = {
         let mut targets = device.query_mut::<IRenderTargetsAbi>().unwrap();
@@ -701,7 +714,7 @@ fn explicit_passes_keep_their_last_stored_attachment_and_export_snapshots() {
     };
     #[cfg(feature = "glow")]
     let read = |device: &mut ComBox<IRenderDeviceAbi>, image: &ComArc<ITextureAbi>| {
-        let local = native.probe.local(device).unwrap();
+        let local = native.probe.local(device.as_com_mut()).unwrap();
         let image = local.image(image.as_com_ref()).unwrap();
         let core = local.physical();
         core.current().unwrap();
@@ -877,8 +890,8 @@ fn pixel_readback_preserves_the_submitted_rectangle_on_every_backend() {
     use crate::{gpu::source::TargetDesc, render::abi::*};
     use neocogi_com_sdk::{NcOutputBuffer, NC_E_NOT_FOUND, NC_E_OUT_OF_RANGE, NC_OK};
     let _session = native_session();
-    let native = window();
-    let mut device = native.device;
+    let mut native = window();
+    let mut device = &mut native.window.device;
     let mut desc = GpuAttachmentDesc::color(SIZE);
     desc.texture.usage = GpuTextureUsage::RENDER_ATTACHMENT;
     let (attachment, target) = {
@@ -944,7 +957,7 @@ fn pixel_readback_preserves_the_submitted_rectangle_on_every_backend() {
     #[cfg(feature = "glow")]
     {
         use glow::HasContext;
-        let core = native.probe.local(&mut device).unwrap().physical().clone();
+        let core = native.probe.local(device.as_com_mut()).unwrap().physical().clone();
         core.current().unwrap();
         let gl = core.dispatch();
         let names = [glow::PACK_ALIGNMENT, glow::PACK_ROW_LENGTH, glow::PACK_SKIP_ROWS, glow::PACK_SKIP_PIXELS];
@@ -1026,8 +1039,8 @@ fn offscreen_blits_preserve_prior_pixels_and_flip_either_axis() {
     use crate::{gpu::source::TargetDesc, render::abi::*};
     use neocogi_com_sdk::{NcOutputBuffer, NC_E_NOT_FOUND, NC_E_OUT_OF_RANGE, NC_OK};
     let _session = native_session();
-    let native = window();
-    let mut device = native.device;
+    let mut native = window();
+    let mut device = &mut native.window.device;
     let two = Size { width: 2, height: 2 };
     let size = Size { width: 8, height: 6 };
     let src = device.create_surface(RenderSurfaceDesc::Image(two)).into_result().unwrap();
@@ -1171,9 +1184,9 @@ fn offscreen_blits_preserve_prior_pixels_and_flip_either_axis() {
     {
         // Native charges can survive completion of the public receipt. A
         // maintenance error must occur before even creating the private group.
-        native.probe.local(&mut device).unwrap().reject_next_retirement();
+        native.probe.local(device.as_com_mut()).unwrap().reject_next_retirement();
         present(&mut device, &src, blit, RENDER_E_BACKEND);
-        assert!(!native.probe.local(&mut device).unwrap().has_window_blit_resources());
+        assert!(!native.probe.local(device.as_com_mut()).unwrap().has_window_blit_resources());
         assert_eq!(crate::platform::window::sdl::gles::SWAPS.get(), before);
     }
     present(&mut device, &src, blit, NC_OK);
@@ -1184,7 +1197,7 @@ fn offscreen_blits_preserve_prior_pixels_and_flip_either_axis() {
             let crop = Rect { x: 0, y: 0, width: 6, height: 6 };
             let receipt = native
                 .probe
-                .local(device)
+                .local(device.as_com_mut())
                 .unwrap()
                 .capture_window_blit(src.as_com_ref(), request, crop)
                 .unwrap();
@@ -1241,7 +1254,7 @@ fn offscreen_blits_preserve_prior_pixels_and_flip_either_axis() {
     #[cfg(feature = "glow")]
     {
         use glow::HasContext;
-        let core = native.probe.local(&mut device).unwrap().physical().clone();
+        let core = native.probe.local(device.as_com_mut()).unwrap().physical().clone();
         core.current().unwrap();
         let gl = core.dispatch();
         // SAFETY: this test exclusively owns the current context and GL
@@ -1355,8 +1368,8 @@ fn explicit_window_pass_validates_before_presenting_once() {
     use crate::render::abi::*;
     use neocogi_com_sdk::ComOption;
     let _session = native_session();
-    let native = window();
-    let mut device = native.device;
+    let mut native = window();
+    let mut device = &mut native.window.device;
     let pass = GpuPassInfo::window(SIZE, 8, 1, [1., 0., 0., 1.]);
     {
         use neocogi_com_sdk::NC_OK;
@@ -1474,11 +1487,11 @@ fn capture_window_pixels(render_only: bool) {
     let _scope = WindowScope::start();
     #[cfg(feature = "vulkan")]
     WINDOW_PROBE.with_borrow_mut(|p| p.as_mut().unwrap().render_only = render_only);
-    let native = window();
-    let mut device = native.device;
+    let mut native = window();
+    let mut device = &mut native.window.device;
     #[cfg(feature = "wgpu")]
     if render_only {
-        native.probe.local(&mut device).unwrap().force_render_only();
+        native.probe.local(device.as_com_mut()).unwrap().force_render_only();
     }
     let surface = device.create_surface(RenderSurfaceDesc::Framebuffer).into_result().unwrap();
     let info = device
@@ -1551,7 +1564,7 @@ fn capture_window_pixels(render_only: bool) {
     #[cfg(feature = "glow")]
     let (core, buffer, fbo) = {
         use glow::HasContext;
-        let core = native.probe.local(&mut device).unwrap().physical().clone();
+        let core = native.probe.local(device.as_com_mut()).unwrap().physical().clone();
         core.current().unwrap();
         let gl = core.dispatch();
         // SAFETY: the native test owns this context. Retain an unrelated
@@ -1570,11 +1583,11 @@ fn capture_window_pixels(render_only: bool) {
     };
     #[cfg(feature = "glow")]
     {
-        native.probe.local(&mut device).unwrap().reject_next_capture();
+        native.probe.local(device.as_com_mut()).unwrap().reject_next_capture();
         let rejected = submit(&mut device, rect);
         assert_eq!(rejected.status().into_result(), Ok(RENDER_E_BACKEND.code()));
         assert_eq!(crate::platform::window::sdl::gles::SWAPS.get(), before);
-        assert!(native.probe.pixels(&mut device).unwrap().is_empty());
+        assert!(native.probe.pixels(device.as_com_mut()).unwrap().is_empty());
     }
     #[cfg(feature = "vulkan")]
     if render_only {
@@ -1667,8 +1680,8 @@ fn vulkan_capture_tracks_the_selected_generation_and_clear_only_ownership() {
     let _session = native_session();
     let _scope = WindowScope::start();
     WINDOW_PROBE.with_borrow_mut(|p| p.as_mut().unwrap().prefer_srgb = true);
-    let native = window();
-    let mut device = native.device;
+    let mut native = window();
+    let mut device = &mut native.window.device;
     let target = device.create_surface(RenderSurfaceDesc::Framebuffer).into_result().unwrap();
     let info = |device: &mut ComBox<IRenderDeviceAbi>| {
         device

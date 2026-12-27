@@ -202,7 +202,7 @@ pub(super) struct Overlay {
 }
 impl Overlay {
     /// Compile the UI once per window.
-    pub(super) fn new(device: &mut Device, group: &Group) -> Result<Self> {
+    pub(super) fn new(device: &mut Encoder<'_>, group: &Group) -> Result<Self> {
         let data = gpu::floats([0., 0., 1., 0., 1., 1., 1., 1., 0., 1., 0., 0.]);
         let vertices = group.buffer(device, GpuBufferUsage::VERTEX, GpuBufferUpdate::Static, data.len(), Some(data))?;
         let quad = group.geometry(device, &vertices, 8, None, Default::default(), GpuDrawRange { first: 0, count: 6 })?;
@@ -247,7 +247,15 @@ impl Overlay {
         })
     }
     /// Rebuild after input, using the exact layout used for hit testing.
-    pub(super) fn prepare(&mut self, device: &mut Device, layout: Layout, controls: &Controls, backend: &str, detail: &str, limits: GpuLimits) -> Result<()> {
+    pub(super) fn prepare(
+        &mut self,
+        device: &mut Encoder<'_>,
+        layout: Layout,
+        controls: &Controls,
+        backend: &str,
+        detail: &str,
+        limits: GpuLimits,
+    ) -> Result<()> {
         let mut canvas = Canvas { layout, bytes: Vec::with_capacity(64000) };
         canvas.paint(controls, backend, detail, limits);
         gpu::update(device, &mut self.instances, &canvas.bytes)?;

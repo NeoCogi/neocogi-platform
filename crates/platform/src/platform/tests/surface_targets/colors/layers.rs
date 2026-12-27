@@ -83,8 +83,8 @@ fn check(device: &mut Device, image: &ComBox<IGpuTextureAbi>, mip: u32, expected
 #[ignore = "requires a native display and graphics adapter"]
 fn exported_mips_faces_and_slices_keep_their_own_extents_and_revisions() {
     let _session = native_session();
-    let native = window();
-    let mut device = native.device;
+    let mut native = window();
+    let mut device = &mut native.window.device;
     let caps = device.capabilities().into_result().unwrap();
     let destination = device.create_surface(RenderSurfaceDesc::Image(EXTENT)).into_result().unwrap();
     let group = device
@@ -179,8 +179,8 @@ fn exported_mips_faces_and_slices_keep_their_own_extents_and_revisions() {
 #[ignore = "requires a native display and graphics adapter"]
 fn sparse_outputs_to_one_array_preserve_aliases_and_reject_an_invalid_load_atomically() {
     let _session = native_session();
-    let native = window();
-    let mut device = native.device;
+    let mut native = window();
+    let mut device = &mut native.window.device;
     if limit(&mut device) < 3 {
         return;
     }

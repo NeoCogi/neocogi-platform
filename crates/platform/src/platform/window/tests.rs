@@ -1,7 +1,7 @@
 //! Exercise both linked entry points across the generated COM boundary.
 use super::*;
 use crate::platform::tests::native_session;
-use neocogi_com_sdk::NC_E_DROPPED;
+use neocogi_com_sdk::{NC_E_DROPPED, NC_E_NOINTERFACE};
 
 /// Independent switchable provider, retaining only an acquisition source.
 #[com_object(persist = false, interfaces(IHostWindow))]
@@ -131,7 +131,7 @@ impl IClipboardCompletion for Receipt {
 #[com_object(persist = false, interfaces(IInputSink))]
 struct Sink {
     /// Held only for the duration of the input test.
-    window: ComArc<IPlatformWindowAbi>,
+    window: Rc<ComBox<IPlatformWindowAbi>>,
     /// The application observes the same size as the IME callback.
     size: Size,
 }
@@ -149,7 +149,7 @@ impl IInputSink for Sink {
 
 /// Exercise ordered image work on a real driver. No public registration
 /// survives until the host observes the submitted texture and buffer.
-fn texture_transfers(device: &mut ComBox<IRenderDeviceAbi>, resources: &ComArc<crate::render::abi::IRenderResourcesAbi>) {
+fn texture_transfers(window: &mut ComBox<IPlatformWindowAbi>, resources: &ComArc<crate::render::abi::IRenderResourcesAbi>) {
     use crate::render::abi::*;
     use neocogi_com_sdk::{ComOption, NcOutputBuffer};
     let desc = GpuTextureDesc {
@@ -157,11 +157,17 @@ fn texture_transfers(device: &mut ComBox<IRenderDeviceAbi>, resources: &ComArc<c
         ..GpuTextureDesc::sampled_2d(Size { width: 2, height: 1 }, GpuTextureFormat::Rgba8Srgb, GpuBufferUpdate::Static)
     };
     let data = crate::render::source::Bytes::source(vec![0, 0, 0, 0, 255, 255, 255, 255]);
-    let source = device
+    let source = window
+        .device()
+        .into_result()
+        .unwrap()
         .create_texture(resources.as_com_ref(), desc, Some(data.as_com_ref()).into())
         .into_result()
         .unwrap();
-    let mut texture = device
+    let mut texture = window
+        .device()
+        .into_result()
+        .unwrap()
         .create_texture(
             resources.as_com_ref(),
             GpuTextureDesc {
@@ -174,7 +180,10 @@ fn texture_transfers(device: &mut ComBox<IRenderDeviceAbi>, resources: &ComArc<c
         )
         .into_result()
         .unwrap();
-    let mut packed = device
+    let mut packed = window
+        .device()
+        .into_result()
+        .unwrap()
         .create_buffer(
             resources.as_com_ref(),
             GpuBufferDesc {
@@ -186,7 +195,7 @@ fn texture_transfers(device: &mut ComBox<IRenderDeviceAbi>, resources: &ComArc<c
         )
         .into_result()
         .unwrap();
-    let mut queue = device.query_mut::<IRenderTransferAbi>().unwrap();
+    let mut queue = window.transfer().into_result().unwrap();
     let base = GpuTextureRegion {
         mip: 0,
         x: 0,
@@ -210,7 +219,7 @@ fn texture_transfers(device: &mut ComBox<IRenderDeviceAbi>, resources: &ComArc<c
     let pixels = queue.read_texture_result(texture.as_com_ref(), last, layout).into_result().unwrap();
     let buffer = queue.read_buffer_result(packed.as_com_ref(), 0, 7).into_result().unwrap();
     drop((source, texture, packed));
-    let mut completion = device.query_mut::<IRenderCompletionAbi>().unwrap();
+    let mut completion = window.completion().into_result().unwrap();
     for work in [&copy, &mips, &pack, &pixels, &buffer] {
         check_outcome(work, "texture transfer").unwrap();
         assert_eq!(completion.wait(work.as_com_ref(), 5_000_000_000).into_result(), Ok(GpuCompletion::Complete));
@@ -249,17 +258,24 @@ fn linked_window_and_graphics_share_reservation_but_not_input() {
     assert_eq!(attach().err(), Some(NC_E_DROPPED));
     assert!(!state.active.get());
     state.fail.set(false);
+    for boundary in [WindowAllocation::Owner, WindowAllocation::Report] {
+        FAIL_ALLOCATION.set(Some(boundary));
+        assert_eq!(attach().err(), Some(neocogi_com_sdk::NC_E_OUT_OF_MEMORY));
+        assert!(!state.active.get());
+        assert!(FAIL_ALLOCATION.get().is_none());
+    }
+    assert_eq!(state.released.get(), 2);
     let unused = attach().unwrap();
     check_outcome(&unused, "attach").unwrap();
     assert!(state.active.get());
     assert_eq!(graphics().take_device().into_result().err(), Some(PLATFORM_E_BUSY));
     assert_eq!(attach().unwrap().take_window().into_result().err(), Some(PLATFORM_E_BUSY));
-    assert_eq!(state.attempts.get(), 2);
+    assert_eq!(state.attempts.get(), 4);
     drop(unused);
     assert!(!state.active.get());
-    assert_eq!(state.released.get(), 1);
+    assert_eq!(state.released.get(), 3);
     let mut result = attach().unwrap();
-    let window = result.take_window().into_result().unwrap();
+    let window = Rc::new(result.take_window().into_result().unwrap());
     assert_eq!(result.take_window().into_result().err(), Some(RENDER_E_STATE));
     assert!(state.active.get());
     assert_eq!(host.register_input().into_result().err(), Some(PLATFORM_E_BUSY));
@@ -272,10 +288,33 @@ fn linked_window_and_graphics_share_reservation_but_not_input() {
     assert_eq!(window.poll(sink.as_com_ref()).into_result().unwrap(), PollStatus::Event);
     window.text_input(TextInputArea::None).into_result().unwrap();
     assert_eq!(state.ime.get(), Some(size));
-    crate::platform::tests::assert_no_bootstrap(&window.query().unwrap());
-    let mut retained = result.take_device().into_result().unwrap();
-    let first = retained.driver_identity().into_result().unwrap();
-    let report = retained.capabilities().into_result().unwrap();
+    drop(sink);
+    let mut window = Rc::try_unwrap(window).ok().unwrap();
+    let original = window.as_raw().object;
+    let address = window.device().into_result().unwrap().as_raw().object;
+    assert_ne!(address, original);
+    let first = window.device().into_result().unwrap().driver_identity().into_result().unwrap();
+    // Each failed consuming query must restore the identical owner. Only
+    // a scoped window method can lend one of the device's six interfaces.
+    macro_rules! projection {
+        ($name:ident,$interface:ty) => {{
+            let (status, owner) = window.query::<$interface>().err().unwrap();
+            assert_eq!(status, NC_E_NOINTERFACE);
+            assert_eq!(owner.as_raw().object, original);
+            window = owner;
+            assert_eq!(window.query_mut::<$interface>().err(), Some(NC_E_NOINTERFACE));
+            let view = window.$name().into_result().unwrap();
+            assert_eq!(view.as_raw().object, address);
+            assert_eq!(identity(&view.driver_identity().into_result().unwrap()), identity(&first));
+        }};
+    }
+    projection!(device, IRenderDeviceAbi);
+    projection!(host, IRenderHostAbi);
+    projection!(encoder, IRenderEncoderAbi);
+    projection!(targets, IRenderTargetsAbi);
+    projection!(transfer, IRenderTransferAbi);
+    projection!(completion, IRenderCompletionAbi);
+    let report = window.device().into_result().unwrap().capabilities().into_result().unwrap();
     let side = report.limits().into_result().unwrap().max_2d;
     assert!(side >= 2048);
     // Insert work through the linked COM entry point and keep an old receipt
@@ -284,24 +323,33 @@ fn linked_window_and_graphics_share_reservation_but_not_input() {
     use crate::render::abi::{GpuCompletion, RENDER_E_BUSY, RENDER_E_OWNER};
     let fence_support = report.feature(GpuFeature::Fence).into_result().unwrap();
     use crate::render::abi::IRenderEncoderAbi;
-    let address = retained.as_raw().object;
     let support = report.feature(GpuFeature::BufferMapping).into_result().unwrap();
-    let extent = retained.extent().into_result().unwrap();
+    let extent = window.device().into_result().unwrap().extent().into_result().unwrap();
+    assert_ne!(extent.as_raw().object, address);
+    assert_eq!(identity(&extent.driver_identity().into_result().unwrap()), identity(&first));
     assert!(extent.query::<IRenderEncoderAbi>().is_err());
     assert!(extent.query::<IRenderTransferAbi>().is_err());
     assert_eq!(report.feature(GpuFeature::BufferCopy).into_result().unwrap(), support);
     assert_eq!(report.feature(GpuFeature::TextureCopy).into_result().unwrap(), support);
-    drop(extent);
     {
         assert_eq!(support, GpuSupport::Emulated);
-        let projection = retained.query_mut::<IRenderEncoderAbi>().unwrap();
+        let projection = window.encoder().into_result().unwrap();
         assert_eq!(projection.as_raw().object, address);
         assert_eq!(identity(&first), identity(&projection.driver_identity().into_result().unwrap()));
         // Map and read through the same borrowed encoder on this device.
         use crate::render::abi::{GpuBufferDesc, GpuInvalidate, GpuMapInfo, GpuMapMode, RenderSurfaceDesc};
         use neocogi_com_sdk::{NcCopyFromBufferOffset, NcOutputBuffer};
-        let target = retained.create_surface(RenderSurfaceDesc::Framebuffer).into_result().unwrap();
-        let group = retained
+        let target = window
+            .device()
+            .into_result()
+            .unwrap()
+            .create_surface(RenderSurfaceDesc::Framebuffer)
+            .into_result()
+            .unwrap();
+        let group = window
+            .device()
+            .into_result()
+            .unwrap()
             .create_group(
                 crate::render::abi::RenderGroupLimits { transfer_bytes: 64, ..Default::default() },
                 target.as_com_ref(),
@@ -313,7 +361,10 @@ fn linked_window_and_graphics_share_reservation_but_not_input() {
             .into_result()
             .unwrap();
         let resources = group.resources().into_result().unwrap();
-        let mut buffer = retained
+        let mut buffer = window
+            .device()
+            .into_result()
+            .unwrap()
             .create_buffer(
                 resources.as_com_ref(),
                 GpuBufferDesc {
@@ -325,7 +376,7 @@ fn linked_window_and_graphics_share_reservation_but_not_input() {
             )
             .into_result()
             .unwrap();
-        let mut encoder = retained.query_mut::<IRenderEncoderAbi>().unwrap();
+        let mut encoder = window.encoder().into_result().unwrap();
         for value in 1..=3 {
             let info = GpuMapInfo {
                 offset: 4,
@@ -346,7 +397,7 @@ fn linked_window_and_graphics_share_reservation_but_not_input() {
             encoder.read_buffer(buffer.as_com_ref(), bytes.output(5, 5)).into_result().unwrap();
             assert_eq!(bytes.as_slice(), &[0, value, value, value, 0]);
         }
-        texture_transfers(&mut retained, &resources);
+        texture_transfers(&mut window, &resources);
         // Submit an unaligned copy and a disjoint self-copy through the
         // selected physical device. Retiring the input cannot affect the read.
         use crate::render::abi::{GpuBufferCopy, GpuCompletion};
@@ -355,11 +406,14 @@ fn linked_window_and_graphics_share_reservation_but_not_input() {
             usage: GpuBufferUsage::COPY_DST | GpuBufferUsage::COPY_SRC | GpuBufferUsage::VERTEX | GpuBufferUsage::UNIFORM,
             update: GpuBufferUpdate::Device,
         };
-        let mut dst = retained
+        let mut dst = window
+            .device()
+            .into_result()
+            .unwrap()
             .create_buffer(resources.as_com_ref(), desc, neocogi_com_sdk::ComOption::None)
             .into_result()
             .unwrap();
-        let mut transfer = retained.query_mut::<IRenderTransferAbi>().unwrap();
+        let mut transfer = window.transfer().into_result().unwrap();
         assert_eq!(transfer.as_raw().object, address);
         let first = transfer
             .copy_buffer_result(
@@ -386,7 +440,7 @@ fn linked_window_and_graphics_share_reservation_but_not_input() {
             .unwrap();
         let read = transfer.read_buffer_result(dst.as_com_ref(), 0, 13).into_result().unwrap();
         drop((dst, buffer, group));
-        let mut completion = retained.query_mut::<IRenderCompletionAbi>().unwrap();
+        let mut completion = window.completion().into_result().unwrap();
         for work in [&first, &second, &read] {
             check_outcome(work, "linear transfer").unwrap();
             assert_eq!(completion.wait(work.as_com_ref(), 5_000_000_000).into_result(), Ok(GpuCompletion::Complete));
@@ -397,7 +451,10 @@ fn linked_window_and_graphics_share_reservation_but_not_input() {
 
         // Only two versions fit. A retired native owner must refund its
         // charge before the next copy, including after a full rotation.
-        let tight = retained
+        let tight = window
+            .device()
+            .into_result()
+            .unwrap()
             .create_group(
                 crate::render::abi::RenderGroupLimits {
                     live_bytes: 16,
@@ -413,13 +470,17 @@ fn linked_window_and_graphics_share_reservation_but_not_input() {
             .into_result()
             .unwrap();
         let factory = tight.resources().into_result().unwrap();
-        let mut small = retained
+        let mut small = window
+            .device()
+            .into_result()
+            .unwrap()
             .create_buffer(factory.as_com_ref(), GpuBufferDesc { byte_len: 8, ..desc }, neocogi_com_sdk::ComOption::None)
             .into_result()
             .unwrap();
         for _ in 0..9 {
-            let copy = retained
-                .query_mut::<IRenderTransferAbi>()
+            let copy = window
+                .transfer()
+                .into_result()
                 .unwrap()
                 .copy_within_buffer_result(
                     small.as_com_mut(),
@@ -432,14 +493,14 @@ fn linked_window_and_graphics_share_reservation_but_not_input() {
                 .into_result()
                 .unwrap();
             check_outcome(&copy, "bounded self-copy").unwrap();
-            let mut queue = retained.query_mut::<IRenderCompletionAbi>().unwrap();
+            let mut queue = window.completion().into_result().unwrap();
             assert_eq!(queue.wait(copy.as_com_ref(), 5_000_000_000).into_result(), Ok(GpuCompletion::Complete));
-            check_outcome(&retained.maintain_result().into_result().unwrap(), "retire copy").unwrap();
+            check_outcome(&window.device().into_result().unwrap().maintain_result().into_result().unwrap(), "retire copy").unwrap();
         }
     }
     let fence = {
         assert_eq!(fence_support, GpuSupport::Native);
-        let mut queue = retained.query_mut::<IRenderCompletionAbi>().unwrap();
+        let mut queue = window.completion().into_result().unwrap();
         assert_eq!(address, queue.as_raw().object);
         let fence = queue.fence_result().into_result().unwrap();
         assert_eq!(fence.status().into_result(), Ok(neocogi_com_sdk::NC_OK.code()));
@@ -453,12 +514,12 @@ fn linked_window_and_graphics_share_reservation_but_not_input() {
         drop(queue.fence_result().into_result().unwrap());
         fence
     };
-    retained.maintain_result().into_result().unwrap();
-    drop((sink, window));
-    assert!(!state.active.get());
-    assert_eq!(state.released.get(), 2);
+    window.device().into_result().unwrap().maintain_result().into_result().unwrap();
     assert_eq!(graphics().take_device().into_result().err(), Some(PLATFORM_E_BUSY));
-    drop(retained);
+    drop(window);
+    assert!(!state.active.get());
+    assert_eq!(state.released.get(), 4);
+    assert_eq!(extent.size().into_result().err(), Some(neocogi_com_sdk::NC_E_DROPPED));
     // A capability export remains readable and does not reserve the drawable.
     assert_eq!(report.limits().into_result().unwrap().max_2d, side);
     let endpoint = graphics().take_device().into_result().unwrap();
@@ -470,7 +531,7 @@ fn linked_window_and_graphics_share_reservation_but_not_input() {
     assert_ne!(identity(&first), identity(&endpoint.driver_identity().into_result().unwrap()));
     assert!(endpoint.query_ref::<IPlatformWindowAbi>().is_err());
     assert!(endpoint.query_ref::<IHostWindowAbi>().is_err());
-    assert_eq!(state.attempts.get(), 4);
+    assert_eq!(state.attempts.get(), 6);
     assert!(root.host.borrow().is_none());
     let weak = source.downgrade();
     drop((source, host, root, physical));

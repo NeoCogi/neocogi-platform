@@ -67,11 +67,7 @@ fn large_finite_camera_frame_retains_native_triangle_coverage() {
     let _runtime = neocogi_com_host::initialize_runtime();
     let (lighting, atlas_size, atlas_pixels) = camera_lighting(Background::Hidden);
     let native = neocogi_platform_examples::sdk::platform::testing::window("finite glTF camera", Size { width: 64, height: 64 }).unwrap();
-    let mut target = Target::new(WindowParts {
-        window: native.window,
-        device: native.device,
-    })
-    .unwrap();
+    let mut target = Target::new(native.window).unwrap();
     let size = target.window.size().into_result().unwrap();
     assert_eq!(size.width, size.height);
     let coverage = [(1, 1.0), (2, 2e36)].map(|(invocation, scale)| {
@@ -80,7 +76,7 @@ fn large_finite_camera_frame_retains_native_triangle_coverage() {
         assert!(radius.is_finite() && center.iter().all(|value| value.is_finite()));
         let camera = Camera::new(center, radius, size);
         let mut graphics = Graphics::new(
-            target.device.query_mut().unwrap(),
+            target.window.encoder().into_result().unwrap(),
             &scene,
             prepare_materials(&scene).unwrap(),
             atlas_size,
@@ -89,7 +85,7 @@ fn large_finite_camera_frame_retains_native_triangle_coverage() {
         )
         .unwrap();
         target.render(&mut graphics, &camera, 0., &lighting, invocation).unwrap();
-        let pixels = native.probe.pixels(&mut target.device).unwrap();
+        let pixels = native.probe.pixels(target.window.device().into_result().unwrap()).unwrap();
         assert_eq!(pixels.len(), (size.width * size.height * 4) as usize);
         let offset = ((size.height / 2 * size.width + size.width / 2) * 4) as usize;
         assert!(pixels[offset] > 180, "scale {scale:e} center pixel {:?}", &pixels[offset..offset + 4]);
@@ -109,11 +105,7 @@ fn indexed_camera_reset_keeps_the_mesh_visible() {
     let (lighting, atlas_size, atlas_pixels) = camera_lighting(Background::Hidden);
     for requested in [Size { width: 960, height: 720 }, Size { width: 8, height: 1024 }] {
         let native = neocogi_platform_examples::sdk::platform::testing::window("indexed glTF camera", requested).unwrap();
-        let mut target = Target::new(WindowParts {
-            window: native.window,
-            device: native.device,
-        })
-        .unwrap();
+        let mut target = Target::new(native.window).unwrap();
         let size = target.window.size().into_result().unwrap();
         // A window manager can widen the request enough to hide the old 250-radius far-plane failure.
         if requested.width == 8 {
@@ -124,7 +116,7 @@ fn indexed_camera_reset_keeps_the_mesh_visible() {
         let scene = triangle_scene(Some([1., 0., 0.]), None, |_, doc, bytes| crate::triangle_asset::append_outlier(doc, bytes));
         let (center, radius) = scene.bounds();
         let mut graphics = Graphics::new(
-            target.device.query_mut().unwrap(),
+            target.window.encoder().into_result().unwrap(),
             &scene,
             prepare_materials(&scene).unwrap(),
             atlas_size,
@@ -135,7 +127,7 @@ fn indexed_camera_reset_keeps_the_mesh_visible() {
         let mut camera = Camera::new(center, radius, size);
         let mut draw = |camera: &Camera, invocation| {
             target.render(&mut graphics, camera, 0., &lighting, invocation).unwrap();
-            let pixels = native.probe.pixels(&mut target.device).unwrap();
+            let pixels = native.probe.pixels(target.window.device().into_result().unwrap()).unwrap();
             assert_eq!(pixels.len(), (size.width * size.height * 4) as usize);
             let offset = ((size.height / 2 * size.width + size.width / 2) * 4) as usize;
             let center = &pixels[offset..offset + 4];
@@ -182,16 +174,12 @@ fn unrepresentable_camera_frame_returns_owned_error_before_frame_entry() {
         assert!(radius.is_finite() && center.iter().all(|value| value.is_finite()));
         let (lighting, atlas_size, atlas_pixels) = camera_lighting(Background::Environment);
         let native = neocogi_platform_examples::sdk::platform::testing::window("out of range glTF camera", Size { width: 64, height: 64 }).unwrap();
-        let mut target = Target::new(WindowParts {
-            window: native.window,
-            device: native.device,
-        })
-        .unwrap();
+        let mut target = Target::new(native.window).unwrap();
         let size = target.window.size().into_result().unwrap();
         assert_eq!(size.width, size.height);
         let camera = Camera::new(center, radius, size);
         let mut graphics = Graphics::new(
-            target.device.query_mut().unwrap(),
+            target.window.encoder().into_result().unwrap(),
             &scene,
             prepare_materials(&scene).unwrap(),
             atlas_size,
@@ -200,7 +188,7 @@ fn unrepresentable_camera_frame_returns_owned_error_before_frame_entry() {
         )
         .unwrap();
 
-        target.device = observer::observe(target.device, FrameEntryProbe { entries: entries.clone() });
+        target.window = observer::observe(target.window, FrameEntryProbe { entries: entries.clone() });
         target.render(&mut graphics, &camera, 0., &lighting, 1).unwrap_err()
     };
     assert!(
@@ -234,11 +222,7 @@ fn rigid_mesh_facing_follows_sampled_world_orientation() {
     );
     let size = Size { width: 64, height: 64 };
     let native = neocogi_platform_examples::sdk::platform::testing::window("rigid glTF facing", size).unwrap();
-    let mut target = Target::new(WindowParts {
-        window: native.window,
-        device: native.device,
-    })
-    .unwrap();
+    let mut target = Target::new(native.window).unwrap();
     let normal = [1., 1., 1.];
     let mirror = [-1., 1., 1.];
     for (label, mesh_scale, ancestors, animated, reversed) in [
@@ -280,7 +264,7 @@ fn rigid_mesh_facing_follows_sampled_world_orientation() {
             }
         });
         let mut graphics = Graphics::new(
-            target.device.query_mut().unwrap(),
+            target.window.encoder().into_result().unwrap(),
             &scene,
             prepare_materials(&scene).unwrap(),
             atlas_size,
@@ -292,7 +276,7 @@ fn rigid_mesh_facing_follows_sampled_world_orientation() {
         let camera = Camera::new(center, radius, size);
         for (frame, seconds) in [0.25, 1.25].into_iter().take(if animated { 2 } else { 1 }).enumerate() {
             target.render(&mut graphics, &camera, seconds, &lighting, frame as u64 + 1).unwrap();
-            let pixels = native.probe.pixels(&mut target.device).unwrap();
+            let pixels = native.probe.pixels(target.window.device().into_result().unwrap()).unwrap();
             let offset = ((size.height / 2 * size.width + size.width / 2) * 4) as usize;
             let center = &pixels[offset..offset + 4];
             if reversed {
@@ -334,11 +318,7 @@ fn double_sided_materials_reverse_the_mapped_back_face_normal() {
     );
     let size = Size { width: 64, height: 64 };
     let native = neocogi_platform_examples::sdk::platform::testing::window("two-sided glTF material", size).unwrap();
-    let mut target = Target::new(WindowParts {
-        window: native.window,
-        device: native.device,
-    })
-    .unwrap();
+    let mut target = Target::new(native.window).unwrap();
     let mut render = |mirror: bool, reverse: bool, two_sided: bool, u: f32, v: f32, mapped: bool| {
         let scene = triangle_scene(None, None, |root, document, bytes| {
             if reverse {
@@ -374,7 +354,7 @@ fn double_sided_materials_reverse_the_mapped_back_face_normal() {
         let (center, radius) = scene.bounds();
         let camera = Camera::new(center, radius, size);
         let mut graphics = Graphics::new(
-            target.device.query_mut().unwrap(),
+            target.window.encoder().into_result().unwrap(),
             &scene,
             prepare_materials(&scene).unwrap(),
             atlas_size,
@@ -383,7 +363,7 @@ fn double_sided_materials_reverse_the_mapped_back_face_normal() {
         )
         .unwrap();
         target.render(&mut graphics, &camera, 0., &lighting, 1).unwrap();
-        native.probe.pixels(&mut target.device).unwrap()
+        native.probe.pixels(target.window.device().into_result().unwrap()).unwrap()
     };
     let center = |pixels: &[u8]| {
         let start = ((size.height / 2 * size.width + size.width / 2) * 4) as usize;
@@ -488,13 +468,9 @@ fn emissive_materials_render_their_factor_and_texture_independently_of_environme
     ] {
         let scene = emissive_scene(factor, pixel);
         let native = neocogi_platform_examples::sdk::platform::testing::window("emissive material regression", size).unwrap();
-        let mut target = Target::new(WindowParts {
-            window: native.window,
-            device: native.device,
-        })
-        .unwrap();
+        let mut target = Target::new(native.window).unwrap();
         let mut graphics = Graphics::new(
-            target.device.query_mut().unwrap(),
+            target.window.encoder().into_result().unwrap(),
             &scene,
             prepare_materials(&scene).unwrap(),
             atlas_size,
@@ -505,7 +481,7 @@ fn emissive_materials_render_their_factor_and_texture_independently_of_environme
         let (center, radius) = scene.bounds();
         let camera = Camera::new(center, radius, size);
         target.render(&mut graphics, &camera, 0., &lighting, 1).unwrap();
-        let pixels = native.probe.pixels(&mut target.device).unwrap();
+        let pixels = native.probe.pixels(target.window.device().into_result().unwrap()).unwrap();
         let offset = ((size.height / 2 * size.width + size.width / 2) * 4) as usize;
         results.push(<[u8; 4]>::try_from(&pixels[offset..offset + 4]).unwrap());
     }
@@ -635,11 +611,7 @@ fn normals_preserve_rotation_mirroring_and_skin_interpolation() {
     let _runtime = neocogi_com_host::initialize_runtime();
     let size = Size { width: 64, height: 64 };
     let native = neocogi_platform_examples::sdk::platform::testing::window("glTF normal transforms", size).unwrap();
-    let mut target = Target::new(WindowParts {
-        window: native.window,
-        device: native.device,
-    })
-    .unwrap();
+    let mut target = Target::new(native.window).unwrap();
     let vertex = include_str!("../../../viewer/implementation/src/viewer.sexp")
         .split_once("(struct Material")
         .unwrap()
@@ -654,7 +626,10 @@ fn normals_preserve_rotation_mirroring_and_skin_interpolation() {
     );
     let resources = target.resources.clone();
     let vs = target
-        .device
+        .window
+        .device()
+        .into_result()
+        .unwrap()
         .create_shader(
             resources.as_com_ref(),
             GpuShaderStage::Vertex,
@@ -663,7 +638,10 @@ fn normals_preserve_rotation_mirroring_and_skin_interpolation() {
         )
         .unwrap();
     let fs = target
-        .device
+        .window
+        .device()
+        .into_result()
+        .unwrap()
         .create_shader(
             resources.as_com_ref(),
             GpuShaderStage::Fragment,
@@ -672,6 +650,7 @@ fn normals_preserve_rotation_mirroring_and_skin_interpolation() {
         )
         .unwrap();
     let descriptor = PipelineDesc {
+        feedback_varyings: Default::default(),
         // Keep reflected geometry visible to compare the sign of its normal as well as its magnitude.
         state: GpuPipelineInfo {
             rasterization: GpuRasterizationState {
@@ -709,7 +688,10 @@ fn normals_preserve_rotation_mirroring_and_skin_interpolation() {
     .source()
     .unwrap();
     let pipeline = target
-        .device
+        .window
+        .device()
+        .into_result()
+        .unwrap()
         .create_pipeline(resources.as_com_ref(), descriptor.as_com_ref(), vs.as_com_ref(), fs.as_com_ref())
         .into_result()
         .unwrap();
@@ -752,7 +734,7 @@ fn normals_preserve_rotation_mirroring_and_skin_interpolation() {
         let mut vertices = Vec::new();
         primitive.vertices.iter().for_each(|vertex| scene::encode_vertex(vertex, &mut vertices));
         let vertices = buffer(
-            target.device.query_mut().unwrap(),
+            target.window.encoder().into_result().unwrap(),
             &resources,
             GpuBufferDesc {
                 byte_len: vertices.len() as u64,
@@ -763,7 +745,7 @@ fn normals_preserve_rotation_mirroring_and_skin_interpolation() {
         )
         .unwrap();
         let geometry = create_geometry(
-            &mut target.device.query_mut().unwrap(),
+            &mut target.window.encoder().into_result().unwrap(),
             resources.as_com_ref(),
             GpuGeometryDesc {
                 primitive: Default::default(),
@@ -782,7 +764,7 @@ fn normals_preserve_rotation_mirroring_and_skin_interpolation() {
         palette.into_iter().for_each(|matrix| matrix_bytes(&mut skin, matrix));
         skin.resize(MAX_JOINTS * 64, 0);
         let skin = buffer(
-            target.device.query_mut().unwrap(),
+            target.window.encoder().into_result().unwrap(),
             &resources,
             GpuBufferDesc {
                 byte_len: skin.len() as u64,
@@ -798,7 +780,7 @@ fn normals_preserve_rotation_mirroring_and_skin_interpolation() {
             [projection, 0., 0., 0., 0., projection, 0., 0., 0., 0., projection, 0., 0., 0., 0., 1.],
         );
         let frame = buffer(
-            target.device.query_mut().unwrap(),
+            target.window.encoder().into_result().unwrap(),
             &resources,
             GpuBufferDesc {
                 byte_len: frame.len() as u64,
@@ -820,7 +802,7 @@ fn normals_preserve_rotation_mirroring_and_skin_interpolation() {
                 encoder.draw_geometry(view.as_com_mut(), geometry.as_com_ref(), 0, 1).into_result()
             })
             .unwrap();
-        let pixels = native.probe.pixels(&mut target.device).unwrap();
+        let pixels = native.probe.pixels(target.window.device().into_result().unwrap()).unwrap();
         let actual = &pixels[offset..offset + 4];
         assert!(
             actual.iter().zip(expected).all(|(&actual, expected)| actual.abs_diff(expected) <= 1),
@@ -848,14 +830,10 @@ fn models_render_animate_and_respond_to_arcball_pan_zoom() {
     for model in ["DamagedHelmet", "BrainStem"] {
         let scene = Scene::load(&PathBuf::from(env!("CARGO_MANIFEST_DIR")).join(format!("gltf/assets/{model}.glb"))).unwrap();
         let native = neocogi_platform_examples::sdk::platform::testing::window(model, SIZE).unwrap();
-        let mut target = Target::new(WindowParts {
-            window: native.window,
-            device: native.device,
-        })
-        .unwrap();
-        let window = target.window.clone();
+        let mut target = Target::new(native.window).unwrap();
+        let window = target.window.device().into_result().unwrap().extent().into_result().unwrap();
         let mut graphics = Graphics::new(
-            target.device.query_mut().unwrap(),
+            target.window.encoder().into_result().unwrap(),
             &scene,
             prepare_materials(&scene).unwrap(),
             atlas_size,
@@ -869,7 +847,7 @@ fn models_render_animate_and_respond_to_arcball_pan_zoom() {
         let mut draw = |camera: &Camera, lighting: &Lighting, time: f32| {
             invocation += 1;
             target.render(&mut graphics, camera, time, lighting, invocation).unwrap();
-            native.probe.pixels(&mut target.device).unwrap()
+            native.probe.pixels(target.window.device().into_result().unwrap()).unwrap()
         };
         lighting.background = Background::Hidden;
         let initial = draw(&camera, &lighting, 0.);
@@ -970,7 +948,7 @@ fn models_render_animate_and_respond_to_arcball_pan_zoom() {
                     graphics.record_sky(encoder.as_com_mut(), &camera, view)
                 })
                 .unwrap();
-            native.probe.pixels(&mut target.device).unwrap()
+            native.probe.pixels(target.window.device().into_result().unwrap()).unwrap()
         };
         let sky = sky_only(&camera);
         camera.input(UiInput::Down {
@@ -995,11 +973,7 @@ fn models_render_animate_and_respond_to_arcball_pan_zoom() {
 #[cfg(all(feature = "test-support", feature = "glow"))]
 fn hdr_interpolation_probe() {
     let native = neocogi_platform_examples::sdk::platform::testing::window("RGBE interpolation", SIZE).unwrap();
-    let mut target = Target::new(WindowParts {
-        window: native.window,
-        device: native.device,
-    })
-    .unwrap();
+    let mut target = Target::new(native.window).unwrap();
     let region = environment::Region { x: 0, y: 0, width: 2, height: 1 };
     let data = Environment {
         width: 2,
@@ -1008,14 +982,17 @@ fn hdr_interpolation_probe() {
         regions: [region; environment::REGION_COUNT],
     };
     let image = texture(
-        target.device.query_mut().unwrap(),
+        target.window.encoder().into_result().unwrap(),
         &target.resources,
         Size { width: 2, height: 1 },
         data.pixels.clone(),
     )
     .unwrap();
     let sampler = target
-        .device
+        .window
+        .device()
+        .into_result()
+        .unwrap()
         .create_sampler(target.resources.as_com_ref(), GpuSamplerDesc::default())
         .into_result()
         .unwrap();
@@ -1026,7 +1003,10 @@ fn hdr_interpolation_probe() {
 "#,
     ).into_bytes());
     let vs = target
-        .device
+        .window
+        .device()
+        .into_result()
+        .unwrap()
         .create_shader(
             target.resources.as_com_ref(),
             GpuShaderStage::Vertex,
@@ -1035,7 +1015,10 @@ fn hdr_interpolation_probe() {
         )
         .unwrap();
     let fs = target
-        .device
+        .window
+        .device()
+        .into_result()
+        .unwrap()
         .create_shader(
             target.resources.as_com_ref(),
             GpuShaderStage::Fragment,
@@ -1061,7 +1044,10 @@ fn hdr_interpolation_probe() {
     .source()
     .unwrap();
     let pipeline = target
-        .device
+        .window
+        .device()
+        .into_result()
+        .unwrap()
         .create_pipeline(target.resources.as_com_ref(), description.as_com_ref(), vs.as_com_ref(), fs.as_com_ref())
         .into_result()
         .unwrap();
@@ -1099,7 +1085,7 @@ fn hdr_interpolation_probe() {
             encoder.draw(view.as_com_mut(), 3, 1, 0).into_result()
         })
         .unwrap();
-    let pixels = native.probe.pixels(&mut target.device).unwrap();
+    let pixels = native.probe.pixels(target.window.device().into_result().unwrap()).unwrap();
     let offset = ((SIZE.height / 2 * SIZE.width + SIZE.width / 2) * 4) as usize;
     assert!(
         (i32::from(pixels[offset]) - 143).abs() <= 1,
@@ -1109,23 +1095,23 @@ fn hdr_interpolation_probe() {
     assert_eq!(&pixels[offset + 1..offset + 4], &[0, 0, 255]);
 }
 
-/// The application's rendered-scene error keeps native detail after all target owners drop.
+/// Texture admission happens during setup. Its owned error survives closing the entire window.
 #[cfg(all(feature = "test-support", feature = "glow"))]
 #[test]
 #[ignore = "requires native SDL GL; SDL_VIDEODRIVER=offscreen is sufficient"]
-fn scene_render_failure_keeps_native_texture_reason_after_target_destruction() {
+fn oversized_scene_texture_is_rejected_before_drawing_and_keeps_its_error() {
     let _native = NATIVE_SESSION.lock().expect("previous native viewer case panicked");
     let error = {
         let mut scene = emissive_scene(Some([1., 0., 0.]), Some([255; 4]));
         // The atlas fits the logical byte quota, but exceeds the tested native
-        // maximum width. This is the failure that the former root lookup lost.
+        // maximum width. No invalid texture should reach the first submission.
         scene.images[0] = scene::Image {
             width: 32769,
             height: 1,
             pixels: vec![255; 32769 * 4],
         };
         let region = environment::Region { x: 0, y: 0, width: 1, height: 1 };
-        let (lighting, atlas_size, atlas_pixels) = Lighting::prepare(
+        let (_lighting, atlas_size, atlas_pixels) = Lighting::prepare(
             Environment {
                 width: 1,
                 height: 1,
@@ -1137,27 +1123,20 @@ fn scene_render_failure_keeps_native_texture_reason_after_target_destruction() {
             Background::Hidden,
         );
         let native = neocogi_platform_examples::sdk::platform::testing::window("retained scene error", SIZE).unwrap();
-        let mut target = Target::new(WindowParts {
-            window: native.window,
-            device: native.device,
-        })
-        .unwrap();
-        let mut graphics = Graphics::new(
-            target.device.query_mut().unwrap(),
+        let mut target = Target::new(native.window).unwrap();
+        Graphics::new(
+            target.window.encoder().into_result().unwrap(),
             &scene,
             prepare_materials(&scene).unwrap(),
             atlas_size,
             atlas_pixels,
             &target.resources,
         )
-        .unwrap();
-        let (center, radius) = scene.bounds();
-        let camera = Camera::new(center, radius, SIZE);
-        target.render(&mut graphics, &camera, 0., &lighting, 1).unwrap_err()
+        .err()
+        .expect("oversized atlas must fail during resource creation")
     };
-    assert_eq!(error.status, RENDER_E_BACKEND);
-    let displayed = format!("DamagedHelmet: {error}");
-    assert!(displayed.contains("texture 32770x2 exceeds native dimension limit"), "{displayed}");
+    assert_eq!(error.status, NC_E_OUT_OF_RANGE);
+    assert!(error.message.contains("NC_E_OUT_OF_RANGE"), "{error}");
 }
 
 /// Upload bytes have the documented stride and little-endian joint/matrix offsets.
@@ -1309,11 +1288,7 @@ fn small_models_keep_the_same_pixel_coverage_after_reset_and_zoom() {
     let (lighting, atlas_size, atlas_pixels) = camera_lighting(Background::Hidden);
     for requested in [Size { width: 48, height: 96 }, Size { width: 64, height: 64 }, Size { width: 96, height: 48 }] {
         let native = neocogi_platform_examples::sdk::platform::testing::window("scale fit", requested).unwrap();
-        let mut target = Target::new(WindowParts {
-            window: native.window,
-            device: native.device,
-        })
-        .unwrap();
+        let mut target = Target::new(native.window).unwrap();
         let size = target.window.size().into_result().unwrap();
         assert_eq!(size.width.cmp(&size.height), requested.width.cmp(&requested.height));
         let mut baseline = [None, None, None];
@@ -1344,7 +1319,7 @@ fn small_models_keep_the_same_pixel_coverage_after_reset_and_zoom() {
                 assert!(radius > 0. && radius.is_finite(), "{scale:e} {source:?}");
                 let mut camera = Camera::new(center, radius, size);
                 let mut graphics = Graphics::new(
-                    target.device.query_mut().unwrap(),
+                    target.window.encoder().into_result().unwrap(),
                     &scene,
                     prepare_materials(&scene).unwrap(),
                     atlas_size,
@@ -1363,7 +1338,7 @@ fn small_models_keep_the_same_pixel_coverage_after_reset_and_zoom() {
                     }
                     assert!(camera.frame().is_ok());
                     target.render(&mut graphics, &camera, 0., &lighting, (state + 1) as u64).unwrap();
-                    let pixels = native.probe.pixels(&mut target.device).unwrap();
+                    let pixels = native.probe.pixels(target.window.device().into_result().unwrap()).unwrap();
                     let coverage = pixels.as_chunks::<4>().0.iter().filter(|pixel| pixel[0] > 180 && pixel[1] < 80).count();
                     assert!(coverage > 0, "{scale:e} {source:?} {size:?} {state}");
                     if state == 0 {

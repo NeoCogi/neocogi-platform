@@ -171,20 +171,19 @@ fn framebuffer_group(
 fn native_order_ownership_reentry_and_final_release() {
     let _session = native_session();
     let platform = PlatformObject::new();
-    let (native, mut device) = platform.window("COM GPU acceptance", SIZE).unwrap();
+    let mut native = platform.window("COM GPU acceptance", SIZE).unwrap();
     // SAFETY: this fixture called the built-in constructor in this binary.
-    let probe = unsafe { testing::NativeProbe::observe(&mut device) };
+    let probe = unsafe { testing::NativeProbe::observe(&mut native.device) };
+    let input_route = (native.sdl().window.clone(), native.sdl().host.clone());
+    let window = Rc::new(ComBox::<IPlatformWindowAbi>::new(native));
+    assert_no_bootstrap(&window.clipboard().into_result().unwrap().query().unwrap());
+    input_delivery(&window, input_route);
+    let mut window = Rc::try_unwrap(window).ok().unwrap();
+    assert!(window.query_mut::<IRenderDeviceAbi>().is_err());
+    let mut device = window.device().into_result().unwrap();
     let extent = device.extent().into_result().unwrap();
     assert_no_bootstrap(&extent.query().unwrap());
     assert!(extent.query::<IPlatformWindowAbi>().is_err());
-    assert!(device.query_ref::<IPlatformWindowAbi>().is_err());
-    let input_route = (native.sdl().window.clone(), native.sdl().host.clone());
-    let unknown = ComArc::<IUnknown>::new(native);
-    assert_no_bootstrap(&unknown);
-    let window: ComArc<IPlatformWindowAbi> = unknown.query().unwrap();
-    assert_no_bootstrap(&window.clipboard().into_result().unwrap().query().unwrap());
-    drop(window);
-    input_delivery(&unknown, input_route);
     let controller = framebuffer_group(&mut device, Default::default(), Default::default());
     let resources = controller.resources().into_result().unwrap();
     let driver = device.driver_identity().into_result().unwrap();
@@ -222,20 +221,21 @@ fn native_order_ownership_reentry_and_final_release() {
     device.render_window(info(), stream.as_com_ref()).map_err(|error| error.status).unwrap();
     assert_eq!(input.reentries.get(), 1);
     {
-        assert!(!probe.contains_image(&mut device, spare_key));
-        assert!(probe.local(&mut device).unwrap().prepared_is_empty());
+        assert!(!probe.contains_image(device.as_com_mut(), spare_key));
+        assert!(probe.local(device.as_com_mut()).unwrap().prepared_is_empty());
         #[cfg(feature = "glow")]
         {
-            let pixels = probe.pixels(&mut device).unwrap();
+            let pixels = probe.pixels(device.as_com_mut()).unwrap();
             assert_eq!(&pixels[(32 * 64 + 32) * 4..][..4], &[0, 0, 255, 255]);
             assert_eq!(&pixels[(2 * 64 + 2) * 4..][..4], &[0, 255, 0, 255]);
         }
     }
     // The foreign scene has a valid ABI but belongs to a different native window/context.
-    let (foreign, mut other) = platform.window("COM foreign resource owner", SIZE).unwrap();
+    let mut foreign = platform.window("COM foreign resource owner", SIZE).unwrap();
     // SAFETY: the same direct constructor created this second native device.
-    let foreign_device = unsafe { testing::NativeProbe::observe(&mut other) };
-    assert!(probe.local(&mut other).is_err());
+    let foreign_device = unsafe { testing::NativeProbe::observe(&mut foreign.device) };
+    let mut other = foreign.device().into_result().unwrap();
+    assert!(probe.local(other.as_com_mut()).is_err());
     let foreign_controller = framebuffer_group(&mut other, Default::default(), Default::default());
     let foreign_resources = foreign_controller.resources().into_result().unwrap();
     let foreign_block = graphics(&foreign_resources, &mut other, RenderViewRoot { local: root, target: root });
@@ -263,7 +263,7 @@ fn native_order_ownership_reentry_and_final_release() {
     let failure = check_outcome(&failure, "render").unwrap_err();
     assert_eq!(failure.status, RENDER_E_OWNER);
     assert!(failure.message.contains("frame preparation"));
-    drop(foreign_stream);
+    // Hold the foreign block across its device teardown.
     // A failed frame must not poison the next explicit native submission.
     device.render_window(info(), stream.as_com_ref()).map_err(|error| error.status).unwrap();
     // Replaying sealed data and replacing it with another immutable block must keep ordering
@@ -277,15 +277,88 @@ fn native_order_ownership_reentry_and_final_release() {
     for _ in 0..3 {
         device.render_window(info(), stream.as_com_ref()).map_err(|error| error.status).unwrap();
     }
-    drop((foreign_resources, foreign_controller, other, foreign));
+    assert_ne!(identity(&driver), identity(&other.driver_identity().into_result().unwrap()));
+    // Leave the second window with pending capture work, an untaken texture
+    // and a partially written map. The original window remains usable.
+    use neocogi_com_sdk::ComOption;
+    let mut untaken = other.create_image_result(Size { width: 1, height: 1 }, ComOption::None).into_result().unwrap();
+    check_outcome(&untaken, "image").unwrap();
+    let target = other.create_surface(RenderSurfaceDesc::Framebuffer).into_result().unwrap();
+    let mut buffer = other
+        .create_buffer(
+            foreign_resources.as_com_ref(),
+            GpuBufferDesc {
+                byte_len: 16,
+                usage: GpuBufferUsage::UNIFORM,
+                update: GpuBufferUpdate::Dynamic,
+            },
+            ComOption::None,
+        )
+        .into_result()
+        .unwrap();
+    let supported = foreign
+        .targets()
+        .into_result()
+        .unwrap()
+        .target_info(target.as_com_ref())
+        .into_result()
+        .unwrap()
+        .window_capture;
+    let mut other = foreign.device().into_result().unwrap();
+    let mut map = other
+        .begin_map(
+            buffer.as_com_mut(),
+            GpuMapInfo {
+                offset: 0,
+                byte_len: 16,
+                mode: GpuMapMode::Write,
+                invalidate: GpuInvalidate::Preserve,
+                explicit_flush: false,
+                unsynchronized: true,
+            },
+        )
+        .into_result()
+        .unwrap();
+    other
+        .write_map(map.as_com_mut(), NcCopyFromBufferOffset::new(0, &[42; 4]))
+        .into_result()
+        .unwrap();
+    let capture = if supported == GpuSupport::Unsupported {
+        ComOption::None
+    } else {
+        ComOption::Some(Rect { x: 0, y: 0, width: 2, height: 2 })
+    };
+    let submission = other
+        .submit_window_result(GpuPassInfo::window(SIZE, 1, 1, [0.; 4]), foreign_stream.as_com_ref(), capture)
+        .into_result()
+        .unwrap();
+    check_outcome(&submission, "submit").unwrap();
+    drop(foreign);
     assert!(!foreign_device.is_alive());
-    drop((stream, input, resources, controller, device, unknown, platform));
+    assert!(!foreign_device.native_alive());
+    assert_eq!(
+        window.completion().into_result().unwrap().poll(submission.as_com_ref()).into_result(),
+        Err(RENDER_E_OWNER)
+    );
+    let mut device = window.device().into_result().unwrap();
+    assert_eq!(device.cancel_map(map.as_com_mut()).into_result(), Err(RENDER_E_OWNER));
+    let stale = untaken.take_texture().into_result().unwrap();
+    assert_eq!(stale.size().into_result().unwrap(), Size { width: 1, height: 1 });
+    drop((map, buffer, target, submission, stale));
+    // A stale block cannot be replayed or disturb the surviving context.
+    let failure = device.render_window(info(), foreign_stream.as_com_ref()).unwrap_err();
+    assert_eq!(failure.status, RENDER_E_OWNER);
+    drop((foreign_resources, foreign_controller, foreign_stream));
+    device.render_window(info(), stream.as_com_ref()).unwrap();
+    let open = device.begin_frame().into_result().unwrap();
+    drop((window, platform));
     assert!(!probe.is_alive());
     assert!(!probe.native_alive());
-    assert_eq!(background.size().into_result().unwrap(),Size{width:1,height:1});
+    assert_eq!(background.size().into_result().unwrap(), Size { width: 1, height: 1 });
     assert_eq!(identity(&driver), identity(&background.driver_identity().into_result().unwrap()));
     assert_eq!(identity(&driver), identity(&extent.driver_identity().into_result().unwrap()));
-    drop((background, extent));
+    assert_eq!(extent.size().into_result().err(), Some(neocogi_com_sdk::NC_E_DROPPED));
+    drop((stream, background, open, input, resources, controller, extent));
     assert!(!probe.native_alive());
 }
 
@@ -293,7 +366,7 @@ fn native_order_ownership_reentry_and_final_release() {
 /// Concrete destination observes delivery, optionally reentering the same native window once.
 struct InputProbe {
     /// Reentry target belongs to this short-lived test sink, never to a platform registration.
-    window: Option<ComArc<IPlatformWindowAbi>>,
+    window: Option<Rc<ComBox<IPlatformWindowAbi>>>,
     /// A harmless destination allows nested polling without giving the probe a reference to itself.
     empty: Option<ComArc<IInputSinkAbi>>,
     /// Copied attempted inputs remain visible after the sink is released.
@@ -316,8 +389,7 @@ impl IInputSink for InputProbe {
     }
 }
 /// Runs inside the existing single SDL/GPU test thread; no parallel native event pump is constructed.
-fn input_delivery(unknown: &ComArc<IUnknown>, (native, host): (sdl2::video::Window, Rc<NativeHost>)) {
-    let window: ComArc<IPlatformWindowAbi> = unknown.query().unwrap();
+fn input_delivery(window: &Rc<ComBox<IPlatformWindowAbi>>, (native, host): (sdl2::video::Window, Rc<NativeHost>)) {
     let received = Rc::new(RefCell::new(Vec::new()));
     let empty: ComArc<IInputSinkAbi> = ComArc::new(InputProbe {
         window: None,
@@ -427,7 +499,8 @@ impl IGpuDataSource for InitialSource {
 fn ordinary_image_source_reentry_cannot_acquire_the_native_renderer() {
     let _session = native_session();
     let platform = PlatformObject::new();
-    let (_window, mut device) = platform.window("initial source", SIZE).unwrap();
+    let mut window = platform.window("initial source", SIZE).unwrap();
+    let mut device = window.device().into_result().unwrap();
     let empty: ComArc<IRenderStreamAbi> = ComArc::new(Empty);
     let calls = Rc::new(Cell::new(0));
     let source: ComArc<IGpuDataSourceAbi> = ComArc::new(InitialSource {
@@ -440,4 +513,21 @@ fn ordinary_image_source_reentry_cannot_acquire_the_native_renderer() {
     assert!(calls.get() > 0);
     assert_eq!(image.size().into_result().unwrap(), Size { width: 1, height: 1 });
     device.render_window(RenderInfo { block_count: 0, ..info() }, empty.as_com_ref()).unwrap();
+}
+
+/// The former split API must fail at root interface selection before any
+/// window factory or backend code can be called.
+#[test]
+fn split_window_abi_is_rejected_before_activation() {
+    use neocogi_com_sdk::ComInterface;
+    const PREVIOUS: [u8; 32] = [
+        0x0d, 0x3f, 0x44, 0x3e, 0xa3, 0x46, 0x22, 0xc3, 0xab, 0x49, 0xb6, 0x5b, 0x96, 0x3b, 0x16, 0xd6, 0x88, 0x99, 0x22, 0x3c, 0x44, 0x53, 0x7f, 0x3c, 0x62,
+        0xac, 0xb7, 0x9d, 0x61, 0x34, 0x8e, 0xed,
+    ];
+    let root: ComArc<PlatformAbi> = ComArc::new(PlatformObject::new());
+    assert_eq!(
+        root.supports_interface_bytes(PlatformAbi::INTERFACE_ID.iid, &PREVIOUS),
+        Err(neocogi_com_sdk::NC_E_ABI_VERSION)
+    );
+    assert!(root.supports_interface_id(&PlatformAbi::INTERFACE_ID).is_ok());
 }

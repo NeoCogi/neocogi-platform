@@ -6,9 +6,9 @@
 use super::*;
 use crate::{
     gpu::attachment::OpenError,
-    render::{backend::abi::*, platform::assembly::*, shader::ir::IShaderWriterV2Abi},
+    render::{backend::abi::*, platform::assembly::*},
 };
-use neocogi_com_sdk::{ComBox, SharedBorrow, NC_E_NOINTERFACE};
+use neocogi_com_sdk::{ComBox, SharedBorrow, ComInterface};
 
 #[cfg(feature = "glow")]
 pub mod egl;
@@ -98,10 +98,10 @@ impl IWindowAttachmentFactory for Factory {
             let owner = host.try_retain()?;
             // SAFETY: the calling entry point vouches for this retained host.
             let result = match unsafe { assemble(&self.services, owner) } {
-                Ok((window, device)) => Ok(WindowParts { window: ComArc::try_new(window)?, device }),
+                Ok(window) => Ok(window),
                 Err(error) => Err(error.report()?),
             };
-            try_window_creation_result(result)
+            window_report(result)
         })
     }
 }
@@ -111,24 +111,22 @@ impl IWindowAttachmentFactory for Factory {
 ///
 /// # Safety
 /// The host is dedicated, trusted and meets [`attach_window`]'s contract.
-pub(super) unsafe fn assemble(services: &binding::Services, host: ComArc<IHostWindowAbi>) -> Result<(WindowObject, ComBox<IRenderDeviceAbi>), OpenError> {
+pub(super) unsafe fn assemble(services: &binding::Services, host: ComArc<IHostWindowAbi>) -> Result<WindowObject, OpenError> {
     let source = host.drawable_source().into_result()?;
     // SAFETY: the host owns the generation and implements exclusive acquisition.
     let opened = unsafe { services.acquire(source.as_com_ref()) }?;
     drop(source);
     let extent = ComArc::try_new(Extent { observer: opened.extent })?;
     let registration = host.register_input().into_result()?;
-    Ok((
-        WindowObject {
-            _registration: registration,
-            extent,
-            owner: host,
-            #[cfg(test)]
-            observed: None,
-            polling: Cell::new(false),
-        },
-        opened.device,
-    ))
+    Ok(WindowObject {
+        device: opened.device,
+        _registration: registration,
+        extent,
+        owner: host,
+        #[cfg(test)]
+        observed: None,
+        polling: Cell::new(false),
+    })
 }
 
 /// A host's event callbacks borrow only this distinct read-only identity.
@@ -143,47 +141,8 @@ impl IWindowExtent for Extent {
     }
 }
 
-/// Trust only an independent delegable clipboard. A failed inspection
-/// other than an absent interface cannot establish capability separation.
-fn clipboard_only(clipboard: &ComArc<ITextClipboardAbi>) -> Result<(), NcStatus> {
-    macro_rules! exclude {
-        ($($interface:ty),+ $(,)?) => {
-            $(
-                match clipboard.query::<$interface>() {
-                    Err(NC_E_NOINTERFACE) => {},
-                    Err(status) => return Err(status),
-                    Ok(_) => return Err(NC_E_INVALID_ARG),
-                }
-            )+
-        };
-    }
-    exclude!(
-        IHostWindowAbi,
-        IInputSinkAbi,
-        IRenderDriverBoundAbi,
-        IDrawableAbi,
-        IDrawableSourceAbi,
-        INativeWindowTargetAbi,
-        IGlesContextAbi,
-        IWindowAttachmentFactoryAbi,
-        IPlatformAssemblyAbi,
-        IRenderBackendAbi,
-        IShaderWriterV2Abi,
-        PlatformAbi,
-        IPlatformWindowAbi,
-        IRenderDeviceAbi,
-        IRenderHostAbi,
-        IRenderEncoderAbi,
-        IRenderExtentAbi,
-        IRenderResourcesAbi,
-        ShaderCompilerFactoryAbi,
-        ShaderCompilerAbi,
-        IWindowExtentAbi
-    );
-    Ok(())
-}
-
 impl IPlatformWindow for WindowObject {
+    window_render_interfaces!();
     /// Validate each returned object before exposing it to an application.
     fn clipboard(&self) -> ComResult<ComArc<ITextClipboardAbi>, NcStatus> {
         ComResult::from_fn(|| {
@@ -191,7 +150,7 @@ impl IPlatformWindow for WindowObject {
             if identity(&clipboard) == identity(&self.owner) {
                 return Err(NC_E_INVALID_ARG);
             }
-            clipboard_only(&clipboard)?;
+            forward::check_observer(&clipboard, &[&IRenderDriverBoundAbi::INTERFACE_ID, &IRenderExtentAbi::INTERFACE_ID])?;
             Ok(clipboard)
         })
     }

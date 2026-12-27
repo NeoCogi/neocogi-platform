@@ -20,15 +20,16 @@ pub fn requirements(_root: &PlatformObject) -> Result<DrawableRequest, NcStatus>
 /// ensure exclusive use across independent Wasm instances and JavaScript.
 ///
 /// A ready result transfers once. After context loss the old renderer is
-/// terminal. Observe loss on it before attaching a restored generation.
+/// terminal. Release it before attaching a restored generation.
 pub fn attach_canvas(root: &PlatformObject, canvas: &HtmlCanvasElement) -> Result<ComBox<IRenderDeviceResultAbi>, NcStatus> {
     let services = root.selection.services()?;
-    if crate::gpu::backends::webgl::Core::attached(canvas) {
-        return render_device_result(Err(RenderError::new(PLATFORM_E_BUSY, "canvas already attached")));
-    }
-    let target = target(canvas)?;
+    let target = match target(canvas) {
+        Ok(target) => target,
+        Err(PLATFORM_E_BUSY) => return render_device_result(Err(RenderError::new(PLATFORM_E_BUSY, "canvas already attached"))),
+        Err(error) => return Err(error),
+    };
     // SAFETY: the DOM reference and target refer to the same element.
-    // Core checks identity and exclusive use before installing its listener.
+    // The target already reserves this element through renderer destruction.
     let result = match unsafe { services.open(&target, canvas) } {
         Ok(opened) => Ok(opened.device),
         Err(error) => Err(error.report()?),
@@ -36,16 +37,36 @@ pub fn attach_canvas(root: &PlatformObject, canvas: &HtmlCanvasElement) -> Resul
     render_device_result(result)
 }
 
-/// Physical target shared by mounted and externally supplied canvases.
-pub(super) fn target(canvas: &HtmlCanvasElement) -> Result<ComArc<IDrawableAbi>, NcStatus> {
-    ComArc::try_new(CanvasTarget { canvas: canvas.clone() })
+thread_local! {
+    /// Each Wasm instance uses JavaScript object identity for canvas reservations.
+    static ACTIVE:js_sys::WeakSet<HtmlCanvasElement>=js_sys::WeakSet::new_typed();
 }
-/// Physical identity of a single static browser attachment. The actual
-/// rendered extent is queried from the context after construction.
+
+/// Claim the element before any DOM mutation or getContext call. A failed COM
+/// allocation drops the unpublished reservation through normal unwinding.
+pub(crate) fn target(canvas: &HtmlCanvasElement) -> Result<ComArc<IDrawableAbi>, NcStatus> {
+    ACTIVE.with(|set| {
+        if set.has(canvas) {
+            return Err(PLATFORM_E_BUSY);
+        }
+        set.add(canvas);
+        ComArc::try_new(CanvasTarget { canvas: canvas.clone() })
+    })
+}
+
+/// The mount and driver share the same target. Losing a context ends that
+/// generation but does not make the canvas available to another driver.
 #[com_object(persist = false, interfaces(IDrawable))]
 struct CanvasTarget {
-    /// JS owner pinned through the last physical allocation.
+    /// Unique reservation, released after the final target reference.
     canvas: HtmlCanvasElement,
+}
+impl Drop for CanvasTarget {
+    fn drop(&mut self) {
+        ACTIVE.with(|set| {
+            set.delete(&self.canvas);
+        });
+    }
 }
 impl IDrawable for CanvasTarget {
     fn pixel_size(&self) -> ComResult<Size, NcStatus> {

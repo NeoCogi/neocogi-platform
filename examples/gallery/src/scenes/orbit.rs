@@ -34,7 +34,7 @@ struct Shape {
 }
 impl Shape {
     /// Each face owns four corners so its lighting is discontinuous at edges.
-    fn new(d: &mut Device, g: &Group, vertices: &Buffer, wire: bool) -> Result<Self> {
+    fn new(d: &mut Window, g: &Group, vertices: &Buffer, wire: bool) -> Result<Self> {
         let mut desc = PipelineDesc {
             vertex_buffers: vec![
                 GpuVertexBufferLayout {
@@ -77,8 +77,8 @@ impl Shape {
         }
         let range = GpuDrawRange { first: 0, count: indices.len() as u32 };
         Ok(Self {
-            geometry: g.geometry(d, vertices, 16, Some(&indices), primitive, range)?,
-            pipeline: g.pipeline(d, SHADER, desc)?,
+            geometry: g.geometry(&mut d.encoder().into_result()?, vertices, 16, Some(&indices), primitive, range)?,
+            pipeline: g.pipeline(&mut d.encoder().into_result()?, SHADER, desc)?,
         })
     }
 }
@@ -115,17 +115,29 @@ pub(crate) struct Orbit {
 }
 impl Orbit {
     /// Compile both variants only on scene selection.
-    pub(super) fn new(d: &mut Device, g: &Group) -> Result<Self> {
+    pub(super) fn new(d: &mut Window, g: &Group) -> Result<Self> {
         let data = corners();
-        let vertices = g.buffer(d, GpuBufferUsage::VERTEX, GpuBufferUpdate::Static, data.len(), Some(data))?;
+        let vertices = g.buffer(
+            &mut d.encoder().into_result()?,
+            GpuBufferUsage::VERTEX,
+            GpuBufferUpdate::Static,
+            data.len(),
+            Some(data),
+        )?;
         Ok(Self {
             sky: Screen::new(d, g, SKY, &[], Default::default())?,
             shapes: [Shape::new(d, g, &vertices, false)?, Shape::new(d, g, &vertices, true)?],
-            transforms: g.buffer(d, GpuBufferUsage::VERTEX, GpuBufferUpdate::Streamed, (STRIDE * COUNT) as usize, None)?,
+            transforms: g.buffer(
+                &mut d.encoder().into_result()?,
+                GpuBufferUsage::VERTEX,
+                GpuBufferUpdate::Streamed,
+                (STRIDE * COUNT) as usize,
+                None,
+            )?,
         })
     }
     /// Rotate each vane around its tangent, then tilt the complete ring.
-    pub(super) fn prepare(&mut self, d: &mut Device, c: &Controls, stage: Rect) -> Result<()> {
+    pub(super) fn prepare(&mut self, d: &mut Window, c: &Controls, stage: Rect) -> Result<()> {
         let params = settings(c, stage);
         self.sky.params.set(d, params)?;
         let mut data = Vec::with_capacity((COUNT * STRIDE) as usize);
@@ -145,7 +157,7 @@ impl Orbit {
             let hue = 0.5 + 0.5 * (phase * 2. + 0.4 * c.time).sin();
             data.extend_from_slice(&[(50. + 205. * hue) as u8, (249. - 152. * hue.powi(3)) as u8, (240. - 168. * hue) as u8, 123]);
         }
-        gpu::update(d, &mut self.transforms, &data)
+        gpu::update(&mut d.encoder().into_result()?, &mut self.transforms, &data)
     }
     /// Switching between wire and solid requires no per-frame index reads.
     pub(super) fn draw(&self, d: &mut Device, v: &mut View, wire: bool) -> Result<()> {

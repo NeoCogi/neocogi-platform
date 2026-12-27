@@ -156,7 +156,7 @@ fn deletion_reclaims_another_buffer_released_by_the_provider() {
         .into_result()
         .unwrap();
     assert_eq!(counts.select.remaining.get(), 0);
-    assert_eq!(probe.live_bytes(&mut device, resources.as_com_ref()).unwrap(), 32);
+    assert_eq!(probe.live_bytes(device.as_com_mut(), resources.as_com_ref()).unwrap(), 32);
 }
 
 /// A never-drawn static buffer owns a native allocation. The texture's
@@ -185,7 +185,7 @@ fn texture_scratch_reclaims_unused_native_buffer_during_header() {
         .into_result()
         .unwrap();
     let input = crate::gpu::resource::release_on_header(old);
-    assert_eq!(probe.live_bytes(&mut device, resources.as_com_ref()).unwrap(), 8);
+    assert_eq!(probe.live_bytes(device.as_com_mut(), resources.as_com_ref()).unwrap(), 8);
     let region = GpuTextureRegion {
         mip: 0,
         x: 0,
@@ -199,7 +199,7 @@ fn texture_scratch_reclaims_unused_native_buffer_during_header() {
         .upload_texture(image.as_com_mut(), region, GpuImageLayout::tightly_packed(4, 1).unwrap(), input.as_com_ref())
         .into_result()
         .unwrap();
-    assert_eq!(probe.live_bytes(&mut device, resources.as_com_ref()).unwrap(), 4);
+    assert_eq!(probe.live_bytes(device.as_com_mut(), resources.as_com_ref()).unwrap(), 4);
 }
 
 /// Close and destruction each invalidate admission even though make_current
@@ -242,8 +242,8 @@ fn selection_rechecks_group_before_publication_or_transfer() {
                 .unwrap();
             let texture = device.import_texture(resources.as_com_ref(), image.as_com_ref()).unwrap();
             let mut mesh = indexed_mesh(&mut device, &resources).unwrap();
-            let before = probe.local(&mut device).unwrap().audit_buffer(buffer.as_com_ref());
-            let indices = probe.local(&mut device).unwrap().audit_indices(mesh.as_com_ref());
+            let before = probe.local(device.as_com_mut()).unwrap().audit_buffer(buffer.as_com_ref());
+            let indices = probe.local(device.as_com_mut()).unwrap().audit_indices(mesh.as_com_ref());
             let mut output = NcOutputBuffer::new();
             let source = Bytes::source(vec![8; 4]);
             // In the explicit-close case keep the closed controller alive
@@ -300,8 +300,8 @@ fn selection_rechecks_group_before_publication_or_transfer() {
             assert_eq!(counts.select.remaining.get(), 0);
             assert!(output.is_empty());
             assert_eq!(retained.take().is_some(), close);
-            assert_eq!(probe.local(&mut device).unwrap().audit_buffer(buffer.as_com_ref()), before);
-            assert_eq!(probe.local(&mut device).unwrap().audit_indices(mesh.as_com_ref()), indices);
+            assert_eq!(probe.local(device.as_com_mut()).unwrap().audit_buffer(buffer.as_com_ref()), before);
+            assert_eq!(probe.local(device.as_com_mut()).unwrap().audit_indices(mesh.as_com_ref()), indices);
             device.buffer_info(sibling.as_com_ref()).into_result().unwrap();
         }
     }
@@ -345,7 +345,7 @@ fn resource_selection_releases_abandoned_frames_before_returning() {
                 .into_result()
                 .unwrap();
             device.clear_color(view.as_com_mut(), INFO.clear).into_result().unwrap();
-            let local = probe.local(&mut device).unwrap();
+            let local = probe.local(device.as_com_mut()).unwrap();
             assert!(local.audit_pending(mesh.as_com_ref()) > 0);
             let before = local.audit_indices(mesh.as_com_ref());
             let release = if revoke { Some(owner) } else { None };
@@ -378,7 +378,7 @@ fn resource_selection_releases_abandoned_frames_before_returning() {
                 _ => unreachable!(),
             };
             // A second device call could mask delayed cleanup.
-            let local = probe.local(&mut device).unwrap();
+            let local = probe.local(device.as_com_mut()).unwrap();
             assert_eq!(counts.select.remaining.get(), 0);
             assert_eq!(status, expected, "{op:?}, fail={fail}, revoke={revoke}");
             assert_eq!(local.audit_pending(mesh.as_com_ref()), 0, "{op:?}, fail={fail}, revoke={revoke}");
@@ -616,7 +616,7 @@ fn revocation_covers_whole_frames_in_both_orders() {
             assert_eq!(result, if phase == 2 { Ok(()) } else { Err(NC_E_DROPPED) });
             assert_eq!(calls.get(), 2);
             assert_eq!(counts.swaps.get(), before + usize::from(phase == 2));
-            assert!(probe.local(&mut device).unwrap().prepared_is_empty());
+            assert!(probe.local(device.as_com_mut()).unwrap().prepared_is_empty());
             assert_eq!(device.render_window(info, stream.as_com_ref()).unwrap_err().status, NC_E_DROPPED);
             assert_eq!(counts.swaps.get(), before + usize::from(phase == 2));
         }
@@ -647,7 +647,7 @@ fn preflight_observation_and_maintenance_are_serialized() {
         ..INFO
     };
     assert_eq!(device.render_window(stale, empty.as_com_ref()).unwrap_err().status, RENDER_E_WINDOW_RETRY);
-    probe.local(&mut device).unwrap().reject_next_retirement();
+    probe.local(device.as_com_mut()).unwrap().reject_next_retirement();
     let failed = device.render_window(stale, empty.as_com_ref()).unwrap_err();
     assert_eq!(failed.status, RENDER_E_BACKEND);
     assert!(failed.message.contains("injected retirement failure"));
@@ -673,7 +673,7 @@ fn preflight_observation_and_maintenance_are_serialized() {
     let err = device.render_window(INFO, empty.as_com_ref()).unwrap_err();
     assert_eq!(err.status, RENDER_E_BACKEND);
     assert!(err.message.contains("fixture selection failed"), "{err:?}");
-    assert!(probe.local(&mut device).unwrap().prepared_is_empty());
+    assert!(probe.local(device.as_com_mut()).unwrap().prepared_is_empty());
     assert!(device.maintain().is_err());
     assert_eq!(counts.swaps.get(), 2);
 }
@@ -707,14 +707,14 @@ fn failed_selection_preserves_the_first_draw_error() {
                     .unwrap(),
             );
         }
-        let before = probe.local(&mut device).unwrap().audit_attempts();
+        let before = probe.local(device.as_com_mut()).unwrap().audit_attempts();
         let selected = counts.clone();
         counts.select.arm(selection, move || {
             selected.fail_select.set(true);
             drop(owner);
         });
         assert_eq!(device.draw_geometry(v.as_com_mut(), mesh.as_com_ref(), 0, 2), ComResult::Err(RENDER_E_BACKEND));
-        assert_eq!(probe.local(&mut device).unwrap().audit_attempts(), (before.0 + 1, before.1 + 6));
+        assert_eq!(probe.local(device.as_com_mut()).unwrap().audit_attempts(), (before.0 + 1, before.1 + 6));
         assert_eq!(device.cancel_view(v.as_com_mut()), ComResult::Err(RENDER_E_BACKEND));
         assert_eq!(device.end_frame(f.as_com_mut()), ComResult::Err(RENDER_E_BACKEND));
         device.abort_frame(f.as_com_mut()).into_result().unwrap();
@@ -845,13 +845,13 @@ fn closing_group_during_fence_selection_rejects_transfers() {
                     device.query_mut::<IRenderCompletionAbi>().unwrap().poll(result.as_com_ref()).into_result(),
                     Err(RENDER_E_OWNER)
                 );
-                assert_eq!(probe.local(&mut device).unwrap().audit_buffer(dst.as_com_ref()).1, vec![0; 4]);
+                assert_eq!(probe.local(device.as_com_mut()).unwrap().audit_buffer(dst.as_com_ref()).1, vec![0; 4]);
             } else {
                 check_outcome(&result, "transfer control").unwrap();
                 selections = counts.selections.get() - start;
                 assert!(selections >= 2);
                 if copy {
-                    assert_eq!(probe.local(&mut device).unwrap().audit_buffer(dst.as_com_ref()).1, vec![1, 2, 3, 4]);
+                    assert_eq!(probe.local(device.as_com_mut()).unwrap().audit_buffer(dst.as_com_ref()).1, vec![1, 2, 3, 4]);
                 }
             }
         }

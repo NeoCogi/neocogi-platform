@@ -115,8 +115,8 @@ fn copy_snapshot(device: &mut ComBox<IRenderDeviceAbi>, group: &ComArc<IRenderRe
 #[ignore = "requires a native display and graphics adapter"]
 fn exported_images_intersect_rights_and_copy_exact_native_revisions() {
     let _session = native_session();
-    let native = window();
-    let mut device = native.device;
+    let mut native = window();
+    let mut device = &mut native.window.device;
     let surface = device.create_surface(RenderSurfaceDesc::Image(EXTENT)).into_result().unwrap();
     let group = device
         .create_group(

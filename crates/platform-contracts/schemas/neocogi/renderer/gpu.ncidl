@@ -1466,7 +1466,7 @@ interface IRenderDevice: IRenderHost {
 
 /// Shareable size observer bound to one drawable. Never exposes the device.
 interface IRenderExtent: IRenderDriverBound {
-    /// Read the physical extent without synchronizing or acquiring a target.
+    /// Read physical dimensions without synchronizing. After device teardown return NC_E_DROPPED.
     fn size(&self) -> ComResult<Size, Status>;
 }
 

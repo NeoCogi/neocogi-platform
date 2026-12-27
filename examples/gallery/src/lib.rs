@@ -15,7 +15,10 @@ use controls::{Controls, Layout};
 use gpu::Group;
 use scenes::Exhibit;
 type Result<T> = std::result::Result<T, RenderError>;
-type Device = ComBox<IRenderDeviceAbi>;
+type Device = IRenderDeviceWrapper;
+/// Only the currently borrowed encoder is available to resource helpers.
+type Encoder<'a> = neocogi_com_sdk::ComMut<'a, IRenderEncoderAbi>;
+type Window = IPlatformWindowWrapper;
 type View = ComBox<IRenderViewAbi>;
 type Pipeline = ComBox<IGpuPipelineAbi>;
 type Buffer = ComBox<IGpuBufferAbi>;
@@ -77,19 +80,19 @@ pub struct Gallery {
     #[cfg(feature = "test-support")]
     stale_window: bool,
     /// The window and device created by this exact platform.
-    parts: WindowParts,
+    window: ComBox<IPlatformWindowAbi>,
 }
 impl Gallery {
     /// Initial request. Every subsequent frame uses the actual drawable extent.
     pub const SIZE: Size = Size { width: 1280, height: 800 };
 
     /// Open the controls once. Individual demonstrations allocate on selection.
-    pub fn new(mut parts: WindowParts, backend: &'static str, scene: Scene) -> Result<Self> {
-        let device = &mut parts.device;
+    pub fn new(mut window: ComBox<IPlatformWindowAbi>, backend: &'static str, scene: Scene) -> Result<Self> {
+        let mut device = window.device().into_result()?;
         let caps = device.capabilities().into_result()?;
         let surface = device.create_surface(RenderSurfaceDesc::Framebuffer).into_result()?;
         let group = Group::new(
-            device,
+            &mut device,
             surface,
             RenderGroupPermissions {
                 initialize_depth: false,
@@ -102,7 +105,7 @@ impl Gallery {
         )?;
         let event = Rc::new(Cell::new(None));
         let sink = ComArc::try_new(controls::Input { event: event.clone() })?;
-        let overlay = overlay::Overlay::new(device, &group)?;
+        let overlay = overlay::Overlay::new(&mut window.encoder().into_result()?, &group)?;
         Ok(Self {
             frames: VecDeque::new(),
             active: None,
@@ -116,7 +119,7 @@ impl Gallery {
             invocation: 0,
             #[cfg(feature = "test-support")]
             stale_window: false,
-            parts,
+            window,
         })
     }
     /// Keyboard, pointer and deterministic native tour selection share this path.
@@ -146,7 +149,7 @@ impl Gallery {
 
     /// Consume only finished submissions. A receipt never blocks the next input poll.
     fn retire(&mut self) -> Result<()> {
-        let device = &mut self.parts.device;
+        let device = &mut *self.window;
         while let Some(frame) = self.frames.front() {
             if frame.capture.is_some() || !gpu::ready(device, &frame.work)? {
                 break;
@@ -165,9 +168,9 @@ impl Gallery {
     #[cfg(not(target_arch = "wasm32"))]
     pub fn finish(&mut self) -> Result<Option<(Size, Vec<u8>)>> {
         let mut image = None;
-        let device = &mut self.parts.device;
+        let device = &mut *self.window;
         while let Some(frame) = self.frames.front() {
-            let mut completion = device.query_mut::<IRenderCompletionAbi>()?;
+            let mut completion = device.completion().into_result()?;
             if completion.wait(frame.work.as_com_ref(), 5_000_000_000).into_result()? == GpuCompletion::Pending {
                 return Err(RenderError::new(RENDER_E_BUSY, "Gallery presentation timed out"));
             }
@@ -211,7 +214,7 @@ impl Gallery {
         // until the drawable reflects the whole bounded batch.
         let mut events = Vec::new();
         for _ in 0..256 {
-            match self.parts.window.poll(self.sink.as_com_ref()).into_result() {
+            match self.window.poll(self.sink.as_com_ref()).into_result() {
                 Ok(PollStatus::Idle) => break,
                 Ok(PollStatus::Close) => return Ok(Step::Closed),
                 Ok(PollStatus::Event) | Err(PLATFORM_E_INPUT_LIMIT) => {
@@ -223,8 +226,8 @@ impl Gallery {
                 Err(e) => return Err(e.into()),
             }
         }
-        let device = &mut self.parts.device;
-        let size = device.synchronize_size().into_result()?;
+        let device = &mut *self.window;
+        let size = device.device().into_result()?.synchronize_size().into_result()?;
         if size.width < 0 || size.height < 0 {
             return Err(NC_E_INVALID_ARG.into());
         }
@@ -265,9 +268,15 @@ impl Gallery {
         // including overlay recording, shares the same discard path.
         let attempt = (|| -> Result<Work> {
             scene.prepare(device, &self.group, &mut self.controls, layout.stage, self.invocation)?;
-            self.overlay
-                .prepare(device, layout, &self.controls, self.backend, scene.detail(), self.caps.limits().into_result()?)?;
-            let stream = self.group.record(device, size, |device, view| {
+            self.overlay.prepare(
+                &mut device.encoder().into_result()?,
+                layout,
+                &self.controls,
+                self.backend,
+                scene.detail(),
+                self.caps.limits().into_result()?,
+            )?;
+            let stream = self.group.record(&mut *device.device().into_result()?, size, |device, view| {
                 device.push_view(view.as_com_mut(), layout.stage).into_result()?;
                 scene.draw(device, view, &self.controls)?;
                 device.pop(view.as_com_mut()).into_result()?;
@@ -281,6 +290,8 @@ impl Gallery {
             };
             let pass = GpuPassInfo::window(size, self.invocation, 1, [0.006, 0.009, 0.016, 1.]);
             Ok(device
+                .device()
+                .into_result()?
                 .submit_window_result(pass, stream.as_com_ref(), capture.then(|| gpu::rect(size)).into())
                 .into_result()?)
         })();

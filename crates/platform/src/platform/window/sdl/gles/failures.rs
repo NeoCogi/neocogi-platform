@@ -206,7 +206,7 @@ fn import_binds_default_and_failed_swap_is_terminal() {
         assert_eq!(hooks.selections.get(), 1);
         // SAFETY: the device above was constructed by NativeDevice::open here.
         let observer = unsafe { crate::platform::testing::NativeProbe::observe(&mut device) };
-        let core = observer.local(&mut device).unwrap().physical().clone();
+        let core = observer.local(device.as_com_mut()).unwrap().physical().clone();
         // SAFETY: successful import leaves the same generation current.
         unsafe {
             assert_eq!(gl.get_parameter_i32(glow::FRAMEBUFFER_BINDING), 0);

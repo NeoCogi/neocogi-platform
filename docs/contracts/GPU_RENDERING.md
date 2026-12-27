@@ -22,11 +22,10 @@ formats, mip count or sampled-slot limits.
 
 ## One device owns execution and resources
 
-The application takes a shared input window and an exclusive
-`ComBox<IRenderDeviceAbi>` from the same window creation result.
-[Linked hosts](RENDER_SURFACES.md#linked-host-attachment) can instead open
-the device without input registration. Neither path allows a window, child
-object or extent observer to recover the device. A backend-specific compiler
+The application owns a single [exclusive window](RENDER_SURFACES.md#window-and-device-identity).
+Its rendering methods lend one interface at a time. [Linked hosts](RENDER_SURFACES.md#linked-host-attachment)
+can open a graphics-only device without input registration. No child
+object or extent observer can recover the device. A backend-specific compiler
 can still use the [typed shader program](SHADER_COMPILATION.md#typed-program-and-writer-bindings)
 and CPU writer without opening a display.
 
@@ -39,13 +38,15 @@ for groups, buffers, mappings, shared vertex storage, geometry, shaders,
 samplers, pipelines, surfaces and recording handles. Device methods have
 exclusive access to the renderer and its resources.
 
-Only the owner can borrow the host or encoder with `query_mut`. The host
+Borrow the host or encoder from the window, or use `query_mut` on a graphics-only device. The host
 creates targets and groups, maintains completed work and begins a frame.
 The encoder lets drawing code use a group, record commands and seal blocks.
 Lend one interface at a time. Borrowing the encoder gives a widget no access
 to presentation. Reentering the device from its own callback would require
 a second exclusive borrow. The device keeps both fields in place throughout
-the call. The window and extent remain independently observable.
+the call. Read a saved extent during a callback. Borrow the window again
+only after returning the projection. After close, extent reads fail with
+`NC_E_DROPPED`.
 
 An exclusive GPU handle keeps its registration alive. The device checks its
 canonical address and a weak lifetime marker against its own table. Each

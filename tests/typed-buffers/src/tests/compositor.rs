@@ -88,7 +88,7 @@ impl IWidget for InvalidWidget {
     }
 }
 
-/// Only the application gets the owning device. The compositor borrows a
+/// Only the application owns the window. The compositor borrows a
 /// frame and lends widgets a single view. Submitting both returned layers
 /// in order leaves the background visible on the left.
 #[test]
@@ -96,10 +96,19 @@ impl IWidget for InvalidWidget {
 fn application_submits_layers_after_borrowed_widget_and_compositor_calls() {
     let _runtime = neocogi_com_host::initialize_runtime();
     let mut native = neocogi_platform::platform::testing::window("compositor", Size { width: 32, height: 24 }).unwrap();
-    let device = &mut native.device;
-    let size = device.synchronize_size().into_result().unwrap();
-    let target = device.create_surface(RenderSurfaceDesc::Framebuffer).into_result().unwrap();
-    let group = device
+    let window = &mut native.window;
+    let size = window.device().into_result().unwrap().synchronize_size().into_result().unwrap();
+    let target = window
+        .device()
+        .into_result()
+        .unwrap()
+        .create_surface(RenderSurfaceDesc::Framebuffer)
+        .into_result()
+        .unwrap();
+    let group = window
+        .device()
+        .into_result()
+        .unwrap()
         .create_group(
             Default::default(),
             target.as_com_ref(),
@@ -118,13 +127,21 @@ fn application_submits_layers_after_borrowed_widget_and_compositor_calls() {
         resources: resources.clone(),
         atlas: None,
     });
-    let atlas = device.create_image(Size { width: 1, height: 1 }, InitialGpuData::None).unwrap();
-    compositor.prepare(device.query_mut().unwrap(), atlas.as_com_ref()).into_result().unwrap();
+    let atlas = window
+        .device()
+        .into_result()
+        .unwrap()
+        .create_image(Size { width: 1, height: 1 }, InitialGpuData::None)
+        .unwrap();
+    compositor
+        .prepare(window.host().into_result().unwrap(), atlas.as_com_ref())
+        .into_result()
+        .unwrap();
     drop(atlas);
     // An ABI error in a nested paint returns to the frame owner. A fresh
-    // recording must succeed with the same compositor, group and device.
+    // recording must succeed with the same compositor, group and window.
     {
-        let mut frame = device.begin_frame().into_result().unwrap();
+        let mut frame = window.device().into_result().unwrap().begin_frame().into_result().unwrap();
         let mut bad = ComBox::<IWidgetAbi>::new(InvalidWidget {});
         let rect = Rect {
             x: 0,
@@ -134,16 +151,19 @@ fn application_submits_layers_after_borrowed_widget_and_compositor_calls() {
         };
         let root = RenderViewRoot { local: rect, target: rect };
         let failure = compositor
-            .paint(device.query_mut().unwrap(), frame.as_com_mut(), root, bad.as_com_mut())
+            .paint(window.encoder().into_result().unwrap(), frame.as_com_mut(), root, bad.as_com_mut())
             .into_result()
             .err();
         assert_eq!(failure, Some(NC_E_INVALID_ARG));
-        assert_eq!(device.view_state(frame.as_com_mut()).into_result().unwrap(), RenderViewState::Rejected);
-        device.abort_frame(frame.as_com_mut()).into_result().unwrap();
+        assert_eq!(
+            window.device().into_result().unwrap().view_state(frame.as_com_mut()).into_result().unwrap(),
+            RenderViewState::Rejected
+        );
+        window.device().into_result().unwrap().abort_frame(frame.as_com_mut()).into_result().unwrap();
     }
     let factory = TypedGpuBufferFactory::new(resources);
-    let mut frame = device.begin_frame().into_result().unwrap();
-    let mut encoder = device.query_mut::<IRenderEncoderAbi>().unwrap();
+    let mut frame = window.device().into_result().unwrap().begin_frame().into_result().unwrap();
+    let mut encoder = window.encoder().into_result().unwrap();
     let mut blocks = Vec::new();
     for (x, color) in [(0, 0xff0000ff), (size.width / 2, 0xffff0000)] {
         let points = factory
@@ -167,7 +187,10 @@ fn application_submits_layers_after_borrowed_widget_and_compositor_calls() {
     encoder.end_frame(frame.as_com_mut()).into_result().unwrap();
     drop((compositor, frame));
     let stream = ComArc::<IRenderStreamAbi>::new(Layers { blocks });
-    device
+    window
+        .device()
+        .into_result()
+        .unwrap()
         .render_window(
             RenderInfo {
                 size,
@@ -178,7 +201,7 @@ fn application_submits_layers_after_borrowed_widget_and_compositor_calls() {
             stream.as_com_ref(),
         )
         .unwrap();
-    let pixels = native.probe.pixels(device).unwrap();
+    let pixels = native.probe.pixels(window.device().into_result().unwrap()).unwrap();
     assert_eq!(pixels.len(), (size.width * size.height * 4) as usize);
     for row in pixels.chunks_exact(size.width as usize * 4) {
         assert_eq!(&row[..4], &[255, 0, 0, 255]);

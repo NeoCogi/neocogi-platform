@@ -122,10 +122,23 @@ struct Mesh {
 }
 impl Mesh {
     /// Assemble the depth-only or shaded pass with its exact inputs.
-    fn new(d: &mut Device, g: &Group, data: Vec<u8>, lit: bool) -> Result<Self> {
+    fn new(d: &mut Window, g: &Group, data: Vec<u8>, lit: bool) -> Result<Self> {
         let count = (data.len() / STRIDE as usize) as u32;
-        let vertices = g.buffer(d, GpuBufferUsage::VERTEX, GpuBufferUpdate::Static, data.len(), Some(data))?;
-        let geometry = g.geometry(d, &vertices, STRIDE, None, Default::default(), GpuDrawRange { first: 0, count })?;
+        let vertices = g.buffer(
+            &mut d.encoder().into_result()?,
+            GpuBufferUsage::VERTEX,
+            GpuBufferUpdate::Static,
+            data.len(),
+            Some(data),
+        )?;
+        let geometry = g.geometry(
+            &mut d.encoder().into_result()?,
+            &vertices,
+            STRIDE,
+            None,
+            Default::default(),
+            GpuDrawRange { first: 0, count },
+        )?;
         let params = Params::new(d, g, GpuShaderStage::Vertex)?;
         let mut desc = PipelineDesc {
             bindings: vec![params.binding()],
@@ -158,7 +171,7 @@ impl Mesh {
             desc.state.depth.bias = ComOption::Some(GpuDepthBias { factor: 2.25, units: 2. });
             DEPTH
         };
-        let pipeline = g.pipeline(d, &format!("(module {COMMON} {code})"), desc)?;
+        let pipeline = g.pipeline(&mut d.encoder().into_result()?, &format!("(module {COMMON} {code})"), desc)?;
         Ok(Self { pipeline, geometry, params })
     }
     /// The light pass has no sampler. The camera pass consumes stored depth.
@@ -205,7 +218,7 @@ impl Garden {
         Ok([row.comparison, row.sampled, row.attachment].into_iter().all(|v| v != GpuSupport::Unsupported))
     }
     /// Compile programs once per visit.
-    pub(super) fn new(d: &mut Device, g: &Group) -> Result<Self> {
+    pub(super) fn new(d: &mut Window, g: &Group) -> Result<Self> {
         let target = Target::new(
             d,
             SIZE,
@@ -233,7 +246,7 @@ impl Garden {
             Default::default(),
         )?;
         let compare = g.sampler(
-            d,
+            &mut d.encoder().into_result()?,
             GpuSamplerDesc {
                 min_filter: GpuFilter::Linear,
                 mag_filter: GpuFilter::Linear,
@@ -246,13 +259,13 @@ impl Garden {
             lit,
             raw,
             compare,
-            nearest: g.sampler(d, Default::default())?,
+            nearest: g.sampler(&mut d.encoder().into_result()?, Default::default())?,
             image: None,
             target,
         })
     }
     /// Store the nearest surface to the sun before recording the window draw.
-    pub(super) fn prepare(&mut self, d: &mut Device, g: &Group, c: &Controls, stage: Rect, invocation: u64) -> Result<()> {
+    pub(super) fn prepare(&mut self, d: &mut Window, g: &Group, c: &Controls, stage: Rect, invocation: u64) -> Result<()> {
         let params = settings(c, stage);
         let (s, k) = (c.angle + c.time * 0.32 + c.value * TAU).sin_cos();
         let light = [k * 0.93, s * 0.93, 1.06 / params[3], 0.];

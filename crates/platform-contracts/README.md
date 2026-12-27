@@ -25,8 +25,11 @@ limits and the device report for the available slots.
 
 ## Device ownership
 
-Window creation returns a shareable input window and one exclusive rendering
-device. Take both with `take_parts()` or take each slot once in either order.
+Window creation returns a single `ComBox<IPlatformWindowAbi>`. A raw result
+transfers it once through `take_window()`. Poll between exclusive rendering
+phases. Borrow `window.device()` to synchronize and submit, `window.host()`
+for setup and `window.encoder()` to draw. Dropping the window ends execution.
+A saved extent then returns `NC_E_DROPPED`.
 Graphics-only attachment returns just the device. Rebuild callers and plugins
 together for this breaking contract.
 

@@ -60,8 +60,8 @@ fn equal(reference: u32) -> Draw<'static> {
 #[ignore = "requires a native display and graphics adapter"]
 fn stencil_masks_faces_and_packed_validity_reach_pixels() {
     let _session = native_session();
-    let native = window();
-    let mut device = native.device;
+    let mut native = window();
+    let mut device = &mut native.window.device;
     let caps = device.capabilities().into_result().unwrap();
     let mut tested = false;
     for format in [F::Stencil8, F::Depth24Stencil8, F::Depth32FloatStencil8] {
@@ -290,8 +290,8 @@ fn inspect(device: &mut Device, target: &Surface, resources: &ComArc<IRenderReso
 #[ignore = "requires a native display and graphics adapter"]
 fn depth_stencil_blits_validate_and_preserve_both_planes() {
     let _session = native_session();
-    let native = window();
-    let mut device = native.device;
+    let mut native = window();
+    let mut device = &mut native.window.device;
     let caps = device.capabilities().into_result().unwrap();
     let left = [true, true, false, false, true, true, false, false];
     for (format, point) in [
@@ -490,8 +490,8 @@ fn depth_stencil_blits_validate_and_preserve_both_planes() {
 #[ignore = "requires a native display and graphics adapter"]
 fn stencil_blit_uses_exact_large_pixel_centers() {
     let _session = native_session();
-    let native = window();
-    let mut device = native.device;
+    let mut native = window();
+    let mut device = &mut native.window.device;
     let mut desc = GpuAttachmentDesc::color(Size { width: 8192, height: 2 });
     desc.texture.format = F::Stencil8;
     desc.texture.usage = GpuTextureUsage::RENDER_ATTACHMENT;

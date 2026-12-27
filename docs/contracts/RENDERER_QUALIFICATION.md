@@ -114,6 +114,14 @@ that the gallery, both glTF viewers and the converter opened the deployment's
 
 Baseline `feb3eed` uses `rustc 1.102.0-nightly (0d885462f 2026-12-07)` on Linux x86-64. The renderer module fingerprint is `c3fb23b40441fe829f81ed9e61a2932ea669f723e9be26b03a9b91fabedf4a68`. See [the application contract checks](../../crates/platform-contracts/tests/application_identity.rs) for the related interface identities.
 
+For window lifetime qualification run the native library tests with
+`--include-ignored --test-threads=1` on each selected backend. Include
+`window_release_stops_input_and_execution_together` and
+`linked_window_and_graphics_share_reservation_but_not_input`. Check retained
+handles, extent expiry, rendering in a surviving window and reacquisition.
+Browser qualification must check loss and restoration on both page-owned
+and Platform-created canvases. See [window lifetime](RENDER_SURFACES.md#window-and-device-identity).
+
 Native window tests selected Intel Arc Graphics (MTL), Mesa 26.2.4. Glow reported OpenGL ES 3.2. Vulkan selected vendor `0x8086`, device `0x7d55`, driver `0x6802004` and API `0x404162`. Native wgpu used Vulkan on the same adapter. Record these again for comparisons. A Vulkan driver supporting newer API versions still runs the renderer's Vulkan 1.1 path.
 
 `cargo xtask build --dynamic --backend vulkan --profile min-size` produced a 478,328-byte `libnc_platform.so`, 152,344-byte `gltf_brainstem`, 152,360-byte `gltf_damaged_helmet` and 126,840-byte `gltf_to_ncb`. Both viewers loaded the staged `libnc_serialization.so`. The Python-enabled provider measured 515,776 bytes. These are historical results from before the full renderer shipped by default.

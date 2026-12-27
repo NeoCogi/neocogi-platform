@@ -46,11 +46,39 @@ point and computes reflection. The [backends](../../crates/platform/src/gpu/back
 own CPU emission. Glow and WebGL share GLSL ES 3.00. Vulkan owns SPIR-V and
 WGPU owns WGSL. The [device](../../crates/platform/src/gpu/endpoint) owns one
 native driver and its identity. It keeps CPU recording in `RenderState` and
-typed resource tables in `ResourceManager`. Applications receive the device
-and a separate input window. The platform's
-[window adapters](../../crates/platform/src/platform/window) supply physical
-drawables. Only trusted adapters transport native handle pairs or GLES
-entry points. See [drawing targets and embedding](../contracts/RENDER_SURFACES.md).
+typed resource tables in `ResourceManager`. The following ownership rules apply to every backend.
+
+### Window and rendering lifetime
+
+Each full window owns exactly one execution device and context. On Vulkan
+and WGPU this means one logical session bound to the window's surface.
+There is no root window, separate detachable renderer or implicit resource
+sharing between windows. The Platform service can exist without any window.
+One exclusive window lets Rust enforce the lifetime across generated COM
+calls. A separate owning device would allow presentation after input and
+the visible window had closed.
+
+* A successful creation report owns the entire window until `take_window`
+  transfers it once. Dropping an untaken report closes that window.
+* Input uses a shared borrow. Borrow one of `device`, `host`, `encoder`,
+  `targets`, `transfer` or `completion` exclusively for a phase. All six
+  refer to the same private device. The window has a distinct COM identity.
+  Use a previously acquired extent to read dimensions during callbacks.
+* Validate every interface before registering input. On failure unwind
+  partial setup. On close unregister input, expire size observations,
+  release work and resources under the owning driver and release the
+  drawable last. Respect backend retirement requirements. A retained
+  extent returns `NC_E_DROPPED` after close. Recreate a lost full window.
+* A host can supply its own physical window to `attach_window` and retain
+  that physical object after close. Only graphics-only `attach_graphics`
+  and `attach_canvas` transfer a device box. Their callers own input and
+  the physical target. Release a lost attachment before reattaching.
+  Coordinate canvas exclusivity across Wasm instances in the page.
+
+Only trusted [window adapters](../../crates/platform/src/platform/window)
+transport native handle pairs or GLES entry points. See
+[drawing targets and embedding](../contracts/RENDER_SURFACES.md).
+
 Public texture and sealed block handles keep a registration alive. The device
 owns the corresponding native images and command payloads. Submitted work can
 retain snapshots through retirement. A handle alone can never extend native

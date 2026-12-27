@@ -1,4 +1,7 @@
-/// Native window and event-pump capability with no exposed toolkit or graphics handles.
+/// One exclusive window owns one device and its rendering context. Dropping
+/// the window revokes input and ends rendering. No borrowed interface can
+/// outlive it or overlap a second mutable borrow. The host retains ownership
+/// of externally supplied native windows and page elements.
 interface IPlatformWindow {
     /// Creates a separate narrow clipboard identity safe to delegate to widget services.
     /// QueryInterface on this result cannot recover this window or its renderer/factories.
@@ -22,14 +25,25 @@ interface IPlatformWindow {
     /// Enables or disables native text input and positions composition UI after a UI update.
     /// Calling repeatedly with the same editable focus preserves an active composition.
     fn text_input(&self, area: TextInputArea) -> ComResult<(), Status>;
+
+    /// Borrow the window's private device for one exclusive operation or phase.
+    fn device(&mut self) -> ComResult<&mut IRenderDevice, Status>;
+    /// Begin or submit work on this same device.
+    fn host(&mut self) -> ComResult<&mut IRenderHost, Status>;
+    /// Borrow resource creation and command encoding on this device.
+    fn encoder(&mut self) -> ComResult<&mut IRenderEncoder, Status>;
+    /// Configure targets belonging to this device.
+    fn targets(&mut self) -> ComResult<&mut IRenderTargets, Status>;
+    /// Borrow this device's transfer operations.
+    fn transfer(&mut self) -> ComResult<&mut IRenderTransfer, Status>;
+    /// Observe completion while the device remains alive.
+    fn completion(&mut self) -> ComResult<&mut IRenderCompletion, Status>;
 }
 
-/// Exclusive result of one window construction, with no shared diagnostic dependency.
+/// Exclusive result retains the whole window until transfer or abandonment.
 interface IWindowCreationResult: IRenderOutcome {
-    /// Transfers a fully constructed shareable window once; dropping an untaken result closes it.
-    fn take_window(&mut self) -> ComResult<ComArc<IPlatformWindow>, Status>;
-    /// Transfer the device independently. Each owner may be taken once, in either order.
-    fn take_device(&mut self) -> ComResult<ComBox<IRenderDevice>, Status>;
+    /// Transfer the only owner once. A second take fails with RENDER_E_STATE.
+    fn take_window(&mut self) -> ComResult<ComBox<IPlatformWindow>, Status>;
 }
 
 /// Constructible platform root for typed system services and independent native windows.
@@ -39,7 +53,7 @@ interface Platform {
     /// Opens the default PCM playback or capture device independently of windows and graphics.
     /// Browser capture requests permission asynchronously. A ready stream starts paused.
     fn open_audio(&self, direction: AudioDirection, config: AudioConfig) -> ComResult<ComBox<IAudioOpenRequest>, Status>;
-    /// Creates an independent native window and graphics device without UI assets.
+    /// Creates one window owning its private device and context without UI assets.
     /// Construction detail belongs to the returned report, never to shared platform state.
     fn create_window_result(
         &self,

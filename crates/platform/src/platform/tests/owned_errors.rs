@@ -8,10 +8,11 @@ use super::*;
 fn native_operation_errors_and_success_reports_outlive_their_device() {
     let _session = native_session();
     let platform = PlatformObject::new();
-    let (native, mut device) = platform.window("owned native errors", SIZE).unwrap();
+    let mut native = platform.window("owned native errors", SIZE).unwrap();
     // SAFETY: this fixture called the built-in constructor in this binary.
-    let probe = unsafe { testing::NativeProbe::observe(&mut device) };
-    let window: ComArc<IPlatformWindowAbi> = ComArc::new(native);
+    let probe = unsafe { testing::NativeProbe::observe(&mut native.device) };
+    let mut window: ComBox<IPlatformWindowAbi> = ComBox::new(native);
+    let mut device = window.device().into_result().unwrap();
     // Four million bytes fit the shared byte cap. The device's dimension
     // check rejects the width before the backend attempts an allocation.
     let failure = device.create_image(Size { width: 1_000_000, height: 1 }, InitialGpuData::None).unwrap_err();
@@ -35,7 +36,7 @@ fn native_operation_errors_and_success_reports_outlive_their_device() {
     let success = device.maintain_result().into_result().unwrap();
     let later_success = device.maintain_result().into_result().unwrap();
     assert_eq!(success.as_raw().object, later_success.as_raw().object);
-    drop((device, window, platform));
+    drop((window, platform));
     assert!(!probe.is_alive(), "success reports must not retain the device");
     check_outcome(&success, "maintain").unwrap();
     check_outcome(&later_success, "maintain").unwrap();

@@ -110,7 +110,7 @@ impl Print {
             .all(|s| s != GpuSupport::Unsupported))
     }
     /// Queue the pitched unpack, then generate the rest of the mip pyramid.
-    pub(super) fn new(d: &mut Device, g: &Group) -> Result<Self> {
+    pub(super) fn new(d: &mut Window, g: &Group) -> Result<Self> {
         let mut paper = Target::new(
             d,
             SIZE,
@@ -123,13 +123,19 @@ impl Print {
         )?;
         let group = &paper.group;
         let data = artwork();
-        let buffer = group.buffer(d, GpuBufferUsage::COPY_SRC, GpuBufferUpdate::Static, data.len(), Some(data))?;
+        let buffer = group.buffer(
+            &mut d.encoder().into_result()?,
+            GpuBufferUsage::COPY_SRC,
+            GpuBufferUpdate::Static,
+            data.len(),
+            Some(data),
+        )?;
         let texture = GpuTextureDesc {
             mip_count: 5,
             usage: GpuTextureUsage::SAMPLED | GpuTextureUsage::COPY_DST | GpuTextureUsage::COPY_SRC,
             ..GpuTextureDesc::sampled_2d(SIZE, RGBA, GpuBufferUpdate::Device)
         };
-        let mut ink = group.texture(d, texture, None)?;
+        let mut ink = group.texture(&mut d.encoder().into_result()?, texture, None)?;
         let layout = GpuImageLayout {
             offset: OFFSET as u64,
             ..GpuImageLayout::tightly_packed(PITCH as u64, SIZE.height as u32)?
@@ -143,7 +149,7 @@ impl Print {
             height: SIZE.height as u32,
             depth: 1,
         };
-        let mut transfer = d.query_mut::<IRenderTransferAbi>()?;
+        let mut transfer = d.transfer().into_result()?;
         let upload = transfer
             .copy_buffer_to_texture_result(buffer.as_com_ref(), layout, ink.as_com_mut(), region)
             .into_result()?;
@@ -158,7 +164,7 @@ impl Print {
             kind: GpuBindingKind::SampledTexture(GpuSampledType::FLOAT_2D),
         };
         let pipeline = group.pipeline(
-            d,
+            &mut d.encoder().into_result()?,
             SHEET,
             PipelineDesc {
                 bindings: vec![params.binding(), sampler],
@@ -171,7 +177,7 @@ impl Print {
             ..Default::default()
         };
         let trilinear = group.sampler(
-            d,
+            &mut d.encoder().into_result()?,
             GpuSamplerDesc {
                 mipmap_filter: GpuMipmapFilter::Linear,
                 ..linear
@@ -183,7 +189,7 @@ impl Print {
             pipeline,
             ink,
             trilinear,
-            linear: g.sampler(d, linear)?,
+            linear: g.sampler(&mut d.encoder().into_result()?, linear)?,
             image: None,
             show: Screen::new(d, g, SHOW, &[GpuSampledType::FLOAT_2D], Default::default())?,
             resolved: Target::new(d, SIZE, &[(COLOR, RGBA)], 1, color_permissions(1))?,
@@ -191,7 +197,7 @@ impl Print {
         })
     }
     /// Resolve at identical dimensions before selecting a rectangular crop.
-    pub(super) fn prepare(&mut self, d: &mut Device, g: &Group, c: &Controls, stage: Rect, invocation: u64) -> Result<()> {
+    pub(super) fn prepare(&mut self, d: &mut Window, g: &Group, c: &Controls, stage: Rect, invocation: u64) -> Result<()> {
         let mut params = settings(c, stage);
         self.show.params.set(d, params)?;
         params[3] = c.angle.sin();
@@ -213,7 +219,7 @@ impl Print {
             d.draw(v.as_com_mut(), 6, 1, 0).into_result()?;
             Ok(())
         })?;
-        let mut targets = d.query_mut::<IRenderTargetsAbi>()?;
+        let mut targets = d.targets().into_result()?;
         let mut blit = |src: &Target, dst: &Target, region| -> Result<Work> {
             let work = targets
                 .blit_result(src.group.surface.as_com_ref(), dst.group.surface.as_com_ref(), region)

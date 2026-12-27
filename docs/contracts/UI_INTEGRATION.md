@@ -11,7 +11,7 @@ the pair that the compositor binds for the widget.
 
 ## Passing a frame through the compositor
 
-The application owns the device returned by window creation. The UI runtime
+The application owns the window and borrows its private device. The UI runtime
 and compositor retain their group controllers, resource handles, immutable
 images and geometry buffers. They borrow the device for each phase. Rebuild
 the compositor and runtime schemas together with their implementations.
@@ -90,8 +90,7 @@ The SDL host registers one input route per live public window after device
 creation succeeds. A duplicate live ID returns a busy error without changing
 its queue. Routes stay sorted by SDL ID for logarithmic event and clipboard
 lookup. Insert and remove can move later queues. Delivery detaches the event
-before calling a listener. Dropping the public window removes its route even
-if a graphics owner still retains the drawable. A reused ID starts empty.
+before calling a listener. Closing the window removes its route before device teardown. A reused ID starts empty.
 
 Each Platform window route can retain 4,096 ordinary transitions and 8 MiB of owned
 queued text. The first overflow reserves one `UiInput::Cancel` after the admitted
@@ -169,10 +168,8 @@ the clipboard empty after `EmptyClipboard`. The editor keeps its cut source
 on failure. Both operations release native locks and close the clipboard before
 invoking completion.
 
-The private owner remains valid after releasing both the public input window
-and its exclusive render device. A device alone can keep the original drawable
-alive. The receipt test releases both before checking that only the private
-window remains.
+Closing the application window destroys its device. The receipt test keeps
+the clipboard alive and checks that only the private window remains.
 
 Run the independent-process checks on an isolated interactive Windows desktop
 with SDL2 development and runtime libraries and a working renderer. The tests
@@ -204,7 +201,7 @@ a selection. X11 loads the system `libxcb.so.1` on demand.
 With SDL2's Wayland driver, reads use the SDL clipboard while its currently
 focused window has a live public Platform input route. The application must
 continue polling that route. When the route is unavailable, including after
-release of the last public window while graphics retain its native surface,
+release of the last public window,
 the read completes with `PLATFORM_E_BACKEND`. SDL2 provides no compositor
 ownership acknowledgement for writes. A valid write completes once with
 `PLATFORM_E_BACKEND` and empty text, leaving the selection untouched.

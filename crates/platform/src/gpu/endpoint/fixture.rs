@@ -136,23 +136,6 @@ impl<B: NativeResources> Driver<B> for Cpu<B> {
         Ok(())
     }
 }
-#[com_object(persist = false, interfaces(IRenderExtent))]
-/// Fixed metadata without a physical window.
-struct TestExtent {
-    /// Device token for projection checks.
-    identity: DriverIdentity,
-}
-impl IRenderDriverBound for TestExtent {
-    fn driver_identity(&self) -> ComResult<DriverIdentity, NcStatus> {
-        ComResult::Ok(self.identity.clone())
-    }
-}
-impl IRenderExtent for TestExtent {
-    fn size(&self) -> ComResult<Size, NcStatus> {
-        ComResult::Ok(Size { width: 64, height: 64 })
-    }
-}
-
 /// Non-cloneable typed test owner. Check the original allocation and its
 /// lifetime at the concrete borrow, independently of the ABI wrapper layout.
 pub struct TestDevice<B: NativeResources> {
@@ -187,7 +170,8 @@ impl<B: NativeResources> TestDevice<B> {
     /// Fault injection is confined to test builds and this non-executing driver.
     pub(crate) fn with_compiler(core: Rc<B::Core>, compiler: ComArc<ShaderCompilerAbi>) -> Self {
         let identity = new_driver_identity();
-        let extent = ComArc::new(TestExtent { identity: identity.clone() });
+        let source = Rc::new(execute::ExtentSource::Fixed(Size { width: 64, height: 64 }));
+        let extent = source.observer(identity.clone()).unwrap();
         let [max_render_width, max_render_height] = B::render_extent(&core).map(|n| n.min(16384));
         let [min_line_width, max_line_width] = B::line_widths(&core);
         let [min_point_size, max_point_size] = B::point_sizes(&core);
@@ -233,6 +217,7 @@ impl<B: NativeResources> TestDevice<B> {
             },
             compiler,
             extent,
+            extent_source: Some(source),
             identity,
             resources: ResourceManager::new(),
             render: RenderState::new(),
@@ -1304,4 +1289,17 @@ fn registration_failure_releases_image_and_preserves_pending_block() {
     device.end_frame(frame.as_com_mut()).into_result().unwrap();
     drop((view, block));
     assert_eq!(device.recording_usage(r.as_com_ref()).unwrap(), (0, 0));
+}
+
+/// The CPU provider follows the same revocation rule as a physical drawable.
+#[test]
+fn fixed_extent_expires_with_its_device() {
+    use crate::gpu::testing;
+    let device = TestDevice::<testing::Backend>::new(testing::Core::new()).unwrap();
+    let extent = device.extent().into_result().unwrap();
+    let id = extent.driver_identity().into_result().unwrap();
+    assert!(extent.size().into_result().is_ok());
+    drop(device);
+    assert_eq!(extent.size().into_result().err(), Some(neocogi_com_sdk::NC_E_DROPPED));
+    assert_eq!(extent.driver_identity().into_result().unwrap().as_raw().object, id.as_raw().object);
 }

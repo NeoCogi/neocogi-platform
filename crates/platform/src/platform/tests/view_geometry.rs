@@ -22,10 +22,10 @@ impl IRenderStream for ViewStream {
 fn wide_view_edges_draw_and_recover_through_generated_com() {
     let _session = native_session();
     let size = Size { width: 32, height: 32 };
-    let (native, mut device) = PlatformObject::new().window("wide graphics arithmetic", size).unwrap();
+    let mut native = PlatformObject::new().window("wide graphics arithmetic", size).unwrap();
+    let mut device = &mut native.device;
     // SAFETY: this fixture called the built-in constructor in this binary.
     let probe = unsafe { testing::NativeProbe::observe(&mut device) };
-    let _window = native;
     let controller = framebuffer_group(&mut device, RenderGroupLimits::default(), RenderGroupPermissions::default());
     let resources = controller.resources().into_result().unwrap();
     let bounds = Rect { x: 0, y: 0, width: 32, height: 32 };
@@ -46,7 +46,7 @@ fn wide_view_edges_draw_and_recover_through_generated_com() {
         let block = graphics(&resources, &mut device, RenderViewRoot { local, target: clip });
         let stream: ComArc<IRenderStreamAbi> = ComArc::new(ViewStream { blocks: vec![block] });
         device.render_window(info, stream.as_com_ref()).map_err(|error| error.status).unwrap();
-        let pixels = probe.pixels(&mut device).unwrap();
+        let pixels = probe.pixels(device.as_com_mut()).unwrap();
         assert_eq!(pixels.len(), 32 * 32 * 4);
         assert!(
             pixels.as_chunks::<4>().0.iter().any(|pixel| *pixel != [0, 0, 0, 255]),

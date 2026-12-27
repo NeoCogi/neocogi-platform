@@ -206,7 +206,7 @@ mod tests {
         let root = activate().unwrap();
         let first = root.create_window(NcCopyFromBufferOffset::new(0, b"registered"), size).unwrap();
         drop(root);
-        assert!(first.window.size().into_result().unwrap().width > 0);
+        assert!(first.size().into_result().unwrap().width > 0);
         drop(first);
         let sdl = sdl2::init().unwrap();
         let video = sdl.video().unwrap();

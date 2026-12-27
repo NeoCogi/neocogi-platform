@@ -29,19 +29,49 @@ use crate::gpu::attachment::OpenError;
 pub(crate) type NativeDevice = Device<Backend, Renderer>;
 
 #[com_object(persist = false, interfaces(IRenderExtent))]
-/// Narrow owner of only the provider needed to observe this drawable.
+/// The public observer can outlive a device without extending execution.
 struct Extent {
-    /// Same opaque identity as the device. No authority to execute commands.
+    /// Same immutable identity as the original device.
     identity: DriverIdentity,
-    /// Window-system pixel observations, independent of event registration.
+    /// Expired explicitly at the start of device teardown.
+    source: Weak<ExtentSource>,
+}
+
+/// Only the device owns a strong link. Clone the provider for a single query
+/// so a reentrant close cannot keep this observation source alive.
+#[derive(Clone)]
+pub(super) enum ExtentSource {
+    /// Native host dimensions.
     #[cfg(any(feature = "glow", feature = "wgpu"))]
-    drawable: ComArc<IDrawableAbi>,
-    /// The Vulkan surface is authoritative for the actual drawable size.
+    Native(ComArc<IDrawableAbi>),
+    /// Actual Vulkan surface extent.
     #[cfg(feature = "vulkan")]
-    drawable: Rc<Drawable>,
-    /// The exact WebGL generation, including its terminal loss observation.
+    Native(Rc<Drawable>),
+    /// The exact WebGL context generation.
     #[cfg(feature = "webgl")]
-    drawable: Rc<Core>,
+    Canvas(Rc<Core>),
+    /// Deterministic dimensions for the CPU test driver.
+    #[cfg(any(test, feature = "test-support"))]
+    Fixed(Size),
+}
+impl ExtentSource {
+    /// Create a new, separate COM identity for a read-only device observation.
+    pub(super) fn observer(self: &Rc<Self>, identity: DriverIdentity) -> Result<ComArc<IRenderExtentAbi>, NcStatus> {
+        ComArc::try_new(Extent { identity, source: Rc::downgrade(self) })
+    }
+    /// Read only the provider selected for this device.
+    fn size(&self) -> Result<Size, NcStatus> {
+        match self {
+            #[cfg(any(feature = "glow", feature = "wgpu"))]
+            Self::Native(drawable) => drawable.pixel_size().into_result(),
+            #[cfg(feature = "vulkan")]
+            Self::Native(drawable) => drawable.size().map_err(|_| RENDER_E_BACKEND),
+            #[cfg(feature = "webgl")]
+            Self::Canvas(core) => core.drawable_size().map_err(|_| RENDER_E_BACKEND),
+            #[cfg(any(test, feature = "test-support"))]
+            Self::Fixed(size) => Ok(*size),
+        }
+    }
 }
 impl IRenderDriverBound for Extent {
     fn driver_identity(&self) -> ComResult<DriverIdentity, NcStatus> {
@@ -51,12 +81,15 @@ impl IRenderDriverBound for Extent {
 impl IRenderExtent for Extent {
     fn size(&self) -> ComResult<Size, NcStatus> {
         ComResult::from_fn(|| {
-            #[cfg(any(feature = "glow", feature = "wgpu"))]
-            let size = self.drawable.pixel_size().into_result()?;
-            #[cfg(feature = "webgl")]
-            let size = self.drawable.drawable_size().map_err(|_| RENDER_E_BACKEND)?;
-            #[cfg(feature = "vulkan")]
-            let size = self.drawable.size().map_err(|_| RENDER_E_BACKEND)?;
+            let live = self.source.upgrade().ok_or(neocogi_com_sdk::NC_E_DROPPED)?;
+            let provider = (*live).clone();
+            drop(live);
+            let result = provider.size();
+            drop(provider);
+            if self.source.strong_count() == 0 {
+                return Err(neocogi_com_sdk::NC_E_DROPPED);
+            }
+            let size = result?;
             if size.width < 0 || size.height < 0 {
                 return Err(NC_E_INVALID_ARG);
             }
@@ -114,7 +147,8 @@ impl NativeDevice {
         #[cfg(feature = "vulkan")]
         let drawable = driver.surface_observer();
         let identity = new_driver_identity();
-        let extent = ComArc::try_new(Extent { identity: identity.clone(), drawable })?;
+        let source = Rc::new(ExtentSource::Native(drawable));
+        let extent = source.observer(identity.clone())?;
         let device = Self {
             sampled_formats: capabilities::SampledFormats::probe::<Backend>(driver.core_ref()),
             #[cfg(feature = "wgpu")]
@@ -137,6 +171,7 @@ impl NativeDevice {
             identity,
             compiler,
             extent,
+            extent_source: Some(source),
             success: operation_result(Ok(())),
             #[cfg(all(feature = "glow", any(test, feature = "test-support")))]
             last_pixels: Vec::new(),
@@ -161,7 +196,7 @@ impl NativeDevice {
             .ok_or("WebGL 2 is unavailable")?
             .dyn_into::<web_sys::WebGl2RenderingContext>()
             .map_err(|_| "canvas context is not WebGL 2")?;
-        let core = Core::from_drawable(window.clone(), webgl, Some(drawable))?;
+        let core = Core::from_drawable(window.clone(), webgl, drawable)?;
         let actual = core.drawable_size()?;
         // SAFETY: from_drawable selected and verified this WebGL generation.
         let max_side = unsafe { Core::current_max_texture_side(core.dispatch()) }?;
@@ -169,10 +204,8 @@ impl NativeDevice {
         let driver = Renderer::new(core.clone(), actual.width as u32, actual.height as u32)?;
         driver.synchronize(&window)?;
         let identity = new_driver_identity();
-        let extent = ComArc::try_new(Extent {
-            identity: identity.clone(),
-            drawable: core,
-        })?;
+        let source = Rc::new(ExtentSource::Canvas(core));
+        let extent = source.observer(identity.clone())?;
         let device = Self {
             sampled_formats: capabilities::SampledFormats::probe::<Backend>(driver.core_ref()),
             limits: capabilities::limits(max_side),
@@ -187,6 +220,7 @@ impl NativeDevice {
             identity,
             compiler,
             extent,
+            extent_source: Some(source),
             success: operation_result(Ok(())),
             canvas: Some(window),
         };

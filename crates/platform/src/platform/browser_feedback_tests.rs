@@ -28,7 +28,8 @@ async fn complete(device: &mut ComBox<IRenderDeviceAbi>, work: &ComBox<IGpuSubmi
 /// position. Verify all bytes, including the paused and clipped draw cases.
 pub(super) async fn run() {
     let size = Size { width: FULL.width, height: FULL.height };
-    let (_canvas, mut device) = PlatformObject::new().window("WebGL separate feedback", size).unwrap();
+    let mut canvas = PlatformObject::new().window("WebGL separate feedback", size).unwrap();
+    let mut device = &mut canvas.device;
     let caps = device.capabilities().into_result().unwrap();
     assert_eq!(caps.feature(GpuFeature::TransformFeedback).into_result(), Ok(GpuSupport::Native));
     let target = {
