@@ -172,6 +172,28 @@ impl Exhibit {
             Self::Unavailable(reason) => reason,
         }
     }
+    /// Wait without advancing the animation while a pick still needs its source.
+    pub(super) fn ready_to_prepare(&mut self, d: &mut Device, c: &mut Controls) -> Result<bool> {
+        match self {
+            Self::Picking(scene) => scene.ready_to_prepare(d, c),
+            _ => Ok(true),
+        }
+    }
+
+    /// A stored offscreen image becomes selectable only when presentation succeeds.
+    pub(super) fn window_accepted(&mut self) {
+        if let Self::Picking(scene) = self {
+            scene.window_accepted();
+        }
+    }
+
+    /// Release temporary imports on rejection, including failures during recording.
+    pub(super) fn discard_candidate(&mut self) {
+        if let Self::Picking(scene) = self {
+            scene.discard_candidate();
+        }
+    }
+
     /// Frame updates happen before the window view is opened.
     pub(super) fn prepare(&mut self, d: &mut Device, g: &Group, c: &mut Controls, stage: Rect, invocation: u64) -> Result<()> {
         match self {
@@ -224,6 +246,24 @@ struct Target {
 impl Target {
     /// Attach full level-zero images in the supplied order.
     fn new(d: &mut Device, size: Size, planes: &[(GpuAttachmentPoint, GpuTextureFormat)], samples: u32, permissions: RenderGroupPermissions) -> Result<Self> {
+        Self::with_copy_source(d, size, planes, samples, permissions, None)
+    }
+
+    /// Expose readback only for the requested single-sample color plane.
+    /// Other attachments retain their ordinary sampling or render-only usage.
+    fn with_copy_source(
+        d: &mut Device,
+        size: Size,
+        planes: &[(GpuAttachmentPoint, GpuTextureFormat)],
+        samples: u32,
+        permissions: RenderGroupPermissions,
+        copy: Option<GpuAttachmentPoint>,
+    ) -> Result<Self> {
+        if let Some(source) = copy
+            && (samples != 1 || !matches!(source, GpuAttachmentPoint::Color(_)) || planes.iter().filter(|(point, _)| *point == source).count() != 1)
+        {
+            return Err(NC_E_INVALID_ARG.into());
+        }
         let mut targets = d.query_mut::<IRenderTargetsAbi>()?;
         let mut attachments = Vec::new();
         let mut selection = Vec::new();
@@ -233,6 +273,9 @@ impl Target {
             desc.samples = samples;
             if samples > 1 || format == GpuTextureFormat::Stencil8 {
                 desc.texture.usage = GpuTextureUsage::RENDER_ATTACHMENT;
+            }
+            if Some(point) == copy {
+                desc.texture.usage = desc.texture.usage | GpuTextureUsage::COPY_SRC;
             }
             let image = targets.create_attachment(desc).into_result()?;
             attachments.push(image.clone());
@@ -248,13 +291,19 @@ impl Target {
         })
     }
     /// Resolve any earlier receipts without blocking a host animation callback.
-    fn submit(&mut self, d: &mut Device, pass: GpuPassInfo, draw: impl FnOnce(&mut Device, &mut View) -> Result<()>) -> Result<()> {
+    fn retire_pending(&mut self, d: &mut Device) -> Result<bool> {
         while let Some(work) = self.pending.front() {
             if !gpu::ready(d, work)? {
                 break;
             }
             self.pending.pop_front();
         }
+        Ok(self.pending.is_empty())
+    }
+
+    /// Keep receipts for delayed failures even when the following window draw is rejected.
+    fn submit(&mut self, d: &mut Device, pass: GpuPassInfo, draw: impl FnOnce(&mut Device, &mut View) -> Result<()>) -> Result<()> {
+        self.retire_pending(d)?;
         let stream = self.group.record(d, self.size, draw)?;
         self.pending.push_back(self.group.submit(d, pass, stream)?);
         Ok(())

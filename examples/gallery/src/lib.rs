@@ -73,6 +73,9 @@ pub struct Gallery {
     caps: ComArc<IGpuCapabilitiesAbi>,
     /// Sequence numbers never depend on animation time or pause.
     invocation: u64,
+    /// Test-only request consumed after recording, before the window submission.
+    #[cfg(feature = "test-support")]
+    stale_window: bool,
     /// The window and device created by this exact platform.
     parts: WindowParts,
 }
@@ -111,6 +114,8 @@ impl Gallery {
             backend,
             caps,
             invocation: 0,
+            #[cfg(feature = "test-support")]
+            stale_window: false,
             parts,
         })
     }
@@ -182,6 +187,19 @@ impl Gallery {
         }
         Ok(image)
     }
+    /// Attempt a real window rejection after offscreen rendering. False means
+    /// the host must yield and try again because earlier work is still pending.
+    #[cfg(feature = "test-support")]
+    pub fn tick_stale_window(&mut self, seconds: f32) -> Result<bool> {
+        self.stale_window = true;
+        let time = self.controls.time;
+        let step = self.tick(seconds, false);
+        let submitted = !std::mem::take(&mut self.stale_window);
+        assert_eq!(step?, Step::Idle);
+        assert_eq!(self.controls.time, time);
+        Ok(submitted)
+    }
+
     /// Accept a bounded input batch, animate and submit at most one frame.
     /// A requested native capture is drained by finish before rendering again.
     pub fn tick(&mut self, seconds: f32, capture: bool) -> Result<Step> {
@@ -230,32 +248,60 @@ impl Gallery {
             self.active = Some((generation, exhibit));
         }
         let (_, scene) = self.active.as_mut().ok_or(RENDER_E_STATE)?;
+        // One accepted ID import and the last (possibly rejected) store
+        // must leave a third slot available. Keep polling input while waiting.
+        if matches!(scene, Exhibit::Picking(_)) && self.frames.iter().any(|frame| frame.generation == generation) {
+            return Ok(Step::Idle);
+        }
+        if !scene.ready_to_prepare(device, &mut self.controls)? {
+            return Ok(Step::Idle);
+        }
         let previous_time = self.controls.time;
         if !self.controls.paused {
             self.controls.time += seconds.min(0.1);
         }
         self.invocation = self.invocation.checked_add(1).ok_or(NC_E_INVALID_ARG)?;
-        scene.prepare(device, &self.group, &mut self.controls, layout.stage, self.invocation)?;
-        self.overlay
-            .prepare(device, layout, &self.controls, self.backend, scene.detail(), self.caps.limits().into_result()?)?;
-        let stream = self.group.record(device, size, |device, view| {
-            device.push_view(view.as_com_mut(), layout.stage).into_result()?;
-            scene.draw(device, view, &self.controls)?;
-            device.pop(view.as_com_mut()).into_result()?;
-            self.overlay.draw(device, view)
-        })?;
-        let pass = GpuPassInfo::window(size, self.invocation, 1, [0.006, 0.009, 0.016, 1.]);
-        let work = device
-            .submit_window_result(pass, stream.as_com_ref(), capture.then(|| gpu::rect(size)).into())
-            .into_result()?;
-        let status = work.status().into_result()?;
-        if status == RENDER_E_WINDOW_RETRY.code() {
-            // A retry consumes a submission number (offscreen work may
-            // already be queued) but cannot advance the animation clock.
-            self.controls.time = previous_time;
-            return Ok(Step::Idle);
+        // A candidate belongs to this attempt only. Every fallible step,
+        // including overlay recording, shares the same discard path.
+        let attempt = (|| -> Result<Work> {
+            scene.prepare(device, &self.group, &mut self.controls, layout.stage, self.invocation)?;
+            self.overlay
+                .prepare(device, layout, &self.controls, self.backend, scene.detail(), self.caps.limits().into_result()?)?;
+            let stream = self.group.record(device, size, |device, view| {
+                device.push_view(view.as_com_mut(), layout.stage).into_result()?;
+                scene.draw(device, view, &self.controls)?;
+                device.pop(view.as_com_mut()).into_result()?;
+                self.overlay.draw(device, view)
+            })?;
+            #[cfg(feature = "test-support")]
+            let size = if std::mem::take(&mut self.stale_window) {
+                Size { width: size.width - 1, ..size }
+            } else {
+                size
+            };
+            let pass = GpuPassInfo::window(size, self.invocation, 1, [0.006, 0.009, 0.016, 1.]);
+            Ok(device
+                .submit_window_result(pass, stream.as_com_ref(), capture.then(|| gpu::rect(size)).into())
+                .into_result()?)
+        })();
+        let work = match attempt {
+            Ok(work) => work,
+            Err(error) => {
+                scene.discard_candidate();
+                return Err(error);
+            }
+        };
+        if let Err(error) = check_outcome(&work, "present gallery") {
+            scene.discard_candidate();
+            if error.status == RENDER_E_WINDOW_RETRY {
+                // Offscreen work consumed this invocation, but the animation
+                // must resume at the time of the last accepted frame.
+                self.controls.time = previous_time;
+                return Ok(Step::Idle);
+            }
+            return Err(error);
         }
-        check_outcome(&work, "present gallery")?;
+        scene.window_accepted();
         self.frames.push_back(Frame {
             work,
             generation,

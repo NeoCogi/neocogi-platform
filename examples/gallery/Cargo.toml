@@ -7,6 +7,10 @@ license.workspace = true
 repository.workspace = true
 description = "Interactive renderer demonstrations using only public graphics contracts"
 
+[features]
+# Exercise a real stale window submission after the offscreen pass.
+test-support = []
+
 [dependencies]
 neocogi-platform-contracts.workspace = true
 neocogi-com-sdk = { workspace = true, features = ["std", "macros", "runtime"] }

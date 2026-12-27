@@ -13,7 +13,7 @@ crate-type = ["cdylib"]
 neocogi-platform = { workspace = true, features = ["webgl", "test-support"] }
 neocogi-com-host.workspace = true
 neocogi-com-sdk = { workspace = true, features = ["std", "runtime"] }
-neocogi-render-gallery = { path = "../../examples/gallery" }
+neocogi-render-gallery = { path = "../../examples/gallery", features = ["test-support"] }
 js-sys = "=0.3.104"
 wasm-bindgen.workspace = true
 wasm-bindgen-futures = "=0.4.77"

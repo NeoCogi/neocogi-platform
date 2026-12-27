@@ -44,6 +44,8 @@ fn switch_with_pending_work_and_reopen_after_dropping_the_gallery() {
     }
     assert!(app.pick([f32::NAN, 0.]).is_err());
     assert!(app.pick([1., 0.]).is_err());
+    #[cfg(feature = "test-support")]
+    assert!(!app.detail().contains("UNAVAILABLE"), "Picking regression requires R32Uint and stencil");
     if !app.detail().contains("UNAVAILABLE") {
         app.pick([2.5 / 6., 2.5 / 4.]).unwrap();
         present(&mut app, false);
@@ -52,6 +54,8 @@ fn switch_with_pending_work_and_reopen_after_dropping_the_gallery() {
         let (size, image) = app.finish().unwrap().unwrap();
         assert_eq!(image.len(), (size.width * size.height * 4) as usize);
         assert!(app.detail().ends_with("ID 15"), "{}", app.detail());
+        #[cfg(feature = "test-support")]
+        check_picking_versions(&mut app, advance);
     }
     app.select(Scene::Trails);
     for _ in 0..7 {
@@ -93,6 +97,60 @@ fn switch_with_pending_work_and_reopen_after_dropping_the_gallery() {
     let (size, rgba) = app.finish().unwrap().unwrap();
     if !app.detail().contains("UNAVAILABLE") {
         check_garden_shadows(size.width as usize, size.height as usize, &rgba);
+    }
+}
+
+/// At this texel flower 1 moves off the pixel between t=0 and t=0.1.
+/// A successfully stored but rejected offscreen pass must not change the pick.
+#[cfg(feature = "test-support")]
+fn check_picking_versions(app: &mut Gallery, advance: impl Fn(&mut Gallery, f32, bool)) {
+    use neocogi_render_gallery::{Scene, Step};
+    use std::time::{Duration, Instant};
+    let edge = [97.5 / 768., 75.5 / 512.];
+    let center = [2.5 / 6., 2.5 / 4.];
+    app.select(Scene::Picking);
+    app.pick(center).unwrap();
+    advance(app, 0., false);
+    advance(app, 0., false);
+    assert!(app.detail().ends_with("ID 15"));
+
+    // More retries than attachment slots. The original accepted ID must survive.
+    for _ in 0..5 {
+        let start = Instant::now();
+        while !app.tick_stale_window(0.1).unwrap() {
+            assert!(start.elapsed() < Duration::from_secs(10));
+            std::thread::sleep(Duration::from_millis(1));
+        }
+    }
+    app.pick(edge).unwrap();
+    advance(app, 0., false);
+    assert!(app.detail().ends_with("ID 01"), "{}", app.detail());
+
+    // Accept the moving frame this time. The very same pixel is now background.
+    advance(app, 0.1, false);
+    app.pick(edge).unwrap();
+    advance(app, 0., false);
+    assert!(app.detail().ends_with("ID 00"), "{}", app.detail());
+
+    // Submit a read, then queue another click before the first is consumed.
+    app.finish().unwrap();
+    app.pick(edge).unwrap();
+    assert_eq!(app.tick(0., false).unwrap(), Step::Idle);
+    app.pick(center).unwrap();
+    advance(app, 0., false);
+    assert!(app.detail().ends_with("ID 15"));
+    for navigate in [false, true] {
+        app.finish().unwrap();
+        app.pick(edge).unwrap();
+        assert_eq!(app.tick(0., false).unwrap(), Step::Idle);
+        if navigate {
+            app.select(Scene::Orbit);
+            advance(app, 0., false);
+        }
+        app.select(Scene::Picking);
+        advance(app, 0., false);
+        advance(app, 0., false);
+        assert!(app.detail().ends_with("ID 10"), "a stale read crossed a scene reset");
     }
 }
 

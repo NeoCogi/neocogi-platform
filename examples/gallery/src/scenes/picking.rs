@@ -67,6 +67,14 @@ fn state(face: GpuStencilFace) -> GpuPipelineInfo {
     }
 }
 
+/// Window-group imports for one candidate presentation.
+struct PickFrame {
+    /// Flower colors used only to draw this candidate.
+    color: Texture,
+    /// Integer IDs retained for the next click if the candidate is accepted.
+    ids: Texture,
+}
+
 /// Only one pixel copy is active. A later click stays in Controls until
 /// it can be submitted. Switching scenes drops both the request and result.
 pub(crate) struct Picking {
@@ -78,8 +86,10 @@ pub(crate) struct Picking {
     show: Screen,
     /// Integer samples always use nearest.
     nearest: Sampler,
-    /// Stored color and ID textures in window scope.
-    pair: Option<[Texture; 2]>,
+    /// Last accepted version, independent of the target's latest stored head.
+    accepted_ids: Option<Texture>,
+    /// Imports live from offscreen submission to window acceptance or rejection.
+    candidate: Option<PickFrame>,
     /// Latest pending click.
     read: Option<Work>,
     /// Last completed nonnegative ID, zero means background.
@@ -95,7 +105,7 @@ impl Picking {
         let ids = caps.format(GpuTextureFormat::R32Uint, GpuTextureDimension::D2, 1).into_result()?;
         let mask = caps.format(GpuTextureFormat::Stencil8, GpuTextureDimension::D2, 1).into_result()?;
         Ok(caps.limits().into_result()?.max_color_targets >= 2
-            && [ids.attachment, ids.readback, ids.sampled, mask.attachment]
+            && [ids.attachment, ids.readback, ids.copy_src, ids.sampled, mask.attachment]
                 .into_iter()
                 .all(|v| v != GpuSupport::Unsupported))
     }
@@ -112,7 +122,7 @@ impl Picking {
             clear_stencil: true,
             ..color_permissions(3)
         };
-        let target = Target::new(d, SIZE, &planes, 1, permissions)?;
+        let target = Target::with_copy_source(d, SIZE, &planes, 1, permissions, Some(ID))?;
         let petals = Screen::new(
             d,
             &target.group,
@@ -148,38 +158,71 @@ impl Picking {
             hatch,
             show,
             nearest: g.sampler(d, Default::default())?,
-            pair: None,
+            accepted_ids: None,
+            candidate: None,
             read: None,
             selected: 10,
             label: String::new(),
             target,
         })
     }
-    /// Copy one pixel from the displayed version before replacing its storage.
-    pub(super) fn prepare(&mut self, d: &mut Device, g: &Group, c: &mut Controls, stage: Rect, invocation: u64) -> Result<()> {
-        if let Some(read) = &self.read
-            && gpu::ready(d, read)?
-        {
+    /// Read exactly one texel from an immutable import. Both input paths
+    /// supply finite coordinates in [0, 1) with a top-left origin.
+    fn read_id(d: &mut Device, source: &Texture, [u, v]: [f32; 2]) -> Result<Work> {
+        let region = GpuTextureRegion {
+            mip: 0,
+            x: (u * SIZE.width as f32) as u32,
+            y: (v * SIZE.height as f32) as u32,
+            z: 0,
+            width: 1,
+            height: 1,
+            depth: 1,
+        };
+        #[cfg(feature = "test-support")]
+        assert!(d.texture_info(source.as_com_ref()).into_result()?.usage.contains(GpuTextureUsage::COPY_SRC));
+        let work = d
+            .query_mut::<IRenderTransferAbi>()?
+            .read_texture_result(source.as_com_ref(), region, GpuImageLayout::tightly_packed(4, 1)?)
+            .into_result()?;
+        check_outcome(&work, "pick accepted image")?;
+        Ok(work)
+    }
+
+    /// Poll the previous store and read before allowing the next image to
+    /// replace the accepted version. A click before first presentation waits.
+    pub(super) fn ready_to_prepare(&mut self, d: &mut Device, c: &mut Controls) -> Result<bool> {
+        if !self.target.retire_pending(d)? {
+            return Ok(false);
+        }
+        if let Some(read) = &self.read {
+            if !gpu::ready(d, read)? {
+                return Ok(false);
+            }
             self.selected = u32::from_le_bytes(gpu::readback(d, read, 4)?.try_into().map_err(|_| NC_E_INVALID_ARG)?);
             self.read = None;
         }
-        if self.pair.is_some()
-            && self.read.is_none()
-            && let Some([u, v]) = c.pick.take()
-        {
-            let rect = Rect {
-                x: (u * SIZE.width as f32) as i32,
-                y: (v * SIZE.height as f32) as i32,
-                width: 1,
-                height: 1,
-            };
-            let read = d
-                .query_mut::<IRenderTargetsAbi>()?
-                .read_pixels_result(self.target.group.surface.as_com_ref(), ID, rect, GpuImageLayout::tightly_packed(4, 1)?)
-                .into_result()?;
-            check_outcome(&read, "pick pixel")?;
-            self.read = Some(read);
+        if let (Some(ids), Some(uv)) = (&self.accepted_ids, c.pick) {
+            self.read = Some(Self::read_id(d, ids, uv)?);
+            c.pick = None;
+            return Ok(false);
         }
+        Ok(true)
+    }
+
+    /// Recorded commands retain their inputs. Only the ID import is needed
+    /// by a later click, even if another pass subsequently stores new IDs.
+    pub(super) fn window_accepted(&mut self) {
+        let PickFrame { ids, .. } = self.candidate.take().expect("prepared picking frame");
+        self.accepted_ids = Some(ids);
+    }
+
+    /// A failed window attempt never changes the selectable version.
+    pub(super) fn discard_candidate(&mut self) {
+        self.candidate = None;
+    }
+
+    /// Store both planes and import them together for the window pass.
+    pub(super) fn prepare(&mut self, d: &mut Device, g: &Group, c: &Controls, stage: Rect, invocation: u64) -> Result<()> {
         self.label = format!("CLICK A FLOWER / R32UINT + STENCIL / ID {:02}", self.selected);
         let mut data = settings(c, stage);
         self.petals.params.set(d, data)?;
@@ -201,12 +244,15 @@ impl Picking {
             self.petals.draw(d, v, &[])?;
             self.hatch.draw(d, v, &[])
         })?;
-        self.pair = Some([self.target.import(d, g, 0)?, self.target.import(d, g, 1)?]);
+        self.candidate = Some(PickFrame {
+            color: self.target.import(d, g, 0)?,
+            ids: self.target.import(d, g, 1)?,
+        });
         Ok(())
     }
     /// Switching attachment views never needs a CPU copy of the image.
     pub(super) fn draw(&self, d: &mut Device, v: &mut View) -> Result<()> {
-        let [color, id] = self.pair.as_ref().ok_or(RENDER_E_STATE)?;
+        let PickFrame { color, ids: id } = self.candidate.as_ref().ok_or(RENDER_E_STATE)?;
         self.show
             .draw(d, v, &[(color, Default::default(), &self.nearest), (id, Default::default(), &self.nearest)])
     }

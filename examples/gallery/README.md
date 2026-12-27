@@ -39,7 +39,9 @@ Ring Light takes inspiration from NVIDIA's [Shiny Sprites Using Quads](https://d
 
 ### Ownership and timing
 
-The window owns one device. Each offscreen pass has a compatible surface and resource group. A stored attachment becomes an immutable texture in the window's group. Printing resolves multisampled color before scaling. Picking reads the last displayed ID image before issuing the next pass. The selected scene owns all its resources and the window holds at most two outstanding presentations. Results from an earlier selection cannot reach a newly selected scene. The host polls pending work on subsequent ticks.
+The window owns one device. Each offscreen pass has a compatible surface and resource group. A stored attachment becomes an immutable texture in the window's group. Printing resolves multisampled color before scaling. Picking retains the integer ID texture of the last window submission accepted by the device. This is the presentation boundary available to the gallery. A later offscreen store followed by a rejected presentation leaves that texture selectable. A click before the first accepted frame waits for it. While a one-pixel read is pending, the latest new click is queued and input polling continues.
+
+The selected scene owns all its resources and the window holds at most two outstanding presentations. Picking allows one per scene generation so the accepted image, the latest store and the next candidate fit the three available versions. Results from an earlier selection cannot reach a newly selected scene. The host polls pending work on subsequent ticks.
 
 A scene without its required capabilities stays in the list with a reason. Star Trails still runs its primary draw on devices without transform feedback, including native wgpu. Its status explicitly identifies the missing reflected trails. On supported devices the count is the completed query result.
 
@@ -49,7 +51,7 @@ A scene without its required capabilities stays in the list with a reason. Star 
 target/debug/gallery --tour --frames 5 --capture-dir tmp/gallery
 target/debug/gallery --tour --alternate --frames 5 --capture-dir tmp/gallery-alt
 cargo test -p neocogi-render-gallery
-cargo test -p neocogi-platform-examples --no-default-features --features static,glow --test gallery -- --ignored --test-threads=1
+cargo test -p neocogi-platform-examples --no-default-features --features static,glow,test-support --test gallery -- --ignored --test-threads=1
 ```
 
 `--frames N` advances by 1/60 second for each accepted frame and drains outstanding work between frames. `--tour` visits all scenes and requests flower 15 after the first Picking frame. Allow at least three frames to see the completed selection and the captured particle replay. `--capture-dir` writes the last frame of each scene as a top-left RGB PPM. Both the tour and capture options default to 60 frames per scene. A single scene accepts `--alternate` too.

@@ -136,7 +136,7 @@ jobs:
             indexed_textures_and_uniform_versions_execute_without_public_owners \
             indexed_texture_versions_and_unscaled_min_max_blending_reach_native_pixels \
             -- --include-ignored --test-threads=1
-          xvfb-run -a cargo test --locked -p neocogi-platform-examples --no-default-features --features static,${{ matrix.backend }} --test gallery -- --include-ignored --test-threads=1
+          xvfb-run -a cargo test --locked -p neocogi-platform-examples --no-default-features --features static,${{ matrix.backend }},test-support --test gallery -- --include-ignored --test-threads=1
       - name: Pinned glTF example assets
         run: |
           cargo test --locked -p xtask assets::

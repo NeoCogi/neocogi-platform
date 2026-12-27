@@ -103,6 +103,19 @@ pub(super) async fn run(platform: &ComArc<PlatformAbi>) -> Result<(), JsValue> {
         let expected = if scene == Scene::Trails { "4704 TRIANGLES" } else { "" };
         let mut observed = frame(&mut app, expected).await?;
         if scene == Scene::Picking {
+            // Keep the accepted t=0 texture while a t=0.1 offscreen pass
+            // succeeds but its window pass is rejected. Yield between polls.
+            let mut rejected = false;
+            for _ in 0..120 {
+                JsFuture::from(next_task()).await?;
+                if app.tick_stale_window(0.1).map_err(error)? {
+                    rejected = true;
+                    break;
+                }
+            }
+            assert!(rejected, "timed out waiting for a stale picking frame");
+            app.pick([97.5 / 768., 75.5 / 512.]).map_err(error)?;
+            frame(&mut app, "ID 01").await?;
             app.pick([2.5 / 6., 2.5 / 4.]).map_err(error)?;
             observed = frame(&mut app, "ID 15").await?;
         }
