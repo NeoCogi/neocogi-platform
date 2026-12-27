@@ -27,8 +27,9 @@ input registration. A retained device can keep rendering to its original
 drawable. If the device dies first, the window can still poll and read the
 extent while the provider is valid. Neither the window nor any child handle
 can be queried for execution. On teardown the device reselects its context,
-releases recording state and resource tables, and retires native work. Late
-image or completion owners can retain physical storage without the device.
+releases recording state and resource tables, and retires native work. Public
+image and block handles cannot retain native allocations past device release.
+An expired texture can still report its original size and driver identity.
 
 ## Linked host attachment
 

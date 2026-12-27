@@ -97,6 +97,9 @@ impl<B: NativeResources, D: Driver<B>> Device<B, D> {
         apply: impl FnOnce(&ResourceManager<B>, &mut FrameCounters, &mut Recorder<B>) -> Result<T, NcStatus>,
     ) -> ComResult<T, NcStatus> {
         ComResult::from_fn(|| {
+            // Even a clear can charge command bytes. A stream released after
+            // begin_view must refund them before the next command.
+            self.resources.blocks.collect();
             self.render.discard_dropped_frame();
             let key = self.resources.views.binding(view.as_com_ref())?;
             self.render.command(&key, |work, r| apply(&self.resources, work, r))
@@ -577,6 +580,9 @@ impl<B: NativeResources, D: Driver<B>> IRenderEncoder for Device<B, D> {
         resources: ComRef<'_, IRenderResourcesAbi>,
     ) -> ComResult<ComBox<IRenderViewAbi>, NcStatus> {
         ComResult::from_fn(|| {
+            // Recording can continue without presentation or maintenance.
+            // Return pending bytes of released blocks before charging this view.
+            self.resources.blocks.collect();
             self.render.discard_dropped_frame();
             let frame = self.resources.frames.binding(frame.as_com_ref())?;
             self.render.can_begin_view(&frame)?;

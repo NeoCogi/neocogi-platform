@@ -54,6 +54,13 @@ address cannot revive a stale binding. Dropping a handle invalidates it
 immediately. The device collects dead entries before allocating replacements
 and during maintenance. No handle stores a reference back to the device.
 
+This rule covers completed images and sealed blocks. The device stores
+the payload under a weak registration. Releasing a stream permits reclamation
+of its blocks before another view is charged. Admitted work has independent
+snapshot references through completion. Closing the device retires its
+storage even when an application retains a block or image. An expired
+image still reports its original size and driver identity.
+
 Pipeline, instance, uniform and texture bindings weakly observe public resources. Each draw checks current liveness and
 captures exact slot contents, complete bindings, persistent uniform ranges
 and bounded view/clip state. Owner expiry prevents later capture, while already
@@ -2532,9 +2539,9 @@ Normalized graphics positions use positive Y upward and depth in `[0,1]`.
 Sampled texture row zero and fragment-position Y use the top-left convention.
 The GL executor privately normalizes direct presentation versus offscreen image
 storage, including fragment coordinates and front-face winding. It restores
-complete pipeline/binding state per draw. Every native allocation retains the
-actual physical context, including SDL ownership or the browser context. A GL
-handle's destruction first selects its own context. Selection failure or observed
+complete pipeline/binding state per draw. The renderer keeps the physical
+context alive while it releases native allocations. Deleting a native GL
+object requires selecting its own context. Selection failure or observed
 WebGL loss tears down that physical owner terminally; restoration requires a new
 core and identity. The physical owner observes the actual canvas's loss event
 even when loss and restoration happen between Platform calls. A failed owner

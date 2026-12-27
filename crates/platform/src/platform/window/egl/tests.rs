@@ -157,7 +157,7 @@ impl Drop for Pbuffer {
     }
 }
 
-/// Keep a real native texture past both source and endpoint release.
+/// Keeping a public texture cannot delay release or trigger a later GL call.
 #[test]
 #[ignore = "requires Mesa surfaceless EGL with ES3"]
 fn supplied_egl_selects_swaps_once_and_outlives_endpoint() {
@@ -176,13 +176,14 @@ fn supplied_egl_selects_swaps_once_and_outlives_endpoint() {
     let size = endpoint.extent().into_result().unwrap().size().into_result().unwrap();
     assert_eq!(size, Size { width: 32, height: 24 });
     drop((endpoint, root));
-    let mut busy = source.acquire_result(binding::profile().drawable).into_result().unwrap();
-    assert_eq!(busy.take_drawable().into_result().err(), Some(PLATFORM_E_BUSY));
-    drop(source);
-    assert!(!counts.closed.get());
+    let mut next = source.acquire_result(binding::profile().drawable).into_result().unwrap();
+    let acquired = next.take_drawable().into_result().unwrap();
+    drop((acquired,next,source));
+    assert!(counts.closed.get());
+    assert_eq!(texture.size().into_result().unwrap(),Size{width:2,height:2});
     let before = counts.selections.get();
     drop(texture);
-    assert!(counts.selections.get() > before);
+    assert_eq!(counts.selections.get(), before);
     assert!(counts.closed.get());
     assert_eq!(counts.swaps.get(), 1);
 }

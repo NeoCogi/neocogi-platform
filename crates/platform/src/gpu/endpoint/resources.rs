@@ -1,20 +1,23 @@
-//! Immutable textures own their native allocations independently of their device.
+//! Only the device and admitted work retain the contents of a public texture.
 use super::*;
+use crate::gpu::resource::Registration;
 
 #[com_object(persist = false, interfaces(ITexture))]
-/// Only this public object keeps the weak registration valid.
-struct Texture<B: NativeResources> {
-    /// Canonical image wrapper, separate from native image references.
-    record: Rc<TextureRecord<B>>,
-    /// Stable metadata survives device destruction.
+/// Metadata remains readable after the owning device has released the image.
+struct Texture {
+    /// Never consult the device to answer an immutable metadata query.
+    size: Size,
+    /// Stable driver identity cannot be used to recover the device.
     identity: DriverIdentity,
+    /// The table owns the record until this generation expires or the device closes.
+    _lifetime: Rc<Registration>,
 }
-impl<B: NativeResources> ITexture for Texture<B> {
+impl ITexture for Texture {
     fn size(&self) -> ComResult<Size, NcStatus> {
-        ComResult::Ok(self.record.desc().size())
+        ComResult::Ok(self.size)
     }
 }
-impl<B: NativeResources> IRenderDriverBound for Texture<B> {
+impl IRenderDriverBound for Texture {
     fn driver_identity(&self) -> ComResult<DriverIdentity, NcStatus> {
         ComResult::Ok(self.identity.clone())
     }
@@ -34,18 +37,19 @@ impl<B: NativeResources> ResourceManager<B> {
     /// Keep the export mask beside the exact image revision. The private
     /// framebuffer blit path never creates one of these public records.
     pub(super) fn register_export(&mut self, identity: DriverIdentity, record: TextureRecord<B>) -> Result<ComArc<ITextureAbi>, NcStatus> {
-        self.textures.try_reserve(1).map_err(|_| NC_E_OUT_OF_MEMORY)?;
-        let record = Rc::new(record);
-        let marker = Rc::downgrade(&record);
-        let handle: ComArc<ITextureAbi> = ComArc::try_new(Texture { record, identity })?;
-        self.textures.insert(handle.as_raw().object as usize, marker);
+        self.textures.collect();
+        let lifetime = self.textures.registration();
+        let marker = Rc::downgrade(&lifetime);
+        let handle: ComArc<ITextureAbi> = ComArc::try_new(Texture {
+            size: record.desc().size(),
+            identity,
+            _lifetime: lifetime,
+        })?;
+        self.textures.insert(handle.as_com_ref(), marker, Rc::new(record))?;
         Ok(handle)
     }
     /// Retaining the allocation cannot authenticate a later COM object.
     pub(super) fn texture_record(&self, image: ComRef<'_, ITextureAbi>) -> Result<Rc<TextureRecord<B>>, NcStatus> {
-        self.textures
-            .get(&(image.as_raw().object as usize))
-            .and_then(Weak::upgrade)
-            .ok_or(RENDER_E_OWNER)
+        self.textures.get(image).cloned()
     }
 }

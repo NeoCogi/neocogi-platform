@@ -281,7 +281,8 @@ fn native_order_ownership_reentry_and_final_release() {
     assert!(!foreign_device.is_alive());
     drop((stream, input, resources, controller, device, unknown, platform));
     assert!(!probe.is_alive());
-    assert!(probe.native_alive());
+    assert!(!probe.native_alive());
+    assert_eq!(background.size().into_result().unwrap(),Size{width:1,height:1});
     assert_eq!(identity(&driver), identity(&background.driver_identity().into_result().unwrap()));
     assert_eq!(identity(&driver), identity(&extent.driver_identity().into_result().unwrap()));
     drop((background, extent));

@@ -9,8 +9,8 @@ interface IRgbaImage {
     fn pixels(&self, output: &mut [u8]) -> ComResult<(), Status>;
 }
 
-/// Immutable GPU pixels retain only their native allocation and creating physical device/context.
-/// Final native use retires through driver maintenance, or owned cleanup after driver shutdown.
+/// The issuing device owns the image. A retained handle can report size
+/// and driver identity after device teardown without retaining native storage.
 interface ITexture: IRenderDriverBound {
     /// Returns positive immutable pixel dimensions, independent of its destination rectangle.
     fn size(&self) -> ComResult<Size, Status>;

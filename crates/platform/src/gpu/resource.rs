@@ -47,7 +47,7 @@ pub const MAX_BUFFER_BYTES: usize = MAX_IMAGE_BYTES;
 /// Bounded one-way output reads keep codec scratch separate from owned payload admission.
 pub const SOURCE_CHUNK: usize = 64 * 1024;
 
-use crate::gpu::{target::SurfaceTarget, record::BlockObject};
+use crate::gpu::{target::SurfaceTarget, record::Block};
 use crate::render::source::DriverIdentity;
 
 /// One independently limited group. Only its controller keeps admission open.
@@ -341,8 +341,8 @@ pub(crate) struct ResourceManager<B: NativeResources> {
     pub(crate) vertices: Table<VertexBuffer, BufferObject<B>>,
     /// Formatted image storage is never a linear buffer registration.
     pub(crate) gpu_textures: Table<IGpuTextureAbi, TextureObject<B>>,
-    /// Native images have independent public ownership.
-    pub(crate) textures: HashMap<usize, Weak<TextureRecord<B>>>,
+    /// Public registrations name completed images owned by this device.
+    pub(crate) textures: Table<ITextureAbi, Rc<TextureRecord<B>>>,
     /// Immutable sampler registrations.
     pub(crate) samplers: Table<IGpuSamplerAbi, SamplerObject<B>>,
     /// Validated artifacts used to construct pipelines.
@@ -355,8 +355,8 @@ pub(crate) struct ResourceManager<B: NativeResources> {
     pub(crate) images: Table<attachment::Attachment, attachment::Contents<B>>,
     /// Target metadata and last completed images.
     pub(crate) surfaces: Table<IRenderSurfaceAbi, SurfaceRecord<B>>,
-    /// Immutable blocks remain owned by their handles.
-    pub(crate) blocks: HashMap<usize, Weak<BlockObject<B>>>,
+    /// Only this table and admitted work own immutable command payloads.
+    pub(crate) blocks: Table<IRenderViewBlockAbi, Rc<Block<B>>>,
     /// Weak evidence distinguishes expired local handles from foreign ones.
     pub(crate) frames: Table<IRenderRecordingFrameAbi, ()>,
     /// A handle can survive its recording or even the frame.
@@ -456,14 +456,14 @@ impl<B: NativeResources> ResourceManager<B> {
             maps: Table::default(),
             vertices: Table::default(),
             geometries: Table::default(),
-            textures: HashMap::new(),
+            textures: Table::default(),
             samplers: Table::default(),
             shaders: Table::default(),
             pipelines: Table::default(),
             attachments: Table::default(),
             images: Table::default(),
             surfaces: Table::default(),
-            blocks: HashMap::new(),
+            blocks: Table::default(),
             frames: Table::default(),
             views: Table::default(),
         }
@@ -483,7 +483,9 @@ impl<B: NativeResources> ResourceManager<B> {
     /// streams. Check the tables that can release live byte charges
     /// before walking mappings or converted streams on the draw path.
     pub(crate) fn has_dropped_resources(&self) -> bool {
-        self.buffers.has_dropped()
+        self.blocks.has_dropped()
+            || self.textures.has_dropped()
+            || self.buffers.has_dropped()
             || self.vertices.has_dropped()
             || self.geometries.has_dropped()
             || self.gpu_textures.has_dropped()
@@ -499,6 +501,8 @@ impl<B: NativeResources> ResourceManager<B> {
     /// Reclaim dead entries before quota-sensitive operations and during maintenance.
     /// Submitted versions carry their own receipts through native completion.
     pub(crate) fn remove_dropped_handles(&mut self) {
+        // Sealed work may be the final owner of a target or version.
+        self.blocks.collect();
         self.groups.collect();
         self.collect_maps();
         self.collect_buffers();
@@ -513,6 +517,8 @@ impl<B: NativeResources> ResourceManager<B> {
             self.images.collect();
         }
 
+        // A surface can release the last completed-image handle.
+        self.textures.collect();
         self.frames.collect();
         self.views.collect();
     }

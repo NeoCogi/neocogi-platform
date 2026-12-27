@@ -291,7 +291,7 @@ impl<B: NativeResources, D: Driver<B>> IRenderTargets for Device<B, D> {
             Export::collect(&mut self.export, &self.resources);
             // An export can be repeated without submitting more frames.
             // Prune expired public registrations before allocating another.
-            self.resources.textures.retain(|_, v| v.strong_count() != 0);
+            self.resources.textures.collect();
             let id = self.resources.attachments.get(attachment)?;
             let contents = self.resources.images.contents_mut(id)?;
             if contents.desc.samples != 1 || contents.desc.texture.format == GpuTextureFormat::Stencil8 {
@@ -500,7 +500,7 @@ impl<B: NativeResources, D: Driver<B>> IRenderTargets for Device<B, D> {
         });
         // Provider calls may drop the final handles. Release the temporary
         // snapshot set and collect its weak registrations even on a short read.
-        self.collect_submitted();
+        self.collect();
         result.into()
     }
 }

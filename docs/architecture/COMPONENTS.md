@@ -51,6 +51,12 @@ and a separate input window. The platform's
 [window adapters](../../crates/platform/src/platform/window) supply physical
 drawables. Only trusted adapters transport native handle pairs or GLES
 entry points. See [drawing targets and embedding](../contracts/RENDER_SURFACES.md).
+Public texture and sealed block handles keep a registration alive. The device
+owns the corresponding native images and command payloads. Submitted work can
+retain snapshots through retirement. A handle alone can never extend native
+execution beyond device teardown. Texture size and identity remain readable.
+This also applies to graphics-only attachments.
+
 Audio playback and capture on SDL and Web Audio work without creating a window.
 
 `neocogi-platform-dylib` exposes one selected Platform descriptor per build.

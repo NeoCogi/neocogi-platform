@@ -1246,3 +1246,62 @@ fn pending_layer_exports_recheck_the_revision_and_keep_failed_proofs() {
     gpu.local().unwrap().collect();
     assert!(gpu.local().unwrap().export.is_none());
 }
+
+/// Export-only workloads reclaim stale entries on the next export. A live
+/// registration cannot retain the physical allocation beyond device teardown.
+#[test]
+fn completed_texture_metadata_does_not_retain_native_storage() {
+    use crate::gpu::testing::{Backend, Core, Image};
+    let size = Size { width: 7, height: 3 };
+    let mut device = TestDevice::<Backend>::new(Core::new()).unwrap();
+    let core = Rc::downgrade(&device.core());
+    let driver = device.driver_identity().into_result().unwrap();
+    let mut previous = Weak::<Image>::new();
+    let mut last = None;
+    for index in 0..64 {
+        let image = Image::ordinary(device.core(), size, index);
+        let current = Rc::downgrade(&image);
+        let handle = device.local().unwrap().resources.register_texture(driver.clone(), image).unwrap();
+        assert!(previous.upgrade().is_none());
+        assert!(current.upgrade().is_some());
+        previous = current;
+        if index == 63 {
+            last = Some(handle);
+        }
+    }
+    let handle = last.unwrap();
+    drop(device);
+    assert!(core.upgrade().is_none() && previous.upgrade().is_none());
+    assert_eq!(handle.size().into_result().unwrap(), size);
+    assert_eq!(handle.driver_identity().into_result().unwrap().as_raw().object, driver.as_raw().object);
+}
+
+/// A failed table insertion must drop provisional image ownership and leave
+/// an already sealed contribution committed for exactly one successful retry.
+#[test]
+fn registration_failure_releases_image_and_preserves_pending_block() {
+    use crate::gpu::testing::{Backend, Core, Image};
+    let mut device = TestDevice::<Backend>::new(Core::new()).unwrap();
+    let image = Image::ordinary(device.core(), Size { width: 1, height: 1 }, 0);
+    let alive = Rc::downgrade(&image);
+    let local = device.local().unwrap();
+    local.resources.textures.fail_next_reservation = true;
+    assert_eq!(local.resources.register_texture(local.identity.clone(), image).err(), Some(NC_E_OUT_OF_MEMORY));
+    assert!(alive.upgrade().is_none());
+    let group = device.group(Default::default(), Default::default()).unwrap();
+    let r = group.resources().into_result().unwrap();
+    let mut frame = device.begin_frame().into_result().unwrap();
+    let rect = Rect { x: 0, y: 0, width: 8, height: 8 };
+    let mut view = device
+        .begin_view(frame.as_com_mut(), RenderViewRoot { local: rect, target: rect }, r.as_com_ref())
+        .into_result()
+        .unwrap();
+    device.end_view(view.as_com_mut()).into_result().unwrap();
+    device.local().unwrap().resources.blocks.fail_next_reservation = true;
+    assert_eq!(device.take_block(frame.as_com_mut()).into_result().err(), Some(NC_E_OUT_OF_MEMORY));
+    let block = device.take_block(frame.as_com_mut()).into_result().unwrap();
+    assert_eq!(device.take_block(frame.as_com_mut()).into_result().err(), Some(RENDER_E_STATE));
+    device.end_frame(frame.as_com_mut()).into_result().unwrap();
+    drop((view, block));
+    assert_eq!(device.recording_usage(r.as_com_ref()).unwrap(), (0, 0));
+}

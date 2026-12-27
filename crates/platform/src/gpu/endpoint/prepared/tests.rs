@@ -74,6 +74,84 @@ fn info(block_count: u32) -> RenderInfo {
 }
 const ROOT: Rect = Rect { x: 0, y: 0, width: 10, height: 10 };
 
+/// A sealed command handle is usable for replay until the device goes away.
+/// A retained public block cannot retain its private snapshot or native context.
+#[test]
+fn retained_block_is_inert_after_device_teardown() {
+    let mut device = fixture();
+    let core = Rc::downgrade(&device.core());
+    let group = device.group(Default::default(), Default::default()).unwrap();
+    let resources = group.resources().into_result().unwrap();
+    let owner = block(&mut device, &resources, ROOT);
+    let snapshot = Rc::downgrade(&device.tables().block_snapshot(owner.as_com_ref()).unwrap());
+    assert!(snapshot.upgrade().is_some());
+    drop(device);
+    assert!(snapshot.upgrade().is_none());
+    assert!(core.upgrade().is_none());
+    assert_eq!(fixture().tables().block_snapshot(owner.as_com_ref()).err(), Some(RENDER_E_OWNER));
+}
+
+/// A recording-only client must be able to reuse exactly one contribution's bytes.
+#[test]
+fn recording_reclaims_dead_blocks_at_exact_quota_without_maintenance() {
+    let mut device = fixture();
+    let group = device.group(Default::default(), Default::default()).unwrap();
+    let r = group.resources().into_result().unwrap();
+    let first = block(&mut device, &r, ROOT);
+    let exact = device.recording_usage(r.as_com_ref()).unwrap().0;
+    assert!(exact > 0);
+    drop(first);
+    let restricted = device
+        .group(
+            RenderGroupLimits {
+                pending_bytes: exact,
+                ..Default::default()
+            },
+            Default::default(),
+        )
+        .unwrap();
+    let r = restricted.resources().into_result().unwrap();
+    for _ in 0..64 {
+        drop(block(&mut device, &r, ROOT));
+    }
+    assert_eq!(device.recording_usage(r.as_com_ref()).unwrap(), (0, 0));
+}
+
+/// Two recorder bases exactly fill the budget. Dropping one after the
+/// second view starts must free room for the next clear without maintenance.
+#[test]
+fn releasing_a_block_mid_view_refunds_command_bytes() {
+    let mut device = fixture();
+    let group = device.group(Default::default(), Default::default()).unwrap();
+    let r = group.resources().into_result().unwrap();
+    let sample = block(&mut device, &r, ROOT);
+    let base = device.recording_usage(r.as_com_ref()).unwrap().0;
+    drop(sample);
+    let group = device
+        .group(
+            RenderGroupLimits {
+                pending_bytes: base * 2,
+                ..Default::default()
+            },
+            Default::default(),
+        )
+        .unwrap();
+    let r = group.resources().into_result().unwrap();
+    let first = block(&mut device, &r, ROOT);
+    let mut frame = device.begin_frame().into_result().unwrap();
+    let mut view = device
+        .begin_view(frame.as_com_mut(), RenderViewRoot { local: ROOT, target: ROOT }, r.as_com_ref())
+        .into_result()
+        .unwrap();
+    drop(first);
+    device.clear_color(view.as_com_mut(), 0xff112233).into_result().unwrap();
+    device.end_view(view.as_com_mut()).into_result().unwrap();
+    let sealed = device.take_block(frame.as_com_mut()).into_result().unwrap();
+    device.end_frame(frame.as_com_mut()).into_result().unwrap();
+    drop((view, sealed));
+    assert_eq!(device.recording_usage(r.as_com_ref()).unwrap(), (0, 0));
+}
+
 /// Empty, malformed and oversized frames are checked before any stream entry.
 #[test]
 fn envelope_limits_precede_stream_callbacks() {
@@ -238,6 +316,9 @@ fn closure_precedes_target_mismatch_in_either_order() {
                 assert_eq!(error.message.contains("frame preparation"), close);
             }
             drop(stream);
+            // Dropping a public marker cannot invoke backend destruction.
+            // The next maintenance boundary releases the table's charge.
+            device.maintain().unwrap();
             assert_eq!(calls.get(), 2);
             assert!(storage.is_empty());
             assert_eq!(group.account.pending_bytes(), 0);

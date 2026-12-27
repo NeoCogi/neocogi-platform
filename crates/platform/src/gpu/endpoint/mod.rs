@@ -194,13 +194,13 @@ impl<B: NativeResources, D: Driver<B>> Drop for Device<B, D> {
 impl<B: NativeResources, D: Driver<B>> Device<B, D> {
     /// A prepared block slice or transfer queue can borrow the rest of
     /// the device. Reclaim storage before charging that operation's quota.
-    /// GLES destruction can release another registration in an earlier
-    /// table. Every retry destroyed a packet and the exclusive device
-    /// prevents a callback from adding resources through this endpoint.
+    /// Destruction can release a registration in an earlier table. Retry
+    /// only after a packet was drained or another generation expired. The
+    /// exclusive device prevents additions through this endpoint.
     fn reclaim(resources: &mut ResourceManager<B>, driver: &mut D) -> Result<(), RenderError> {
         loop {
             resources.remove_dropped_handles();
-            if !driver.drain_released().map_err(failure)? {
+            if !driver.drain_released().map_err(failure)? && !resources.has_dropped_resources() {
                 return Ok(());
             }
         }
@@ -252,7 +252,11 @@ impl<B: NativeResources, D: Driver<B>> Device<B, D> {
     fn select_resource_storage(&mut self, group: &ResourceGroup<B>) -> Result<(), RenderError> {
         let result = self.check_group_and_storage(group);
         self.render.discard_dropped_frame();
-        result
+        // A stream may release the last reader of a fixed-capacity slot,
+        // including during selection. Reclaim it before a write chooses a slot.
+        self.resources.blocks.collect();
+        result?;
+        group.ensure_open().map_err(Into::into)
     }
 
     /// Mutable browser synchronization is a device operation, separate from observation.
@@ -272,17 +276,9 @@ impl<B: NativeResources, D: Driver<B>> Device<B, D> {
             Err(error) => operation_result(Err(error.context(operation))),
         }
     }
-    /// Submission intake may release the final sealed blocks and images.
-    /// Prune weak records only after the borrowed block slice is gone.
-    fn collect_submitted(&mut self) {
-        self.collect();
-        self.resources.blocks.retain(|_, v| v.strong_count() != 0);
-        self.resources.textures.retain(|_, v| v.strong_count() != 0);
-    }
-
     /// A real failure wins over cleanup. Retry is legal only after successful cleanup.
     fn cleanup<T>(&mut self, result: Result<T, RenderError>) -> Result<T, RenderError> {
-        self.collect_submitted();
+        self.collect();
         self.work.maintain();
         let cleanup = self.driver.retire().map_err(failure);
         self.render.discard_dropped_frame();
@@ -416,6 +412,8 @@ impl<B: NativeResources, D: Driver<B>> IRenderDevice for Device<B, D> {
         let result = (|| -> Result<_, RenderError> {
             let len = rgba_bytes(size)?;
             self.check_texture_size(size)?;
+            // Release dead exports before allocating another physical image.
+            self.resources.textures.collect();
             // Host images have no resource group. Use the same bounded reader as
             // group resources without granting this path access to a group.
             let bytes = match pixels {
@@ -698,7 +696,7 @@ impl NativeDevice {
     }
     /// Check whether this image registration is still live.
     pub(crate) fn contains_image(&self, key: usize) -> bool {
-        self.resources.textures.get(&key).is_some_and(|v| v.strong_count() > 0)
+        self.resources.textures.contains(key)
     }
     /// A surface owner may drop while its target and previous image remain valid.
     pub(crate) fn contains_surface(&self, key: usize) -> bool {

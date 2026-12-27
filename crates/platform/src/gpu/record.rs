@@ -71,18 +71,12 @@ impl<B: crate::gpu::native::NativeResources> Block<B> {
 }
 
 #[com_object(persist = false, interfaces(IRenderViewBlock), ownership = exclusive)]
-/// Sealed contribution owned by the stream. Its registration expires with the box.
-struct BlockOwner<B: crate::gpu::native::NativeResources> {
-    /// Keeps the registration alive independently of any prepared snapshot.
-    _state: Rc<BlockObject<B>>,
+/// The exclusive marker authenticates the stream's block without owning commands.
+struct BlockOwner {
+    /// Only the public box extends this registration.
+    _lifetime: Rc<Registration>,
 }
-
-/// A distinct registration prevents a retained snapshot from authenticating a recycled address.
-pub(crate) struct BlockObject<B: crate::gpu::native::NativeResources> {
-    /// Sealed data can outlive public ownership during detached preparation.
-    block: Rc<Block<B>>,
-}
-impl<B: crate::gpu::native::NativeResources> IRenderViewBlock for BlockOwner<B> {}
+impl IRenderViewBlock for BlockOwner {}
 
 /// Weak proof of a frame issued by this device.
 pub(crate) type FrameKey = Binding<IRenderRecordingFrameAbi>;
@@ -131,24 +125,16 @@ impl<B: NativeResources> ResourceManager<B> {
     }
     /// Prepare a separate registration before removing the frame's copy.
     pub(crate) fn register_block(&mut self, block: Rc<Block<B>>) -> Result<ComBox<IRenderViewBlockAbi>, NcStatus> {
-        // Dead weak entries must not grow indefinitely on recording-only clients.
-        if self.blocks.len() == self.blocks.capacity() {
-            self.blocks.retain(|_, v| v.strong_count() != 0);
-        }
-        self.blocks.try_reserve(1).map_err(|_| NC_E_OUT_OF_MEMORY)?;
-        let state = Rc::new(BlockObject { block });
-        let marker = Rc::downgrade(&state);
-        let handle: ComBox<IRenderViewBlockAbi> = ComBox::try_new(BlockOwner { _state: state })?;
-        self.blocks.insert(handle.as_raw().object as usize, marker);
+        self.blocks.collect();
+        let lifetime = self.blocks.registration();
+        let marker = Rc::downgrade(&lifetime);
+        let handle: ComBox<IRenderViewBlockAbi> = ComBox::try_new(BlockOwner { _lifetime: lifetime })?;
+        self.blocks.insert(handle.as_com_ref(), marker, block)?;
         Ok(handle)
     }
     /// The snapshot outlives its wrapper without keeping that wrapper registered.
     pub(crate) fn block_snapshot(&self, block: ComRef<'_, IRenderViewBlockAbi>) -> Result<Rc<Block<B>>, NcStatus> {
-        self.blocks
-            .get(&(block.as_raw().object as usize))
-            .and_then(Weak::upgrade)
-            .map(|v| v.block.clone())
-            .ok_or(RENDER_E_OWNER)
+        self.blocks.get(block).cloned()
     }
 }
 
