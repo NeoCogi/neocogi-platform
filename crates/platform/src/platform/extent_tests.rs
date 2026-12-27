@@ -366,7 +366,7 @@ pub(super) fn run_window_depth() {
     let _window: ComArc<IPlatformWindowAbi> = ComArc::new(object);
     let size = device.synchronize_size().into_result().unwrap();
     let surface = device.create_surface(RenderSurfaceDesc::Framebuffer).into_result().unwrap();
-    let mut group = |near| {
+    let mut group = |near: bool| {
         device
             .create_group(
                 Default::default(),

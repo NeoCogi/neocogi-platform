@@ -116,7 +116,10 @@ removes them and its external workspace at the end of qualification. The fixture
 tests staging restoration and propagation of changed input bytes.
 The shim is resolved as a nonmember registry dependency, built as a normal
 library, then loaded through its real COM export by both consumers. The stable
-option builds and runs the library and both callers on stable.
+option checks the default SDK test targets and builds and runs the library
+and both callers on stable. On Windows it also checks each SDK backend,
+the default shim and the SDK tests with only wgpu enabled. See the
+[release guide](../docs/project/RELEASING.md) for the host requirements.
 
 After Cargo succeeds, the runner reads every JSON message. It checks the unique
 browser cdylib receipt against the selected workspace package and manifest,

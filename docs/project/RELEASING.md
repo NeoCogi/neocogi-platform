@@ -114,8 +114,19 @@ to acquire its root and call the built-in compiler. Both consumers also call the
 packaged Platform audio service. The mixed caller uses canonical audio types and
 the build-only caller uses six local namespaces with custom Rust locators and
 two consumer-owned namespaces with distinct include aliases.
-The optional stable run builds the shim and both callers without repository
-nightly configuration. The matrix covers the packaged native Glow provider.
+The optional `--stable-toolchain stable` run builds the shim and both callers
+outside the repository's nightly configuration. It also runs a locked
+`cargo check -p neocogi-platform --tests` against the extracted SDK with its
+default Glow backend. This catches inference errors in shipped test sources
+that ordinary applications never compile. Test execution remains on the
+primary toolchain.
+
+Package CI requests that stable run on Linux and x86-64 Windows MSVC.
+Windows also checks each SDK backend separately, the default shim and the
+wgpu SDK test targets with default features disabled. Use the MSVC SDL2
+library directory for linking and put the DLL directory on `PATH`. The
+independent Win32 clipboard tests still need an interactive desktop.
+Local runs can omit the stable option for primary-only qualification.
 
 Native builds require SDL2 development libraries; Vulkan needs its loader.
 The development workspace uses the rolling nightly toolchain for build-std and its min-size

@@ -510,6 +510,20 @@ pub(crate) fn qualify(source: &Workspace, allow_dirty: bool, offline: bool, stab
             execute(channel, &["rustdoc", "--lib", "-p", name, "--", "-D", "rustdoc::broken_intra_doc_links"])?;
         }
     }
+    // Compile the shipped tests without enabling the consumer fixtures' features.
+    // An application build alone never checks the SDK's cfg(test) code.
+    if let Some(channel) = stable {
+        execute(channel, &["check", "-p", SDK, "--tests"])?;
+        #[cfg(windows)]
+        {
+            // Keep each renderer isolated from the default Glow consumers.
+            for backend in ["glow", "vulkan", "wgpu"] {
+                execute(channel, &["check", "-p", SDK, "--lib", "--no-default-features", "--features", backend])?;
+            }
+            execute(channel, &["check", "-p", SHIM, "--lib"])?;
+            execute(channel, &["check", "-p", SDK, "--tests", "--no-default-features", "--features", "wgpu"])?;
+        }
+    }
     execute(toolchain, &["build", "--workspace", "--all-targets"])?;
     execute(toolchain, &["test", "-p", CONTRACTS, "--features", "build-support,test-support"])?;
     execute(

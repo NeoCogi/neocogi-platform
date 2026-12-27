@@ -725,7 +725,7 @@ fn resource_capabilities_are_detached_and_bound_to_the_active_profile() {
                     }
                 );
                 let color = info.color_renderable && samples == 1 && (yes || expanded);
-                let supported = |active| {
+                let supported = |active: bool| {
                     if !active {
                         GpuSupport::Unsupported
                     } else if dimension == D::D2 {

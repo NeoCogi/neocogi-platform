@@ -17,16 +17,15 @@ jobs:
       - name: Owned process scopes and total output deadlines
         run: |
           cargo test --locked -p xtask process::tests::
-      - name: Archive membership and package qualification fixtures
-        if: runner.os == 'Windows'
-        run: cargo test --locked -p xtask packages::tests::
   windows-clipboard:
     runs-on: windows-2025
     env:
       SDL_VIDEODRIVER: windows
     steps:
       - uses: actions/checkout@v6
-      - name: SDL2 for the MSVC linker and test processes
+      - &windows-sdl
+        name: SDL2 for the MSVC linker and test processes
+        if: runner.os == 'Windows'
         shell: pwsh
         run: |
           vcpkg install sdl2:x64-windows
@@ -62,15 +61,28 @@ jobs:
             }
           }
   packages:
-    runs-on: ubuntu-latest
+    strategy:
+      fail-fast: false
+      matrix:
+        os: [ubuntu-latest, windows-2025]
+    runs-on: ${{ matrix.os }}
     steps:
       - uses: actions/checkout@v6
+      - *windows-sdl
       - name: Native package build prerequisites
+        if: runner.os == 'Linux'
         run: sudo apt-get update -qq && sudo apt-get install -y libsdl2-dev
+      - name: Stable toolchain for extracted crates
+        run: rustup toolchain install stable --profile minimal
       - name: Release archive validation regressions
+        if: runner.os == 'Linux'
         run: cargo test --locked -p xtask
-      - name: Extracted packages and independent COM consumer
-        run: cargo xtask check-packages
+      - name: Windows archive membership and package qualification fixtures
+        if: runner.os == 'Windows'
+        run: |
+          cargo test --locked -p xtask packages::tests::
+      - name: Extracted SDK tests and independent COM consumers
+        run: cargo xtask check-packages --stable-toolchain stable
   shader:
     runs-on: ubuntu-latest
     steps:
