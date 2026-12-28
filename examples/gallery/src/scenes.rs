@@ -314,7 +314,7 @@ impl Target {
     /// Keep receipts for delayed failures even when the following window draw is rejected.
     fn submit(&mut self, d: &mut Window, pass: GpuPassInfo, draw: impl FnOnce(&mut Device, &mut View) -> Result<()>) -> Result<()> {
         self.retire_pending(d)?;
-        let stream = gpu::record(&mut *d.device().into_result()?, self.surface.as_com_ref(), self.size, draw)?;
+        let stream = gpu::record(&mut d.device().into_result()?, self.surface.as_com_ref(), self.size, draw)?;
         self.pending.push_back(gpu::submit(d, self.surface.as_com_ref(), pass, stream)?);
         Ok(())
     }

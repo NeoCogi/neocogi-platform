@@ -110,6 +110,12 @@ and compatible pipelines. They cannot submit each other's image blocks, even
 if they select exactly the same attachment. Views of one window framebuffer
 share its logical target.
 
+[Sun Garden](../../examples/gallery/src/scenes/garden.rs) uses one geometry
+for a depth-only light pass and a window pass with color and depth. Each
+pipeline declares the matching layout. The light pass stores its depth
+image before the camera pass samples it. The scene can release the original
+vertex buffer handle as soon as the geometry has retained the storage.
+
 The application controls scene lifetime by dropping handles. A callback can
 do this during submission. A captured draw stays valid through linking,
 selection, execution and retirement. Only a pending recording depends on

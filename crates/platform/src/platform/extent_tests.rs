@@ -272,13 +272,24 @@ impl IRenderStream for DepthBlocks {
     }
 }
 
-/// Generates real GLES/WebGL shaders and seals a draw with no regional depth clear.
-fn depth_block(host: &mut IRenderDeviceWrapper, resources: &ComArc<IRenderSurfaceAbi>, size: Size, near: bool) -> ComBox<IRenderViewBlockAbi> {
+/// Three independent contributors to one window pass.
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum Layer {
+    /// Fill the viewport and write a near depth.
+    Near,
+    /// Paint a clipped rectangle without testing or updating depth.
+    Overlay,
+    /// Pass only where the near depth was absent or erased.
+    Far,
+}
+
+/// Seal one real GLES/WebGL draw without any regional depth clear.
+fn depth_block(host: &mut IRenderDeviceWrapper, surface: &ComArc<IRenderSurfaceAbi>, size: Size, layer: Layer) -> ComBox<IRenderViewBlockAbi> {
     use neocogi_platform::render::source::{Bytes, PipelineDesc};
-    let (depth, color, compare) = if near {
-        ("0.25", "1.0 0.0 0.0 1.0", GpuCompare::Always)
-    } else {
-        ("0.5", "0.0 1.0 0.0 1.0", GpuCompare::Less)
+    let (depth, color, compare) = match layer {
+        Layer::Near => ("0.25", "1.0 0.0 0.0 1.0", GpuCompare::Always),
+        Layer::Overlay => ("0.75", "0.0 0.0 1.0 1.0", GpuCompare::Always),
+        Layer::Far => ("0.5", "0.0 1.0 0.0 1.0", GpuCompare::Less),
     };
     let source = Bytes::source(
         format!(
@@ -300,7 +311,7 @@ fn depth_block(host: &mut IRenderDeviceWrapper, resources: &ComArc<IRenderSurfac
         state: GpuPipelineInfo {
             depth: GpuDepthState {
                 compare,
-                write: near,
+                write: layer == Layer::Near,
                 ..Default::default()
             },
             ..Default::default()
@@ -310,7 +321,7 @@ fn depth_block(host: &mut IRenderDeviceWrapper, resources: &ComArc<IRenderSurfac
     .source()
     .unwrap();
     let pipeline = host
-        .create_pipeline(resources.as_com_ref(), desc.as_com_ref(), vs.as_com_ref(), fs.as_com_ref())
+        .create_pipeline(surface.as_com_ref(), desc.as_com_ref(), vs.as_com_ref(), fs.as_com_ref())
         .into_result()
         .unwrap();
     let mut recording = host.begin_frame().into_result().unwrap();
@@ -321,11 +332,23 @@ fn depth_block(host: &mut IRenderDeviceWrapper, resources: &ComArc<IRenderSurfac
         height: size.height,
     };
     let mut view = host
-        .begin_view(recording.as_com_mut(), resources.as_com_ref(), RenderViewRoot { local: bounds, target: bounds })
+        .begin_view(recording.as_com_mut(), surface.as_com_ref(), RenderViewRoot { local: bounds, target: bounds })
         .into_result()
         .unwrap();
+    if layer == Layer::Overlay {
+        let center = Rect {
+            x: size.width / 4,
+            y: size.height / 4,
+            width: size.width / 2,
+            height: size.height / 2,
+        };
+        host.push_clip(view.as_com_mut(), center).into_result().unwrap();
+    }
     host.bind_pipeline(view.as_com_mut(), pipeline.as_com_ref()).into_result().unwrap();
     host.draw(view.as_com_mut(), 3, 1, 0).into_result().unwrap();
+    if layer == Layer::Overlay {
+        host.pop(view.as_com_mut()).into_result().unwrap();
+    }
     host.end_view(view.as_com_mut()).into_result().unwrap();
     let block = host.take_block(recording.as_com_mut()).into_result().unwrap();
     host.end_frame(recording.as_com_mut()).into_result().unwrap();
@@ -345,22 +368,29 @@ pub(super) fn run_window_depth() {
     let probe = unsafe { testing::NativeProbe::observe(device) };
     let size = device.synchronize_size().into_result().unwrap();
     let surface = device.create_surface(RenderSurfaceDesc::Framebuffer).into_result().unwrap();
-    let near = depth_block(device, &surface, size, true);
-    let farther = |device: &mut IRenderDeviceWrapper| depth_block(device, &surface, size, false);
-    let submit = |blocks: Vec<ComBox<IRenderViewBlockAbi>>, invocation, device: &mut ComBox<IRenderDeviceAbi>| {
+    let submit = |layers: &[Layer], invocation, device: &mut ComBox<IRenderDeviceAbi>| {
+        let blocks: Vec<_> = layers.iter().map(|&layer| depth_block(device, &surface, size, layer)).collect();
         let info = RenderInfo {
             size,
-            clear: 0xffff0000,
+            clear: 0xff000000,
             invocation,
             block_count: blocks.len() as u32,
         };
         let stream = ComArc::<IRenderStreamAbi>::new(DepthBlocks { blocks });
         device.render_window(info, stream.as_com_ref()).unwrap();
         let pixels = rendered_pixels(&probe, device);
-        pixels[(size.height as usize / 2) * size.width as usize + size.width as usize / 2]
+        let center = pixels[(size.height as usize / 2) * size.width as usize + size.width as usize / 2];
+        (center, pixels[0])
     };
-    assert_eq!(submit(vec![near, farther(device)], 1, device), [255, 0, 0, 255]);
-    assert_eq!(submit(vec![farther(device)], 2, device), [0, 255, 0, 255]);
+    use Layer::*;
+    let red = [255, 0, 0, 255];
+    let green = [0, 255, 0, 255];
+    let blue = [0, 0, 255, 255];
+    assert_eq!(submit(&[Near, Far], 1, device), (red, red));
+    // Clearing depth at a view boundary or writing the overlay depth would
+    // make Far turn the center green. The clip must also leave the corner red.
+    assert_eq!(submit(&[Near, Overlay, Far], 2, device), (blue, red));
+    assert_eq!(submit(&[Far], 3, device), (green, green));
 }
 
 /// Runs through SDL GLES and observes the real backbuffer before swap.

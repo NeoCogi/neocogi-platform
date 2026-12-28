@@ -1,5 +1,4 @@
-//! Orthographic shadow mapping of a low-poly grove. Both passes receive
-//! the same geometry and light direction through separate passes.
+//! Orthographic shadow mapping. Both passes share one grove and one light projection.
 use super::*;
 use std::f32::consts::TAU;
 
@@ -111,100 +110,87 @@ fn grove() -> Vec<u8> {
     data
 }
 
-/// Static vertex registration and stage-specific shader for one surface.
-struct Mesh {
-    /// Triangle list with depth testing.
-    pipeline: Pipeline,
-    /// The two surface domains have separate handles.
-    geometry: Geometry,
-    /// Sun projection shared by both passes.
-    params: Params,
+/// The same immutable stream is consumed by both the light and camera pipelines.
+/// Geometry retains the vertex registration after the local public buffer drops.
+fn grove_geometry(encoder: &mut Encoder<'_>) -> Result<Geometry> {
+    let data = grove();
+    let count = (data.len() / STRIDE as usize) as u32;
+    let vertices = gpu::buffer(encoder, GpuBufferUsage::VERTEX, GpuBufferUpdate::Static, data.len(), Some(data))?;
+    gpu::geometry(encoder, &vertices, STRIDE, None, Default::default(), GpuDrawRange { first: 0, count })
 }
-impl Mesh {
-    /// Assemble the depth-only or shaded pass with its exact inputs.
-    fn new(d: &mut Window, surface: &Surface, data: Vec<u8>, lit: bool) -> Result<Self> {
-        let count = (data.len() / STRIDE as usize) as u32;
-        let vertices = gpu::buffer(
-            &mut d.encoder().into_result()?,
-            GpuBufferUsage::VERTEX,
-            GpuBufferUpdate::Static,
-            data.len(),
-            Some(data),
-        )?;
-        let geometry = gpu::geometry(
-            &mut d.encoder().into_result()?,
-            &vertices,
-            STRIDE,
-            None,
+
+/// The light pass reads position only. The camera pass also reads normals,
+/// packed color and the stored shadow map using the same vertex stride.
+fn grove_pipeline(d: &mut Window, surface: &Surface, params: &Params, lit: bool) -> Result<Pipeline> {
+    let mut desc = PipelineDesc {
+        bindings: vec![params.binding()],
+        attributes: vec![gpu::attr(0, 0, 0, 3)],
+        vertex_buffers: vec![GpuVertexBufferLayout {
+            slot: 0,
+            stride: STRIDE,
+            step: GpuStepMode::Vertex,
+        }],
+        ..Default::default()
+    };
+    desc.state.depth.write = true;
+    desc.state.depth.compare = GpuCompare::Less;
+    let code = if lit {
+        desc.bindings.push(GpuShaderBinding {
+            stage: GpuShaderStage::Fragment,
+            slot: 0,
+            kind: GpuBindingKind::SampledTexture(GpuSampledType {
+                dimension: GpuTextureDimension::D2,
+                sample: GpuSampleType::Shadow,
+            }),
+        });
+        desc.attributes.push(gpu::rgba(1, 0, 12));
+        desc.attributes.push(gpu::attr(2, 0, 16, 3));
+        LIT
+    } else {
+        desc.state.blend = GpuBlendState::no_color();
+        // Cover the depth change across the comparison footprint on sloping
+        // faces. Flat ground needs only the small depth quantization offset.
+        desc.state.depth.bias = ComOption::Some(GpuDepthBias { factor: 2.25, units: 2. });
+        DEPTH
+    };
+    gpu::pipeline(
+        &mut d.encoder().into_result()?,
+        surface.as_com_ref(),
+        &format!("(module {COMMON} {code})"),
+        desc,
+    )
+}
+
+/// Both invocations use the same light parameters. Only the camera pass
+/// consumes the depth image, after the light pass has stored it.
+fn draw_grove(d: &mut Device, v: &mut View, geometry: &Geometry, light: &Params, pipeline: &Pipeline, shadow: Option<(&Texture, &Sampler)>) -> Result<()> {
+    d.bind_pipeline(v.as_com_mut(), pipeline.as_com_ref()).into_result()?;
+    light.bind(d, v)?;
+    if let Some((map, compare)) = shadow {
+        d.bind_texture(
+            v.as_com_mut(),
+            GpuShaderStage::Fragment,
+            0,
+            map.as_com_ref(),
             Default::default(),
-            GpuDrawRange { first: 0, count },
-        )?;
-        let params = Params::new(d, GpuShaderStage::Vertex)?;
-        let mut desc = PipelineDesc {
-            bindings: vec![params.binding()],
-            attributes: vec![gpu::attr(0, 0, 0, 3)],
-            vertex_buffers: vec![GpuVertexBufferLayout {
-                slot: 0,
-                stride: STRIDE,
-                step: GpuStepMode::Vertex,
-            }],
-            ..Default::default()
-        };
-        desc.state.depth.write = true;
-        desc.state.depth.compare = GpuCompare::Less;
-        let code = if lit {
-            desc.bindings.push(GpuShaderBinding {
-                stage: GpuShaderStage::Fragment,
-                slot: 0,
-                kind: GpuBindingKind::SampledTexture(GpuSampledType {
-                    dimension: GpuTextureDimension::D2,
-                    sample: GpuSampleType::Shadow,
-                }),
-            });
-            desc.attributes.push(gpu::rgba(1, 0, 12));
-            desc.attributes.push(gpu::attr(2, 0, 16, 3));
-            LIT
-        } else {
-            desc.state.blend = GpuBlendState::no_color();
-            // Cover the depth change across the comparison footprint on sloping
-            // faces. Flat ground needs only the small depth quantization offset.
-            desc.state.depth.bias = ComOption::Some(GpuDepthBias { factor: 2.25, units: 2. });
-            DEPTH
-        };
-        let pipeline = gpu::pipeline(
-            &mut d.encoder().into_result()?,
-            surface.as_com_ref(),
-            &format!("(module {COMMON} {code})"),
-            desc,
-        )?;
-        Ok(Self { pipeline, geometry, params })
+            compare.as_com_ref(),
+        )
+        .into_result()?;
     }
-    /// The light pass has no sampler. The camera pass consumes stored depth.
-    fn draw(&self, d: &mut Device, v: &mut View, shadow: Option<(&Texture, &Sampler)>) -> Result<()> {
-        d.bind_pipeline(v.as_com_mut(), self.pipeline.as_com_ref()).into_result()?;
-        self.params.bind(d, v)?;
-        if let Some((map, sampler)) = shadow {
-            d.bind_texture(
-                v.as_com_mut(),
-                GpuShaderStage::Fragment,
-                0,
-                map.as_com_ref(),
-                Default::default(),
-                sampler.as_com_ref(),
-            )
-            .into_result()?;
-        }
-        d.draw_geometry(v.as_com_mut(), self.geometry.as_com_ref(), 0, 1).into_result()?;
-        Ok(())
-    }
+    d.draw_geometry(v.as_com_mut(), geometry.as_com_ref(), 0, 1).into_result()?;
+    Ok(())
 }
 
 /// A stored light pass can be viewed directly or used for comparison.
 pub(crate) struct Garden {
-    /// Light camera.
-    prepass: Mesh,
-    /// Visible grove.
-    lit: Mesh,
+    /// One device-local geometry for the entire grove.
+    geometry: Geometry,
+    /// Shared vertex-stage light projection, updated once before both draws.
+    light: Params,
+    /// Position-only pipeline for the depth target.
+    prepass: Pipeline,
+    /// Shaded pipeline for the window.
+    lit: Pipeline,
     /// Direct visualization.
     raw: Screen,
     /// Linear filtering averages the depth comparisons around each sample.
@@ -225,9 +211,10 @@ impl Garden {
     /// Compile programs once per visit.
     pub(super) fn new(d: &mut Window, surface: &Surface) -> Result<Self> {
         let target = Target::new(d, SIZE, &[(GpuAttachmentPoint::Depth, GpuTextureFormat::Depth16Unorm)], 1)?;
-        let data = grove();
-        let prepass = Mesh::new(d, &target.surface, data.clone(), false)?;
-        let lit = Mesh::new(d, surface, data, true)?;
+        let geometry = grove_geometry(&mut d.encoder().into_result()?)?;
+        let light = Params::new(d, GpuShaderStage::Vertex)?;
+        let prepass = grove_pipeline(d, &target.surface, &light, false)?;
+        let lit = grove_pipeline(d, surface, &light, true)?;
         let raw = Screen::new(
             d,
             surface,
@@ -248,6 +235,8 @@ impl Garden {
             },
         )?;
         Ok(Self {
+            geometry,
+            light,
             prepass,
             lit,
             raw,
@@ -263,8 +252,7 @@ impl Garden {
         let (s, k) = (c.angle + c.time * 0.32 + c.value * TAU).sin_cos();
         let light = [k * 0.93, s * 0.93, 1.06 / params[3], 0.];
         self.raw.params.set(d, params)?;
-        self.prepass.params.set(d, light)?;
-        self.lit.params.set(d, light)?;
+        self.light.set(d, light)?;
         let mut pass = GpuPassInfo::color(SIZE, invocation, 1, [0.; 4]);
         pass.colors.fill(ComOption::None);
         pass.depth = ComOption::Some(GpuDepthOps {
@@ -272,7 +260,10 @@ impl Garden {
             store: GpuStore::Store,
             clear: 1.,
         });
-        self.target.submit(d, pass, |d, v| self.prepass.draw(d, v, None))?;
+        let geometry = &self.geometry;
+        let light = &self.light;
+        let prepass = &self.prepass;
+        self.target.submit(d, pass, |d, v| draw_grove(d, v, geometry, light, prepass, None))?;
         self.image = Some(self.target.import(d, 0)?);
         Ok(())
     }
@@ -282,7 +273,7 @@ impl Garden {
         if raw {
             self.raw.draw(d, v, &[(image, Default::default(), &self.nearest)])
         } else {
-            self.lit.draw(d, v, Some((image, &self.compare)))
+            draw_grove(d, v, &self.geometry, &self.light, &self.lit, Some((image, &self.compare)))
         }
     }
 }

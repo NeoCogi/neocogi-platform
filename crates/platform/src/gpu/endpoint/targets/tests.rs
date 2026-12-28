@@ -298,7 +298,7 @@ fn layered_exports_require_room_for_the_physical_upload() {
     gpu.targets().create_attachment(desc).into_result().unwrap();
 }
 
-/// Depth renderability, aspect, extent and permissions must agree before preparation.
+/// Depth renderability, aspect, extent and usage must agree before preparation.
 #[test]
 fn depth_selection_and_pass_require_an_exact_match() {
     let mut device = TestDevice::<testing::Backend>::new(testing::Core::new()).unwrap();

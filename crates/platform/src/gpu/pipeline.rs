@@ -487,8 +487,8 @@ fn rasterization_rejects_invalid_widths_and_unsupported_state() {
     }
 }
 
-/// Exhaust both face choices, all operations, their positions and both
-/// permission bits. The zero write mask never grants comparison access.
+/// Exercise both faces, all operation positions and mask precision against
+/// targets with and without stencil storage.
 #[cfg(test)]
 #[test]
 fn stencil_admission_checks_attachments_masks_and_precision() {

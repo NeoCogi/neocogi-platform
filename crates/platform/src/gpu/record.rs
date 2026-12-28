@@ -829,6 +829,16 @@ impl<B: crate::gpu::native::NativeResources> Recorder<B> {
             &mut streams,
             instances,
         )?;
+        #[cfg(any(test, feature = "test-support"))]
+        for stream in &streams {
+            if stream.buffer.update == GpuBufferUpdate::Static {
+                crate::gpu::testing::vertex_event(crate::gpu::testing::VertexEvent::Draw {
+                    storage: stream.buffer.key.storage,
+                    revision: stream.buffer.key.revision,
+                    window: self.layout == crate::gpu::target::PipelineTarget::Window,
+                });
+            }
+        }
         self.commands.push(Command::Draw(Draw {
             feedback,
             pipeline,
@@ -1020,8 +1030,8 @@ impl<B: crate::gpu::native::NativeResources> Recorder<B> {
         Ok(())
     }
     /// Preserve the explicit normalized depth at the current clip.
-    /// Clear permission is separate from depth testing/writing. Denial rejects the session, while
-    /// allowed calls still validate finite `[0, 1]` values and remain within the effective view clip.
+    /// Requires a depth attachment and a finite value in the normalized range.
+    /// This explicit command is independent of the pipeline depth test and write mask.
     pub(crate) fn clear_depth(&mut self, work: &mut FrameCounters, depth: f32) -> Result<(), NcStatus> {
         self.charge(work, 3)?;
         self.scopes.check_binding(None)?;

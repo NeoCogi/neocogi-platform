@@ -10,22 +10,68 @@ use std::{cell::Cell, rc::Rc};
 thread_local! {
     /// Generated calls from a staged client enter the linked driver on the
     /// recording thread. Keep no borrow or client callback across that boundary.
+    static VERTICES: Cell<Option<Vec<VertexEvent>>> = const { Cell::new(None) };
     static UNIFORM_UPLOADS: Cell<Option<Vec<usize>>> = const { Cell::new(None) };
+}
+
+/// Successful device operations in recording order. Storage identities only
+/// have meaning within one device and the probe never owns a resource.
+#[derive(Debug, PartialEq, Eq)]
+pub enum VertexEvent {
+    /// A static vertex buffer was registered after reserving its native slots.
+    Buffer {
+        /// Logical identity on the issuing device.
+        storage: u64,
+        /// Size of each complete vertex payload, excluding driver padding.
+        bytes: usize,
+        /// Number of independently backed versions reserved at creation.
+        slots: usize,
+    },
+    /// A geometry was registered, including geometry with multiple streams.
+    Geometry,
+    /// One static vertex stream captured in a nonempty draw.
+    Draw {
+        /// Logical identity on the issuing device.
+        storage: u64,
+        /// Exact contents retained by the recorded draw.
+        revision: u64,
+        /// Whether the target is the window or an offscreen pass.
+        window: bool,
+    },
+}
+
+/// Scope observations to the innermost test on the recording thread. A
+/// generated call can reenter the client, so never borrow across the call.
+fn trace<E: 'static, T>(key: &'static std::thread::LocalKey<Cell<Option<Vec<E>>>>, run: impl FnOnce() -> T) -> (T, Vec<E>) {
+    /// Restore any enclosing trace when the client returns or unwinds.
+    struct Restore<E: 'static>(&'static std::thread::LocalKey<Cell<Option<Vec<E>>>>, Option<Vec<E>>);
+    impl<E> Drop for Restore<E> {
+        fn drop(&mut self) {
+            self.0.set(self.1.take());
+        }
+    }
+    let _restore = Restore(key, key.replace(Some(Vec::new())));
+    let result = run();
+    (result, key.take().unwrap())
+}
+
+/// Observe successful static vertex allocations, geometry creation and draw captures.
+pub fn trace_vertices<T>(run: impl FnOnce() -> T) -> (T, Vec<VertexEvent>) {
+    trace(&VERTICES, run)
+}
+
+/// Copy only scalar metadata at the point the device commits the operation.
+pub(crate) fn vertex_event(event: VertexEvent) {
+    if let Some(mut events) = VERTICES.take() {
+        events.push(event);
+        VERTICES.set(Some(events));
+    }
 }
 
 /// Collect byte counts of successful, nonempty uniform uploads in call order.
 /// Only the innermost scope on this thread receives writes. No buffers are retained.
 pub fn trace_uniform_uploads<T>(run: impl FnOnce() -> T) -> (T, Vec<usize>) {
-    /// Restore the enclosing trace or disable collection even on unwind.
-    struct Restore(Option<Vec<usize>>);
-    impl Drop for Restore {
-        fn drop(&mut self) {
-            UNIFORM_UPLOADS.set(self.0.take());
-        }
-    }
-    let _restore = Restore(UNIFORM_UPLOADS.replace(Some(Vec::new())));
-    let result = run();
-    (result, UNIFORM_UPLOADS.take().unwrap())
+    trace(&UNIFORM_UPLOADS, run)
 }
 
 /// Record only committed writes. The caller still has exclusive buffer access.

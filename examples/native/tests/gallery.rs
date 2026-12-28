@@ -90,14 +90,69 @@ fn switch_with_pending_work_and_reopen_after_dropping_the_gallery() {
     // Four seconds puts the sun nearly parallel to the left faces of the
     // orange trees. Use the largest allowed time step to reach that angle.
     app.select(Scene::Garden);
-    for _ in 0..39 {
+    #[cfg(feature = "test-support")]
+    check_garden_stream(&mut app, advance);
+    #[cfg(not(feature = "test-support"))]
+    for _ in 0..2 {
+        advance(&mut app, 0.1, false);
+    }
+    for _ in 2..39 {
         advance(&mut app, 0.1, false);
     }
     advance(&mut app, 0.1, true);
     let (size, rgba) = app.finish().unwrap().unwrap();
     if !app.detail().contains("UNAVAILABLE") {
         check_garden_shadows(size.width as usize, size.height as usize, &rgba);
+        app.set_alternate(true);
+        advance(&mut app, 0., true);
+        let (raw_size, raw) = app.finish().unwrap().unwrap();
+        assert_eq!(size, raw_size);
+        // Hold the light still. Compare the artwork, excluding captions.
+        let mut changed = 0;
+        let (mut darkest, mut brightest) = (u8::MAX, 0);
+        for y in size.height * 2 / 5..size.height * 3 / 5 {
+            for x in size.width / 2..size.width * 2 / 3 {
+                let i = ((x + y * size.width) * 4) as usize;
+                changed += usize::from(rgba[i..i + 3] != raw[i..i + 3]);
+                // Sampling 1 - depth should give grayscale, with lighter
+                // treetops above the ground. Reject a flat clear as well.
+                let level = raw[i];
+                assert!(level.abs_diff(raw[i + 1]) <= 2 && level.abs_diff(raw[i + 2]) <= 2);
+                darkest = darkest.min(level);
+                brightest = brightest.max(level);
+            }
+        }
+        assert!(brightest.saturating_sub(darkest) >= 32, "flat shadow map {darkest}..{brightest}");
+        assert!(changed > 1000, "depth inspection must replace the lit grove");
     }
+}
+
+/// The screen triangle has no vertex stream. Visiting the scene registers
+/// the grove once. Its local buffer handle has gone away before either draw.
+#[cfg(feature = "test-support")]
+fn check_garden_stream(app: &mut Gallery, advance: impl Fn(&mut Gallery, f32, bool)) {
+    use neocogi_platform_examples::sdk::gpu::testing::{trace_vertices, VertexEvent::*};
+    let (_, mut events) = trace_vertices(|| {
+        advance(app, 0.1, false);
+        advance(app, 0.1, false);
+    });
+    assert!(!app.detail().contains("UNAVAILABLE"), "Garden requires depth comparison sampling");
+    let Some(&Buffer { storage, bytes, slots: 1 }) = events.first() else {
+        panic!("expected one static grove allocation, got {events:?}");
+    };
+    // 36 × 24 tiles and 33 trees of three octagonal strips apiece.
+    assert_eq!(bytes, (36 * 24 * 6 + 33 * 3 * 8 * 6) * 28);
+    // Ignore draws from the persistent overlay. Keep every creation event
+    // so a second vertex buffer or geometry in either frame fails the check.
+    events.retain(|event| !matches!(event, Draw { storage: other, .. } if *other != storage));
+    let [Buffer { .. }, Geometry, draws @ ..] = events.as_slice() else {
+        panic!("expected one geometry for the grove, got {events:?}");
+    };
+    let Some(&Draw { revision, .. }) = draws.first() else {
+        panic!("missing light pass");
+    };
+    let pass = |window| Draw { storage, revision, window };
+    assert_eq!(draws, [pass(false), pass(true), pass(false), pass(true)]);
 }
 
 /// At this texel flower 1 moves off the pixel between t=0 and t=0.1.

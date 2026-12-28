@@ -53,7 +53,18 @@ impl<B: NativeResources, D: Driver<B>> Device<B, D> {
         if source.is_some() {
             self.select_storage()?;
         }
-        self.reserve_and_register_buffer(buffer)
+        #[cfg(any(test, feature = "test-support"))]
+        let event = (desc.update == GpuBufferUpdate::Static && desc.usage.contains(GpuBufferUsage::VERTEX)).then(|| crate::gpu::testing::VertexEvent::Buffer {
+            storage: buffer.content_key().storage,
+            bytes: desc.byte_len as usize,
+            slots: buffer.slots().len(),
+        });
+        let registered = self.reserve_and_register_buffer(buffer);
+        #[cfg(any(test, feature = "test-support"))]
+        if let (Ok(_), Some(event)) = (&registered, event) {
+            crate::gpu::testing::vertex_event(event);
+        }
+        registered
     }
 
     /// Ordinary buffers and completed feedback both need native storage
@@ -127,7 +138,12 @@ impl<B: NativeResources, D: Driver<B>> Device<B, D> {
         )?;
         (|| {
             self.reserve_slots(geometry.index_slots())?;
-            self.resources.register_geometry(self.identity.clone(), geometry)
+            let registered = self.resources.register_geometry(self.identity.clone(), geometry);
+            #[cfg(any(test, feature = "test-support"))]
+            if registered.is_ok() {
+                crate::gpu::testing::vertex_event(crate::gpu::testing::VertexEvent::Geometry);
+            }
+            registered
         })()
         .inspect_err(|_| {
             self.collect();
