@@ -262,4 +262,5 @@ jobs:
         run: cargo build --locked --release -p neocogi-render-gallery-web --target wasm32-unknown-unknown
       - name: Real DOM, WebGL gallery and audio execution
         run: |
+          echo '::add-matcher::.github/browser.json'
           cargo xtask test-browser --browser '${{ steps.chrome.outputs.chrome-path }}'

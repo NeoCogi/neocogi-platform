@@ -25,10 +25,19 @@ version must match the workspace manifest exactly.
 
 The HTML imports bindings inside its error boundary. Module/export failures,
 exceptions, rejected promises, a missing result element and a stuck RUNNING state
-all reject. A load-event barrier waits for asynchronous assertions with real wall
-time, and a browser timeout fails. Generated bindings, server and profile
-are removed after execution. The headless test disables Chromium sandboxing only
-for its trusted local fixture; it does not reuse a personal browser profile.
+all reject. A pending iframe keeps the page loading until asynchronous checks
+finish. Chrome has 180 seconds to capture the page, including software WebGL
+and real-time audio on shared runners. The process supervisor allows another
+15 seconds for startup and shutdown. Success requires a clean exit and exactly
+one result element containing only `PASS`.
+
+On a timeout, the result names the last stage started (startup, bindings, wasm,
+clipboard, input, gallery or audio). The timestamp is the stage start in
+milliseconds since page navigation. A failure preserves the first error and
+its stage. CI annotates the stage and the job log contains the captured DOM.
+Generated bindings, server and profile are removed after execution. The
+headless test disables Chromium sandboxing only for its trusted local fixture.
+It does not reuse a personal browser profile.
 
 Coverage includes canonical signed derivatives on window/texture targets, exact
 post-callback drawable admission with growth/shrink, sentinel-pixel preservation

@@ -131,11 +131,12 @@ relocated target directory. Sidecars are ignored.
 
 The browser runner requires exactly one `<pre id="result">PASS</pre>` in the
 captured DOM. Missing/stuck/failed or duplicate results, mismatched binding tools,
-failed processes and a 90-second browser deadline all fail. Its loopback server,
+failed processes and timeouts all fail. Its loopback server,
 generated bindings and fresh browser profile are disposable and shut down on
 success or failure. A load-event completion barrier uses real wall time so capture
-and worklet processing finish before DOM capture; an 80-second capture timeout
-precedes the 90-second process deadline.
+and worklet processing finish before DOM capture. Chrome captures the page
+after at most 180 seconds. A pending page reports the current stage and its
+start time. The supervisor enforces a 195-second process deadline.
 The worker that serves files is joined before fixture files are removed.
 `tiny_http` closes its accept listener asynchronously; shutdown regressions wait
 for actual connection refusal under a finite deadline. They cover idle listeners,

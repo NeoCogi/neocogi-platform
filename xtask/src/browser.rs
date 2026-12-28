@@ -8,8 +8,13 @@ use std::{
     process::Command,
     sync::mpsc,
     thread,
-    time::Duration,
+    time::{Duration, Instant},
 };
+
+/// Allow the full software WebGL, gallery and real-time audio suite to finish on shared runners.
+const PAGE_TIMEOUT: Duration = Duration::from_secs(180);
+/// Leave time to launch Chrome, capture its final DOM and reap the browser process tree.
+const PROCESS_TIMEOUT: Duration = PAGE_TIMEOUT.saturating_add(Duration::from_secs(15));
 
 /// Read the result node through an HTML parser; source text and duplicate results cannot report success.
 fn require_pass(document: &str) -> Result<()> {
@@ -217,6 +222,7 @@ pub(crate) fn run(workspace: &Workspace, browser: Option<PathBuf>, bindgen: Opti
         web.join("index.html"),
     )?;
     let server = WebServer::start(web.canonicalize()?)?;
+    let started = Instant::now();
     let output = crate::process::timed_output(
         Command::new(browser)
             .args([
@@ -233,15 +239,21 @@ pub(crate) fn run(workspace: &Workspace, browser: Option<PathBuf>, bindgen: Opti
                 "--autoplay-policy=no-user-gesture-required",
             ])
             .arg(format!("--user-data-dir={}", directory.path().join("profile").display()))
-            .args(["--dump-dom", "--timeout=80000"])
+            .arg("--dump-dom")
+            .arg(format!("--timeout={}", PAGE_TIMEOUT.as_millis()))
             .arg(format!("http://{}/index.html", server.address)),
-        Duration::from_secs(90),
+        PROCESS_TIMEOUT,
     )?;
-    if !output.status.success() || require_pass(std::str::from_utf8(&output.stdout)?).is_err() {
+    let page = require_pass(std::str::from_utf8(&output.stdout)?);
+    if !output.status.success() || page.is_err() {
         eprintln!("{}\n{}", String::from_utf8_lossy(&output.stdout), String::from_utf8_lossy(&output.stderr));
-        anyhow::bail!("Browser regression did not pass ({}); see captured DOM and diagnostics above", output.status);
+        page?;
+        anyhow::bail!("Browser process failed ({})", output.status);
     }
-    println!("Browser platform DOM, WebGL gallery and audio regressions: PASS");
+    println!(
+        "Browser platform DOM, WebGL gallery and audio regressions: PASS in {:.1}s",
+        started.elapsed().as_secs_f64()
+    );
     Ok(())
 }
 
@@ -281,6 +293,18 @@ mod tests {
             "<pre id='result'>PASS</pre><pre id='result'></pre>",
         ] {
             assert!(require_pass(document).is_err(), "{document}");
+        }
+    }
+
+    /// A timed-out DOM and a failed assertion must both name the unfinished stage.
+    #[test]
+    fn incomplete_browser_stages_retain_diagnostics() {
+        for text in ["RUNNING input since 712 ms", "FAIL gallery missing pixel", "FAIL audio worklet rejected"] {
+            let document = format!("<pre id='result'>{text}</pre><script>const final = 'PASS'</script>");
+            assert_eq!(
+                require_pass(&document).unwrap_err().to_string(),
+                format!("Browser regression did not pass: {text}")
+            );
         }
     }
 

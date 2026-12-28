@@ -1,0 +1,13 @@
+{
+  "problemMatcher": [
+    {
+      "owner": "browser-test-stage",
+      "pattern": [
+        {
+          "regexp": "^Error: Browser regression did not pass: ((?:RUNNING|FAIL) (?:startup|bindings|wasm|clipboard|input|gallery|audio)(?: since [0-9]+ ms)?)\\b",
+          "message": 1
+        }
+      ]
+    }
+  ]
+}

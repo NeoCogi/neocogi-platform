@@ -3,28 +3,42 @@
 <title>Browser platform regression</title>
 <!-- Keep the load event pending until real-time audio acceptance completes. -->
 <iframe src="/test-pending" hidden></iframe>
-<pre id="result">RUNNING</pre>
+<pre id="result">RUNNING startup</pre>
 <script type="module">
 const result = document.getElementById('result');
 // A Rust panic in a resumed Wasm future can leave its Promise unresolved.
 // End the pending iframe on the first failure and never overwrite it with PASS.
 let completion;
+// Chrome can capture the DOM at its deadline while a Wasm promise is still pending.
+let stage = 'startup';
+function begin(name) {
+    if (completion) return;
+    stage = name;
+    result.textContent = 'RUNNING ' + stage + ' since ' + Math.round(performance.now()) + ' ms';
+}
 function complete() {
     return completion ??= fetch('/test-complete', {method: 'POST'});
 }
 function fail(error) {
-    result.textContent = 'FAIL ' + (result.dataset.panic || String(error?.stack || error));
+    // Keep the first failure, including one delivered while a successful POST is pending.
+    if (result.textContent.startsWith('FAIL ')) return;
+    result.textContent = 'FAIL ' + stage + ' ' + (result.dataset.panic || String(error?.stack || error));
     void complete();
 }
 window.addEventListener('error', event => fail(event.error || event.message));
 window.addEventListener('unhandledrejection', event => fail(event.reason));
 try {
     // Import inside the try so missing files, bindings, or exports become FAIL.
+    begin('bindings');
     const { default: init, run_platform_input_tests, run_platform_clipboard_tests, run_gallery_and_audio_tests } = await import('./input-test.js');
+    begin('wasm');
     await init();
+    begin('clipboard');
     await run_platform_clipboard_tests();
+    begin('input');
     await run_platform_input_tests();
-    await run_gallery_and_audio_tests();
+    begin('gallery');
+    await run_gallery_and_audio_tests(() => begin('audio'));
     if (!completion) result.textContent = 'PASS';
 } catch (error) {
     fail(error);
