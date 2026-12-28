@@ -6,6 +6,84 @@
 use crate::gpu::{abi::*, native::NativeResources};
 use neocogi_com_sdk::{NcStatus, NC_E_INVALID_ARG};
 use std::rc::Rc;
+use neocogi_com_sdk::ComOption;
+
+/// Logical attachment layout, independent of the selected images and dimensions.
+/// Presentation stays distinct even when its native format happens to be RGBA8.
+#[derive(Clone, Copy, PartialEq)]
+pub(crate) enum PipelineTarget {
+    /// One normalized color, public depth and no public stencil.
+    Window,
+    /// The selected aspects of an image pass. Empty slots preserve shader locations.
+    Offscreen {
+        /// Exact texture format at each active output.
+        colors: [Option<GpuTextureFormat>; 4],
+        /// Depth and stencil may select different aspects of a packed format.
+        depth: Option<GpuTextureFormat>,
+        /// Only an explicitly selected stencil aspect is visible.
+        stencil: Option<GpuTextureFormat>,
+        /// Common raster sample count.
+        samples: u32,
+    },
+}
+
+impl PipelineTarget {
+    /// Copy validated texture formats. Native presentation encodings are window-only.
+    fn explicit(info: &GpuTargetInfo) -> Result<Self, NcStatus> {
+        fn format(value: ComOption<GpuTargetFormat>) -> Result<Option<GpuTextureFormat>, NcStatus> {
+            match value {
+                ComOption::None => Ok(None),
+                ComOption::Some(GpuTargetFormat::Texture(f)) => Ok(Some(f)),
+                _ => Err(NC_E_INVALID_ARG),
+            }
+        }
+        let mut colors = [None; 4];
+        for (out, source) in colors.iter_mut().zip(info.colors) {
+            *out = format(source)?;
+        }
+        Ok(Self::Offscreen {
+            colors,
+            depth: format(info.depth)?,
+            stencil: format(info.stencil)?,
+            samples: info.samples,
+        })
+    }
+
+    /// Logical multisample state for pipeline validation.
+    pub(crate) fn samples(self) -> u32 {
+        match self {
+            Self::Window => 1,
+            Self::Offscreen { samples, .. } => samples,
+        }
+    }
+
+    /// A depth sample in a shader alone does not require this local aspect.
+    pub(crate) fn has_depth(self) -> bool {
+        !matches!(self, Self::Offscreen { depth: None, .. })
+    }
+
+    /// Private stencil bits of a window are never available to drawing.
+    pub(crate) fn has_stencil(self) -> bool {
+        matches!(self, Self::Offscreen { stencil: Some(_), .. })
+    }
+
+    /// Active locations including any holes below the highest color.
+    pub(crate) fn color_mask(self) -> u8 {
+        match self {
+            Self::Window => 1,
+            Self::Offscreen { colors, .. } => colors.iter().enumerate().fold(0, |mask, (i, f)| mask | (u8::from(f.is_some()) << i)),
+        }
+    }
+
+    /// Shader output type checking uses the logical format, even for masked writes.
+    pub(crate) fn color_format(self, slot: u32) -> Result<GpuTextureFormat, NcStatus> {
+        match self {
+            Self::Window if slot == 0 => Ok(GpuTextureFormat::Rgba8Unorm),
+            Self::Offscreen { colors, .. } => colors.get(slot as usize).copied().flatten().ok_or(NC_E_INVALID_ARG),
+            _ => Err(NC_E_INVALID_ARG),
+        }
+    }
+}
 
 /// Immutable identity for the surface selected when a resource group is created.
 /// Fields are private so a caller cannot change target identity or device ownership.
@@ -84,6 +162,22 @@ impl<B: NativeResources> SurfaceTarget<B> {
         self.kind
     }
 
+    /// Detach pipeline compatibility from this exact destination and its storage.
+    pub(crate) fn pipeline_target(&self) -> Result<PipelineTarget, NcStatus> {
+        if let Some(target) = &self.selection {
+            return PipelineTarget::explicit(&target.info);
+        }
+        if self.kind == RenderSurfaceKind::Framebuffer {
+            return Ok(PipelineTarget::Window);
+        }
+        Ok(PipelineTarget::Offscreen {
+            colors: [Some(self.single_color), None, None, None],
+            depth: None,
+            stencil: None,
+            samples: 1,
+        })
+    }
+
     /// Reports an attachment capability, independent of a group's permission to use it.
     /// Explicit targets have depth only when the host selected a depth plane.
     pub fn has_depth(&self) -> bool {
@@ -156,4 +250,30 @@ impl<B: NativeResources> SurfaceTarget<B> {
         }
         Ok(())
     }
+}
+
+#[test]
+fn compatibility_ignores_extent_but_preserves_every_attachment_and_location() {
+    use crate::gpu::resource::attachment::color_info;
+    let mut info = color_info(Size { width: 12, height: 7 });
+    let base = PipelineTarget::explicit(&info).unwrap();
+    assert!(base != PipelineTarget::Window);
+    info.size.width *= 2;
+    assert!(base == PipelineTarget::explicit(&info).unwrap());
+    info.colors.swap(0, 2);
+    let sparse = PipelineTarget::explicit(&info).unwrap();
+    assert!(base != sparse);
+    assert_eq!(sparse.color_mask(), 4);
+    assert_eq!(sparse.color_format(0), Err(NC_E_INVALID_ARG));
+    assert_eq!(sparse.color_format(2), Ok(GpuTextureFormat::Rgba8Unorm));
+    info.samples = 4;
+    let msaa = PipelineTarget::explicit(&info).unwrap();
+    assert!(sparse != msaa);
+    info.depth = ComOption::Some(GpuTargetFormat::Texture(GpuTextureFormat::Depth32FloatStencil8));
+    let depth = PipelineTarget::explicit(&info).unwrap();
+    assert!(depth != msaa && depth.has_depth() && !depth.has_stencil());
+    info.stencil = info.depth;
+    assert!(depth != PipelineTarget::explicit(&info).unwrap());
+    info.colors[2] = ComOption::Some(GpuTargetFormat::Bgra8Srgb);
+    assert_eq!(PipelineTarget::explicit(&info).err(), Some(NC_E_INVALID_ARG));
 }

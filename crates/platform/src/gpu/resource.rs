@@ -880,6 +880,8 @@ type PipelineVariants<B> = Vec<(<B as NativeResources>::PipelineKey, Rc<<B as Na
 
 /// Complete immutable pipeline definition with resource-local target variants.
 pub struct PipelineVersion<B: NativeResources> {
+    /// Copied pass compatibility without any surface, storage or extent ownership.
+    pub(crate) target_layout: crate::gpu::target::PipelineTarget,
     /// All shader/resources and target variants belong to this compatible native core.
     pub(crate) core: Rc<B::Core>,
     /// Admitted primitive, blend, depth and raster state.

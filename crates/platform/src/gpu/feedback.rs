@@ -119,6 +119,7 @@ pub(crate) fn pipeline<B: NativeResources>(
     info.rasterization.discard = true;
     Ok(Pipeline::Source(Rc::new(PipelineVersion {
         core: parent.core.clone(),
+        target_layout: parent.target_layout,
         info,
         feedback: Pipeline::Capture(layout),
         procedural_indices: false,

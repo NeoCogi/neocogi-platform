@@ -359,3 +359,53 @@ fn replay_counts_draws_and_elements_including_implicit_clears() {
         }
     }
 }
+
+/// Exact destinations and device registrations survive a later frame abort independently.
+/// Equal layouts and even a shared native core cannot authenticate a different owner.
+#[test]
+fn transferred_empty_and_clear_blocks_replay_only_on_their_original_image() {
+    let mut device = fixture();
+    let mut other = Fixture::new(device.core()).unwrap();
+    let image = device.create_surface(RenderSurfaceDesc::Image(info(1).size)).into_result().unwrap();
+    let second = device.create_surface(RenderSurfaceDesc::Image(info(1).size)).into_result().unwrap();
+    let selected = device.tables().surfaces.get(image.as_com_ref()).unwrap().target.clone();
+    let wrong = device.tables().surfaces.get(second.as_com_ref()).unwrap().target.clone();
+    assert!(selected.pipeline_target().unwrap() == wrong.pipeline_target().unwrap());
+    let owner = device
+        .create_group(
+            Default::default(),
+            image.as_com_ref(),
+            RenderGroupPermissions {
+                color_slots: 1,
+                clear_color: true,
+                ..RenderGroupPermissions::none()
+            },
+        )
+        .into_result()
+        .unwrap();
+    let resources = owner.resources().into_result().unwrap();
+    for clear in [false, true] {
+        let mut frame = device.begin_frame().into_result().unwrap();
+        let root = RenderViewRoot { local: ROOT, target: ROOT };
+        let mut view = device.begin_view(frame.as_com_mut(), root, resources.as_com_ref()).into_result().unwrap();
+        if clear {
+            device.clear_color(view.as_com_mut(), 0xff00ff00).into_result().unwrap();
+        }
+        device.end_view(view.as_com_mut()).into_result().unwrap();
+        let block = device.take_block(frame.as_com_mut()).into_result().unwrap();
+        device.abort_frame(frame.as_com_mut()).into_result().unwrap();
+        assert_eq!(other.block_snapshot(block.as_com_ref()).err(), Some(RENDER_E_OWNER));
+        let captured = [device.block_snapshot(block.as_com_ref()).unwrap()];
+        assert_eq!(captured[0].commands.len(), usize::from(clear));
+        for _ in 0..2 {
+            ValidatedBlocks::new(&captured, &device.core(), SubmissionTarget::Exact(&selected)).unwrap();
+        }
+        assert_eq!(
+            ValidatedBlocks::new(&captured, &device.core(), SubmissionTarget::Exact(&wrong))
+                .err()
+                .unwrap()
+                .status,
+            RENDER_E_OWNER
+        );
+    }
+}

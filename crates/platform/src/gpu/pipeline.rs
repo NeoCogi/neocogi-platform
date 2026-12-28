@@ -21,6 +21,7 @@ pub(crate) fn create<B: crate::gpu::native::NativeResources>(
     fragment: ComRef<'_, IGpuShaderAbi>,
 ) -> Result<resource::PipelineObject<B>, NcStatus> {
     domain.ensure_open()?;
+    let target_layout = domain.target.pipeline_target()?;
     validate_state(info, limits)?;
     if let neocogi_com_sdk::ComOption::Some(value) = &mut info.multisample.coverage {
         if !value.value.is_finite() {
@@ -31,15 +32,15 @@ pub(crate) fn create<B: crate::gpu::native::NativeResources>(
         }
         value.value = value.value.clamp(0., 1.);
     }
-    if (info.multisample.alpha_to_coverage || matches!(info.multisample.coverage, neocogi_com_sdk::ComOption::Some(_))) && domain.target.samples() == 1 {
+    if (info.multisample.alpha_to_coverage || matches!(info.multisample.coverage, neocogi_com_sdk::ComOption::Some(_))) && target_layout.samples() == 1 {
         return Err(RENDER_E_UNSUPPORTED);
     }
     if let neocogi_com_sdk::ComOption::Some(stencil) = &mut info.stencil {
-        checked_stencil(stencil, domain.target.has_stencil(), domain.permissions)?;
+        checked_stencil(stencil, target_layout.has_stencil(), domain.permissions)?;
     }
     info.blend = checked_blend(info.blend)?;
     info.depth = checked_depth(info.depth, info.primitive.topology)?;
-    if matches!(info.depth.bias, neocogi_com_sdk::ComOption::Some(_)) && !domain.target.has_depth() {
+    if matches!(info.depth.bias, neocogi_com_sdk::ComOption::Some(_)) && !target_layout.has_depth() {
         return Err(NC_E_INVALID_ARG);
     }
     // Validate syntax first, then authorization. A zero color mask and Always/no-write depth state
@@ -53,7 +54,7 @@ pub(crate) fn create<B: crate::gpu::native::NativeResources>(
     }
     // Reading an imported shadow map is independent of testing the
     // local depth buffer. The latter still needs an attached plane.
-    if (info.depth.compare != GpuCompare::Always || info.depth.write) && !domain.target.has_depth() {
+    if (info.depth.compare != GpuCompare::Always || info.depth.write) && !target_layout.has_depth() {
         return Err(NC_E_INVALID_ARG);
     }
     if let neocogi_com_sdk::ComOption::Some(feedback) = info.feedback {
@@ -99,7 +100,7 @@ pub(crate) fn create<B: crate::gpu::native::NativeResources>(
     }
     // Native pipeline validation requires an attachment for FragDepth
     // even if the fixed-function depth test and stores are disabled.
-    if fragment.artifact.writes_depth && !domain.target.has_depth() {
+    if fragment.artifact.writes_depth && !target_layout.has_depth() {
         return Err(NC_E_INVALID_ARG);
     }
     if info.multisample.alpha_to_coverage
@@ -114,8 +115,7 @@ pub(crate) fn create<B: crate::gpu::native::NativeResources>(
     // Check the numeric family and every stored component, including when
     // the global write mask is zero. Extra shader lanes are discarded.
     for output in &fragment.artifact.outputs {
-        let slot = GpuAttachmentPoint::Color(output.location);
-        let format = domain.target.color_format(slot)?.info()?;
+        let format = target_layout.color_format(output.location)?.info()?;
         let scalar = match format.class {
             GpuTextureClass::Float => ShaderScalar::Float32,
             GpuTextureClass::Uint => ShaderScalar::Uint32,
@@ -129,7 +129,7 @@ pub(crate) fn create<B: crate::gpu::native::NativeResources>(
     // Output routing describes shader locations independently of the
     // component mask. A depth-only shader routes no colors.
     if info.blend.color_outputs != fragment.artifact.outputs.iter().fold(0u8, |mask, v| mask | (1 << v.location))
-        || info.blend.color_outputs & !domain.target.color_mask() != 0
+        || info.blend.color_outputs & !target_layout.color_mask() != 0
     {
         return Err(NC_E_INVALID_ARG);
     }
@@ -184,6 +184,7 @@ pub(crate) fn create<B: crate::gpu::native::NativeResources>(
         }
     }
     let version = resource::PipelineVersion {
+        target_layout,
         core: domain.target.core.clone(),
         variants: std::cell::RefCell::new(Vec::new()),
         raster: std::cell::OnceCell::new(),

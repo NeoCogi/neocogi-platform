@@ -25,6 +25,8 @@ pub struct Block<B: crate::gpu::native::NativeResources> {
     cost: Cost,
     /// Balanced ranges into the immutable command list, in begin order.
     pub(crate) operations: Vec<crate::gpu::query::Operation>,
+    /// Exact destination survives even for empty or clear-only contributions.
+    target: Rc<crate::gpu::target::SurfaceTarget<B>>,
     /// Keeps admission/native lifetime authority outside device-owned caches.
     pub(crate) domain: Rc<ResourceGroup<B>>,
     /// Capacity of the original bounded recorder, retained with its transferred data.
@@ -34,7 +36,7 @@ impl<B: crate::gpu::native::NativeResources> Block<B> {
     /// Observes the immutable target captured from the resource group's trusted creation path.
     /// This metadata exposes no attachment handle or permission to submit to another target.
     pub fn target(&self) -> &Rc<crate::gpu::target::SurfaceTarget<B>> {
-        &self.domain.target
+        &self.target
     }
 
     /// Retains original command capacity in native/in-flight representations without device authority.
@@ -47,7 +49,7 @@ impl<B: crate::gpu::native::NativeResources> Block<B> {
 
     /// Native executors validate driver ownership even for clear-only blocks with no resources.
     pub fn admit_on(&self, core: &Rc<B::Core>) -> Result<(), NcStatus> {
-        if !Rc::ptr_eq(&self.domain.target.core, core) {
+        if !Rc::ptr_eq(&self.target.core, core) {
             return Err(RENDER_E_OWNER);
         }
         Ok(())
@@ -558,6 +560,10 @@ pub(crate) struct Recorder<B: crate::gpu::native::NativeResources> {
     scopes: crate::gpu::query::Scopes,
     /// Commands already contain immutable resource versions and flattened bounds.
     commands: Vec<Command<B>>,
+    /// Exact destination is transferred to the block when the view is sealed.
+    target: Rc<crate::gpu::target::SurfaceTarget<B>>,
+    /// Detached layout is sufficient for checking pipeline bindings.
+    layout: crate::gpu::target::PipelineTarget,
     /// Group checked at each command and again before frame acceptance.
     pub(crate) domain: Rc<ResourceGroup<B>>,
     /// Bounded stack/binding metadata allocation.
@@ -593,6 +599,8 @@ impl<B: crate::gpu::native::NativeResources> Recorder<B> {
             } else {
                 Cost::default()
             },
+            target: domain.target.clone(),
+            layout: domain.target.pipeline_target()?,
             domain: domain.clone(),
             base,
         };
@@ -617,6 +625,7 @@ impl<B: crate::gpu::native::NativeResources> Recorder<B> {
             commands: self.commands,
             operations: self.scopes.operations,
             cost: self.cost,
+            target: self.target,
             domain: self.domain,
             _base: self.base,
         }
@@ -946,7 +955,11 @@ impl<B: crate::gpu::native::NativeResources> Recorder<B> {
     /// Binding checks liveness/domain now and observes it again at each consuming draw.
     pub(crate) fn bind_pipeline(&mut self, resources: &ResourceManager<B>, pipeline: ComRef<'_, IGpuPipelineAbi>) -> Result<(), NcStatus> {
         let observer = resources.pipelines.binding(pipeline)?;
-        same_domain(&self.domain, &resources.pipelines.resolve(&observer)?.domain)?;
+        let pipeline = resources.pipelines.resolve(&observer)?;
+        same_domain(&self.domain, &pipeline.domain)?;
+        if pipeline.current.target_layout != self.layout {
+            return Err(NC_E_INVALID_ARG);
+        }
         self.scopes.check_binding(Some(&observer))?;
         self.pipeline = Some(observer);
         Ok(())
@@ -978,7 +991,7 @@ impl<B: crate::gpu::native::NativeResources> Recorder<B> {
         selection: GpuTextureView,
         sampler: ComRef<'_, IGpuSamplerAbi>,
     ) -> Result<(), NcStatus> {
-        stage_slot(stage, slot, B::binding_limits(&self.domain.target.core).textures)?;
+        stage_slot(stage, slot, B::binding_limits(&self.target.core).textures)?;
         let texture = resources.gpu_textures.binding(texture)?;
         let sampler = resources.samplers.binding(sampler)?;
         let desc = {
@@ -1019,7 +1032,7 @@ impl<B: crate::gpu::native::NativeResources> Recorder<B> {
         offset: u64,
         byte_len: u64,
     ) -> Result<(), NcStatus> {
-        stage_slot(stage, slot, B::binding_limits(&self.domain.target.core).uniforms)?;
+        stage_slot(stage, slot, B::binding_limits(&self.target.core).uniforms)?;
         if byte_len == 0 || byte_len > 16 * 1024 || !offset.is_multiple_of(256) {
             return Err(NC_E_INVALID_ARG);
         }
@@ -1055,7 +1068,7 @@ impl<B: crate::gpu::native::NativeResources> Recorder<B> {
         }
         // This regional operation carries normalized RGBA bytes. Integer
         // targets use their own signed or unsigned pass initialization.
-        if self.domain.target.color_format(GpuAttachmentPoint::Color(0))?.info()?.class != GpuTextureClass::Float {
+        if self.target.color_format(GpuAttachmentPoint::Color(0))?.info()?.class != GpuTextureClass::Float {
             return Err(RENDER_E_UNSUPPORTED);
         }
         let charge = CommandCharge {
