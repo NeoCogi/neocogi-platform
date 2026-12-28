@@ -203,6 +203,13 @@ impl Drop for QueryCharge {
 
 /// One live public owner; weak observations do not retain its resource count.
 pub(crate) struct ResourceCharge(Rc<Account>);
+impl ResourceCharge {
+    /// Later replacements draw from the same budget as the live registration.
+    /// This receipt proves only a reservation. Device tables authenticate ownership.
+    pub(crate) fn account(&self) -> &Rc<Account> {
+        &self.0
+    }
+}
 impl Drop for ResourceCharge {
     /// Owner destruction happens after checked COM calls finish.
     fn drop(&mut self) {

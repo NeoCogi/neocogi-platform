@@ -152,7 +152,8 @@ pub(super) struct Expansion {
 /// Allocate all range slots and any retained editable source before publishing
 /// the first version. Subsequent writes cannot make an interval overflow.
 pub(super) fn build<B: NativeResources>(
-    domain: &ResourceGroup<B>,
+    core: &Rc<B::Core>,
+    account: &Rc<Account>,
     key: ContentKey,
     primitive: GpuPrimitiveState,
     ranges: &[GpuDrawRange],
@@ -192,8 +193,8 @@ pub(super) fn build<B: NativeResources>(
         .and_then(|n| n.checked_add(std::mem::size_of_val(ranges)))
         .filter(|&n| n <= MAX_BUFFER_BYTES)
         .ok_or(NC_E_OUT_OF_RANGE)?;
-    let charge = domain.account.bytes(extra)?;
-    let rotate = B::first_provoking(&domain.target.core) && list(topology) == T::Triangles;
+    let charge = account.bytes(extra)?;
+    let rotate = B::first_provoking(core) && list(topology) == T::Triangles;
     let mut expansion = Expansion {
         topology,
         rotate,
@@ -208,7 +209,7 @@ pub(super) fn build<B: NativeResources>(
         update,
         len,
         || {
-            let charge = Rc::new(domain.account.bytes(len)?);
+            let charge = Rc::new(account.bytes(len)?);
             if let Input::Initial(values) = input {
                 values.validate_with_marker(vertices, marker)?;
             }
@@ -221,16 +222,9 @@ pub(super) fn build<B: NativeResources>(
                 expansion.ranges.push(GpuDrawRange { first, count });
                 first += maximum(topology, range.count) as u32;
             }
-            Ok(BufferVersion::linear(
-                domain,
-                key,
-                LinearRole::Index,
-                update,
-                VersionBytes::Upload(bytes),
-                charge,
-            ))
+            Ok(BufferVersion::linear(core, key, LinearRole::Index, update, VersionBytes::Upload(bytes), charge))
         },
-        &domain.account,
+        account,
     )?;
     Ok(IndexBuffer {
         source,
@@ -286,7 +280,8 @@ impl<B: NativeResources> Ramp<B> {
     pub(crate) fn capture(
         cache: &mut Option<Self>,
         resources: &mut ResourceManager<B>,
-        domain: &ResourceGroup<B>,
+        core: &Rc<B::Core>,
+        account: &Rc<Account>,
         primitive: GpuPrimitiveState,
         range: GpuDrawRange,
         instances: u32,
@@ -296,7 +291,7 @@ impl<B: NativeResources> Ramp<B> {
             // Release the obsolete table and any otherwise unreferenced storage
             // before attempting to reserve the new listing.
             *cache = None;
-            let buffer = build(domain, resources.content_key()?, primitive, &[range], None, None)?;
+            let buffer = build(core, account, resources.content_key()?, primitive, &[range], None, None)?;
             *cache = Some(Self { key, buffer });
         }
         let buffer = &cache.as_ref().unwrap().buffer;

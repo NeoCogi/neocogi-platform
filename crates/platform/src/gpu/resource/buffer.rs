@@ -53,16 +53,9 @@ impl<B: NativeResources> BufferVersion<B> {
 
     /// Start one charged linear version. The driver installs its native
     /// allocation before registration for buffers and geometry indices.
-    pub(super) fn linear(
-        domain: &ResourceGroup<B>,
-        key: ContentKey,
-        role: LinearRole,
-        update: GpuBufferUpdate,
-        bytes: VersionBytes,
-        charge: Rc<ByteCharge>,
-    ) -> Self {
+    pub(super) fn linear(core: &Rc<B::Core>, key: ContentKey, role: LinearRole, update: GpuBufferUpdate, bytes: VersionBytes, charge: Rc<ByteCharge>) -> Self {
         Self {
-            core: domain.target.core.clone(),
+            core: core.clone(),
             key,
             role,
             update,
@@ -192,7 +185,7 @@ pub(crate) struct BufferObject<B: NativeResources> {
     /// Immutable captures and their fixed native storage.
     storage: VersionedStorage<BufferVersion<B>>,
     /// Public resource admission is independent of each slot's retained byte receipt.
-    _owner: ResourceCharge,
+    pub(super) owner: ResourceCharge,
 }
 
 impl<B: NativeResources> BufferObject<B> {
@@ -236,7 +229,14 @@ impl<B: NativeResources> BufferObject<B> {
             len,
             || {
                 let (bytes, charge) = initial_bytes(domain, len, len, desc.update, source)?;
-                Ok(BufferVersion::linear(domain, key, LinearRole::Buffer(desc.usage), desc.update, bytes, charge))
+                Ok(BufferVersion::linear(
+                    &domain.target.core,
+                    key,
+                    LinearRole::Buffer(desc.usage),
+                    desc.update,
+                    bytes,
+                    charge,
+                ))
             },
             &domain.account,
         )?;
@@ -249,7 +249,7 @@ impl<B: NativeResources> BufferObject<B> {
             shadow,
             storage,
             mapping: Weak::new(),
-            _owner: owner,
+            owner,
         })
     }
     /// A completed capture is immutable Device storage. Only the explicit
@@ -270,14 +270,14 @@ impl<B: NativeResources> BufferObject<B> {
         }
         let update = GpuBufferUpdate::Device;
         let info = GpuBufferDesc { usage, update, byte_len: len as u64 };
-        let version = BufferVersion::linear(domain, key, LinearRole::Buffer(usage), update, VersionBytes::Owned(bytes), charge);
+        let version = BufferVersion::linear(&domain.target.core, key, LinearRole::Buffer(usage), update, VersionBytes::Owned(bytes), charge);
         Ok(Self {
             domain: domain.clone(),
             info,
             shadow: None,
             storage: VersionedStorage::immutable(Rc::new(version)),
             mapping: Weak::new(),
-            _owner: owner,
+            owner,
         })
     }
     /// Old captures stay valid. New uses must wait for an outstanding map.
@@ -316,7 +316,7 @@ impl<B: NativeResources> BufferObject<B> {
             shadow.patch(changed, apply)
         } else {
             self.storage
-                .patch_with(&self.domain.account, edited, changed.len() == self.info.byte_len as usize, apply)
+                .patch_with(self.owner.account(), edited, changed.len() == self.info.byte_len as usize, apply)
         }
     }
 
@@ -363,7 +363,7 @@ impl<B: NativeResources> BufferObject<B> {
     ) -> Result<(usize, Rc<BufferVersion<B>>), NcStatus> {
         let (slot, key) = self.storage.reserve_device()?;
         let len = self.info.byte_len as usize;
-        let charge = Rc::new(self.domain.account.bytes(len)?);
+        let charge = Rc::new(self.owner.account().bytes(len)?);
         let mut bytes = zeroed(len)?;
         if written != len {
             bytes.copy_from_slice(self.storage.capture().bytes.as_slice());
@@ -372,7 +372,7 @@ impl<B: NativeResources> BufferObject<B> {
         Ok((
             slot,
             Rc::new(BufferVersion::linear(
-                &self.domain,
+                &self.storage.capture().core,
                 key,
                 LinearRole::Buffer(self.info.usage),
                 GpuBufferUpdate::Device,

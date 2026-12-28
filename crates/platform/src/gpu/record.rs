@@ -715,7 +715,15 @@ impl<B: crate::gpu::native::NativeResources> Recorder<B> {
                 }
                 let direct = (None, DrawRange::Vertices { first, count, instances }, None);
                 if count > 0 && instances > 0 && pipeline.procedural_indices {
-                    let (range, index) = Ramp::capture(&mut self.ramp, resources, &self.domain, primitive, GpuDrawRange { first, count }, instances)?;
+                    let (range, index) = Ramp::capture(
+                        &mut self.ramp,
+                        resources,
+                        &self.target.core,
+                        &self.domain.account,
+                        primitive,
+                        GpuDrawRange { first, count },
+                        instances,
+                    )?;
                     (None, range, index)
                 } else {
                     direct
@@ -874,10 +882,11 @@ impl<B: crate::gpu::native::NativeResources> Recorder<B> {
         for binding in pipeline.metadata_bindings() {
             let stage = binding.stage;
             let data = metadata::StageMetadata::capture(stage, &textures, &pipeline);
-            uniforms.push(data.bind(resources, &self.domain, stage, &mut self.metadata[stage.0 as usize])?);
+            uniforms.push(data.bind(resources, &self.target.core, &self.domain.account, stage, &mut self.metadata[stage.0 as usize])?);
         }
         resources.prepare_vertices(
-            &self.domain,
+            &self.target.core,
+            &self.domain.account,
             self.pipeline.as_ref().ok_or(RENDER_E_STATE)?,
             &pipeline.input,
             &mut streams,

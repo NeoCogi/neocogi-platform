@@ -97,7 +97,8 @@ impl StageMetadata {
     pub(crate) fn bind<B: NativeResources>(
         &self,
         resources: &mut ResourceManager<B>,
-        domain: &ResourceGroup<B>,
+        core: &Rc<B::Core>,
+        account: &Rc<Account>,
         stage: GpuShaderStage,
         last: &mut Weak<BufferVersion<B>>,
     ) -> Result<UniformBinding<B>, NcStatus> {
@@ -105,11 +106,11 @@ impl StageMetadata {
         let buffer = if let Some(buffer) = last.upgrade().filter(|old| old.bytes().as_slice() == bytes) {
             buffer
         } else {
-            let charge = Rc::new(domain.account.bytes(BYTES)?);
+            let charge = Rc::new(account.bytes(BYTES)?);
             let mut owned = zeroed(BYTES)?;
             owned.copy_from_slice(&bytes);
             let buffer = Rc::new(BufferVersion::linear(
-                domain,
+                core,
                 resources.content_key()?,
                 LinearRole::Buffer(GpuBufferUsage::UNIFORM),
                 GpuBufferUpdate::Static,

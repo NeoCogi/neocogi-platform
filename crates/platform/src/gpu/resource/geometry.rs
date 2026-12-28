@@ -42,7 +42,7 @@ pub(crate) struct Geometry<B: NativeResources> {
     /// Sole writer for this geometry's optional connectivity.
     indices: Option<IndexBuffer<B>>,
     /// One public resource, including any private index data.
-    _owner: ResourceCharge,
+    owner: ResourceCharge,
     /// Fixed slot table and range allocation, independent of captured version charges.
     _metadata: ByteCharge,
 }
@@ -105,14 +105,22 @@ impl<B: NativeResources> Geometry<B> {
         let mut saved = Vec::new();
         saved.try_reserve_exact(ranges.len()).map_err(|_| NC_E_OUT_OF_MEMORY)?;
         let direct = |resources: &mut ResourceManager<B>, data: Option<(GpuBufferUpdate, IndexData<'_>)>| {
-            data.map(|(update, input)| IndexBuffer::new(&domain, resources.content_key()?, update, capacity, input))
+            data.map(|(update, input)| IndexBuffer::new(&domain.target.core, &domain.account, resources.content_key()?, update, capacity, input))
                 .transpose()
         };
         let indices = if primitive.restart
             || primitive_list(primitive.topology) != primitive.topology
             || (B::first_provoking(&domain.target.core) && primitive.topology == GpuPrimitiveTopology::Triangles)
         {
-            Some(assembly::build(&domain, resources.content_key()?, primitive, ranges, capacity, data)?)
+            Some(assembly::build(
+                &domain.target.core,
+                &domain.account,
+                resources.content_key()?,
+                primitive,
+                ranges,
+                capacity,
+                data,
+            )?)
         } else {
             direct(resources, data)?
         };
@@ -124,7 +132,7 @@ impl<B: NativeResources> Geometry<B> {
             capacity,
             ranges: saved,
             indices,
-            _owner: owner,
+            owner,
             _metadata: metadata,
         })
     }
@@ -145,7 +153,7 @@ impl<B: NativeResources> Geometry<B> {
         if !self.domain.permissions.write_resources || indices.update == GpuBufferUpdate::Static {
             return Err(RENDER_E_PERMISSION);
         }
-        indices.patch(&self.domain.account, first, self.capacity, data, &self.ranges)
+        indices.patch(self.owner.account(), first, self.capacity, data, &self.ranges)
     }
 
     /// Describe only declared input, irrespective of the native index width.
@@ -385,7 +393,14 @@ struct IndexBuffer<B: NativeResources> {
 
 impl<B: NativeResources> IndexBuffer<B> {
     /// A typed initial payload is mandatory. GPU writers cannot bypass index admission.
-    fn new(domain: &ResourceGroup<B>, key: ContentKey, update: GpuBufferUpdate, vertices: Option<u32>, data: IndexData<'_>) -> Result<Self, NcStatus> {
+    fn new(
+        core: &Rc<B::Core>,
+        account: &Rc<Account>,
+        key: ContentKey,
+        update: GpuBufferUpdate,
+        vertices: Option<u32>,
+        data: IndexData<'_>,
+    ) -> Result<Self, NcStatus> {
         // Device storage accepts host copies, which cannot establish the
         // per-index bounds proof required by a geometry.
         if update == GpuBufferUpdate::Device {
@@ -401,20 +416,13 @@ impl<B: NativeResources> IndexBuffer<B> {
             update,
             len,
             || {
-                let charge = Rc::new(domain.account.bytes(len)?);
+                let charge = Rc::new(account.bytes(len)?);
                 let mut bytes = UploadBytes::new(len)?;
                 data.validate(vertices)?;
                 data.copy_to(format, bytes.bytes_mut());
-                Ok(BufferVersion::linear(
-                    domain,
-                    key,
-                    LinearRole::Index,
-                    update,
-                    VersionBytes::Upload(bytes),
-                    charge,
-                ))
+                Ok(BufferVersion::linear(core, key, LinearRole::Index, update, VersionBytes::Upload(bytes), charge))
             },
-            &domain.account,
+            account,
         )?;
         Ok(Self {
             source: Some(data.format()),

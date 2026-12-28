@@ -68,7 +68,7 @@ impl<B: NativeResources> Mapping<B> {
         let len = usize::try_from(info.byte_len).map_err(|_| NC_E_OUT_OF_RANGE)?;
         let range = interval(info.offset, len, buffer.contents().len())?;
         let count = len.checked_mul(1 + usize::from(info.explicit_flush)).ok_or(NC_E_OUT_OF_RANGE)?;
-        let charge = buffer.domain.account.bytes(count)?;
+        let charge = buffer.owner.account().bytes(count)?;
         let mut scratch = zeroed(len)?;
         if info.invalidate == GpuInvalidate::Preserve {
             scratch.copy_from_slice(&buffer.contents()[range]);

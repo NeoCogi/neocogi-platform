@@ -13,7 +13,7 @@ pub(crate) struct TextureObject<B: NativeResources> {
     /// this exact head. Never pins a slot or retains a quota charge.
     views: Vec<LevelSelection<B>>,
     /// Public registration quota independent of retained physical contents.
-    _owner: ResourceCharge,
+    owner: ResourceCharge,
 }
 
 /// Three-component arrays use four native lanes on every backend.
@@ -241,7 +241,7 @@ impl<B: NativeResources> TextureObject<B> {
             domain: domain.clone(),
             storage,
             views: Vec::new(),
-            _owner: owner,
+            owner,
         })
     }
 
@@ -251,7 +251,7 @@ impl<B: NativeResources> TextureObject<B> {
             domain,
             storage: VersionedStorage::immutable(value),
             views: Vec::new(),
-            _owner: owner,
+            owner,
         }
     }
     /// Capture a sampled or transferred revision while the group remains live.
@@ -265,7 +265,7 @@ impl<B: NativeResources> TextureObject<B> {
         let (slot, key) = self.storage.reserve_device()?;
         let previous = self.texture()?;
         let pixels = previous.pixels().ok_or(RENDER_E_UNSUPPORTED)?;
-        let charge = Rc::new(self.domain.account.bytes(slot_bytes(previous.desc, pixels.len())?)?);
+        let charge = Rc::new(self.owner.account().bytes(slot_bytes(previous.desc, pixels.len())?)?);
         let mut bytes = zeroed(pixels.len())?;
         bytes.copy_from_slice(pixels);
         write(&mut bytes)?;
@@ -293,7 +293,7 @@ impl<B: NativeResources> TextureObject<B> {
     /// The staging owner remains charged during spare admission.
     pub(crate) fn upload(&mut self, upload: TextureUpload) -> Result<(), NcStatus> {
         self.domain.ensure_open()?;
-        self.storage.patch(&self.domain.account, |dest| {
+        self.storage.patch(self.owner.account(), |dest| {
             let slices = upload.slices;
             for z in 0..slices {
                 let (first, target) = upload.offsets(z);
@@ -450,7 +450,7 @@ impl<B: NativeResources> ResourceManager<B> {
         // In that case reserve the actual uploaded prefix up front.
         let prefixed = B::BLOCK_ALIGNED_TEXTURES && partial_blocks(selected);
         let capacity = if prefixed { bytes.end } else { len };
-        let charge = Rc::new(texture.domain.account.bytes(slot_bytes(selected, capacity)?)?);
+        let charge = Rc::new(texture.owner.account().bytes(slot_bytes(selected, capacity)?)?);
         let source = source.clone();
         let current = Rc::new(TextureVersion {
             core: source.core.clone(),

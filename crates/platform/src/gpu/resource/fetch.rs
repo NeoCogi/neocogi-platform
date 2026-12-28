@@ -52,7 +52,8 @@ impl<B: NativeResources> ResourceManager<B> {
     /// has been validated. The fast path never visits the cache.
     pub(crate) fn prepare_vertices(
         &mut self,
-        domain: &ResourceGroup<B>,
+        core: &Rc<B::Core>,
+        account: &Rc<Account>,
         pipeline: &Binding<IGpuPipelineAbi>,
         input: &crate::gpu::vertex::Input,
         streams: &mut Vec<VertexBinding<B>>,
@@ -98,7 +99,7 @@ impl<B: NativeResources> ResourceManager<B> {
                 // in flight and keep their own independent native receipts.
                 let previous = found.map(|j| &self.converted[j].buffer);
                 additions.try_reserve(1).map_err(|_| NC_E_OUT_OF_MEMORY)?;
-                let charge = Rc::new(domain.account.bytes(len)?);
+                let charge = Rc::new(account.bytes(len)?);
                 let mut bytes = zeroed(len)?;
                 let mut skip = 0;
                 if let Some(old) = previous {
@@ -117,7 +118,7 @@ impl<B: NativeResources> ResourceManager<B> {
                     }
                 }
                 let buffer = Rc::new(BufferVersion::linear(
-                    domain,
+                    core,
                     self.content_key()?,
                     LinearRole::Buffer(GpuBufferUsage::VERTEX),
                     GpuBufferUpdate::Static,
