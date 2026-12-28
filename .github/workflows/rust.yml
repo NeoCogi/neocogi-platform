@@ -1,7 +1,7 @@
 name: Rust
 on:
   push:
-    branches: ["master", "release/*"]
+    branches: ["master", "0.5-wip", "release/*"]
   pull_request:
 permissions:
   contents: read
@@ -60,6 +60,39 @@ jobs:
               throw "Missing or failed Windows parent test $case"
             }
           }
+  windows-scene:
+    runs-on: windows-2025
+    steps:
+      - uses: actions/checkout@v6
+      - *windows-sdl
+      - name: Windows glTF references and dynamic scene providers
+        shell: pwsh
+        run: |
+          # An exact filter that no longer matches still exits successfully.
+          # Require a passing parent for each case, including the child harnesses.
+          function Invoke-SceneTests([string[]]$CargoArguments, [string[]]$Cases) {
+            $lines = @(cargo test --locked --target x86_64-pc-windows-msvc @CargoArguments -- --exact @Cases --test-threads=1 --format pretty --color never)
+            $code = $LASTEXITCODE
+            $lines | Write-Output
+            if ($code -ne 0) { exit $code }
+            foreach ($case in $Cases) {
+              if ($lines -notcontains "test $case ... ok") {
+                throw "Missing or failed Windows scene test $case"
+              }
+            }
+          }
+          foreach ($profileName in "test", "min-size") {
+            Invoke-SceneTests -CargoArguments @("--profile", $profileName, "-p", "neocogi-gltf", "--lib") -Cases @(
+              "scene::tests::local_uris_have_one_base_and_one_decoding_step"
+            )
+            Invoke-SceneTests -CargoArguments @("--profile", $profileName, "-p", "neocogi-platform-examples", "--no-default-features", "--features", "dynamic", "--test", "gltf_scene") -Cases @(
+              "scene_uris::references_follow_the_document",
+              "checked_source_child",
+              "file_errors_keep_the_operation_and_cause_before_the_path"
+            )
+          }
+      - name: Windows min-size platform library
+        run: cargo build --locked --target x86_64-pc-windows-msvc --profile min-size -p neocogi-platform-dylib
   packages:
     strategy:
       fail-fast: false

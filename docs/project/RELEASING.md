@@ -136,6 +136,16 @@ library directory for linking and put the DLL directory on `PATH`. The
 independent Win32 clipboard tests still need an interactive desktop.
 Local runs can omit the stable option for primary-only qualification.
 
+Pushes to `0.5-wip` run the Rust workflow. Its Windows scene job runs
+the glTF resolver and dynamic loader and converter tests on x64 MSVC in
+both the test and min-size profiles. The fixtures use conflicting working
+directories and local drive paths. They require no downloaded models or
+display. The job also builds the min-size Platform DLL. Windows x64
+requires unwind tables even with immediate abort, so its target flags
+override the general min-size setting. Keep the DLL package flags free
+of unwind-table overrides. Cargo passes those flags to its host build
+script, which gets no target override with an explicit `--target`.
+
 Native builds require SDL2 development libraries; Vulkan needs its loader.
 The development workspace uses the rolling nightly toolchain for build-std and its min-size
 profile, independently of the package architecture. Build-only APIs use stable

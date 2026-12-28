@@ -42,10 +42,11 @@ rustflags = []
 # during fat LTO and use branches for small switches. The latter saves
 # about 1 KiB on x86-64. The build script also packs Linux x86-64 GNU relocations
 # for glibc 2.36+ in this profile only. Package flags
-# replace the profile's flags, so retain its deployment settings here.
+# replace the profile's flags and also apply to build.rs. Leave unwind tables
+# to rustc here because host build scripts do not receive target overrides
+# with --target, even on a native Windows build.
 [profile.min-size.package.neocogi-platform-dylib]
 rustflags = [
-    "-Cforce-unwind-tables=no",
     "-Zlocation-detail=none",
     "-Zfmt-debug=none",
     "-Cllvm-args=-enable-machine-outliner=always",
@@ -71,3 +72,8 @@ build-min-size = ["build", "--profile", "min-size"]
 # Use relative Mach-O identities without enabling rustc's inferred build rpaths.
 [target.'cfg(target_vendor = "apple")']
 rustflags = ["-Zosx-rpath-install-name"]
+
+# Windows x64 requires unwind tables even with immediate abort. Cargo
+# appends this target setting after the min-size profile's size flags.
+[target.'cfg(all(windows, target_arch = "x86_64"))']
+rustflags = ["-Cforce-unwind-tables=yes"]
