@@ -4,18 +4,23 @@ use super::*;
 use wasm_bindgen::JsCast;
 use web_sys::{CssStyleDeclaration, HtmlCanvasElement};
 
+/// DOM and browser input setup return text. Keep typed platform errors
+/// out of this conversion so reservation failures retain their status.
+fn backend_error(message: impl Into<String>) -> RenderError {
+    RenderError::new(PLATFORM_E_BACKEND, message)
+}
+
 impl PlatformObject {
     /// Allocates an independent canvas for each COM window; no two devices accidentally share
     /// one WebGL context. Applications style canvas elements using ordinary page CSS.
     pub(super) fn window(&self, title: &str, size: Size) -> Result<WindowObject, RenderError> {
         let services = self.selection.services()?;
-        let failure = |error: String| RenderError::new(PLATFORM_E_BACKEND, error);
-        let window = Self::mount(title, size).map_err(failure)?;
+        let window = Self::mount(title, size)?;
         let target = &window.target;
         // SAFETY: both handles identify this newly appended, dedicated canvas.
         let opened = unsafe { services.open(target, &window) }?;
         let drawable = opened.extent.clone();
-        let input = input::BrowserInputHost::new(&window, drawable).map_err(failure)?;
+        let input = input::BrowserInputHost::new(&window, drawable).map_err(backend_error)?;
         #[cfg(any(test, feature = "test-support"))]
         let weak = target.downgrade();
         let window = WindowObject {
@@ -32,22 +37,29 @@ impl PlatformObject {
     }
 
     /// Own partial DOM construction so failure leaves no orphan canvas.
-    fn mount(title: &str, size: Size) -> Result<MountedCanvas, String> {
-        let document = web_sys::window().and_then(|window| window.document()).ok_or("browser document unavailable")?;
+    /// Reserve before DOM changes so callbacks cannot attach a second device.
+    fn mount(title: &str, size: Size) -> Result<MountedCanvas, RenderError> {
+        let document = web_sys::window()
+            .and_then(|window| window.document())
+            .ok_or_else(|| backend_error("browser document unavailable"))?;
         let canvas = document
             .create_element("canvas")
-            .map_err(js_error)?
+            .map_err(|error| backend_error(js_error(error)))?
             .dyn_into::<HtmlCanvasElement>()
-            .map_err(|_| "created element is not a canvas")?;
-        let target = window::target(&canvas).map_err(|e| format!("reserve canvas: {e}"))?;
+            .map_err(|_| backend_error("created element is not a canvas"))?;
+        let target = window::target(&canvas).map_err(|status| RenderError::from(status).context("reserve canvas"))?;
         let window = MountedCanvas { canvas, target };
         let canvas = &window.canvas;
-        canvas.set_attribute("aria-label", title).map_err(js_error)?;
+        canvas.set_attribute("aria-label", title).map_err(|error| backend_error(js_error(error)))?;
         canvas.set_width(size.width as u32);
         canvas.set_height(size.height as u32);
         canvas.style().set_css_text("display:block;width:100%;height:100%;outline:none");
-        document.body().ok_or("browser body unavailable")?.append_child(canvas).map_err(js_error)?;
-        resize(&window)?;
+        document
+            .body()
+            .ok_or_else(|| backend_error("browser body unavailable"))?
+            .append_child(canvas)
+            .map_err(|error| backend_error(js_error(error)))?;
+        resize(&window).map_err(backend_error)?;
         Ok(window)
     }
 }

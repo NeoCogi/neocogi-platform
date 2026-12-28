@@ -43,14 +43,18 @@ thread_local! {
 }
 
 /// Claim the element before any DOM mutation or getContext call. A failed COM
-/// allocation drops the unpublished reservation through normal unwinding.
+/// allocation drops the unpublished reservation before returning the error.
 pub(crate) fn target(canvas: &HtmlCanvasElement) -> Result<ComArc<IDrawableAbi>, NcStatus> {
     ACTIVE.with(|set| {
         if set.has(canvas) {
             return Err(PLATFORM_E_BUSY);
         }
         set.add(canvas);
-        ComArc::try_new(CanvasTarget { canvas: canvas.clone() })
+        // A failed allocation drops the candidate and removes this reservation.
+        let candidate = CanvasTarget { canvas: canvas.clone() };
+        #[cfg(any(test, feature = "test-support"))]
+        WindowAllocation::CanvasTarget.check()?;
+        ComArc::try_new(candidate)
     })
 }
 

@@ -79,6 +79,10 @@ the visible window had closed.
   and `attach_canvas` transfer a device box. Their callers own input and
   the physical target. Release a lost attachment before reattaching.
   Coordinate canvas exclusivity across Wasm instances in the page.
+* [Browser window creation](../contracts/RENDER_SURFACES.md#canvas-creation-failures)
+  preserves the reservation status in a completed failure. Only browser
+  setup errors receive `PLATFORM_E_BACKEND` at the mount boundary. Final
+  window owner or report allocation failures leave no report.
 
 Only trusted [window adapters](../../crates/platform/src/platform/window)
 transport native handle pairs or GLES entry points. See

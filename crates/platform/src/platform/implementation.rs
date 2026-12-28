@@ -144,19 +144,19 @@ impl Platform for PlatformObject {
 fn window_report(result: Result<WindowObject, RenderError>) -> Result<neocogi_com_sdk::ComBox<IWindowCreationResultAbi>, NcStatus> {
     let result = match result {
         Ok(window) => {
-            #[cfg(test)]
+            #[cfg(any(test, all(target_arch = "wasm32", feature = "test-support")))]
             WindowAllocation::Owner.check()?;
             Ok(neocogi_com_sdk::ComBox::try_new(window)?)
         }
         Err(error) => Err(error),
     };
-    #[cfg(test)]
+    #[cfg(any(test, all(target_arch = "wasm32", feature = "test-support")))]
     WindowAllocation::Report.check()?;
     try_window_creation_result(result)
 }
 
 /// Deterministic failures immediately before fallible owner construction.
-#[cfg(test)]
+#[cfg(any(test, all(target_arch = "wasm32", feature = "test-support")))]
 #[derive(Clone, Copy, PartialEq)]
 enum WindowAllocation {
     /// Native input registration after inserting the live route.
@@ -168,17 +168,20 @@ enum WindowAllocation {
     /// Graphics setup after creating the native host window.
     #[cfg(not(target_arch = "wasm32"))]
     Device,
+    /// Canvas reservation after insertion but before allocation of its owner.
+    #[cfg(target_arch = "wasm32")]
+    CanvasTarget,
     /// The final exclusive window owner.
     Owner,
     /// The completed creation report.
     Report,
 }
-#[cfg(test)]
+#[cfg(any(test, all(target_arch = "wasm32", feature = "test-support")))]
 thread_local! {
     /// One-shot fault scoped to the current test thread.
     static FAIL_ALLOCATION: Cell<Option<WindowAllocation>> = const { Cell::new(None) };
 }
-#[cfg(test)]
+#[cfg(any(test, all(target_arch = "wasm32", feature = "test-support")))]
 impl WindowAllocation {
     /// Fail once while the unpublished value is still owned by the caller.
     fn check(self) -> Result<(), NcStatus> {

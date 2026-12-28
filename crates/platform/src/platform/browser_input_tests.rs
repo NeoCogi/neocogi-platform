@@ -991,6 +991,40 @@ async fn canonical_browser_derivatives() {
 // Synthetic DOM events exercise translation deterministically. Pointer capture itself requires
 // trusted browser input, so this fixture stubs only that platform primitive, not the Rust routing.
 #[wasm_bindgen(inline_js = r#"
+// Capture the element even when reservation fails before appendChild.
+// The callback is synchronous. Restore inherited and own methods exactly.
+export function failed_mount(run, failAppend) {
+    const body = document.body;
+    const count = body.querySelectorAll("canvas").length;
+    const create = document.createElement;
+    const append = body.appendChild;
+    const savedCreate = Object.getOwnPropertyDescriptor(document, "createElement");
+    const savedAppend = Object.getOwnPropertyDescriptor(body, "appendChild");
+    let canvas;
+    try {
+        document.createElement = function(...args) {
+            const element = create.apply(this, args);
+            if (!canvas && element instanceof HTMLCanvasElement) canvas = element;
+            return element;
+        };
+        if (failAppend) {
+            body.appendChild = function(...args) {
+                if (args[0] === canvas) throw "fixture append failure";
+                return append.apply(this, args);
+            };
+        }
+        run();
+    } finally {
+        if (savedCreate) Object.defineProperty(document, "createElement", savedCreate);
+        else delete document.createElement;
+        if (savedAppend) Object.defineProperty(body, "appendChild", savedAppend);
+        else delete body.appendChild;
+    }
+    if (!canvas || body.querySelectorAll("canvas").length !== count)
+        throw new Error("expected one failed creation with no mounted canvas");
+    return canvas;
+}
+
 // These hooks only run synchronously during the create/drop pair below.
 // Restore both inherited DOM methods even when a test assertion traps.
 export function watch_mount(run, check) {
@@ -1148,6 +1182,8 @@ export function exercise(target, name) {
 extern "C" {
     /// Keeps the Rust panic diagnostic in the dumped DOM even when wasm traps without unwinding.
     fn record_panic(text: &str);
+    /// Observe a failing creation from the first DOM call, optionally rejecting insertion.
+    fn failed_mount(run: &js_sys::Function, fail_append: bool) -> HtmlCanvasElement;
     /// Try a second graphics attachment on either side of the driver's lifetime.
     fn watch_mount(run: &js_sys::Function, check: &js_sys::Function);
     /// Triggers actual WebGL context loss after an image has reached its prepared state.
@@ -1504,6 +1540,59 @@ fn browser_text_backlog_recovers_through_com() {
     assert!(text.value().is_empty(), "ignored tagged input must leave no value for the next commit");
 }
 
+/// Exercise both failure boundaries through generated COM. Reclaim the exact
+/// element to detect a leaked reservation even when it never entered the DOM.
+fn canvas_creation_failures() {
+    use crate::platform::{FAIL_ALLOCATION, WindowAllocation, window};
+    use neocogi_com_sdk::{ComStringExt, NC_E_OUT_OF_MEMORY};
+    use WindowAllocation::{CanvasTarget, Owner, Report};
+
+    let root: ComArc<PlatformAbi> = ComArc::new(PlatformObject::new());
+    let create = move || {
+        root.create_window_result(NcCopyFromBufferOffset::new(0, b"canvas allocation"), Size { width: 8, height: 8 })
+            .into_result()
+    };
+    for fault in [Some(CanvasTarget), None, Some(Owner), Some(Report)] {
+        let attempt = create.clone();
+        let run = Closure::wrap(Box::new(move || {
+            assert!(FAIL_ALLOCATION.get().is_none());
+            FAIL_ALLOCATION.set(fault);
+            let outcome = attempt();
+            assert!(FAIL_ALLOCATION.get().is_none());
+            let (status, detail) = match fault {
+                Some(CanvasTarget) => (NC_E_OUT_OF_MEMORY, "reserve canvas"),
+                None => (PLATFORM_E_BACKEND, "fixture append failure"),
+                Some(Owner | Report) => {
+                    assert_eq!(outcome.err(), Some(NC_E_OUT_OF_MEMORY));
+                    return;
+                }
+            };
+            let mut report = outcome.unwrap();
+            assert_eq!(report.status().into_result().unwrap(), status.code());
+            let message = report.message().into_result().unwrap().to_string().unwrap();
+            assert!(message.contains("create window") && message.contains(detail), "{message}");
+            for _ in 0..2 {
+                assert_eq!(report.take_window().into_result().err(), Some(status));
+            }
+            assert_eq!(report.status().into_result().unwrap(), status.code());
+            assert_eq!(report.message().into_result().unwrap().to_string().unwrap(), message);
+        }) as Box<dyn FnMut()>);
+        let canvas = failed_mount(run.as_ref().unchecked_ref(), fault.is_none());
+        assert!(canvas.parent_node().is_none());
+        drop(window::target(&canvas).unwrap());
+
+        if fault == Some(CanvasTarget) {
+            // A supplied canvas has no full-window report at this boundary.
+            FAIL_ALLOCATION.set(Some(CanvasTarget));
+            assert_eq!(window::attach_canvas(&PlatformObject::new(), &canvas).err(), Some(NC_E_OUT_OF_MEMORY));
+            assert!(FAIL_ALLOCATION.get().is_none());
+            drop(window::target(&canvas).unwrap());
+        }
+    }
+    let mut retry = create().unwrap();
+    drop(retry.take_window().into_result().unwrap());
+}
+
 /// Runs WebGL target/ownership checks and DOM composition, paste, keyboard, wheel, pointer and teardown assertions.
 pub async fn run_platform_input_tests() {
     std::panic::set_hook(Box::new(|info| record_panic(&info.to_string())));
@@ -1518,6 +1607,7 @@ pub async fn run_platform_input_tests() {
     ] {
         assert_eq!(map_key(native), expected);
     }
+    canvas_creation_failures();
     // The reservation covers mount and removal even before or after driver ownership.
     let calls = std::rc::Rc::new(Cell::new(0));
     let seen = calls.clone();

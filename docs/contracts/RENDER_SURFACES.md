@@ -107,6 +107,21 @@ or requesting a context and lasts through removal of a Platform-owned
 canvas. Even after restoration the old device is terminal. Drop it before
 reattaching a page-owned canvas. Create fresh resources for the new driver.
 
+### Canvas creation failures
+
+Full window creation reserves the new canvas before any DOM changes. On
+failure the owner removes any mounted element and releases the reservation.
+If the report can be allocated, `create_window_result` preserves the
+reservation status, including `NC_E_OUT_OF_MEMORY`, with context in the
+message. DOM and initial resize errors use `PLATFORM_E_BACKEND`. Repeated
+`take_window` calls on a failed report return its original status.
+Allocation failure for the final window owner or the report itself is an
+outer error and yields no report.
+
+For a page-owned element, `attach_canvas` returns a completed device report
+with `PLATFORM_E_BUSY` on duplicate attachment. Allocation failure during
+reservation is an outer error. The page keeps its element in both cases.
+
 ## Select the target before creating a group
 
 Call `host.create_surface(desc)`, then
