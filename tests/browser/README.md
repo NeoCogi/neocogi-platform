@@ -26,10 +26,15 @@ version must match the workspace manifest exactly.
 The HTML imports bindings inside its error boundary. Module/export failures,
 exceptions, rejected promises, a missing result element and a stuck RUNNING state
 all reject. A pending iframe keeps the page loading until asynchronous checks
-finish. Chrome has 180 seconds to capture the page, including software WebGL
+finish. Chrome has 80 seconds to capture the page, including software WebGL
 and real-time audio on shared runners. The process supervisor allows another
-15 seconds for startup and shutdown. Success requires a clean exit and exactly
+10 seconds for startup and shutdown. Success requires a clean exit and exactly
 one result element containing only `PASS`.
+
+Chrome imports several generated JavaScript snippets in parallel. The fixture
+serves static files over HTTP/1.0 without keep-alive so idle connections
+release the server workers needed by the remaining imports. The pending
+iframe waits for the explicit completion signal on its own connection.
 
 On a timeout, the result names the last stage started (startup, bindings, wasm,
 clipboard, input, gallery or audio). The timestamp is the stage start in

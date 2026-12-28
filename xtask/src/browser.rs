@@ -12,9 +12,9 @@ use std::{
 };
 
 /// Allow the full software WebGL, gallery and real-time audio suite to finish on shared runners.
-const PAGE_TIMEOUT: Duration = Duration::from_secs(180);
+const PAGE_TIMEOUT: Duration = Duration::from_secs(80);
 /// Leave time to launch Chrome, capture its final DOM and reap the browser process tree.
-const PROCESS_TIMEOUT: Duration = PAGE_TIMEOUT.saturating_add(Duration::from_secs(15));
+const PROCESS_TIMEOUT: Duration = PAGE_TIMEOUT.saturating_add(Duration::from_secs(10));
 
 /// Read the result node through an HTML parser; source text and duplicate results cannot report success.
 fn require_pass(document: &str) -> Result<()> {
@@ -187,7 +187,19 @@ fn serve(request: tiny_http::Request, root: &Path) {
                 _ => "application/octet-stream",
             };
             let header = tiny_http::Header::from_bytes("Content-Type", content_type).expect("literal MIME type");
-            let _ = request.respond(tiny_http::Response::from_file(file).with_header(header));
+            // A burst of imports can queue more sockets than tiny_http has idle workers.
+            // With HTTP/1.1 those workers can wait for another request on an idle socket
+            // while the browser waits for the remaining modules. HTTP/1.0 without a
+            // keep-alive header lets the client release each connection after its file.
+            let head = request.method() == &tiny_http::Method::Head;
+            let mut writer = request.into_writer();
+            let response = tiny_http::Response::from_file(file).with_header(header);
+            if let Err(error) = response
+                .raw_print(&mut writer, tiny_http::HTTPVersion(1, 0), &[], head, None)
+                .and_then(|()| writer.flush())
+            {
+                eprintln!("Failed to serve {}: {error}", path.display());
+            }
         }
         _ => {
             let _ = request.respond(tiny_http::Response::empty(404));
@@ -375,6 +387,37 @@ mod tests {
             drop(server);
             assert_listener_stops(address);
         }
+    }
+
+    /// Generated bindings import multiple snippets together. Keep all clients alive until
+    /// every module arrives so an idle persistent connection cannot hide a queued request.
+    #[test]
+    fn binding_imports_release_connections_after_each_response() {
+        let directory = tempfile::tempdir().unwrap();
+        fs::write(directory.path().join("snippet.js"), "export default 1;").unwrap();
+        let server = WebServer::start(directory.path().canonicalize().unwrap()).unwrap();
+        let url = format!("http://{}/snippet.js", server.address);
+        let start = std::sync::Barrier::new(6);
+        thread::scope(|scope| {
+            let mut requests = Vec::new();
+            for _ in 0..6 {
+                requests.push(scope.spawn(|| {
+                    let agent: ureq::Agent = ureq::Agent::config_builder().timeout_global(Some(Duration::from_secs(5))).build().into();
+                    start.wait();
+                    let mut response = agent.get(&url).call().unwrap();
+                    assert_eq!(response.headers()["content-type"], "text/javascript");
+                    assert_eq!(response.body_mut().read_to_vec().unwrap(), b"export default 1;");
+                    (agent, response.version())
+                }));
+            }
+            let clients: Vec<_> = requests.into_iter().map(|request| request.join().unwrap()).collect();
+            for (_, version) in clients {
+                assert_eq!(version, ureq::http::Version::HTTP_10);
+            }
+        });
+        let mut head = ureq::head(&url).call().unwrap();
+        assert_eq!(head.headers()["content-length"], "17");
+        assert!(head.body_mut().read_to_vec().unwrap().is_empty());
     }
 
     /// An outstanding completion barrier must not block modules/Wasm, and explicit completion releases it.

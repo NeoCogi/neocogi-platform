@@ -138,8 +138,10 @@ failed processes and timeouts all fail. Its loopback server,
 generated bindings and fresh browser profile are disposable and shut down on
 success or failure. A load-event completion barrier uses real wall time so capture
 and worklet processing finish before DOM capture. Chrome captures the page
-after at most 180 seconds. A pending page reports the current stage and its
-start time. The supervisor enforces a 195-second process deadline.
+after at most 80 seconds. A pending page reports the current stage and its
+start time. The supervisor enforces a 90-second process deadline.
+The server uses HTTP/1.0 for static files so idle connections from completed
+imports release workers for the rest of the generated JavaScript modules.
 The worker that serves files is joined before fixture files are removed.
 `tiny_http` closes its accept listener asynchronously; shutdown regressions wait
 for actual connection refusal under a finite deadline. They cover idle listeners,
