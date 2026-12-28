@@ -155,7 +155,14 @@ earlier layout or mirror records. Runtime loading needs no installation state.
 
 Unix copies preserve the source mode, including executable bits. On Windows,
 example copies stay writable even when the source is read-only. Changing an
-installed file's read-only flag counts as a manual edit.
+installed file's read-only flag counts as a manual edit. The installer
+records the volume serial number and file index from the open Windows
+file. Windows can preserve a deleted file's creation time when installing
+a new file at the same name. Only the pending replacement may acquire a
+different creation time. Its file identity, contents, modification time
+and read-only flag must still match. The installed record retains the
+actual creation time. Older Windows records without file identities
+require a clean profile or a fresh export.
 
 The task prepares complete temporary siblings and records the allowed old
 and new versions before renaming. Unchanged files retain timestamps. Missing

@@ -2,6 +2,8 @@
 #![deny(missing_docs)]
 // Assign Windows children to their owned job atomically during process creation.
 #![cfg_attr(windows, feature(windows_process_extensions_raw_attribute))]
+// Identify a staged Windows file through its open handle across a rename.
+#![cfg_attr(windows, feature(windows_by_handle))]
 
 #[path = "../../examples/native/gltf/artwork.rs"]
 mod artwork;

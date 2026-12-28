@@ -222,7 +222,7 @@ fn observed(path: &Path) -> Result<Option<Stamp>> {
         Err(e) if e.kind() == io::ErrorKind::NotFound => return Ok(None),
         Err(e) => return Err(e.into()),
     }
-    Ok(Some(Stamp::read(path)?.context("installed file disappeared")?))
+    Ok(Some(Stamp::read(fs::File::open(path)?)?))
 }
 
 /// Install under one output lock. All files are prepared before the first replacement.
@@ -289,7 +289,7 @@ pub(crate) fn install(root: &Path, output: Output, files: &[FileSlot]) -> Result
         let recorded = state.files.iter().find(|(n, _)| *n == name);
         let matches = match recorded {
             Some((_, State::Installed(s))) => old.as_ref() == Some(s),
-            Some((_, State::Pending(before, after))) => old == *before || old == *after,
+            Some((_, State::Pending(before, after))) => old == *before || matches_candidate(old.as_ref(), after.as_ref()),
             None => false,
         };
         ensure!(
@@ -333,7 +333,11 @@ pub(crate) fn install(root: &Path, output: Output, files: &[FileSlot]) -> Result
             fs::remove_file(&path)?;
         }
         let actual = observed(&path)?;
-        ensure!(actual == *next, "unexpected installed version {}", path.display());
+        ensure!(
+            matches_candidate(actual.as_ref(), next.as_ref()),
+            "unexpected installed version {}",
+            path.display()
+        );
         state.files.swap_remove(index);
         if let Some(stamp) = actual {
             state.files.push((name, State::Installed(stamp)));
@@ -375,34 +379,58 @@ struct Stamp {
     created: Option<SystemTime>,
     /// The portable permission flag, stored even on systems without Unix modes.
     readonly: bool,
+    /// The volume and file index identify the same Windows file across a rename.
+    #[cfg(windows)]
+    windows: (u32, u64),
     /// Unix device, inode and mode distinguish renamed or chmod-ed manual copies.
     #[cfg(unix)]
     unix: (u64, u64, u32),
 }
 
 impl Stamp {
-    /// Reads bounded scratch chunks after identifying an ordinary file without following a link.
-    fn read(path: &Path) -> io::Result<Option<Self>> {
-        let metadata = match fs::symlink_metadata(path) {
-            Ok(metadata) if metadata.is_file() => metadata,
-            Ok(_) => return Ok(None),
-            Err(error) if error.kind() == io::ErrorKind::NotFound => return Ok(None),
-            Err(error) => return Err(error),
-        };
+    /// Read identity, attributes and contents from the same open file after
+    /// `observed` checks the directory entry. Path metadata can omit Windows IDs.
+    fn read(mut file: fs::File) -> io::Result<Self> {
+        let metadata = file.metadata()?;
         let mut digest = Sha256::new();
-        io::copy(&mut fs::File::open(path)?, &mut digest)?;
-        Ok(Some(Self {
+        io::copy(&mut file, &mut digest)?;
+        Ok(Self {
             contents: digest.finalize().into(),
             modified: metadata.modified()?,
             created: metadata.created().ok(),
             readonly: metadata.permissions().readonly(),
+            #[cfg(windows)]
+            windows: {
+                use std::os::windows::fs::MetadataExt;
+                metadata
+                    .volume_serial_number()
+                    .zip(metadata.file_index())
+                    .ok_or_else(|| io::Error::other("missing Windows file identity"))?
+            },
             #[cfg(unix)]
             unix: {
                 use std::os::unix::fs::MetadataExt;
                 (metadata.dev(), metadata.ino(), metadata.mode())
             },
-        }))
+        })
     }
+}
+
+/// Only compare the new endpoint this way, both immediately after a rename
+/// and when recovering an interrupted rename. Windows can reuse the creation
+/// time of a recently deleted destination (file system tunneling). Require the
+/// same volume, file index, contents, modification time and read-only flag.
+/// The committed stamp keeps the observed creation time for subsequent checks.
+fn matches_candidate(actual: Option<&Stamp>, candidate: Option<&Stamp>) -> bool {
+    #[cfg(windows)]
+    if let (Some(actual), Some(candidate)) = (actual, candidate) {
+        return *actual
+            == Stamp {
+                created: actual.created,
+                ..candidate.clone()
+            };
+    }
+    actual == candidate
 }
 
 /// Fixed scratch per comparison, independent of library or asset size.
@@ -586,6 +614,45 @@ mod tests {
         assert!(refused.is_err());
         install(&root, Output::Profile, &[slot(ART, None)]).unwrap();
         assert!(!target.exists());
+    }
+
+    /// Windows can transfer an old name's creation time to a renamed file.
+    /// Simulate interruption after the rename without relying on NTFS cache timing.
+    #[cfg(windows)]
+    #[test]
+    fn only_the_pending_candidate_can_change_creation_time() {
+        let t = tempfile::tempdir().unwrap();
+        let root = t.path().join("output");
+        let source = t.path().join("source");
+        fs::write(&source, "asset").unwrap();
+        let stage = || install(&root, Output::Profile, &[slot(ART, Some(&source))]);
+        stage().unwrap();
+        let root = root.canonicalize().unwrap();
+        let mut state = Installed::read(&root, Output::Profile).unwrap();
+        let current = observed(&root.join(ART)).unwrap().unwrap();
+        let mut candidate = current.clone();
+        candidate.created = Some(SystemTime::UNIX_EPOCH);
+        assert_ne!(candidate.created, current.created);
+        state.files[0].1 = State::Pending(None, Some(candidate.clone()));
+        state.write(&root).unwrap();
+        stage().unwrap();
+
+        let restored = Installed::read(&root, Output::Profile).unwrap();
+        assert!(matches!(&restored.files[0].1, State::Installed(stamp) if *stamp == current));
+
+        // An otherwise identical third version cannot complete a pending install.
+        let mut other = candidate.clone();
+        other.windows.1 ^= 1;
+        state.files[0].1 = State::Pending(None, Some(other));
+        state.write(&root).unwrap();
+        assert!(stage().is_err());
+
+        // Neither an old endpoint nor a completed install gets this exception.
+        for recorded in [State::Pending(Some(candidate.clone()), None), State::Installed(candidate)] {
+            state.files[0].1 = recorded;
+            state.write(&root).unwrap();
+            assert!(stage().is_err());
+        }
     }
 
     #[test]
