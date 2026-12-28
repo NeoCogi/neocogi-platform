@@ -90,6 +90,11 @@ retain snapshots through retirement. A handle alone can never extend native
 execution beyond device teardown. Texture size and identity remain readable.
 This also applies to graphics-only attachments.
 
+Target attachments determine which local operations are possible.
+[Group permissions](../contracts/RENDER_SURFACES.md#choose-permissions-independently)
+can allow sampling a stored depth image on a color-only target. Local depth
+tests, writes, clears and initialization still require a depth attachment.
+
 ### SDL input ownership
 
 Within a linked Platform provider, one Platform root at a time owns SDL

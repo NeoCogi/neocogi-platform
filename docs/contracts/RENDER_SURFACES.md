@@ -123,11 +123,15 @@ valid image with a side above `GpuLimits::max_2d` returns `NC_E_OUT_OF_RANGE`.
 A failed resize preserves the previous dimensions and completed image. Group
 quotas and native allocations are checked by the operations that consume them.
 
-| Descriptor | Dimensions | Submission | Depth |
+| Descriptor | Dimensions | Submission | Local depth |
 | --- | --- | --- | --- |
 | `RenderSurfaceDesc::Framebuffer` | `host.surface_size(surface)` observes physical pixels | `device.render_window(info, stream)` | Window depth attachment |
-| `RenderSurfaceDesc::Image(Size)` | Bounded nonnegative physical pixels | `host.render_image(surface, info, stream)` | Color only. Depth permissions reject at group creation |
-| `IRenderTargets::create_target` | Fixed extent shared by [selected attachments](GPU_RENDERING.md#explicit-offscreen-targets) | `targets.submit_result(surface, pass, stream)` | Up to four normalized or integer colors. Depth permissions reject at group creation |
+| `RenderSurfaceDesc::Image(Size)` | Bounded nonnegative physical pixels | `host.render_image(surface, info, stream)` | None. A group may sample imported depth |
+| `IRenderTargets::create_target` | [Selected attachments](GPU_RENDERING.md#explicit-offscreen-targets) share one fixed extent. Up to four normalized or integer color slots | `targets.submit_result(surface, pass, stream)` | Present when selected. Depth-only targets and shared depth storage depend on device capabilities |
+
+[Group permissions](#choose-permissions-independently) govern access to local
+attachments and [stored depth images](GPU_RENDERING.md#depth-only-and-combined-passes)
+independently.
 
 The device owns framebuffer acquisition, the initial whole-frame clear and
 presentation. View commands join its normal order. Regional clears affect
@@ -253,11 +257,15 @@ live results. `feedback_bytes` and `transfer_bytes` each fit within `live_bytes`
 The host can reserve ceilings for later use even on a device without those
 features. Quotas authorize no access and allocate no backing on their own.
 
-`initialize_depth` requires `clear_depth`. Depth operations require a local
-depth attachment. A group with `import_images` can also request
-`read_depth` on a color-only target to sample a stored depth image.
-This still forbids testing against local depth. Inconsistent permissions
-return `NC_E_INVALID_ARG` at construction.
+Testing against depth, writing it, clearing it and initializing it all need
+a local depth attachment. `initialize_depth` also requires `clear_depth`.
+On a color-only target, requesting `read_depth` without `import_images`
+fails group creation with `NC_E_INVALID_ARG`. With `import_images` alone,
+the group is valid but importing depth returns `RENDER_E_PERMISSION`.
+Both permissions allow sampling stored depth. A pipeline that compares
+against local depth still fails with `NC_E_INVALID_ARG`, even with writes
+disabled.
+
 Clear and draw-write permissions are independent: allowing a clear does not allow
 a pipeline to write that attachment, or conversely.
 

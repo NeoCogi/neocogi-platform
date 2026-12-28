@@ -117,6 +117,59 @@ fn block(host: &mut Device, resources: &ComArc<IRenderResourcesAbi>, draw: Draw<
     block
 }
 
+/// Depth imports require read_depth even when the destination has no depth plane.
+/// Keep the group alive through submission of its independently recorded block.
+fn sample_on_color_target(
+    device: &mut Device,
+    destination: &Surface,
+    image: &ComArc<ITextureAbi>,
+) -> (ComBox<IRenderResourceGroupAbi>, ComBox<IRenderViewBlockAbi>) {
+    let denied = device
+        .create_group(Default::default(), destination.as_com_ref(), color_permissions())
+        .into_result()
+        .unwrap();
+    assert_eq!(
+        device
+            .import_texture(denied.resources().into_result().unwrap().as_com_ref(), image.as_com_ref())
+            .err()
+            .unwrap()
+            .status,
+        RENDER_E_PERMISSION
+    );
+    let allowed = device
+        .create_group(
+            Default::default(),
+            destination.as_com_ref(),
+            RenderGroupPermissions { read_depth: true, ..color_permissions() },
+        )
+        .into_result()
+        .unwrap();
+    let resources = allowed.resources().into_result().unwrap();
+
+    // The group can read imported depth. A local comparison still needs an
+    // attachment. Vary only the compare function on an otherwise valid pipeline.
+    let source = Bytes::source(SOURCE.to_vec());
+    let mut compile = |stage, entry: &[u8]| {
+        device
+            .create_shader(resources.as_com_ref(), stage, source.as_com_ref(), NcCopyFromBufferOffset::new(0, entry))
+            .unwrap()
+    };
+    let vs = compile(GpuShaderStage::Vertex, b"vs");
+    let fs = compile(GpuShaderStage::Fragment, b"test");
+    let mut pipeline = |compare| {
+        let mut desc = PipelineDesc::default();
+        desc.state.depth.compare = compare;
+        desc.state.depth.write = false;
+        device
+            .create_pipeline(resources.as_com_ref(), desc.source().unwrap().as_com_ref(), vs.as_com_ref(), fs.as_com_ref())
+            .into_result()
+    };
+    assert_eq!(pipeline(GpuCompare::Less).err(), Some(NC_E_INVALID_ARG));
+    drop(pipeline(GpuCompare::Always).unwrap());
+    let sample = block(device, &resources, Draw::Sample(image));
+    (allowed, sample)
+}
+
 #[test]
 #[ignore = "requires a native display and graphics adapter"]
 fn depth_only_load_discard_and_sampling_use_the_selected_storage() {
@@ -219,30 +272,17 @@ fn depth_only_load_discard_and_sampling_use_the_selected_storage() {
         submit(device, &both, load, vec![], RENDER_E_STATE);
         assert_eq!(read(device, &both, 0, NC_OK), [RED, RED, GREEN, GREEN, RED, RED, GREEN, GREEN]);
         let destination = color_target(device, F::Rgba8Unorm);
-        let denied = device
-            .create_group(Default::default(), destination.as_com_ref(), color_permissions())
-            .into_result()
-            .unwrap();
-        assert_eq!(
-            device
-                .import_texture(denied.resources().into_result().unwrap().as_com_ref(), image.as_com_ref())
-                .err()
-                .unwrap()
-                .status,
-            RENDER_E_PERMISSION
-        );
-        let allowed = device
-            .create_group(
-                Default::default(),
-                destination.as_com_ref(),
-                RenderGroupPermissions { read_depth: true, ..color_permissions() },
-            )
-            .into_result()
-            .unwrap();
-        let sample = block(device, &allowed.resources().into_result().unwrap(), Draw::Sample(&image));
+        let convenience = device.create_surface(RenderSurfaceDesc::Image(EXTENT)).into_result().unwrap();
+        let (_explicit_group, sample) = sample_on_color_target(device, &destination, &image);
+        let (_image_group, image_sample) = sample_on_color_target(device, &convenience, &image);
         drop(image);
         submit(device, &destination, pass(1, 0), vec![sample], NC_OK);
         assert_eq!(read(device, &destination, 0, NC_OK), [[64, 191, 0, 255]; 8]);
+        let render = RenderInfo { size: EXTENT, ..super::info() };
+        device
+            .render_image(convenience.as_com_ref(), render, stream(vec![image_sample]).as_com_ref())
+            .unwrap();
+        assert_eq!(read(device, &convenience, 0, NC_OK), [[64, 191, 0, 255]; 8]);
     }
     if cfg!(feature = "wgpu") && tested == 0 {
         eprintln!("No single-sample depth attachment with copy and comparison support on this adapter");

@@ -962,8 +962,11 @@ To reuse the result, select the same depth storage alongside a color
 attachment of equal size and use `GpuLoad::Load` on depth. The new
 target requires its own groups and blocks. Alternatively, export the
 stored depth with `completed_attachment` and import the immutable
-snapshot into a group with `import_images` and `read_depth`. Sample it
-as `texture_depth` or `texture_shadow`. A subsequent discard prevents
+snapshot into a group with `import_images` and `read_depth`. Both an
+explicit color-only target and `RenderSurfaceDesc::Image` can sample this
+snapshot as `texture_depth` or `texture_shadow`. These
+[permissions](RENDER_SURFACES.md#choose-permissions-independently) do not
+supply a local depth attachment. A subsequent discard prevents
 another load or export and leaves existing snapshots readable.
 
 ### Stencil and packed depth
