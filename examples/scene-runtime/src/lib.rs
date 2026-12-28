@@ -163,6 +163,8 @@ impl IScenePose for Pose {
         ComResult::from_fn(|| {
             let binding = *self.clip.bindings.get(mesh as usize).ok_or(NC_E_OUT_OF_RANGE)?;
             let count = self.clip.rig.joint_count(binding).max(1);
+            // Check the requested range and copy each result once. The scene
+            // contract leaves numerical range to the asset, avoiding a scan per draw.
             for joint in window(output.offset(), output.capacity(), count)? {
                 let transform = self.clip.rig.matrix(binding, &self.sample.world, joint);
                 output.push(Matrix {

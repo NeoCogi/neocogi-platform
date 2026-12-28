@@ -215,6 +215,8 @@ impl Sampler {
     }
 
     /// Return exactly one rigid matrix or the requested number of skin joints.
+    /// Check the provider's count. The asset must keep products in f32 range
+    /// throughout the hierarchy, so the viewer does no per-draw finiteness scan.
     pub fn palette(&mut self, index: usize, joints: usize) -> std::result::Result<impl Iterator<Item = Mat4f> + '_, NcStatus> {
         let count = joints.max(1);
         self.pose

@@ -159,6 +159,13 @@ provider. The [viewer plugin](../../examples/viewer/) owns lighting, GPU resourc
 creation and rendering. Its separate contract imports Platform and scene types.
 The application selects providers and parses the command line. The published packages have no scene dependency.
 
+Asset authors own the [numerical range of scene transforms](../../examples/native/gltf/README.md#numerical-limits-of-scene-transforms).
+The sample providers check authored data and scene relationships at load time.
+They evaluate world and joint products in `f32` during playback, without a
+per-frame finiteness check or a wider fallback. Intermediate overflow is an
+accepted limitation of these examples. Index, buffer and output range checks
+and the viewer's camera fit checks still apply.
+
 `cargo xtask stage-platform --backend glow` builds the normal Platform library
 and installs the exact output reported by Cargo under the profile's `lib/`.
 Dynamic examples compile with only `dynamic`. The private loader checks both

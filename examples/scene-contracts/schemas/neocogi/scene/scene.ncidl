@@ -107,8 +107,10 @@ interface IImage {
 /// Exclusive sampler retaining its immutable animation independently of the scene.
 interface IScenePose {
     /// Replace the complete pose at a looping time in seconds. Nonfinite time selects zero.
+    /// Assets must keep intermediate world and joint products in f32 range at every sampled time.
     fn sample(&mut self, seconds: f32) -> ComResult<(), Status>;
     /// Copy a range of mesh-local joint palette entries or the single rigid world matrix.
+    /// Success confirms the requested copy. Transform overflow can leave nonfinite components.
     fn palette(&self, mesh: u32, output: &mut [Matrix]) -> ComResult<(), Status>;
 }
 

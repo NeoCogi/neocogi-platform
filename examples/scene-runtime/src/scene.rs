@@ -140,7 +140,8 @@ pub struct Scene {
     pub rig: Rig,
 }
 
-/// An imported scene whose relationships and numeric data passed validation.
+/// An imported scene whose relationships and authored values passed validation.
+/// Assets remain responsible for keeping sampled products in f32 range.
 /// Publication and encoding consume it without exposing a mutable intermediate.
 pub struct ValidatedScene(Scene);
 
@@ -195,7 +196,7 @@ impl Rig {
     }
 
     /// Reuse both buffers across frames. A nonfinite clock samples the first frame.
-    /// Static scenes keep their exact authored transforms. Direct callers must
+    /// Matrix nodes use the supplied local matrix directly. Direct callers must
     /// supply a validated rig, including finite nonzero rotation keys.
     pub fn sample(&self, seconds: f32, sample: &mut Sample) {
         let time = if self.duration > 0.0 && seconds.is_finite() {
@@ -224,6 +225,8 @@ impl Rig {
         for &index in &self.order {
             let node = &self.nodes[index];
             let local = node.matrix.map(matrix_from_columns).unwrap_or_else(|| transforms[index].matrix());
+            // Assets must keep each intermediate product in f32 range.
+            // Evaluate the hierarchy once without a wider fallback.
             world[index] = node.parent.map_or(local, |parent| world[parent] * local);
         }
     }
@@ -234,6 +237,7 @@ impl Rig {
         match binding.skin {
             Some(index) => {
                 let skin = &self.skins[index];
+                // The same asset range requirement includes the inverse-bind product.
                 pose[skin.joints[joint]] * matrix_from_columns(skin.inverse_bind[joint])
             }
             None => pose[binding.node],

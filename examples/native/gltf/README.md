@@ -257,7 +257,10 @@ and out-of-range indices. The SCN1 archive format is unchanged. Existing
 archives cannot recover discarded influences. Prepare affected originals
 with up to four influences per vertex, then convert them again.
 
-Matrix nodes keep their exact transforms. TRS animation targets decomposed nodes. The first
+### Animation and skinning
+
+For matrix nodes, sampling uses the supplied local matrix directly.
+TRS animation targets decomposed nodes. The first
 clip loops in seconds. It preserves authored STEP and clamped vector keys, uses
 wide intermediates to blend LINEAR translation and scale, and interpolates
 rotations along the shortest quaternion arc. A nonfinite clock samples time
@@ -268,6 +271,28 @@ be parentless. Scenes may reuse a root and distinct nodes may instance the
 same mesh. Unsupported topology, morphing, required extensions, nonopaque
 materials, alternate UV sets and CUBICSPLINE animation fail with a diagnostic.
 This is a sample viewer for the pinned core assets, not a complete glTF importer.
+
+### Numerical limits of scene transforms
+
+Both glTF and NCB examples compute world matrices and joint palettes in
+single precision. Author assets so that every local transform, parent product
+and joint world matrix multiplied by its inverse bind matrix fits in `f32` at
+every sampled time. This includes the initial pose used for camera bounds.
+
+For example, four successive uniform scales of `1e20`, `5e19`, `1e-20` and
+`1e-20` give a mathematical scale of `0.5`. The second product, `5e39`,
+already exceeds the finite `f32` range. Later scales cannot recover the lost
+value. Remove cancelling scales or change the asset's units.
+
+Loaders check scene structure and authored values. For real-time playback,
+the sampler composes each hierarchy once and copies requested matrices
+without scanning components for finiteness or retrying at higher precision.
+A successful palette read confirms the copy. Overflow may leave infinities
+or NaNs in the result, and tiny values may underflow. Affected geometry
+may disappear or render incorrectly. Conversion to NCB preserves these limits.
+Key interpolation and the separate camera fit checks described above still apply.
+
+### Winding and GPU data
 
 Joint palettes contain `joint_world * inverse_bind`; rigid primitives use the
 mesh node's world transform. A finite negative determinant of its sampled linear
