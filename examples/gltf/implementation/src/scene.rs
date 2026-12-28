@@ -7,7 +7,7 @@
 mod accessors;
 use accessors::Field;
 use neocogi_scene_contracts::diagnostic;
-use std::path::Path;
+use std::path::{Path, PathBuf};
 use neocogi_scene_runtime::scene::*;
 use neocogi_scene_contracts::{
     MAX_JOINTS,
@@ -36,14 +36,17 @@ pub fn load(path: &Path) -> Result<Scene> {
 /// Embedded image views exclude GLB alignment padding. External and data URIs
 /// retain the complete original compressed stream, including alpha in PNG.
 pub fn read(path: &Path) -> Result<(Scene, Vec<Vec<u8>>)> {
-    let base = path.parent().unwrap_or_else(|| Path::new("."));
+    // Resolve the caller's document once, retaining its lexical parent for
+    // relative references even when the document itself is a symlink.
+    let path = std::path::absolute(path).map_err(|e| diagnostic(format_args!("locate glTF: {e} ({})", path.display())))?;
+    let base = path.parent().ok_or("expected a glTF file path")?;
     let problem = |error: gltf::Error| {
         diagnostic(format_args!(
             "read glTF: {error} ({}) • fetch samples with cargo xtask fetch-gltf-examples",
             path.display()
         ))
     };
-    let file = std::fs::read(path).map_err(|e| diagnostic(format_args!("read glTF: {e} ({})", path.display())))?;
+    let file = std::fs::read(&path).map_err(|e| diagnostic(format_args!("read glTF: {e} ({})", path.display())))?;
     check_container(&file)?;
     let gltf::Gltf { document, mut blob } = gltf::Gltf::from_slice_without_validation(&file).map_err(problem)?;
     drop(file); // Parsing owns the JSON and BIN chunk. Release the container before image decoding.
@@ -144,17 +147,64 @@ fn read_uri(base: &Path, uri: &str, kind: &str) -> Result<Vec<u8>> {
         let (_, payload) = data.split_once(";base64,").ok_or_else(|| format!("expected a base64 {kind} data URI"))?;
         return base64::decode(payload).map_err(|e| format!("invalid {kind} data URI: {e}"));
     }
-    let file = uri.strip_prefix("file://").or_else(|| uri.strip_prefix("file:"));
-    if file.is_none() && uri.contains(':') {
-        return Err(format!("unsupported {kind} URI scheme"));
-    }
-    let decoded = urlencoding::decode(file.unwrap_or(uri)).map_err(|e| format!("invalid {kind} URI: {e}"))?;
-    let path = if file.is_some() {
-        std::path::PathBuf::from(decoded.as_ref())
-    } else {
-        base.join(decoded.as_ref())
-    };
+    let path = resolve_local_uri(base, uri, kind)?;
     std::fs::read(&path).map_err(|error| diagnostic(format_args!("read {kind}: {error} ({})", path.display())))
+}
+
+/// Resolve a buffer or image against the document directory. Only an explicit
+/// local absolute path may bypass it. Never retry a missing file in the launch directory.
+fn resolve_local_uri(base: &Path, uri: &str, kind: &str) -> Result<PathBuf> {
+    // Separate the authority before decoding so escapes cannot change its boundary.
+    let path = if let Some(file) = uri.strip_prefix("file:") {
+        let path = if let Some(rest) = file.strip_prefix("//") {
+            let slash = rest.find('/').ok_or_else(|| format!("missing {kind} file URI path"))?;
+            let (authority, path) = rest.split_at(slash);
+            if !authority.is_empty() && !authority.eq_ignore_ascii_case("localhost") {
+                return Err(format!("unsupported {kind} file URI authority"));
+            }
+            path
+        } else {
+            file
+        };
+        if !path.starts_with('/') {
+            return Err(format!("expected an absolute {kind} file URI"));
+        }
+        path
+    } else {
+        if uri.contains(':') {
+            return Err(format!("unsupported {kind} URI scheme"));
+        }
+        uri
+    };
+    let decoded = urlencoding::decode(path).map_err(|e| format!("invalid {kind} URI: {e}"))?;
+    if decoded.is_empty() || decoded.contains('\0') {
+        return Err(format!("invalid {kind} URI path"));
+    }
+    if path.starts_with('/') {
+        return absolute_file_path(&decoded, kind);
+    }
+    let relative = Path::new(decoded.as_ref());
+    // A decoded separator or Windows drive prefix must not replace the base in join().
+    if relative.has_root() || matches!(relative.components().next(), Some(std::path::Component::Prefix(_))) {
+        return Err(format!("expected a relative {kind} URI path"));
+    }
+    Ok(base.join(relative))
+}
+
+/// Local URI paths start with one slash. Windows requires an explicit
+/// /C:/ drive root, never the current drive, a UNC share or a device path.
+fn absolute_file_path(path: &str, kind: &str) -> Result<PathBuf> {
+    #[cfg(windows)]
+    if let [b'/', drive, b':', b'/', ..] = path.as_bytes()
+        && drive.is_ascii_alphabetic()
+    {
+        return Ok(PathBuf::from(&path[1..]));
+    }
+    #[cfg(not(windows))]
+    if path.starts_with('/') && !path.starts_with("//") {
+        return Ok(PathBuf::from(path));
+    }
+    Err(format!("expected a local absolute {kind} URI path"))
 }
 
 /// Resolves supported file semantics into owned example data before GPU allocation.

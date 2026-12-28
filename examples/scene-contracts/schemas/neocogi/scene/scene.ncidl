@@ -148,7 +148,7 @@ interface ISceneLoad {
 interface ISceneLoader {
     /// Read a nonempty local UTF-8 path at offset zero without embedded NULs.
     /// Malformed path arguments fail the call. File and scene validation failures
-    /// return a load report with an owned reason. Resolve references beside the file.
+    /// return a load report with an owned reason. Resolve relative references beside the file.
     fn load(&self, path: &[u8]) -> ComResult<ComBox<ISceneLoad>, Status>;
 }
 
@@ -157,6 +157,7 @@ interface ISceneConverter {
     /// Read the local source and create a new NCB scene file. Both paths must
     /// be nonempty UTF-8 at offset zero. A file failure returns an
     /// independently owned UTF-8 diagnostic of at most 16384 bytes.
+    /// Resolve source references exactly as load does. The NCB output is self-contained.
     /// Success returns no message. Existing output files are never replaced.
     fn convert(&self, source: &[u8], destination: &[u8]) -> ComResult<ComOption<ComArc<INcString>>, Status>;
 }

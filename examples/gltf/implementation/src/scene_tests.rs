@@ -383,6 +383,61 @@ fn encoded_image_uri_is_exact_and_failures_are_owned() {
     }
 }
 
+/// Exercise resolution without touching the filesystem, including references
+/// that would silently discard the scene parent if passed straight to join().
+#[test]
+fn local_uris_have_one_base_and_one_decoding_step() {
+    let base = Path::new(if cfg!(windows) { "C:/assets" } else { "/assets" });
+    for kind in ["image", "buffer"] {
+        let resolve = |uri: &str| resolve_local_uri(base, uri, kind);
+        for (uri, leaf) in [("mesh.bin", "mesh.bin"), ("../maps/a%20b", "../maps/a b"), ("a%2520b", "a%20b")] {
+            assert_eq!(resolve(uri).unwrap(), base.join(leaf));
+        }
+        for uri in [
+            "",
+            "file:",
+            "file:mesh.bin",
+            "file:%2Fmesh.bin",
+            "file://",
+            "file://localhost",
+            "file://host/a",
+            "file://localhost:1/a",
+            "file://me@localhost/a",
+            "file://%6cocalhost/a",
+            "file:////host/a",
+            "//host/a",
+            "%2Fmesh.bin",
+            "file:/%2Fhost/a",
+            "ftp://host/a",
+            "bad%00uri",
+            "%FF",
+        ] {
+            assert!(resolve(uri).is_err(), "{kind} {uri}");
+        }
+        let root = if cfg!(windows) { "/C:/dir" } else { "/dir" };
+        let path = Path::new(if cfg!(windows) { "C:/dir/a b" } else { "/dir/a b" });
+        for prefix in ["file:", "file://", "file://LOCALHOST"] {
+            assert_eq!(resolve(&format!("{prefix}{root}/a%20b")).unwrap(), path);
+        }
+        #[cfg(unix)]
+        assert_eq!(resolve("/dir/a%20b").unwrap(), path);
+        #[cfg(windows)]
+        for uri in [
+            "C:foo",
+            "C%3Afoo",
+            "%5cfoo",
+            "/foo",
+            "file:/foo",
+            "file:C:/a",
+            "file:///C:foo",
+            "%5C%5Chost%5Cshare",
+            "%5C%5C?%5CC%3A%5Ca",
+        ] {
+            assert!(resolve(uri).is_err(), "{kind} {uri}");
+        }
+    }
+}
+
 /// Reject malformed envelopes before gltf subtracts its header length.
 #[test]
 fn binary_chunks_must_exhaust_the_container() {

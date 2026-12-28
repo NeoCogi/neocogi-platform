@@ -159,6 +159,11 @@ provider. The [viewer plugin](../../examples/viewer/) owns lighting, GPU resourc
 creation and rendering. Its separate contract imports Platform and scene types.
 The application selects providers and parses the command line. The published packages have no scene dependency.
 
+The application selects the top-level document. Both loading and conversion
+use the glTF provider's [local reference rules](../../examples/native/gltf/README.md#local-gltf-references).
+Resolve relative buffer and image names beside that document. Never substitute
+files from the launch directory. The NCB provider reads self-contained data.
+
 Asset authors own the [numerical range of scene transforms](../../examples/native/gltf/README.md#numerical-limits-of-scene-transforms).
 The sample providers check authored data and scene relationships at load time.
 They evaluate world and joint products in `f32` during playback, without a

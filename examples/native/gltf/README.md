@@ -189,10 +189,33 @@ Conversion uses the same host and glTF importer without acquiring a viewer
 or Platform. Each document read or write acquires its own codec format.
 A failed document leaves the importer ready for another load.
 The loader and converter accept JSON glTF and length-checked GLB 2 with a JSON
-chunk and optional BIN chunk. Local relative paths, file URIs and base64 data
-URIs supply buffer or image bytes. A short buffer fails before decoding.
+chunk and optional BIN chunk. A short buffer fails before decoding.
 Neither GLB padding nor extra file bytes extend the declared buffer. Image
 views require MIME information and cannot also name a URI.
+
+### Local glTF references
+
+The application selects the document path. Only this initial path can be
+relative to the launch directory. For both loading and conversion, the glTF
+provider resolves external buffers and images against the document's parent.
+It never retries missing files in the working directory. The example supports
+the following local subset.
+
+| Reference | Interpretation |
+| --- | --- |
+| `mesh.bin`, `maps/a%20b.png`, `../shared/x.bin` | Resolve beside the document. Ordinary parent traversal and symlinks are allowed |
+| `data:image/png;base64,…` and equivalent buffer data | Decode the embedded bytes |
+| `file:/assets/a.bin`, `file:///assets/a.bin`, `file://localhost/assets/a.bin` | Absolute local Unix path. Unix also permits a bare `/assets/a.bin` |
+| `file:///C:/assets/a.bin`, `file://localhost/C:/assets/a.bin` | Windows file URIs need a drive and root separator |
+| `file:mesh.bin`, `file://host/a.bin`, `//host/share`, unsupported schemes | Reject. A file URI requires an absolute path and an empty authority or `localhost` (case-insensitive) |
+
+Use lowercase `file:` and `data:`. Paths are percent-decoded once as UTF-8.
+A relative path cannot acquire a root or drive prefix by decoding. Windows UNC
+and device paths are unsupported. A rejected reference produces an owned
+diagnostic and leaves the conversion destination untouched. NCB playback
+uses the bytes embedded during conversion.
+
+### Scene and viewer lifetimes
 
 `ISceneLoader` accepts a local UTF-8 path. Each load owns its diagnostic or a
 shared `IScene`. Meshes, materials and images borrow from that scene. The

@@ -12,6 +12,8 @@ mod launch;
 mod mesh_attributes;
 #[path = "../../viewer/implementation/src/scene.rs"]
 mod scene;
+#[path = "support/scene_uris.rs"]
+mod scene_uris;
 #[path = "support/snapshot.rs"]
 mod snapshot;
 #[path = "support/triangle_asset.rs"]
