@@ -144,7 +144,10 @@ display. The job also builds the min-size Platform DLL. Windows x64
 requires unwind tables even with immediate abort, so its target flags
 override the general min-size setting. Keep the DLL package flags free
 of unwind-table overrides. Cargo passes those flags to its host build
-script, which gets no target override with an explicit `--target`.
+script, which gets no target override with an explicit `--target`. On
+Windows x64 the target flags also disable LLVM machine outlining to
+preserve valid structured exception handling directives in the DLL.
+Exercise the full DLL build because `cargo check` skips code generation.
 
 Native builds require SDL2 development libraries; Vulkan needs its loader.
 The development workspace uses the rolling nightly toolchain for build-std and its min-size

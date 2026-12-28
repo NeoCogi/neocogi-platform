@@ -73,7 +73,8 @@ build-min-size = ["build", "--profile", "min-size"]
 [target.'cfg(target_vendor = "apple")']
 rustflags = ["-Zosx-rpath-install-name"]
 
-# Windows x64 requires unwind tables even with immediate abort. Cargo
-# appends this target setting after the min-size profile's size flags.
+# Windows x64 requires unwind tables even with immediate abort. Forcing
+# LLVM's machine outliner on the DLL produces invalid SEH epilogues.
+# Cargo appends these flags after the profile and DLL package flags.
 [target.'cfg(all(windows, target_arch = "x86_64"))']
-rustflags = ["-Cforce-unwind-tables=yes"]
+rustflags = ["-Cforce-unwind-tables=yes", "-Cllvm-args=-enable-machine-outliner=never"]
